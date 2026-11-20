@@ -23,6 +23,15 @@ type LobbySummaryState =
   | { kind: 'unavailable' };
 type JoinedMeeting = { slug: string; meetingName: string; response: JoinMeetingResponse };
 
+const nicknameStorageKey = 'babagan.last-join-nickname';
+
+function readLastNickname(): string {
+  try {
+    const saved = window.localStorage.getItem(nicknameStorageKey)?.trim() ?? '';
+    return saved.length <= 40 ? saved : '';
+  } catch { return ''; }
+}
+
 function clientNotice(t: Translate, nativeAndroid: boolean): ClientNotice {
   const userAgent = navigator.userAgent;
   if (!window.isSecureContext) return { kind: 'block', message: t('join.secureRequired') };
@@ -53,7 +62,7 @@ export function JoinLobbyPage({ slug }: JoinLobbyPageProps) {
   const { t } = useI18n();
   const { host: clientHost } = useClientHost();
   const navigate = useNavigate();
-  const [nickname, setNickname] = useState('');
+  const [nickname, setNickname] = useState(readLastNickname);
   const [meetingPassword, setMeetingPassword] = useState('');
   const [error, setError] = useState<string>();
   const [joined, setJoined] = useState<JoinedMeeting>();
@@ -117,6 +126,9 @@ export function JoinLobbyPage({ slug }: JoinLobbyPageProps) {
     setIsJoining(true);
     try {
       const response = await apiRequest<JoinMeetingResponse>(`/meetings/${slug}/join`, JoinMeetingResponseSchema, { method: 'POST', body: JSON.stringify(body) });
+      try { window.localStorage.setItem(nicknameStorageKey, response.participantName); }
+      catch { /* Joining still works when the browser disallows storage. */ }
+      setNickname(response.participantName);
       setJoined({ slug, meetingName: readySummary?.name ?? '', response }); setMeetingPassword('');
     } catch (reason) {
       if (isTerminalMeetingFailure(reason)) {

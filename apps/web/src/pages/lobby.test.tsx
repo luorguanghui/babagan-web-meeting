@@ -482,6 +482,52 @@ describe('join lobby', () => {
     }));
   });
 
+  it('prefills the last successful nickname across meetings and remembers a later edit', async () => {
+    installBrowserFakes();
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (!String(input).endsWith('/join')) {
+        return success({ name: 'Daily', status: 'active', requiresPassword: false, isFull: false });
+      }
+      const { nickname, meetingPassword } = JSON.parse(String(init?.body));
+      if (meetingPassword === 'wrong') {
+        return success({ error: { code: 'INVALID_MEETING_PASSWORD', message: 'Incorrect password', correlationId: 'corr' } }, 403);
+      }
+      return success({ participantIdentity: 'p-1', participantName: nickname, livekitUrl: 'wss://rtc.example',
+        token: 'token', meetingExpiresAt: 1_725_000_000_000, permissions: { publishSources: ['microphone'] } });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const first = renderAt(`/m/${slug}`);
+    const nickname = await screen.findByLabelText('Nickname');
+    expect(nickname).toHaveValue('');
+    await userEvent.type(nickname, '  小林  ');
+    await userEvent.click(screen.getByRole('button', { name: 'Join muted' }));
+    await screen.findByRole('heading', { name: 'Daily' });
+    first.unmount();
+
+    const second = renderAt(`/meetings/${slug}-second`);
+    const prefilled = await screen.findByLabelText('Nickname');
+    expect(prefilled).toHaveValue('小林');
+    await userEvent.clear(prefilled);
+    await userEvent.type(prefilled, 'Lin');
+    await userEvent.type(screen.getByLabelText('Meeting password'), 'wrong');
+    await userEvent.click(screen.getByRole('button', { name: 'Join muted' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('The meeting password is incorrect.');
+    second.unmount();
+
+    const retry = renderAt(`/meetings/${slug}-second`);
+    const restored = await screen.findByLabelText('Nickname');
+    expect(restored).toHaveValue('小林');
+    expect(screen.getByLabelText('Meeting password')).toHaveValue('');
+    await userEvent.clear(restored);
+    await userEvent.type(restored, 'Lin');
+    await userEvent.click(screen.getByRole('button', { name: 'Join muted' }));
+    await screen.findByRole('heading', { name: 'Daily' });
+    retry.unmount();
+
+    renderAt(`/m/${slug}`);
+    expect(await screen.findByLabelText('Nickname')).toHaveValue('Lin');
+  });
+
   it('stops an active preview before joining', async () => {
     const { track } = installBrowserFakes();
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => String(input).endsWith('/join')
