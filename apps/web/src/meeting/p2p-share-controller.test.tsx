@@ -684,26 +684,34 @@ describe('p2p share controller', () => {
     await controller.stop();
   });
 
-  it.each(['AV1', 'H264'])('keeps native hardware AV1 preference through recovery while applying L1T1 only after %s is negotiated', async negotiatedCodec => {
+  it.each([['AV1', true], ['AV1', false], ['H264', true], ['VP8', true]] as const)('sends the best common codec %s (AV1 hardware %s) even if the viewer lists VP8 first', async (negotiatedCodec, hardwareAv1) => {
     const av1 = { mimeType: 'video/AV1', clockRate: 90000, sdpFmtpLine: 'profile=0' };
     const high = { mimeType: 'video/H264', clockRate: 90000, sdpFmtpLine: 'packetization-mode=1;profile-level-id=640032' };
-    vi.stubGlobal('RTCRtpSender', { getCapabilities: () => ({ codecs: [high, av1] }) });
-    vi.stubGlobal('navigator', { mediaCapabilities: { encodingInfo: async () => ({ supported: true, powerEfficient: true }) } });
+    const vp8 = { mimeType: 'video/VP8', clockRate: 90000 };
+    vi.stubGlobal('RTCRtpSender', { getCapabilities: () => ({ codecs: [vp8, high, av1] }) });
+    vi.stubGlobal('navigator', { mediaCapabilities: { encodingInfo: async (config: MediaEncodingConfiguration) => ({
+      supported: true, powerEfficient: hardwareAv1 || config.video!.contentType.startsWith('video/H264')
+    }) } });
+    const answerCodecs = [{ ...vp8, payloadType: 96 }];
+    if (negotiatedCodec !== 'VP8') answerCodecs.push({ ...high, payloadType: 98 });
+    if (negotiatedCodec === 'AV1') answerCodecs.push({ ...av1, payloadType: 100 });
     const { controller } = makeHarness({ onPcCreated: pc => {
       pc.setRemoteDescription.mockImplementation(async description => {
         pc.remoteDescriptions.push(description);
         const sender = pc.transceivers[0].sender;
-        sender.seedParameters({ ...sender.getParameters(), codecs: [{ mimeType: `video/${negotiatedCodec}`, clockRate: 90000, payloadType: 96 }] });
+        sender.seedParameters({ ...sender.getParameters(), codecs: answerCodecs });
       });
     } });
     await controller.start(makeStream(), { ...shareOptions, nativeCapture: true, codec: 'auto', frameRate: 60 }, [viewers[0]]);
     const pc = FakeRTCPeerConnection.instances[0];
-    expect(pc.transceivers[0].setCodecPreferences).toHaveBeenCalledWith([av1, high]);
+    expect(pc.transceivers[0].setCodecPreferences).toHaveBeenCalledWith([av1, high, vp8]);
     await controller.handleAnswer(viewers[0].identity, 'answer');
-    expect(pc.transceivers[0].sender.getParameters().encodings[0]).toMatchObject({ maxBitrate: 8_000_000, maxFramerate: 60 });
-    expect((pc.transceivers[0].sender.getParameters().encodings[0] as RTCRtpEncodingParameters & { scalabilityMode?: string }).scalabilityMode).toBe(negotiatedCodec === 'AV1' ? 'L1T1' : undefined);
+    expect(pc.transceivers[0].sender.getParameters().encodings[0]).toMatchObject({
+      codec: answerCodecs.at(-1), maxBitrate: 8_000_000, maxFramerate: 60
+    });
+    expect((pc.transceivers[0].sender.getParameters().encodings[0] as RTCRtpEncodingParameters & { scalabilityMode?: string }).scalabilityMode).toBe(negotiatedCodec === 'AV1' && hardwareAv1 ? 'L1T1' : undefined);
     await controller.retryAll([viewers[0]]);
-    expect(FakeRTCPeerConnection.instances[1].transceivers[0].setCodecPreferences).toHaveBeenCalledWith([av1, high]);
+    expect(FakeRTCPeerConnection.instances[1].transceivers[0].setCodecPreferences).toHaveBeenCalledWith([av1, high, vp8]);
     await controller.stop();
   });
 

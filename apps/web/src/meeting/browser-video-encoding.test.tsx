@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { applyBrowserVideoCodecPreference, nativeHardwareAv1Encoding } from './browser-video-encoding.js';
+import { applyBrowserVideoCodecPreference, negotiatedNativeScreenEncoding, setScreenVideoEncoding } from './browser-video-encoding.js';
 
 afterEach(() => vi.unstubAllGlobals());
 const cb = { mimeType: 'video/H264', clockRate: 90000, sdpFmtpLine: 'packetization-mode=1;profile-level-id=42e01f' };
@@ -64,12 +64,15 @@ describe('Cloudflare hardware-first codec offer', () => {
   });
 });
 
-describe('native capture hardware Auto offer', () => {
+describe('native capture Auto offer', () => {
   const nativeOptions = { ...options, codec: 'auto' as const, nativeCapture: true, maxBitrate: 20_000_000 };
-  it('prefers verified hardware AV1 at the scaled capture dimensions and retains hardware H264 and repair fallbacks', async () => {
+  it('orders hardware AV1, software AV1, H264 and VP8 while retaining repair codecs', async () => {
+    const softwareAv1 = { ...av1, sdpFmtpLine: 'level-idx=5;profile=1;tier=0' };
     const packetizationZero = { ...high, sdpFmtpLine: 'packetization-mode=0;profile-level-id=640032' };
-    vi.stubGlobal('RTCRtpSender', { getCapabilities: () => ({ codecs: [vp8, main, cb, baseline, av1, high, packetizationZero, rtx] }) });
-    const encodingInfo = vi.fn(async (config: MediaEncodingConfiguration) => ({ supported: true, powerEfficient: !config.video!.contentType.includes('42e01f') }));
+    vi.stubGlobal('RTCRtpSender', { getCapabilities: () => ({ codecs: [vp8, main, softwareAv1, cb, baseline, av1, high, packetizationZero, rtx] }) });
+    const encodingInfo = vi.fn(async (config: MediaEncodingConfiguration) => ({
+      supported: true, powerEfficient: !/profile=1|42e01f/.test(config.video!.contentType)
+    }));
     vi.stubGlobal('navigator', { mediaCapabilities: { encodingInfo } });
     const setCodecPreferences = vi.fn();
     const result = await applyBrowserVideoCodecPreference({ setCodecPreferences } as unknown as RTCRtpTransceiver, nativeOptions, 'hardware', { width: 3840, height: 2160 });
@@ -77,27 +80,36 @@ describe('native capture hardware Auto offer', () => {
       contentType: 'video/AV1;level-idx=5;profile=0;tier=0', width: 1920, height: 1080, bitrate: 20_000_000, framerate: 60
     } });
     expect(encodingInfo.mock.calls.some(([config]) => config.video!.contentType.includes('packetization-mode=0'))).toBe(false);
-    expect(setCodecPreferences).toHaveBeenCalledWith([av1, high, baseline, main, rtx]);
-    expect(result).toEqual({ preferredHardwareCodec: 'av1' });
+    expect(setCodecPreferences).toHaveBeenCalledWith([av1, softwareAv1, high, baseline, main, cb, packetizationZero, vp8, rtx]);
+    expect(result?.hardwareAv1Profiles).toEqual(['0']);
   });
 
-  it('prefers verified hardware H264 when advertised AV1 has no efficient encoder', async () => {
-    vi.stubGlobal('RTCRtpSender', { getCapabilities: () => ({ codecs: [av1, baseline, high, rtx] }) });
+  it('prefers software AV1 to hardware H264 without tagging it as hardware', async () => {
+    vi.stubGlobal('RTCRtpSender', { getCapabilities: () => ({ codecs: [vp8, baseline, high, av1, rtx] }) });
     vi.stubGlobal('navigator', { mediaCapabilities: { encodingInfo: async (config: MediaEncodingConfiguration) => ({ supported: true, powerEfficient: !config.video!.contentType.startsWith('video/AV1') }) } });
     const setCodecPreferences = vi.fn();
-    expect(await applyBrowserVideoCodecPreference({ setCodecPreferences } as unknown as RTCRtpTransceiver, nativeOptions, 'hardware', {})).toEqual({ preferredHardwareCodec: 'h264' });
-    expect(setCodecPreferences).toHaveBeenCalledWith([high, baseline, rtx]);
+    expect((await applyBrowserVideoCodecPreference({ setCodecPreferences } as unknown as RTCRtpTransceiver, nativeOptions, 'hardware', {}))?.hardwareAv1Profiles).toEqual([]);
+    expect(setCodecPreferences).toHaveBeenCalledWith([av1, high, baseline, vp8, rtx]);
   });
 
-  it.each(['absent', 'software', 'unsupported', 'throws'])('leaves Auto negotiation unchanged when capability is %s', async mode => {
-    vi.stubGlobal('RTCRtpSender', { getCapabilities: () => ({ codecs: [av1, high, vp8, rtx] }) });
+  it.each(['absent', 'throws'])('orders advertised formats when the capability probe is %s', async mode => {
+    vi.stubGlobal('RTCRtpSender', { getCapabilities: () => ({ codecs: [vp8, high, av1, rtx] }) });
     vi.stubGlobal('navigator', mode === 'absent' ? {} : { mediaCapabilities: { encodingInfo: async () => {
-      if (mode === 'throws') throw new Error('Unsupported query');
-      return { supported: mode !== 'unsupported', powerEfficient: mode !== 'software' };
+      throw new Error('Unsupported query');
     } } });
     const setCodecPreferences = vi.fn();
-    expect(await applyBrowserVideoCodecPreference({ setCodecPreferences } as unknown as RTCRtpTransceiver, nativeOptions, 'hardware', {})).toBeUndefined();
-    expect(setCodecPreferences).not.toHaveBeenCalled();
+    expect((await applyBrowserVideoCodecPreference({ setCodecPreferences } as unknown as RTCRtpTransceiver, nativeOptions, 'hardware', {}))?.hardwareAv1Profiles).toEqual([]);
+    expect(setCodecPreferences).toHaveBeenCalledWith([av1, high, vp8, rtx]);
+  });
+
+  it.each([true, false])('skips unavailable AV1 and falls back according to H264 support (%s)', async h264Supported => {
+    vi.stubGlobal('RTCRtpSender', { getCapabilities: () => ({ codecs: [vp8, av1, high, rtx] }) });
+    vi.stubGlobal('navigator', { mediaCapabilities: { encodingInfo: async (config: MediaEncodingConfiguration) => ({
+      supported: h264Supported && config.video!.contentType.startsWith('video/H264'), powerEfficient: false
+    }) } });
+    const setCodecPreferences = vi.fn();
+    await applyBrowserVideoCodecPreference({ setCodecPreferences } as unknown as RTCRtpTransceiver, nativeOptions, 'hardware', {});
+    expect(setCodecPreferences).toHaveBeenCalledWith(h264Supported ? [high, vp8, rtx] : [vp8, rtx]);
   });
 
   it.each(['h264', 'vp8'] as const)('preserves the explicit %s codec even for native capture', async codec => {
@@ -108,43 +120,68 @@ describe('native capture hardware Auto offer', () => {
     const result = await applyBrowserVideoCodecPreference({ setCodecPreferences } as unknown as RTCRtpTransceiver, { ...nativeOptions, codec }, 'hardware', {});
     expect((setCodecPreferences.mock.calls[0][0] as RTCRtpCodec[])[0].mimeType).toBe(codec === 'h264' ? 'video/H264' : 'video/VP8');
     expect(encodingInfo.mock.calls.some(([config]) => (config as MediaEncodingConfiguration).video!.contentType.startsWith('video/AV1'))).toBe(false);
-    expect(result?.preferredHardwareCodec).not.toBe('av1');
+    expect(result).toBeUndefined();
   });
 
-  it.each([['browser-auto', false, 'hardware'], ['native-compatible', true, 'compatible']] as const)('does not alter %s negotiation', async (_mode, nativeCapture, preference) => {
+  it('keeps the ordinary browser capture Auto policy', async () => {
     vi.stubGlobal('RTCRtpSender', { getCapabilities: () => ({ codecs: [av1, high, rtx] }) });
     const encodingInfo = vi.fn(); vi.stubGlobal('navigator', { mediaCapabilities: { encodingInfo } });
     const setCodecPreferences = vi.fn();
-    await applyBrowserVideoCodecPreference({ setCodecPreferences } as unknown as RTCRtpTransceiver, { ...nativeOptions, nativeCapture }, preference, {});
+    await applyBrowserVideoCodecPreference({ setCodecPreferences } as unknown as RTCRtpTransceiver, { ...nativeOptions, nativeCapture: false }, 'hardware', {});
     expect(encodingInfo).not.toHaveBeenCalled(); expect(setCodecPreferences).not.toHaveBeenCalled();
   });
 
-  it('bounds native hardware detection and never applies late results after fallback', async () => {
+  it('applies native Auto even after the user selected compatibility for manual H264', async () => {
+    vi.stubGlobal('RTCRtpSender', { getCapabilities: () => ({ codecs: [vp8, high, av1, rtx] }) });
+    const setCodecPreferences = vi.fn();
+    await applyBrowserVideoCodecPreference({ setCodecPreferences } as unknown as RTCRtpTransceiver, nativeOptions, 'compatible', {});
+    expect(setCodecPreferences).toHaveBeenCalledWith([av1, high, vp8, rtx]);
+  });
+
+  it('keeps completed probes at the deadline and ignores late results', async () => {
     vi.useFakeTimers();
     try {
-      vi.stubGlobal('RTCRtpSender', { getCapabilities: () => ({ codecs: [av1, high, rtx] }) });
+      const lateAv1 = { ...av1, sdpFmtpLine: 'profile=1' };
+      vi.stubGlobal('RTCRtpSender', { getCapabilities: () => ({ codecs: [vp8, lateAv1, cb, high, av1, rtx] }) });
       let finish!: (result: { supported: boolean; powerEfficient: boolean }) => void;
       const query = new Promise<{ supported: boolean; powerEfficient: boolean }>(resolve => { finish = resolve; });
-      vi.stubGlobal('navigator', { mediaCapabilities: { encodingInfo: () => query } });
+      vi.stubGlobal('navigator', { mediaCapabilities: { encodingInfo: (config: MediaEncodingConfiguration) => {
+        const type = config.video!.contentType;
+        if (type.includes('profile=1')) return query;
+        return Promise.resolve({ supported: !type.includes('42e01f'), powerEfficient: true });
+      } } });
       const setCodecPreferences = vi.fn();
       const pending = applyBrowserVideoCodecPreference({ setCodecPreferences } as unknown as RTCRtpTransceiver, nativeOptions, 'hardware', {});
-      await vi.advanceTimersByTimeAsync(1000); expect(await pending).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(1000);
+      expect((await pending)?.hardwareAv1Profiles).toEqual(['0']);
+      expect(setCodecPreferences).toHaveBeenCalledWith([av1, lateAv1, high, vp8, rtx]);
       finish({ supported: true, powerEfficient: true }); await Promise.resolve(); await Promise.resolve();
-      expect(setCodecPreferences).not.toHaveBeenCalled();
+      expect(setCodecPreferences).toHaveBeenCalledTimes(1);
     } finally { vi.useRealTimers(); }
   });
 });
 
-describe('negotiated native hardware AV1 scalability', () => {
-  const parameters = (codecs: RTCRtpCodecParameters[], encoding: RTCRtpEncodingParameters = {}): RTCRtpSendParameters => ({ transactionId: 'test', codecs, headerExtensions: [], rtcp: {}, encodings: [encoding] });
-  it('requests L1T1 only for an unambiguously negotiated hardware AV1 preference', () => {
-    expect(nativeHardwareAv1Encoding({ preferredHardwareCodec: 'av1' }, parameters([{ ...av1, payloadType: 96 }, { ...rtx, payloadType: 97 }]))).toEqual({ scalabilityMode: 'L1T1' });
-    expect(nativeHardwareAv1Encoding(undefined, parameters([{ ...av1, payloadType: 96 }]))).toEqual({});
-    expect(nativeHardwareAv1Encoding({ preferredHardwareCodec: 'h264' }, parameters([{ ...av1, payloadType: 96 }]))).toEqual({});
+describe('negotiated screen sender codec', () => {
+  const hardware = { hardwareAv1Profiles: ['0'] };
+  const hw = { ...av1, payloadType: 96 };
+  const sw = { ...av1, sdpFmtpLine: 'profile=1', payloadType: 97 };
+  const fallback = { ...high, payloadType: 98 };
+  it('prefers the agreed hardware profile even when the receiver orders software AV1 first', () => {
+    expect(negotiatedNativeScreenEncoding(hardware, [fallback, sw, hw])).toEqual({ codec: hw, scalabilityMode: 'L1T1' });
+    expect(negotiatedNativeScreenEncoding(hardware, [fallback, sw])).toEqual({ codec: sw });
+    expect(negotiatedNativeScreenEncoding(hardware, [fallback])).toEqual({ codec: fallback });
+    expect(negotiatedNativeScreenEncoding(hardware, [{ ...rtx, payloadType: 99 }])).toBeUndefined();
   });
-  it('does not impose an AV1 hint on H264 fallback or ambiguous/empty negotiated codec lists', () => {
-    for (const codecs of [[], [{ ...high, payloadType: 98 }], [{ ...av1, payloadType: 96 }, { ...high, payloadType: 98 }]]) {
-      expect(nativeHardwareAv1Encoding({ preferredHardwareCodec: 'av1' }, parameters(codecs))).toEqual({});
-    }
+  it.each([1, 2])('keeps sender limits when optional codec parameters are rejected %i time(s)', async rejections => {
+    let transaction = 0;
+    const setParameters = vi.fn(async () => { if (transaction <= rejections) throw new Error('unsupported parameter'); });
+    const sender = { setParameters, getParameters: () => ({
+      transactionId: String(++transaction), encodings: [{ active: true }], codecs: [hw]
+    }) } as unknown as RTCRtpSender;
+    await setScreenVideoEncoding(sender, { maxBitrate: 10_000_000 }, hardware);
+    expect(setParameters).toHaveBeenLastCalledWith(expect.objectContaining({
+      transactionId: String(rejections + 1), degradationPreference: 'maintain-resolution',
+      encodings: [{ active: true, maxBitrate: 10_000_000, ...(rejections === 1 ? { codec: hw } : {}) }]
+    }));
   });
 });

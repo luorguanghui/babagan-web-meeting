@@ -63,7 +63,9 @@ describe('Cloudflare native screen session', () => {
     const { create, pcs } = setup(pc => {
       pc.setRemoteDescription = async description => {
         pc.remoteDescription = description;
-        pc.transceivers[0].sender.getParameters = () => ({ encodings: [], codecs: [{ mimeType: `video/${negotiatedCodec}`, payloadType: 96, clockRate: 90000 }] });
+        pc.transceivers[0].sender.getParameters = () => ({ encodings: [], codecs: [
+          { ...high, payloadType: 98 }, ...(negotiatedCodec === 'AV1' ? [{ ...av1, payloadType: 96 }] : [])
+        ] });
       };
     });
     const session = create();
@@ -71,7 +73,7 @@ describe('Cloudflare native screen session', () => {
       { nativeCapture: true, codec: 'auto', maxBitrate: 20_000_000, frameRate: 60, degradationPreference: 'maintain-resolution' });
     expect(pcs[0].transceivers[0].setCodecPreferences).toHaveBeenCalledWith([av1, high]);
     const written = pcs[0].transceivers[0].sender.setParameters.mock.calls.at(-1)![0] as RTCRtpSendParameters;
-    expect(written.encodings[0]).toMatchObject({ maxBitrate: 20_000_000, maxFramerate: 60, scaleResolutionDownBy: 1 });
+    expect(written.encodings[0]).toMatchObject({ codec: { mimeType: `video/${negotiatedCodec}` }, maxBitrate: 20_000_000, maxFramerate: 60, scaleResolutionDownBy: 1 });
     expect((written.encodings[0] as RTCRtpEncodingParameters & { scalabilityMode?: string }).scalabilityMode).toBe(negotiatedCodec === 'AV1' ? 'L1T1' : undefined);
     await session.close();
   });

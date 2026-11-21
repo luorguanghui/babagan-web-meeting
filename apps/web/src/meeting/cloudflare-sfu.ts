@@ -1,7 +1,7 @@
 import { CloudflareSfuSessionResponseSchema, type CloudflareSfuPublication, type CloudflareSfuSessionResponse } from '@meeting/contracts';
 import { apiNoContent, apiRequest } from '../api/client.js';
 import type { ScreenSharePublishOptions } from './screen-share.js';
-import { applyBrowserVideoCodecPreference, nativeHardwareAv1Encoding, type BrowserEncodingPreference } from './browser-video-encoding.js';
+import { applyBrowserVideoCodecPreference, setScreenVideoEncoding, type BrowserEncodingPreference } from './browser-video-encoding.js';
 import { withNativeScreenBitrateHints } from './native-screen-sdp.js';
 import { computeResolutionScale } from './screen-resolution.js';
 import { readScreenSenderEncoding, type ScreenQualitySource } from './screen-share-quality.js';
@@ -71,11 +71,10 @@ export class CloudflareScreenSession {
       for (const { track, transceiver, codecSelection } of transceivers) {
         if (track.kind !== 'video')
           continue;
-        const parameters = transceiver.sender.getParameters();
-        parameters.encodings = [{ ...parameters.encodings?.[0], ...nativeHardwareAv1Encoding(codecSelection, parameters), maxBitrate: options.maxBitrate, maxFramerate: options.frameRate,
-          scaleResolutionDownBy: computeResolutionScale(track.getSettings?.() ?? {}) ?? 1 }];
-        parameters.degradationPreference = 'maintain-resolution';
-        await transceiver.sender.setParameters(parameters);
+        await setScreenVideoEncoding(transceiver.sender, {
+          maxBitrate: options.maxBitrate, maxFramerate: options.frameRate,
+          scaleResolutionDownBy: computeResolutionScale(track.getSettings?.() ?? {}) ?? 1
+        }, codecSelection);
       }
       await waitForPc(pc, 'connectionstatechange', () => pc.connectionState === 'connected', this.abort.signal, 20000);
       await waitForVideoSent(pc, this.abort.signal);

@@ -9,7 +9,7 @@ import {
 import { Type } from '@sinclair/typebox';
 
 import { apiRequest } from '../api/client.js';
-import { applyBrowserVideoCodecPreference, nativeHardwareAv1Encoding, type BrowserCodecSelection } from './browser-video-encoding.js';
+import { applyBrowserVideoCodecPreference, setScreenVideoEncoding, type NativeAutoCodecSelection } from './browser-video-encoding.js';
 import { withNativeScreenBitrateHints } from './native-screen-sdp.js';
 import { computeResolutionScale } from './screen-resolution.js';
 export { computeResolutionScale } from './screen-resolution.js';
@@ -176,7 +176,7 @@ interface ViewerSession {
   turnProvider: P2pTurnProvider;
   videoSender?: RTCRtpSender;
   videoTransceiver?: RTCRtpTransceiver;
-  codecSelection?: BrowserCodecSelection;
+  codecSelection?: NativeAutoCodecSelection;
   options: P2pShareOptions;
   state: ViewerSessionState;
   queuedCandidates: Array<RTCIceCandidateInit | undefined>;
@@ -273,7 +273,7 @@ class P2pShareControllerImpl implements P2pShareController {
     try {
       await session.pc.setRemoteDescription({ type: 'answer', sdp: session.options.nativeCapture
         ? withNativeScreenBitrateHints(sdp, session.options.maxBitrate) : sdp });
-      if (session.codecSelection?.preferredHardwareCodec === 'av1') await this.applySenderParameters(session);
+      if (session.codecSelection) await this.applySenderParameters(session);
       await this.flushCandidates(session);
     } catch {
       this.fallback(session, 'description-error');
@@ -885,21 +885,10 @@ class P2pShareControllerImpl implements P2pShareController {
       if (session.videoSender === undefined || session.pcClosed) return;
       try {
         const { options } = session;
-        const currentParameters = session.videoSender.getParameters();
         const scale = computeResolutionScale(session.videoSender.track?.getSettings?.() ?? {}) ?? 1;
-        await session.videoSender.setParameters({
-          ...currentParameters,
-          encodings: [{
-            // Keep negotiated rid/active/priority and browser-specific fields;
-            // dropping them can make setParameters reject the entire update.
-            ...currentParameters.encodings[0],
-            ...nativeHardwareAv1Encoding(session.codecSelection, currentParameters),
-            maxBitrate: options.maxBitrate,
-            maxFramerate: options.frameRate,
-            scaleResolutionDownBy: scale
-          }],
-          degradationPreference: 'maintain-resolution'
-        });
+        await setScreenVideoEncoding(session.videoSender, {
+          maxBitrate: options.maxBitrate, maxFramerate: options.frameRate, scaleResolutionDownBy: scale
+        }, session.pc.remoteDescription?.type === 'answer' ? session.codecSelection : undefined);
         session.senderParametersPending = false;
       } catch {
         session.senderParametersPending = true;
