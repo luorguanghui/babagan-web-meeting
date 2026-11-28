@@ -18,7 +18,7 @@
   --motion-enter: 220ms;
 }
 * { box-sizing: border-box; }
-body { min-width: 320px; margin: 0; }
+body { margin: 0; }
 .app-bar-actions { display: flex; align-items: center; gap: 20px; font-size: 13px; }
 .native-download { padding: clamp(24px, 4vw, 48px); line-height: 1.7; }
 .native-download h2 { margin-top: 0; }
@@ -77,6 +77,13 @@ output { background: #fbf3e9; border-radius: 8px; overflow-wrap: anywhere; paddi
 @media (max-width: 680px) { .app-component-link { display: none; } .app-bar-actions { gap: 14px; } }
 @media (max-width: 480px) { .app-brand { gap: 6px; } .app-brand-avatar { width: 32px; height: 32px; } .app-brand-wordmark { font-size: 1.25rem; } .app-bar .language-selector select { width: 100px; padding-left: 8px; font-size: .75rem; } }
 @media (max-width: 380px) { .app-brand-avatar { width: 34px; height: 34px; } .app-brand-wordmark { font-size: 1.28rem; } .app-bar-actions { gap: 8px; } }
+@media (max-width: 480px) {
+  .app-shell:not(.app-shell-client) .app-bar :is(.app-brand, .app-bar-actions > a:not(.app-component-link)) { align-items: center; display: inline-flex; min-height: 44px; }
+  .app-shell:not(.app-shell-client) .app-bar .language-selector select { min-height: 44px; padding-inline-end: 12px; text-overflow: clip; }
+}
+@media (max-width: 380px) {
+  .app-shell:not(.app-shell-client) .app-brand-avatar { display: none; }
+}
 .app-bar .language-bar { padding: 0; }
 .language-bar { display: flex; justify-content: flex-end; padding: .75rem 1rem; }
 .language-selector { align-items: center; display: flex; flex-direction: row; font-size: .8rem; gap: .7rem; }
