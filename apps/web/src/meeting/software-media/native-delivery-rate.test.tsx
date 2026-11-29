@@ -56,6 +56,70 @@ it('keeps wire headroom when the first IDR cannot fit, and can restore encoder q
   for (let i = 0; i < 10; i++) advance(rate.budget.videoBps / 8, 59);
   expect(rate.budget).toEqual(limit);
 });
+it('keeps the encoder target and gives the pacer room when submitted bytes arrive but local pacing drops video', () => {
+  const { rate } = harness();
+  rate.startProbe(2);
+  // 0.1.14 HEVC sample: 59 encoded, 31 submitted, about 1.3 Mbps submitted and received.
+  rate.observe({ at: 1000, encodedFrames: 59, decodedFrames: 31, sentBytes: 165_250,
+    receivedBytes: 165_000, droppedFrames: 1, bufferedBytes: 0 });
+  expect(rate.budget.wireBps).toBeGreaterThan(2_000_000);
+  expect(rate.budget.videoBps).toBe(1_657_714);
+  expect(rate.recoveryUntil).toBeUndefined();
+});
+it('recovers a keyframe that fits the user cap after real congestion leaves a smaller pacing budget', () => {
+  const { rate, advance } = harness();
+  rate.setCeiling(softwareBudget(2_000_000, 1));
+  advance(10_000, 0, 135_000);
+  expect(rate.budget.wireBps).toBe(500_000);
+  const constrainedTarget = rate.budget.videoBps;
+  // A 24 KiB key cannot fit 500 Kbps in 150 ms. It can fit a 2 Mbps wire cap.
+  rate.oversizedKey(24 * 1024, 1200);
+  expect(rate.budget.wireBps).toBeGreaterThan(1_468_006);
+  expect(rate.budget.wireBps).toBeLessThanOrEqual(2_000_000);
+  expect(rate.budget.videoBps).toBe(constrainedTarget);
+});
+it('paces lower after two feedback samples with a full SCTP buffer and no drain', () => {
+  const { rate } = harness();
+  for (let second = 1; second <= 2; second++) {
+    rate.observe({ at: second * 1000, encodedFrames: second * 60, decodedFrames: 0, sentBytes: 0,
+      receivedBytes: 0, droppedFrames: second, bufferedBytes: 250 * 1024 });
+  }
+  expect(rate.budget.wireBps).toBeLessThan(10_000_000);
+});
+it('keeps pacing at the cap and reduces encoder pressure when local deadline losses persist at the cap', () => {
+  const { rate } = harness();
+  for (let second = 1; second <= 2; second++) {
+    rate.observe({ at: second * 1000, encodedFrames: second * 60, decodedFrames: second * 33,
+      sentBytes: second * 720_000, receivedBytes: second * 715_000, droppedFrames: second * 2, bufferedBytes: 0 });
+  }
+  expect(rate.budget.wireBps).toBe(10_000_000);
+  expect(rate.budget.videoBps).toBeLessThan(8_000_000);
+});
+it('accounts for SCTP fragment headers before deciding an IDR fits the selected cap', () => {
+  const { rate } = harness();
+  rate.oversizedKey(167_000, 0);
+  expect(rate.budget.wireBps).toBe(10_000_000);
+  expect(rate.budget.videoBps).toBeLessThan(8_800_571);
+});
+it('never increases the encoder target in response to congestion after a pacing-only probe', () => {
+  const { rate, advance } = harness();
+  rate.startProbe(2);
+  const initial = rate.budget.videoBps;
+  rate.oversizedKey(70_000, 100);
+  advance(300_000, 10, 600_000);
+  expect(rate.budget.wireBps).toBe(2_400_000);
+  expect(rate.budget.videoBps).toBeLessThanOrEqual(initial);
+  rate.oversizedKey(70_000, 1300);
+  expect(rate.budget.wireBps).toBe(2_400_000);
+});
+it('repartitions the unconfirmed cold start when a new viewer arrives after a keyframe-only pacing allowance', () => {
+  const { rate } = harness();
+  rate.startProbe(1);
+  rate.oversizedKey(80_000, 0);
+  expect(rate.budget.wireBps).toBeGreaterThan(4_000_000);
+  rate.shareUnconfirmedProbe(2);
+  expect(rate.budget).toEqual({ videoBps: 1_657_714, wireBps: 2_000_000 });
+});
 it('reaches the selected two-viewer ceiling in two successful probes without a 5% final encoder restart', () => {
   const { rate, advance, limit } = harness();
   rate.startProbe(2);

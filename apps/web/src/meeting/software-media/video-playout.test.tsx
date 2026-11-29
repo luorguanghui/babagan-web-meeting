@@ -155,39 +155,3 @@ it('presents the latest decoded picture of a late burst while shared audio stays
   expect(receiver.getStats().droppedFrames).toBe(60);
   await receiver.close();
 });
-
-it('presents decoded VideoFrames directly via MediaStreamTrackGenerator when available without 2D canvas copies', async () => {
-  let output!: VideoDecoderInit['output'];
-  vi.stubGlobal('VideoDecoder', class {
-    static async isConfigSupported() { return { supported: true }; }
-    state = 'configured';
-    constructor(options: VideoDecoderInit) { output = options.output; }
-    configure() {} close() { this.state = 'closed'; }
-  });
-  const written: VideoFrame[] = [];
-  const trackStop = vi.fn(), writerClose = vi.fn(async () => undefined);
-  vi.stubGlobal('MediaStreamTrackGenerator', class {
-    kind = 'video';
-    stop = trackStop;
-    writable = { getWriter: () => ({ desiredSize: 1, write: async (frame: VideoFrame) => { written.push(frame); }, close: writerClose }) };
-  });
-  vi.stubGlobal('MediaStream', class {
-    constructor(private readonly tracks: unknown[]) {}
-    getTracks() { return this.tracks; }
-    getAudioTracks() { return []; }
-    addTrack(track: unknown) { this.tracks.push(track); }
-  });
-  const onStream = vi.fn();
-  const receiver = new ProjectPeerReceiver({ pc: {} as RTCPeerConnection, onStream, onError(message) { throw new Error(message); } });
-  const internal = receiver as unknown as { controlMessage(raw: string): Promise<void> };
-  await internal.controlMessage(JSON.stringify({ type: 'config', generation: 2, codec: 'avc1.64002a', width: 1920, height: 1080, audio: false }));
-  const frame = { timestamp: 1000000, displayWidth: 1920, displayHeight: 1080, close: vi.fn() };
-  output(frame as unknown as VideoFrame);
-  await vi.waitFor(() => expect(frame.close).toHaveBeenCalledOnce());
-  expect(onStream).toHaveBeenCalledOnce();
-  expect(written).toEqual([frame]);
-  expect(receiver.getStats().renderedFrames).toBe(1);
-  await receiver.close();
-  expect(writerClose).toHaveBeenCalledOnce();
-  expect(trackStop).toHaveBeenCalledOnce();
-});

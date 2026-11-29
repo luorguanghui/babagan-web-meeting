@@ -49,10 +49,6 @@ export class CaptureNvencStreams {
   constructor(private readonly ffmpeg: string, private readonly codecs: readonly NativeVideoCodec[],
     private readonly createEncoder = createNvencEncoder) {}
 
-  get activeClients(): number {
-    return this.clients.size;
-  }
-
   clearLatest() {
     this.latest = undefined;
     for (const [encoder, viewers] of this.processes) {

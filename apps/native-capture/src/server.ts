@@ -154,7 +154,6 @@ export async function createNativeCaptureServer(options: NativeCaptureServerOpti
         const sender = new FrameSender(httpFrameTransport(response));
         const id = randomBytes(16).toString('hex');
         const encoders = nativeCodecs.length ? new CaptureNvencStreams(ffmpeg, nativeCodecs, options.createEncoder) : undefined;
-        let lastRawFrameAt = -Infinity;
         const session = createCaptureSession({ ffmpeg, frameRate, sourcePolicy, spawnProcess: options.spawnProcess,
           startupTimeoutMs: options.startupTimeoutMs, getActiveDisplayCount: options.getActiveDisplayCount,
           getDesktopAvailability: options.getDesktopAvailability, onDiagnostic: options.onDiagnostic,
@@ -165,19 +164,7 @@ export async function createNativeCaptureServer(options: NativeCaptureServerOpti
               ...(nativeCodecs.includes('h264') ? { nativeEncoder: 'h264_nvenc' } : {}) });
           },
           onCaptureFrame: (stage) => sender.observeCaptureFrame(stage),
-          onFrame: (frame) => {
-            encoders?.push(frame);
-            const nvencActive = Boolean(encoders && encoders.activeClients > 0);
-            const now = performance.now();
-            // While NVENC subscribers are active, throttle raw loopback I420 frames to 1fps to avoid
-            // saturating Node, loopback TCP, and the browser main thread with ~186 MB/s of redundant copies.
-            if (nvencActive && lastRawFrameAt !== -Infinity && now - lastRawFrameAt < 1000) {
-              sender.recordCaptured();
-            } else {
-              lastRawFrameAt = now;
-              sender.send(frame);
-            }
-          },
+          onFrame: (frame) => { sender.send(frame); encoders?.push(frame); },
           onError: (code, message) => writeHttpError(response, code === 'UNSUPPORTED_SOURCE' ? 422 : 502, code, message)
         });
         const sessionId = grant?.sessionId;

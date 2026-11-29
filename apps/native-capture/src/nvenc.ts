@@ -29,19 +29,13 @@ export function buildNvencArguments({ width, height, frameRate, bitrate, codec =
     || !Number.isSafeInteger(bitrate) || bitrate < 100_000 || bitrate > 40_000_000
     || !['h264', 'h265', 'av1'].includes(codec)) throw new Error('Invalid NVENC settings');
   const encoder = { h264: 'h264_nvenc', h265: 'hevc_nvenc', av1: 'av1_nvenc' }[codec];
-  const codecSpecific = codec === 'av1' ? []
-    : codec === 'h265' ? ['-profile:v', 'main']
-    : ['-profile:v', 'high', '-coder', 'cabac'];
-  const maxrate = Math.min(40_000_000, Math.round(bitrate * 1.15));
-  // 220ms VBV (~13 frames at 60fps) prevents severe IDR QP pumping while staying within the 150ms SCTP pacer budget.
-  const bufsize = Math.max(Math.ceil(2 * bitrate / frameRate), Math.round(bitrate * 0.22));
+  const profile = codec === 'av1' ? [] : ['-profile:v', codec === 'h265' ? 'main' : 'baseline'];
   return [
     '-hide_banner', '-nostdin', '-nostats', '-loglevel', 'error', '-probesize', '32', '-fpsprobesize', '0',
     '-f', 'rawvideo', '-pixel_format', 'yuv420p', '-video_size', width + 'x' + height, '-framerate', String(frameRate),
-    '-i', 'pipe:0', '-an', '-c:v', encoder, ...codecSpecific, '-preset', 'p4', '-tune', 'll',
-    '-spatial-aq', '1', '-aq-strength', '8', '-multipass', 'qres',
-    '-g', String(frameRate * 2), '-bf', '0', '-rc-lookahead', '0', '-zerolatency', '1', '-delay', '0',
-    '-rc', 'vbr', '-b:v', String(bitrate), '-maxrate', String(maxrate), '-bufsize', String(bufsize),
+    '-i', 'pipe:0', '-an', '-c:v', encoder, ...profile, '-preset', 'p3', '-tune', 'ull',
+    '-g', String(frameRate / 2), '-bf', '0', '-rc-lookahead', '0', '-zerolatency', '1', '-delay', '0',
+    '-rc', 'cbr', '-b:v', String(bitrate), '-maxrate', String(bitrate), '-bufsize', String(Math.ceil(2 * bitrate / frameRate)),
     '-color_range', 'tv', '-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709',
     '-fps_mode', 'passthrough', '-flush_packets', '1', '-flvflags', 'no_metadata+no_duration_filesize', '-f', 'flv', 'pipe:1'
   ];

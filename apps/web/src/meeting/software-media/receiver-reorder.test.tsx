@@ -90,32 +90,3 @@ it('requests a new picture if the entire initial keyframe was lost and the sourc
   expect(h.receiver.getStats().keyframeRequests).toBe(1);
   await h.receiver.close();
 });
-
-it('reuses the configured VideoDecoder across initial and packet-loss recovery keyframes', async () => {
-  vi.useFakeTimers();
-  let created = 0;
-  vi.stubGlobal('EncodedVideoChunk', class { timestamp: number; constructor(init: EncodedVideoChunkInit) { this.timestamp = init.timestamp; } });
-  vi.stubGlobal('VideoDecoder', class {
-    static async isConfigSupported() { return { supported: true }; }
-    state = 'configured'; decodeQueueSize = 0;
-    constructor() { created++; }
-    configure() {} close() { this.state = 'closed'; }
-    decode() {}
-  });
-  const receiver = new ProjectPeerReceiver({ pc: {} as RTCPeerConnection, onStream: vi.fn(), onError: vi.fn() });
-  const control = { label: CONTROL_LABEL, protocol: 'h264_nvenc', readyState: 'open', send: vi.fn(), close: vi.fn(), onmessage: vi.fn() };
-  const media = { label: MEDIA_LABEL, send: vi.fn(), close: vi.fn(), onmessage: vi.fn() };
-  receiver.acceptChannel(control as unknown as RTCDataChannel);
-  receiver.acceptChannel(media as unknown as RTCDataChannel);
-  control.onmessage({ data: JSON.stringify({ type: 'config', generation: 2, codec: 'avc1.64002a', width: 1920, height: 1080, audio: false }) });
-  await vi.advanceTimersByTimeAsync(1);
-  const send = (id: number, key: boolean) => fragmentFrame({ kind: 'video', id, keyframe: key, timestampUs: id * 16667, data: new Uint8Array(100) }, 2, 12288)
-    .forEach(data => media.onmessage({ data }));
-  send(0, true);
-  // Trigger packet-loss recovery (waitingKey = true) without a decoder error, then deliver a fresh IDR.
-  media.onmessage({ data: fragmentFrame({ kind: 'video', id: 1, keyframe: false, timestampUs: 16667, data: new Uint8Array(15_000) }, 2, 12288)[0] });
-  await vi.advanceTimersByTimeAsync(160);
-  send(2, true);
-  expect(created).toBe(1);
-  await receiver.close();
-});

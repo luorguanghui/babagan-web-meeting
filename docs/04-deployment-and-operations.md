@@ -639,6 +639,7 @@ sudo docker logs --since 30m babagan-meeting-api-1 2>&1 | grep -F '"event":"scre
 
 - 从 0.1.14 开始，`viewerLinkKey` 将同一观看者两端的样本关联起来。它在一次共享内跨重协商保留，观看者离开或共享结束后重新生成。先按它区分两台手机，再按 `at` 对齐。缺少新字段的旧客户端仍按原方式记录。
 - 在 `links[].project` 中查看实际 `implementation`。对连续样本取差值，可比较编码输出 `encodedFrames/encodedBytes` 与应用的通道提交 `channelFrames/channelBytes`。`viewerReceivedBps/viewerDecodedFps` 来自该观看端最近的有效反馈。采集和编码正常、通道提交充足但实收偏低时，继续对照 `mediaBufferedBytes`、累计 `keyframeRequests` 和 `links[].ice`。`userCapBps` 是用户设置上限，`wireBudgetBps` 是当前通道预算，`videoTargetBps` 是请求的编码目标，`effectiveVideoBps` 是已经生效的编码目标。反馈缺失或过期的指标省略。
+- 通道提交先下降、已提交字节大多送达时，查看发送方的 `droppedFrames`、缓冲、关键帧请求和当前预算。预算与生效编码目标可以独立变化。回退前帧率高但画面发糊时，可检查 1080p 下的 `effectiveVideoBps` 和 `viewerReceivedBps`。 [0.1.14 现场与受控对照](acceptance/nvenc-delivery-recovery.md)
 - 观看端记录 `receivedBytes`、`decodedFrames`、`renderedFrames` 和从接收数据通道到首帧解码的 `firstDecodeAfterChannelMs`。画面最终呈现仍以 `playback.renderedFps` 为准。改走 RTP 时核对 `nativeFallback`、`previousNativeCodec` 和 `rejectedNativeCodecs`，分别区分发送端提交不足、观看端呈现不足和原生编码候选耗尽。`rateRecoveryRemainingMs` 表示已触发的码率修正尚有多长观察期。
 - 查协商时，从 `links[].ice` 比较 `requestedPolicy`、`appliedPolicy`、`policyReason` 和两端选中的候选类型。用 `attemptReason`、`lastRetryReason` 和候选检查计数核对连接何时重建、程序当时检测到了什么。浏览器缺失的协商统计会省略。
 - 先比较 `requestedFps`、`configuredFps` 和实测 `sourceFps`。静止画面可能自然降帧。Windows 原生采集还提供浏览器收到、提交、保活帧率和队列丢帧。
