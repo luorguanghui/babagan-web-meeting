@@ -1,4 +1,6 @@
 import {
+  NATIVE_VIDEO_CODECS,
+  type NativeVideoCodec,
   P2P_ICE_DISCONNECT_TIMEOUT_MS,
   P2P_ICE_NEGOTIATION_MAX_MS,
   P2P_ICE_NEGOTIATION_PROGRESS_TIMEOUT_MS,
@@ -26,7 +28,7 @@ import {
 import type { Peer } from './p2p-signaling.js';
 import { advertiseRemoteControl, hasRemoteControl, REMOTE_CONTROL_CHANNEL, REMOTE_CONTROL_CHANNEL_OPTIONS } from './remote-control-protocol.js';
 import type { ScreenEncodingEngine } from './screen-share.js';
-import { canUseNativeNvenc } from './native-capture.js';
+import { getNativeNvencSource } from './native-capture.js';
 import { ProjectPeerSender } from './software-media/peer-sender.js';
 import type { ProjectStats } from './software-media/encoder.js';
 import { readScreenSenderEncoding, type ScreenQualitySource } from './screen-share-quality.js';
@@ -221,7 +223,7 @@ class P2pShareControllerImpl implements P2pShareController {
   private readonly scheduleTransportChecks: (check: () => Promise<void>, intervalMs: number) => () => void;
   private readonly nowMs: () => number;
   private readonly sessions = new Map<string, ViewerSession>();
-  private readonly browserFallbackViewers = new Set<string>();
+  private readonly failedNativeCodecs = new Map<string, Set<NativeVideoCodec>>();
   private readonly listeners = new Set<(states: ReadonlyMap<string, ViewerSessionState>) => void>();
   private iceConfiguration?: P2pIceServerConfiguration;
   private iceRefreshTimer?: ReturnType<typeof setTimeout>;
@@ -324,7 +326,7 @@ class P2pShareControllerImpl implements P2pShareController {
   }
 
   handleViewerLeft(identity: string): void {
-    this.browserFallbackViewers.delete(identity);
+    this.failedNativeCodecs.delete(identity);
     this.pendingRetryTokens.delete(identity);
     const session = this.sessions.get(identity);
     if (!session) return;
@@ -398,7 +400,7 @@ class P2pShareControllerImpl implements P2pShareController {
     this.iceRefreshTimer = undefined;
     this.activeStream = undefined;
     this.activeOptions = undefined;
-    this.browserFallbackViewers.clear();
+    this.failedNativeCodecs.clear();
 
     this.pendingRetryTokens.clear();
     for (const session of this.sessions.values()) {
@@ -582,15 +584,21 @@ class P2pShareControllerImpl implements P2pShareController {
       directEncoderRecoveryPending: false
     };
     const source = stream.getVideoTracks()[0];
-    const nativeNvenc = options.encodingEngine === 'native-auto' && options.nativeCapture === true
-      && !this.browserFallbackViewers.has(identity)
-      && (options.codec === 'auto' || options.codec === 'h264') && !!source && canUseNativeNvenc(source);
-    if (options.encodingEngine === 'project' || nativeNvenc) {
+    const preferHevc = options.encodingEngine === 'native-hevc-first';
+    const nativeSource = source && options.nativeCapture && (options.encodingEngine === 'native-auto' || preferHevc)
+      ? getNativeNvencSource(source) : undefined;
+    const candidates: readonly NativeVideoCodec[] = preferHevc ? ['h265', 'av1', 'h264'] : NATIVE_VIDEO_CODECS;
+    const nativeCodec = nativeSource && candidates.find(codec =>
+      (options.codec === 'auto' || options.codec === codec) && nativeSource.codecs.includes(codec)
+      && !this.failedNativeCodecs.get(identity)?.has(codec));
+    if (options.encodingEngine === 'project' || nativeCodec) {
       const factory = this.deps.createProjectSender ?? (settings => new ProjectPeerSender(settings));
-      session.project = factory({ pc, stream, options, nativeNvenc, onError: message => {
+      session.project = factory({ pc, stream, options, nativeNvenc: !!nativeCodec, nativeCodec, onError: message => {
         if (session.pcClosed || this.sessions.get(identity) !== session) return;
-        if (nativeNvenc) {
-          this.browserFallbackViewers.add(identity);
+        if (nativeCodec) {
+          const failed = this.failedNativeCodecs.get(identity) ?? new Set<NativeVideoCodec>();
+          failed.add(nativeCodec);
+          this.failedNativeCodecs.set(identity, failed);
           this.closeSession(session);
           const replacement = this.createSession(identity, stream, options, iceConfiguration, 'encoder-recovery');
           this.emit();

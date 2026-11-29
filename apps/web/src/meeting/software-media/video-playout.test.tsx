@@ -6,6 +6,36 @@ vi.mock('./audio.js', () => ({ ProjectAudioPlayback: class {
 
 afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
+it('presents shared-audio video at its media deadline between poll ticks and cancels queued frames on close', async () => {
+  vi.useFakeTimers();
+  try {
+    let output!: VideoDecoderInit['output'];
+    vi.stubGlobal('VideoDecoder', class {
+      static async isConfigSupported() { return { supported: true }; }
+      state = 'configured';
+      constructor(options: VideoDecoderInit) { output = options.output; }
+      configure() {} close() { this.state = 'closed'; }
+    });
+    const track = { requestFrame: vi.fn(), stop() {} }, drawImage = vi.fn();
+    const receiver = new ProjectPeerReceiver({ pc: {} as RTCPeerConnection, onStream: vi.fn(), onError: vi.fn() });
+    const internal = receiver as unknown as { canvas: object; controlMessage(raw: string): Promise<void> };
+    internal.canvas = { width: 1920, height: 1080, getContext: () => ({ drawImage }),
+      captureStream: () => ({ getVideoTracks: () => [track], getTracks: () => [track] }) };
+    await internal.controlMessage(JSON.stringify({ type: 'config', generation: 1, codec: 'vp8', width: 1920, height: 1080, audio: true }));
+    await vi.advanceTimersByTimeAsync(7);
+    const frames = [0, 16667].map(timestamp => ({ timestamp, displayWidth: 1920, displayHeight: 1080, close: vi.fn() }));
+    for (const frame of frames) output(frame as unknown as VideoFrame);
+    await vi.advanceTimersByTimeAsync(99);
+    expect(drawImage).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(drawImage).toHaveBeenCalledOnce();
+    await receiver.close();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(drawImage).toHaveBeenCalledOnce();
+    expect(frames.every(frame => frame.close.mock.calls.length === 1)).toBe(true);
+  } finally { vi.useRealTimers(); }
+});
+
 it.each([30, 53, 60])('renders first and sustained %ifps frames when decoding runs before the 100ms display buffer tick', async fps => {
   let now = 0, output!: VideoDecoderInit['output'];
   vi.spyOn(performance, 'now').mockImplementation(() => now);
@@ -93,5 +123,35 @@ it('presents the first video-only decoded frame without waiting 100ms or a timer
   expect(onStream).toHaveBeenCalledOnce();
   expect(requestFrame).toHaveBeenCalledOnce();
   expect(frame.close).toHaveBeenCalledOnce();
+  await receiver.close();
+});
+
+it('presents the latest decoded picture of a late burst while shared audio stays on its own deadline', async () => {
+  let now = 1000, output!: VideoDecoderInit['output'];
+  vi.spyOn(performance, 'now').mockImplementation(() => now);
+  vi.stubGlobal('VideoDecoder', class {
+    static async isConfigSupported() { return { supported: true }; }
+    state = 'configured';
+    constructor(options: VideoDecoderInit) { output = options.output; }
+    configure() {} close() { this.state = 'closed'; }
+  });
+  const drawImage = vi.fn(), track = { requestFrame() {}, stop() {} };
+  const receiver = new ProjectPeerReceiver({ pc: {} as RTCPeerConnection, onStream: vi.fn(), onError: vi.fn() });
+  const internal = receiver as unknown as { canvas: object; clock: { anchor(sourceUs: number, localMs: number): void };
+    controlMessage(raw: string): Promise<void>; tick(): void };
+  internal.canvas = { width: 1920, height: 1080, getContext: () => ({ drawImage }),
+    captureStream: () => ({ getVideoTracks: () => [track], getTracks: () => [track] }) };
+  await internal.controlMessage(JSON.stringify({ type: 'config', generation: 2, codec: 'avc1.42c02a', width: 1920, height: 1080, audio: true }));
+  for (let tick = 1; tick <= 30; tick++) {
+    now += 50;
+    internal.clock.anchor(now * 1000, now);
+    const burst = [470, 453, 436].map(age => ({ timestamp: (now - age) * 1000, displayWidth: 1920, displayHeight: 1080, close: vi.fn() }));
+    for (const frame of burst) output(frame as unknown as VideoFrame);
+    internal.tick();
+    expect(drawImage).toHaveBeenCalledTimes(tick);
+    expect(drawImage.mock.calls.at(-1)![0]).toBe(burst[2]);
+    expect(burst.every(f => f.close.mock.calls.length === 1)).toBe(true);
+  }
+  expect(receiver.getStats().droppedFrames).toBe(60);
   await receiver.close();
 });

@@ -1,5 +1,5 @@
 import { NATIVE_CAPTURE_HEADER_BYTES, NATIVE_CAPTURE_MAX_PIXELS, NATIVE_CAPTURE_PACKET_MAGIC,
-  NATIVE_CAPTURE_PROTOCOL, type NativeCaptureCounters, type NativeCaptureFormat, type NativeCaptureSourceProof,
+  NATIVE_CAPTURE_PROTOCOL, NATIVE_VIDEO_CODECS, type NativeVideoCodec, type NativeCaptureCounters, type NativeCaptureFormat, type NativeCaptureSourceProof,
   type NativeCaptureSourcePolicy, type NativeCaptureStart } from '@meeting/contracts';
 import { ClientHostError, type ClientHost } from '../client/host-bridge.js';
 import { abortableCapture, captureAborted, stopCaptureStream } from './capture-abort.js';
@@ -15,7 +15,8 @@ const nativePacing = new WeakMap<MediaStreamTrack, { pacer: NativePacer; channel
 const nativeSources = new WeakMap<MediaStreamTrack, NativeCaptureSourceProof>();
 export interface NativeNvencSource {
   width: number; height: number; signal: AbortSignal;
-  open(bitrate: number, signal: AbortSignal): Promise<Response>;
+  codecs: readonly NativeVideoCodec[];
+  open(bitrate: number, signal: AbortSignal, codec?: NativeVideoCodec): Promise<Response>;
 }
 const nativeEncoders = new WeakMap<MediaStreamTrack, NativeNvencSource>();
 export function getNativeNvencSource(track: MediaStreamTrack): NativeNvencSource | undefined {
@@ -96,8 +97,11 @@ function parseFormat(message: Record<string, unknown>, frameRate: number): Nativ
     source = { kind: 'sole-active-monitor', activeDisplayCount: 1, outputIndex: 0 };
   }
   const statsId = typeof message.statsId === 'string' && /^[a-f0-9]{32}$/.test(message.statsId) ? message.statsId : undefined;
+  const advertised = message.nativeCodecs;
+  const nativeCodecs = statsId && Array.isArray(advertised) ? NATIVE_VIDEO_CODECS.filter(codec => advertised.includes(codec)) : undefined;
   return { type: 'format', format: 'I420', width, height, frameRate: frameRate as 30 | 60,
     ...(source ? { source } : {}), ...(statsId ? { statsId } : {}),
+    ...(nativeCodecs ? { nativeCodecs } : {}),
     ...(statsId && message.nativeEncoder === 'h264_nvenc' ? { nativeEncoder: 'h264_nvenc' as const } : {}) };
 }
 
@@ -269,15 +273,22 @@ export function openNativeVideoTrack(connection: NativeCaptureConnection, frameR
                 format = parseFormat(message, frameRate);
                 if (deps.sourcePolicy && !format.source) throw new NativeCaptureError('unsupported-source', 'Native capture did not verify the selected monitor.');
                 if (format.source) nativeSources.set(track, format.source);
-                if (format.nativeEncoder === 'h264_nvenc' && format.statsId
+                const codecs = format.nativeCodecs ?? (format.nativeEncoder === 'h264_nvenc' ? ['h264'] as const : []);
+                if (codecs.length && format.statsId
                   && format.width >= 16 && format.width <= 3840 && format.height >= 16 && format.height <= 2160) {
-                  const { statsId, width, height } = format;
+                  const { statsId, width, height, nativeCodecs } = format;
                   const request = deps.fetch ?? globalThis.fetch.bind(globalThis);
-                  nativeEncoders.set(track, { width, height, signal: lifetime.signal,
-                    open: (bitrate, signal) => request(`http://127.0.0.1:${connection.port}/nvenc/${statsId}?bitrate=${bitrate}`, {
-                      method: 'GET', mode: 'cors', cache: 'no-store', credentials: 'omit', redirect: 'error',
-                      signal: AbortSignal.any([signal, lifetime.signal]), headers: { Authorization: `Bearer ${connection.token}` }
-                    }) });
+                  const supported: readonly NativeVideoCodec[] = Object.freeze(codecs);
+                  nativeEncoders.set(track, { width, height, signal: lifetime.signal, codecs: supported,
+                    async open(bitrate, signal, codec = 'h264') {
+                      if (!supported.includes(codec)) throw new Error('The capture does not advertise the requested native encoder.');
+                      if (!Number.isSafeInteger(bitrate) || bitrate < 100_000 || bitrate > 40_000_000) throw new Error('Invalid native encoder bitrate.');
+                      const query = `bitrate=${bitrate}` + (nativeCodecs ? `&codec=${codec}` : '');
+                      return request(`http://127.0.0.1:${connection.port}/nvenc/${statsId}?${query}`, {
+                        method: 'GET', mode: 'cors', cache: 'no-store', credentials: 'omit', redirect: 'error',
+                        signal: AbortSignal.any([signal, lifetime.signal]), headers: { Authorization: `Bearer ${connection.token}` }
+                      });
+                    } });
                 }
                 const getSettings = track.getSettings?.bind(track);
                 track.getSettings = () => ({ ...getSettings?.(), width: format!.width, height: format!.height,

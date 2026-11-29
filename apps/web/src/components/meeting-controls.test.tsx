@@ -22,6 +22,18 @@ const baseProps: MeetingControlsProps = {
 
 afterEach(() => { cleanup(); vi.useRealTimers(); });
 
+it('offers a HEVC-first native engine for Windows automatic codec selection', () => {
+  const onChange = vi.fn();
+  const { rerender } = render(<MeetingSettings {...baseProps} section="share" nativeEncodingAvailable
+    screenCodec="auto" screenEncodingEngine="native-auto" onScreenEncodingEngineChange={onChange} />);
+  fireEvent.click(screen.getByText('Advanced settings'));
+  const option = screen.getByRole('option', { name: /H.265 → AV1/ });
+  fireEvent.change(option.closest('select')!, { target: { value: 'native-hevc-first' } });
+  expect(onChange).toHaveBeenCalledWith('native-hevc-first');
+  rerender(<MeetingSettings {...baseProps} section="share" nativeEncodingAvailable screenCodec="h264" />);
+  expect(screen.queryByRole('option', { name: /H.265 → AV1/ })).toBeNull();
+});
+
 it('offers explicit Android device audio choice only when supported and locks it during capture', () => {
   const onChange = vi.fn();
   const { rerender } = render(<MeetingSettings {...baseProps} section="share" nativeCapturePlatform="android" systemAudioAvailable systemAudioEnabled onSystemAudioChange={onChange} />);

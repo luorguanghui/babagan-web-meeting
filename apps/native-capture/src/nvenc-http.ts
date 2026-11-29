@@ -1,14 +1,14 @@
 import { execFile } from 'node:child_process';
 import type { ServerResponse } from 'node:http';
-import type { NativeCaptureFormat } from '@meeting/contracts';
+import { NATIVE_VIDEO_CODECS, type NativeCaptureFormat, type NativeVideoCodec } from '@meeting/contracts';
 import { writeHttpError } from './http-stream.js';
 import { buildNvencArguments, createNvencEncoder, type NvencFrame } from './nvenc.js';
 import type { TimedFrame } from './timestamps.js';
 
 /** Opening an actual encoder also checks the installed driver and available GPU. */
-export function probeNvenc(ffmpeg: string, signal: AbortSignal): Promise<boolean> {
+export function probeNvenc(ffmpeg: string, signal: AbortSignal, codec: NativeVideoCodec = 'h264'): Promise<boolean> {
   const width = 1920, height = 1080;
-  const args = buildNvencArguments({ width, height, frameRate: 60, bitrate: 10_000_000 });
+  const args = buildNvencArguments({ codec, width, height, frameRate: 60, bitrate: 10_000_000 });
   return new Promise(resolve => {
     const child = execFile(ffmpeg, ['-abort_on', 'empty_output', ...args], {
       windowsHide: true, shell: false, timeout: 3000, killSignal: 'SIGKILL', maxBuffer: 256 * 1024, encoding: 'buffer', signal
@@ -19,8 +19,21 @@ export function probeNvenc(ffmpeg: string, signal: AbortSignal): Promise<boolean
   });
 }
 
+export async function probeNvencCodecs(ffmpeg: string, shutdown: AbortSignal, probe = probeNvenc): Promise<NativeVideoCodec[]> {
+  const signal = AbortSignal.any([shutdown, AbortSignal.timeout(6000)]);
+  const verified = new Set<NativeVideoCodec>();
+  // Probe the legacy default first. Drivers with a low session limit can
+  // otherwise reject a working encoder when multiple probes run together.
+  for (const codec of ['h264', 'av1', 'h265'] as const) {
+    if (signal.aborted) break;
+    try { if (await probe(ffmpeg, signal, codec)) verified.add(codec); }
+    catch { /* Other codecs and the raw capture remain independently available. */ }
+  }
+  return NATIVE_VIDEO_CODECS.filter(codec => verified.has(codec));
+}
+
 type Encoder = ReturnType<typeof createNvencEncoder>;
-interface Client { bitrate: number; encoder?: Encoder }
+interface Client { bitrate: number; codec: NativeVideoCodec; encoder?: Encoder }
 
 export class CaptureNvencStreams {
   format?: NativeCaptureFormat;
@@ -29,7 +42,8 @@ export class CaptureNvencStreams {
   private readonly clients = new Map<ServerResponse, Client>();
   // Include terminating processes until close, even when a viewer already reconnected.
   private readonly processes = new Set<Encoder>();
-  constructor(private readonly ffmpeg: string, private readonly createEncoder = createNvencEncoder) {}
+  constructor(private readonly ffmpeg: string, private readonly codecs: readonly NativeVideoCodec[],
+    private readonly createEncoder = createNvencEncoder) {}
 
   clearLatest() { this.latest = undefined; }
 
@@ -39,14 +53,17 @@ export class CaptureNvencStreams {
     for (const client of this.clients.values()) client.encoder?.push(frame);
   }
 
-  open(response: ServerResponse, bitrate: number) {
+  open(response: ServerResponse, bitrate: number, codec: NativeVideoCodec) {
     if (this.closed || !this.format) {
       writeHttpError(response, 404, 'capture_inactive', 'Native capture is no longer available.'); return;
+    }
+    if (!this.codecs.includes(codec)) {
+      writeHttpError(response, 503, 'encoder_unavailable', 'The requested native encoder is unavailable.'); return;
     }
     if (this.clients.size >= 4) {
       writeHttpError(response, 429, 'encoder_busy', 'All native encoder streams are in use.'); return;
     }
-    this.clients.set(response, { bitrate });
+    this.clients.set(response, { bitrate, codec });
     const disconnect = () => {
       const client = this.clients.get(response);
       this.clients.delete(response);
@@ -64,9 +81,9 @@ export class CaptureNvencStreams {
       if (client.encoder || response.destroyed || response.writableEnded) continue;
       const { width, height, frameRate } = this.format;
       try {
-        const encoder = this.createEncoder({ ffmpeg: this.ffmpeg, width, height, frameRate, bitrate: client.bitrate,
+        const encoder = this.createEncoder({ ffmpeg: this.ffmpeg, width, height, frameRate, bitrate: client.bitrate, codec: client.codec,
           onFrame: frame => this.write(response, frame),
-          onError: () => writeHttpError(response, 503, 'encoder_unavailable', 'Native H.264 encoding stopped.')
+          onError: () => writeHttpError(response, 503, 'encoder_unavailable', 'Native video encoding stopped.')
         });
         client.encoder = encoder;
         this.processes.add(encoder);
@@ -79,7 +96,7 @@ export class CaptureNvencStreams {
         // A static desktop might never generate another DXGI frame after the viewer joins.
         if (this.latest) encoder.push(this.latest);
       } catch {
-        writeHttpError(response, 503, 'encoder_unavailable', 'Unable to start native H.264 encoding.');
+        writeHttpError(response, 503, 'encoder_unavailable', 'Unable to start native video encoding.');
         client.encoder?.stop();
       }
     }
@@ -89,8 +106,17 @@ export class CaptureNvencStreams {
     if (this.closed || response.destroyed || response.writableEnded) return;
     // A stalled viewer cannot queue an unbounded GOP or delay other viewers.
     if (response.writableLength > 512 * 1024) { response.destroy(); return; }
-    if (!response.headersSent) response.writeHead(200, { 'Content-Type': 'application/octet-stream',
-      'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
+    if (!response.headersSent) {
+      if (frame.codecString) {
+        response.setHeader('X-Native-Video-Codec', frame.codecString);
+        response.setHeader('Access-Control-Expose-Headers', 'X-Native-Video-Codec');
+      } else if (this.clients.get(response)?.codec !== 'h264') {
+        writeHttpError(response, 503, 'encoder_unavailable', 'Native video encoder configuration is unavailable.'); return;
+      }
+      response.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
+    } else if (frame.codecString && frame.codecString !== response.getHeader('X-Native-Video-Codec')) {
+      response.destroy(); return;
+    }
     const header = Buffer.allocUnsafe(13);
     header.writeUInt32BE(9 + frame.data.byteLength);
     header.writeBigUInt64BE(BigInt(frame.captureUs), 4);

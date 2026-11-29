@@ -4,6 +4,7 @@ import * as nativeCapture from './native-capture.js';
 import { describe, expect, it, vi } from 'vitest';
 import { ScreenShareQualityRecorder } from './screen-share-quality.js';
 import { emptyStats } from './software-media/encoder.js';
+import { ApiRequestError } from '../api/client.js';
 
 function report(timestamp: number, frames: number, qpSum: number): RTCStatsReport {
   return new Map([
@@ -14,6 +15,20 @@ function report(timestamp: number, frames: number, qpSum: number): RTCStatsRepor
 }
 
 describe('screen sharing quality uploads', () => {
+  it('retains compatible telemetry when an older API rejects a new native codec', async () => {
+    const upload = vi.fn<(body: ScreenShareQualityReport) => Promise<void>>()
+      .mockRejectedValueOnce(new ApiRequestError('unsupported project codec', 400)).mockResolvedValue(undefined);
+    const recorder = new ScreenShareQualityRecorder('room', 'sender', Promise.resolve('a'.repeat(32)), upload);
+    recorder.sample({ at: 1000, mode: 'p2p', links: [
+      { key: {}, transport: 'p2p', project: { ...emptyStats('h265'), implementation: 'hevc_nvenc' } },
+      { key: {}, transport: 'p2p', project: emptyStats('h264') }
+    ] });
+    await recorder.finish();
+    const [first, retry] = upload.mock.calls;
+    expect(first[0].samples[0].links[0].project?.codec).toBe('h265');
+    expect(retry[0].samples[0].links[0].project).toBeUndefined();
+    expect(retry[0].samples[0].links[1].project?.codec).toBe('h264');
+  });
   it('uses each connection’s own baseline and omits raw WebRTC identifiers', async () => {
     const upload = vi.fn<(body: ScreenShareQualityReport) => Promise<void>>().mockResolvedValue(undefined);
     const recorder = new ScreenShareQualityRecorder('room', 'sender',

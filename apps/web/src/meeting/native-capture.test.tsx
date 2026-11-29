@@ -216,10 +216,16 @@ function httpStream(parts: Uint8Array[]) {
   return { response: new Response(stream), cancel };
 }
 describe('native HTTP frame channel', () => {
-  it('binds the encoder to its live capture and reuses the loopback bearer only for that capture', async () => {
+  it.each([
+    { metadataFields: { nativeEncoder: 'h264_nvenc' }, expected: ['h264'], codec: 'h264' as const, query: '' },
+    { metadataFields: { nativeEncoder: 'h264_nvenc', nativeCodecs: ['h264', 'av1'] },
+      expected: ['av1', 'h264'], codec: 'av1' as const, query: '&codec=av1' },
+    { metadataFields: { nativeCodecs: ['h265', 'future-codec', 'h265'] },
+      expected: ['h265'], codec: 'h265' as const, query: '&codec=h265' }
+  ])('binds the advertised $codec encoder to its live capture', async ({ metadataFields, expected, codec, query }) => {
     const h = nativeHarness(), statsId = 'a'.repeat(32);
     const metadata = new TextEncoder().encode(JSON.stringify({ ...JSON.parse(format), width: 16, height: 16,
-      nativeEncoder: 'h264_nvenc', statsId }));
+      ...metadataFields, statsId }));
     const bytes = new Uint8Array(4 + metadata.length + 16 + 384);
     new DataView(bytes.buffer).setUint32(0, metadata.length);
     bytes.set(metadata, 4);
@@ -231,14 +237,18 @@ describe('native HTTP frame channel', () => {
     expect(canUseNativeNvenc(track)).toBe(true);
     expect(request).toHaveBeenCalledTimes(2);
     const binding = getNativeNvencSource(track)!;
-    await binding.open(2_000_000, new AbortController().signal);
-    expect(request).toHaveBeenLastCalledWith(`http://127.0.0.1:25191/nvenc/${statsId}?bitrate=2000000`,
+    expect(binding.codecs).toEqual(expected);
+    const absentCodec = expected.includes('h265') ? 'h264' : 'h265';
+    await expect(binding.open(2_000_000, new AbortController().signal, absentCodec)).rejects.toThrow();
+    await binding.open(2_000_000, new AbortController().signal, codec);
+    expect(request).toHaveBeenLastCalledWith(`http://127.0.0.1:25191/nvenc/${statsId}?bitrate=2000000${query}`,
       expect.objectContaining({ method: 'GET', credentials: 'omit', redirect: 'error', headers: { Authorization: `Bearer ${token}` } }));
     track.stop();
     expect(binding.signal.aborted).toBe(true);
     expect(canUseNativeNvenc(track)).toBe(false);
   });
   it.each([{ statsId: 'broken', nativeEncoder: 'h264_nvenc' }, { statsId: 'a'.repeat(32), nativeEncoder: 'vp8' },
+    { statsId: 'a'.repeat(32), nativeCodecs: 'av1' }, { statsId: 'a'.repeat(32), nativeCodecs: ['av01', {}] },
     { statsId: 'a'.repeat(32) }])('ignores unadvertised or malformed NVENC capabilities %j', async fields => {
     const h = nativeHarness(), pending = openNativeVideoTrack(connection, 60, h.deps);
     h.socket.open(); h.socket.message(JSON.stringify({ ...JSON.parse(format), width: 16, height: 16, ...fields }));

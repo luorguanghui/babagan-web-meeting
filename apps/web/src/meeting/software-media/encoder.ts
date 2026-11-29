@@ -1,14 +1,15 @@
 import { FrameRateLimiter } from './frame-rate.js';
+import type { NvencImplementation, ProjectVideoCodecName } from './video-codecs.js';
 export interface ProjectStats {
-  implementation?: 'h264_nvenc';
+  implementation?: NvencImplementation;
   audioBlocked?: boolean;
   rawFps?: number; encodedFps?: number; decodedFps?: number; renderedFps?: number; encodedBps?: number; sentBps?: number;
-  codec: 'h264' | 'vp8'; width: number; height: number; rawFrames: number; encodedFrames: number;
+  codec: ProjectVideoCodecName; width: number; height: number; rawFrames: number; encodedFrames: number;
   encodedBytes: number; queueDrops: number; expiredDrops: number; encodeMs: number; filter: number;
   sentBytes: number; receivedBytes: number; decodedFrames: number; renderedFrames: number; droppedFrames: number;
   videoBps: number; wireBps: number;
 }
-export function emptyStats(codec: 'h264' | 'vp8' = 'h264'): ProjectStats {
+export function emptyStats(codec: ProjectVideoCodecName = 'h264'): ProjectStats {
   return { codec, width: 0, height: 0, rawFrames: 0, encodedFrames: 0, encodedBytes: 0, queueDrops: 0, expiredDrops: 0,
     encodeMs: 0, filter: 1, sentBytes: 0, receivedBytes: 0, decodedFrames: 0, renderedFrames: 0, droppedFrames: 0, videoBps: 0, wireBps: 0 };
 }

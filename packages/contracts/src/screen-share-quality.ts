@@ -48,7 +48,7 @@ const EncodingSchema = Type.Object({
 }, { additionalProperties: false });
 
 const ProjectQualitySchema = Type.Object({
-  codec: textEnum('h264', 'vp8'),
+  codec: textEnum('h264', 'vp8', 'h265', 'av1'),
   width: number(), height: number(), captureFps: optionalNumber(), encodedFps: optionalNumber(),
   decodedFps: optionalNumber(), renderedFps: optionalNumber(), encodeMs: number(),
   sentBps: optionalNumber(), queueDrops: number(), expiredDrops: number(), droppedFrames: number()

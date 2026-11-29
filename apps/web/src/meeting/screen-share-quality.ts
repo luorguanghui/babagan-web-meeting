@@ -62,6 +62,7 @@ export class ScreenShareQualityRecorder {
   private finished = false;
   private sending = false;
   private unavailable = false;
+  private legacyProjectCodecs = false;
   private retry?: Batch;
   private retryAt = 0;
 
@@ -111,7 +112,7 @@ export class ScreenShareQualityRecorder {
     this.retry = undefined;
     if (!retry) this.samples = [];
     if (!final) this.sending = true;
-    return this.sourceKey.then(sourceKey => this.upload(fitQualityReport({
+    return this.sourceKey.then(sourceKey => this.uploadReport(fitQualityReport({
       version: 1, sourceKey, traceId: this.traceId, role: this.role, final, ...batch,
       browser: browserVersion(navigator.userAgent),
       client: this.client && /^\d{1,5}(\.\d{1,5}){1,3}$/.test(this.client.appVersion)
@@ -129,6 +130,22 @@ export class ScreenShareQualityRecorder {
     });
   }
 
+  private async uploadReport(report: ScreenShareQualityReport): Promise<void> {
+    const modern = (link: ScreenShareQualityLink) => link.project?.codec === 'av1' || link.project?.codec === 'h265';
+    if (!report.samples.some(sample => sample.links.some(modern))) return this.upload(report);
+    if (!this.legacyProjectCodecs) {
+      try { return await this.upload(report); }
+      catch (error) {
+        if (!(error instanceof ApiRequestError) || error.status !== 400) throw error;
+      }
+    }
+    // Older APIs validate a two-codec enum. Preserve capture, playback and ICE diagnostics during staggered upgrades.
+    await this.upload({ ...report, samples: report.samples.map(sample => ({ ...sample,
+      links: sample.links.map(link => modern(link) ? { ...link, project: undefined } : link)
+    })) });
+    this.legacyProjectCodecs = true;
+  }
+
   private readLink(source: ScreenQualitySource, at: number): ScreenShareQualityLink {
     const entry = this.connections.get(source.key) ?? { link: ++this.lastLink };
     const previous = entry.snapshot;
@@ -141,7 +158,7 @@ export class ScreenShareQualityRecorder {
       rtc: readRtcQuality(this.role, snapshot, previous),
       project: project && {
         codec: project.codec, width: project.width, height: project.height,
-        captureFps: project.implementation === 'h264_nvenc' ? undefined : finite(project.rawFps), encodedFps: finite(project.encodedFps),
+        captureFps: project.implementation !== undefined ? undefined : finite(project.rawFps), encodedFps: finite(project.encodedFps),
         decodedFps: finite(project.decodedFps), renderedFps: finite(project.renderedFps),
         sentBps: finite(project.sentBps), encodeMs: project.encodeMs, queueDrops: project.queueDrops,
         expiredDrops: project.expiredDrops, droppedFrames: project.droppedFrames

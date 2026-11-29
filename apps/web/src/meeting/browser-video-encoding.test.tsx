@@ -66,7 +66,7 @@ describe('Cloudflare hardware-first codec offer', () => {
 
 describe('native capture Auto offer', () => {
   const nativeOptions = { ...options, codec: 'auto' as const, nativeCapture: true, maxBitrate: 20_000_000 };
-  it('orders hardware AV1, software AV1, H264 and VP8 while retaining repair codecs', async () => {
+  it('offers all efficient profiles before software AV1 and retains repair codecs', async () => {
     const softwareAv1 = { ...av1, sdpFmtpLine: 'level-idx=5;profile=1;tier=0' };
     const packetizationZero = { ...high, sdpFmtpLine: 'packetization-mode=0;profile-level-id=640032' };
     vi.stubGlobal('RTCRtpSender', { getCapabilities: () => ({ codecs: [vp8, main, softwareAv1, cb, baseline, av1, high, packetizationZero, rtx] }) });
@@ -80,19 +80,19 @@ describe('native capture Auto offer', () => {
       contentType: 'video/AV1;level-idx=5;profile=0;tier=0', width: 1920, height: 1080, bitrate: 20_000_000, framerate: 60
     } });
     expect(encodingInfo.mock.calls.some(([config]) => config.video!.contentType.includes('packetization-mode=0'))).toBe(false);
-    expect(setCodecPreferences).toHaveBeenCalledWith([av1, softwareAv1, high, baseline, main, cb, packetizationZero, vp8, rtx]);
+    expect(setCodecPreferences).toHaveBeenCalledWith([av1, high, baseline, main, vp8, softwareAv1, cb, packetizationZero, rtx]);
     expect(result?.hardwareAv1Profiles).toEqual(['0']);
   });
 
-  it('prefers software AV1 to hardware H264 without tagging it as hardware', async () => {
+  it('prefers hardware H264 and VP8 to software AV1', async () => {
     vi.stubGlobal('RTCRtpSender', { getCapabilities: () => ({ codecs: [vp8, baseline, high, av1, rtx] }) });
     vi.stubGlobal('navigator', { mediaCapabilities: { encodingInfo: async (config: MediaEncodingConfiguration) => ({ supported: true, powerEfficient: !config.video!.contentType.startsWith('video/AV1') }) } });
     const setCodecPreferences = vi.fn();
     expect((await applyBrowserVideoCodecPreference({ setCodecPreferences } as unknown as RTCRtpTransceiver, nativeOptions, 'hardware', {}))?.hardwareAv1Profiles).toEqual([]);
-    expect(setCodecPreferences).toHaveBeenCalledWith([av1, high, baseline, vp8, rtx]);
+    expect(setCodecPreferences).toHaveBeenCalledWith([high, baseline, vp8, av1, rtx]);
   });
 
-  it.each([true, false])('prefers even software AV1, then mutually negotiated efficient HEVC (HEVC efficient: %s)', async efficient => {
+  it.each([true, false])('prefers mutually negotiated efficient HEVC over software AV1 (HEVC efficient: %s)', async efficient => {
     const hevc = { mimeType: 'video/H265', clockRate: 90000, sdpFmtpLine: 'profile-id=1;tier-flag=0' };
     vi.stubGlobal('RTCRtpSender', { getCapabilities: () => ({ codecs: [vp8, high, hevc, av1, rtx] }) });
     vi.stubGlobal('navigator', { mediaCapabilities: { encodingInfo: async (config: MediaEncodingConfiguration) => ({
@@ -100,9 +100,9 @@ describe('native capture Auto offer', () => {
     }) } });
     const setCodecPreferences = vi.fn();
     const selection = await applyBrowserVideoCodecPreference({ setCodecPreferences } as unknown as RTCRtpTransceiver, nativeOptions, 'hardware', {}, 'p2p');
-    expect(setCodecPreferences).toHaveBeenCalledWith(efficient ? [av1, hevc, high, vp8, rtx] : [av1, high, vp8, rtx]);
+    expect(setCodecPreferences).toHaveBeenCalledWith(efficient ? [hevc, av1, high, vp8, rtx] : [av1, high, vp8, rtx]);
     const h264 = { ...high, payloadType: 96 }, h265 = { ...hevc, payloadType: 97 }, a1 = { ...av1, payloadType: 98 };
-    expect(negotiatedNativeScreenEncoding(selection!, [h264, h265, a1])).toEqual({ codec: a1 });
+    expect(negotiatedNativeScreenEncoding(selection!, [h264, h265, a1])).toEqual({ codec: efficient ? h265 : a1 });
     expect(negotiatedNativeScreenEncoding(selection!, [h264, h265])).toEqual({ codec: efficient ? h265 : h264 });
     expect(negotiatedNativeScreenEncoding(selection!, [h264])).toEqual({ codec: h264 });
   });
@@ -169,7 +169,7 @@ describe('native capture Auto offer', () => {
       const pending = applyBrowserVideoCodecPreference({ setCodecPreferences } as unknown as RTCRtpTransceiver, nativeOptions, 'hardware', {});
       await vi.advanceTimersByTimeAsync(1000);
       expect((await pending)?.hardwareAv1Profiles).toEqual(['0']);
-      expect(setCodecPreferences).toHaveBeenCalledWith([av1, lateAv1, high, vp8, rtx]);
+      expect(setCodecPreferences).toHaveBeenCalledWith([av1, high, vp8, lateAv1, rtx]);
       finish({ supported: true, powerEfficient: true }); await Promise.resolve(); await Promise.resolve();
       expect(setCodecPreferences).toHaveBeenCalledTimes(1);
     } finally { vi.useRealTimers(); }

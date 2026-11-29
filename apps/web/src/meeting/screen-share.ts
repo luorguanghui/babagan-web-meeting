@@ -11,7 +11,7 @@ import { isNativeCaptureTrack } from './native-capture.js';
 import { abortableCapture, captureAborted, stopCaptureStream } from './capture-abort.js';
 import { isAndroidPlaybackAudioTrack } from '../client/android-capture.js';
 
-export type ScreenEncodingEngine = 'native-auto' | 'browser' | 'project';
+export type ScreenEncodingEngine = 'native-auto' | 'native-hevc-first' | 'browser' | 'project';
 
 export interface ScreenShareQualityPreset {
   width: number;

@@ -19,13 +19,13 @@ function tag(payload: Buffer) {
   bytes.writeUInt32BE(payload.length + 11, bytes.length - 4);
   return bytes;
 }
-function setup() {
+function setup(codec: 'av1' | 'h264' | 'h265' = 'h264') {
   const child = Object.assign(new EventEmitter(), {
     stdin: new Writable({ write(_data, _encoding, cb) { cb(); } }), stdout: new PassThrough(), stderr: new PassThrough(),
     kill: vi.fn(() => { queueMicrotask(() => child.emit('close', null)); return true; })
   });
   const onFrame = vi.fn(), onError = vi.fn();
-  const encoder = createNvencEncoder({ ...settings, width: 4, height: 4, ffmpeg: 'test',
+  const encoder = createNvencEncoder({ ...settings, codec, width: 4, height: 4, ffmpeg: 'test',
     spawnProcess: (() => child) as unknown as CaptureSpawner, onFrame, onError });
   const push = (index: number) => encoder.push({ frame: Buffer.alloc(24, index), captureUs: 40_000 + index * 17_000, index });
   return { child, encoder, push, onFrame, onError };
@@ -104,6 +104,50 @@ describe('NVENC access units', () => {
     await encoder.done;
     expect(onError).toHaveBeenCalledTimes(1);
   });
+  it('restores the sequence header after the AV1 temporal delimiter on subsequent keyframes', async () => {
+    const { child, encoder, push, onFrame, onError } = setup('av1');
+    const emit = (hex: string) => child.stdout.write(tag(Buffer.from(hex, 'hex')));
+    const sequence = '0a0e0000004aabbfc370086640808041';
+    push(4); push(6); push(9);
+    child.stdout.write(flvHeader);
+    emit('906176303181090c00' + sequence);
+    emit('d4617630310000');
+    emit('91617630311200' + sequence + '32021000');
+    emit('a161763031120032023000');
+    emit('9161763031120032021000');
+    expect(onError).not.toHaveBeenCalled();
+    const pictures = onFrame.mock.calls.map(([f]) => f);
+    expect(pictures.map(f => [f.index, f.keyframe, f.codecString])).toEqual([
+      [4, true, 'av01.0.09M.08'], [6, false, 'av01.0.09M.08'], [9, true, 'av01.0.09M.08']
+    ]);
+    expect(pictures[2].data.toString('hex')).toBe(pictures[0].data.toString('hex'));
+    encoder.stop(); await encoder.done;
+  });
+  it('converts HEVC configuration arrays and in-band NAL units to Annex B with RFC 6381 profile', async () => {
+    const { child, encoder, push, onFrame, onError } = setup('h265');
+    const config = '0101600000009000000000007bf000fcfdf8f800000f03' + '200001000340010c210001000342010122000100034401c0';
+    push(3); push(8);
+    const records = ['9068766331' + config, '9368766331000000032601af', 'a368766331000000030201cf'];
+    for (const byte of Buffer.concat([flvHeader, ...records.map(hex => tag(Buffer.from(hex, 'hex')))])) child.stdout.write(Buffer.from([byte]));
+    expect(onError).not.toHaveBeenCalled();
+    const frames = onFrame.mock.calls.map(([f]) => f);
+    expect(frames.map(f => [f.index, f.keyframe, f.codecString])).toEqual([[3, true, 'hev1.1.6.L123.90'], [8, false, 'hev1.1.6.L123.90']]);
+    expect(frames[0].data.toString('hex')).toBe('0000000140010c00000001420101000000014401c0000000012601af');
+    expect(frames[1].data.toString('hex')).toBe('000000010201cf');
+    encoder.stop(); await encoder.done;
+  });
+  it.each([
+    ['h265', '90687663310101600000009000000000007bf000fcfdf8f800000f03200001ffff'],
+    ['av1', '906176303181090c000a8080808080808080'],
+    ['av1', '906876633181090c00']
+  ] as const)('closes a malformed %s configuration without consuming a timestamp', async (codec, hex) => {
+    const { child, encoder, push, onError, onFrame } = setup(codec);
+    push(0);
+    child.stdout.write(Buffer.concat([flvHeader, tag(Buffer.from(hex, 'hex'))]));
+    await encoder.done;
+    expect(onError).toHaveBeenCalledTimes(1);
+    expect(onFrame).not.toHaveBeenCalled();
+  });
   it('rejects invalid geometry or bitrate before launch', () => {
     for (const invalid of [{ width: 1919 }, { height: -2 }, { bitrate: 99_999 }, { bitrate: 40_000_001 }]) {
       expect(() => buildNvencArguments({ ...settings, ...invalid })).toThrow();
@@ -112,10 +156,10 @@ describe('NVENC access units', () => {
 });
 
 const hardwareFfmpeg = process.env.BABAGAN_NVENC_TEST_FFMPEG;
-it.skipIf(!hardwareFfmpeg)('decodes live 1080p60 NVENC output and starts an independent decoder at the second IDR', async () => {
+it.skipIf(!hardwareFfmpeg).each(['h264', 'av1', 'h265'] as const)('decodes live 1080p60 %s NVENC output from the first and second keyframes', async codec => {
   const frames: NvencFrame[] = [];
   const now = () => new Promise(resolve => setTimeout(resolve, 2));
-  const encoder = createNvencEncoder({ ...settings, ffmpeg: hardwareFfmpeg!,
+  const encoder = createNvencEncoder({ ...settings, codec, ffmpeg: hardwareFfmpeg!,
     onFrame: frame => frames.push(frame), onError: (_code, message) => { error = new Error(message); } });
   let error: Error | undefined;
   const source = Buffer.alloc(1920 * 1080 * 3 / 2, 128);
@@ -140,13 +184,18 @@ it.skipIf(!hardwareFfmpeg)('decodes live 1080p60 NVENC output and starts an inde
   } finally { encoder.stop(); await encoder.done; }
   expect(frames.map(f => f.index)).toEqual(Array.from({ length: 65 }, (_, i) => i));
   expect(frames.filter(f => f.keyframe).map(f => f.index)).toEqual([0, 30, 60]);
+  let firstDecode: string[] = [];
   for (const start of [0, 30]) {
-    const checksum = execFileSync(hardwareFfmpeg!, ['-hide_banner', '-v', 'error', '-xerror', '-f', 'h264', '-i', 'pipe:0',
+    const demuxer = { h264: 'h264', h265: 'hevc', av1: 'obu' }[codec];
+    const checksum = execFileSync(hardwareFfmpeg!, ['-hide_banner', '-v', 'error', '-xerror', '-f', demuxer, '-i', 'pipe:0',
       '-fps_mode', 'passthrough', '-f', 'framemd5', 'pipe:1'], {
       input: Buffer.concat(frames.slice(start).map(f => f.data)), windowsHide: true, timeout: 10_000
     }).toString();
     expect(checksum).toMatch(/^#dimensions 0: 1920x1080/m);
-    expect(checksum.match(/^\d+,/gm)).toHaveLength(65 - start);
-    expect(new Set(checksum.split(/\r?\n/).filter(s => /^\d+,/.test(s)).map(s => s.split(',').at(-1))).size).toBe(65 - start);
+    const hashes = checksum.split(/\r?\n/).filter(s => /^\d+,/.test(s)).map(s => s.split(',').at(-1)!.trim());
+    expect(hashes).toHaveLength(65 - start);
+    expect(new Set(hashes).size).toBe(65 - start);
+    if (start === 0) firstDecode = hashes;
+    else expect(hashes).toEqual(firstDecode.slice(start));
   }
 }, 30_000);

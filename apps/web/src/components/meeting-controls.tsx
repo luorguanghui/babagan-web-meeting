@@ -342,6 +342,7 @@ export function MeetingSettings(props: MeetingSettingsProps) {
         </select></label>
         <label>{t('controls.encodingEngine')}<select aria-label={t('controls.encodingEngine')} value={singleUpload ? 'browser' : props.screenEncodingEngine ?? 'browser'} disabled={singleUpload || props.screenShareActive || props.screenShareBusy} onChange={event => props.onScreenEncodingEngineChange?.(event.target.value as ScreenEncodingEngine)}>
           {props.nativeEncodingAvailable && <option value="native-auto">{t('controls.nativeAutoEncoding')}</option>}
+          {props.nativeEncodingAvailable && props.screenCodec === 'auto' && <option value="native-hevc-first">{t('controls.nativeHevcEncoding')}</option>}
           <option value="browser">{t('controls.browserEncoding')}</option><option value="project">{t('controls.projectEncoding')}</option>
         </select></label>
         {props.screenSourceTransport !== 'cloudflare-moq' && (singleUpload || (props.screenEncodingEngine ?? 'browser') === 'browser') && (props.screenCodec ?? 'h264') === 'h264' && <label>{t('controls.browserEncodingPreference')}<select aria-label={t('controls.browserEncodingPreference')} value={props.browserEncodingPreference ?? 'hardware'} disabled={props.screenShareActive || props.screenShareBusy} onChange={event => props.onBrowserEncodingPreferenceChange?.(event.target.value as 'hardware' | 'compatible')}>

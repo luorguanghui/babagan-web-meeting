@@ -1,16 +1,28 @@
 <!doctype html><meta charset="utf-8"><title>Native NVENC P2P diagnostic</title>
 <video autoplay playsinline muted width="960" height="540"></video>
 <script type="module">
-import { openNativeVideoTrack, canUseNativeNvenc, getNativePacingStats } from '/apps/web/src/meeting/native-capture.ts';
+import { openNativeVideoTrack, getNativeNvencSource, getNativePacingStats } from '/apps/web/src/meeting/native-capture.ts';
 import { createP2pShareController } from '/apps/web/src/meeting/p2p-share-controller.ts';
 import { P2pViewerController } from '/apps/web/src/meeting/p2p-viewer-controller.ts';
 import { FrameAssembler, MEDIA_LABEL, parseFragment } from '/apps/web/src/meeting/software-media/protocol.ts';
+import { PlaybackClock } from '/apps/web/src/meeting/software-media/playback-clock.ts';
 
-const { role, session } = Object.fromEntries(new URLSearchParams(location.search));
+const { role, session, sound, denyAv1 } = Object.fromEntries(new URLSearchParams(location.search));
+const withAudio = sound === '1';
 const bus = new BroadcastChannel('nvenc-p2p-' + session);
 const video = document.querySelector('video');
 const errors = [], offers = [], channels = [];
+const decoderSupport = {}, physicalDecoderSupport = {};
 const drawAges = [];
+const decodedAt = new WeakMap(), holdTimes = [];
+let audioContext, oscillator, toneTrack, meter, audioPackets = 0, alreadyDrawn = false, sameTaskDraws = 0;
+const timeline = {};
+const observe = (name, timestampUs, extra = {}) => {
+  const arrivalMs = performance.timeOrigin + performance.now();
+  const observation = { timestampUs, arrivalMs, ageMs: arrivalMs - timestampUs / 1000, ...extra };
+  const lane = timeline[name] ??= { count: 0, first: observation };
+  lane.count++; lane.last = observation;
+};
 const seconds = [];
 let measurementStart, inspector, generation;
 function count(field, increment = 1) {
@@ -30,18 +42,79 @@ const peer = (iceServers, iceTransportPolicy) => {
       if (!(data instanceof ArrayBuffer)) return;
       const id = parseFragment(data).generation;
       if (generation !== id) { generation = id; inspector = new FrameAssembler(id); }
-      if (inspector.push(data, performance.now())?.kind === 'video') count('received');
+      const frame = inspector.push(data, performance.now());
+      if (frame && withAudio) observe(frame.kind + 'Received', frame.timestampUs);
+      if (frame?.kind === 'video') count('received');
+      if (frame?.kind === 'audio') audioPackets++;
     });
   });
   return pc;
 };
 
 if (role === 'viewer') {
+  for (const [name, codec] of Object.entries({ av1: 'av01.0.09M.08', h265: 'hev1.1.6.L123.90', h264: 'avc1.42c02a' })) {
+    physicalDecoderSupport[name] = (await VideoDecoder.isConfigSupported({ codec, codedWidth: 1920, codedHeight: 1080 })).supported;
+    decoderSupport[name] = physicalDecoderSupport[name] && !(denyAv1 === '1' && name === 'av1');
+  }
+  if (denyAv1 === '1') {
+    const probe = VideoDecoder.isConfigSupported.bind(VideoDecoder);
+    VideoDecoder.isConfigSupported = async config => {
+      const result = await probe(config);
+      return config.codec.startsWith('av01.') ? { ...result, supported: false } : result;
+    };
+  }
+  if (withAudio) {
+    // Observe the unmodified decoded output, scheduled PCM, and the clock chosen by the production receiver.
+    let decoding;
+    for (const [key, lane] of [['VideoDecoder', 'video'], ['AudioDecoder', 'audio']]) {
+      const Decoder = globalThis[key];
+      globalThis[key] = class extends Decoder {
+        constructor(init) {
+          super({ ...init, output: frame => {
+            if (lane === 'video') { decodedAt.set(frame, performance.now()); observe('videoDecoded', frame.timestamp); }
+            else {
+              const pcm = new Float32Array(frame.numberOfFrames * frame.numberOfChannels);
+              frame.copyTo(pcm, { planeIndex: 0, format: 'f32' });
+              observe('audioDecoded', frame.timestamp, { peak: pcm.reduce((peak, v) => Math.max(peak, Math.abs(v)), 0) });
+            }
+            decoding = lane;
+            try { init.output(frame); } finally { decoding = undefined; }
+          } });
+        }
+      };
+    }
+    const due = PlaybackClock.prototype.dueAt;
+    PlaybackClock.prototype.dueAt = function(ts) {
+      const deadline = due.call(this, ts);
+      if (decoding) observe(decoding + 'Due', ts, { leadMs: deadline - performance.now() });
+      return deadline;
+    };
+    const Worklet = AudioWorkletNode;
+    globalThis.AudioWorkletNode = class extends Worklet {
+      constructor(context, name, options) {
+        super(context, name, options);
+        if (name === 'project-share-playback') {
+          const post = this.port.postMessage.bind(this.port);
+          this.port.postMessage = (message, ...rest) => {
+            if (message.samples) observe('audioScheduled', timeline.audioDecoded.last.timestampUs,
+              { leadMs: message.startFrame / 48 - context.currentTime * 1000 });
+            return post(message, ...rest);
+          };
+        }
+      }
+    };
+  }
   // Observe the production renderer after its real draw. VideoDecoder retains the sender's capture timestamp.
   const draw = CanvasRenderingContext2D.prototype.drawImage;
   CanvasRenderingContext2D.prototype.drawImage = function(image, ...args) {
     const result = Reflect.apply(draw, this, [image, ...args]);
-    if (image instanceof VideoFrame) drawAges.push(performance.timeOrigin + performance.now() - image.timestamp / 1000);
+    if (image instanceof VideoFrame) {
+      const now = performance.now();
+      drawAges.push(performance.timeOrigin + now - image.timestamp / 1000);
+      if (decodedAt.has(image)) holdTimes.push(now - decodedAt.get(image));
+      if (alreadyDrawn) sameTaskDraws++;
+      else { alreadyDrawn = true; queueMicrotask(() => { alreadyDrawn = false; }); }
+    }
     return result;
   };
   viewer = new P2pViewerController({ sendAnswer: send('answer'), sendIce: send('ice'), sendMediaReady: send('mediaReady'),
@@ -51,6 +124,12 @@ if (role === 'viewer') {
   viewer.subscribe(() => {
     const stream = viewer.getStream();
     if (stream && video.srcObject !== stream) { video.srcObject = stream; void video.play().catch(report); }
+    if (withAudio && stream?.getAudioTracks().length && !meter) {
+      audioContext = new AudioContext({ sampleRate: 48000 }); meter = audioContext.createAnalyser();
+      const silent = audioContext.createGain(); silent.gain.value = 0;
+      audioContext.createMediaStreamSource(stream).connect(meter).connect(silent).connect(audioContext.destination);
+      void audioContext.resume().catch(report);
+    }
   });
   const presented = (_time, metadata) => {
     count('presented', metadata.presentedFrames - presentedFrames);
@@ -82,7 +161,15 @@ bus.onmessage = async ({ data: { type, value, generation } }) => {
 
 window.start = async ({ port, token, bitrate }) => {
   track = await openNativeVideoTrack({ port, token }, 60, { sourcePolicy: 'single-active-monitor' });
-  await share.start(new MediaStream([track]), { nativeCapture: true, encodingEngine: 'native-auto',
+  const stream = new MediaStream([track]);
+  if (withAudio) {
+    audioContext = new AudioContext({ sampleRate: 48000 });
+    const destination = audioContext.createMediaStreamDestination(), gain = audioContext.createGain();
+    oscillator = audioContext.createOscillator(); oscillator.frequency.value = 440; gain.gain.value = 0.15;
+    oscillator.connect(gain).connect(destination); oscillator.start(); await audioContext.resume();
+    toneTrack = destination.stream.getAudioTracks()[0]; stream.addTrack(toneTrack);
+  }
+  await share.start(stream, { nativeCapture: true, encodingEngine: 'native-auto',
     codec: 'auto', frameRate: 60, maxBitrate: bitrate, degradationPreference: 'maintain-framerate' }, [{ identity: 'viewer', nickname: 'Viewer' }]);
 };
 window.measure = () => { measurementStart = performance.now(); };
@@ -97,10 +184,20 @@ window.snapshot = async () => {
     dataChannels: stats.filter(s => s.type === 'data-channel').map(({ label, state, messagesSent, messagesReceived }) =>
       ({ label, state, messagesSent, messagesReceived })),
     videoRtp: stats.some(s => (s.type === 'outbound-rtp' || s.type === 'inbound-rtp') && s.kind === 'video') };
+  let audioRms;
+  if (meter) {
+    const pcm = new Float32Array(meter.fftSize); meter.getFloatTimeDomainData(pcm);
+    audioRms = Math.sqrt(pcm.reduce((sum, v) => sum + v * v, 0) / pcm.length);
+  }
   return { time: performance.timeOrigin + performance.now(), state: share?.getViewerStates().get('viewer') ?? viewer?.getState(),
     project: share?.getEncodingDiagnostics().get('viewer')?.project ?? viewer?.getProjectStats(),
-    nvencAdvertised: track ? canUseNativeNvenc(track) : undefined, capture: track ? getNativePacingStats(track) : undefined,
-    channels, offers, transport, errors, presentedFrames, drawAges: drawAges.splice(0), videoWidth: video.videoWidth, videoHeight: video.videoHeight };
+    advertisedCodecs: track ? getNativeNvencSource(track)?.codecs : undefined, decoderSupport, physicalDecoderSupport,
+    capture: track ? getNativePacingStats(track) : undefined,
+    channels, offers, transport, errors, presentedFrames, sameTaskDraws,
+    elementDropped: video.getVideoPlaybackQuality().droppedVideoFrames, drawAges: drawAges.splice(0),
+    audioPackets, audioRms, timeline, holdTimes: holdTimes.splice(0), videoWidth: video.videoWidth, videoHeight: video.videoHeight };
 };
-window.shutdown = async () => { await share?.stop(); viewer?.close(); track?.stop(); bus.close(); };
+window.shutdown = async () => {
+  await share?.stop(); viewer?.close(); track?.stop(); oscillator?.stop(); toneTrack?.stop(); await audioContext?.close(); bus.close();
+};
 </script>

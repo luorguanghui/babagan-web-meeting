@@ -1,5 +1,7 @@
 import { getNativeNvencSource, type NativeNvencSource } from '../native-capture.js';
-import { emptyStats, type VideoPacket } from './encoder.js';
+import type { NativeVideoCodec } from '@meeting/contracts';
+import { emptyStats, type ProjectStats, type VideoPacket } from './encoder.js';
+import { decoderCodecName, nvencProtocols } from './video-codecs.js';
 
 const maxFrameBytes = 2 * 1024 * 1024; // Project media fragmenter limit.
 const restartStream = Symbol('restart NVENC stream');
@@ -9,18 +11,52 @@ function checkBitrate(bitrate: number): number {
   return bitrate;
 }
 
-function keyframeCodec(data: Uint8Array): string {
-  let codec: string | undefined, hasPps = false, hasIdr = false;
+function annexBConfig(data: Uint8Array, codec: 'h264' | 'h265', key: boolean, declared: string): string {
+  const hevc = codec === 'h265';
+  let first = true, sps = '', pps = false, irap = false, vps = false;
   for (let i = data.indexOf(1, 2); i !== -1; i = data.indexOf(1, i + 1)) {
-    if (data[i - 1] !== 0 || data[i - 2] !== 0) continue;
-    const type = data[i + 1] & 31;
-    if (type === 7 && i + 4 < data.length) {
-      codec = 'avc1.' + [...data.subarray(i + 2, i + 5)].map(b => b.toString(16).padStart(2, '0')).join('');
-    } else if (type === 8) hasPps = true;
-    else if (type === 5) hasIdr = true;
-    if (codec && hasPps && hasIdr) return codec;
+    if (data[i - 1] || data[i - 2]) continue;
+    if (first && !(i === 2 || i === 3 && data[0] === 0)) break;
+    first = false;
+    const nal = data[i + 1], type = hevc ? (nal >> 1) & 63 : nal & 31;
+    if (nal === undefined || nal >= 128 || (hevc ? !(data[i + 2] & 7) : !type)) break;
+    if (!key) return declared;
+    if (hevc) {
+      if (type === 32) vps = true;
+      if (type === 33) sps = declared;
+      if (type === 34) pps = true;
+      if (type >= 16 && type <= 21) irap = true;
+    } else {
+      if (type === 7 && i + 4 < data.length) {
+        sps = 'avc1.' + [...data.subarray(i + 2, i + 5)].map(b => b.toString(16).padStart(2, '0')).join('');
+      }
+      if (type === 8) pps = true;
+      if (type === 5) irap = true;
+    }
+    if (sps && pps && irap && (!hevc || vps)) return sps;
   }
-  throw new Error('NVENC keyframe is missing SPS, PPS or IDR');
+  throw new Error('Invalid native NVENC Annex B packet or missing keyframe configuration');
+}
+
+function checkAv1Unit(data: Uint8Array, keyframe: boolean): void {
+  let sequence = false, frame = false, pos = 0;
+  while (pos < data.length) {
+    const header = data[pos++], type = (header >> 3) & 15;
+    if ((header & 0x83) !== 2) throw new Error('Invalid AV1 OBU header');
+    if (header & 4) pos++; // Extension header.
+    let size = 0;
+    for (let shift = 0; ; shift += 7) {
+      if (pos >= data.length || shift >= 56) throw new Error('Invalid AV1 OBU size');
+      const byte = data[pos++];
+      size += (byte & 127) * 2 ** shift;
+      if (!(byte & 128)) break;
+    }
+    if (size > data.length - pos) throw new Error('Truncated AV1 OBU');
+    if (type === 1 && size) sequence = true;
+    if ((type === 3 || type === 6) && size) frame = true;
+    pos += size;
+  }
+  if (!frame || keyframe && !sequence) throw new Error('Missing AV1 frame or sequence header');
 }
 
 /** Fetch chunks need not end on packet, NAL, or even length-prefix boundaries. */
@@ -48,7 +84,8 @@ class PacketReader {
 }
 
 export class NativeNvencEncoder {
-  readonly stats = emptyStats('h264');
+  readonly stats: ProjectStats;
+  private readonly format: NativeVideoCodec;
   private bitrate: number;
   private revision = 0;
   private codec = '';
@@ -59,14 +96,16 @@ export class NativeNvencEncoder {
   private keyTimer?: ReturnType<typeof setTimeout>;
   private running?: Promise<void>;
 
-  constructor(options: { bitrate: number }, private readonly onPacket: (packet: VideoPacket) => void,
+  constructor(options: { bitrate: number; codec?: NativeVideoCodec }, private readonly onPacket: (packet: VideoPacket) => void,
     private readonly onError: (message: string) => void) {
     this.bitrate = checkBitrate(options.bitrate);
+    this.format = options.codec ?? 'h264';
+    this.stats = { ...emptyStats(this.format), implementation: nvencProtocols[this.format] };
   }
 
   async start(track: MediaStreamTrack): Promise<void> {
     const source = getNativeNvencSource(track);
-    if (!source || this.closed || this.running) throw new Error('Native NVENC capture is unavailable');
+    if (!source?.codecs.includes(this.format) || this.closed || this.running) throw new Error('Native NVENC capture is unavailable');
     const ready = Promise.withResolvers<void>();
     let started = false;
     const stop = () => { void this.close(); };
@@ -91,19 +130,21 @@ export class NativeNvencEncoder {
       const cancel = () => { void reader?.cancel().catch(() => undefined); };
       controller.signal.addEventListener('abort', cancel, { once: true });
       try {
-        let response = await source.open(this.bitrate, controller.signal);
+        let response = await source.open(this.bitrate, controller.signal, this.format);
         // At the four-viewer limit the previous GET's disconnect can reach the helper after its replacement.
         for (let retry = 0; response.status === 429 && retry < 3; retry++) {
           await response.body?.cancel().catch(() => undefined);
           await new Promise(resolve => setTimeout(resolve, 100));
           controller.signal.throwIfAborted();
-          response = await source.open(this.bitrate, controller.signal);
+          response = await source.open(this.bitrate, controller.signal, this.format);
         }
         if (!response.ok || !response.body || controller.signal.aborted) {
           await response.body?.cancel().catch(() => undefined);
           throw new Error(`Native NVENC request failed (HTTP ${response.status})`);
         }
         reader = response.body.getReader();
+        const declared = response.headers.get('X-Native-Video-Codec') ?? '';
+        if (this.format !== 'h264' && decoderCodecName(declared) !== this.format) throw new Error('Invalid NVENC decoder configuration header');
         const packets = new PacketReader(reader);
         let configured = false;
         let lastCaptureUs = 0;
@@ -119,13 +160,11 @@ export class NativeNvencEncoder {
           lastCaptureUs = captureUs;
           const data = await packets.exact(size - 9);
           controller.signal.throwIfAborted();
-          const nal = data[2] === 1 ? 3 : 4;
-          if (data[0] !== 0 || data[1] !== 0 || (nal === 4 && (data[2] !== 0 || data[3] !== 1))
-            || data.length <= nal || data[nal] >= 128 || !(data[nal] & 31)) {
-            throw new Error('Invalid native NVENC Annex B packet');
-          }
           const keyframe = flag === 1;
           if (!configured && !keyframe) throw new Error('NVENC must start with a keyframe');
+          let codec = declared;
+          if (this.format === 'av1') checkAv1Unit(data, keyframe);
+          else codec = annexBConfig(data, this.format, keyframe, declared);
           // A new encoder is seeded with the current desktop, even if its last pixel change was minutes ago.
           // Present that snapshot on the live audio clock. Subsequent captures retain their original spacing.
           let timestampUs = captureUs;
@@ -135,7 +174,6 @@ export class NativeNvencEncoder {
           }
           timestampUs = Math.max(this.lastTimestamp + 1, timestampUs);
           if (keyframe) {
-            const codec = keyframeCodec(data);
             if (codec !== this.codec) { this.codec = codec; this.revision++; }
             this.waitingKey = false;
             this.clearKeyTimer();

@@ -337,8 +337,32 @@ afterEach(() => {
 });
 
 describe('p2p share controller', () => {
+  it.each(['native-auto', 'native-hevc-first'] as const)('exhausts per-viewer hardware candidates before browser RTP in %s mode', async engine => {
+    const expected = engine === 'native-auto' ? ['av1', 'h265', 'h264'] : ['h265', 'av1', 'h264'];
+    const source = vi.spyOn(nativeCapture, 'getNativeNvencSource').mockReturnValue({
+      width: 1920, height: 1080, codecs: ['h264', 'h265', 'av1'], signal: new AbortController().signal, open: vi.fn()
+    });
+    const tries: string[] = [];
+    let fail!: (message: string) => void;
+    const { controller } = makeHarness({ createProjectSender: settings => {
+      tries.push(settings.nativeCodec!);
+      fail = settings.onError;
+      return { setBudget() {}, getStats: () => emptyStats(), async close() {} };
+    } });
+    try {
+      await controller.start(makeStream(), { ...shareOptions, codec: 'auto', encodingEngine: engine, nativeCapture: true }, viewers.slice(0, 1));
+      for (const codec of expected) {
+        expect(tries.at(-1)).toBe(codec);
+        fail('Decoder cannot use ' + codec);
+        await vi.advanceTimersByTimeAsync(0);
+      }
+      expect(tries).toEqual(expected);
+      expect(FakeRTCPeerConnection.instances.at(-1)?.transceivers).toHaveLength(1);
+    } finally { source.mockRestore(); await controller.stop(); }
+  });
   it('uses NVENC only on capable native shares and renegotiates one incompatible viewer using RTP', async () => {
-    const capable = vi.spyOn(nativeCapture, 'canUseNativeNvenc').mockReturnValue(true);
+    const capable = vi.spyOn(nativeCapture, 'getNativeNvencSource').mockReturnValue({
+      width: 1920, height: 1080, codecs: ['h264'], signal: new AbortController().signal, open: vi.fn() });
     const callbacks: Array<(message: string) => void> = [];
     const createProjectSender: NonNullable<P2pShareControllerDependencies['createProjectSender']> = settings => {
       expect(settings.nativeNvenc).toBe(true);
@@ -362,7 +386,7 @@ describe('p2p share controller', () => {
       expect(callbacks).toHaveLength(2);
       expect(FakeRTCPeerConnection.instances[3].transceivers).toHaveLength(1);
       await controller.stop();
-      capable.mockReturnValue(false);
+      capable.mockReturnValue(undefined);
       await controller.start(stream, options, viewers.slice(0, 1));
       expect(FakeRTCPeerConnection.instances[4].transceivers).toHaveLength(1);
     } finally {
@@ -818,14 +842,14 @@ describe('p2p share controller', () => {
     } });
     await controller.start(makeStream(), { ...shareOptions, nativeCapture: true, codec: 'auto', frameRate: 60 }, [viewers[0]]);
     const pc = FakeRTCPeerConnection.instances[0];
-    expect(pc.transceivers[0].setCodecPreferences).toHaveBeenCalledWith([av1, high, vp8]);
+    expect(pc.transceivers[0].setCodecPreferences).toHaveBeenCalledWith(hardwareAv1 ? [av1, high, vp8] : [high, av1, vp8]);
     await controller.handleAnswer(viewers[0].identity, 'answer');
     expect(pc.transceivers[0].sender.getParameters().encodings[0]).toMatchObject({
-      codec: answerCodecs.at(-1), maxBitrate: 8_000_000, maxFramerate: 60
+      codec: !hardwareAv1 ? answerCodecs.find(c => c.mimeType === 'video/H264') : answerCodecs.at(-1), maxBitrate: 8_000_000, maxFramerate: 60
     });
     expect((pc.transceivers[0].sender.getParameters().encodings[0] as RTCRtpEncodingParameters & { scalabilityMode?: string }).scalabilityMode).toBe(negotiatedCodec === 'AV1' && hardwareAv1 ? 'L1T1' : undefined);
     await controller.retryAll([viewers[0]]);
-    expect(FakeRTCPeerConnection.instances[1].transceivers[0].setCodecPreferences).toHaveBeenCalledWith([av1, high, vp8]);
+    expect(FakeRTCPeerConnection.instances[1].transceivers[0].setCodecPreferences).toHaveBeenCalledWith(hardwareAv1 ? [av1, high, vp8] : [high, av1, vp8]);
     await controller.stop();
   });
 

@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { getNativeNvencSource } from '../native-capture.js';
 import type { VideoPacket } from './encoder.js';
 import { NativeNvencEncoder } from './native-nvenc.js';
+import type { NativeVideoCodec } from '@meeting/contracts';
 
 vi.mock('../native-capture.js', () => ({ getNativeNvencSource: vi.fn() }));
 beforeEach(() => {
@@ -19,19 +20,20 @@ function packet(timestamp: number, flag = 1, bytes = key) {
   view.setUint32(0, result.length - 4); view.setBigUint64(4, BigInt(timestamp)); view.setUint8(12, flag);
   result.set(bytes, 13); return result;
 }
-function http() {
+function http(codecString?: string) {
   let controller!: ReadableStreamDefaultController<Uint8Array>;
   const cancel = vi.fn();
-  const response = new Response(new ReadableStream<Uint8Array>({ start(c) { controller = c; }, cancel }));
+  const response = new Response(new ReadableStream<Uint8Array>({ start(c) { controller = c; }, cancel }),
+    { headers: codecString ? { 'X-Native-Video-Codec': codecString } : undefined });
   return { response, push: (value: Uint8Array) => controller.enqueue(value), cancel };
 }
-function setup() {
-  const first = http(), second = http(), lifetime = new AbortController();
-  const open = vi.fn<(bitrate: number, signal: AbortSignal) => Promise<Response>>()
+function setup(codec: NativeVideoCodec = 'h264', codecString?: string) {
+  const first = http(codecString), second = http(codecString), lifetime = new AbortController();
+  const open = vi.fn<(bitrate: number, signal: AbortSignal, codec?: NativeVideoCodec) => Promise<Response>>()
     .mockResolvedValueOnce(first.response).mockResolvedValueOnce(second.response);
-  vi.mocked(getNativeNvencSource).mockReturnValue({ width: 1920, height: 1080, signal: lifetime.signal, open });
+  vi.mocked(getNativeNvencSource).mockReturnValue({ width: 1920, height: 1080, signal: lifetime.signal, codecs: [codec], open });
   const output = vi.fn<(p: VideoPacket) => void>(), error = vi.fn();
-  const encoder = new NativeNvencEncoder({ bitrate: 4_000_000 }, output, error);
+  const encoder = new NativeNvencEncoder({ bitrate: 4_000_000, codec }, output, error);
   const start = encoder.start({} as MediaStreamTrack);
   return { first, second, lifetime, open, output, error, encoder, start };
 }
@@ -50,6 +52,35 @@ it('parses split length fields and coalesced packets on the capture/audio epoch 
   expect(h.encoder.stats).toMatchObject({ encodedFrames: 2, encodedBytes: key.length + delta.length });
   await h.encoder.close();
   expect(h.first.cancel).toHaveBeenCalledOnce(); expect(h.error).not.toHaveBeenCalled();
+});
+
+const hevcKey = [32, 33, 34, 19].flatMap(type => [0, 0, 0, 1, type * 2, 1, 0x80]);
+const av1Key = [0x12, 0, 0x0a, 2, 0, 0x40, 0x32, 1, 0x10];
+it.each([
+  ['av1', 'av01.0.09M.08', av1Key, [0x32, 1, 0x31], 'av1_nvenc'],
+  ['h265', 'hev1.1.6.L123.90', hevcKey, [0, 0, 1, 0x00, 1, 0xab], 'hevc_nvenc']
+] as const)('opens %s and preserves muxer codec configuration, elementary stream and timestamps', async (codec, declared, idr, inter, implementation) => {
+  const h = setup(codec, declared);
+  h.first.push(packet(epoch, 1, [...idr])); h.first.push(packet(epoch + 16667, 0, [...inter]));
+  await h.start;
+  await vi.waitFor(() => expect(h.output).toHaveBeenCalledTimes(2));
+  expect(h.open.mock.calls[0][2]).toBe(codec);
+  expect(h.encoder.stats).toMatchObject({ codec, implementation, encodedFrames: 2 });
+  const [key, delta] = h.output.mock.calls.map(([p]) => p);
+  expect(key).toMatchObject({ keyframe: true, codec: declared, timestampUs: epoch });
+  expect([...new Uint8Array(key.data)]).toEqual(idr);
+  expect(delta).toMatchObject({ keyframe: false, codec: declared, timestampUs: epoch + 16667 });
+  await h.encoder.close();
+});
+
+it.each([
+  ['h265', undefined, hevcKey], ['av1', 'hev1.1.6.L123.90', av1Key], ['h265', 'hev1.1.6.L123.90', key],
+  ['av1', 'av01.0.09M.08', [0x32, 1, 0x80]], ['av1', 'av01.0.09M.08', [0x0a, 0xff, 0xff, 0xff, 0xff, 0xff]]
+] as const)('rejects missing codec metadata or malformed %s initialization', async (codec, declared, data) => {
+  const h = setup(codec, declared);
+  h.first.push(packet(epoch, 1, [...data]));
+  await expect(h.start).rejects.toThrow(); expect(h.output).not.toHaveBeenCalled();
+  await h.encoder.close();
 });
 
 it('waits for a periodic IDR after feedback, restarts only for a changed budget and preserves revision', async () => {

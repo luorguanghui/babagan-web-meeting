@@ -4,6 +4,7 @@ import { emptyStats, type ProjectStats } from './encoder.js';
 import { PlaybackClock } from './playback-clock.js';
 import { ProjectAudioPlayback } from './audio.js';
 import { StatsSampler } from './stats-sampler.js';
+import { decoderCodecName, nvencProtocols, protocolCodec, type ProjectVideoCodecName } from './video-codecs.js';
 export class ProjectPeerReceiver {
   private control?: RTCDataChannel;
   private media?: RTCDataChannel;
@@ -13,9 +14,13 @@ export class ProjectPeerReceiver {
   private config?: VideoDecoderConfig;
   private closed = false;
   private waitingKey = true;
+  private decodeErrors = 0;
+  private decodeTimer?: ReturnType<typeof setTimeout>;
+  private fallbackTimer?: ReturnType<typeof setTimeout>;
   private expectedId?: number;
   private readonly pending = new Map<number, { frame: EncodedFrame; arrived: number }>();
-  private readonly display: Array<{ frame: VideoFrame; due: number }> = [];
+  private readonly display: VideoFrame[] = [];
+  private displayTimer?: ReturnType<typeof setTimeout>;
   private readonly clock = new PlaybackClock();
   private syncAudio = false;
   private canvas?: HTMLCanvasElement;
@@ -34,18 +39,25 @@ export class ProjectPeerReceiver {
     if (this.closed) { channel.close(); return; }
     if (channel.label === CONTROL_LABEL && !this.control) {
       this.control = channel;
-      if (channel.protocol === 'h264_nvenc') this.stats.implementation = 'h264_nvenc';
-      channel.onmessage = event => { void this.controlMessage(String(event.data)).catch(error => this.deps.onError(String(error))); };
+      const native = protocolCodec(channel.protocol);
+      if (native) this.stats.implementation = nvencProtocols[native];
+      channel.onmessage = event => { void this.controlMessage(String(event.data)).catch(error => this.fail(String(error))); };
       const hello = async () => {
-        const codecs: Array<'h264' | 'vp8'> = [];
+        const codecs: ProjectVideoCodecName[] = [];
         if (typeof VideoDecoder !== 'undefined') {
-          if ((await VideoDecoder.isConfigSupported({ codec: 'avc1.42c02a' })).supported) codecs.push('h264');
-          if ((await VideoDecoder.isConfigSupported({ codec: 'vp8' })).supported) codecs.push('vp8');
+          // Old project senders validate an exact two-codec hello schema.
+          const probes: [ProjectVideoCodecName, string][] = [['h264', 'avc1.42c02a'], ['vp8', 'vp8']];
+          if (native === 'av1' || native === 'h265') probes.push(['av1', 'av01.0.09M.08'], ['h265', 'hev1.1.6.L123.90']);
+          const supported = await Promise.all(probes.map(async ([name, codec]) => {
+            try { return (await VideoDecoder.isConfigSupported({ codec })).supported ? name : undefined; }
+            catch { return undefined; }
+          }));
+          for (const name of supported) if (name) codecs.push(name);
         }
         if (!this.closed && channel.readyState === 'open') channel.send(JSON.stringify({ type: 'hello', version: 1, codecs, audio: typeof AudioDecoder !== 'undefined' }));
       };
-      channel.onopen = () => { void hello().catch(error => this.deps.onError(String(error))); };
-      if (channel.readyState === 'open') void hello().catch(error => this.deps.onError(String(error)));
+      channel.onopen = () => { void hello().catch(error => this.fail(String(error))); };
+      if (channel.readyState === 'open') void hello().catch(error => this.fail(String(error)));
     } else if (channel.label === MEDIA_LABEL && !this.media) {
       this.media = channel; channel.binaryType = 'arraybuffer';
       channel.onmessage = event => {
@@ -56,8 +68,18 @@ export class ProjectPeerReceiver {
       };
     } else channel.close();
   }
+  private fail(message: string): void {
+    if (this.closed || this.fallbackTimer !== undefined) return;
+    if (this.stats.implementation && this.control?.readyState === 'open') {
+      // The publisher owns codec fallback. Give its reliable error message time to reach it before viewer teardown.
+      this.fallbackTimer = setTimeout(() => { if (!this.closed) this.deps.onError(message); }, 5000);
+      try { this.control.send(JSON.stringify({ type: 'error', message: message.slice(0, 512) || 'Native video decode failed' })); return; }
+      catch { clearTimeout(this.fallbackTimer); }
+    }
+    this.deps.onError(message);
+  }
   private async controlMessage(raw: string): Promise<void> {
-    if (this.closed) return;
+    if (this.closed || this.fallbackTimer !== undefined) return;
     const message = parseControl(raw);
     if (message.type === 'error') throw new Error(message.message);
     if (message.type === 'stats' && message.generation === this.generation) {
@@ -65,12 +87,15 @@ export class ProjectPeerReceiver {
         queueDrops: message.queueDrops, expiredDrops: message.expiredDrops, encodeMs: message.encodeMs, filter: message.filter });
     }
     if (message.type !== 'config') return;
+    const name = decoderCodecName(message.codec)!;
+    const native = protocolCodec(this.control?.protocol ?? '');
+    if (native ? name !== native : name !== 'vp8' && name !== 'h264') throw new Error('Video codec differs from negotiated channel');
     this.generation = message.generation;
     this.clearVideo(); this.clock.reset();
     this.syncAudio = message.audio;
     this.assembler?.clear(); this.assembler = new FrameAssembler(message.generation);
     const config = { codec: message.codec, codedWidth: message.width, codedHeight: message.height, optimizeForLatency: true };
-    const support = await VideoDecoder.isConfigSupported(config);
+    const support = await VideoDecoder.isConfigSupported(config).catch(() => ({ supported: false }));
     if (this.closed || this.generation !== message.generation) return;
     if (!support.supported) throw new Error('Project codec decoding unsupported; select compatibility/SFU');
     this.config = config; this.makeDecoder();
@@ -83,16 +108,18 @@ export class ProjectPeerReceiver {
       }
     }
     this.audio?.clear();
-    this.stats.codec = message.codec === 'vp8' ? 'vp8' : 'h264'; this.stats.width = message.width; this.stats.height = message.height;
+    this.stats.codec = name; this.stats.width = message.width; this.stats.height = message.height;
     if (this.control?.readyState === 'open') this.control.send(JSON.stringify({ type: 'ready', generation: this.generation }));
   }
   private makeDecoder(): void {
     if (this.decoder && this.decoder.state !== 'closed') this.decoder.close();
     const generation = this.generation;
     const decoder = new VideoDecoder({ output: frame => {
-      if (this.closed || generation !== this.generation || this.decoder !== decoder) { frame.close(); return; }
+      if (this.closed || this.fallbackTimer !== undefined || generation !== this.generation || this.decoder !== decoder) { frame.close(); return; }
       if (frame.displayWidth > 3840 || frame.displayHeight > 2160) { frame.close(); this.requestKey(); return; }
       this.stats.decodedFrames++;
+      this.decodeErrors = 0;
+      clearTimeout(this.decodeTimer); this.decodeTimer = undefined;
       // Without shared audio there is no timeline to synchronize to. Render
       // live decoded video immediately: a fixed initial clock otherwise makes
       // every later frame permanently "late" after delivery delay increases.
@@ -102,15 +129,18 @@ export class ProjectPeerReceiver {
       // when decoder output runs before the timer. Six caused the oldest
       // frame to be evicted just before it became due, including the first
       // frame of a new viewer. Twelve covers the bounded 200ms video buffer.
-      if (this.display.length >= 12) { this.display.shift()!.frame.close(); this.stats.droppedFrames++; }
-      this.display.push({ frame, due: this.clock.dueAt(frame.timestamp) });
-    }, error: () => { this.waitingKey = true; this.requestKey(); } });
+      if (this.display.length >= 12) { this.display.shift()!.close(); this.stats.droppedFrames++; }
+      this.display.push(frame);
+      this.scheduleDisplay();
+    }, error: () => { if (!this.closed && this.decoder === decoder && generation === this.generation) this.decodeFailed(); } });
     this.decoder = decoder; decoder.configure(this.config!);
   }
   private video(frame: EncodedFrame): void {
-    if (!this.decoder || !this.config) return;
+    if (!this.decoder || !this.config || this.fallbackTimer !== undefined) return;
     if (frame.keyframe) {
-      if (this.waitingKey || this.decoder.state === 'closed') this.makeDecoder();
+      if (this.waitingKey || this.decoder.state === 'closed') {
+        try { this.makeDecoder(); } catch { this.decodeFailed(); return; }
+      }
       this.pending.clear(); this.waitingKey = false; this.expectedId = frame.id;
     }
     if (this.waitingKey || (this.expectedId !== undefined && frame.id < this.expectedId)) return;
@@ -120,9 +150,14 @@ export class ProjectPeerReceiver {
       const current = this.pending.get(this.expectedId)!.frame;
       this.pending.delete(this.expectedId); this.expectedId++;
       if (this.decoder.decodeQueueSize > 6) { this.requestKey(); break; }
+      if (this.stats.implementation) this.decodeTimer ??= setTimeout(() => this.fail('Native video decoder produced no output'), 4000);
       try { this.decoder.decode(new EncodedVideoChunk({ type: current.keyframe ? 'key' : 'delta', timestamp: current.timestampUs, data: current.data })); }
-      catch { this.requestKey(); break; }
+      catch { this.decodeFailed(); break; }
     }
+  }
+  private decodeFailed(): void {
+    if (this.stats.implementation && ++this.decodeErrors >= 2) { this.fail('Native video decoder rejected successive keyframes'); return; }
+    this.requestKey();
   }
   private tick(): void {
     if (this.closed) return;
@@ -132,11 +167,29 @@ export class ProjectPeerReceiver {
       if (this.assembler.lostVideoFrames > lost) this.requestKey();
     }
     if ([...this.pending.values()].some(item => now - item.arrived > 150)) this.requestKey();
-    while (this.display.length && this.display[0].due <= now) {
-      const { frame, due } = this.display.shift()!;
-      if (now - due > 200) { frame.close(); this.stats.droppedFrames++; continue; }
+    this.presentDue(now);
+  }
+  private scheduleDisplay(): void {
+    if (this.displayTimer !== undefined || !this.display.length) return;
+    const delay = this.clock.dueAt(this.display[0].timestamp) - performance.now();
+    this.displayTimer = setTimeout(() => {
+      this.displayTimer = undefined;
+      this.presentDue(performance.now());
+    }, Math.max(0, Math.ceil(delay)));
+  }
+  private presentDue(now: number): void {
+    while (this.display.length) {
+      // Reevaluate queued frames after fresh audio or video evidence adjusts the common clock.
+      const due = this.clock.dueAt(this.display[0].timestamp);
+      if (due > now) break;
+      const frame = this.display.shift()!;
+      // When video really arrives far behind audio, discard superseded pictures but keep the latest due update visible.
+      if (now - due > 200 && this.display.length && this.clock.dueAt(this.display[0].timestamp) <= now) {
+        frame.close(); this.stats.droppedFrames++; continue;
+      }
       this.present(frame);
     }
+    this.scheduleDisplay();
   }
   private present(frame: VideoFrame): void {
     try {
@@ -157,15 +210,17 @@ export class ProjectPeerReceiver {
     this.control.send(JSON.stringify(message));
   }
   private clearVideo(): void {
+    clearTimeout(this.displayTimer); this.displayTimer = undefined;
+    clearTimeout(this.decodeTimer); this.decodeTimer = undefined; this.decodeErrors = 0;
     this.pending.clear(); this.waitingKey = true; this.expectedId = undefined;
-    for (const item of this.display.splice(0)) item.frame.close();
+    for (const frame of this.display.splice(0)) frame.close();
     if (this.decoder && this.decoder.state !== 'closed') this.decoder.close();
     this.decoder = undefined;
   }
   getStats(): ProjectStats { return this.sampler.sample({ ...this.stats, audioBlocked: this.audio?.blocked }); }
   resumeAudio(): Promise<void> { return this.audio?.resume() ?? Promise.resolve(); }
   async close(): Promise<void> {
-    this.closed = true; clearInterval(this.timer); this.clearVideo(); this.assembler?.clear();
+    this.closed = true; clearInterval(this.timer); clearTimeout(this.fallbackTimer); this.clearVideo(); this.assembler?.clear();
     this.control?.close(); this.media?.close(); this.stream?.getTracks().forEach(track => track.stop());
     await this.audio?.close();
   }

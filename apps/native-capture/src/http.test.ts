@@ -3,6 +3,7 @@ import { once } from 'node:events';
 import { request, type IncomingMessage } from 'node:http';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { WebSocket } from 'ws';
+import type { NativeVideoCodec } from '@meeting/contracts';
 import { createNativeCaptureServer, type NativeCaptureServer, type NativeCaptureServerOptions } from './server.js';
 import type { createNvencEncoder } from './nvenc.js';
 
@@ -39,16 +40,22 @@ describe('desktop capture authorization', () => {
 
   it('encodes only the current authorized frames and closes all delegated streams on revocation', async () => {
     const ffmpeg = 'custom-ffmpeg';
-    const probe = vi.fn(async (executable: string) => executable === ffmpeg);
+    const probe = vi.fn(async (executable: string, _signal: AbortSignal, codec?: NativeVideoCodec) => {
+      if (codec === 'h265') throw new Error('HEVC is unavailable');
+      return executable === ffmpeg;
+    });
     const capture = vi.fn(() => spawn(process.execPath, ['-e', validStream + 'setInterval(()=>{},1000);'], { windowsHide: true }));
     const stopEncoder = vi.fn();
+    const codecs: (NativeVideoCodec | undefined)[] = [];
     const encode: typeof createNvencEncoder = options => {
       expect(options).toMatchObject({ ffmpeg, width: 4, height: 2, frameRate: 60, bitrate: 5_000_000 });
+      codecs.push(options.codec);
       let finish!: () => void;
       const done = new Promise<void>(resolve => { finish = resolve; });
       return { done, stop() { stopEncoder(); finish(); }, push(frame) {
         expect(frame.frame.toString()).toBe('abcdefghijkl');
-        options.onFrame({ keyframe: true, captureUs: frame.captureUs, index: frame.index, data: Buffer.from([0, 0, 1, 0x65]) });
+        options.onFrame({ keyframe: true, captureUs: frame.captureUs, index: frame.index, data: Buffer.from([0, 0, 1, 0x65]),
+          ...(options.codec === 'av1' ? { codecString: 'av01.0.09M.08' } : {}) });
         return true;
       } };
     };
@@ -65,13 +72,17 @@ describe('desktop capture authorization', () => {
       return { format: JSON.parse(buf.subarray(4, end).toString()), timestamp: buf.readDoubleBE(end + 8) };
     });
     expect(format.nativeEncoder).toBe('h264_nvenc');
-    expect(probe).toHaveBeenCalledTimes(1);
+    expect(format.nativeCodecs).toEqual(['av1', 'h264']);
+    expect(probe).toHaveBeenCalledTimes(3);
     expect(probe.mock.calls[0][0]).toBe(ffmpeg);
     const path = `/nvenc/${format.statsId}?bitrate=5000000`;
     const query = { method: 'GET', path, headers: headers(server, token), body: '' };
     expect((await call(server, { ...query, headers: headers(server, 'incorrect') })).status).toBe(403);
     expect((await call(server, { ...query, headers: { ...query.headers, Origin: 'https://other.example' } })).status).toBe(403);
     expect((await call(server, { ...query, path: '/nvenc/' + 'a'.repeat(32) + '?bitrate=5000000' })).status).toBe(404);
+    expect((await call(server, { ...query, path: path + '&codec=h265' })).status).toBe(503);
+    expect((await call(server, { ...query, path: path + '&codec=vp9' })).status).toBe(403);
+    expect((await call(server, { ...query, path: path + '&codec=av1&codec=h264' })).status).toBe(403);
     for (const bad of ['0', '40000001', 'NaN', '5000000&bitrate=1']) {
       expect((await call(server, { ...query, path: path.replace('5000000', bad) })).status).toBeGreaterThanOrEqual(400);
     }
@@ -79,11 +90,14 @@ describe('desktop capture authorization', () => {
       Origin: server.origin, 'Access-Control-Request-Method': 'GET', 'Access-Control-Request-Headers': 'authorization'
     } })).status).toBe(204);
 
-    const open = () => new Promise<IncomingMessage>((resolve, reject) => {
-      const req = request({ hostname: '127.0.0.1', port: server.port, ...query }, resolve);
+    const open = (codec?: string) => new Promise<IncomingMessage>((resolve, reject) => {
+      const req = request({ hostname: '127.0.0.1', port: server.port, ...query, path: path + (codec ? '&codec=' + codec : '') }, resolve);
       req.on('error', reject); req.end();
     });
-    const responses = await Promise.all(Array.from({ length: 4 }, open));
+    const responses = await Promise.all([open(), open('av1'), open('h264'), open('av1')]);
+    expect(codecs.toSorted()).toEqual(['av1', 'av1', 'h264', 'h264']);
+    expect(responses[1].headers['x-native-video-codec']).toBe('av01.0.09M.08');
+    expect(responses[1].headers['access-control-expose-headers']).toBe('X-Native-Video-Codec');
     for (const response of responses) {
       expect(response.statusCode).toBe(200);
       const parts: Buffer[] = [];
@@ -107,12 +121,13 @@ describe('desktop capture authorization', () => {
 
   it('rechecks the desktop grant after probing the encoder', async () => {
     let finish!: (available: boolean) => void;
-    const probe = vi.fn(() => new Promise<boolean>(resolve => { finish = resolve; }));
+    const probing = new Promise<boolean>(resolve => { finish = resolve; });
+    const probe = vi.fn(() => probing);
     const capture = vi.fn(() => { throw new Error('Revoked capture started'); });
     const server = await helper({ requireDesktopGrant: true, probeNvenc: probe, spawnProcess: capture });
     const token = server.grantCapture(sessionId)!;
     const started = call(server, { body: source, headers: headers(server, token) });
-    await vi.waitFor(() => expect(probe).toHaveBeenCalledOnce());
+    await vi.waitFor(() => expect(probe).toHaveBeenCalled());
     server.revokeCapture(sessionId);
     finish(true);
     expect((await started).status).toBe(403);
@@ -213,7 +228,7 @@ describe('authenticated HTTP native frame stream', () => {
       expect(JSON.parse(result.body.subarray(4, end).toString()).nativeEncoder).toBeUndefined();
       expect(result.body.subarray(end + 16).toString()).toBe('abcdefghijkl');
     }
-    expect(probe).toHaveBeenCalledOnce();
+    expect(probe).toHaveBeenCalledTimes(3);
   });
 
   it('waits for a fresh frame when an encoder joins during desktop recovery', async () => {

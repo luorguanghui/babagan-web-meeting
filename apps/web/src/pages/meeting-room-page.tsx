@@ -1382,7 +1382,10 @@ export function MeetingRoomPage({
       controller.setCallAudioVolume(volume / 100);
     },
     onSharedAudioVolumeChange: setSharedAudioVolume,
-    onScreenCodecChange: setScreenCodec,
+    onScreenCodecChange: codec => {
+      setScreenCodec(codec);
+      if (codec !== 'auto' && screenEncodingEngine === 'native-hevc-first') setScreenEncodingEngine('native-auto');
+    },
     onScreenBitrateChange: (bitrate) => {
       saveScreenBitrate(bitrate);
       setScreenBitrate(bitrate);

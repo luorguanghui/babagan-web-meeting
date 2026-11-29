@@ -2,9 +2,10 @@ import { useI18n } from '../../i18n/i18n.js';
 import type { ProjectStats } from './encoder.js';
 export function ProjectMediaSection({ stats, onResumeAudio }: { stats: ProjectStats; onResumeAudio?: () => void }) {
   const { t } = useI18n();
-  const nvenc = stats.implementation === 'h264_nvenc';
-  return <section><h3>{nvenc ? 'NVIDIA NVENC / H.264' : stats.codec === 'h264' ? 'WASM / OpenH264' : 'WASM / libvpx'}</h3><dl>
-    <div><dt>{t('stats.encoderImplementation')}</dt><dd>{nvenc ? 'FFmpeg / h264_nvenc' : stats.codec === 'h264' ? 'OpenH264 2.6.0' : 'libvpx / libav.js 6.10.9'}</dd></div>
+  const nvenc = stats.implementation;
+  const label = { av1_nvenc: 'AV1', hevc_nvenc: 'H.265', h264_nvenc: 'H.264' };
+  return <section><h3>{nvenc ? 'NVIDIA NVENC / ' + label[nvenc] : stats.codec === 'h264' ? 'WASM / OpenH264' : 'WASM / libvpx'}</h3><dl>
+    <div><dt>{t('stats.encoderImplementation')}</dt><dd>{nvenc ? 'FFmpeg / ' + nvenc : stats.codec === 'h264' ? 'OpenH264 2.6.0' : 'libvpx / libav.js 6.10.9'}</dd></div>
     <div><dt>{t('stats.resolution')}</dt><dd>{stats.width} × {stats.height}</dd></div>
     <div><dt>{t('stats.encodedFps')}</dt><dd>{stats.encodedFps?.toFixed(1) ?? '—'}</dd></div>
     <div><dt>{t('stats.fps')}</dt><dd>{stats.renderedFps?.toFixed(1) ?? '—'}</dd></div>

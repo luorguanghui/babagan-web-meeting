@@ -75,6 +75,28 @@ it('calibrates the playback clock after the audio graph starts, rather than at r
   expect(pcm()[0].startFrame).toBe(3360); // 20ms cursor + 50ms until common due time.
   await playback.close();
 });
+it('schedules decoded Opus inside the worklet queue after a cold video keyframe and late first audio packet', async () => {
+  const { playback, clock, context, emit, pcm } = await setupPlayback();
+  const epoch = 1_795_958_000_000_000;
+  clock.anchor(epoch, 173.49);
+  for (let i = 10; i < 720; i++) {
+    const timestamp = Math.round(i * 1_000_000 / 60);
+    clock.anchor(epoch + timestamp, timestamp / 1000 + 42.96);
+  }
+  const now = 12_400;
+  vi.mocked(performance.now).mockReturnValue(now);
+  context.currentTime = 12;
+  playback.packet(new Uint8Array([1]), epoch + (now - 389) * 1000);
+  emit(0);
+  playback.packet(new Uint8Array([2]), epoch + (now - 53) * 1000);
+  emit(20000);
+  const [audible] = pcm();
+  expect(pcm()).toHaveLength(1); // Only the stale startup audio should be discarded.
+  const aheadMs = audible.startFrame / 48 - context.currentTime * 1000;
+  expect(aheadMs).toBeGreaterThan(0);
+  expect(aheadMs).toBeLessThan(200);
+  await playback.close();
+});
 it('calibrates captured PCM timestamps from the running graph instead of its suspended zero clock', async () => {
   const now = vi.spyOn(performance, 'now').mockReturnValue(100);
   const track = { clone: () => ({ stop() {} }) } as unknown as MediaStreamTrack;

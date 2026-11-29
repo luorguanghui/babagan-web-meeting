@@ -3,6 +3,8 @@ export const NATIVE_CAPTURE_PROTOCOL = 'babagan-native-v1';
 export const NATIVE_CAPTURE_PACKET_MAGIC = 0x424e4331;
 export const NATIVE_CAPTURE_HEADER_BYTES = 16;
 export const NATIVE_CAPTURE_MAX_PIXELS = 8_294_400;
+export const NATIVE_VIDEO_CODECS = ['av1', 'h265', 'h264'] as const;
+export type NativeVideoCodec = typeof NATIVE_VIDEO_CODECS[number];
 export type NativeCaptureSourcePolicy = 'single-active-monitor';
 export interface NativeCaptureSourceProof {
   kind: 'sole-active-monitor'; activeDisplayCount: 1; outputIndex: 0;
@@ -13,8 +15,10 @@ export interface NativeCaptureFormat {
   source?: NativeCaptureSourceProof;
   /** Present only when the helper serves per-capture HTTP diagnostics. */
   statsId?: string;
-  /** GET /nvenc/{statsId}?bitrate={bps} yields Annex B units from this capture. */
+  /** Older clients use /nvenc/{statsId}?bitrate={bps} for H.264 Annex B units. */
   nativeEncoder?: 'h264_nvenc';
+  /** Independently verified encoders selectable with an additional &codec= query. */
+  nativeCodecs?: NativeVideoCodec[];
 }
 export interface NativeCaptureCounters {
   type: 'stats'; capturedFrames: number; sentFrames: number; droppedFrames: number;
@@ -27,5 +31,6 @@ export type NativeCaptureMessage = NativeCaptureFormat | NativeCaptureCounters
   | { type: 'error'; code: string; message: string } | { type: 'stopped' };
 // Binary messages: BE uint32 magic, BE uint32 sequence, BE float64 capture Unix microseconds,
 // followed by exactly width*height*3/2 bytes of planar I420 BT.709 limited-range pixels.
-// NVENC record: BE uint32 record size, BE uint64 capture Unix microseconds, byte IDR flag (0/1),
-// then one H.264 Annex B access unit. The record size includes the timestamp and flag.
+// NVENC record: BE uint32 record size, BE uint64 capture Unix microseconds, byte key flag (0/1),
+// then one encoded frame (Annex B for H.264/HEVC or low-overhead OBUs for AV1).
+// X-Native-Video-Codec identifies the active RFC 6381 codec for HEVC and AV1.

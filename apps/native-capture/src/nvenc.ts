@@ -1,10 +1,10 @@
 import { spawn } from 'node:child_process';
-import { NATIVE_CAPTURE_MAX_PIXELS } from '@meeting/contracts';
+import { NATIVE_CAPTURE_MAX_PIXELS, type NativeVideoCodec } from '@meeting/contracts';
 import type { CaptureSpawner } from './capture.js';
 import type { TimedFrame } from './timestamps.js';
 
-interface NvencSettings { width: number; height: number; frameRate: 30 | 60; bitrate: number }
-export interface NvencFrame { index: number; captureUs: number; keyframe: boolean; data: Buffer }
+interface NvencSettings { width: number; height: number; frameRate: 30 | 60; bitrate: number; codec?: NativeVideoCodec }
+export interface NvencFrame { index: number; captureUs: number; keyframe: boolean; data: Buffer; codecString?: string }
 export interface NvencOptions extends NvencSettings {
   ffmpeg: string;
   spawnProcess?: CaptureSpawner;
@@ -21,14 +21,17 @@ export interface NvencEncoder {
 const maxAccessUnit = 2 * 1024 * 1024;
 const startCode = Buffer.from([0, 0, 0, 1]);
 
-export function buildNvencArguments({ width, height, frameRate, bitrate }: NvencSettings): string[] {
+export function buildNvencArguments({ width, height, frameRate, bitrate, codec = 'h264' }: NvencSettings): string[] {
   if (!Number.isSafeInteger(width) || !Number.isSafeInteger(height) || width < 2 || height < 2 || width % 2 || height % 2
     || width * height > NATIVE_CAPTURE_MAX_PIXELS || (frameRate !== 30 && frameRate !== 60)
-    || !Number.isSafeInteger(bitrate) || bitrate < 100_000 || bitrate > 40_000_000) throw new Error('Invalid NVENC settings');
+    || !Number.isSafeInteger(bitrate) || bitrate < 100_000 || bitrate > 40_000_000
+    || !['h264', 'h265', 'av1'].includes(codec)) throw new Error('Invalid NVENC settings');
+  const encoder = { h264: 'h264_nvenc', h265: 'hevc_nvenc', av1: 'av1_nvenc' }[codec];
+  const profile = codec === 'av1' ? [] : ['-profile:v', codec === 'h265' ? 'main' : 'baseline'];
   return [
     '-hide_banner', '-nostdin', '-nostats', '-loglevel', 'error', '-probesize', '32', '-fpsprobesize', '0',
     '-f', 'rawvideo', '-pixel_format', 'yuv420p', '-video_size', width + 'x' + height, '-framerate', String(frameRate),
-    '-i', 'pipe:0', '-an', '-c:v', 'h264_nvenc', '-profile:v', 'baseline', '-preset', 'p3', '-tune', 'ull',
+    '-i', 'pipe:0', '-an', '-c:v', encoder, ...profile, '-preset', 'p3', '-tune', 'ull',
     '-g', String(frameRate / 2), '-bf', '0', '-rc-lookahead', '0', '-zerolatency', '1', '-delay', '0',
     '-rc', 'cbr', '-b:v', String(bitrate), '-maxrate', String(bitrate), '-bufsize', String(Math.ceil(2 * bitrate / frameRate)),
     '-color_range', 'tv', '-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709',
@@ -37,14 +40,15 @@ export function buildNvencArguments({ width, height, frameRate, bitrate }: Nvenc
 }
 
 // FLV tags delimit whole access units even when a pipe read splits a NAL or combines multiple pictures.
-class AvcStream {
+class FlvVideoStream {
   private part: 'file' | 'header' | 'tag' = 'file';
   private target: Buffer = Buffer.allocUnsafe(13);
   private filled = 0;
   private tagType = 0;
-  private parameters?: Buffer;
+  private config?: { parameters: Buffer; codecString?: string };
 
-  constructor(private readonly output: (data: Buffer, keyframe: boolean) => void) {}
+  constructor(private readonly codec: NativeVideoCodec,
+    private readonly output: (data: Buffer, keyframe: boolean, codecString?: string) => void) {}
 
   push(chunk: Buffer): void {
     let offset = 0;
@@ -79,29 +83,50 @@ class AvcStream {
   }
 
   private video(tag: Buffer): void {
-    if (tag.length < 5 || (tag[0] & 15) !== 7 || tag.readUIntBE(2, 3) !== 0) throw new Error('Invalid FLV AVC header');
-    const payload = tag.subarray(5);
-    if (tag[1] === 0) {
-      this.parameters = avcParameters(payload);
+    if (tag.length < 5) throw new Error('Truncated FLV video tag');
+    const keyframe = ((tag[0] >>> 4) & 7) === 1;
+    let payload = tag.subarray(5);
+    let kind: number;
+    if (this.codec === 'h264') {
+      if ((tag[0] & 0x8f) !== 7 || tag.readUIntBE(2, 3) !== 0) throw new Error('Invalid FLV AVC header');
+      kind = tag[1];
+    } else {
+      const fourcc = this.codec === 'av1' ? 'av01' : 'hvc1';
+      if (!(tag[0] & 0x80) || tag.toString('ascii', 1, 5) !== fourcc) throw new Error('Unexpected FLV FourCC');
+      kind = tag[0] & 15;
+      if (kind === 4) return; // Enhanced FLV metadata carries color information, not a picture.
+      if (this.codec === 'h265' && kind === 1) {
+        if (payload.readUIntBE(0, 3) !== 0) throw new Error('Reordered HEVC output');
+        payload = payload.subarray(3);
+      }
+    }
+    if (kind === 0) {
+      if (this.codec === 'av1') this.config = av1Configuration(payload);
+      else if (this.codec === 'h265') this.config = hevcConfiguration(payload);
+      else this.config = { parameters: avcParameters(payload) };
       return;
     }
-    if (tag[1] === 2 && !payload.length) return;
-    if (tag[1] !== 1 || !this.parameters) throw new Error('Missing AVC configuration');
-    let idr = false, picture = false;
-    for (let offset = 0; offset < payload.length;) {
-      const length = payload.readUInt32BE(offset);
-      if (!length || length > payload.length - offset - 4) throw new Error('Invalid NAL length');
-      const type = payload[offset + 4] & 31;
-      idr ||= type === 5;
-      picture ||= type === 1 || type === 5;
-      startCode.copy(payload, offset);
-      offset += 4 + length;
-    }
-    if (!picture || idr !== (tag[0] >>> 4 === 1) || payload.length + (idr ? this.parameters.length : 0) > maxAccessUnit) {
-      throw new Error('Invalid AVC picture');
-    }
-    this.output(idr ? Buffer.concat([this.parameters, payload]) : payload, idr);
+    if (kind === 2 && !payload.length) return;
+    if ((kind !== 1 && !(kind === 3 && this.codec === 'h265')) || !this.config) throw new Error('Invalid FLV picture');
+    const data = this.codec === 'av1' ? av1Picture(payload, keyframe, this.config.parameters)
+      : annexBPicture(payload, this.codec === 'h265', keyframe, this.config.parameters);
+    this.output(data, keyframe, this.config.codecString);
   }
+}
+
+function annexBPicture(payload: Buffer, hevc: boolean, keyframe: boolean, parameters: Buffer): Buffer {
+  let idr = false, picture = false;
+  for (let offset = 0; offset < payload.length;) {
+    const length = payload.readUInt32BE(offset);
+    if (length < (hevc ? 2 : 1) || length > payload.length - offset - 4) throw new Error('Invalid NAL length');
+    const type = hevc ? (payload[offset + 4] >>> 1) & 63 : payload[offset + 4] & 31;
+    idr ||= hevc ? type === 19 || type === 20 : type === 5;
+    picture ||= hevc ? type <= 31 : type === 1 || type === 5;
+    startCode.copy(payload, offset);
+    offset += 4 + length;
+  }
+  if (!picture || idr !== keyframe || payload.length + (idr ? parameters.length : 0) > maxAccessUnit) throw new Error('Invalid NAL picture');
+  return idr ? Buffer.concat([parameters, payload]) : payload;
 }
 
 function avcParameters(config: Buffer): Buffer {
@@ -120,6 +145,81 @@ function avcParameters(config: Buffer): Buffer {
     }
   }
   return Buffer.concat(parameters);
+}
+
+function hevcConfiguration(config: Buffer) {
+  if (config.length < 23 || config[0] !== 1 || (config[21] & 3) !== 3) throw new Error('Invalid HEVC configuration');
+  const sets = new Map<number, Buffer[]>();
+  let offset = 23;
+  for (let i = 0; i < config[22]; i++) {
+    const type = config[offset++] & 63, count = config.readUInt16BE(offset);
+    offset += 2;
+    for (let j = 0; j < count; j++) {
+      const length = config.readUInt16BE(offset);
+      offset += 2;
+      if (length < 2 || length > config.length - offset || ((config[offset] >>> 1) & 63) !== type) throw new Error('Invalid HEVC parameter set');
+      if (type >= 32 && type <= 34) {
+        const parts = sets.get(type) ?? [];
+        parts.push(startCode, config.subarray(offset, offset + length));
+        sets.set(type, parts);
+      }
+      offset += length;
+    }
+  }
+  if (offset !== config.length || sets.size !== 3) throw new Error('Missing HEVC VPS, SPS or PPS');
+  // The RFC 6381 compatibility field numbers its bits in reverse order to hvcC.
+  const flags = config.readUInt32BE(2);
+  let compatibility = 0;
+  for (let i = 0; i < 32; i++) compatibility = compatibility * 2 + ((flags >>> i) & 1);
+  const profile = ['', 'A', 'B', 'C'][config[1] >>> 6] + (config[1] & 31);
+  const constraint = [...config.subarray(6, 12)];
+  while (constraint.at(-1) === 0) constraint.pop();
+  const codecString = ['hev1', profile, compatibility.toString(16).toUpperCase(), ((config[1] & 32) ? 'H' : 'L') + config[12],
+    ...constraint.map(b => b.toString(16).padStart(2, '0').toUpperCase())].join('.');
+  return { codecString, parameters: Buffer.concat([32, 33, 34].flatMap(type => sets.get(type)!)) };
+}
+
+function inspectAv1Obus(bytes: Buffer) {
+  let delimiterEnd = 0, picture = false;
+  let sequence: Buffer | undefined;
+  for (let offset = 0; offset < bytes.length;) {
+    const start = offset, header = bytes[offset++], type = (header >>> 3) & 15;
+    if ((header & 0x83) !== 2) throw new Error('Expected sized AV1 low-overhead OBU');
+    if (header & 4) offset++; // OBU extension header.
+    let length = 0;
+    for (let shift = 0;; shift += 7) {
+      if (shift >= 56 || offset >= bytes.length) throw new Error('Invalid AV1 OBU size');
+      const byte = bytes[offset++];
+      length += (byte & 127) * 2 ** shift;
+      if (!(byte & 128)) break;
+    }
+    if (length > bytes.length - offset) throw new Error('Truncated AV1 OBU');
+    offset += length;
+    if (type === 2 && start === 0) delimiterEnd = offset;
+    if (type === 1 && length) sequence = bytes.subarray(start, offset);
+    if ((type === 3 || type === 6) && length) picture = true;
+  }
+  return { delimiterEnd, picture, sequence };
+}
+
+function av1Configuration(config: Buffer) {
+  if (config.length < 4 || config[0] !== 0x81) throw new Error('Invalid AV1 configuration');
+  const profile = config[1] >>> 5, level = String(config[1] & 31).padStart(2, '0');
+  const tier = (config[2] & 128) ? 'H' : 'M', depth = (config[2] & 64) ? ((config[2] & 32) ? '12' : '10') : '08';
+  const { sequence } = inspectAv1Obus(config.subarray(4));
+  return { parameters: sequence ?? Buffer.alloc(0), codecString: `av01.${profile}.${level}${tier}.${depth}` };
+}
+
+function av1Picture(payload: Buffer, keyframe: boolean, configSequence: Buffer): Buffer {
+  const { delimiterEnd, picture, sequence } = inspectAv1Obus(payload);
+  if (!picture || (keyframe && !sequence && !configSequence.length)) throw new Error('Incomplete AV1 picture');
+  const addSequence = keyframe && !sequence;
+  const size = payload.length + (delimiterEnd ? 0 : 2) + (addSequence ? configSequence.length : 0);
+  if (size > maxAccessUnit) throw new Error('Oversized AV1 picture');
+  if (delimiterEnd && !addSequence) return payload;
+  const delimiter = delimiterEnd ? payload.subarray(0, delimiterEnd) : Buffer.from([0x12, 0]);
+  return Buffer.concat(addSequence ? [delimiter, configSequence, payload.subarray(delimiterEnd)]
+    : [delimiter, payload.subarray(delimiterEnd)]);
 }
 
 export function createNvencEncoder(options: NvencOptions): NvencEncoder {
@@ -147,7 +247,7 @@ export function createNvencEncoder(options: NvencOptions): NvencEncoder {
   const fail = () => {
     if (stopped) return;
     stop();
-    options.onError('nvenc_encode', 'The native NVIDIA H.264 encoder stopped producing valid frames.');
+    options.onError('nvenc_encode', 'The native NVIDIA encoder stopped producing valid frames.');
   };
   const watch = () => {
     clearTimeout(deadline);
@@ -168,14 +268,14 @@ export function createNvencEncoder(options: NvencOptions): NvencEncoder {
     waiting = undefined;
     write(frame);
   };
-  const parser = new AvcStream((data, keyframe) => {
+  const parser = new FlvVideoStream(options.codec ?? 'h264', (data, keyframe, codecString) => {
     if (stopped) return;
     const timing = pending.shift();
     if (!timing) throw new Error('Unexpected NVENC picture');
     watch();
     flushWaiting();
     if (stopped) return;
-    options.onFrame({ ...timing, keyframe, data });
+    options.onFrame({ ...timing, keyframe, data, ...(codecString ? { codecString } : {}) });
   });
   child.stdin.on('error', fail);
   child.stdin.on('drain', () => { blocked = false; flushWaiting(); });
