@@ -4,16 +4,16 @@
 
 ## 当前版本与安装
 
-2026-11-29 发布了 **Windows 0.1.10（发布序号 11）** 和对应网页。主页显示 Windows 0.1.10 和 **Android 0.1.6（发布序号 7）**。本次 Windows 和网页构建提交为 `8c2ff6c6218dcd37971ac0cb8d18d9045282811a`。官网文件和签名清单已与发布材料核对。
+2026-11-29 发布了 **Windows 0.1.11（发布序号 12）** 和对应网页，构建提交为 `e4b2c0fb4e60993e326d87dd262f0bdd7429197f`。Android 当前版本为 0.1.6（发布序号 7）。
 
-| Windows 0.1.10 文件 | SHA-256 |
+| Windows 0.1.11 文件 | SHA-256 |
 | --- | --- |
-| `BabaganClientSetup-0.1.10.exe` | `d04c5bfeca2859a634f0926ed0261be0c460ac10d3c3ab8cdf08aee2d7f6be93` |
-| `client.zip` | `e1a08896ced217f9e581aaa257e79571405928579066afd5c920b8701bfb5a2b` |
+| `BabaganClientSetup-0.1.11.exe` | `d33955544b67796197eb1de6cf3bd14b3a3d2ca1f2d03c4a2ccf333165ac63d5` |
+| `client.zip` | `76a5dca7096a174e0d62c8521478fac8842679da3aaea81ba939e589bfcc7564` |
 
-官网 Windows 自 0.1.7 起使用更新签名公钥 `babagan-ef6f227fa1e57bfc`。官网 0.1.7 至 0.1.9 从 `windows-current/stable.json` 收到 0.1.10，空闲时准备更新，下次启动生效。Windows 0.1.6 及更早版本，以及带原公钥的 0.1.7 试用包，从主页下载安装 0.1.10 一次以迁移签名渠道。 [官网 Windows 0.1.10 安装包](https://meet.babagan.cloud/downloads/clients/windows/0.1.10/BabaganClientSetup-0.1.10.exe)
+官网 Windows 0.1.7 至 0.1.10 从 `windows-current/stable.json` 检查更新，空闲时准备更新，下次启动生效。Windows 0.1.6 及更早版本，以及带原公钥的 0.1.7 试用包，可通过安装器迁移到当前签名渠道。 [官网 Windows 0.1.11 安装包](https://meet.babagan.cloud/downloads/clients/windows/0.1.11/BabaganClientSetup-0.1.11.exe)
 
-Windows 安装器包含客户端和原生采集助手，并按需复用或下载 Node.js、FFmpeg 和 WebView2。已安装共享组件的电脑可能复用其目录中的运行依赖，清理前核对当前客户端版本目录下的 `runtime.json`。在 0.1.10 上点击 **共享屏幕** 即可使用原来的选源窗口。在单个未旋转的显示器上选择整屏并建立 P2P 直连后，可接收远控请求，也可以在选源时勾选电脑声音。WebView2 自带的共享提示条使用 Babagan 的任务栏分组标识。
+Windows 安装器自带采集助手，按需复用或下载 Node.js、FFmpeg 和 WebView2。选择 P2P，在支持原生采集的单显示器上共享整个屏幕，编码方式默认优先 NVIDIA NVENC。共享编码选“自动”或“H.264”，连接信息出现 **FFmpeg / h264_nvenc** 即表明使用了原生 H.264 硬件编码。硬件不可用或观看端无法解码时，该观看者可自动回退到浏览器链路。选择 Cloudflare SFU 或主动选择浏览器编码时使用原有编码路径。
 
 Android 0.1.6 继续从 Android 渠道下载安装。此次远控稳定性修改位于会议网页，关闭并重新打开 Android 客户端即可载入更新后的网页。 [手机验收步骤](android-client-testing.md)
 
@@ -92,11 +92,11 @@ sudo docker compose --env-file infra/.env.production "${compose_files[@]}" \
 ## 构建和签名 Windows 下一版本
 
 1. 更新 `apps/desktop/windows/Package.cs` 的 `Version`，同步 `AssemblyInfo.cs` 的三个程序集版本字段。
-2. 提交源码并在干净检出中构建。读取 `windows-current/stable.json`，选择比线上更大的 `sequence`。当前 Windows 序号为 11，下次可用 12。
+2. 提交源码并在干净检出中构建。读取 `windows-current/stable.json`，选择比线上更大的 `sequence`。当前 Windows 序号为 12，下次可用 13。
 3. 在配置了现有 Windows 签名私钥的发布机运行。构建和签名使用同一个序号。Windows 单独发布所需的两份软件包由 Windows 安装器构建脚本生成。
 
 ```powershell
-$releaseSequence = 12
+$releaseSequence = 13
 ./scripts/build-desktop-client.ps1 -Sequence $releaseSequence
 node scripts/prepare-client-release.mjs --windows-only --sequence $releaseSequence `
   --destination "output/client-releases/windows-$releaseSequence"
