@@ -27,6 +27,17 @@ const decoderSupport = {}, physicalDecoderSupport = {};
 const drawAges = [];
 const decodedAt = new WeakMap(), holdTimes = [];
 let audioContext, oscillator, toneTrack, meter, audioPackets = 0, alreadyDrawn = false, sameTaskDraws = 0;
+let audioProbe, audioWorkletProbe;
+const measureTone = async (context, input, onReport, event) => {
+  await context.audioWorklet.addModule(new URL('./audio-gap-meter.worklet.js', import.meta.url));
+  const probe = new AudioWorkletNode(context, 'diagnostic-audio-gap-meter');
+  const epochMs = performance.timeOrigin + performance.now() - context.currentTime * 1000;
+  probe.port.onmessage = ({ data }) => {
+    if (data.durationMs !== undefined) cold.mark(event, Math.round(data.durationMs), epochMs + data.startMs);
+    else onReport(data);
+  };
+  input.connect(probe).connect(context.destination);
+};
 const timeline = {};
 const observe = (name, timestampUs, extra = {}) => {
   const arrivalMs = performance.timeOrigin + performance.now();
@@ -137,6 +148,7 @@ if (role === 'viewer') {
       constructor(context, name, options) {
         super(context, name, options);
         if (name === 'project-share-playback') {
+          if (cold) void measureTone(context, this, state => { audioWorkletProbe = state; }, 'audioWorkletGap').catch(report);
           const post = this.port.postMessage.bind(this.port);
           this.port.postMessage = (message, ...rest) => {
             if (message.samples) observe('audioScheduled', timeline.audioDecoded.last.timestampUs,
@@ -175,7 +187,9 @@ if (role === 'viewer') {
     if (withAudio && stream?.getAudioTracks().length && !meter) {
       audioContext = new AudioContext({ sampleRate: 48000 }); meter = audioContext.createAnalyser();
       const silent = audioContext.createGain(); silent.gain.value = 0;
-      audioContext.createMediaStreamSource(stream).connect(meter).connect(silent).connect(audioContext.destination);
+      const source = audioContext.createMediaStreamSource(stream);
+      source.connect(meter).connect(silent).connect(audioContext.destination);
+      if (cold) void measureTone(audioContext, source, state => { audioProbe = state; }, 'audioGap').catch(report);
       void audioContext.resume().catch(report);
     }
   });
@@ -258,7 +272,7 @@ window.snapshot = async () => {
     capture: track ? getNativePacingStats(track) : undefined,
     channels, offers, transport, errors, presentedFrames, sameTaskDraws,
     elementDropped: video.getVideoPlaybackQuality().droppedVideoFrames, drawAges: drawAges.splice(0),
-    audioPackets, audioRms, timeline, holdTimes: holdTimes.splice(0), videoWidth: video.videoWidth, videoHeight: video.videoHeight };
+    audioPackets, audioRms, audioProbe, audioWorkletProbe, timeline, holdTimes: holdTimes.splice(0), videoWidth: video.videoWidth, videoHeight: video.videoHeight };
 };
 window.shutdown = async () => {
   motion?.stop(); await share?.stop(); viewer?.close(); track?.stop(); oscillator?.stop(); toneTrack?.stop(); await audioContext?.close(); bus.close();

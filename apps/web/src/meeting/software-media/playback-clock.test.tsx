@@ -47,3 +47,60 @@ it('keeps headroom for recurrent WAN jitter and follows a sustained change in ne
   expect(leadOnFastPacket).toBeGreaterThanOrEqual(60);
   expect(leadOnFastPacket).toBeLessThan(180);
 });
+
+it('keeps continuous native audio on time when video freezes and returns late', () => {
+  const clock = new PlaybackClock();
+  clock.reset(true);
+  const arrivals = Array.from({ length: 163 }, (_, i) => ({ video: false, source: i * 20, at: i * 20 }));
+  for (let i = 0; i < 195; i++) {
+    const source = i * 1000 / 60;
+    if (source >= 920 && source < 1750) continue;
+    const videoDelay = source >= 1750 && source < 2250 ? 170 : 10;
+    arrivals.push({ video: true, source, at: source + videoDelay });
+  }
+  arrivals.sort((a, b) => a.at - b.at);
+  let previousAudioDue: number | undefined;
+  let largestGapMs = 0;
+  for (const { video, source, at } of arrivals) {
+    const timestamp = Math.round(source * 1000);
+    if (video) clock.anchor(timestamp, at);
+    else {
+      clock.observeAudio(timestamp, at, true);
+      const due = clock.audioDueAt(timestamp);
+      clock.anchorAudio(timestamp, due);
+      if (at > 600 && previousAudioDue !== undefined) largestGapMs = Math.max(largestGapMs, due - previousAudioDue - 20);
+      previousAudioDue = due;
+    }
+  }
+  expect(largestGapMs).toBeLessThan(1);
+});
+
+it('maps native video to the scheduled PCM phase until a new media generation', () => {
+  const clock = new PlaybackClock();
+  clock.reset(true);
+  clock.observeAudio(0, 10, false);
+  expect(clock.isAnchored).toBe(false);
+  clock.anchor(0, 350);
+  clock.observeAudio(0, 900, true); // An expired Opus block is observed but never scheduled.
+  clock.anchor(920_000, 930);
+  expect(clock.dueAt(920_000)).toBe(1030);
+  clock.observeAudio(940_000, 955, true);
+  expect(clock.audioDueAt(940_000)).toBe(1050);
+  clock.anchorAudio(940_000, 1000);
+  expect(clock.dueAt(960_000)).toBe(1020);
+  expect(clock.audioDueAt(960_000)).toBe(1070);
+  clock.anchorAudio(960_000, 1025);
+  expect(clock.dueAt(980_000)).toBe(1045);
+  clock.reset(true);
+  expect(clock.isAnchored).toBe(false);
+  clock.anchor(0, 2000);
+  expect(clock.dueAt(0)).toBe(2100);
+});
+
+it('keeps non-native project playback on the existing shared arrival clock', () => {
+  const clock = new PlaybackClock();
+  clock.observeAudio(0, 100, false);
+  clock.anchorAudio(0, 500);
+  expect(clock.dueAt(20_000)).toBe(220);
+  expect(clock.audioDueAt(20_000)).toBe(220);
+});

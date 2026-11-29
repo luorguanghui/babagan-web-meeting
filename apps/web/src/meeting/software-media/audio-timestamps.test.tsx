@@ -1,10 +1,14 @@
+import { readFileSync } from 'node:fs';
+import { URL as NodeURL } from 'node:url';
+import { runInNewContext } from 'node:vm';
 import { afterEach, expect, it, vi } from 'vitest';
 import { ProjectAudioCapture, ProjectAudioPlayback } from './audio.js';
 import { PlaybackClock } from './playback-clock.js';
 
 afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); });
-async function setupPlayback() {
-  const messages: Array<{ samples: Float32Array; startFrame: number } | { type: string }> = [];
+type WorkletMessage = { samples: Float32Array; startFrame: number } | { type: string };
+async function setupPlayback(clock = new PlaybackClock(), deliver?: (message: WorkletMessage) => void) {
+  const messages: WorkletMessage[] = [];
   const outputs: AudioDecoderInit['output'][] = [];
   const contexts: Array<{ currentTime: number; onstatechange?: () => void }> = [];
   vi.spyOn(performance, 'now').mockReturnValue(100);
@@ -16,23 +20,22 @@ async function setupPlayback() {
   });
   vi.stubGlobal('EncodedAudioChunk', class { constructor(readonly options: EncodedAudioChunkInit) {} });
   vi.stubGlobal('AudioContext', class {
-    state = 'running'; currentTime = 0;
+    state = 'running'; currentTime = 128 / 48_000;
     constructor() { contexts.push(this); }
     audioWorklet = { addModule: async () => {} };
     createMediaStreamDestination() { return { stream: { getAudioTracks: () => [{ stop() {} }] } }; }
     async resume() {} async close() { this.state = 'closed'; }
   });
   vi.stubGlobal('AudioWorkletNode', class {
-    port = { postMessage: (message: { samples: Float32Array; startFrame: number }) => messages.push(message) };
+    port = { postMessage: (message: WorkletMessage) => { messages.push(message); deliver?.(message); } };
     connect() {} disconnect() {}
   });
-  const clock = new PlaybackClock();
   const playback = new ProjectAudioPlayback(clock, message => { throw new Error(message); });
   await playback.initialize();
-  const emit = (timestamp: number, numberOfFrames = 960, output = outputs.at(-1)!) => {
+  const emit = (timestamp: number, numberOfFrames = 960, output = outputs.at(-1)!, sample = .2) => {
     const close = vi.fn();
     output({ timestamp, numberOfFrames, numberOfChannels: 2,
-      copyTo: (destination: Float32Array) => destination.fill(.2), close } as unknown as AudioData);
+      copyTo: (destination: Float32Array) => destination.fill(sample), close } as unknown as AudioData);
     return close;
   };
   return { playback, clock, outputs, emit, context: contexts[0], pcm: () => messages.filter(message => 'samples' in message) };
@@ -75,6 +78,22 @@ it('calibrates the playback clock after the audio graph starts, rather than at r
   expect(pcm()[0].startFrame).toBe(3360); // 20ms cursor + 50ms until common due time.
   await playback.close();
 });
+it('waits for the native audio graph to render before moving the video timeline to PCM', async () => {
+  const clock = new PlaybackClock(); clock.reset(true);
+  const { playback, context, emit, pcm } = await setupPlayback(clock);
+  clock.anchor(1_000_000, 100);
+  vi.mocked(performance.now).mockReturnValue(130);
+  context.currentTime = 0;
+  playback.packet(Uint8Array.of(1), 1_000_000); emit(1_000_000);
+  expect(pcm()).toHaveLength(0);
+  vi.mocked(performance.now).mockReturnValue(150);
+  context.currentTime = .02;
+  playback.packet(Uint8Array.of(2), 1_020_000); emit(1_020_000);
+  expect(pcm()).toHaveLength(1);
+  clock.anchor(1_300_000, 160); // Fresh video after an old first keyframe must not rebase playing audio.
+  expect(clock.dueAt(1_020_000)).toBeCloseTo(130 + pcm()[0].startFrame / 48, 8);
+  await playback.close();
+});
 it('schedules decoded Opus inside the worklet queue after a cold video keyframe and late first audio packet', async () => {
   const { playback, clock, context, emit, pcm } = await setupPlayback();
   const epoch = 1_795_958_000_000_000;
@@ -95,6 +114,62 @@ it('schedules decoded Opus inside the worklet queue after a cold video keyframe 
   const aheadMs = audible.startFrame / 48 - context.currentTime * 1000;
   expect(aheadMs).toBeGreaterThan(0);
   expect(aheadMs).toBeLessThan(200);
+  await playback.close();
+});
+it.each([false, true])('plays steady Opus through delayed video recovery with missing audio %s', async missing => {
+  let worklet!: { port: { onmessage(event: { data: WorkletMessage }): void };
+    process(inputs: [], outputs: Float32Array[][]): boolean };
+  const workletGlobals = {
+    currentFrame: 0, sampleRate: 48_000, AudioWorkletProcessor: class { port = {}; },
+    registerProcessor(_: string, Processor: new () => typeof worklet) { worklet = new Processor(); }
+  };
+  runInNewContext(readFileSync(new NodeURL('./audio-playback.worklet.js', import.meta.url), 'utf8'), workletGlobals);
+  const clock = new PlaybackClock(); clock.reset(true);
+  const { playback, context, emit } = await setupPlayback(clock, data => worklet.port.onmessage({ data }));
+  const events: Array<{ at: number; run(): void }> = [];
+  for (let i = 0; i < 144; i++) {
+    const capturedAt = i * 1000 / 60;
+    if (i >= 60 && i < 72) continue;
+    const at = capturedAt + (i >= 72 ? 165 : 20);
+    events.push({ at, run: () => clock.anchor(Math.round(capturedAt * 1000), at) });
+  }
+  for (let i = 0; i < 120; i++) {
+    if (missing && i === 90) continue;
+    // Source timestamps rounded to microseconds may differ from the ideal sample grid.
+    const timestamp = i * 20_000 + i % 2;
+    events.push({ at: i * 20 + 28, run: () => {
+      playback.packet(Uint8Array.of(1), timestamp);
+      emit(timestamp, 960, undefined, (i + 1) / 128);
+    } });
+  }
+  const gaps: number[] = [];
+  const renderedSamples = new Uint16Array(120);
+  let started = false, gap = 0;
+  for (let frame = 0; frame < 48_000 * 2.4; frame += 128) {
+    events.push({ at: frame / 48, run() {
+      workletGlobals.currentFrame = frame;
+      context.currentTime = frame / 48_000;
+      const stereo = [new Float32Array(128), new Float32Array(128)];
+      worklet.process([], [stereo]);
+      for (const sample of stereo[0]) {
+        if (sample) {
+          renderedSamples[sample * 128 - 1]++;
+          started = true;
+          if (gap) gaps.push(gap);
+          gap = 0;
+        } else if (started) gap++;
+      }
+    } });
+  }
+  for (const event of events.sort((a, b) => a.at - b.at)) {
+    vi.mocked(performance.now).mockReturnValue(event.at);
+    event.run();
+  }
+  expect(started).toBe(true);
+  expect(gaps).toEqual(missing ? [960] : []);
+  // The final packets may be queued when observation ends. Every earlier block
+  // must play in full, including while calibration wants to move time backwards.
+  expect(Array.from(renderedSamples.slice(0, 110))).toEqual(Array.from({ length: 110 }, (_, index) => missing && index === 90 ? 0 : 960));
   await playback.close();
 });
 it('calibrates captured PCM timestamps from the running graph instead of its suspended zero clock', async () => {

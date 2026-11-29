@@ -127,7 +127,7 @@ export class ProjectPeerReceiver {
     this.generation = message.generation;
     this.nextFeedbackAt = Infinity;
     this.firstKeyDue = Infinity;
-    this.clearVideo(); this.clock.reset();
+    this.clearVideo(); this.clock.reset(Boolean(native && message.audio));
     this.syncAudio = message.audio;
     this.retiredCompletedAfterRepair += this.assembler?.completedAfterRepair ?? 0;
     this.assembler?.clear(); this.assembler = undefined;

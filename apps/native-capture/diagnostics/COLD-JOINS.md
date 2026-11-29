@@ -33,6 +33,17 @@ node apps/native-capture/diagnostics/cold-nvenc.mjs --routes=direct --codecs=av1
 
 `rtp-av1` uses the browser encoder from the first offer, on the same native capture track as the NVENC trial. The diagnostic records an error when the negotiated RTP codec differs from AV1. A native trial that changes to RTP keeps the two paths separate. `drawAgeP95` measures native capture to the renderer's draw call, in milliseconds. `firstNativeMs` separately measures the first observed presentation from viewer join.
 
+### Shared audio during video interruptions
+
+Append `--audio` to send a continuous generated tone over the normal Opus path. `--video-pauses` stops synthetic video acquisition for 1.25 seconds every five seconds and simulates a short video backlog after capture resumes. Audio capture continues. For example:
+
+```powershell
+node apps/native-capture/diagnostics/cold-nvenc.mjs --revision=68f6591 --routes=direct,hostcold --codecs=av1,h265 --repeats=1 --seconds=18 --viewers=2 --audio --video-pauses
+node apps/native-capture/diagnostics/cold-nvenc.mjs --routes=direct,hostcold --codecs=av1,h265 --repeats=1 --seconds=18 --viewers=2 --audio --video-pauses
+```
+
+`audioMaxReceiveGapMs` measures the longest interval between complete Opus packets. `audioGaps` records completed gaps of at least 20 ms in the outgoing audio track after the test tone first becomes audible. `audioWorkletGaps` records gaps at the PCM worklet output, before the audio track. `audioProbe` and `audioWorkletProbe` count audible and total sample frames and report the current trailing gap, so a silent track cannot be mistaken for a run with continuous audio.
+
 For a release comparison run `--routes=cold,direct,turn,hostcold,lowrtt,weak --repeats=2 --seconds=12 --final-matrix`. This repeats the primary routes, runs each supplementary constrained route once for both codecs, then watches one dual-viewer AV1 join for 30 seconds after the cold bottleneck clears. All trials use the same compiled code. The output manifest records hashes of the compiled helper and browser JavaScript.
 
 | Route | Local media treatment |

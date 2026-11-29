@@ -4,15 +4,36 @@ export class PlaybackClock {
   private windowStartMs = 0;
   private readonly arrivals: number[] = [];
   private calibrated = false;
-  reset(): void {
+  private preferAudio = false;
+  private audioReceiverMs?: number;
+  reset(preferAudio = false): void {
     this.sourceUs = undefined; this.arrivals.length = 0; this.calibrated = false;
+    this.preferAudio = preferAudio; this.audioReceiverMs = undefined;
   }
+  get isAnchored(): boolean { return this.sourceUs !== undefined; }
+  get usesAudioTimeline(): boolean { return this.preferAudio; }
   anchor(sourceUs: number, receiverMs: number): void {
+    if (this.audioReceiverMs === undefined) this.observe(sourceUs, receiverMs);
+  }
+  observeAudio(sourceUs: number, receiverMs: number, canPlay: boolean): void {
+    if (!this.preferAudio || canPlay) this.observe(sourceUs, receiverMs);
+  }
+  anchorAudio(sourceUs: number, playbackMs: number): void {
+    if (!this.preferAudio || this.sourceUs === undefined) return;
+    if (this.audioReceiverMs === undefined) {
+      // Start estimating new audio deadlines from audio arrivals alone.
+      this.arrivals.length = 0; this.windowStartMs = playbackMs;
+    }
+    // Video follows the PCM actually queued in the worklet, including any
+    // difference between the arrival estimate and the continuous audio phase.
+    this.audioReceiverMs = playbackMs - this.elapsedMs(sourceUs);
+  }
+  private observe(sourceUs: number, receiverMs: number): void {
     if (this.sourceUs === undefined) {
       this.sourceUs = sourceUs; this.receiverMs = receiverMs + 100; this.windowStartMs = receiverMs;
     }
     // Map each decoded packet onto the same sender timeline, independent of device wall clocks.
-    const arrival = receiverMs - (sourceUs - this.sourceUs) / 1000;
+    const arrival = receiverMs - this.elapsedMs(sourceUs);
     if (this.receiverMs - arrival > 175) {
       // A cached startup IDR can arrive much later than live frames. Both output queues hold ~200ms.
       this.receiverMs = arrival + 100; this.windowStartMs = receiverMs;
@@ -31,8 +52,14 @@ export class PlaybackClock {
     this.arrivals.length = 0; this.windowStartMs = receiverMs; this.calibrated = true;
   }
   dueAt(sourceUs: number): number {
+    return (this.audioReceiverMs ?? this.receiverMs) + this.elapsedMs(sourceUs);
+  }
+  audioDueAt(sourceUs: number): number {
+    return this.receiverMs + this.elapsedMs(sourceUs);
+  }
+  private elapsedMs(sourceUs: number): number {
     if (this.sourceUs === undefined) throw new Error('Playback clock is not anchored');
-    return this.receiverMs + (sourceUs - this.sourceUs) / 1000;
+    return (sourceUs - this.sourceUs) / 1000;
   }
   isLate(sourceUs: number, nowMs: number): boolean { return nowMs - this.dueAt(sourceUs) > 200; }
 }

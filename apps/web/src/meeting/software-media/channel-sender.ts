@@ -2,8 +2,9 @@ import { fragmentFrame, framedMediaBytes, MAX_QUEUED_VIDEO_FRAMES, MAX_REPAIR_FR
   mediaDeadlineMs, stampMediaFragment, type EncodedFrame } from './protocol.js';
 import { FrameCadence } from './frame-cadence.js';
 interface Channel { readyState: RTCDataChannelState; bufferedAmount: number; send(data: ArrayBuffer): void; }
-interface FragmentBatch { fragments: ArrayBuffer[]; remainingBytes: number; lastBytes: number; }
+interface FragmentBatch { fragments: ArrayBuffer[]; remainingBytes: number; lastBytes: number; nextIndex: number; }
 interface Pending { frame: EncodedFrame; batch: FragmentBatch; timed: boolean; extended: boolean; deadline: number; finish: (sent: boolean) => void; }
+type PendingAudio = Pick<Pending, 'batch' | 'deadline' | 'finish'>;
 interface CachedKeyframe { id: number; deadline: number; fragments: ArrayBuffer[]; submitted: number; repairQueued: boolean; }
 interface PendingRepair {
   frame: CachedKeyframe; batch: FragmentBatch; allowed: () => boolean; finish: (sent: boolean) => void;
@@ -11,6 +12,9 @@ interface PendingRepair {
 const wireOverhead = 1.12;
 const nativeTimerCreditMs = 20;
 const maxNativeRecoveryFrames = Math.ceil(NATIVE_KEYFRAME_DEADLINE_MS * 60 / 1000);
+// Project Opus emits one 320-byte packet every 20 ms (128 kbps CBR).
+const opusPacketBytes = 320;
+const opusPacketIntervalMs = 20;
 export function minimumMediaWireBps(bytes: number, deadlineMs = MEDIA_DEADLINE_MS): number {
   return bytes * wireOverhead * 8000 / deadlineMs;
 }
@@ -21,16 +25,19 @@ function fragmentBatch(fragments: ArrayBuffer[]): FragmentBatch {
   return {
     fragments,
     remainingBytes: fragments.reduce((sum, bytes) => sum + bytes.byteLength, 0),
-    lastBytes: fragments.at(-1)!.byteLength
+    lastBytes: fragments.at(-1)!.byteLength,
+    nextIndex: 0
   };
 }
 export class ChannelSender {
   private readonly queue: Pending[] = [];
+  private readonly audioQueue: PendingAudio[] = [];
   private running = false;
   private closed = false;
   private nextSendAt = 0;
   private active?: { batch: FragmentBatch; keyframe: boolean; extended: boolean };
   private keyframeRecovery = false;
+  private sharedAudio = false;
   private cachedKeyframe?: CachedKeyframe;
   private pendingRepair?: PendingRepair;
   private readonly videoDispatchCadence = new FrameCadence();
@@ -47,42 +54,50 @@ export class ChannelSender {
     if (this.nextSendAt > now) this.nextSendAt = now + (this.nextSendAt - now) * this.wireBps / bps;
     this.wireBps = bps;
   }
-  enableKeyframeRecovery(): void { this.keyframeRecovery = true; }
+  enableKeyframeRecovery(sharedAudio = false): void { this.keyframeRecovery = true; this.sharedAudio = sharedAudio; }
   dispatchCadence(at: number) { return this.videoDispatchCadence.snapshot(at); }
   canUpgradeAtKeyframe(bytes: number, frameIntervalMs: number): boolean {
     if (this.closed || this.channel.readyState !== 'open') return false;
     const queuedBytes = this.queue.reduce((total, entry) => total + entry.batch.remainingBytes,
       (this.active?.batch.remainingBytes ?? 0) + (this.pendingRepair?.batch.remainingBytes ?? 0));
     const framed = framedMediaBytes(bytes, this.maxMessageSize(), this.keyframeRecovery);
-    const pacingDebt = Math.max(0, this.nextSendAt - this.clock.now());
+    const now = this.clock.now();
+    const pacingDebt = Math.max(0, this.pacedAfterAudio(now) - now);
     const windowMs = this.keyframeRecovery ? NATIVE_KEYFRAME_DEADLINE_MS : MEDIA_DEADLINE_MS;
     // Replacing a live encoder needs room for the new keyframe and its first dependent frame.
-    return pacingDebt + this.sendTime(queuedBytes + framed) + frameIntervalMs <= windowMs;
+    return pacingDebt + this.plannedVideoSendTime(queuedBytes + framed) + frameIntervalMs <= windowMs;
   }
   close(): void {
     this.closed = true;
     this.cachedKeyframe = undefined;
     this.pendingRepair?.finish(false);
     this.pendingRepair = undefined;
+    for (const pending of this.audioQueue.splice(0)) pending.finish(false);
     for (const pending of this.queue.splice(0)) pending.finish(false);
   }
   send(frame: EncodedFrame): Promise<boolean> {
     if (this.closed || this.channel.readyState !== 'open') return Promise.resolve(false);
     const now = this.clock.now();
     const timed = this.keyframeRecovery && frame.kind === 'video';
+    const priorityAudio = this.sharedAudio && frame.kind === 'audio';
     const deadlineMs = mediaDeadlineMs(frame, timed);
-    if (!timed && !this.fitsQueue(frame, deadlineMs)) {
+    if (priorityAudio) this.expireAudio(now);
+    if (priorityAudio ? this.audioQueue.length >= 8 : !timed && !this.fitsQueue(frame, deadlineMs)) {
       this.droppedFrames++; return Promise.resolve(false);
     }
     let batch: FragmentBatch;
     try { batch = fragmentBatch(fragmentFrame(frame, this.generation, this.maxMessageSize(), timed)); }
     catch { this.droppedFrames++; return Promise.resolve(false); }
+    if (priorityAudio && this.pacedAfterAudio(now) + this.sendTime(batch.remainingBytes) > now + deadlineMs) {
+      this.droppedFrames++; return Promise.resolve(false);
+    }
     const deadline = timed ? this.nativeAdmissionDeadline(frame, batch, now, deadlineMs) : now + deadlineMs;
     if (deadline === undefined) {
       this.droppedFrames++; return Promise.resolve(false);
     }
     return new Promise(resolve => {
-      this.queue.push({ frame, batch, timed, extended: deadline > now + deadlineMs, deadline, finish: resolve });
+      if (priorityAudio) this.audioQueue.push({ batch, deadline, finish: resolve });
+      else this.queue.push({ frame, batch, timed, extended: deadline > now + deadlineMs, deadline, finish: resolve });
       if (!this.running) void this.drain();
     });
   }
@@ -118,15 +133,15 @@ export class ChannelSender {
     queue: readonly Pending[]): number | undefined {
     const queuedVideos = queue.filter(pending => pending.frame.kind === 'video').length;
     if (queuedVideos >= maxNativeRecoveryFrames) return undefined;
-    let availableAt = now, pacedUntil = this.nextSendAt, keyMs = 0;
+    let availableAt = now, pacedUntil = this.pacedAfterAudio(now), keyMs = 0;
     if (this.active?.batch.remainingBytes) {
       const active = this.schedule(this.active.batch, now, pacedUntil);
       availableAt = active.lastAt; pacedUntil = active.pacedUntil;
-      if (this.active.keyframe) keyMs = this.sendTime(this.active.batch.remainingBytes);
+      if (this.active.keyframe) keyMs = this.plannedVideoSendTime(this.active.batch.remainingBytes);
     }
     if (this.pendingRepair) {
       const repair = this.schedule(this.pendingRepair.batch, availableAt, pacedUntil);
-      if (repair.firstAt + this.sendTime(this.pendingRepair.batch.remainingBytes) <= this.pendingRepair.frame.deadline) {
+      if (repair.firstAt + this.plannedVideoSendTime(this.pendingRepair.batch.remainingBytes) <= this.pendingRepair.frame.deadline) {
         availableAt = repair.lastAt; pacedUntil = repair.pacedUntil;
       }
     }
@@ -135,7 +150,7 @@ export class ChannelSender {
       const plan = this.schedule(pending.batch, availableAt, pacedUntil);
       const fits = pending.timed ? this.fitsNativeWindow(plan, pending.deadline, keyframe)
         : plan.firstAt + this.sendTime(pending.batch.remainingBytes) <= pending.deadline;
-      if (keyframe) keyMs = fits ? this.sendTime(pending.batch.remainingBytes) : 0;
+      if (keyframe) keyMs = fits ? this.plannedVideoSendTime(pending.batch.remainingBytes) : 0;
       if (fits) { availableAt = plan.lastAt; pacedUntil = plan.pacedUntil; }
     }
     if (queuedVideos >= MAX_QUEUED_VIDEO_FRAMES && (frame.keyframe ||
@@ -150,6 +165,15 @@ export class ChannelSender {
     return undefined;
   }
   private sendTime(bytes: number): number { return minimumMediaWireBps(bytes, 1) / this.wireBps; }
+  private plannedVideoSendTime(bytes: number): number {
+    const audioWireBps = this.sharedAudio
+      ? minimumMediaWireBps(framedMediaBytes(opusPacketBytes, this.maxMessageSize()), opusPacketIntervalMs) : 0;
+    return minimumMediaWireBps(bytes, 1) / Math.max(1, this.wireBps - audioWireBps);
+  }
+  private pacedAfterAudio(now: number): number {
+    const queued = this.audioQueue.reduce((bytes, pending) => pending.deadline > now ? bytes + pending.batch.remainingBytes : bytes, 0);
+    return queued ? Math.max(now, this.nextSendAt) + this.sendTime(queued) : this.nextSendAt;
+  }
   private pacingCredit(): number {
     const oneMessageMs = this.sendTime(Math.min(12 * 1024, this.maxMessageSize() || 12 * 1024));
     return this.keyframeRecovery ? Math.max(nativeTimerCreditMs, oneMessageMs) : oneMessageMs;
@@ -157,8 +181,8 @@ export class ChannelSender {
   private schedule(batch: FragmentBatch, availableAt: number, pacedUntil = this.nextSendAt) {
     const firstAt = Math.max(availableAt, pacedUntil);
     const start = Math.max(pacedUntil, firstAt - this.pacingCredit());
-    const lastAt = Math.max(firstAt, start + this.sendTime(batch.remainingBytes - batch.lastBytes));
-    return { firstAt, lastAt, pacedUntil: start + this.sendTime(batch.remainingBytes) };
+    const lastAt = Math.max(firstAt, start + this.plannedVideoSendTime(batch.remainingBytes - batch.lastBytes));
+    return { firstAt, lastAt, pacedUntil: start + this.plannedVideoSendTime(batch.remainingBytes) };
   }
   private fitsNativeWindow({ firstAt, lastAt }: { firstAt: number; lastAt: number }, deadline: number, keyframe: boolean): boolean {
     return lastAt < deadline && (keyframe || lastAt - firstAt < MEDIA_DEADLINE_MS);
@@ -177,7 +201,15 @@ export class ChannelSender {
   }
   private async drain(): Promise<void> {
     this.running = true;
-    while (!this.closed && (this.pendingRepair || this.queue.length)) {
+    while (!this.closed && (this.audioQueue.length || this.pendingRepair || this.queue.length)) {
+      const now = this.clock.now();
+      this.expireAudio(now);
+      const audio = this.audioQueue[0];
+      if (audio) {
+        if (this.channel.readyState !== 'open') this.completeAudio(false);
+        else if (!this.sendAudioFragment(now)) await this.waitForPace(now, audio.deadline);
+        continue;
+      }
       if (this.pendingRepair) {
         const { frame, batch, allowed, finish } = this.pendingRepair;
         this.pendingRepair = undefined;
@@ -190,7 +222,8 @@ export class ChannelSender {
         finish(sent);
         continue;
       }
-      const pending = this.queue.shift()!;
+      const pending = this.queue.shift();
+      if (!pending) break;
       let sent = false;
       try { sent = await this.transmit(pending); } catch { sent = false; }
       if (!sent) this.droppedFrames++;
@@ -209,36 +242,67 @@ export class ChannelSender {
   private async sendFragments(batch: FragmentBatch, deadline: number,
     { timed, keyframe, extended = false, repairAllowed }: { timed?: boolean; keyframe?: CachedKeyframe; extended?: boolean; repairAllowed?: () => boolean }): Promise<boolean> {
     const now = this.clock.now();
-    if (timed ? !this.fitsNativeWindow(this.schedule(batch, now), deadline, Boolean(keyframe))
-      : Math.max(now, this.nextSendAt) + this.sendTime(batch.remainingBytes) > deadline) return false;
+    const pacedUntil = this.pacedAfterAudio(now);
+    if (timed ? !this.fitsNativeWindow(this.schedule(batch, now, pacedUntil), deadline, Boolean(keyframe))
+      : Math.max(now, pacedUntil) + this.plannedVideoSendTime(batch.remainingBytes) > deadline) return false;
     this.active = { batch, keyframe: Boolean(keyframe), extended };
     try {
-      let first = true;
       for (const fragment of batch.fragments) {
         while (!this.closed && this.channel.readyState === 'open') {
           const now = this.clock.now();
           if (now >= deadline || (repairAllowed && !repairAllowed())) return false;
-          if (now >= this.nextSendAt && this.channel.bufferedAmount + fragment.byteLength <= 256 * 1024) break;
-          await this.clock.sleep(Math.min(5, deadline - now, Math.max(1, this.nextSendAt - now)));
+          this.expireAudio(now);
+          const audio = this.audioQueue[0];
+          if (audio) {
+            // Yield each fragment boundary to audio while retaining a single pacing budget.
+            if (this.sendAudioFragment(now)) continue;
+          } else if (this.canSendFragment(fragment, now)) break;
+          await this.waitForPace(now, Math.min(deadline, audio?.deadline ?? Infinity));
         }
         if (this.closed || this.channel.readyState !== 'open') return false;
         const sentAt = this.clock.now();
         if (timed) {
-          if (first && !keyframe) deadline = Math.min(deadline, sentAt + MEDIA_DEADLINE_MS);
+          if (!batch.nextIndex && !keyframe) deadline = Math.min(deadline, sentAt + MEDIA_DEADLINE_MS);
           stampMediaFragment(fragment, sentAt);
         }
-        first = false;
-        this.channel.send(fragment);
+        this.submitFragment(batch, fragment);
         if (timed) this.videoDispatchCadence.note(sentAt);
-        this.sentBytes += fragment.byteLength;
-        batch.remainingBytes -= fragment.byteLength;
         if (keyframe) keyframe.submitted++;
         if (repairAllowed) this.resentFragments++;
-        // Retain one native timer tick of pacing credit across a late wakeup.
-        // The credit scales with the link budget and cannot grow during longer stalls.
-        this.nextSendAt = Math.max(this.nextSendAt, this.clock.now() - this.pacingCredit()) + this.sendTime(fragment.byteLength);
       }
       return true;
     } finally { this.active = undefined; }
+  }
+  private expireAudio(now: number): void {
+    while (this.audioQueue.length && now >= this.audioQueue[0].deadline) this.completeAudio(false);
+  }
+  private completeAudio(sent: boolean): void {
+    if (!sent) this.droppedFrames++;
+    this.audioQueue.shift()!.finish(sent);
+  }
+  private sendAudioFragment(now: number): boolean {
+    const { batch } = this.audioQueue[0];
+    const fragment = batch.fragments[batch.nextIndex];
+    if (!this.canSendFragment(fragment, now)) return false;
+    try {
+      this.submitFragment(batch, fragment);
+      if (!batch.remainingBytes) this.completeAudio(true);
+    } catch { this.completeAudio(false); }
+    return true;
+  }
+  private canSendFragment(fragment: ArrayBuffer, now: number): boolean {
+    return now >= this.nextSendAt && this.channel.bufferedAmount + fragment.byteLength <= 256 * 1024;
+  }
+  private waitForPace(now: number, deadline: number): Promise<void> {
+    return this.clock.sleep(Math.min(5, deadline - now, Math.max(1, this.nextSendAt - now)));
+  }
+  private submitFragment(batch: FragmentBatch, fragment: ArrayBuffer): void {
+    this.channel.send(fragment);
+    this.sentBytes += fragment.byteLength;
+    batch.remainingBytes -= fragment.byteLength;
+    batch.nextIndex++;
+    // Retain one native timer tick of pacing credit across a late wakeup.
+    // The credit scales with the link budget and cannot grow during longer stalls.
+    this.nextSendAt = Math.max(this.nextSendAt, this.clock.now() - this.pacingCredit()) + this.sendTime(fragment.byteLength);
   }
 }

@@ -1,5 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { ProjectPeerReceiver } from './peer-receiver.js';
+import { CONTROL_LABEL } from './protocol.js';
+import type { PlaybackClock } from './playback-clock.js';
 vi.mock('./audio.js', () => ({ ProjectAudioPlayback: class {
   async initialize() {} clear() {} async close() {}
 } }));
@@ -34,6 +36,41 @@ it('presents shared-audio video at its media deadline between poll ticks and can
     expect(drawImage).toHaveBeenCalledOnce();
     expect(frames.every(frame => frame.close.mock.calls.length === 1)).toBe(true);
   } finally { vi.useRealTimers(); }
+});
+
+it('presents native shared-audio video against queued PCM deadlines', async () => {
+  let now = 10, output!: VideoDecoderInit['output'];
+  vi.spyOn(performance, 'now').mockImplementation(() => now);
+  vi.stubGlobal('VideoDecoder', class {
+    static async isConfigSupported() { return { supported: true }; }
+    state = 'configured';
+    constructor(options: VideoDecoderInit) { output = options.output; }
+    configure() {} close() { this.state = 'closed'; }
+  });
+  const track = { requestFrame: vi.fn(), stop() {} };
+  const drawImage = vi.fn();
+  const receiver = new ProjectPeerReceiver({ pc: {} as RTCPeerConnection, onStream: vi.fn(), onError: vi.fn() });
+  const internal = receiver as unknown as {
+    canvas: object; clock: PlaybackClock; controlMessage(raw: string): Promise<void>; tick(): void;
+  };
+  internal.canvas = { width: 1920, height: 1080, getContext: () => ({ drawImage }),
+    captureStream: () => ({ getVideoTracks: () => [track], getTracks: () => [track] }) };
+  try {
+    receiver.acceptChannel({ label: CONTROL_LABEL, protocol: 'av1_nvenc', readyState: 'open',
+      send() {}, close() {} } as unknown as RTCDataChannel);
+    await internal.controlMessage(JSON.stringify({ type: 'config', generation: 1, codec: 'av01.0.09M.08', width: 1920, height: 1080, audio: true }));
+    const frame = { timestamp: 0, displayWidth: 1920, displayHeight: 1080, close: vi.fn() };
+    output(frame as unknown as VideoFrame);
+    now = 20;
+    internal.clock.observeAudio(20_000, now, true);
+    internal.clock.anchorAudio(20_000, 45);
+    now = 24;
+    internal.tick();
+    expect(drawImage).not.toHaveBeenCalled();
+    now = 25;
+    internal.tick();
+    expect(drawImage).toHaveBeenCalledWith(frame, 0, 0);
+  } finally { await receiver.close(); }
 });
 
 it.each([30, 53, 60])('renders first and sustained %ifps frames when decoding runs before the 100ms display buffer tick', async fps => {

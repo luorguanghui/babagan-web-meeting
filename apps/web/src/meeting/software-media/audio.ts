@@ -56,6 +56,8 @@ export class ProjectAudioCapture {
     }
   }
 }
+const framesPerMs = 48;
+const playbackWindowMs = 200;
 export class ProjectAudioPlayback {
   private context?: AudioContext;
   private node?: AudioWorkletNode;
@@ -63,6 +65,7 @@ export class ProjectAudioPlayback {
   private readonly timestamps: Array<{ timestampUs: number; used: number }> = [];
   private lastTimestampUs = -Infinity;
   private anchor?: number;
+  private scheduled?: { endTimestampUs: number; endFrame: number };
   private closed = false;
   track?: MediaStreamTrack;
   constructor(private readonly clock: PlaybackClock, private readonly onError: (message: string) => void) {}
@@ -75,6 +78,12 @@ export class ProjectAudioPlayback {
     this.node = new AudioWorkletNode(context, 'project-share-playback', { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2] });
     const destination = context.createMediaStreamDestination(); this.node.connect(destination);
     this.track = destination.stream.getAudioTracks()[0];
+    context.onstatechange = () => {
+      if (!this.closed && context.state !== 'running') {
+        this.anchor = undefined;
+        this.clearScheduledAudio();
+      }
+    };
     void this.resume().catch(() => undefined);
     this.makeDecoder();
   }
@@ -85,19 +94,31 @@ export class ProjectAudioPlayback {
         if (data.numberOfFrames > 5760 || data.numberOfChannels !== 2) throw new Error('Unexpected shared Opus PCM format');
         const samples = new Float32Array(data.numberOfFrames * 2);
         data.copyTo(samples, { planeIndex: 0, format: 'f32' });
-        if (this.context.state !== 'suspended') this.anchor ??= performance.timeOrigin + performance.now() - this.context.currentTime * 1000;
+        const now = performance.now(), currentTime = this.context.currentTime;
+        const canPlay = this.context.state === 'running' && currentTime > 0 && !this.track?.muted && this.track?.enabled !== false;
+        if (canPlay) this.anchor ??= now - currentTime * 1000;
         let offset = 0;
         while (offset < data.numberOfFrames) {
           const packet = this.timestamps[0];
           if (!packet) throw new Error('Shared Opus output has no packet timestamp');
           const frames = Math.min(data.numberOfFrames - offset, 960 - packet.used);
           const timestampUs = packet.timestampUs + packet.used * 1000000 / 48000;
-          const now = performance.now(); this.clock.anchor(timestampUs, now);
-          const due = this.clock.dueAt(timestampUs);
-          if (this.anchor !== undefined && this.context.state !== 'suspended' && now - due <= 200) {
-            const segment = samples.slice(offset * 2, (offset + frames) * 2);
-            const startFrame = Math.round((due + performance.timeOrigin - this.anchor) * 48);
-            this.node.port.postMessage({ samples: segment, startFrame }, [segment.buffer]);
+          this.clock.observeAudio(timestampUs, now, canPlay);
+          if (canPlay && this.anchor !== undefined && this.clock.isAnchored) {
+            const due = this.clock.audioDueAt(timestampUs);
+            const clockFrame = Math.round((due - this.anchor) * framesPerMs);
+            const currentFrame = Math.round(currentTime * 48_000);
+            const latestStart = currentFrame + playbackWindowMs * framesPerMs;
+            const nativeTimeline = this.clock.usesAudioTimeline;
+            const startFrame = nativeTimeline ? this.nativeStartFrame(timestampUs, clockFrame, currentFrame, latestStart) : clockFrame;
+            if (now - due <= playbackWindowMs && (!nativeTimeline || startFrame <= latestStart)) {
+              const segment = samples.slice(offset * 2, (offset + frames) * 2);
+              this.node.port.postMessage({ samples: segment, startFrame }, [segment.buffer]);
+              if (nativeTimeline) {
+                this.scheduled = { endTimestampUs: timestampUs + frames * 1000 / framesPerMs, endFrame: startFrame + frames };
+                this.clock.anchorAudio(timestampUs, this.anchor + startFrame / framesPerMs);
+              }
+            }
           }
           offset += frames; packet.used += frames;
           if (packet.used === 960) this.timestamps.shift();
@@ -108,11 +129,22 @@ export class ProjectAudioPlayback {
     this.decoder = decoder;
     decoder.configure({ codec: 'opus', sampleRate: 48000, numberOfChannels: 2 });
   }
+  private nativeStartFrame(timestampUs: number, clockFrame: number, currentFrame: number, latestStart: number): number {
+    if (this.scheduled) {
+      // Keep queued PCM sample-contiguous across clock corrections. A gap in
+      // source timestamps must still leave that many samples without sound.
+      const gapFrames = Math.round((timestampUs - this.scheduled.endTimestampUs) * framesPerMs / 1000);
+      const next = this.scheduled.endFrame + (gapFrames > framesPerMs ? gapFrames : 0);
+      if (gapFrames >= -framesPerMs && next >= currentFrame && next <= latestStart) return next;
+    }
+    // After an underrun, give a live packet one render quantum to reach the worklet.
+    return Math.max(clockFrame, currentFrame + 128);
+  }
   async resume(): Promise<void> {
-    if (!this.context || this.closed) return;
-    if (this.context.state === 'suspended') this.node?.port.postMessage({ type: 'clear' });
-    await this.context.resume();
+    if (!this.context || this.closed || this.context.state === 'running') return;
+    this.clearScheduledAudio();
     this.anchor = undefined;
+    await this.context.resume();
   }
   packet(data: Uint8Array, timestampUs: number): void {
     if (this.closed || !this.decoder || this.decoder.state !== 'configured' || this.decoder.decodeQueueSize >= 8 || this.timestamps.length >= 8 || timestampUs <= this.lastTimestampUs) return;
@@ -122,8 +154,12 @@ export class ProjectAudioPlayback {
       this.lastTimestampUs = timestampUs;
     } catch (error) { this.timestamps.pop(); this.onError(String(error)); }
   }
+  private clearScheduledAudio(): void {
+    this.scheduled = undefined;
+    this.node?.port.postMessage({ type: 'clear' });
+  }
   clear(): void {
-    this.node?.port.postMessage({ type: 'clear' }); this.timestamps.length = 0; this.lastTimestampUs = -Infinity;
+    this.clearScheduledAudio(); this.timestamps.length = 0; this.lastTimestampUs = -Infinity;
     if (this.decoder && this.decoder.state !== 'closed') this.decoder.close();
     if (!this.closed && this.context && this.node) this.makeDecoder();
   }

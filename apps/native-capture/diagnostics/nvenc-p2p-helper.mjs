@@ -59,6 +59,12 @@ const helper = await createNativeCaptureServer({
       actual[input + 1] = 'testsrc2=size=1920x1080:rate=120,scroll=h=0.0015';
       actual[filter + 1] = 'realtime=limit=0.05,settb=1/1000000,setpts=RTCTIME-RTCSTART,' + actual[filter + 1].replace('hwdownload,format=bgra,', '');
     }
+    if (process.env.BABAGAN_TEST_VIDEO_PAUSES === '1') {
+      const videoFilter = actual.indexOf('-vf') + 1;
+      // Stop video capture periodically, then model an acquisition backlog on resumption.
+      actual[videoFilter] = actual[videoFilter].replace('showinfo@capture_input=',
+        "select='not(between(mod(t,5),2,3.25))',setpts='PTS-if(between(mod(T,5),3.25,4.35),0.17/TB,0)',showinfo@capture_input=");
+    }
     actual.splice(actual.indexOf('-fps_mode'), 0, '-threads:v', '1', '-thread_queue_size', '1');
     return spawn(exe, actual, { windowsHide: true, shell: false });
   }

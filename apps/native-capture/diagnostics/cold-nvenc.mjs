@@ -19,6 +19,7 @@ const revision = arg('revision', 'workspace'), routes = arg('routes', 'direct,tu
 const repeats = Number(arg('repeats', '2')), seconds = Number(arg('seconds', '12')), viewers = Number(arg('viewers', '2'));
 const chart = process.env.BABAGAN_TEST_PAN_SOURCE ? resolve(process.env.BABAGAN_TEST_PAN_SOURCE) : undefined;
 const quality = process.argv.includes('--quality');
+const audio = process.argv.includes('--audio'), videoPauses = process.argv.includes('--video-pauses');
 const profiles = { direct: null, turn: null,
   hostcold: { coldMs: 4200, coldMbps: 3.6, steadyMbps: 30, rttMs: 6, queueMs: 35, icePriority: true },
   hoststall: { coldMs: 2500, coldMbps: 30, steadyMbps: 0.35, rttMs: 6, queueMs: 35, icePriority: true },
@@ -26,7 +27,7 @@ const profiles = { direct: null, turn: null,
   lowrtt: { coldMs: 4200, coldMbps: 3.6, steadyMbps: 30, rttMs: 6, queueMs: 35, icePriority: true },
   weak: { coldMs: 60000, coldMbps: 3.6, steadyMbps: 3.6, rttMs: 12, queueMs: 35 },
   wan: { coldMs: 4200, coldMbps: 4, steadyMbps: 14, rttMs: 80, queueMs: 45 } };
-if (!process.env.BABAGAN_TEST_FFMPEG || (quality && !chart) || !routes.every(r => Object.hasOwn(profiles, r)) || !codecs.every(c => ['av1', 'h265', 'rtp-av1'].includes(c))
+if (!process.env.BABAGAN_TEST_FFMPEG || (quality && !chart) || (videoPauses && !audio) || !routes.every(r => Object.hasOwn(profiles, r)) || !codecs.every(c => ['av1', 'h265', 'rtp-av1'].includes(c))
   || !Number.isInteger(repeats) || repeats < 1 || repeats > 20 || ![1, 2].includes(viewers) || !Number.isInteger(seconds) || seconds < 5 || seconds > 60)
   throw new Error('Invalid cold-run arguments');
 const temp = await mkdtemp(join(resolve(tmpdir()), 'babagan-cold-')), out = resolve(root, 'output/native-validation/cold-' + Date.now());
@@ -74,7 +75,7 @@ try {
     }
   }
   await writeFile(join(out, 'manifest.json'), JSON.stringify({ revision, head: execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim(),
-    routes, codecs, seconds, repeats, viewers, profiles, codeHashes, quality,
+    routes, codecs, seconds, repeats, viewers, profiles, codeHashes, quality, audio, videoPauses,
     stimulus: chart ? { type: 'pan-chart', sha256: createHash('sha256').update(await readFile(chart)).digest('hex') } : { type: 'testsrc2' }
   }, null, 2));
   site = await preview({ ...config, preview: { host: '127.0.0.1', port: 0, headers: {
@@ -83,7 +84,7 @@ try {
   const origin = 'http://127.0.0.1:' + site.httpServer.address().port;
   for (let i = 0; i <= viewers; i++)
     browsers.push(await chromium.launch({ channel: 'msedge', headless: true, args: edgeLaunchArguments('', origin).filter(a => !a.startsWith('--user-data-dir') && !a.startsWith('--app=')).map(a => routes.some(route => route.startsWith('host')) && a.startsWith('--disable-features=') ? a + ',WebRtcHideLocalIpsWithMdns' : a) }));
-  console.log(JSON.stringify({ out, revision, routes, codecs, repeats, seconds, viewers, browser: browsers[0].version() }));
+  console.log(JSON.stringify({ out, revision, routes, codecs, repeats, seconds, viewers, audio, videoPauses, browser: browsers[0].version() }));
   const plan = [];
   const finalMatrix = process.argv.includes('--final-matrix');
   for (let repeat = 1; repeat <= repeats; repeat++) {
@@ -119,7 +120,8 @@ try {
             await Promise.all(contexts.map(ctx => ctx.addInitScript(value => { globalThis.testTurn = value; }, server)));
           }
           helper = worker('./nvenc-p2p-helper.mjs', [origin, 'auto', compiled],
-            { BABAGAN_COLD_TRACE: '1', BABAGAN_TEST_QUALITY_PANEL: quality ? '1' : '0', ...(chart ? { BABAGAN_TEST_PAN_SOURCE: chart } : {}) });
+            { BABAGAN_COLD_TRACE: '1', BABAGAN_TEST_QUALITY_PANEL: quality ? '1' : '0', BABAGAN_TEST_VIDEO_PAUSES: videoPauses ? '1' : '0',
+              ...(chart ? { BABAGAN_TEST_PAN_SOURCE: chart } : {}) });
           [tx, ...rx] = await Promise.all(contexts.map(ctx => ctx.newPage()));
           const peers = new Map([['sender', tx], ...ids.map((id, i) => [id, rx[i]])]);
           await Promise.all([tx, ...rx].map(async (page, i) => {
@@ -127,8 +129,10 @@ try {
               return target.evaluate(data => globalThis.coldDeliver?.(data), m).catch(() => undefined); };
             await page.exposeFunction('coldPublish', m => hostShim ? hostShim.route(m, deliver) : deliver(m));
             page.on('pageerror', error => errors.push([Date.now(), i, error.message]));
-            await page.goto(origin + '/apps/native-capture/diagnostics/nvenc-p2p.html?session=' + session + '&cold=1&role=' + (i ? 'viewer&id=' + ids[i - 1] : 'sender'));
+            await page.goto(origin + '/apps/native-capture/diagnostics/nvenc-p2p.html?session=' + session + '&cold=1&sound=' + Number(audio)
+              + '&role=' + (i ? 'viewer&id=' + ids[i - 1] : 'sender'));
             await page.waitForFunction(() => typeof globalThis.start === 'function');
+            if (audio) await page.locator('video').click();
           }));
           gpuStart = await gpuStatus();
           const grant = await request(helper, session);
@@ -147,9 +151,9 @@ try {
           const end = joinMs + seconds * 1000;
           while (Date.now() < end) {
             const [sender, ...receivers] = await Promise.all([tx, ...rx].map(p => p.evaluate(async () => {
-              const { time, state, project, allProject, transport, offers, errors, presentedFrames, physicalDecoderSupport, capture, videoWidth, videoHeight, drawAges } = await globalThis.snapshot();
+              const { time, state, project, allProject, transport, offers, errors, presentedFrames, physicalDecoderSupport, capture, videoWidth, videoHeight, drawAges, audioProbe, audioWorkletProbe } = await globalThis.snapshot();
               return { time, state, project, allProject, transport, offers, errors, presentedFrames, physicalDecoderSupport,
-                capture, videoWidth, videoHeight, drawAges, visibility: globalThis.document.visibilityState };
+                capture, videoWidth, videoHeight, drawAges, audioProbe, audioWorkletProbe, visibility: globalThis.document.visibilityState };
             })));
             samples.push({ sender, receivers });
             await sleep(Math.max(0, Math.min(450, end - Date.now())));
@@ -210,6 +214,8 @@ try {
           const payloadBps = (start, stop) =>
             stop > start ? nativePayload.filter(e => e[0] >= start).reduce((total, e) => total + e[4], 0) * 8000 / (stop - start) : 0;
           const qualityEvents = events.filter(e => e[1] === 'quality');
+          const gaps = kind => events.filter(e => e[1] === kind && e[3] < nativeEnd).map(e => [Math.round(e[3] - joinMs), e[2]]);
+          const audioArrivals = events.filter(e => e[1] === 'received' && e[6] === 'audio' && e[0] < nativeEnd);
           const drawAges = samples.flatMap(sample => sample.receivers[i]?.drawAges ?? []).filter(Number.isFinite).sort((a, b) => a - b);
           const drawAgeP95 = drawAges.length ? Math.round(drawAges[Math.ceil(drawAges.length * 0.95) - 1]) : undefined;
           return { identity, route: last?.transport.candidate, state: last?.state, codec: events.filter(e => e[1] === 'channel' && String(e[3]).endsWith('_nvenc')).map(e => e[3])[0],
@@ -226,6 +232,9 @@ try {
             rtpPresented, rtpFps: firstRtp === undefined ? null : rtpPresented * 1000 / (end - firstRtp),
             rtpCodec: last?.transport.videoCodec,
             ...(quality ? { quality: qualityEvents.map(e => [Math.round(e[0] - joinMs), e[2], e[3], e[4]]) } : {}),
+            ...(audio ? { audioGaps: gaps('audioGap'), audioWorkletGaps: gaps('audioWorkletGap'), audioArrivals: audioArrivals.length,
+              audioProbe: last?.audioProbe, audioWorkletProbe: last?.audioWorkletProbe,
+              audioMaxReceiveGapMs: Math.round(Math.max(0, ...audioArrivals.slice(1).map((e, j) => e[0] - audioArrivals[j][0]))) } : {}),
             finalMode: last?.project?.implementation ?? (last?.transport?.videoRtp ? 'rtp' : 'none'),
             firstMs: times.length ? Math.round(times[0] - joinMs) : null, presented: totalPresented, fpsBuckets: buckets,
             longestPostFirstGapMs: times.length ? Math.round(Math.max(end - times.at(-1), 0, ...between)) : null,

@@ -258,3 +258,97 @@ it('expires an admitted key-blocked delta when the channel stops draining', asyn
     expect(submitted).not.toContain(2);
   } finally { vi.useRealTimers(); }
 });
+
+it('keeps native Opus packets flowing through the recorded AV1 recovery burst', async () => {
+  vi.useFakeTimers({ toFake: ['performance', 'setTimeout'] });
+  try {
+    const sent: Array<{ at: number; fragment: ReturnType<typeof parseFragment>; bytes: number }> = [];
+    const sender = new ChannelSender({ bufferedAmount: 0, readyState: 'open', send(data) {
+      sent.push({ at: performance.now(), fragment: parseFragment(data), bytes: data.byteLength });
+    } }, 7, () => 12288, 10_000_000, {
+      now: () => performance.now(), sleep: ms => new Promise(resolve => setTimeout(resolve, Math.max(16, ms)))
+    });
+    sender.enableKeyframeRecovery(true);
+    const burst = [
+      [0, 122719], [33, 13401], [35, 1631], [46, 19314], [81, 24159], [82, 12846],
+      [111, 2053], [112, 16254], [148, 14229], [150, 6488], [175, 178564], [192, 32798]
+    ];
+    const events = burst.map(([at, bytes], id) => ({ at, frame: { ...video, id, keyframe: id === 10, data: new Uint8Array(bytes) } }));
+    const audio = Array.from({ length: 22 }, (_, id) => ({ at: 5 + id * 20,
+      frame: { kind: 'audio' as const, id, keyframe: true, data: new Uint8Array(320), timestampUs: id * 20_000 } }));
+    await vi.advanceTimersByTimeAsync(1000);
+    const arrivals = [...events, ...audio].sort((left, right) => left.at - right.at);
+    const attempts = arrivals.map(({ at, frame }) =>
+      new Promise<boolean>(resolve => setTimeout(() => { void sender.send(frame).then(resolve); }, at)));
+    await vi.runAllTimersAsync();
+    const results = await Promise.all(attempts);
+    expect(results.filter((_, index) => arrivals[index].frame.kind === 'audio')).toEqual(audio.map(() => true));
+    expect(results.filter((_, index) => arrivals[index].frame.kind === 'video').slice(-2)).toEqual([true, true]);
+    const sentAudio = sent.filter(item => item.fragment.kind === 'audio');
+    expect(sentAudio.map(item => item.fragment.id)).toEqual(audio.map(item => item.frame.id));
+    expect(Math.max(...sentAudio.map((item, index) => item.at - 1000 - audio[index].at))).toBeLessThanOrEqual(20);
+    const key = sent.filter(item => item.fragment.kind === 'video' && item.fragment.id === 10);
+    expect(key.map(item => item.fragment.index)).toEqual(Array.from({ length: 15 }, (_, index) => index));
+    expect(sentAudio.some(item => key[0].at < item.at && item.at < key.at(-1)!.at)).toBe(true);
+    for (const group of Map.groupBy(sent, item => item.at).values()) {
+      expect(group.reduce((total, item) => total + item.bytes, 0)).toBeLessThanOrEqual(3 * 12288);
+    }
+  } finally { vi.useRealTimers(); }
+});
+
+it('expires priority audio at 150 ms under backpressure while a keyframe is still active', async () => {
+  vi.useFakeTimers({ toFake: ['performance', 'setTimeout'] });
+  try {
+    const submitted: string[] = [];
+    const channel = { bufferedAmount: 256 * 1024, readyState: 'open' as const, send(data: ArrayBuffer) {
+      const { kind, id } = parseFragment(data);
+      submitted.push(`${kind}:${id}`);
+    } };
+    const sender = new ChannelSender(channel, 7, () => 12288, 10_000_000);
+    sender.enableKeyframeRecovery(true);
+    const key = sender.send({ ...video, data: new Uint8Array(20_000) });
+    await vi.advanceTimersByTimeAsync(10);
+    const audio = { kind: 'audio' as const, id: 1, keyframe: true, data: new Uint8Array(320), timestampUs: 10_000 };
+    let result: boolean | undefined;
+    void sender.send(audio).then(sent => { result = sent; });
+    await vi.advanceTimersByTimeAsync(149);
+    expect(result).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(result).toBe(false);
+    expect(submitted).toEqual([]);
+    channel.bufferedAmount = 0;
+    const fresh = sender.send({ ...audio, id: 2, timestampUs: 160_000 });
+    await vi.runAllTimersAsync();
+    expect(await Promise.all([key, fresh])).toEqual([true, true]);
+    expect(submitted).toEqual(['audio:2', 'video:1', 'video:1']);
+  } finally { vi.useRealTimers(); }
+});
+
+it('uses available data channel space for audio while a larger repair fragment waits', async () => {
+  vi.useFakeTimers({ toFake: ['performance', 'setTimeout'] });
+  try {
+    const submitted: string[] = [];
+    const channel = { bufferedAmount: 0, readyState: 'open' as const, send(data: ArrayBuffer) {
+      const { kind } = parseFragment(data);
+      submitted.push(kind);
+    } };
+    const sender = new ChannelSender(channel, 7, () => 12288, 10_000_000);
+    sender.enableKeyframeRecovery(true);
+    const key = sender.send(video);
+    await vi.runAllTimersAsync();
+    expect(await key).toBe(true);
+    channel.bufferedAmount = 256 * 1024 - 400;
+    let repaired: boolean | undefined;
+    const repair = sender.repairKeyframe(video.id, [1], () => true).then(sent => { repaired = sent; });
+    const audio = sender.send({ kind: 'audio', id: 1, keyframe: true, data: new Uint8Array(320), timestampUs: 20_000 });
+    await vi.advanceTimersByTimeAsync(20);
+    expect(submitted).toEqual(['video', 'video', 'video', 'audio']);
+    expect(repaired).toBeUndefined();
+    channel.bufferedAmount = 0;
+    await vi.runAllTimersAsync();
+    expect(await audio).toBe(true);
+    await repair;
+    expect(repaired).toBe(true);
+    expect(sender.resentFragments).toBe(1);
+  } finally { vi.useRealTimers(); }
+});

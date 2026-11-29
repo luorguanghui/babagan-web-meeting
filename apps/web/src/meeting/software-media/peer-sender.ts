@@ -75,7 +75,7 @@ export class ProjectPeerSender {
           if (!this.started) { this.started = true; void this.begin().catch(error => { if (!this.closed) deps.onError(String(error)); }); }
         } else if (message.type === 'ready' && message.generation === this.generation && !this.decoderReady) {
           this.keyframeRecovery = Boolean(deps.nativeNvenc && message.keyframeRecovery);
-          if (this.keyframeRecovery) this.pacer?.enableKeyframeRecovery();
+          if (this.keyframeRecovery) this.pacer?.enableKeyframeRecovery(this.deps.stream.getAudioTracks().length > 0);
           this.decoderReady = true; this.startDelivery();
         } else if (message.type === 'feedback' && message.generation === 0 && !this.started) {
           this.receiverSupportsFeedback = true;
