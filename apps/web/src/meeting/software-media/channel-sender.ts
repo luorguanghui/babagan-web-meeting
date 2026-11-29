@@ -2,8 +2,11 @@ import { fragmentFrame, MAX_QUEUED_VIDEO_FRAMES, MEDIA_DEADLINE_MS, type Encoded
 interface Channel { readyState: RTCDataChannelState; bufferedAmount: number; send(data: ArrayBuffer): void; }
 interface Pending { frame: EncodedFrame; created: number; finish: (sent: boolean) => void; }
 const wireOverhead = 1.12;
+export function minimumMediaWireBps(bytes: number): number {
+  return bytes * wireOverhead * 8000 / MEDIA_DEADLINE_MS;
+}
 export function fitsMediaDeadline(bytes: number, wireBps: number): boolean {
-  return bytes * wireOverhead * 8000 <= wireBps * MEDIA_DEADLINE_MS;
+  return minimumMediaWireBps(bytes) <= wireBps;
 }
 export class ChannelSender {
   private readonly queue: Pending[] = [];
@@ -17,6 +20,9 @@ export class ChannelSender {
     private readonly clock = { now: () => performance.now(), sleep: (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms)) }) {}
   setBitrate(bps: number): void {
     if (!Number.isFinite(bps) || bps <= 0) throw new Error('Invalid channel bitrate');
+    if (bps === this.wireBps) return;
+    const now = this.clock.now();
+    if (this.nextSendAt > now) this.nextSendAt = now + (this.nextSendAt - now) * this.wireBps / bps;
     this.wireBps = bps;
   }
   close(): void {

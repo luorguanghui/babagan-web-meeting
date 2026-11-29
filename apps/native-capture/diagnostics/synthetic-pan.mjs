@@ -9,7 +9,8 @@ export function panArguments(base, source, realtime = true) {
   const filter = args.indexOf('-vf') + 1;
   const x = "mod(if(lt(mod(t,90),30),n*10,if(lt(mod(t,90),60),n*14,480))+if(lt(mod(t,15),12),0,1000),2176)";
   const y = "mod(if(lt(mod(t,90),30),500,if(lt(mod(t,90),60),n*8,n*18))+if(lt(mod(t,15),12),0,550),1224)";
-  const motion = `loop=loop=-1:size=1:start=0,crop=1920:1080:x='${x}':y='${y}',hflip=enable='gte(mod(t,15),12)',${realtime ? 'realtime,' : ''}`;
-  args[filter] = args[filter].replace('hwdownload,format=bgra,', motion);
+  const motion = `loop=loop=-1:size=1:start=0,crop=1920:1080:x='${x}':y='${y}',hflip=enable='gte(mod(t,15),12)',`;
+  const clock = realtime ? 'realtime=limit=0.05,settb=1/1000000,setpts=RTCTIME-RTCSTART,' : '';
+  args[filter] = motion + clock + args[filter].replace('hwdownload,format=bgra,', '');
   return args;
 }

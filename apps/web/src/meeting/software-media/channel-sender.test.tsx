@@ -23,6 +23,14 @@ it('refuses oversized frame budget before sending any partial reference frame', 
   expect(await sender.send(video)).toBe(false);
   expect(link.sent.length).toBe(0);
 });
+it('charges already submitted bytes at the updated pace so an in-budget recovery frame is not rejected', async () => {
+  const link = connection();
+  const sender = new ChannelSender(link.channel, 7, () => 12288, 2_000_000, link.clock);
+  expect(await sender.send({ ...video, data: new Uint8Array(12_000) })).toBe(true);
+  sender.setBitrate(4_200_000);
+  expect(await sender.send({ ...video, id: 2, data: new Uint8Array(56_000) })).toBe(true);
+  expect(link.now()).toBeLessThan(150);
+});
 it('isolates a stalled viewer from a healthy independent connection and bounds waiting', async () => {
   const blocked = connection(256 * 1024), healthy = connection();
   const slow = new ChannelSender(blocked.channel, 7, () => 12288, 8000000, blocked.clock);

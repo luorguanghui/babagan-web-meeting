@@ -1,6 +1,6 @@
 # Cold NVENC viewer joins
 
-This diagnostic opens a 1920×1080 high-motion synthetic screen through the production native helper, waits half a second, and joins two fresh viewers simultaneously. Each viewer has its own foreground headless Edge process. Signaling uses local Playwright IPC. Media uses real ICE, DTLS, SCTP, the native NVENC child, and the browser decoder. The test uses generated pixels only.
+This diagnostic opens a 1920×1080 high-motion synthetic screen through the production native helper, waits half a second, and joins one or two fresh viewers. Each viewer has its own foreground headless Edge process. Signaling uses local Playwright IPC. Media uses real ICE, DTLS, SCTP, the native NVENC child, and the browser decoder. The test uses generated pixels only.
 
 From the repository root, set `BABAGAN_TEST_FFMPEG` to the bundled executable. TURN trials use the optional loopback-only server dependency described in [TRANSITIONS.md](TRANSITIONS.md).
 
@@ -12,6 +12,18 @@ node apps/native-capture/diagnostics/cold-nvenc.mjs --routes=cold,direct,turn --
 
 The first invocation compiles the specified release from Git. The second compiles the working tree. Both request the 10 Mbps policy and use the real capability probes. The `av1` treatment requests normal native-auto negotiation. The `h265` treatment requests HEVC-first negotiation. The attempted protocol, actual helper encoder(s), decoder configuration, RTP offers, and final active mode show whether the requested codec survived negotiation.
 
+For a text and chart workload with rapid viewport movement and cuts, generate the fixed fixture and use it for both versions. The manifest records the fixture hash along with the compiled source hashes.
+
+```powershell
+python apps/native-capture/diagnostics/make-pan-source.py
+$env:BABAGAN_TEST_PAN_SOURCE = (Resolve-Path 'output/native-pan-source/pan-source.png').Path
+foreach ($viewerCount in 1,2) {
+  node apps/native-capture/diagnostics/cold-nvenc.mjs --revision=ed06959 --routes=direct,hostcold --codecs=av1,h265 --repeats=2 --seconds=18 "--viewers=$viewerCount"
+  node apps/native-capture/diagnostics/cold-nvenc.mjs --routes=direct,hostcold --codecs=av1,h265 --repeats=2 --seconds=18 "--viewers=$viewerCount"
+}
+node apps/native-capture/diagnostics/cold-nvenc.mjs --routes=hoststall --codecs=av1 --repeats=1 --seconds=16 --viewers=1
+```
+
 For a release comparison run `--routes=cold,direct,turn,hostcold,lowrtt,weak --repeats=2 --seconds=12 --final-matrix`. This repeats the primary routes, runs each supplementary constrained route once for both codecs, then watches one dual-viewer AV1 join for 30 seconds after the cold bottleneck clears. All trials use the same compiled code. The output manifest records hashes of the compiled helper and browser JavaScript.
 
 | Route | Local media treatment |
@@ -22,10 +34,11 @@ For a release comparison run `--routes=cold,direct,turn,hostcold,lowrtt,weak --r
 | `weak` | 3.6 Mbps throughout a 12-second observation, with the same delay and queue |
 | `lowrtt` | Same capacity schedule as `cold`; short ICE checks have priority over the shaped media queue. Actual ICE RTT is in each peer's stats |
 | `hostcold` | Same capacity schedule without TURN. ICE advertises a host-side UDP proxy bound to the test machine; the harness verifies both remote candidate ports against the proxy. The local candidate can be peer-reflexive because the proxy rewrites ports. |
+| `hoststall` | The same direct UDP proxy starts at 30 Mbps for 2.5 seconds and then drops to 0.35 Mbps for the rest of the trial. ICE checks retain priority. |
 | `wan` | Shared 4 Mbps for 4.2 seconds, then 14 Mbps, with added base RTT 80 ms and maximum queue 45 ms |
 
 The shaper acts on UDP ChannelData returned by node-turn to clients, including SCTP retransmissions. Its capacity is shared across peers and directions. Queue overflow drops whole datagrams. The first ChannelData packet larger than 600 bytes starts the capacity timer. The network configuration of the host is unchanged.
 
-Observations are saved to `output/native-validation/cold-<timestamp>`, with one JSON file per completed or failed trial plus a rolling summary. No frame is required before observation starts. Each viewer gets per-second presentation counts, time to first frame, interval before the first RTP offer, worst observed native presentation gap (including terminal silence), and chosen transport. Presentation totals use the HTML video element’s presented-frame counter and account for skipped callbacks or a reset on stream replacement. The confirmed interior gap separately bounds the longest hold between observations when the counter advances by more than one. Native frames are counted only before the first RTP offer. Frames during handover and after browser RTP starts appear separately in the all-path counts. Codec rejection before a first native picture can therefore legitimately produce zero native presentations.
+Observations are saved to `output/native-validation/cold-<timestamp>`, with one JSON file per completed or failed trial plus a rolling summary. No frame is required before observation starts. Each viewer gets per-second presentation counts, time to first frame, interval before the first RTP offer, worst observed native presentation gap (including terminal silence), and chosen transport. Presentation totals use the HTML video element’s presented-frame counter and account for skipped callbacks or a reset on stream replacement. The confirmed interior gap separately bounds the longest hold between observations when the counter advances by more than one. Native frames and reconstructed payload bytes are counted before the first RTP offer, including the wait for the first native picture in the rate denominator. The last five seconds are also reported for a viewer that keeps the native path. Actual browser RTP presentations use the video track source and have their own time to first picture, count and rate. Codec rejection before a first native picture can therefore produce zero native presentations.
 
 Raw events carry wall-clock milliseconds. Sender events include frame admission/result, generation, queue size, control messages, codec errors, offers and policy decisions. Receiver events include codec probes and configurations, reconstructed access units, real decoder output and HTML video presentations. Helper rows contain output time, codec, target bitrate, source index, capture time in microseconds, keyframe flag, length in bytes and encoder instance. Only metadata is saved.

@@ -41,7 +41,7 @@ function count(field, increment = 1) {
   seconds[second] ??= { received: 0, presented: 0 };
   seconds[second][field] += increment;
 }
-let share, viewer, pc, track, presentedFrames = 0;
+let share, viewer, pc, track, presentedFrames = 0, presentationPath;
 const report = reason => errors.push(String(reason));
 const send = type => (to, value, generation) => bus.postMessage({ type, value, generation, from: identity, to });
 const peer = (iceServers, iceTransportPolicy) => {
@@ -141,7 +141,11 @@ if (role === 'viewer') {
   });
   viewer.subscribe(() => {
     const stream = viewer.getStream();
-    if (stream && video.srcObject !== stream) { video.srcObject = stream; void video.play().catch(report); void motion?.attach(stream).catch(report); }
+    if (stream && video.srcObject !== stream) {
+      presentationPath = viewer.getProjectStats()?.implementation ? 'native' : 'rtp';
+      video.srcObject = stream;
+      void video.play().catch(report); void motion?.attach(stream).catch(report);
+    }
     if (withAudio && stream?.getAudioTracks().length && !meter) {
       audioContext = new AudioContext({ sampleRate: 48000 }); meter = audioContext.createAnalyser();
       const silent = audioContext.createGain(); silent.gain.value = 0;
@@ -150,7 +154,7 @@ if (role === 'viewer') {
     }
   });
   const presented = (_time, metadata) => {
-    motion?.presented(_time); cold?.mark('presented', metadata.presentedFrames, metadata.mediaTime);
+    motion?.presented(_time); cold?.mark('presented', metadata.presentedFrames, metadata.mediaTime, presentationPath);
     count('presented', metadata.presentedFrames - presentedFrames);
     presentedFrames = metadata.presentedFrames; video.requestVideoFrameCallback(presented);
   };
@@ -210,7 +214,7 @@ window.snapshot = async () => {
     remoteCandidate: stats.find(s => s.id === pair?.remoteCandidateId)?.candidateType,
     remotePort: cold ? stats.find(s => s.id === pair?.remoteCandidateId)?.port : undefined, relayProtocol: candidate?.relayProtocol,
     availableOutgoingBitrate: pair?.availableOutgoingBitrate, rttMs: pair?.currentRoundTripTime * 1000, videoCodec: stats.find(s => s.id === rtp?.codecId)?.mimeType,
-    framesEncoded: rtp?.framesEncoded, framesDecoded: rtp?.framesDecoded, encoderImplementation: rtp?.encoderImplementation,
+    framesEncoded: rtp?.framesEncoded, framesDecoded: rtp?.framesDecoded, bytesReceived: rtp?.bytesReceived, encoderImplementation: rtp?.encoderImplementation,
     dtls: stats.find(s => s.type === 'transport')?.dtlsState,
     dataChannels: stats.filter(s => s.type === 'data-channel').map(({ label, state, messagesSent, messagesReceived }) =>
       ({ label, state, messagesSent, messagesReceived })),

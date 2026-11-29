@@ -17,8 +17,10 @@ const root = fileURLToPath(new URL('../../../', import.meta.url));
 const arg = (name, fallback) => process.argv.find(a => a.startsWith('--' + name + '='))?.split('=')[1] ?? fallback;
 const revision = arg('revision', 'workspace'), routes = arg('routes', 'direct,turn,cold').split(','), codecs = arg('codecs', 'av1,h265').split(',');
 const repeats = Number(arg('repeats', '2')), seconds = Number(arg('seconds', '12')), viewers = Number(arg('viewers', '2'));
+const chart = process.env.BABAGAN_TEST_PAN_SOURCE ? resolve(process.env.BABAGAN_TEST_PAN_SOURCE) : undefined;
 const profiles = { direct: null, turn: null,
   hostcold: { coldMs: 4200, coldMbps: 3.6, steadyMbps: 30, rttMs: 6, queueMs: 35, icePriority: true },
+  hoststall: { coldMs: 2500, coldMbps: 30, steadyMbps: 0.35, rttMs: 6, queueMs: 35, icePriority: true },
   cold: { coldMs: 4200, coldMbps: 3.6, steadyMbps: 30, rttMs: 12, queueMs: 35 },
   lowrtt: { coldMs: 4200, coldMbps: 3.6, steadyMbps: 30, rttMs: 6, queueMs: 35, icePriority: true },
   weak: { coldMs: 60000, coldMbps: 3.6, steadyMbps: 3.6, rttMs: 12, queueMs: 35 },
@@ -71,13 +73,15 @@ try {
     }
   }
   await writeFile(join(out, 'manifest.json'), JSON.stringify({ revision, head: execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim(),
-    routes, codecs, seconds, repeats, viewers, profiles, codeHashes }, null, 2));
+    routes, codecs, seconds, repeats, viewers, profiles, codeHashes,
+    stimulus: chart ? { type: 'pan-chart', sha256: createHash('sha256').update(await readFile(chart)).digest('hex') } : { type: 'testsrc2' }
+  }, null, 2));
   site = await preview({ ...config, preview: { host: '127.0.0.1', port: 0, headers: {
         'Cross-Origin-Opener-Policy': 'same-origin', 'Cross-Origin-Embedder-Policy': 'require-corp'
       } } });
   const origin = 'http://127.0.0.1:' + site.httpServer.address().port;
   for (let i = 0; i <= viewers; i++)
-    browsers.push(await chromium.launch({ channel: 'msedge', headless: true, args: edgeLaunchArguments('', origin).filter(a => !a.startsWith('--user-data-dir') && !a.startsWith('--app=')).map(a => routes.includes('hostcold') && a.startsWith('--disable-features=') ? a + ',WebRtcHideLocalIpsWithMdns' : a) }));
+    browsers.push(await chromium.launch({ channel: 'msedge', headless: true, args: edgeLaunchArguments('', origin).filter(a => !a.startsWith('--user-data-dir') && !a.startsWith('--app=')).map(a => routes.some(route => route.startsWith('host')) && a.startsWith('--disable-features=') ? a + ',WebRtcHideLocalIpsWithMdns' : a) }));
   console.log(JSON.stringify({ out, revision, routes, codecs, repeats, seconds, viewers, browser: browsers[0].version() }));
   const plan = [];
   const finalMatrix = process.argv.includes('--final-matrix');
@@ -106,14 +110,15 @@ try {
         }));
         try {
           contexts = await Promise.all(browsers.map(b => b.newContext({ viewport: { width: 1280, height: 720 } })));
-          if (route === 'hostcold')
+          if (route.startsWith('host'))
             hostShim = localHostShaper(profiles[route]);
           else if (route !== 'direct') {
             relay = worker('./loopback-turn.mjs', [], profiles[route] ? { BABAGAN_TURN_SHAPING: JSON.stringify(profiles[route]) } : {});
             const server = await message(relay);
             await Promise.all(contexts.map(ctx => ctx.addInitScript(value => { globalThis.testTurn = value; }, server)));
           }
-          helper = worker('./nvenc-p2p-helper.mjs', [origin, 'auto', compiled], { BABAGAN_COLD_TRACE: '1' });
+          helper = worker('./nvenc-p2p-helper.mjs', [origin, 'auto', compiled],
+            { BABAGAN_COLD_TRACE: '1', ...(chart ? { BABAGAN_TEST_PAN_SOURCE: chart } : {}) });
           [tx, ...rx] = await Promise.all(contexts.map(ctx => ctx.newPage()));
           const peers = new Map([['sender', tx], ...ids.map((id, i) => [id, rx[i]])]);
           await Promise.all([tx, ...rx].map(async (page, i) => {
@@ -134,8 +139,9 @@ try {
           const end = joinMs + seconds * 1000;
           while (Date.now() < end) {
             const [sender, ...receivers] = await Promise.all([tx, ...rx].map(p => p.evaluate(async () => {
-              const { time, state, project, allProject, transport, offers, errors, presentedFrames, physicalDecoderSupport } = await globalThis.snapshot();
-              return { time, state, project, allProject, transport, offers, errors, presentedFrames, physicalDecoderSupport, visibility: globalThis.document.visibilityState };
+              const { time, state, project, allProject, transport, offers, errors, presentedFrames, physicalDecoderSupport, capture, videoWidth, videoHeight } = await globalThis.snapshot();
+              return { time, state, project, allProject, transport, offers, errors, presentedFrames, physicalDecoderSupport,
+                capture, videoWidth, videoHeight, visibility: globalThis.document.visibilityState };
             })));
             samples.push({ sender, receivers });
             await sleep(Math.max(0, Math.min(450, end - Date.now())));
@@ -159,35 +165,49 @@ try {
         }
         const end = (joinMs ?? Date.now()) + seconds * 1000, spans = events => events.filter(e => e[0] >= joinMs && e[0] <= end);
         const reports = ids.map((identity, i) => {
-          const events = spans(viewerEvents[i] ?? []), times = events.filter(e => e[1] === 'presented').map(e => e[0]);
+          const events = spans(viewerEvents[i] ?? []), presentations = events.filter(e => e[1] === 'presented');
+          const times = presentations.map(e => e[0]);
           const between = times.slice(1).map((t, j) => t - times[j]), off = senderEvents.filter(e => e[1] === 'offer' && e[4] === identity);
           const firstFallback = off.find(e => e[2] === 'rtp'), last = samples.at(-1)?.receivers[i];
-          const nativeEnd = Math.min(end, firstFallback?.[0] ?? end), native = times.filter(t => t < nativeEnd);
+          const nativeEnd = Math.min(end, firstFallback?.[0] ?? end);
+          const native = presentations.filter(e => e[4] === 'native' && e[0] < nativeEnd).map(e => e[0]);
+          const firstRtp = presentations.find(e => e[4] === 'rtp')?.[0];
           const nativeGaps = native.slice(1).map((t, j) => t - native[j]);
           const nativeFreezeMs = Math.round(Math.max(native.length ? nativeEnd - native.at(-1) : nativeEnd - joinMs, 0, ...nativeGaps));
           const buckets = Array(seconds).fill(0);
-          let previousCounter = 0, totalPresented = 0, nativePresented = 0, skippedCallbacks = 0, confirmedNativeGap = 0, lastNativeAt;
-          for (const [timestamp, name, counter] of events) {
-            if (name !== 'presented') continue;
+          const nativePayload = events.filter(e => e[1] === 'received' && e[0] < nativeEnd);
+          const tailAt = end - 5000;
+          let previousCounter = 0, totalPresented = 0, nativePresented = 0, rtpPresented = 0, tailNativePresented = 0;
+          let skippedCallbacks = 0, confirmedNativeGap = 0, lastNativeAt;
+          for (const [timestamp, , counter, , path] of presentations) {
             // A busy renderer can present multiple frames between callbacks. A stream replacement can reset its counter.
             const delta = counter >= previousCounter ? counter - previousCounter : counter;
             previousCounter = counter;
             skippedCallbacks += Math.max(0, delta - 1);
             totalPresented += delta;
-            if (timestamp < nativeEnd) {
+            if (path === 'rtp') rtpPresented += delta;
+            if (path === 'native' && timestamp < nativeEnd) {
               nativePresented += delta;
+              if (timestamp >= tailAt) tailNativePresented += delta;
               if (lastNativeAt !== undefined && delta > 0) confirmedNativeGap = Math.max(confirmedNativeGap, (timestamp - lastNativeAt) / delta);
               lastNativeAt = timestamp;
             }
             const bin = Math.floor((timestamp - joinMs) / 1000);
             if (bin >= 0 && bin < seconds) buckets[bin] += delta;
           }
+          const payloadBps = (start, stop) =>
+            nativePayload.filter(e => e[0] >= start).reduce((total, e) => total + e[4], 0) * 8000 / (stop - start);
           return { identity, route: last?.transport.candidate, state: last?.state, codec: events.filter(e => e[1] === 'channel' && String(e[3]).endsWith('_nvenc')).map(e => e[3])[0],
             nativePresented, nativeFps: nativePresented * 1000 / (nativeEnd - joinMs), nativeWindowMs: nativeEnd - joinMs, nativeFreezeMs,
+            nativeReceivedBps: payloadBps(joinMs, nativeEnd), tailNativeFps: nativeEnd === end ? tailNativePresented / 5 : null,
+            tailNativeReceivedBps: nativeEnd === end ? payloadBps(tailAt, end) : null,
             confirmedInteriorNativeGapMs: Math.round(confirmedNativeGap),
             firstNativeMs: native.length ? Math.round(native[0] - joinMs) : null, nativeDecoded: events.filter(e => e[1] === 'decoded' && e[0] < nativeEnd).length,
             configuredCodecs: [...new Set(events.filter(e => e[1] === 'decoderConfig').map(e => e[2].codec))],
             afterRtpOfferPresented: totalPresented - nativePresented, skippedCallbacks,
+            firstRtpMs: firstRtp === undefined ? null : Math.round(firstRtp - joinMs),
+            rtpPresented, rtpFps: firstRtp === undefined ? null : rtpPresented * 1000 / (end - firstRtp),
+            rtpCodec: last?.transport.videoCodec,
             finalMode: last?.project?.implementation ?? (last?.transport?.videoRtp ? 'rtp' : 'none'),
             firstMs: times.length ? Math.round(times[0] - joinMs) : null, presented: totalPresented, fpsBuckets: buckets,
             longestPostFirstGapMs: times.length ? Math.round(Math.max(end - times.at(-1), 0, ...between)) : null,
