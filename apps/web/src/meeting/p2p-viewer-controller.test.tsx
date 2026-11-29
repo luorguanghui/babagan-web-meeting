@@ -161,6 +161,7 @@ function makeHarness(options: {
   turnProvider?: 'coturn';
   now?: () => number;
   attachRemoteControl?: P2pViewerControllerDependencies['attachRemoteControl'];
+  isRemoteControlEngaged?: (peer: RTCPeerConnection) => boolean;
 } = {}) {
   let healthCheck: (() => Promise<void>) | undefined;
   const signaling: P2pViewerSignaling = {
@@ -169,6 +170,7 @@ function makeHarness(options: {
   const onFallback = vi.fn();
   const controller = new P2pViewerController(signaling, iceServers, {
     attachRemoteControl: options.attachRemoteControl,
+    isRemoteControlEngaged: options.isRemoteControlEngaged,
     createPeerConnection: (servers) => {
       const pc = new FakeRTCPeerConnection({ iceServers: servers });
       options.onPcCreated?.(pc);
@@ -1111,6 +1113,58 @@ describe('p2p viewer controller', () => {
     expect(controller.getState()).toBe('p2p');
     expect(signaling.sendRetry).toHaveBeenCalledExactlyOnceWith('sharer-1');
     expect(signaling.sendBye).not.toHaveBeenCalled();
+  });
+
+  it('keeps the live peer through repeated freezes and packet loss during remote control', async () => {
+    let engaged = true;
+    let controlledPeer: RTCPeerConnection | undefined;
+    const { controller, signaling, runHealthCheck } = makeHarness({
+      attachRemoteControl: (_channel, pc) => { controlledPeer = pc; return () => undefined; },
+      isRemoteControlEngaged: pc => engaged && pc === controlledPeer
+    });
+    await controller.acceptOffer('sharer-1', advertiseRemoteControl('v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\n'));
+    const pc = FakeRTCPeerConnection.instances[0];
+    expect(controlledPeer).toBe(pc);
+    const stream = makeStream();
+    pc.fireTrack('video', stream).unmute();
+    await vi.advanceTimersByTimeAsync(0);
+
+    const samplePoorQuality = async (count: number) => {
+      for (let sample = 0; sample < count; sample++) {
+        pc.statsPacketsReceived += 17;
+        pc.statsPacketsLost += 3;
+        pc.statsFreezeCount++;
+        await vi.advanceTimersByTimeAsync(1_000);
+        await runHealthCheck();
+      }
+    };
+
+    await samplePoorQuality(20);
+    expect(controller.getState()).toBe('p2p');
+    expect(controller.getStream()).toBe(stream);
+    expect(signaling.sendRetry).not.toHaveBeenCalled();
+
+    engaged = false;
+    await samplePoorQuality(7);
+    expect(signaling.sendRetry).not.toHaveBeenCalled();
+    await samplePoorQuality(1);
+    expect(signaling.sendRetry).toHaveBeenCalledExactlyOnceWith('sharer-1');
+    controller.close();
+  });
+
+  it('recovers when decoding genuinely stops during remote control', async () => {
+    const { controller, signaling, runHealthCheck } = makeHarness({ isRemoteControlEngaged: () => true });
+    await controller.acceptOffer('sharer-1', 'offer');
+    const pc = FakeRTCPeerConnection.instances[0];
+    pc.autoProgress = false;
+    pc.fireTrack('video', makeStream()).unmute();
+    await vi.advanceTimersByTimeAsync(0);
+
+    await vi.advanceTimersByTimeAsync(P2P_RTP_STALL_TIMEOUT_MS);
+    await runHealthCheck();
+    expect(signaling.sendRetry).toHaveBeenCalledExactlyOnceWith('sharer-1');
+    expect((await controller.getQualitySource())?.ice?.lastRetryReason).toBe('media-stalled');
+    controller.close();
   });
 
   it('paces recovery requests during sustained loss even while frames continue decoding', async () => {

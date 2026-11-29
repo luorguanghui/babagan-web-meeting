@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { NATIVE_CAPTURE_PACKET_MAGIC } from '@meeting/contracts';
-import { initializeNativeCaptureConnection, readNativeCaptureConnection, openNativeVideoTrack, captureNativeScreen, getNativePacingStats, NativeCaptureError } from './native-capture.js';
+import type { ClientHost } from '../client/host-bridge.js';
+import { initializeNativeCaptureConnection, readNativeCaptureConnection, openNativeVideoTrack, captureNativeScreen, captureWindowsScreen, getNativePacingStats, NativeCaptureError } from './native-capture.js';
 import { createScreenShareController } from './screen-share.js';
 
 const token = 'a'.repeat(43);
@@ -54,6 +55,74 @@ function packet(sequence: number, timestamp = 1_000_001_000) {
 const format = JSON.stringify({ type: 'format', format: 'I420', width: 4, height: 2, frameRate: 60 });
 const sourceProof = { kind: 'sole-active-monitor', activeDisplayCount: 1, outputIndex: 0 };
 const attestedFormat = JSON.stringify({ ...JSON.parse(format), source: sourceProof });
+
+describe('standalone Windows screen consent', () => {
+  const start = (mode: 'native' | 'browser' | 'cancel') => {
+    let sessionId: string | undefined;
+    const permission = Promise.withResolvers<{ sessionId: string; mode: string; port?: number; token?: string }>();
+    const requests = vi.fn((method: string, params?: Record<string, unknown>) => {
+      if (method !== 'capture.start') return Promise.resolve();
+      sessionId = params?.sessionId as string;
+      return permission.promise;
+    });
+    const events = new EventTarget();
+    const host: ClientHost = { platform: 'windows', request: requests as ClientHost['request'], subscribe(listener) {
+      const forward = (event: Event) => listener((event as CustomEvent).detail);
+      events.addEventListener('host', forward);
+      return () => events.removeEventListener('host', forward);
+    } };
+    const h = nativeHarness();
+    const open = vi.fn<typeof openNativeVideoTrack>((config, rate, deps) => openNativeVideoTrack(config, rate, { ...h.deps, ...deps }));
+    const createStream = (track: MediaStreamTrack) => ({ getVideoTracks: () => [track] }) as MediaStream;
+    return { ...h, host, requests, open, createStream, id: () => sessionId, approve: () => {
+      permission.resolve({ sessionId: sessionId!, mode, ...(mode === 'native' ? connection : {}) });
+    }, stopFromHost(id?: string) {
+      events.dispatchEvent(new CustomEvent('host', { detail: { v: 1, event: 'capture.ended', sessionId: id ?? sessionId } }));
+    } };
+  };
+
+  it('opens only the individually approved monitor and ends it on native Stop', async () => {
+    const h = start('native');
+    const pending = captureWindowsScreen(h.host, { video: { frameRate: 60 } }, h);
+    expect(h.open).not.toHaveBeenCalled();
+    expect(h.id()).toBeDefined();
+    h.approve();
+    await vi.waitFor(() => expect(h.createSocket).toHaveBeenCalledOnce());
+    expect(h.open).toHaveBeenCalledWith(connection, 60, expect.objectContaining({ sourcePolicy: 'single-active-monitor' }));
+    h.socket.open(); h.socket.message(attestedFormat); h.socket.message(packet(1));
+    const stream = await pending;
+    const track = stream?.getVideoTracks()[0];
+    expect(track?.getSettings().displaySurface).toBe('monitor');
+    const ended = vi.fn();
+    track?.addEventListener('ended', ended);
+    h.stopFromHost(crypto.randomUUID());
+    expect(ended).not.toHaveBeenCalled();
+    h.stopFromHost();
+    expect(ended).toHaveBeenCalledOnce();
+    expect(h.socket.close).toHaveBeenCalledOnce();
+    expect(h.requests).toHaveBeenLastCalledWith('capture.stop', { sessionId: h.id() }, expect.any(Object));
+  });
+
+  it('cancels native consent before frames can be opened, even if approval replies late', async () => {
+    const h = start('native');
+    const abort = new AbortController();
+    const pending = captureWindowsScreen(h.host, { video: true }, { ...h, signal: abort.signal });
+    abort.abort();
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+    h.approve();
+    expect(h.open).not.toHaveBeenCalled();
+    expect(h.requests).toHaveBeenLastCalledWith('capture.stop', { sessionId: h.id() }, expect.any(Object));
+  });
+
+  it.each(['browser', 'cancel'] as const)('separates explicit browser fallback from local refusal (%s)', async mode => {
+    const h = start(mode);
+    const pending = captureWindowsScreen(h.host, { video: true }, h);
+    h.approve();
+    if (mode === 'browser') await expect(pending).resolves.toBeUndefined();
+    else await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+    expect(h.open).not.toHaveBeenCalled();
+  });
+});
 
 function httpStream(parts: Uint8Array[]) {
   const cancel = vi.fn(); let index = 0;

@@ -4,6 +4,7 @@ import { parseRemoteControlMessage, sendRemoteControlMessage, REMOTE_REQUEST_TIM
 
 interface HostLink {
   channel: RTCDataChannel;
+  pc: RTCPeerConnection;
   isAvailable: () => boolean;
   refresh: () => void;
 }
@@ -43,6 +44,7 @@ export class RemoteControlHost {
     private readonly getNickname: (identity: string) => string | undefined) {}
 
   getSnapshot = () => this.status;
+  isEngagedOn = (peer: RTCPeerConnection): boolean => this.current?.link.pc === peer;
   subscribe = (listener: () => void) => { this.listeners.add(listener); return () => this.listeners.delete(listener); };
 
   setSignalingAvailable(available: boolean): void {
@@ -56,6 +58,7 @@ export class RemoteControlHost {
     let disposed = false;
     const link: HostLink = {
       channel,
+      pc,
       isAvailable: () => !disposed && this.signalingAvailable && channel.readyState === 'open'
         && track.readyState === 'live' && directConnection(pc),
       refresh: () => {

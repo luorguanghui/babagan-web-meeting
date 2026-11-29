@@ -2,10 +2,11 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.Globalization;
-using System.Linq;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
+using System.Text;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 
@@ -58,14 +59,18 @@ namespace Babagan {
   }
 
   internal sealed class RemoteControl : IDisposable {
+    readonly Form meeting;
     readonly RemoteControlLease lease;
     readonly RemoteInput input = new RemoteInput();
     readonly Timer watchdog = new Timer { Interval = 250 };
     readonly Action<string> stopped;
-    RemoteControlNotice notice;
+    DesktopConsentNotice consent;
+    DesktopActivityNotice activity;
+    Action stopSharing;
     TaskCompletionSource<bool> approval;
 
-    internal RemoteControl(Func<bool> sharing, Action<string> stopped) {
+    internal RemoteControl(Form meeting, Func<bool> sharing, Action<string> stopped) {
+      this.meeting = meeting;
       this.stopped = stopped;
       var normalUser = IsStandardUser();
       var clock = Stopwatch.StartNew();
@@ -75,7 +80,7 @@ namespace Babagan {
       watchdog.Tick += (_, e) => {
         lease.Check();
         if (!lease.Active && input.HasHeldInput && RemoteInput.IsOrdinaryDesktop()) input.Release();
-        if (notice == null && !input.HasHeldInput) watchdog.Stop();
+        if (consent == null && !lease.Active && !input.HasHeldInput) watchdog.Stop();
       };
     }
 
@@ -84,37 +89,76 @@ namespace Babagan {
       var decision = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
       approval = decision;
       try {
-        string name = new string(nickname.Where(character => !Char.IsControl(character) && Char.GetUnicodeCategory(character) != UnicodeCategory.Format).ToArray()).Trim();
-        notice = new RemoteControlNotice(name.Length == 0 ? "参会者" : name, () => {
-          if (!lease.Approve(id)) return;
-          notice.ShowActive();
-          approval = null;
-          decision.TrySetResult(true);
-        }, () => lease.Stop(id));
-        notice.Show();
+        var name = DisplayName(nickname);
+        consent = new DesktopConsentNotice(meeting, "允许远程控制？", "请确认请求人身份。允许后，对方可用键盘和鼠标操作这台电脑，你可以随时停止控制。",
+          "允许远程控制", "拒绝", () => Approve(id, name, decision), () => lease.Stop(id), "请求人  " + name, "Babagan · 远程协助");
+        consent.Show();
         watchdog.Start();
       } catch { lease.Stop(id); }
       return decision.Task;
     }
 
+    void Approve(string id, string name, TaskCompletionSource<bool> decision) {
+      if (!lease.Approve(id)) return;
+      try {
+        DismissConsent();
+        ActivityNotice().Present(name, () => lease.Stop(id));
+        approval = null;
+        decision.TrySetResult(true);
+      } catch { lease.Stop(id); }
+    }
+
     internal bool Apply(string id, Dictionary<string, object> command) {
       if (!lease.AcceptsInput(id)) return false;
-      if (input.Apply(command)) return true;
+      if (input.Apply(command, activity != null && activity.HasStopHotkey)) return true;
       lease.Stop(id);
       return false;
     }
     internal bool Pulse(string id) { return lease.Pulse(id); }
     internal void Stop(string id = null) { lease.Stop(id); }
 
+    internal void SetSharingNotice(bool active, Action stopSharing) {
+      this.stopSharing = active ? stopSharing : null;
+      if (!lease.Active) ShowSharingNotice();
+    }
+
+    DesktopActivityNotice ActivityNotice() {
+      if (activity == null) activity = new DesktopActivityNotice(meeting);
+      return activity;
+    }
+
+    void ShowSharingNotice() {
+      if (stopSharing != null) ActivityNotice().Present(null, stopSharing);
+      else if (activity != null) { activity.Dispose(); activity = null; }
+    }
+
+    void DismissConsent() {
+      var dialog = consent;
+      consent = null;
+      if (dialog != null) dialog.Dismiss();
+    }
+
     void OnStopped(string id) {
       input.Release();
-      var window = notice;
-      notice = null;
-      if (window != null) window.Dispose();
+      DismissConsent();
       var pending = approval;
       approval = null;
       if (pending != null) pending.TrySetResult(false);
       else stopped(id);
+      ShowSharingNotice();
+    }
+
+    static string DisplayName(string nickname) {
+      var name = new StringBuilder(nickname.Length);
+      for (var i = 0; i < nickname.Length;) {
+        var length = Char.IsSurrogatePair(nickname, i) ? 2 : 1;
+        var category = CharUnicodeInfo.GetUnicodeCategory(nickname, i);
+        if (category != UnicodeCategory.Control && category != UnicodeCategory.Format && category != UnicodeCategory.Surrogate
+            && category != UnicodeCategory.LineSeparator && category != UnicodeCategory.ParagraphSeparator) name.Append(nickname, i, length);
+        i += length;
+      }
+      var result = name.ToString().Trim();
+      return result.Length == 0 ? "参会者" : result;
     }
 
     static bool IsStandardUser() {
@@ -123,77 +167,327 @@ namespace Babagan {
       }
     }
 
-    public void Dispose() { lease.Stop(); watchdog.Dispose(); }
+    public void Dispose() {
+      stopSharing = null;
+      lease.Stop();
+      ShowSharingNotice();
+      watchdog.Dispose();
+    }
   }
 
-  internal sealed class RemoteControlNotice : Form {
-    const int HotKeyId = 1;
-    readonly Label message = new Label();
-    readonly Button allow = new Button { Text = "允许", AutoSize = true };
-    readonly Button stop = new Button { Text = "拒绝", AutoSize = true };
-    readonly string nickname;
-    readonly Action revoke;
-    IntPtr hotkeyWindow;
-    IntPtr lastForeground;
+  internal sealed class DesktopConsentNotice : Form {
+    readonly Rectangle workArea;
+    readonly Label heading, requester, explanation;
+    readonly Button declineButton, allowButton;
+    readonly Action decline;
+    IntPtr previousForeground;
+    Rectangle badge;
 
-    internal RemoteControlNotice(string nickname, Action approve, Action revoke) {
-      this.nickname = nickname;
-      this.revoke = revoke;
-      lastForeground = GetForegroundWindow();
-      Text = "Babagan 远程协助";
-      AccessibleName = Text;
-      Font = SystemFonts.MessageBoxFont;
+    internal DesktopConsentNotice(Form owner, string title, string detail, string allowText, string declineText,
+        Action allow, Action decline, string requester = null, string windowTitle = "Babagan") {
+      this.decline = decline;
+      workArea = Screen.FromControl(owner).WorkingArea;
+      previousForeground = GetForegroundWindow();
+      Icon = owner.Icon;
+      Text = windowTitle;
+      AccessibleName = title;
       StartPosition = FormStartPosition.Manual;
-      FormBorderStyle = FormBorderStyle.FixedToolWindow;
-      TopMost = true;
+      Location = workArea.Location;
       ShowInTaskbar = false;
-      AutoScaleMode = AutoScaleMode.Dpi;
-      ClientSize = new Size(345, 128);
-      var workArea = Screen.PrimaryScreen.WorkingArea;
-      Location = new Point(workArea.Right - Width - 12, workArea.Top + 12);
-      message.Dock = DockStyle.Fill;
-      message.Padding = new Padding(12, 10, 12, 4);
-      message.Text = nickname + " 请求通过键盘和鼠标操作这台电脑。\r\n请确认对方身份，再决定是否允许。";
-      var buttons = new FlowLayoutPanel { Dock = DockStyle.Bottom, FlowDirection = FlowDirection.RightToLeft, Height = 39, Padding = new Padding(6, 0, 6, 6) };
-      buttons.Controls.Add(stop);
-      buttons.Controls.Add(allow);
-      Controls.Add(message);
-      Controls.Add(buttons);
-      CancelButton = stop;
-      allow.Click += (_, e) => approve();
-      stop.Click += (_, e) => revoke();
-      FormClosing += (_, e) => { e.Cancel = true; BeginInvoke(revoke); };
+      TopMost = true;
+      FormBorderStyle = FormBorderStyle.FixedDialog;
+      MinimizeBox = MaximizeBox = false;
+      BackColor = DesktopNoticeStyle.Canvas;
+      AutoScaleMode = AutoScaleMode.None;
+
+      heading = DesktopNoticeStyle.TextLabel(title, DesktopNoticeStyle.Heading, DesktopNoticeStyle.Ink);
+      this.requester = DesktopNoticeStyle.TextLabel(requester ?? "", DesktopNoticeStyle.Strong, DesktopNoticeStyle.Ink);
+      this.requester.AccessibleName = requester;
+      this.requester.TextAlign = ContentAlignment.TopLeft;
+      this.requester.UseCompatibleTextRendering = true; // Wrap unbroken nicknames as well as words.
+      this.requester.Visible = requester != null;
+      explanation = DesktopNoticeStyle.TextLabel(detail, DesktopNoticeStyle.Body, DesktopNoticeStyle.Muted);
+      explanation.TextAlign = ContentAlignment.TopLeft;
+      declineButton = new LocalNoticeButton(declineText, false);
+      allowButton = new LocalNoticeButton(allowText, true) { TabIndex = 1 };
+      declineButton.Click += (_, e) => decline();
+      allowButton.Click += (_, e) => allow();
+      Controls.AddRange(new Control[] { heading, this.requester, explanation, declineButton, allowButton });
+      CancelButton = declineButton;
+      ActiveControl = declineButton;
+    }
+
+    protected override void OnLoad(EventArgs e) {
+      using (var graphics = CreateGraphics()) {
+        Func<int, int> px = value => DesktopNoticeStyle.Pixels(graphics, value);
+        var width = Math.Min(px(480), workArea.Width - (Width - ClientSize.Width) - px(24));
+        var padding = px(24);
+        var gap = px(12);
+        var badgeSize = px(40);
+        var innerWidth = width - 2 * padding;
+        var headingLeft = padding + badgeSize + gap;
+        var headingWidth = innerWidth - badgeSize - gap;
+        var headingHeight = DesktopNoticeStyle.Measure(graphics, heading, headingWidth).Height;
+        var requesterHeight = requester.Text.Length == 0 ? 0 : (int)Math.Ceiling(graphics.MeasureString(requester.Text, requester.Font, headingWidth).Height);
+        var requesterGap = requesterHeight > 0 ? px(4) : 0;
+        var textHeight = headingHeight + requesterGap + requesterHeight;
+        var headerHeight = Math.Max(badgeSize, textHeight);
+        var headerTop = padding + (headerHeight - textHeight) / 2;
+        badge = new Rectangle(padding, padding, badgeSize, badgeSize);
+        heading.SetBounds(headingLeft, headerTop, headingWidth, headingHeight);
+        requester.SetBounds(headingLeft, heading.Bottom + requesterGap, headingWidth, requesterHeight);
+        var bodyHeight = DesktopNoticeStyle.Measure(graphics, explanation, innerWidth).Height;
+        var bodyTop = padding + headerHeight + px(18);
+        explanation.SetBounds(padding, bodyTop, innerWidth, bodyHeight);
+        var buttonTop = bodyTop + bodyHeight + px(24);
+        var buttonHeight = px(40);
+        var buttonWidth = Math.Min((innerWidth - gap) / 2, Math.Max(px(128),
+          Math.Max(DesktopNoticeStyle.Measure(graphics, allowButton).Width, DesktopNoticeStyle.Measure(graphics, declineButton).Width) + px(24)));
+        allowButton.SetBounds(width - padding - buttonWidth, buttonTop, buttonWidth, buttonHeight);
+        declineButton.SetBounds(allowButton.Left - gap - buttonWidth, buttonTop, buttonWidth, buttonHeight);
+        ClientSize = new Size(width, buttonTop + buttonHeight + padding);
+        Location = new Point(workArea.Left + (workArea.Width - Width) / 2, workArea.Top + (workArea.Height - Height) / 2);
+      }
+      base.OnLoad(e);
+    }
+
+    protected override void OnPaint(PaintEventArgs e) {
+      base.OnPaint(e);
+      e.Graphics.DrawIcon(Icon, badge);
+    }
+
+    protected override void OnFormClosing(FormClosingEventArgs e) {
+      base.OnFormClosing(e);
+      if (e.CloseReason != CloseReason.UserClosing) return;
+      e.Cancel = true;
+      BeginInvoke(decline);
+    }
+
+    // WinForms handles dialog keys before they reach a button's window procedure.
+    protected override bool ProcessDialogKey(Keys keyData) {
+      return LocalNoticeButton.IsInjected() || base.ProcessDialogKey(keyData);
+    }
+
+    protected override void WndProc(ref Message message) {
+      if (message.Msg == 0x0021) {
+        var foreground = GetForegroundWindow();
+        if (foreground != Handle) previousForeground = foreground;
+      }
+      base.WndProc(ref message);
+    }
+
+    internal void Dismiss() {
+      var restore = IsHandleCreated && GetForegroundWindow() == Handle;
+      Dispose();
+      if (restore && previousForeground != IntPtr.Zero) SetForegroundWindow(previousForeground);
+    }
+
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr window);
+  }
+
+  internal sealed class DesktopActivityNotice : Form {
+    const int StopHotkeyId = 1;
+    const string Shortcut = "Ctrl+Alt+F11";
+    readonly Form meeting;
+    readonly Label status = DesktopNoticeStyle.TextLabel("", DesktopNoticeStyle.Strong, DesktopNoticeStyle.Ink);
+    readonly Label detail = DesktopNoticeStyle.TextLabel("", DesktopNoticeStyle.Body, DesktopNoticeStyle.Muted);
+    readonly Label shortcut = DesktopNoticeStyle.TextLabel(Shortcut, DesktopNoticeStyle.Body, DesktopNoticeStyle.Muted);
+    readonly Button stopButton = new LocalNoticeButton("", true);
+    Action stop;
+    IntPtr hotkeyWindow;
+    Rectangle badge;
+    int cornerRadius;
+
+    internal DesktopActivityNotice(Form meeting) {
+      this.meeting = meeting;
+      StartPosition = FormStartPosition.Manual;
+      FormBorderStyle = FormBorderStyle.None;
+      ShowInTaskbar = false;
+      TopMost = true;
+      BackColor = DesktopNoticeStyle.Canvas;
+      AutoScaleMode = AutoScaleMode.None;
+      DoubleBuffered = true;
+      detail.AutoEllipsis = true;
+      shortcut.TextAlign = ContentAlignment.MiddleCenter;
+      shortcut.BackColor = DesktopNoticeStyle.SoftAccent;
+      stopButton.Click += (_, e) => { if (stop != null) stop(); };
+      Controls.AddRange(new Control[] { status, detail, shortcut, stopButton });
+    }
+
+    internal bool HasStopHotkey { get { return hotkeyWindow != IntPtr.Zero; } }
+
+    internal void Present(string nickname, Action stop) {
+      var workArea = Screen.FromControl(meeting).WorkingArea;
+      if (!IsHandleCreated) Location = workArea.Location;
+      var controlling = nickname != null;
+      // MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_F11.
+      if (controlling) {
+        if (!HasStopHotkey && RegisterHotKey(Handle, StopHotkeyId, 0x4003, 0x7A)) hotkeyWindow = Handle;
+      } else ReleaseHotkey();
+      this.stop = stop;
+      Text = controlling ? "Babagan · 远程控制中" : "Babagan · 正在共享屏幕";
+      AccessibleName = Text;
+      status.Text = controlling ? "远程控制中" : "正在共享屏幕";
+      detail.Text = nickname ?? "";
+      detail.AccessibleName = nickname;
+      detail.Visible = controlling;
+      shortcut.Visible = HasStopHotkey;
+      stopButton.Text = controlling ? "停止远程控制" : "停止共享";
+      stopButton.AccessibleDescription = HasStopHotkey ? "快捷键 " + Shortcut : null;
+      LayoutContents(workArea, controlling);
+      if (!Visible) Show();
+    }
+
+    void LayoutContents(Rectangle workArea, bool controlling) {
+      using (var graphics = CreateGraphics()) {
+        Func<int, int> px = value => DesktopNoticeStyle.Pixels(graphics, value);
+        var padding = px(16);
+        var gap = px(12);
+        var badgeSize = px(28);
+        var buttonHeight = px(36);
+        var iconGap = px(8);
+        var titleSize = DesktopNoticeStyle.Measure(graphics, status);
+        var detailSize = DesktopNoticeStyle.Measure(graphics, detail);
+        var statusWidth = controlling ? Math.Max(titleSize.Width, Math.Min(detailSize.Width, px(144))) : titleSize.Width;
+        var keySize = DesktopNoticeStyle.Measure(graphics, shortcut);
+        var keyWidth = HasStopHotkey ? keySize.Width + px(12) : 0;
+        var buttonWidth = DesktopNoticeStyle.Measure(graphics, stopButton).Width + px(24);
+        var maxWidth = workArea.Width - px(24);
+        var fixedWidth = 2 * padding + badgeSize + iconGap + gap + buttonWidth;
+        var keyInline = HasStopHotkey && fixedWidth + titleSize.Width + gap + keyWidth <= maxWidth;
+        var inlineWidth = keyInline ? gap + keyWidth : 0;
+        if (HasStopHotkey && !keyInline) statusWidth = Math.Max(statusWidth, keyWidth);
+        var width = Math.Min(fixedWidth + statusWidth + inlineWidth, maxWidth);
+        var textHeight = titleSize.Height + (controlling ? detailSize.Height : 0)
+          + (HasStopHotkey && !keyInline ? keySize.Height + px(4) : 0);
+        var height = Math.Max(buttonHeight, textHeight) + px(16);
+        var textTop = (height - textHeight) / 2;
+        var labelLeft = padding + badgeSize + iconGap;
+        var labelWidth = width - fixedWidth - inlineWidth;
+        cornerRadius = Math.Min(height / 2, px(22));
+        badge = new Rectangle(padding, (height - badgeSize) / 2, badgeSize, badgeSize);
+        status.SetBounds(labelLeft, textTop, labelWidth, titleSize.Height);
+        detail.SetBounds(labelLeft, status.Bottom, labelWidth, detailSize.Height);
+        shortcut.SetBounds(keyInline ? status.Right + gap : labelLeft, keyInline ? (height - px(24)) / 2 : detail.Bottom + px(4),
+          keyInline ? keyWidth : Math.Min(keyWidth, labelWidth), keyInline ? px(24) : keySize.Height);
+        stopButton.SetBounds(width - padding - buttonWidth, (height - buttonHeight) / 2, buttonWidth, buttonHeight);
+        ClientSize = new Size(width, height);
+        using (var outline = RoundedOutline(new Rectangle(0, 0, width, height))) Region = new Region(outline);
+        Location = new Point(workArea.Left + (workArea.Width - Width) / 2, workArea.Top + px(10));
+        Invalidate();
+      }
+    }
+
+    GraphicsPath RoundedOutline(Rectangle bounds) {
+      var diameter = 2 * cornerRadius;
+      var path = new GraphicsPath();
+      path.AddArc(bounds.Left, bounds.Top, diameter, diameter, 180, 90);
+      path.AddArc(bounds.Right - diameter, bounds.Top, diameter, diameter, 270, 90);
+      path.AddArc(bounds.Right - diameter, bounds.Bottom - diameter, diameter, diameter, 0, 90);
+      path.AddArc(bounds.Left, bounds.Bottom - diameter, diameter, diameter, 90, 90);
+      path.CloseFigure();
+      return path;
+    }
+
+    protected override void OnPaint(PaintEventArgs e) {
+      base.OnPaint(e);
+      if (cornerRadius == 0) return;
+      e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+      using (var outline = RoundedOutline(Rectangle.Inflate(ClientRectangle, -1, -1)))
+      using (var pen = new Pen(DesktopNoticeStyle.Edge)) e.Graphics.DrawPath(pen, outline);
+      e.Graphics.DrawIcon(meeting.Icon, badge);
     }
 
     protected override bool ShowWithoutActivation { get { return true; } }
 
-    internal void ShowActive() {
-      allow.Hide();
-      stop.Text = "停止远控";
-      ClientSize = new Size(ClientSize.Width, 94);
-      // MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_F11.
-      if (RegisterHotKey(Handle, HotKeyId, 0x4003, 0x7A)) hotkeyWindow = Handle;
-      message.Text = nickname + " 正在远程控制这台电脑。" + (hotkeyWindow != IntPtr.Zero ? "\r\n按 Ctrl+Alt+F11 可立即停止。" : "");
-      if (lastForeground != IntPtr.Zero && lastForeground != Handle) SetForegroundWindow(lastForeground);
+    protected override CreateParams CreateParams {
+      get {
+        var parameters = base.CreateParams;
+        parameters.ExStyle |= 0x08000080; // WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW
+        return parameters;
+      }
     }
 
     protected override void WndProc(ref Message message) {
-      if (message.Msg == 0x0312 && message.WParam.ToInt32() == HotKeyId) { revoke(); return; }
-      if (message.Msg == 0x0021) {
-        var foreground = GetForegroundWindow();
-        if (foreground != Handle) lastForeground = foreground;
+      if (message.Msg == 0x0021) { // WM_MOUSEACTIVATE
+        message.Result = new IntPtr(3); // MA_NOACTIVATE
+        return;
+      }
+      if (message.Msg == 0x0312 && message.WParam.ToInt32() == StopHotkeyId) { // WM_HOTKEY
+        if (HasStopHotkey && !LocalNoticeButton.IsInjected() && stop != null) stop();
+        return;
       }
       base.WndProc(ref message);
     }
 
     protected override void OnHandleDestroyed(EventArgs e) {
-      if (hotkeyWindow != IntPtr.Zero) { UnregisterHotKey(hotkeyWindow, HotKeyId); hotkeyWindow = IntPtr.Zero; }
+      ReleaseHotkey();
       base.OnHandleDestroyed(e);
+    }
+
+    void ReleaseHotkey() {
+      if (!HasStopHotkey) return;
+      UnregisterHotKey(hotkeyWindow, StopHotkeyId);
+      hotkeyWindow = IntPtr.Zero;
     }
 
     [DllImport("user32.dll")] static extern bool RegisterHotKey(IntPtr window, int id, uint modifiers, uint key);
     [DllImport("user32.dll")] static extern bool UnregisterHotKey(IntPtr window, int id);
-    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
-    [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr window);
+  }
+
+  internal sealed class LocalNoticeButton : Button {
+    internal LocalNoticeButton(string title, bool emphasized) {
+      Text = title;
+      Font = DesktopNoticeStyle.Strong;
+      UseMnemonic = false;
+      if (SystemInformation.HighContrast) { FlatStyle = FlatStyle.System; return; }
+      FlatStyle = FlatStyle.Flat;
+      UseVisualStyleBackColor = false;
+      BackColor = emphasized ? DesktopNoticeStyle.Action : Color.White;
+      ForeColor = emphasized ? Color.White : DesktopNoticeStyle.Ink;
+      FlatAppearance.BorderColor = emphasized ? DesktopNoticeStyle.Action : DesktopNoticeStyle.Edge;
+      FlatAppearance.MouseOverBackColor = emphasized ? DesktopNoticeStyle.ActionHover : DesktopNoticeStyle.SoftAccent;
+      FlatAppearance.MouseDownBackColor = FlatAppearance.MouseOverBackColor;
+    }
+
+    protected override void WndProc(ref Message message) {
+      // Keep local decisions and the Stop button out of the SendInput stream.
+      if ((message.Msg >= 0x0100 && message.Msg <= 0x0109 || message.Msg >= 0x0201 && message.Msg <= 0x0203) && IsInjected()) return;
+      base.WndProc(ref message);
+    }
+
+    internal static bool IsInjected() {
+      InputSource source;
+      return GetCurrentInputMessageSource(out source) && source.Origin == 2; // IMO_INJECTED
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct InputSource { internal uint Device; internal uint Origin; }
+    [DllImport("user32.dll")] static extern bool GetCurrentInputMessageSource(out InputSource source);
+  }
+
+  internal static class DesktopNoticeStyle {
+    internal static readonly Font Body = new Font("Microsoft YaHei UI", 10f);
+    internal static readonly Font Strong = new Font("Microsoft YaHei UI", 10f, FontStyle.Bold);
+    internal static readonly Font Heading = new Font("Microsoft YaHei UI", 16f, FontStyle.Bold);
+    internal static readonly Color Action = ColorTranslator.FromHtml("#a94300");
+    internal static readonly Color ActionHover = ColorTranslator.FromHtml("#78350f");
+    internal static Color Canvas { get { return SystemInformation.HighContrast ? SystemColors.Window : ColorTranslator.FromHtml("#fffcf8"); } }
+    internal static Color Ink { get { return SystemInformation.HighContrast ? SystemColors.WindowText : ColorTranslator.FromHtml("#332923"); } }
+    internal static Color Muted { get { return SystemInformation.HighContrast ? SystemColors.WindowText : ColorTranslator.FromHtml("#68412b"); } }
+    internal static Color SoftAccent { get { return SystemInformation.HighContrast ? SystemColors.Window : ColorTranslator.FromHtml("#fff0df"); } }
+    internal static Color Edge { get { return SystemInformation.HighContrast ? SystemColors.WindowText : ColorTranslator.FromHtml("#c75400"); } }
+
+    internal static Label TextLabel(string text, Font font, Color color) {
+      return new Label { Text = text, Font = font, ForeColor = color, UseMnemonic = false, TextAlign = ContentAlignment.MiddleLeft };
+    }
+
+    internal static int Pixels(Graphics graphics, int at96Dpi) { return (int)Math.Round(at96Dpi * graphics.DpiX / 96); }
+
+    internal static Size Measure(Graphics graphics, Control control, int width = Int32.MaxValue) {
+      var flags = width == Int32.MaxValue ? TextFormatFlags.SingleLine : TextFormatFlags.WordBreak;
+      return TextRenderer.MeasureText(graphics, control.Text, control.Font, new Size(width, Int32.MaxValue), TextFormatFlags.NoPrefix | flags);
+    }
   }
 }

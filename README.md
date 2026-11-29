@@ -62,14 +62,16 @@ sudo bash scripts/update.sh --app-dir /opt/babagan-web-meeting
 
 ## 项目边界
 
-Windows 10/11 的 Chrome/Edge 可作为网页收发端，并可选原生共享组件或独立 Windows 客户端。Android 客户端新增整屏共享与签名更新，首版最高30fps、暂不采集系统声音，实际设备验收由用户进行；手机浏览器保留语音与观看，整屏共享需使用客户端。macOS、Firefox、Safari 暂无完整平台验收。
+Windows 10/11 的 Chrome 和 Edge 可作为网页收发端，也可以使用原生共享组件或独立 Windows 客户端。Android 客户端支持整屏共享和签名更新。手机浏览器可加入会议、通话和观看共享。Android 整屏共享使用客户端，帧率和声音支持以设备与应用设置为准。macOS、Firefox、Safari 暂无完整平台验收。
 
 ## P2P 远程协助
 
-1. 被控电脑使用官网 Windows 客户端 0.1.7 或更新版本加入会议，启用原生采集，在 P2P 模式下选择整块屏幕。首版远控适用于一块未旋转的显示器。 [Windows 安装包](https://meet.babagan.cloud/downloads/clients/windows/0.1.7/BabaganClientSetup-0.1.7.exe)
-2. 主控从电脑或手机加入同一会议，等共享画面建立 P2P 直连，再点画面下方的 **请求远控**。被控电脑会显示 Windows 确认窗口，每次连接需要本人点击 **允许**。
+1. 被控电脑使用官网 Windows 客户端 0.1.8 或更新版本加入会议。在 P2P 模式下用 **本机全屏 · 仅画面** 共享一块未旋转的显示器，并在 Windows 确认框中点击 **开始共享**。 [Windows 安装包](https://meet.babagan.cloud/#downloads)
+2. 主控从电脑或手机加入同一会议，等共享画面建立 P2P 直连，再点画面下方的 **请求远控**。被控电脑屏幕中央会显示确认框，每次连接需要本人点击 **允许远程控制**。
 3. 电脑主控可在画面上移动鼠标、点击、拖拽、滚动和使用键盘。手机全屏时直接滑动画面移动鼠标，单点或双点在触点处点击，长按后滑动可拖拽。非全屏时，画面下方的 **触控板** 用于移动虚拟光标，点击和长按作用在当前光标处。可用 **右键** 或 **滚动** 切换触控模式，用 **键盘** 发送文字或常用按键。电脑按 `Shift+Esc` 可退出画面的键盘焦点。
-4. 双方都能停止远控。被控电脑也可以使用始终置顶的 **停止远控**，或在提示显示快捷键时按 `Ctrl+Alt+F11`。停共享、离开会议、屏幕连接切换或失去连接后，再次远控需要重新同意。
+4. 双方都能停止远控。被控电脑可以使用屏幕顶部的 **停止远程控制**，或在提示显示快捷键时按 `Ctrl+Alt+F11`。停共享、离开会议、屏幕连接切换或失去连接后，再次远控需要重新同意。远控过程中，仍能解码的画面卡顿或丢包会保留当前直连。
+
+本机全屏共享使用 Babagan 顶部的 **停止共享** 状态条。要共享窗口或电脑声音，在共享设置中切换到 **浏览器选源**，由浏览器显示来源选择和共享提示。
 
 每次只授予一位参会者控制权。首版授权面向 Windows 普通桌面，要求画面与输入使用 WebRTC 直连。网络只支持 TURN 或 SFU 时仍可观看共享。系统登录和 UAC 界面由 Windows 本地操作。
 
@@ -77,6 +79,6 @@ Windows 10/11 的 Chrome/Edge 可作为网页收发端，并可选原生共享�
 
 ## 客户端与主页
 
-主页提供网页入口、Windows 0.1.7 和 Android 0.1.6 客户端，以及供 Edge 使用的高质量共享组件。Windows 0.1.7 自带采集助手，安装器按需准备 Node.js、FFmpeg 和 WebView2。 [客户端下载](https://meet.babagan.cloud/#downloads)
+主页提供网页入口、Windows 0.1.8 和 Android 0.1.6 客户端，以及供 Edge 使用的高质量共享组件。Windows 客户端自带采集助手，安装器按需准备 Node.js、FFmpeg 和 WebView2。 [客户端下载](https://meet.babagan.cloud/#downloads)
 
-Windows 0.1.7 使用新的更新签名公钥。使用原公钥的旧客户端从官网下载并手动安装一次，后续版本通过 `windows-current/stable.json` 自动更新。`.exe` 用于手动安装，`client.zip` 由客户端验签后自动下载。Android 使用自己的下载 APK 与更新清单。 [发布与软件包说明](docs/runbooks/client-releases.md) · [手机验收步骤](docs/runbooks/android-client-testing.md)
+官网 Windows 0.1.7 起使用 `windows-current/stable.json` 的独立签名渠道。已安装官网 0.1.7 的用户在空闲时接收更新，下次启动生效。使用原公钥的旧客户端从官网下载当前 `.exe` 手动完成迁移，之后由客户端验签并下载 `client.zip`。Android 0.1.6 上的远控随网页更新，关闭并重新打开 App 后进入会议。 [发布与软件包说明](docs/runbooks/client-releases.md) · [手机验收步骤](docs/runbooks/android-client-testing.md)

@@ -5,10 +5,13 @@ import { createMeeting, e2eOrigin, localE2eMode, requireE2EConfiguration } from 
 interface NativeTestRequest { v: number; id: string; method: string; params?: Record<string, unknown>; }
 interface NativeTestState {
   pending?: NativeTestRequest;
+  capturePending?: NativeTestRequest;
   lastRequestedAt: number;
   inputs: Record<string, unknown>[];
   stops: number;
   decide(allow: boolean): void;
+  allowCapture(): void;
+  stopCapture(): void;
   revoke(): void;
 }
 type HostPage = Window & { remoteControlTest: NativeTestState };
@@ -19,22 +22,28 @@ async function installWindowsHost(context: BrowserContext) {
   await context.addInitScript(() => {
     const target = window as unknown as HostPage;
     const token = 'A'.repeat(43);
-    sessionStorage.setItem('babagan.native-capture', JSON.stringify({ port: 65431, token }));
     Object.defineProperty(navigator.mediaDevices, 'getDisplayMedia', { configurable: true, value: async () => {
-      const canvas = document.createElement('canvas');
-      canvas.width = 320; canvas.height = 180;
-      canvas.getContext('2d')?.fillRect(0, 0, 320, 180);
-      const stream = canvas.captureStream(1);
-      const [track] = stream.getVideoTracks();
-      track.getSettings = () => ({ width: 320, height: 180, displaySurface: 'monitor', deviceId: 'screen:test' });
-      return stream;
+      throw new Error('Windows native sharing must not invoke the browser picker');
     } });
 
     const channel = new EventTarget();
-    let sessionId: unknown;
+    let sessionId: unknown, captureId: unknown;
     const respond = (id: string, result: unknown) => channel.dispatchEvent(new MessageEvent('message', { data: { v: 1, id, ok: true, result } }));
     const state: NativeTestState = {
       lastRequestedAt: 0, inputs: [], stops: 0,
+      allowCapture() {
+        if (!state.capturePending) throw new Error('No screen sharing consent request');
+        const pending = state.capturePending;
+        state.capturePending = undefined;
+        captureId = pending.params?.sessionId;
+        respond(pending.id, { sessionId: captureId, mode: 'native', port: 65431, token });
+      },
+      stopCapture() {
+        if (!captureId) throw new Error('No screen sharing grant');
+        const former = captureId;
+        captureId = undefined;
+        channel.dispatchEvent(new MessageEvent('message', { data: { v: 1, event: 'capture.ended', sessionId: former } }));
+      },
       decide(allow) {
         if (!state.pending) throw new Error('No pending request');
         const pending = state.pending;
@@ -54,7 +63,8 @@ async function installWindowsHost(context: BrowserContext) {
     Object.defineProperty(chrome, 'webview', { value: Object.assign(channel, { postMessage: (request: NativeTestRequest) => {
       queueMicrotask(() => {
         const id = request.params?.sessionId;
-        if (request.method === 'client.info') respond(request.id, { protocol: 1, platform: 'windows', appVersion: '0.1.7', screenCapture: true, remoteControl: true });
+        if (request.method === 'client.info') respond(request.id, { protocol: 1, platform: 'windows', appVersion: '0.1.8', screenCapture: true, nativeDisplayConsent: true, remoteControl: true });
+        else if (request.method === 'capture.start') state.capturePending = request;
         else if (request.method === 'remoteControl.request') {
           state.lastRequestedAt = Date.now();
           state.pending = request;
@@ -74,6 +84,9 @@ async function installWindowsHost(context: BrowserContext) {
     const realFetch = window.fetch.bind(window);
     window.fetch = async (url, options) => {
       if (url !== 'http://127.0.0.1:65431/frames-http') return realFetch(url, options);
+      if (!captureId || new Headers(options?.headers).get('authorization') !== `Bearer ${token}`) {
+        throw new Error('Native frames were requested without individual screen consent');
+      }
       const { frameRate } = JSON.parse(String(options?.body));
       const metadata = new TextEncoder().encode(JSON.stringify({ type: 'format', format: 'I420', width: 320, height: 180, frameRate,
         source: { kind: 'sole-active-monitor', activeDisplayCount: 1, outputIndex: 0 } }));
@@ -93,6 +106,39 @@ async function installWindowsHost(context: BrowserContext) {
         }, 1000 / frameRate);
       }, cancel() { clearInterval(timer); } });
       return new Response(source);
+    };
+  });
+}
+
+type TouchPage = Window & { impairedQualitySince?: number };
+
+async function installAndroidViewer(context: BrowserContext) {
+  await context.addInitScript(() => {
+    const target = window as TouchPage;
+    const bridge = { onmessage: undefined as ((event: { data: string }) => void) | undefined, postMessage(body: string) {
+      const { id, method } = JSON.parse(body) as { id: string; method: string };
+      const result = method === 'client.info'
+        ? { protocol: 1, platform: 'android', appVersion: '0.1.6', screenCapture: true }
+        : {};
+      queueMicrotask(() => bridge.onmessage?.({ data: JSON.stringify({ v: 1, id, ok: true, result }) }));
+    } };
+    Object.assign(target, { BabaganAndroid: bridge });
+    const Peer = window.RTCPeerConnection;
+    window.RTCPeerConnection = class extends Peer {
+      private lossSamples = 0;
+      override async getStats(selector?: MediaStreamTrack | null) {
+        const report = await super.getStats(selector);
+        if (target.impairedQualitySince === undefined) return report;
+        const rows = new Map<string, RTCStats>();
+        for (const [key, row] of report) {
+          const media = row as RTCInboundRtpStreamStats;
+          if (media.type === 'inbound-rtp' && media.kind === 'video') {
+            const sample = ++this.lossSamples;
+            rows.set(key, { ...media, packetsReceived: sample * 100, packetsLost: sample * 30, freezeCount: sample });
+          } else rows.set(key, row);
+        }
+        return rows as unknown as RTCStatsReport;
+      }
     };
   });
 }
@@ -138,7 +184,7 @@ async function emulateLegacyViewer(context: BrowserContext) {
 
 test('Windows approval gates desktop and touch control over the real P2P screen connection', async ({ browser, page }) => {
   test.skip(!localE2eMode, 'The test substitutes the local native host and its screen capture.');
-  test.setTimeout(50_000);
+  test.setTimeout(65_000);
   await installWindowsHost(page.context());
   const meeting = await createMeeting(page);
   const slug = new URL(meeting).pathname.split('/').pop();
@@ -147,6 +193,7 @@ test('Windows approval gates desktop and touch control over the real P2P screen 
   const touchContext = await browser.newContext({ baseURL: e2eOrigin, hasTouch: true, isMobile: true,
     viewport: { width: 390, height: 844 }, deviceScaleFactor: 2 });
   await emulateLegacyViewer(legacyContext);
+  await installAndroidViewer(touchContext);
   const desktop = await desktopContext.newPage();
   const touch = await touchContext.newPage();
   const legacy = await legacyContext.newPage();
@@ -156,6 +203,8 @@ test('Windows approval gates desktop and touch control over the real P2P screen 
     await join(touch, meeting, 'Touch Viewer');
     await join(legacy, meeting, 'Legacy Viewer');
     await sharingAction(page, 'Share screen');
+    await expect.poll(() => page.evaluate(() => (window as unknown as HostPage).remoteControlTest.capturePending?.method)).toBe('capture.start');
+    await page.evaluate(() => (window as unknown as HostPage).remoteControlTest.allowCapture());
     const request = (viewer: Page) => viewer.getByRole('button', { name: 'Request remote control' });
     const surface = (viewer: Page) => viewer.getByRole('application', { name: /Remote desktop/ });
     const pending = () => page.evaluate(() => (window as unknown as HostPage).remoteControlTest.pending?.params?.nickname);
@@ -315,7 +364,15 @@ test('Windows approval gates desktop and touch control over the real P2P screen 
       await expect(touchpad).toBeVisible();
       await client.detach();
 
-      await sharingAction(page, 'Stop sharing screen');
+      await touch.evaluate(() => { (window as TouchPage).impairedQualitySince = performance.now(); });
+      await expect.poll(() => touch.evaluate(() => performance.now() - ((window as TouchPage).impairedQualitySince ?? 0)),
+        { timeout: 13_000, intervals: [1_000] }).toBeGreaterThan(9_000);
+      await expect(surface(touch)).toBeVisible();
+      const beforeQualityCheck = (await readNativeInputs(page)).length;
+      await touchpad.tap();
+      await expect.poll(() => eventsAfter(beforeQualityCheck)).toContainEqual(expect.objectContaining({ kind: 'button', down: true }));
+
+      await page.evaluate(() => (window as unknown as HostPage).remoteControlTest.stopCapture());
       await expect(surface(touch)).toHaveCount(0);
       await expect.poll(() => page.evaluate(() => (window as unknown as HostPage).remoteControlTest.stops)).toBe(1);
     });

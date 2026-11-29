@@ -22,8 +22,13 @@ namespace Babagan {
       var bytes = Encoding.UTF8.GetBytes(Package.Json().Serialize(release));
       return Package.Json().Serialize(new UpdateEnvelope { schema = 1, keyId = keyId, payloadBase64 = Convert.ToBase64String(bytes), signatureBase64 = Convert.ToBase64String(rsa.SignData(bytes, CryptoConfig.MapNameToOID("SHA256"))) });
     }
-    static int Main(string[] args) {
+    [STAThread] static int Main(string[] args) {
       var root = Path.GetFullPath(args[0]); Directory.CreateDirectory(root);
+      var launcher = Path.GetFullPath(Environment.GetCommandLineArgs()[0]);
+      ShellIdentity.WriteShortcut(launcher, root);
+      var shortcut = Path.Combine(root, ShellIdentity.ShortcutName);
+      Check(ShellIdentity.ReadShortcutAppId(shortcut) == ShellIdentity.AppId, "Shortcut does not use the same shell identity as the client");
+      Check(!ShellIdentity.StampShortcut(shortcut, Path.Combine(root, "unrelated.exe")), "A shortcut to a different program was treated as a Babagan shortcut");
       var reports = new List<DownloadProgress>();
       var progress = new DownloadProgressReporter(100, reports.Add, CancellationToken.None);
       progress.Report(0, "downloading", 0); progress.Report(10, "downloading", 100); progress.Report(25, "downloading", 200);
@@ -70,11 +75,11 @@ namespace Babagan {
       Check(!Package.TrustedUrl("https://meet.babagan.cloud:8443/"), "Alternative port accepted");
       Check(!Package.TrustedUrl("http://meet.babagan.cloud/"), "Plain HTTP accepted");
       var startFragment = "#nativeCapture=1.12345." + new string('a', 43);
-      var start = new Uri(Package.ClientStartUrl(Package.Origin + "/" + startFragment));
+      var start = new Uri(Package.ClientStartUrl(Package.Origin + "/"));
       Check(start.AbsolutePath == "/client" && start.Query == "?clientVersion=" + Package.Version, "Client opened marketing page or stale document URL");
-      Check(start.Fragment == startFragment, "Client startup lost native capture capability");
+      Check(String.IsNullOrEmpty(start.Fragment), "Client startup exposed a native capture capability");
       Reject(() => Package.ClientStartUrl("https://example.com/" + startFragment), "Untrusted client startup origin accepted");
-      Reject(() => Package.ClientStartUrl(Package.Origin + "/"), "Missing native launch capability accepted");
+      Reject(() => Package.ClientStartUrl(Package.Origin + "/" + startFragment), "Unexpected launch-wide capability accepted");
       Check(!Package.SupportedWebView("119.0.0.0"), "Old runtime accepted");
       Check(Package.SupportedWebView("156.0.4314.58"), "Validated runtime refused");
       Check(!Package.SupportedWebView("not-a-version"), "Invalid runtime accepted");

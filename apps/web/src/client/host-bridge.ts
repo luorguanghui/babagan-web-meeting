@@ -103,6 +103,7 @@ export function validClientInfo(value: unknown, platform: ClientHostInfo['platfo
   return record(value) && value.protocol === 1 && value.platform === platform
     && typeof value.appVersion === 'string' && /^\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(value.appVersion)
     && typeof value.screenCapture === 'boolean' && (value.systemAudio === undefined || typeof value.systemAudio === 'boolean')
+    && (value.nativeDisplayConsent === undefined || typeof value.nativeDisplayConsent === 'boolean')
     && (value.maxScreenFrameRate === undefined || value.maxScreenFrameRate === 30 || value.maxScreenFrameRate === 60)
     && (value.pictureInPicture === undefined || typeof value.pictureInPicture === 'boolean')
     && (value.audioRouting === undefined || typeof value.audioRouting === 'boolean')
