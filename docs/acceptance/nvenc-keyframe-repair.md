@@ -36,3 +36,7 @@ Windows 0.1.18 的 Android 直连记录中，一路发送、实收分别约 7.93
 单观看者 AV1 的实际 Windows 合成窗口也对照了五轮最大化、还原、最小化及恢复。基线和最终候选的 20 次窗口操作均保持原生，首帧各约 2.34 秒。候选的最大化可见内容变化最大间隔仍有约 356 ms。原始结果为 `dwm-transitions-1795981986877.json` 和 `dwm-transitions-1795982416078.json`。 [窗口判定方式](../../apps/native-capture/diagnostics/TRANSITIONS.md)
 
 高动态结果来自本机 Edge。Android 现场的播放阶段停顿、首幅画面和周期性模糊的主观观感、真实 Wi-Fi 与蜂窝的随机丢片、共享系统声音及双观看者的真实窗口切换留待现场复测。
+
+## 生产发布
+
+2026-11-30，Windows 0.1.19（发布序号 20）、网页和日志 API 使用构建提交 `134adfa0865ed5476166f7999b70fcd65affe6f9` 上线。服务器更新记录为 `var/releases/update-20261129T200905Z-2276157/release.json`。五个生产服务均健康。官网的签名清单、安装器、更新 ZIP 及网页入口资源与发布材料逐字节匹配。 [客户端发布记录](../runbooks/client-releases.md)
