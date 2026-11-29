@@ -2,7 +2,6 @@ import { spawn } from 'node:child_process';
 import console from 'node:console';
 import process from 'node:process';
 import { pathToFileURL, URL } from 'node:url';
-import { panArguments } from './synthetic-pan.mjs';
 const base = process.argv[4] ? pathToFileURL(process.argv[4] + '/').href : new URL('../dist/', import.meta.url).href;
 const { createNativeCaptureServer } = await import(new URL('server.js', base).href);
 const { probeNvenc } = await import(new URL('nvenc-http.js', base).href);
@@ -38,13 +37,13 @@ const helper = await createNativeCaptureServer({
     if (input < 0 || !args[input + 1].startsWith('ddagrab=') || filter < 0 || !args[filter + 1].includes('hwdownload,format=bgra,')) {
       throw new Error('Unexpected capture pipeline; synthetic source substitution failed');
     }
-    const chart = process.env.BABAGAN_TEST_PAN_SOURCE;
-    const actual = chart ? panArguments(args, chart) : [...args];
-    if (!chart) {
-      // Pace 120 Hz test input before the production 60 Hz selector and stamp actual acquisition time.
-      actual[input + 1] = 'testsrc2=size=1920x1080:rate=120,scroll=h=0.0015';
-      actual[filter + 1] = 'realtime=limit=0.05,settb=1/1000000,setpts=RTCTIME-RTCSTART,' + actual[filter + 1].replace('hwdownload,format=bgra,', '');
-    }
+    const actual = [...args];
+    // The 60 fps capture path samples DXGI at 120 Hz before its deadline-based selection.
+    actual[input + 1] = 'testsrc2=size=1920x1080:rate=120,scroll=h=0.0015';
+    // Pace at the filter output. Pacing lavfi reads allows FFmpeg to burst frames already queued by the demuxer.
+    // A testsrc2 frame counter cannot represent time lost during a CPU stall. Stamp each paced
+    // acquisition with the actual time, as DXGI does, to keep the synthetic video and real audio clocks aligned.
+    actual[filter + 1] = 'realtime=limit=0.05,settb=1/1000000,setpts=RTCTIME-RTCSTART,' + actual[filter + 1].replace('hwdownload,format=bgra,', '');
     actual.splice(actual.indexOf('-fps_mode'), 0, '-threads:v', '1', '-thread_queue_size', '1');
     return spawn(exe, actual, { windowsHide: true, shell: false });
   }

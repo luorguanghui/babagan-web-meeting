@@ -20,18 +20,12 @@ export interface MediaFragment extends EncodedFrame {
   count: number;
 }
 function validUint32(value: number): boolean { return Number.isInteger(value) && value >= 0 && value <= 0xffffffff; }
-function mediaFragmentPayloadSize(maxMessageSize: number): number {
-  const size = Math.min(MAX_MESSAGE, maxMessageSize === 0 ? MAX_MESSAGE : maxMessageSize);
-  if (!(size > HEADER_BYTES)) throw new Error('SCTP message limit is too small');
-  return Math.floor(size) - HEADER_BYTES;
-}
-export function framedMediaBytes(bytes: number, maxMessageSize: number): number {
-  return bytes + HEADER_BYTES * Math.ceil(bytes / mediaFragmentPayloadSize(maxMessageSize));
-}
 export function fragmentFrame(frame: EncodedFrame, generation: number, maxMessageSize: number): ArrayBuffer[] {
   if (!validUint32(generation) || !validUint32(frame.id) || !Number.isSafeInteger(frame.timestampUs) || frame.timestampUs < 0 ||
     !frame.data.length || frame.data.length > (frame.kind === 'audio' ? MAX_AUDIO_FRAME : MAX_FRAME)) throw new Error('Invalid media frame');
-  const payloadSize = mediaFragmentPayloadSize(maxMessageSize);
+  const size = Math.min(MAX_MESSAGE, maxMessageSize === 0 ? MAX_MESSAGE : maxMessageSize);
+  if (!(size > HEADER_BYTES)) throw new Error('SCTP message limit is too small');
+  const payloadSize = Math.floor(size) - HEADER_BYTES;
   const count = Math.ceil(frame.data.length / payloadSize);
   if (count > 256) throw new Error('Too many media fragments');
   return Array.from({ length: count }, (_, index) => {

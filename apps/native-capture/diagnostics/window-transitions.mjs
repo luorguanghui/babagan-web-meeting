@@ -24,20 +24,9 @@ const abort = new globalThis.AbortController(), guarded = new EventEmitter();
 const modeArg = process.argv.find(a => a.startsWith('--modes='))?.slice(8) ?? 'native,browser';
 const modes = modeArg.split(',');
 const codec = process.argv.find(a => a.startsWith('--codec='))?.slice(8) ?? 'auto';
-if (!['auto', 'h265', 'h264'].includes(codec)) throw new Error('Use --codec=auto, --codec=h265 or --codec=h264');
+if (!['auto', 'h264'].includes(codec)) throw new Error('Use --codec=auto or --codec=h264');
 if (!modes.length || !modes.every(m => m === 'native' || m === 'browser')) throw new Error('Invalid comparison modes');
-const revision = process.argv.find(a=>a.startsWith('--revision='))?.slice(11);
-const results = [];
-const output = resolve(root, 'output/native-validation/dwm-transitions-'+Date.now()+'.json');
-let modeInProgress;
 let site, browser, surface, helper, sender, viewer, armed = false, expectedClose = false;
-async function saveResults(failure) {
-  await mkdir(dirname(output), { recursive: true });
-  await writeFile(output,JSON.stringify({browser:browser?.version(),revision:revision??'workspace',codec,
-    source:'single-monitor Windows DWM synthetic foreground/backdrop, DXGI, loopback', traceThresholdBasisPoints:30,
-    results, failure},null,2));
-  console.log(output);
-}
 function fail(message) {
   if (!armed) return;
   armed=false; abort.abort(new Error(message)); helper?.send({ action:'stop' });
@@ -52,6 +41,7 @@ async function command(name, expect=name) {
   const done=event(guarded,expect); surface.stdin.write(name+'\n'); return done;
 }
 try {
+  const revision = process.argv.find(a=>a.startsWith('--revision='))?.slice(11);
   let source = root;
   if (revision) {
     if (!/^[a-f0-9]{7,40}$/.test(revision)) throw new Error('Expected Git commit hash');
@@ -73,8 +63,8 @@ try {
     'Cross-Origin-Opener-Policy':'same-origin','Cross-Origin-Embedder-Policy':'require-corp'}}});
   const origin='http://127.0.0.1:'+site.httpServer.address().port;
   browser=await chromium.launch({channel:'msedge',headless:true,args:edgeLaunchArguments('',origin).filter(f=>!f.startsWith('--user-data-dir')&&!f.startsWith('--app='))});
+  const results=[];
   for (const mode of modes) {
-    modeInProgress=mode;
     const context=await browser.newContext({ viewport:{width:1280,height:720} });
     [sender,viewer]=await Promise.all([context.newPage(),context.newPage()]);
     const session=randomUUID(), errors=[];
@@ -99,9 +89,7 @@ try {
     armed=true;
     const grant=event(ipc,'grant');helper.send({action:'arm',session});
     const {port,token}=await grant;
-    const joinedAt=Date.now();
-    const start=sender.evaluate(args=>globalThis.start(args),{port,token,bitrate:10_000_000,
-      codec:codec==='h265'?'auto':codec,engine:codec==='h265'?'native-hevc-first':'native-auto'});
+    const start=sender.evaluate(args=>globalThis.start(args),{port,token,bitrate:10_000_000,codec});
     const pulses=globalThis.setInterval(()=>{if(armed&&surface?.stdin.writable)surface.stdin.write('pulse\n');},65);
     try {
       await Promise.race([start,new Promise((_,reject)=>abort.signal.addEventListener('abort',()=>reject(abort.signal.reason),{once:true}))]);
@@ -137,6 +125,9 @@ try {
     }
     const samples=await viewer.evaluate(()=>globalThis.transitionSamples());
     const [tx,rx]=await Promise.all([sender,viewer].map(p=>p.evaluate(()=>globalThis.snapshot())));
+    if (codec==='h264' && mode==='native' && (tx.project?.implementation!=='h264_nvenc' || rx.project?.implementation!=='h264_nvenc')) {
+      throw new Error('Expected H.264 NVENC at both endpoints');
+    }
     const report=event(ipc,'report');helper.send({action:'report'});const raw=await report;
     const metrics=stages.map(s=>{
       const units=raw.encoded.filter(x=>x[0]>=s.at&&x[0]<s.at+650), inputs=raw.admitted.filter(x=>x[0]>=s.at&&x[0]<s.at+650);
@@ -144,10 +135,7 @@ try {
         helperAccessUnits:units.length, maxUnitBytes:Math.max(0,...units.map(x=>x[2])), keyUnits:units.filter(x=>x[3]).length,
         rejectedInputs:inputs.filter(x=>!x[2]).length,capture:analyze(raw.samples,s.at),decoded:analyze(samples.decoded,s.at),presented:analyze(samples.presented,s.at)};
     });
-    const expectedEncoder={auto:'av1_nvenc',h265:'hevc_nvenc',h264:'h264_nvenc'}[codec];
     const result={mode,readyAt,encoder:tx.project?.implementation??tx.transport.videoCodec,transport:rx.transport,
-      firstPresentedMs:samples.presented.length?Math.round(samples.presented[0][0]-joinedAt):null,
-      requestedNativeStayedActive:mode==='native' ? tx.project?.implementation===expectedEncoder && rx.project?.implementation===expectedEncoder : undefined,
       channels:rx.channels,sender:tx.project??tx.transport,errors:[...errors,...tx.errors,...rx.errors],
       stages:metrics,helperFrames:raw.samples,dxgiFrames:raw.inputPts,encoded:raw.encoded,viewer:samples};
     results.push(result);
@@ -157,10 +145,11 @@ try {
     armed=false;expectedClose=true;const closed=once(surface,'exit');surface.stdin.write('stop\n');await closed;surface=undefined;
     await context.close();
   }
-  await saveResults();
-} catch (error) {
-  await saveResults({mode:modeInProgress,message:error.message});
-  throw error;
+  const out=resolve(root,'output/native-validation');await mkdir(out,{recursive:true});
+  const path=join(out,'dwm-transitions-'+Date.now()+'.json');
+  await writeFile(path,JSON.stringify({browser:browser.version(),revision:revision??'workspace',codec,source:'single-monitor Windows DWM synthetic foreground/backdrop, DXGI, loopback',
+    traceThresholdBasisPoints:30,results},null,2));
+  console.log(path);
 } finally {
   armed=false;expectedClose=true;
   if(helper?.connected) {const done=once(helper,'exit');helper.send({action:'stop'});await done;}

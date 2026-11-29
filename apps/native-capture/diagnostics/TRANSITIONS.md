@@ -19,7 +19,7 @@ node apps/native-capture/diagnostics/window-transitions.mjs --local-dwm --revisi
 node apps/native-capture/diagnostics/window-transitions.mjs --local-dwm --modes=native
 ```
 
-For AV1-first use `--codec=auto`. Both commands also accept `--codec=h265` and `--codec=h264`. A native result records whether both endpoints kept the requested encoder.
+Both commands accept `--codec=h264`. In native mode the test verifies that both endpoints identify the stream as `h264_nvenc`.
 
 A WinForms window displays a synthetic inventory with text and charts surrounded by a green tracking border. After the viewer presents the window, the fixture issues five cycles of maximize, restore-to-normal, minimize and restore-from-minimized. The final two cycles add four seconds of idle time before maximize and minimize. The release comparison compiles the selected Git revision in a temporary directory, using the installed workspace dependencies.
 

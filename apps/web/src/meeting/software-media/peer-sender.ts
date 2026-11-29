@@ -73,7 +73,7 @@ export class ProjectPeerSender {
           this.receiverSupportsFeedback = true;
           this.deliveryRate.observe({ at: performance.now(), encodedFrames: this.encoder.stats.encodedFrames, decodedFrames: message.decodedFrames,
             sentBytes: this.pacer?.sentBytes ?? 0, receivedBytes: message.receivedBytes, droppedFrames: this.encoder.stats.droppedFrames,
-            effectiveVideoBps: this.encoder.effectiveBitrate, bufferedBytes: this.media.bufferedAmount });
+            effectiveVideoBps: this.encoder.effectiveBitrate });
           this.applyBudget(this.deliveryRate.budget);
         } else if (message.type === 'keyframe' && message.generation === this.generation && this.ready) this.requestKey();
         else if (message.type === 'error') deps.onError(message.message);
@@ -159,15 +159,7 @@ export class ProjectPeerSender {
   }
   private sendVideo(packet: VideoPacket, id: number): void {
     const generation = this.generation;
-    if (packet.keyframe) {
-      this.latestSubmittedKey = id;
-      if (this.deliveryRate) {
-        this.deliveryRate.oversizedKey(packet.data.byteLength, performance.now(), {
-          maxMessageSize: this.deps.pc.sctp?.maxMessageSize, bufferedBytes: this.media.bufferedAmount
-        });
-        this.applyBudget(this.deliveryRate.budget);
-      }
-    }
+    if (packet.keyframe) this.latestSubmittedKey = id;
     void this.pacer?.send({ kind: 'video', id, timestampUs: packet.timestampUs, keyframe: packet.keyframe, data: new Uint8Array(packet.data) }).then(sent => {
       if (sent && !this.closed && generation === this.generation) {
         this.sentFrames++;
@@ -177,6 +169,10 @@ export class ProjectPeerSender {
         this.encoder.stats.droppedFrames++;
         if (id >= this.latestSubmittedKey) {
           this.waitingKey = true;
+          if (packet.keyframe && this.deliveryRate) {
+            this.deliveryRate.oversizedKey(packet.data.byteLength, performance.now());
+            this.applyBudget(this.deliveryRate.budget);
+          }
           this.requestKey();
         }
       }

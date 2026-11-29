@@ -97,31 +97,6 @@ it('reduces the native encoder and pacer only for a viewer whose cold-path feedb
   expect(sender.getStats().viewerReceivedBps).toBeUndefined();
   await sender.close();
 });
-it('submits an outsize cold-start IDR within the selected cap without starting another encoder', async () => {
-  vi.useFakeTimers();
-  const control = { readyState: 'open', send: vi.fn(), onmessage: vi.fn(), close() {} };
-  const submitted = new Set<number>();
-  const media = { readyState: 'open', bufferedAmount: 0, send(data: ArrayBuffer) { submitted.add(parseFragment(data).index); }, close() {} };
-  const sender = new ProjectPeerSender({ nativeNvenc: true,
-    pc: { createDataChannel: (label: string) => label.includes('control') ? control : media } as unknown as RTCPeerConnection,
-    stream: { getVideoTracks: () => [{}], getAudioTracks: () => [] } as unknown as MediaStream,
-    options: { codec: 'auto', frameRate: 60, maxBitrate: 10_000_000 }, onError: vi.fn() });
-  try {
-    const internal = sender as unknown as { packet(p: VideoPacket): void; encoder: { start(): Promise<void> } };
-    vi.spyOn(internal.encoder, 'start').mockResolvedValue();
-    sender.setBudget(10_000_000, 2);
-    const deliver = (message: object) => control.onmessage({ data: JSON.stringify(message) });
-    deliver({ type: 'feedback', generation: 0, receivedBytes: 0, decodedFrames: 0 });
-    deliver({ type: 'hello', version: 1, codecs: ['h264'], audio: false });
-    internal.packet({ revision: 1, codec: 'avc1.42c02a', width: 1920, height: 1080, keyframe: true,
-      timestampUs: 1, data: new ArrayBuffer(56_000) } as VideoPacket);
-    deliver({ type: 'ready', generation: 2 });
-    await vi.advanceTimersByTimeAsync(150);
-    expect([...submitted]).toEqual([0, 1, 2, 3, 4]);
-    expect(sender.getStats()).toMatchObject({ sentFrames: 1, videoBps: 1_657_714, droppedFrames: 0, keyframeRequests: 0 });
-    expect(sender.getStats().wireBps).toBeLessThanOrEqual(10_000_000);
-  } finally { await sender.close(); }
-});
 it.each([true, false])('keeps a static first NVENC keyframe until decoder ready and media open, in either order (ready first: %s)', async readyFirst => {
   vi.useFakeTimers();
   const control = { readyState: 'open', send: vi.fn(), onmessage: vi.fn(), close() {} };

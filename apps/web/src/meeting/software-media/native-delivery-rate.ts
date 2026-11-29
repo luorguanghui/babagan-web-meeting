@@ -1,16 +1,14 @@
-import { framedMediaBytes, softwareBudget } from './protocol.js';
-import { minimumMediaWireBps } from './channel-sender.js';
+import { softwareBudget } from './protocol.js';
 
 type Budget = ReturnType<typeof softwareBudget>;
 export interface DeliverySample {
   at: number; encodedFrames: number; decodedFrames: number; sentBytes: number; receivedBytes: number; droppedFrames: number;
-  effectiveVideoBps?: number; bufferedBytes?: number;
+  effectiveVideoBps?: number;
 }
 interface LocalQueueSample {
   at: number; encodedFrames: number; sentFrames: number; sentBytes: number; bufferedBytes: number; droppedFrames: number;
   effectiveVideoBps?: number;
 }
-const queueHighWater = (wireBps: number) => Math.max(24 * 1024, wireBps * 0.1 / 8);
 
 /** Per-viewer feedback. SCTP can accept megabytes that have not reached the receiver. */
 export class NativeDeliveryRate {
@@ -20,19 +18,15 @@ export class NativeDeliveryRate {
   private previousLocal?: LocalQueueSample;
   private lastChange = -Infinity;
   private lastProbe = -Infinity;
-  private lastKeyProbe = -Infinity;
   private probeDelay = 3000;
   private healthyMs = 0;
-  private localPressureMs = 0;
   private inRecovery = false;
   private probingStartup = false;
-  private startupVideoBps?: number;
   private measured?: { at: number; viewerDecodedFps: number; viewerReceivedBps: number };
 
   constructor(private ceiling: Budget) { this.budget = ceiling; }
   resetGeneration(): void {
     this.previous = undefined; this.previousLocal = undefined; this.measured = undefined; this.healthyMs = 0;
-    this.localPressureMs = 0;
   }
 
   startProbe(viewers: number): void {
@@ -40,11 +34,10 @@ export class NativeDeliveryRate {
     // initial probe across viewers, without changing frame cadence or dimensions.
     const initial = Math.min(this.ceiling.wireBps, Math.floor(4_000_000 / viewers));
     this.budget = softwareBudget(initial, 1);
-    this.startupVideoBps = this.budget.videoBps;
     this.probingStartup = true;
   }
   shareUnconfirmedProbe(viewers: number): void {
-    if (this.probingStartup && this.budget.videoBps === this.startupVideoBps) this.startProbe(viewers);
+    if (this.probingStartup && this.lastProbe === -Infinity) this.startProbe(viewers);
   }
 
   setCeiling(ceiling: Budget): void {
@@ -60,7 +53,7 @@ export class NativeDeliveryRate {
     const previous = this.previous;
     if (!previous || current.at - previous.at > 3000 || current.sentBytes < previous.sentBytes
       || current.receivedBytes < previous.receivedBytes || current.decodedFrames < previous.decodedFrames) {
-      this.previous = current; this.measured = undefined; this.healthyMs = 0; this.localPressureMs = 0; return;
+      this.previous = current; this.measured = undefined; this.healthyMs = 0; return;
     }
     const elapsed = current.at - previous.at;
     if (elapsed < 800) return;
@@ -69,35 +62,14 @@ export class NativeDeliveryRate {
     const sent = current.sentBytes - previous.sentBytes, received = current.receivedBytes - previous.receivedBytes;
     const deliveredBps = received * 8000 / elapsed;
     this.measured = { at: current.at, viewerDecodedFps: decoded * 1000 / elapsed, viewerReceivedBps: deliveredBps };
-    if ((current.effectiveVideoBps !== undefined && current.effectiveVideoBps !== this.budget.videoBps)
-      || encoded * 1000 < 15 * elapsed) { this.healthyMs = 0; this.localPressureMs = 0; return; }
+    if (current.effectiveVideoBps !== undefined && current.effectiveVideoBps !== this.budget.videoBps) { this.healthyMs = 0; return; }
+    if (encoded * 1000 < 15 * elapsed) { this.healthyMs = 0; return; }
     const missingBytes = sent - received > Math.max(24 * 1024, sent * 0.25);
-    const senderDrops = current.droppedFrames > previous.droppedFrames;
-    const highWater = queueHighWater(this.budget.wireBps);
-    const buffered = current.bufferedBytes ?? 0;
-    const queueStalled = senderDrops && deliveredBps < this.budget.wireBps * 0.7
-      && buffered >= highWater && (previous.bufferedBytes ?? 0) >= highWater;
-    if (decoded < encoded * 0.8 && (missingBytes || queueStalled)) {
-      this.localPressureMs = 0;
+    const senderDrops = current.droppedFrames > previous.droppedFrames && deliveredBps < this.budget.wireBps * 0.7;
+    if (decoded < encoded * 0.8 && (missingBytes || senderDrops)) {
       this.reduce(deliveredBps, current.at);
       return;
     }
-    // When the channel delivers what we submit, low throughput after a local drop
-    // can be caused by our own pacing. Reducing the wire budget makes that drop
-    // more likely and can make every subsequent keyframe too large.
-    if (decoded < encoded * 0.85 && senderDrops && sent > 0 && received >= sent * 0.9 && buffered < highWater / 2) {
-      this.localPressureMs += elapsed;
-      if (current.at - this.lastChange >= 1000 && this.budget.wireBps < this.ceiling.wireBps) {
-        this.raisePacing(this.budget.wireBps * 1.5, current.at);
-      } else if (this.localPressureMs >= 1600 && this.budget.wireBps === this.ceiling.wireBps
-        && current.at - this.lastChange >= 2000) {
-        this.reduceVideo(this.budget.videoBps * 0.8, current.at);
-        this.localPressureMs = 0;
-      }
-      this.healthyMs = 0;
-      return;
-    }
-    this.localPressureMs = 0;
     // Probe up only while there is real motion, frames are arriving, and the encoder is using its allocation.
     if (decoded < encoded * 0.85 || deliveredBps < this.budget.videoBps * 0.6) { this.healthyMs = 0; return; }
     this.probe(current.at, elapsed, this.probingStartup ? 2000 : this.probeDelay);
@@ -114,7 +86,7 @@ export class NativeDeliveryRate {
     if (frames * 1000 < 15 * elapsed) { this.healthyMs = 0; return; }
     const drain = Math.max(0, current.sentBytes - previous.sentBytes + previous.bufferedBytes - current.bufferedBytes) * 8000 / elapsed;
     // Old viewers cannot report arrival. Only act on observable SCTP queue backlog plus failed submissions.
-    const highWater = queueHighWater(this.budget.wireBps);
+    const highWater = Math.max(24 * 1024, this.budget.wireBps * 0.1 / 8);
     if (submitted < frames * 0.8 && current.droppedFrames > previous.droppedFrames && current.bufferedBytes >= highWater) {
       this.reduce(drain, current.at); return;
     }
@@ -130,9 +102,7 @@ export class NativeDeliveryRate {
     const floor = Math.min(500_000, this.ceiling.wireBps);
     const next = Math.floor(Math.max(floor, this.budget.wireBps / 4, Math.min(this.budget.wireBps * 0.75, deliveredBps)));
     if (next >= this.budget.wireBps) return;
-    const budget = softwareBudget(next, 1);
-    this.budget = { ...budget, videoBps: Math.min(budget.videoBps, this.budget.videoBps) };
-    this.correction(at);
+    this.budget = softwareBudget(next, 1); this.correction(at);
   }
   private probe(at: number, elapsed: number, minimumHealthyMs: number): void {
     this.healthyMs += elapsed;
@@ -152,35 +122,14 @@ export class NativeDeliveryRate {
     return { viewerDecodedFps: this.measured.viewerDecodedFps, viewerReceivedBps: this.measured.viewerReceivedBps };
   }
 
-  oversizedKey(bytes: number, at: number, { maxMessageSize = 0, bufferedBytes = 0 } = {}): void {
-    const minimumWireBps = minimumMediaWireBps(framedMediaBytes(bytes, maxMessageSize));
-    if (minimumWireBps <= this.budget.wireBps) return;
-    // An already encoded keyframe can restart delivery if the configured cap
-    // can carry it. Leave room for framing and existing pacing work.
-    if (minimumWireBps <= this.ceiling.wireBps) {
-      if (bufferedBytes < queueHighWater(this.budget.wireBps) / 2 && at - this.lastKeyProbe >= 2000) {
-        this.lastKeyProbe = at;
-        this.raisePacing(minimumWireBps * 1.25, at);
-      }
-      return;
-    }
-    if (at - this.lastChange < 1000) return;
-    this.reduceVideo(this.budget.videoBps * 0.85 * this.ceiling.wireBps / minimumWireBps, at);
-  }
-
-  private reduceVideo(targetBps: number, at: number): void {
-    const videoBps = Math.max(100_000, Math.floor(targetBps));
+  oversizedKey(bytes: number, at: number): void {
+    // A frame larger than the pacer's entire deadline can never be transmitted, including retries.
+    // Re-encode a smaller IDR at the same resolution, retaining the available pacing bandwidth.
+    const limit = this.budget.wireBps * 0.15 / (8 * 1.12);
+    if (bytes <= limit || at - this.lastChange < 1000) return;
+    const videoBps = Math.max(100_000, Math.floor(this.budget.videoBps * 0.85 * limit / bytes));
     if (videoBps >= this.budget.videoBps) return;
     this.budget = { ...this.budget, videoBps }; this.correction(at);
-  }
-
-  private raisePacing(wireBps: number, at: number): void {
-    const next = Math.min(this.ceiling.wireBps, Math.ceil(wireBps));
-    if (next <= this.budget.wireBps) return;
-    this.budget = { ...this.budget, wireBps: next };
-    this.lastChange = this.lastProbe = at;
-    this.healthyMs = 0;
-    this.localPressureMs = 0;
   }
 
   private correction(at: number): void {
