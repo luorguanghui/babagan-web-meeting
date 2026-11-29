@@ -1,7 +1,18 @@
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { ChannelSender } from './channel-sender.js';
 import { parseFragment } from './protocol.js';
 const video = { kind: 'video' as const, id: 1, timestampUs: 1, keyframe: true, data: new Uint8Array(30000) };
+it('defers a bigger encoder keyframe while the old reference chain occupies its send window', async () => {
+  const link = connection();
+  const sender = new ChannelSender(link.channel, 7, () => 12288, 10_000_000, link.clock);
+  sender.enableKeyframeRecovery();
+  const pending = [sender.send({ ...video, keyframe: false, data: new Uint8Array(151_609) }),
+    sender.send({ ...video, id: 2, data: new Uint8Array(13_876) }),
+    sender.send({ ...video, id: 3, keyframe: false, data: new Uint8Array(6_040) })];
+  expect(sender.canUpgradeAtKeyframe(143_534, 1000 / 60)).toBe(false);
+  expect(await Promise.all(pending)).toEqual([true, true, true]);
+  expect(sender.canUpgradeAtKeyframe(143_534, 1000 / 60)).toBe(true);
+});
 function connection(bufferedAmount = 0) {
   let now = 0;
   const sent: Array<{ at: number; bytes: number }> = [];
@@ -57,7 +68,7 @@ it('releases queued deltas from the older GOP when they would crowd out the next
   const deltas = { ...video, keyframe: false };
   const results = await Promise.all([
     sender.send({ ...deltas, id: 1, data: new Uint8Array(8_000) }),
-    sender.send({ ...deltas, id: 2, data: new Uint8Array(30_000) }),
+    sender.send({ ...deltas, id: 2, data: new Uint8Array(76_000) }),
     sender.send({ ...video, id: 3, data: new Uint8Array(135_000) }),
     sender.send({ ...deltas, id: 4, data: new Uint8Array(20_000) })
   ]);
@@ -147,4 +158,103 @@ it('bounds catch-up after a long idle interval instead of releasing an unlimited
   const burst = link.sent.filter(fragment => fragment.at === start);
   expect(burst.reduce((sum, fragment) => sum + fragment.bytes, 0)).toBeLessThanOrEqual(2 * 12288);
   expect(link.now() - start).toBeGreaterThan(80);
+});
+
+it('keeps deltas behind a large native keyframe when the paced queue fits their bounded deadlines', async () => {
+  vi.useFakeTimers({ toFake: ['performance', 'setTimeout'] });
+  try {
+    const finalFragmentAt = new Map<number, number>();
+    const sender = new ChannelSender({ bufferedAmount: 0, readyState: 'open', send(data) {
+      finalFragmentAt.set(parseFragment(data).id, performance.now());
+    } }, 7, () => 12288, 10_000_000);
+    sender.enableKeyframeRecovery();
+    // Frames 664–675 in the direct AV1 trace. The old deltas queue behind a
+    // large inter frame, and the key and its first successor add a second burst.
+    const arrivals = [
+      [0, 122719], [33, 13401], [35, 1631], [46, 19314], [81, 24159], [82, 12846],
+      [111, 2053], [112, 16254], [148, 14229], [150, 6488], [175, 178564], [192, 32798]
+    ];
+    await vi.advanceTimersByTimeAsync(1000);
+    const attempts: Promise<boolean>[] = [];
+    let previous = 0;
+    for (const [id, [at, bytes]] of arrivals.entries()) {
+      await vi.advanceTimersByTimeAsync(at - previous);
+      previous = at;
+      attempts.push(sender.send({ ...video, id, keyframe: id === 10, data: new Uint8Array(bytes) }));
+    }
+    await vi.runAllTimersAsync();
+    const results = await Promise.all(attempts);
+    expect(results.slice(-2)).toEqual([true, true]);
+    expect(finalFragmentAt.get(11)).toBeLessThan(1000 + 192 + 200);
+  } finally { vi.useRealTimers(); }
+});
+it('rejects a delta that cannot follow a native keyframe inside the maximum media deadline', async () => {
+  const link = connection();
+  const sender = new ChannelSender(link.channel, 7, () => 12288, 10_000_000, link.clock);
+  sender.enableKeyframeRecovery();
+  const key = sender.send({ ...video, id: 1, data: new Uint8Array(178_564) });
+  const successor = sender.send({ ...video, id: 2, keyframe: false, data: new Uint8Array(85_000) });
+  expect(await Promise.all([key, successor])).toEqual([true, false]);
+  expect(link.sent.length).toBe(15);
+});
+
+it('uses already available pacing credit to submit the last fragment of a large native delta by 150 ms', async () => {
+  const link = connection();
+  const sender = new ChannelSender(link.channel, 7, () => 12288, 10_000_000, link.clock);
+  sender.enableKeyframeRecovery();
+  await link.clock.sleep(1000);
+  expect(await sender.send({ ...video, keyframe: false, data: new Uint8Array(189_460) })).toBe(true);
+  expect(link.sent.length).toBe(16);
+  expect(link.sent.at(-1)!.at - 1000).toBeLessThan(150);
+});
+
+it('keeps old queued deltas when the new chain still fits its native media window', async () => {
+  const link = connection();
+  const sender = new ChannelSender(link.channel, 7, () => 12288, 10_000_000, link.clock);
+  sender.enableKeyframeRecovery();
+  const delta = { ...video, keyframe: false };
+  expect(await Promise.all([
+    sender.send({ ...delta, id: 1, data: new Uint8Array(8_000) }),
+    sender.send({ ...delta, id: 2 }),
+    sender.send({ ...video, id: 3, data: new Uint8Array(135_000) }),
+    sender.send({ ...delta, id: 4, data: new Uint8Array(20_000) })
+  ])).toEqual([true, true, true, true]);
+  expect(link.now()).toBeGreaterThan(150);
+  expect(link.now()).toBeLessThan(200);
+});
+it('bounds the queue behind a native keyframe to its 200 ms frame capacity', async () => {
+  const link = connection();
+  const sender = new ChannelSender(link.channel, 7, () => 12288, 10_000_000, link.clock);
+  sender.enableKeyframeRecovery();
+  const results = await Promise.all([
+    sender.send({ ...video, data: new Uint8Array(178_564) }),
+    ...Array.from({ length: 13 }, (_, index) =>
+      sender.send({ ...video, id: index + 2, keyframe: false, data: new Uint8Array(1_000) }))
+  ]);
+  expect(results.slice(0, 13)).toEqual(Array(13).fill(true));
+  expect(results[13]).toBe(false);
+  expect(link.now()).toBeLessThan(200);
+});
+it('expires an admitted key-blocked delta when the channel stops draining', async () => {
+  vi.useFakeTimers({ toFake: ['performance', 'setTimeout'] });
+  try {
+    const submitted: number[] = [];
+    const channel = { bufferedAmount: 0, readyState: 'open' as const, send(data: ArrayBuffer) {
+      const frame = parseFragment(data);
+      submitted.push(frame.id);
+      if (frame.keyframe && frame.index === frame.count - 1) channel.bufferedAmount = 256 * 1024;
+    } };
+    const sender = new ChannelSender(channel, 7, () => 12288, 10_000_000);
+    sender.enableKeyframeRecovery();
+    const key = sender.send({ ...video, data: new Uint8Array(178_564) });
+    await vi.advanceTimersByTimeAsync(17);
+    let failedAt: number | undefined;
+    const tail = sender.send({ ...video, id: 2, keyframe: false, data: new Uint8Array(32_798) })
+      .then(sent => { failedAt = performance.now(); return sent; });
+    await vi.advanceTimersByTimeAsync(201);
+    expect(await Promise.all([key, tail])).toEqual([true, false]);
+    expect(failedAt).toBeGreaterThanOrEqual(217);
+    expect(failedAt).toBeLessThanOrEqual(218);
+    expect(submitted).not.toContain(2);
+  } finally { vi.useRealTimers(); }
 });

@@ -78,8 +78,9 @@ export class NativeDeliveryRate {
     this.repairEligibleAt = current.pressure === 'random-loss' && sent >= 24 * 1024 && received >= sent * 0.9 && buffered < highWater / 2
       ? current.at : -Infinity;
     this.measured = { at: current.at, viewerDecodedFps: decoded * 1000 / elapsed, viewerReceivedBps: deliveredBps };
-    if ((current.effectiveVideoBps !== undefined && current.effectiveVideoBps !== this.budget.videoBps)
-      || encoded * 1000 < 15 * elapsed) { this.resetHealthyInterval(); this.localPressureMs = 0; return; }
+    if ((current.effectiveVideoBps ?? 0) > this.budget.videoBps || encoded * 1000 < 15 * elapsed) {
+      this.resetHealthyInterval(); this.localPressureMs = 0; return;
+    }
     const missingBytes = sent - received > Math.max(24 * 1024, sent * 0.25);
     const senderDrops = current.droppedFrames > previous.droppedFrames;
     const encodedBytes = current.encodedBytes !== undefined && previous.encodedBytes !== undefined
@@ -93,6 +94,11 @@ export class NativeDeliveryRate {
       this.localPressureMs = 0;
       this.reduce(deliveredBps, current.at);
       return;
+    }
+    // A failed upgrade may deliberately leave a lower-rate encoder running.
+    // Its link feedback remains valid, but it cannot certify the requested encoder rate.
+    if (current.effectiveVideoBps !== undefined && current.effectiveVideoBps !== this.budget.videoBps) {
+      this.resetHealthyInterval(); this.localPressureMs = 0; return;
     }
     // When the channel delivers what we submit, low throughput after a local drop
     // can be caused by our own pacing. Reducing the wire budget makes that drop
@@ -128,7 +134,7 @@ export class NativeDeliveryRate {
     if (!previous || current.sentBytes < previous.sentBytes) return;
     const elapsed = current.at - previous.at;
     if (elapsed < 800 || elapsed > 3000) { this.resetHealthyInterval(); return; }
-    if (current.effectiveVideoBps !== undefined && current.effectiveVideoBps !== this.budget.videoBps) { this.resetHealthyInterval(); return; }
+    if ((current.effectiveVideoBps ?? 0) > this.budget.videoBps) { this.resetHealthyInterval(); return; }
     const frames = current.encodedFrames - previous.encodedFrames, submitted = current.sentFrames - previous.sentFrames;
     if (frames * 1000 < 15 * elapsed) { this.resetHealthyInterval(); return; }
     const drain = Math.max(0, current.sentBytes - previous.sentBytes + previous.bufferedBytes - current.bufferedBytes) * 8000 / elapsed;
@@ -137,7 +143,8 @@ export class NativeDeliveryRate {
     if (submitted < frames * 0.8 && current.droppedFrames > previous.droppedFrames && current.bufferedBytes >= highWater) {
       this.reduce(drain, current.at); return;
     }
-    if (submitted >= frames * 0.9 && current.droppedFrames === previous.droppedFrames
+    if ((current.effectiveVideoBps === undefined || current.effectiveVideoBps === this.budget.videoBps)
+      && submitted >= frames * 0.9 && current.droppedFrames === previous.droppedFrames
       && current.bufferedBytes < highWater / 2 && drain >= this.budget.videoBps * 0.6) {
       this.probe(current.at, elapsed, Math.max(6000, this.probeDelay));
     } else this.resetHealthyInterval();

@@ -53,7 +53,9 @@ export class ProjectPeerSender {
     const budget = softwareBudget(deps.options.maxBitrate, 1);
     if (deps.nativeNvenc) this.deliveryRate = new NativeDeliveryRate(budget);
     this.encoder = deps.nativeNvenc
-      ? new NativeNvencEncoder({ bitrate: budget.videoBps, codec: nativeCodec }, packet => this.packet(packet), deps.onError)
+      ? new NativeNvencEncoder({ bitrate: budget.videoBps, codec: nativeCodec,
+        canUpgradeAtKeyframe: bytes => this.ready && this.pacer?.canUpgradeAtKeyframe(bytes, 1000 / deps.options.frameRate) === true
+      }, packet => this.packet(packet), deps.onError)
       : new ProjectCaptureEncoder({ codec: wasmCodec, frameRate: deps.options.frameRate, bitrate: budget.videoBps,
         threads: Math.min(4, Math.max(1, Math.floor((navigator.hardwareConcurrency || 4) / 2))) }, packet => this.packet(packet), deps.onError);
     if (deps.nativeNvenc) {
@@ -227,7 +229,8 @@ export class ProjectPeerSender {
     return this.sampler.sample({ ...this.encoder.stats, ...this.deliveryRate?.viewerRates(now),
       nativeEffectiveVideoBps: this.encoder.effectiveBitrate,
       keyframeRequests: this.keyframeRequests, mediaBufferedBytes: this.media.bufferedAmount, sentFrames: this.sentFrames, sentBytes: this.pacer?.sentBytes ?? 0,
-      nativeCadence: this.deps.nativeNvenc ? { ...this.encoder.getCadence?.(now), submitted: this.submittedCadence.snapshot(now) } : undefined,
+      nativeCadence: this.deps.nativeNvenc ? { ...this.encoder.getCadence?.(now),
+        dispatched: this.pacer?.dispatchCadence(now), submitted: this.submittedCadence.snapshot(now) } : undefined,
       keyframeRepair: this.keyframeRecovery ? { resentFragments: this.retiredResentFragments + (this.pacer?.resentFragments ?? 0),
         suppressed: this.repairSuppressed } : undefined });
   }

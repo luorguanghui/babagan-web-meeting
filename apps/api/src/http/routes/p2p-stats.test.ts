@@ -204,7 +204,7 @@ describe('screen-share quality uploads', () => {
     const project = {
       codec: 'av1', implementation: 'av1_nvenc', width: 1920, height: 1080,
       queueDrops: 0, expiredDrops: 0, droppedFrames: 0,
-      nativeCadence: { receiveStart: gap, received: gap, decoded: gap, drawn: gap },
+      nativeCadence: { dispatched: gap, receiveStart: gap, received: gap, decoded: gap, drawn: gap },
       keyframeRepair: {
         requested: 2, resentFragments: 0, completedAfterRequest: 1, suppressed: 1,
         pressure: 'random-loss', correlation: -0.4

@@ -167,14 +167,15 @@ describe('NVENC access units', () => {
       expect(() => buildNvencArguments({ ...settings, ...invalid })).toThrow();
     }
   });
-  it('uses 100 ms of AV1 rate-control buffer at 60 fps and keeps the configured maximum rate', () => {
+  it('keeps 100 ms of AV1 VBV with quarter-resolution rate allocation', () => {
     const av1 = buildNvencArguments({ ...settings, codec: 'av1' });
     expect(av1[av1.indexOf('-bufsize') + 1]).toBe('1000000');
     expect(av1[av1.indexOf('-maxrate') + 1]).toBe('10000000');
+    expect(av1[av1.indexOf('-multipass') + 1]).toBe('qres');
   });
-  it.each([30, 60] as const)('uses about 67 ms of HEVC rate-control buffer at %i fps and keeps the configured maximum rate', frameRate => {
+  it.each([30, 60] as const)('uses 90 ms of HEVC rate-control buffer at %i fps and keeps the configured maximum rate', frameRate => {
     const hevc = buildNvencArguments({ ...settings, frameRate, codec: 'h265' });
-    expect(hevc[hevc.indexOf('-bufsize') + 1]).toBe('666667');
+    expect(hevc[hevc.indexOf('-bufsize') + 1]).toBe('900000');
     expect(hevc[hevc.indexOf('-maxrate') + 1]).toBe('10000000');
   });
 });

@@ -31,13 +31,14 @@ export function buildNvencArguments({ width, height, frameRate, bitrate, codec =
   const encoder = { h264: 'h264_nvenc', h265: 'hevc_nvenc', av1: 'av1_nvenc' }[codec];
   const profile = codec === 'av1' ? [] : ['-profile:v', codec === 'h265' ? 'main' : 'baseline'];
   // HEVC and AV1 need room in the rate-control buffer for sharp intra frames.
-  const vbvSeconds = { h264: 2 / frameRate, h265: 1 / 15, av1: 0.1 }[codec];
+  const vbvSeconds = { h264: 2 / frameRate, h265: 0.09, av1: 0.1 }[codec];
   return [
     '-hide_banner', '-nostdin', '-nostats', '-loglevel', 'error', '-probesize', '32', '-fpsprobesize', '0',
     '-f', 'rawvideo', '-pixel_format', 'yuv420p', '-video_size', width + 'x' + height, '-framerate', String(frameRate),
     '-i', 'pipe:0', '-an', '-c:v', encoder, ...profile, '-preset', 'p3', '-tune', 'ull',
     '-g', String(frameRate / 2), '-bf', '0', '-rc-lookahead', '0', '-zerolatency', '1', '-delay', '0',
     '-rc', 'cbr', '-b:v', String(bitrate), '-maxrate', String(bitrate), '-bufsize', String(Math.ceil(vbvSeconds * bitrate)),
+    ...(codec === 'av1' ? ['-multipass', 'qres'] : []),
     '-color_range', 'tv', '-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709',
     '-fps_mode', 'passthrough', '-flush_packets', '1', '-flvflags', 'no_metadata+no_duration_filesize', '-f', 'flv', 'pipe:1'
   ];

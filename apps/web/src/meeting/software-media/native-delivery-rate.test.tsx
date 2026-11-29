@@ -86,6 +86,15 @@ it('paces lower after two feedback samples with a full SCTP buffer and no drain'
   }
   expect(rate.budget.wireBps).toBeLessThan(10_000_000);
 });
+it('responds to a newly congested path while a lower encoder survives a failed upgrade', () => {
+  const rate = new NativeDeliveryRate(softwareBudget(10_000_000, 1));
+  const oldRate = 7_014_857;
+  rate.observe({ at: 0, encodedFrames: 0, decodedFrames: 0, sentBytes: 0, receivedBytes: 0,
+    droppedFrames: 0, effectiveVideoBps: oldRate });
+  rate.observe({ at: 1000, encodedFrames: 60, decodedFrames: 10, sentBytes: 850_000, receivedBytes: 200_000,
+    droppedFrames: 0, effectiveVideoBps: oldRate });
+  expect(rate.budget.wireBps).toBe(2_500_000);
+});
 it('keeps pacing at the cap and reduces encoder pressure when local deadline losses persist at the cap', () => {
   const { rate } = harness();
   for (let second = 1; second <= 2; second++) {

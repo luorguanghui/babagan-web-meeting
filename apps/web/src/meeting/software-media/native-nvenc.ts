@@ -6,9 +6,12 @@ import { FrameCadence } from './frame-cadence.js';
 
 const maxFrameBytes = 2 * 1024 * 1024; // Project media fragmenter limit.
 const restartStream = Symbol('restart NVENC stream');
-const probeTimeout = Symbol('NVENC upgrade timed out');
+const probeTimeout = Symbol('NVENC replacement timed out');
 const encoderBusy = Symbol('NVENC encoder capacity');
 const reconnectCooldownMs = 15_000;
+const replacementTimeoutMs = 2000;
+const capacityRetryMs = 100;
+const keyframeHandoffMs = 10;
 class NvencStreamInterrupted extends Error {
   constructor() { super('Native NVENC loopback stream interrupted'); }
 }
@@ -112,12 +115,12 @@ interface EncodingStream { bitrate: number; controller: AbortController; hasKey:
 export class NativeNvencEncoder {
   readonly stats: ProjectStats;
   private readonly format: NativeVideoCodec;
+  private readonly canUpgradeAtKeyframe?: (encodedBytes: number) => boolean;
   private bitrate: number;
   private revision = 0;
   private codec = '';
   private lastTimestamp = 0;
   private lastPublishedCaptureUs = 0;
-  private waitingKey = true;
   private closed = false;
   private source?: NativeNvencSource;
   private ready?: PromiseWithResolvers<void>;
@@ -131,10 +134,12 @@ export class NativeNvencEncoder {
   private keyTimer?: ReturnType<typeof setTimeout>;
   private readonly revoked = () => { void this.close(); };
 
-  constructor(options: { bitrate: number; codec?: NativeVideoCodec }, private readonly onPacket: (packet: VideoPacket) => void,
+  constructor(options: { bitrate: number; codec?: NativeVideoCodec; canUpgradeAtKeyframe?: (encodedBytes: number) => boolean },
+    private readonly onPacket: (packet: VideoPacket) => void,
     private readonly onError: (message: string) => void) {
     this.bitrate = checkBitrate(options.bitrate);
     this.format = options.codec ?? 'h264';
+    this.canUpgradeAtKeyframe = options.canUpgradeAtKeyframe;
     this.stats = { ...emptyStats(this.format), implementation: nvencProtocols[this.format] };
   }
 
@@ -158,39 +163,40 @@ export class NativeNvencEncoder {
 
   private reconcile(): void {
     if (this.closed || !this.source) return;
-    // A lower cap releases both the old encode and any speculative GET before opening its replacement.
     if (!this.active) {
       if (!this.runs.size) this.launch(this.source, false);
-    } else if (this.effectiveBitrate !== undefined && this.active.bitrate < this.bitrate && this.runs.size === 1
+    } else if (this.effectiveBitrate !== undefined && this.active.bitrate !== this.bitrate && this.runs.size === 1
       && !this.probe && !this.retryTimer && this.retryCount < 2) {
       this.launch(this.source, true);
     }
   }
 
-  private launch(source: NativeNvencSource, upgrading: boolean): void {
-    const reconnecting = !upgrading && performance.now() - this.lastReconnectAt < 2000;
+  private launch(source: NativeNvencSource, probing: boolean): void {
     const stream: EncodingStream = { controller: new AbortController(), bitrate: this.bitrate, hasKey: false };
-    if (upgrading) this.probe = stream;
+    if (probing) this.probe = stream;
     else this.active = stream;
-    const work = this.receive(source, stream, upgrading, reconnecting).catch(error => {
+    const work = this.receive(source, stream, probing).catch(error => {
       const reason = stream.controller.signal.reason ?? error;
       if (this.closed || reason === restartStream) return;
       if (this.probe === stream) {
         if (this.bitrate !== stream.bitrate) return;
+        const active = this.active;
+        const downshift = active && stream.bitrate < active.bitrate;
         this.retryCount++;
         if (this.retryCount === 1) {
-          this.retryTimer = setTimeout(() => { this.retryTimer = undefined; this.reconcile(); }, 2000);
-        } else if (reason === encoderBusy || reason === probeTimeout) {
-          // All four helper slots (or the browser's HTTP pool) can stay busy.
-          // Release this viewer's old slot only after two bounded overlapping attempts.
-          this.active?.controller.abort(restartStream);
+          const delay = downshift ? capacityRetryMs : replacementTimeoutMs;
+          this.retryTimer = setTimeout(() => { this.retryTimer = undefined; this.reconcile(); }, delay);
+        } else if (downshift && (reason === encoderBusy || reason === probeTimeout)) {
+          // A required downshift may need to free its old helper slot. Keep a working
+          // lower-rate stream if a speculative increase cannot start alongside it.
+          this.clearKeyTimer();
+          active.controller.abort(restartStream);
         }
       } else if (this.active === stream) {
         const now = performance.now();
         if (stream.hasKey && reason instanceof NvencStreamInterrupted && now - this.lastReconnectAt >= reconnectCooldownMs) {
           this.lastReconnectAt = now;
           this.stats.nativeEncoderReconnects = (this.stats.nativeEncoderReconnects ?? 0) + 1;
-          this.waitingKey = true;
           this.clearKeyTimer();
           this.probe?.controller.abort(restartStream);
           return;
@@ -210,25 +216,25 @@ export class NativeNvencEncoder {
     this.runs.set(stream, work);
   }
 
-  private async receive(source: NativeNvencSource, stream: EncodingStream, upgrading: boolean, reconnecting: boolean): Promise<void> {
+  private async receive(source: NativeNvencSource, stream: EncodingStream, probing: boolean): Promise<void> {
     const { controller, bitrate } = stream, { signal } = controller;
-    const timeout = setTimeout(() => controller.abort(upgrading ? probeTimeout : new Error('Native NVENC initialization timed out')),
-      upgrading || reconnecting ? 2000 : 15_000);
+    const timeout = setTimeout(() => controller.abort(probing ? probeTimeout : new Error('Native NVENC initialization timed out')),
+      probing || !this.ready ? replacementTimeoutMs : 15_000);
     let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
     const cancel = () => { void reader?.cancel().catch(() => undefined); };
     signal.addEventListener('abort', cancel, { once: true });
     try {
       let response = await source.open(bitrate, signal, this.format);
-      for (let retry = 0; !upgrading && response.status === 429 && retry < 3; retry++) {
+      for (let retry = 0; !probing && response.status === 429 && retry < 3; retry++) {
         await response.body?.cancel().catch(() => undefined);
-        await new Promise(resolve => setTimeout(resolve, 100));
+        await new Promise(resolve => setTimeout(resolve, capacityRetryMs));
         signal.throwIfAborted();
         response = await source.open(bitrate, signal, this.format);
       }
       if (!response.ok || !response.body || signal.aborted) {
         await response.body?.cancel().catch(() => undefined);
         signal.throwIfAborted();
-        if (upgrading && response.status === 429) throw encoderBusy;
+        if (probing && response.status === 429) throw encoderBusy;
         throw new Error('Native NVENC request failed (HTTP ' + response.status + ')');
       }
       reader = response.body.getReader();
@@ -242,17 +248,33 @@ export class NativeNvencEncoder {
           // The new process may emit an old seed or lag the current encoder. Its dependent
           // frames cannot follow the old encoder's reference chain. Wait for a current IDR.
           if (!frame.keyframe || frame.captureUs < this.lastPublishedCaptureUs) continue;
-          this.active?.controller.abort(restartStream);
+          const previous = this.active;
+          if (previous && bitrate > previous.bitrate && this.canUpgradeAtKeyframe?.(frame.data.byteLength) === false) continue;
           this.active = stream;
           this.probe = undefined;
           this.retryCount = 0;
+          previous?.controller.abort(restartStream);
         }
         if (this.active !== stream) return;
+        if (frame.keyframe && this.probe) {
+          // The same capture can produce an IDR in both processes. Allow the
+          // replacement one brief delivery window before spending wire time on the old IDR.
+          await new Promise<void>(resolve => {
+            const timer = setTimeout(finish, keyframeHandoffMs);
+            function finish() {
+              clearTimeout(timer);
+              signal.removeEventListener('abort', finish);
+              resolve();
+            }
+            signal.addEventListener('abort', finish, { once: true });
+          });
+          signal.throwIfAborted();
+          if (this.active !== stream) return;
+        }
         const first = !stream.hasKey;
         if (frame.keyframe) {
           stream.hasKey = true;
           if (frame.codec !== this.codec) { this.codec = frame.codec; this.revision++; }
-          this.waitingKey = false;
           this.clearKeyTimer();
           if (first) { clearTimeout(timeout); this.ready?.resolve(); this.ready = undefined; }
         }
@@ -260,19 +282,17 @@ export class NativeNvencEncoder {
         s.width = source.width; s.height = source.height;
         s.encodedFrames++; s.encodedBytes += frame.data.length;
         this.encodedCadence.note();
-        if (!this.waitingKey) {
-          let timestampUs = frame.captureUs;
-          if (first && !upgrading) {
-            // A static snapshot can be minutes old. Present it on the live audio clock.
-            const nowUs = Math.round((performance.timeOrigin + performance.now()) * 1000);
-            if (nowUs - timestampUs > 200_000) timestampUs = nowUs;
-          }
-          this.lastPublishedCaptureUs = frame.captureUs;
-          this.lastTimestamp = Math.max(this.lastTimestamp + 1, timestampUs);
-          this.onPacket({ type: 'video', data: frame.data.buffer, timestampUs: this.lastTimestamp, keyframe: frame.keyframe,
-            codec: this.codec, width: s.width, height: s.height, revision: this.revision, stats: { encodedFrames: s.encodedFrames,
-              encodedBytes: s.encodedBytes, encodeMs: 0, filter: 1, expiredDrops: 0, queueDrops: 0, skipped: 0 } });
+        let timestampUs = frame.captureUs;
+        if (first && !probing) {
+          // A static snapshot can be minutes old. Present it on the live audio clock.
+          const nowUs = Math.round((performance.timeOrigin + performance.now()) * 1000);
+          if (nowUs - timestampUs > 200_000) timestampUs = nowUs;
         }
+        this.lastPublishedCaptureUs = frame.captureUs;
+        this.lastTimestamp = Math.max(this.lastTimestamp + 1, timestampUs);
+        this.onPacket({ type: 'video', data: frame.data.buffer, timestampUs: this.lastTimestamp, keyframe: frame.keyframe,
+          codec: this.codec, width: s.width, height: s.height, revision: this.revision, stats: { encodedFrames: s.encodedFrames,
+            encodedBytes: s.encodedBytes, encodeMs: 0, filter: 1, expiredDrops: 0, queueDrops: 0, skipped: 0 } });
       }
     } catch (error) {
       // Preserve validation/HTTP errors across reader cancellation below.
@@ -288,12 +308,16 @@ export class NativeNvencEncoder {
   }
 
   requestKeyframe(): void {
-    if (this.closed || this.effectiveBitrate === undefined) return;
-    this.waitingKey = true;
+    const active = this.active;
+    if (this.closed || !active || this.effectiveBitrate === undefined) return;
+    const encodedFrames = this.stats.encodedFrames;
     this.keyTimer ??= setTimeout(() => {
       this.keyTimer = undefined;
-      this.probe?.controller.abort(restartStream);
-      this.active?.controller.abort(restartStream);
+      // Motion supplies its own GOP. Reopen only to reseed an idle stream that
+      // supplied no frame since the request and has no replacement underway.
+      if (this.active === active && !this.probe && this.stats.encodedFrames === encodedFrames) {
+        active.controller.abort(restartStream);
+      }
     }, 650);
   }
   private clearKeyTimer(): void { clearTimeout(this.keyTimer); this.keyTimer = undefined; }
@@ -303,7 +327,7 @@ export class NativeNvencEncoder {
     this.bitrate = bitrate;
     clearTimeout(this.retryTimer); this.retryTimer = undefined; this.retryCount = 0;
     this.probe?.controller.abort(restartStream);
-    if (this.active && (!this.active.hasKey || bitrate < this.active.bitrate)) {
+    if (this.active && !this.active.hasKey) {
       this.clearKeyTimer();
       this.active.controller.abort(restartStream);
     }

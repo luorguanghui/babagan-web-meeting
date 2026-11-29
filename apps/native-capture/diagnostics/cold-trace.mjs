@@ -1,6 +1,7 @@
 // Passive event taps retain metadata only; media and decisions pass through the actual production classes.
 import { ProjectPeerSender } from '/apps/web/src/meeting/software-media/peer-sender.ts';
 import { ChannelSender } from '/apps/web/src/meeting/software-media/channel-sender.ts';
+import { MEDIA_LABEL, parseFragment } from '/apps/web/src/meeting/software-media/protocol.ts';
 import { MotionDeliveryWindow } from '/apps/web/src/meeting/motion-delivery.ts';
 export function coldTrace() {
   const events = [];
@@ -58,7 +59,12 @@ export function coldTrace() {
   const send = globalThis.RTCDataChannel.prototype.send;
   globalThis.RTCDataChannel.prototype.send = function (data) {
     control(this, 'send', data);
-    return send.call(this, data);
+    const result = send.call(this, data);
+    if (this.label === MEDIA_LABEL && data instanceof ArrayBuffer) {
+      const fragment = parseFragment(data);
+      if (fragment.kind === 'video') mark('dispatch', channelNumbers.get(this), fragment.id, fragment.index, fragment.count);
+    }
+    return result;
   };
   return { events, mark,
     sender(settings) {

@@ -188,6 +188,7 @@ try {
           const buckets = Array(seconds).fill(0);
           const nativePayload = events.filter(e => e[1] === 'received' && e[0] < nativeEnd);
           const tailAt = end - 5000;
+          const tailNativeReceived = nativePayload.filter(e => e[0] >= tailAt && e[6] === 'video').length;
           let previousCounter = 0, totalPresented = 0, nativePresented = 0, rtpPresented = 0, tailNativePresented = 0;
           let skippedCallbacks = 0, confirmedNativeGap = 0, lastNativeAt;
           for (const [timestamp, , counter, , path] of presentations) {
@@ -214,6 +215,7 @@ try {
           return { identity, route: last?.transport.candidate, state: last?.state, codec: events.filter(e => e[1] === 'channel' && String(e[3]).endsWith('_nvenc')).map(e => e[3])[0],
             nativePresented, nativeFps: initialRtp ? null : nativePresented * 1000 / (nativeEnd - joinMs), nativeWindowMs: nativeEnd - joinMs, nativeFreezeMs,
             nativeReceivedBps: payloadBps(joinMs, nativeEnd), tailNativeFps: nativeEnd === end ? tailNativePresented / 5 : null,
+            tailNativeReceivedFps: nativeEnd === end ? tailNativeReceived / 5 : null,
             tailNativeReceivedBps: nativeEnd === end ? payloadBps(tailAt, end) : null,
             confirmedInteriorNativeGapMs: Math.round(confirmedNativeGap),
             firstNativeMs: native.length ? Math.round(native[0] - joinMs) : null, nativeDecoded: events.filter(e => e[1] === 'decoded' && e[0] < nativeEnd).length,
@@ -232,7 +234,11 @@ try {
             postLastMs: times.length ? Math.round(end - times.at(-1)) : seconds * 1000,
             offers: off.map(e => [Math.round(e[0] - joinMs), e[2]]), last: samples.at(-1)?.sender.allProject?.[identity]?.project, receiver: last?.project };
         });
+        const dispatch = [...Map.groupBy(spans(senderEvents).filter(e => e[1] === 'dispatch'), e => e[2])].map(([channel, events]) => ({
+          channel, fragments: events.length, maxGapMs: Math.round(Math.max(0, ...events.slice(1).map((e, i) => e[0] - events[i][0])))
+        }));
         const summary = { id, route, codec, repeat, joinMs, seconds, trialError, errors, reports, relayStats, firstKeys: encoded.filter(e => e[5]).filter((e, i, a) => a.findIndex(x => x[7] === e[7]) === i),
+          dispatch,
           failures: spans(senderEvents).filter(e => e[1] === 'senderError' || (e[1] === 'deliveryPolicy' && e.at(-1) === true)) };
         summaries.push(summary);
         await writeFile(join(out, id + '.json'), JSON.stringify({ summary, profile: profiles[route], gpuStart, gpuEnd, samples, encoded, senderEvents, viewerEvents }));

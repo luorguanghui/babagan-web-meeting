@@ -56,6 +56,7 @@ const FrameCadenceSchema = Type.Object({
 const NativeCadenceSchema = Type.Object({
   capture: Type.Optional(FrameCadenceSchema),
   encoded: Type.Optional(FrameCadenceSchema),
+  dispatched: Type.Optional(FrameCadenceSchema),
   submitted: Type.Optional(FrameCadenceSchema),
   receiveStart: Type.Optional(FrameCadenceSchema),
   received: Type.Optional(FrameCadenceSchema),
