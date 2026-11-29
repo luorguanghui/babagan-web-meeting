@@ -5,7 +5,7 @@ export const REMOTE_TEXT_LIMIT = 256;
 export const REMOTE_REQUEST_TIMEOUT_MS = 30_000;
 export const REMOTE_PULSE_INTERVAL_MS = 1_000;
 export const REMOTE_LEASE_TIMEOUT_MS = 5_000;
-const MAX_COORDINATE = 65_535;
+export const REMOTE_MAX_COORDINATE = 65_535;
 const MAX_MESSAGE_LENGTH = 2_048;
 
 /** Optional SDP attribute. Legacy viewers ignore it and receive no DCEP channel. */
@@ -52,7 +52,7 @@ function parseInput(value: unknown): RemoteInput | undefined {
   if (kind === 'release' && count === 1) return { kind };
   if (kind === 'text' && count === 2 && typeof text === 'string' && text.length > 0 && text.length <= REMOTE_TEXT_LIMIT && !text.includes('\0')) return { kind, text };
   if (kind === 'key' && count === 3 && typeof code === 'string' && isRemoteKeyCode(code) && typeof down === 'boolean') return { kind, code, down };
-  if (!integer(x, 0, MAX_COORDINATE) || !integer(y, 0, MAX_COORDINATE)) return;
+  if (!integer(x, 0, REMOTE_MAX_COORDINATE) || !integer(y, 0, REMOTE_MAX_COORDINATE)) return;
   if (kind === 'move' && count === 3) return { kind, x, y };
   if (kind === 'button' && count === 5 && (button === 0 || button === 1 || button === 2) && typeof down === 'boolean') return { kind, button, down, x, y };
   if (kind === 'wheel' && count === 5 && integer(dx, -1_200, 1_200) && integer(dy, -1_200, 1_200) && (dx !== 0 || dy !== 0)) return { kind, dx, dy, x, y };
@@ -91,7 +91,7 @@ export function remoteScreenBounds(box: RemoteScreenBounds, videoWidth: number, 
 }
 
 export function remotePositionFromFraction(x: number, y: number): RemotePosition {
-  return { x: Math.round(Math.min(1, Math.max(0, x)) * MAX_COORDINATE), y: Math.round(Math.min(1, Math.max(0, y)) * MAX_COORDINATE) };
+  return { x: Math.round(Math.min(1, Math.max(0, x)) * REMOTE_MAX_COORDINATE), y: Math.round(Math.min(1, Math.max(0, y)) * REMOTE_MAX_COORDINATE) };
 }
 
 export function remoteScreenPosition(box: RemoteScreenBounds, videoWidth: number, videoHeight: number,

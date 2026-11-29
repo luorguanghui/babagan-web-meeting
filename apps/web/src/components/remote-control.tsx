@@ -1,9 +1,9 @@
-import { useCallback, useEffect, useRef, useState, type PointerEvent, type RefObject } from 'react';
-import { Keyboard, MousePointer2, MoveVertical, Pointer } from 'lucide-react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type HTMLAttributes, type PointerEvent, type ReactNode, type RefObject } from 'react';
+import { Keyboard, MousePointer2, MoveVertical, Pointer, Touchpad } from 'lucide-react';
 
 import { useI18n, type MessageKey } from '../i18n/i18n.js';
 import type { RemoteControlHostStatus } from '../meeting/remote-control-host.js';
-import { isRemoteKeyCode, remotePositionFromFraction, remoteScreenBounds, remoteScreenPosition, REMOTE_TEXT_LIMIT,
+import { isRemoteKeyCode, remotePositionFromFraction, remoteScreenBounds, remoteScreenPosition, REMOTE_MAX_COORDINATE, REMOTE_TEXT_LIMIT,
   type RemoteEndReason, type RemoteInput, type RemotePosition, type RemoteScreenBounds } from '../meeting/remote-control-protocol.js';
 import type { RemoteControlViewer, RemoteControlViewerStatus } from '../meeting/remote-control-viewer.js';
 import './remote-control.css';
@@ -27,12 +27,13 @@ export function RemoteControlHostNotice({ status, stop }: { status: RemoteContro
   </div>;
 }
 
-export function RemoteControlBar({ viewer, status, touchMode, onTouchMode, stopRef }: {
+export function RemoteControlBar({ viewer, status, touchMode, onTouchMode, stopRef, touchpad }: {
   viewer: RemoteControlViewer;
   status: RemoteControlViewerStatus;
   touchMode: RemoteTouchMode;
   onTouchMode: (mode: RemoteTouchMode) => void;
   stopRef: RefObject<HTMLButtonElement | null>;
+  touchpad?: ReactNode;
 }) {
   const { t } = useI18n();
   const [keyboard, setKeyboard] = useState(false);
@@ -59,6 +60,7 @@ export function RemoteControlBar({ viewer, status, touchMode, onTouchMode, stopR
       <button type="button" className="secondary" aria-expanded={keyboard} onClick={() => setKeyboard(current => !current)}><Keyboard size={17} aria-hidden="true" />{t('remote.keyboard')}</button>
       <button ref={stopRef} type="button" className="danger" onClick={viewer.stop}>{t('remote.stop')}</button>
     </div>
+    {touchpad}
     {keyboard && <form className="remote-control-keyboard" onSubmit={event => {
       event.preventDefault();
       if (text && viewer.sendInput({ kind: 'text', text })) { setText(''); setTextSent(true); }
@@ -80,6 +82,7 @@ export function RemoteControlBar({ viewer, status, touchMode, onTouchMode, stopR
 
 interface PointerPress {
   id: number;
+  target: HTMLDivElement;
   button: 0 | 1 | 2;
   origin: RemotePosition;
   x: number;
@@ -87,19 +90,22 @@ interface PointerPress {
   pressed: boolean;
 }
 
-type TouchpadPress = PointerPress & { kind: 'touchpad'; moved: boolean; hold?: ReturnType<typeof setTimeout> };
-type RemotePointer = TouchpadPress | (PointerPress & { kind: 'screen'; mode: RemoteTouchMode });
+type TouchPress = PointerPress & { kind: 'touch'; relative: boolean; moved: boolean; hold?: ReturnType<typeof setTimeout> };
+type RemotePointer = TouchPress | (PointerPress & { kind: 'pointer' | 'scroll' });
 
 const TOUCH_SLOP = 6;
 const TOUCH_HOLD_MS = 420;
+const DOUBLE_TAP_MS = 350;
+const DOUBLE_TAP_SLOP = 16;
 
 function clampFraction(value: number): number { return Math.max(0, Math.min(1, value)); }
 function wheelAmount(delta: number): number { return Math.round(Math.max(-1_200, Math.min(1_200, delta))); }
 
-export function RemoteControlSurface({ videoRef, viewer, touchMode, onReleaseFocus }: {
+export function useRemoteControlInput({ videoRef, viewer, touchMode, fullscreen, onReleaseFocus }: {
   videoRef: RefObject<HTMLVideoElement | null>;
-  viewer: RemoteControlViewer;
+  viewer?: RemoteControlViewer;
   touchMode: RemoteTouchMode;
+  fullscreen: boolean;
   onReleaseFocus: () => void;
 }) {
   const { t } = useI18n();
@@ -107,10 +113,12 @@ export function RemoteControlSurface({ videoRef, viewer, touchMode, onReleaseFoc
   const cursorMarker = useRef<HTMLSpanElement>(null);
   const cursor = useRef({ x: 0.5, y: 0.5 });
   const pointer = useRef<RemotePointer>(undefined);
+  const lastTap = useRef<{ x: number; y: number; at: number; point: RemotePosition }>(undefined);
   const keys = useRef(new Set<string>());
   const frame = useRef<number>(undefined);
   const pendingMove = useRef<RemotePosition>(undefined);
   const lastMoveAt = useRef(0);
+  const sendInput = useCallback((input: RemoteInput) => viewer?.sendInput(input) ?? false, [viewer]);
 
   const playableVideo = useCallback(() => {
     const video = videoRef.current;
@@ -140,6 +148,10 @@ export function RemoteControlSurface({ videoRef, viewer, touchMode, onReleaseFoc
   }, []);
 
   const cursorPosition = () => remotePositionFromFraction(cursor.current.x, cursor.current.y);
+  const placeCursor = (point: RemotePosition) => {
+    cursor.current = { x: point.x / REMOTE_MAX_COORDINATE, y: point.y / REMOTE_MAX_COORDINATE };
+    paintCursor(videoBounds());
+  };
 
   const cancelMove = useCallback(() => {
     if (frame.current !== undefined) cancelAnimationFrame(frame.current);
@@ -151,13 +163,17 @@ export function RemoteControlSurface({ videoRef, viewer, touchMode, onReleaseFoc
     cancelMove();
     const previous = pointer.current;
     pointer.current = undefined;
-    if (previous?.kind === 'touchpad') clearTimeout(previous.hold);
-    if (previous && surface.current?.hasPointerCapture?.(previous.id)) surface.current.releasePointerCapture(previous.id);
-    if (keys.current.size || previous?.pressed) viewer.sendInput({ kind: 'release' });
+    lastTap.current = undefined;
+    if (previous?.kind === 'touch') clearTimeout(previous.hold);
+    if (previous?.target.hasPointerCapture?.(previous.id)) previous.target.releasePointerCapture(previous.id);
+    if (keys.current.size || previous?.pressed) sendInput({ kind: 'release' });
     keys.current.clear();
-  }, [cancelMove, viewer]);
+  }, [cancelMove, sendInput]);
+
+  useLayoutEffect(() => release, [fullscreen, release, touchMode]);
 
   useEffect(() => {
+    if (!viewer) { cursor.current = { x: 0.5, y: 0.5 }; return; }
     const element = surface.current;
     const video = videoRef.current;
     const wheel = (event: WheelEvent) => {
@@ -166,7 +182,7 @@ export function RemoteControlSurface({ videoRef, viewer, touchMode, onReleaseFoc
       event.preventDefault();
       const multiplier = event.deltaMode === 1 ? 40 : event.deltaMode === 2 ? 120 : 1;
       const dx = wheelAmount(event.deltaX * multiplier), dy = wheelAmount(event.deltaY * multiplier);
-      if (dx || dy) { cancelMove(); viewer.sendInput({ kind: 'wheel', ...point, dx, dy }); }
+      if (dx || dy) { cancelMove(); sendInput({ kind: 'wheel', ...point, dx, dy }); }
     };
     const refreshCursor = () => paintCursor(videoBounds());
     const resizeObserver = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(refreshCursor) : undefined;
@@ -198,11 +214,10 @@ export function RemoteControlSurface({ videoRef, viewer, touchMode, onReleaseFoc
       for (const event of playbackEvents) video?.removeEventListener(event, viewer.stop);
       if (frameCallback !== undefined) video?.cancelVideoFrameCallback(frameCallback);
       clearInterval(timer);
-      release();
     };
-  }, [cancelMove, paintCursor, position, release, videoBounds, videoRef, viewer]);
+  }, [cancelMove, paintCursor, position, release, sendInput, videoBounds, videoRef, viewer]);
 
-  const sendButton = (press: RemotePointer, point: RemotePosition, down: boolean) => viewer.sendInput({ kind: 'button', ...point, button: press.button, down });
+  const sendButton = (press: RemotePointer, point: RemotePosition, down: boolean) => sendInput({ kind: 'button', ...point, button: press.button, down });
   const moveTo = (point: RemotePosition) => {
     pendingMove.current = point;
     if (frame.current !== undefined) return;
@@ -211,18 +226,24 @@ export function RemoteControlSurface({ videoRef, viewer, touchMode, onReleaseFoc
       frame.current = undefined;
       const latest = pendingMove.current;
       pendingMove.current = undefined;
-      if (latest) { lastMoveAt.current = now; viewer.sendInput({ kind: 'move', ...latest }); }
+      if (latest) { lastMoveAt.current = now; sendInput({ kind: 'move', ...latest }); }
     };
     frame.current = requestAnimationFrame(send);
   };
 
-  const moveTouchpad = (press: TouchpadPress, x: number, y: number) => {
+  const moveTouch = (press: TouchPress, x: number, y: number) => {
     const dx = x - press.x, dy = y - press.y;
     if ((!dx && !dy) || (!press.moved && Math.hypot(dx, dy) < TOUCH_SLOP)) return;
     press.moved = true;
+    lastTap.current = undefined;
     clearTimeout(press.hold);
     press.hold = undefined;
     press.x = x; press.y = y;
+    if (!press.relative) {
+      const point = position(x, y, true);
+      if (point) { placeCursor(point); moveTo(point); }
+      return;
+    }
     const bounds = videoBounds();
     if (!bounds) return;
     const next = {
@@ -236,56 +257,59 @@ export function RemoteControlSurface({ videoRef, viewer, touchMode, onReleaseFoc
   };
 
   const pointerDown = (event: PointerEvent<HTMLDivElement>) => {
+    const touch = event.pointerType === 'touch';
+    const relative = event.currentTarget !== surface.current;
+    if (relative ? !touch || fullscreen : touch && !fullscreen) return;
     if (!event.isPrimary && event.pointerType !== 'mouse') { release(); return; }
     if (pointer.current) return;
-    const touch = event.pointerType === 'touch';
-    const bounds = touch ? videoBounds() : undefined;
-    const origin = touch ? (bounds && cursorPosition()) : position(event.clientX, event.clientY);
+    const origin = relative ? (videoBounds() && cursorPosition()) : position(event.clientX, event.clientY);
     if (!origin || event.button < 0 || event.button > 2) return;
     event.preventDefault();
     event.currentTarget.focus({ preventScroll: true });
-    event.currentTarget.dataset.pointer = touch ? 'touch' : 'direct';
-    if (bounds) paintCursor(bounds);
+    if (surface.current) surface.current.dataset.pointer = touch ? 'touch' : 'direct';
     cancelMove();
-    const mode = event.pointerType === 'mouse' ? 'pointer' : touchMode;
+    const mode = touch ? touchMode : 'pointer';
     const base: PointerPress = {
-      id: event.pointerId, button: mode === 'right' ? 2 : event.button as 0 | 1 | 2,
+      id: event.pointerId, target: event.currentTarget, button: mode === 'right' ? 2 : event.button as 0 | 1 | 2,
       origin, x: event.clientX, y: event.clientY, pressed: false
     };
-    const press: RemotePointer = touch && mode !== 'scroll'
-      ? { ...base, kind: 'touchpad', moved: false }
-      : { ...base, kind: 'screen', mode };
+    const press: RemotePointer = mode === 'scroll' ? { ...base, kind: 'scroll' }
+      : touch ? { ...base, kind: 'touch', relative, moved: false } : { ...base, kind: 'pointer' };
     try { event.currentTarget.setPointerCapture(event.pointerId); } catch { /* The pointer may already have ended. */ }
     pointer.current = press;
     if (event.pointerType === 'mouse') press.pressed = sendButton(press, origin, true);
-    if (press.kind === 'touchpad' && press.button === 0) {
+    if (press.kind === 'touch' && press.button === 0) {
       press.hold = setTimeout(() => {
         press.hold = undefined;
-        if (pointer.current === press && videoBounds()) press.pressed = sendButton(press, origin, true);
+        if (pointer.current !== press || !videoBounds()) return;
+        lastTap.current = undefined;
+        if (!press.relative) placeCursor(origin);
+        press.pressed = sendButton(press, origin, true);
       }, TOUCH_HOLD_MS);
     }
   };
 
   const pointerMove = (event: PointerEvent<HTMLDivElement>) => {
     const press = pointer.current;
-    if (!press && (event.pointerType !== 'mouse' || event.currentTarget !== document.activeElement)) return;
-    if (press && press.id !== event.pointerId) return;
-    if (press?.kind === 'touchpad') {
-      moveTouchpad(press, event.clientX, event.clientY);
+    if (!press && (event.pointerType !== 'mouse' || event.currentTarget !== surface.current || event.currentTarget !== document.activeElement)) return;
+    if (press && (press.id !== event.pointerId || press.target !== event.currentTarget)) return;
+    if (press?.kind === 'touch') {
+      moveTouch(press, event.clientX, event.clientY);
+      return;
+    }
+    if (press?.kind === 'scroll') {
+      if (!videoBounds()) return;
+      const dx = wheelAmount((press.x - event.clientX) * 2.5), dy = wheelAmount((press.y - event.clientY) * 2.5);
+      if (dx || dy) {
+        press.x = event.clientX; press.y = event.clientY;
+        if (fullscreen) placeCursor(press.origin);
+        sendInput({ kind: 'wheel', ...press.origin, dx, dy });
+      }
       return;
     }
     const point = position(event.clientX, event.clientY, Boolean(press));
     if (!point) return;
-    if (event.pointerType !== 'touch' && event.currentTarget.dataset.pointer !== 'direct') event.currentTarget.dataset.pointer = 'direct';
-    if (press?.mode === 'scroll') {
-      const dx = wheelAmount((press.x - event.clientX) * 2.5), dy = wheelAmount((press.y - event.clientY) * 2.5);
-      if (dx || dy) {
-        press.x = event.clientX; press.y = event.clientY;
-        viewer.sendInput({ kind: 'wheel', ...press.origin, dx, dy });
-      }
-      return;
-    }
-    if (press?.mode === 'right') return;
+    event.currentTarget.dataset.pointer = 'direct';
     if (press && !press.pressed) {
       if (Math.hypot(event.clientX - press.x, event.clientY - press.y) < TOUCH_SLOP) return;
       press.pressed = sendButton(press, press.origin, true);
@@ -295,24 +319,36 @@ export function RemoteControlSurface({ videoRef, viewer, touchMode, onReleaseFoc
 
   const pointerUp = (event: PointerEvent<HTMLDivElement>) => {
     const press = pointer.current;
-    if (!press || press.id !== event.pointerId) return;
+    if (!press || press.id !== event.pointerId || press.target !== event.currentTarget) return;
     pointer.current = undefined;
-    if (press.kind === 'touchpad') {
+    if (press.kind === 'touch') {
       clearTimeout(press.hold);
-      moveTouchpad(press, event.clientX, event.clientY);
+      moveTouch(press, event.clientX, event.clientY);
       const latest = pendingMove.current;
       cancelMove();
       if (latest) {
         lastMoveAt.current = performance.now();
-        viewer.sendInput({ kind: 'move', ...latest });
+        sendInput({ kind: 'move', ...latest });
       }
       const point = cursorPosition();
       if (press.pressed) sendButton(press, point, false);
-      else if (!press.moved && videoBounds() && sendButton(press, point, true)) sendButton(press, point, false);
+      else if (!press.moved && videoBounds()) {
+        let clickPoint = press.relative ? point : press.origin;
+        if (!press.relative && press.button === 0) {
+          const previous = lastTap.current;
+          const now = performance.now();
+          if (previous && now - previous.at <= DOUBLE_TAP_MS && Math.hypot(press.x - previous.x, press.y - previous.y) <= DOUBLE_TAP_SLOP) {
+            clickPoint = previous.point;
+            lastTap.current = undefined;
+          } else lastTap.current = { x: press.x, y: press.y, at: now, point: clickPoint };
+        }
+        if (!press.relative) placeCursor(clickPoint);
+        if (sendButton(press, clickPoint, true)) sendButton(press, clickPoint, false);
+      }
       return;
     }
     cancelMove();
-    if (press.mode === 'scroll') return;
+    if (press.kind === 'scroll') return;
     const point = position(event.clientX, event.clientY, press.pressed);
     if (press.pressed) sendButton(press, point ?? press.origin, false);
     else if (point && sendButton(press, point, true)) sendButton(press, point, false);
@@ -321,26 +357,35 @@ export function RemoteControlSurface({ videoRef, viewer, touchMode, onReleaseFoc
   const sendKey = (code: string, down: boolean) => {
     if (!down && !keys.current.has(code)) return;
     const input: RemoteInput = { kind: 'key', code, down };
-    if (viewer.sendInput(input)) {
+    if (sendInput(input)) {
       if (down) keys.current.add(code); else keys.current.delete(code);
     }
   };
 
-  return <div ref={surface} className="remote-control-surface" data-touch-mode={touchMode} tabIndex={0}
-    role="application" aria-label={t('remote.surface')}
-    onPointerDown={pointerDown} onPointerMove={pointerMove} onPointerUp={pointerUp}
-    onPointerCancel={release} onLostPointerCapture={event => { if (pointer.current?.id === event.pointerId) release(); }} onBlur={release}
-    onContextMenu={event => event.preventDefault()}
-    onKeyDown={event => {
+  if (!viewer) return {};
+  const inputHandlers: HTMLAttributes<HTMLDivElement> = {
+    role: 'application', tabIndex: 0,
+    onPointerDown: pointerDown, onPointerMove: pointerMove, onPointerUp: pointerUp,
+    onPointerCancel: release, onLostPointerCapture: event => { if (pointer.current?.id === event.pointerId) release(); },
+    onBlur: release, onContextMenu: event => event.preventDefault(),
+    onKeyDown: event => {
       if (event.shiftKey && event.code === 'Escape') { event.preventDefault(); release(); onReleaseFocus(); return; }
       if (event.nativeEvent.isComposing || !isRemoteKeyCode(event.code)) return;
       event.preventDefault(); event.stopPropagation(); sendKey(event.code, true);
-    }} onKeyUp={event => {
+    }, onKeyUp: event => {
       if (!keys.current.has(event.code)) return;
       event.preventDefault(); event.stopPropagation(); sendKey(event.code, false);
-    }}>
-    <span ref={cursorMarker} className="remote-control-cursor" aria-hidden="true" hidden>
-      <MousePointer2 size={24} strokeWidth={1.75} />
-    </span>
-  </div>;
+    }
+  };
+  return {
+    screen: <div {...inputHandlers} ref={surface} className="remote-control-surface" data-touch-mode={touchMode}
+      data-direct-touch={fullscreen || undefined} aria-label={t(fullscreen ? 'remote.fullscreenSurface' : 'remote.surface')}>
+      <span ref={cursorMarker} className="remote-control-cursor" aria-hidden="true" hidden>
+        <MousePointer2 size={24} strokeWidth={1.75} />
+      </span>
+    </div>,
+    touchpad: fullscreen ? undefined : <div {...inputHandlers} className="remote-control-touchpad" aria-label={t('remote.touchpad')}>
+      <Touchpad size={20} aria-hidden="true" /> {t('remote.touchpad')}
+    </div>
+  };
 }

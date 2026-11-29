@@ -24,9 +24,25 @@
 .remote-control-text { display: flex; flex: 1; min-width: 12ch; flex-direction: column; gap: 4px; }
 .remote-control-text textarea { width: 100%; resize: vertical; max-height: 20dvh; font: inherit; padding: 6px 8px; border: 1px solid var(--border); border-radius: 8px; }
 .screen-stage-media:has(.remote-control-surface) { position: relative; }
-.remote-control-surface { position: absolute; inset: 0; touch-action: none; -webkit-touch-callout: none; user-select: none; cursor: crosshair; }
+.remote-control-surface { position: absolute; inset: 0; user-select: none; cursor: crosshair; }
+.remote-control-surface[data-direct-touch],
+.remote-control-touchpad { touch-action: none; -webkit-touch-callout: none; user-select: none; }
 .remote-control-surface[data-touch-mode="scroll"] { cursor: ns-resize; }
-.remote-control-surface:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.remote-control-surface:focus-visible,
+.remote-control-touchpad:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.remote-control-touchpad {
+  display: none;
+  flex: 1 0 100%;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: clamp(64px, 14dvh, 108px);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  color: var(--text);
+  background: var(--canvas);
+}
+.remote-control-touchpad:active { border-color: var(--accent); }
 .remote-control-cursor {
   display: none;
   position: absolute;
@@ -43,6 +59,6 @@
   .remote-control-surface:not([data-pointer]) .remote-control-cursor:not([hidden]) { display: block; }
 }
 @media (any-pointer: coarse) {
-  .remote-control-bar .remote-control-touch { display: inline-flex; }
+  .remote-control-bar .remote-control-touch, .remote-control-touchpad { display: inline-flex; }
   .remote-control-bar button { min-height: 44px; }
 }

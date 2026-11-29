@@ -204,17 +204,19 @@ test('Windows approval gates desktop and touch control over the real P2P screen 
       await expect(video).toBeVisible();
     });
 
-    await test.step('supports phone touchpad gestures and Unicode text and stops with screen sharing', async () => {
+    await test.step('uses a separate touchpad in the window and direct gestures in fullscreen', async () => {
       await waitForRequestCooldown();
       await touch.bringToFront();
       await request(touch).tap();
       await expect.poll(pending).toBe('Touch Viewer');
       await page.evaluate(() => (window as unknown as HostPage).remoteControlTest.decide(true));
       await expect(surface(touch)).toBeVisible();
+      const touchpad = touch.getByRole('application', { name: 'Touchpad' });
+      await expect(touchpad).toBeVisible();
       const inputCount = (await readNativeInputs(page)).length;
-      await surface(touch).tap();
+      await touchpad.tap();
       await touch.getByRole('button', { name: 'Right click' }).tap();
-      await surface(touch).tap();
+      await touchpad.tap();
       await touch.getByRole('button', { name: 'Keyboard' }).tap();
       await touch.getByLabel('Text for the remote computer').fill('你好🙂', { timeout: 5_000 });
       await touch.getByRole('button', { name: 'Send text' }).tap({ timeout: 5_000 });
@@ -226,13 +228,13 @@ test('Windows approval gates desktop and touch control over the real P2P screen 
       ]));
       await touch.getByRole('button', { name: 'Right click' }).tap();
 
-      const bounds = await touch.locator('.screen-stage video').boundingBox();
-      if (!bounds) throw new Error('The remote screen is not displayed');
+      const bounds = await touchpad.boundingBox();
+      if (!bounds) throw new Error('The touchpad is not displayed');
       const client = await touchContext.newCDPSession(touch);
       const point = { x: bounds.x + bounds.width / 3, y: bounds.y + bounds.height / 2 };
-      const start = () => client.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [point] });
-      const move = (dx: number, dy: number) => client.send('Input.dispatchTouchEvent', {
-        type: 'touchMove', touchPoints: [{ x: point.x + dx, y: point.y + dy }]
+      const start = (at = point) => client.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [at] });
+      const move = (dx: number, dy: number, from = point) => client.send('Input.dispatchTouchEvent', {
+        type: 'touchMove', touchPoints: [{ x: from.x + dx, y: from.y + dy }]
       });
       const end = () => client.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
       const eventsAfter = async (count: number) => (await readNativeInputs(page)).slice(count);
@@ -263,8 +265,56 @@ test('Windows approval gates desktop and touch control over the real P2P screen 
       await touch.getByRole('button', { name: 'Scroll', exact: true }).evaluate(button => (button as HTMLButtonElement).click());
       const beforeScroll = (await readNativeInputs(page)).length;
       await start(); await move(0, -20); await end();
-      await client.detach();
       await expect.poll(() => eventsAfter(beforeScroll)).toContainEqual(expect.objectContaining({ kind: 'wheel', dx: 0, dy: 50 }));
+
+      const stage = touch.getByRole('region', { name: 'Shared screen stage' });
+      const fullscreen = touch.getByRole('button', { name: 'View shared screen fullscreen' });
+      const exit = touch.getByRole('button', { name: 'Exit full screen' });
+      await touch.setViewportSize({ width: 844, height: 390 });
+      await fullscreen.click();
+      await expect(exit).toBeVisible();
+      await expect(touchpad).toHaveCount(0);
+      await expect.poll(() => stage.evaluate(element => document.fullscreenElement === element)).toBe(true);
+
+      const fullscreenVideo = await stage.locator('video').boundingBox();
+      if (!fullscreenVideo) throw new Error('The fullscreen video is not displayed');
+      const imageWidth = Math.min(fullscreenVideo.width, fullscreenVideo.height * 16 / 9);
+      const directPoint = { x: fullscreenVideo.x + fullscreenVideo.width / 2 - imageWidth / 4, y: fullscreenVideo.y + fullscreenVideo.height / 2 };
+      const beforeDirect = (await readNativeInputs(page)).length;
+      await start(directPoint); await end();
+      await start({ x: directPoint.x + 6, y: directPoint.y + 3 }); await end();
+      await expect.poll(() => eventsAfter(beforeDirect)).toHaveLength(4);
+      const directClicks = await eventsAfter(beforeDirect);
+      expect(Number(directClicks[0].x)).toBeCloseTo(16_384, -3);
+      expect(directClicks.map(event => [event.button, event.down, event.x, event.y])).toEqual(
+        [true, false, true, false].map(down => [0, down, directClicks[0].x, directClicks[0].y]));
+
+      const beforeDirectHold = (await readNativeInputs(page)).length;
+      await start(directPoint);
+      await expect.poll(() => eventsAfter(beforeDirectHold)).toContainEqual(expect.objectContaining({ kind: 'button', button: 0, down: true }));
+      await move(26, 0, directPoint); await end();
+      await expect.poll(() => eventsAfter(beforeDirectHold)).toContainEqual(expect.objectContaining({ kind: 'button', button: 0, down: false }));
+      await exit.click();
+      await expect(touchpad).toBeVisible();
+
+      await touch.setViewportSize({ width: 390, height: 844 });
+      await stage.evaluate(element => Object.defineProperty(element, 'requestFullscreen', { value: undefined, configurable: true }));
+      await fullscreen.click();
+      await expect(stage).toHaveAttribute('data-viewport-fullscreen', 'true');
+      await expect(touchpad).toHaveCount(0);
+      expect(await stage.evaluate(element => {
+        const { x, y, width, height } = element.getBoundingClientRect();
+        return element.matches(':popover-open') && x === 0 && y === 0 && width === innerWidth && height === innerHeight;
+      })).toBe(true);
+      const fallbackVideo = await stage.locator('video').boundingBox();
+      if (!fallbackVideo) throw new Error('The viewport fullscreen video is not displayed');
+      const beforeFallback = (await readNativeInputs(page)).length;
+      await start({ x: fallbackVideo.x + fallbackVideo.width / 2, y: fallbackVideo.y + fallbackVideo.height / 2 }); await end();
+      await expect.poll(() => eventsAfter(beforeFallback)).toContainEqual(expect.objectContaining({ kind: 'button', button: 0, down: true }));
+      await exit.click();
+      await expect(touchpad).toBeVisible();
+      await client.detach();
+
       await sharingAction(page, 'Stop sharing screen');
       await expect(surface(touch)).toHaveCount(0);
       await expect.poll(() => page.evaluate(() => (window as unknown as HostPage).remoteControlTest.stops)).toBe(1);

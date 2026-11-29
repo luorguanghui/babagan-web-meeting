@@ -6,10 +6,16 @@ import { keepTrackVisibleInPictureInPicture, openScreenPictureInPicture, ScreenP
 import './screen-stage.css';
 import { ScreenAudio } from './screen-audio.js';
 import { getClientHost } from '../client/client-host.js';
-import { RemoteControlBar, RemoteControlSurface, type RemoteTouchMode } from './remote-control.js';
+import { RemoteControlBar, useRemoteControlInput, type RemoteTouchMode } from './remote-control.js';
 import type { RemoteControlViewer, RemoteControlViewerStatus } from '../meeting/remote-control-viewer.js';
 
 type StageTrack = Pick<LiveKitTrackAdapter, 'attach' | 'detach'>;
+
+function closeFullscreenPopover(stage: HTMLElement | null): void {
+  if (!stage?.hasAttribute('popover')) return;
+  try { stage.hidePopover(); } catch { /* The stage may have already left the document. */ }
+  stage.removeAttribute('popover');
+}
 
 type StageSource =
   | { kind: 'stream'; stream: MediaStream }
@@ -115,7 +121,6 @@ export function ScreenStage({
   const remoteRequested = remoteControl?.status.phase === 'requesting';
   const remoteController = remoteControl?.viewer;
   const releaseRemoteFocus = useCallback(() => remoteStopRef.current?.focus({ preventScroll: true }), []);
-  useEffect(() => { if (!remoteActive) setTouchMode('pointer'); }, [remoteActive]);
   const videoElementRef = useRef<HTMLVideoElement | null>(null);
   const committedRef = useRef<StageSource>(null);
   const pendingSourceRef = useRef<StageSource>(null);
@@ -128,7 +133,12 @@ export function ScreenStage({
   const mountedRef = useRef(true);
   const [pipKind, setPipKind] = useState<ScreenPictureInPictureSession['kind'] | null>(null);
   const [pipBusy, setPipBusy] = useState(false);
-  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [nativeFullscreen, setNativeFullscreen] = useState(false);
+  const [viewportFullscreen, setViewportFullscreen] = useState(false);
+  const isFullscreen = nativeFullscreen || viewportFullscreen;
+  useEffect(() => { setTouchMode('pointer'); }, [isFullscreen, remoteActive]);
+  const remoteInput = useRemoteControlInput({ videoRef, viewer: remoteActive && !pipKind && !pipBusy ? remoteController : undefined,
+    touchMode, fullscreen: isFullscreen, onReleaseFocus: releaseRemoteFocus });
   const [displayMessage, setDisplayMessage] = useState<string | null>(null);
   const [dimensions, setDimensions] = useState<{ width: number; height: number } | null>(null);
   const hasSource = Boolean(stream || track);
@@ -192,8 +202,10 @@ export function ScreenStage({
   }, []);
   useLayoutEffect(() => {
     const stage = stageRef.current;
+    setViewportFullscreen(false);
     return () => {
       if (stage && document.fullscreenElement === stage) void document.exitFullscreen?.().catch(() => undefined);
+      closeFullscreenPopover(stage);
     };
   }, [hasSource, shareIdentity]);
   useEffect(() => { pipSessionRef.current?.updateLabels(labels); });
@@ -236,7 +248,7 @@ export function ScreenStage({
     }
   };
   useEffect(() => {
-    const changed = () => setIsFullscreen(document.fullscreenElement === stageRef.current);
+    const changed = () => setNativeFullscreen(document.fullscreenElement === stageRef.current);
     document.addEventListener('fullscreenchange', changed);
     return () => document.removeEventListener('fullscreenchange', changed);
   }, []);
@@ -250,13 +262,25 @@ export function ScreenStage({
   }, [isFullscreen]);
   const toggleFullscreen = async () => {
     setDisplayMessage(null);
+    const stage = stageRef.current;
+    if (!stage) return;
     try {
-      if (document.fullscreenElement === stageRef.current) await document.exitFullscreen();
-      else {
-        if (!await closePip()) return;
-        if (!stageRef.current?.requestFullscreen) throw new Error('Fullscreen unavailable');
-        await stageRef.current.requestFullscreen();
+      if (viewportFullscreen) {
+        setViewportFullscreen(false);
+        closeFullscreenPopover(stage);
+        return;
       }
+      if (document.fullscreenElement === stage) { await document.exitFullscreen(); return; }
+      if (!await closePip()) return;
+      if (stage.requestFullscreen) {
+        try { await stage.requestFullscreen(); return; }
+        catch { /* A viewport-filling session can still keep the interactive overlay. */ }
+      }
+      if (!remoteControl || !stage.showPopover) throw new Error('Fullscreen unavailable');
+      stage.setAttribute('popover', 'manual');
+      try { stage.showPopover(); }
+      catch (error) { stage.removeAttribute('popover'); throw error; }
+      setViewportFullscreen(true);
     } catch { setDisplayMessage(t('screen.fullscreenFailed')); }
   };
   const [sourceAspectRatio, setSourceAspectRatio] = useState(16 / 9);
@@ -452,6 +476,7 @@ export function ScreenStage({
     data-orientation={sourceAspectRatio >= 1 ? 'landscape' : 'portrait'}
     data-pip={pipKind ?? undefined}
     data-fullscreen={isFullscreen || undefined}
+    data-viewport-fullscreen={viewportFullscreen || undefined}
     style={stageStyle}
   >
     {hasSource && <header className="screen-stage-header" hidden={isFullscreen}>
@@ -486,8 +511,7 @@ export function ScreenStage({
           playsInline
           style={{ objectFit: 'contain' }}
         />}
-        {remoteActive && remoteController && !pipKind && <RemoteControlSurface videoRef={videoRef}
-          viewer={remoteController} touchMode={touchMode} onReleaseFocus={releaseRemoteFocus} />}
+        {remoteInput.screen}
         {independentAudio && <ScreenAudio
           stream={track ? undefined : stream}
           track={track ? audioTrack : undefined}
@@ -508,7 +532,7 @@ export function ScreenStage({
       </button>
     </div>}
     {hasSource && remoteControl && !pipKind && !pipBusy && <RemoteControlBar key={remoteControl.status.phase}
-      viewer={remoteControl.viewer} status={remoteControl.status} touchMode={touchMode} onTouchMode={setTouchMode} stopRef={remoteStopRef} />}
+      viewer={remoteControl.viewer} status={remoteControl.status} touchMode={touchMode} onTouchMode={setTouchMode} stopRef={remoteStopRef} touchpad={remoteInput.touchpad} />}
     {displayMessage && <p className="screen-stage-display-message" role="status">{displayMessage}</p>}
     {hasSource && children}
   </section>;

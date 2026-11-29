@@ -2,9 +2,9 @@ import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { RemoteControlViewer } from '../meeting/remote-control-viewer.js';
-import { RemoteControlSurface, type RemoteTouchMode } from './remote-control.js';
+import { useRemoteControlInput, type RemoteTouchMode } from './remote-control.js';
 
-function setup() {
+function setup(fullscreen = false) {
   const video = document.createElement('video');
   Object.defineProperties(video, {
     readyState: { value: HTMLMediaElement.HAVE_CURRENT_DATA },
@@ -16,21 +16,27 @@ function setup() {
   const viewer = new RemoteControlViewer();
   const send = vi.spyOn(viewer, 'sendInput').mockReturnValue(true);
   const props = { videoRef: { current: video }, viewer, onReleaseFocus: vi.fn() };
-  const view = render(<RemoteControlSurface {...props} touchMode="pointer" />);
-  const surface = screen.getByRole('application');
+  function Input({ touchMode, fullscreen }: { touchMode: RemoteTouchMode; fullscreen: boolean }) {
+    const input = useRemoteControlInput({ ...props, touchMode, fullscreen });
+    return <>{input.screen}{input.touchpad}</>;
+  }
+  const view = render(<Input touchMode="pointer" fullscreen={fullscreen} />);
+  const surface = screen.getByRole('application', { name: /^Remote desktop/ });
   vi.spyOn(surface, 'getBoundingClientRect').mockReturnValue(new DOMRect(50, 10, 420, 320));
   fireEvent(window, new Event('resize'));
 
-  const touch = (phase: 'down' | 'move' | 'up' | 'cancel', clientX: number, clientY: number) => {
+  const touch = (phase: 'down' | 'move' | 'up' | 'cancel', clientX: number, clientY: number,
+    target = screen.queryByRole('application', { name: 'Touchpad' }) ?? surface) => {
     const event = new MouseEvent(`pointer${phase}`, { bubbles: true, clientX, clientY });
-    fireEvent(surface, Object.assign(event, { isPrimary: true, pointerId: 1, pointerType: 'touch' }));
+    fireEvent(target, Object.assign(event, { isPrimary: true, pointerId: 1, pointerType: 'touch' }));
   };
   return {
     bounds,
     surface,
     touch,
     inputs: () => send.mock.calls.map(([input]) => input),
-    setMode: (touchMode: RemoteTouchMode) => view.rerender(<RemoteControlSurface {...props} touchMode={touchMode} />)
+    setMode: (touchMode: RemoteTouchMode) => view.rerender(<Input touchMode={touchMode} fullscreen={fullscreen} />),
+    setFullscreen: (enabled: boolean) => view.rerender(<Input touchMode="pointer" fullscreen={enabled} />)
   };
 }
 
@@ -47,6 +53,16 @@ const click = (button: 0 | 2, point = center) => [
 describe('remote touchpad', () => {
   beforeEach(() => vi.useFakeTimers());
   afterEach(() => { cleanup(); vi.useRealTimers(); });
+
+  it('only forwards phone touches from the separate pad in windowed mode', () => {
+    const { surface, touch, inputs } = setup();
+    touch('down', 160, 170, surface);
+    touch('up', 160, 170, surface);
+    expect(inputs()).toEqual([]);
+    touch('down', 40, 500);
+    touch('up', 40, 500);
+    expect(inputs()).toEqual(click(0));
+  });
 
   it('moves by the swipe delta and keeps it after lifting before the next frame', () => {
     const { touch, inputs } = setup();
@@ -136,5 +152,42 @@ describe('remote touchpad', () => {
     bounds.mockReturnValue(new DOMRect(60, 20, 200, 225));
     fireEvent(window, new Event('resize'));
     expect(marker?.style.transform).toBe('translate(210px, 66.25px)');
+  });
+});
+
+describe('fullscreen direct touch', () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => { cleanup(); vi.useRealTimers(); });
+
+  it('maps a swipe to the position on the rendered image without pressing a mouse button', () => {
+    const { touch, inputs } = setup(true);
+    touch('down', 100, 140);
+    touch('move', 160, 170);
+    touch('up', 160, 170);
+    expect(inputs()).toEqual([{ kind: 'move', x: 16_384, y: 32_768 }]);
+  });
+
+  it('clicks the image and aligns rapid nearby taps for Windows double-click recognition', () => {
+    const { touch, inputs } = setup(true);
+    touch('down', 160, 170);
+    touch('up', 161, 171);
+    advance(80);
+    touch('down', 167, 172);
+    touch('up', 167, 172);
+    const point = { x: 16_384, y: 32_768 };
+    expect(inputs()).toEqual([...click(0, point), ...click(0, point)]);
+  });
+
+  it('ignores letterboxing and releases the held button when fullscreen ends', () => {
+    const { touch, inputs, setFullscreen } = setup(true);
+    touch('down', 160, 50);
+    advance(500);
+    touch('up', 160, 50);
+    expect(inputs()).toEqual([]);
+    touch('down', 160, 170);
+    advance(420);
+    setFullscreen(false);
+    touch('up', 160, 170, screen.getByRole('application', { name: /^Remote desktop/ }));
+    expect(inputs()).toEqual([{ kind: 'button', x: 16_384, y: 32_768, button: 0, down: true }, { kind: 'release' }]);
   });
 });

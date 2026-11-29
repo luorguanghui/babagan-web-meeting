@@ -45,6 +45,12 @@
   height: 100%;
   padding: 0;
 }
+.screen-stage.screen-stage:popover-open[data-viewport-fullscreen] {
+  position: fixed;
+  inset: 0;
+  border: 0;
+  background: #171b19;
+}
 .screen-stage .screen-stage-fullscreen-exit {
   position: absolute;
   top: max(10px, env(safe-area-inset-top));
