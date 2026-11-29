@@ -4,18 +4,18 @@
 
 ## 当前版本与安装
 
-2026-11-29 发布了 **Windows 0.1.13（发布序号 14）** 和对应网页，构建提交为 `787f7f54083c4a7ccc0aa76ca5260fa84fee3b0f`。Android 当前版本为 0.1.6（发布序号 7）。
+2026-11-30 发布了 **Windows 0.1.14（发布序号 15）** 和对应网页，构建提交为 `ed06959d4a1981ee921817de08e2d91578a610a3`。Android 当前版本为 0.1.6（发布序号 7）。
 
-| Windows 0.1.13 文件 | SHA-256 |
+| Windows 0.1.14 文件 | SHA-256 |
 | --- | --- |
-| `BabaganClientSetup-0.1.13.exe` | `6b867aed4a0a50b9398da020a8a9a48cc526c0d98fd01b58dc8ba6a5b87d0c57` |
-| `client.zip` | `bbb8d4d0c54fe91db63d91d7dd75840b5df1b63dd13b34bd8f604f87faf85def` |
+| `BabaganClientSetup-0.1.14.exe` | `0134e9d6f171936824027f131f22fb0a4bdb4c739c49cbd71198a06b0e87842a` |
+| `client.zip` | `82488995ce7b0553d90e11c66a64d1c88b70d31ad355984d771fb2ae968cb183` |
 
-官网 Windows 0.1.7 至 0.1.12 从 `windows-current/stable.json` 检查更新，空闲时准备更新，下次启动生效。Windows 0.1.6 及更早版本，以及带原公钥的 0.1.7 试用包，可通过安装器迁移到当前签名渠道。 [官网 Windows 0.1.13 安装包](https://meet.babagan.cloud/downloads/clients/windows/0.1.13/BabaganClientSetup-0.1.13.exe)
+官网 Windows 0.1.7 至 0.1.13 从 `windows-current/stable.json` 检查更新，空闲时准备更新，下次启动生效。Windows 0.1.6 及更早版本，以及带原公钥的 0.1.7 试用包，可通过安装器迁移到当前签名渠道。 [官网 Windows 0.1.14 安装包](https://meet.babagan.cloud/downloads/clients/windows/0.1.14/BabaganClientSetup-0.1.14.exe)
 
 Windows 安装器自带采集助手，按需复用或下载 Node.js、FFmpeg 和 WebView2。在支持原生采集的单显示器上用 P2P 共享整屏，共享编码选“自动”，默认依次尝试 AV1、H.265 和 H.264 NVENC。需要优先使用 H.265 时，在高级设置的“屏幕编码方式”选择“H.265 → AV1 → H.264”。每名观看者独立协商，可在连接信息中查看实际使用的 `av1_nvenc`、`hevc_nvenc` 或 `h264_nvenc`。原生硬件候选均无法使用时，该连接尝试浏览器编码。Cloudflare SFU 使用浏览器编码。
 
-0.1.13 修复了窗口过渡中原生待写帧、突发发送队列和参考帧重排造成的停顿。持续掉帧时可为单个观看者改用 WebRTC 视频轨，继续沿用原来的 ICE 策略及码率上限。发送端诊断分别显示编码帧率和媒体通道提交帧率。[实测记录](../acceptance/window-transitions-0.1.13.md)
+0.1.14 针对多名观看者同时开始接收 NVENC 的情况，先探测可交付速率，再按每人上限调整码率。升码率时可在新关键帧就绪后交接。网页与 API 同步增加逐观看者反馈和回退日志字段。[双观看者复现记录](../acceptance/nvenc-cold-start-0.1.14.md) · [日志字段](../04-deployment-and-operations.md#屏幕共享掉帧日志)
 
 Android 0.1.6 继续从 Android 渠道下载安装。此次远控稳定性修改位于会议网页，关闭并重新打开 Android 客户端即可载入更新后的网页。 [手机验收步骤](android-client-testing.md)
 
@@ -94,11 +94,11 @@ sudo docker compose --env-file infra/.env.production "${compose_files[@]}" \
 ## 构建和签名 Windows 下一版本
 
 1. 更新 `apps/desktop/windows/Package.cs` 的 `Version`，同步 `AssemblyInfo.cs` 的三个程序集版本字段。
-2. 提交源码并在干净检出中构建。读取 `windows-current/stable.json`，选择比线上更大的 `sequence`。当前 Windows 序号为 14，下次可用 15。
+2. 提交源码并在干净检出中构建。读取 `windows-current/stable.json`，选择比线上更大的 `sequence`。当前 Windows 序号为 15，下次可用 16。
 3. 在配置了现有 Windows 签名私钥的发布机运行。构建和签名使用同一个序号。Windows 单独发布所需的两份软件包由 Windows 安装器构建脚本生成。
 
 ```powershell
-$releaseSequence = 15
+$releaseSequence = 16
 ./scripts/build-desktop-client.ps1 -Sequence $releaseSequence
 node scripts/prepare-client-release.mjs --windows-only --sequence $releaseSequence `
   --destination "output/client-releases/windows-$releaseSequence"
