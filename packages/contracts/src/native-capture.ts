@@ -1,3 +1,5 @@
+import type { ScreenShareFrameCadence } from './screen-share-quality.js';
+
 /** Loopback-only helper protocol. The capability travels in a URL fragment, never a server query. */
 export const NATIVE_CAPTURE_PROTOCOL = 'babagan-native-v1';
 export const NATIVE_CAPTURE_PACKET_MAGIC = 0x424e4331;
@@ -24,6 +26,7 @@ export interface NativeCaptureCounters {
   type: 'stats'; capturedFrames: number; sentFrames: number; droppedFrames: number;
   dxgiFrames?: number;
   filteredFrames?: number;
+  captureCadence?: ScreenShareFrameCadence;
   /** Actual pixel changes, distinct from periodically sampled unchanged desktop frames. */
   contentChangedFrames?: number;
 }

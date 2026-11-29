@@ -162,6 +162,30 @@ it('accounts for SCTP fragment headers before deciding an IDR fits the selected 
   expect(rate.budget.wireBps).toBe(10_000_000);
   expect(rate.budget.videoBps).toBeLessThan(8_800_571);
 });
+it('accepts a native keyframe that fits 200 ms without lowering the encoder target', () => {
+  const { rate, limit } = harness();
+  rate.oversizedKey(180_000, 0, { keyframeRecovery: true });
+  expect(rate.budget).toEqual(limit);
+});
+it('allows repair only on recent sparse-loss feedback with a drained local queue', () => {
+  const { rate } = harness();
+  const observe = (at: number, sentBytes: number, receivedBytes: number, pressure: 'congested' | 'random-loss') =>
+    rate.observe({ at, sentBytes, receivedBytes, pressure, droppedFrames: 0, encodedFrames: 0, decodedFrames: 0 });
+  observe(0, 0, 0, 'random-loss');
+  expect(rate.canRepair(0, 0)).toBe(false);
+  observe(1000, 500_000, 485_000, 'random-loss');
+  expect(rate.canRepair(1000, 0)).toBe(true);
+  expect(rate.canRepair(1000, 100_000)).toBe(false);
+  expect(rate.canRepair(2501, 0)).toBe(false);
+  observe(1500, 600_000, 510_000, 'congested');
+  expect(rate.canRepair(1500, 0)).toBe(false);
+  observe(2000, 1_000_000, 780_000, 'random-loss');
+  expect(rate.canRepair(2000, 0)).toBe(false);
+  observe(3000, 1_500_000, 1_265_000, 'random-loss');
+  expect(rate.canRepair(3000, 0)).toBe(true);
+  rate.resetGeneration();
+  expect(rate.canRepair(3000, 0)).toBe(false);
+});
 it('never increases the encoder target in response to congestion after a pacing-only probe', () => {
   const { rate, advance } = harness();
   advance(82_583, 1, 650_370);

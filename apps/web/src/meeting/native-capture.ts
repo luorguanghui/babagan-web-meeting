@@ -16,6 +16,7 @@ const nativeSources = new WeakMap<MediaStreamTrack, NativeCaptureSourceProof>();
 export interface NativeNvencSource {
   width: number; height: number; signal: AbortSignal;
   codecs: readonly NativeVideoCodec[];
+  captureCadence?(): NativeCaptureCounters['captureCadence'];
   open(bitrate: number, signal: AbortSignal, codec?: NativeVideoCodec): Promise<Response>;
 }
 const nativeEncoders = new WeakMap<MediaStreamTrack, NativeNvencSource>();
@@ -120,8 +121,13 @@ function readCaptureDiagnostics(value: unknown): { at: number; counters: NativeC
   const capturedFrames = count('capturedFrames'), sentFrames = count('sentFrames'), droppedFrames = count('droppedFrames');
   if (row.type !== 'stats' || typeof at !== 'number' || !Number.isFinite(at) || at < 0
     || capturedFrames === undefined || sentFrames === undefined || droppedFrames === undefined) return undefined;
+  const cadence = row.captureCadence as Partial<NonNullable<NativeCaptureCounters['captureCadence']>> | undefined;
+  const maxGapMs = cadence?.maxGapMs, gapsOver50Ms = cadence?.gapsOver50Ms;
+  const captureCadence = typeof maxGapMs === 'number' && Number.isFinite(maxGapMs) && maxGapMs >= 0 &&
+    typeof gapsOver50Ms === 'number' && Number.isSafeInteger(gapsOver50Ms) && gapsOver50Ms >= 0 ? { maxGapMs, gapsOver50Ms } : undefined;
   return { at, counters: { type: 'stats', capturedFrames, sentFrames, droppedFrames,
-    dxgiFrames: count('dxgiFrames'), filteredFrames: count('filteredFrames'), contentChangedFrames: count('contentChangedFrames') } };
+    dxgiFrames: count('dxgiFrames'), filteredFrames: count('filteredFrames'), contentChangedFrames: count('contentChangedFrames'),
+    ...(captureCadence ? { captureCadence } : {}) } };
 }
 
 /** Streaming HTTP avoids the large-message WebSocket receive bottleneck in Edge. */
@@ -161,6 +167,11 @@ class NativeHttpChannel extends EventTarget implements NativeFrameChannel {
     const now = performance.now();
     if (now - this.statsRequestedAt >= 800) void this.freshDiagnostics();
     return this.diagnostics;
+  }
+
+  getCaptureCadence() {
+    const sample = this.getDiagnostics();
+    if (performance.now() - this.freshAt <= 2000) return sample?.counters.captureCadence;
   }
 
   freshDiagnostics(): Promise<ReturnType<typeof readCaptureDiagnostics>> {
@@ -296,6 +307,7 @@ export function openNativeVideoTrack(connection: NativeCaptureConnection, frameR
                   const request = deps.fetch ?? globalThis.fetch.bind(globalThis);
                   const supported: readonly NativeVideoCodec[] = Object.freeze(codecs);
                   nativeEncoders.set(track, { width, height, signal: lifetime.signal, codecs: supported,
+                    captureCadence: () => socket instanceof NativeHttpChannel ? socket.getCaptureCadence() : undefined,
                     async open(bitrate, signal, codec = 'h264') {
                       if (!supported.includes(codec)) throw new Error('The capture does not advertise the requested native encoder.');
                       if (!Number.isSafeInteger(bitrate) || bitrate < 100_000 || bitrate > 40_000_000) throw new Error('Invalid native encoder bitrate.');

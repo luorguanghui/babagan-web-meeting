@@ -2,6 +2,7 @@ import { getNativeNvencSource, type NativeNvencSource } from '../native-capture.
 import type { NativeVideoCodec } from '@meeting/contracts';
 import { emptyStats, type ProjectStats, type VideoPacket } from './encoder.js';
 import { decoderCodecName, nvencProtocols } from './video-codecs.js';
+import { FrameCadence } from './frame-cadence.js';
 
 const maxFrameBytes = 2 * 1024 * 1024; // Project media fragmenter limit.
 const restartStream = Symbol('restart NVENC stream');
@@ -119,6 +120,7 @@ export class NativeNvencEncoder {
   private active?: EncodingStream;
   private probe?: EncodingStream;
   private readonly runs = new Map<EncodingStream, Promise<void>>();
+  private readonly encodedCadence = new FrameCadence();
   private retryCount = 0;
   private retryTimer?: ReturnType<typeof setTimeout>;
   private keyTimer?: ReturnType<typeof setTimeout>;
@@ -133,6 +135,10 @@ export class NativeNvencEncoder {
 
   get effectiveBitrate(): number | undefined {
     return this.active?.hasKey && !this.active.controller.signal.aborted ? this.active.bitrate : undefined;
+  }
+
+  getCadence(at: number): ProjectStats['nativeCadence'] {
+    return { capture: this.source?.captureCadence?.(), encoded: this.encodedCadence.snapshot(at) };
   }
 
   async start(track: MediaStreamTrack): Promise<void> {
@@ -238,6 +244,7 @@ export class NativeNvencEncoder {
         const s = this.stats;
         s.width = source.width; s.height = source.height;
         s.encodedFrames++; s.encodedBytes += frame.data.length;
+        this.encodedCadence.note();
         if (!this.waitingKey) {
           let timestampUs = frame.captureUs;
           if (first && !upgrading) {

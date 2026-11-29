@@ -1,10 +1,12 @@
-import { framedMediaBytes, softwareBudget } from './protocol.js';
+import { framedMediaBytes, MEDIA_DEADLINE_MS, NATIVE_KEYFRAME_DEADLINE_MS, softwareBudget } from './protocol.js';
 import { minimumMediaWireBps } from './channel-sender.js';
+import type { LinkPressureKind } from './native-link-pressure.js';
 
 type Budget = ReturnType<typeof softwareBudget>;
 export interface DeliverySample {
   at: number; encodedFrames: number; decodedFrames: number; sentBytes: number; receivedBytes: number; droppedFrames: number;
   effectiveVideoBps?: number; bufferedBytes?: number; encodedBytes?: number;
+  pressure?: LinkPressureKind;
 }
 interface LocalQueueSample {
   at: number; encodedFrames: number; sentFrames: number; sentBytes: number; bufferedBytes: number; droppedFrames: number;
@@ -27,12 +29,14 @@ export class NativeDeliveryRate {
   private localPressureMs = 0;
   private inRecovery = false;
   private probingStartup = false;
+  private repairEligibleAt = -Infinity;
   private measured?: { at: number; viewerDecodedFps: number; viewerReceivedBps: number };
 
   constructor(private ceiling: Budget) { this.budget = ceiling; }
   resetGeneration(): void {
     this.previous = undefined; this.previousLocal = undefined; this.measured = undefined; this.resetHealthyInterval();
     this.localPressureMs = 0;
+    this.repairEligibleAt = -Infinity;
   }
 
   startProbe(): void {
@@ -54,8 +58,10 @@ export class NativeDeliveryRate {
 
   observe(current: DeliverySample): void {
     const previous = this.previous;
+    if (current.pressure !== 'random-loss') this.repairEligibleAt = -Infinity;
     if (!previous || current.at - previous.at > 3000 || current.sentBytes < previous.sentBytes
       || current.receivedBytes < previous.receivedBytes || current.decodedFrames < previous.decodedFrames) {
+      this.repairEligibleAt = -Infinity;
       this.previous = current; this.measured = undefined; this.resetHealthyInterval(); this.localPressureMs = 0; return;
     }
     const elapsed = current.at - previous.at;
@@ -64,13 +70,15 @@ export class NativeDeliveryRate {
     const encoded = current.encodedFrames - previous.encodedFrames, decoded = current.decodedFrames - previous.decodedFrames;
     const sent = current.sentBytes - previous.sentBytes, received = current.receivedBytes - previous.receivedBytes;
     const deliveredBps = received * 8000 / elapsed;
+    const highWater = queueHighWater(this.budget.wireBps);
+    const buffered = current.bufferedBytes ?? 0;
+    this.repairEligibleAt = current.pressure === 'random-loss' && sent >= 24 * 1024 && received >= sent * 0.9 && buffered < highWater / 2
+      ? current.at : -Infinity;
     this.measured = { at: current.at, viewerDecodedFps: decoded * 1000 / elapsed, viewerReceivedBps: deliveredBps };
     if ((current.effectiveVideoBps !== undefined && current.effectiveVideoBps !== this.budget.videoBps)
       || encoded * 1000 < 15 * elapsed) { this.resetHealthyInterval(); this.localPressureMs = 0; return; }
     const missingBytes = sent - received > Math.max(24 * 1024, sent * 0.25);
     const senderDrops = current.droppedFrames > previous.droppedFrames;
-    const highWater = queueHighWater(this.budget.wireBps);
-    const buffered = current.bufferedBytes ?? 0;
     const encodedBytes = current.encodedBytes !== undefined && previous.encodedBytes !== undefined
       ? current.encodedBytes - previous.encodedBytes : 0;
     const sameEncoderRate = current.effectiveVideoBps === this.budget.videoBps
@@ -171,8 +179,13 @@ export class NativeDeliveryRate {
     return { viewerDecodedFps: this.measured.viewerDecodedFps, viewerReceivedBps: this.measured.viewerReceivedBps };
   }
 
-  oversizedKey(bytes: number, at: number, { maxMessageSize = 0, bufferedBytes = 0 } = {}): void {
-    const minimumWireBps = minimumMediaWireBps(framedMediaBytes(bytes, maxMessageSize));
+  canRepair(at: number, bufferedBytes: number): boolean {
+    return at - this.repairEligibleAt <= 1500 && bufferedBytes < queueHighWater(this.budget.wireBps) / 2;
+  }
+
+  oversizedKey(bytes: number, at: number, { maxMessageSize = 0, bufferedBytes = 0, keyframeRecovery = false } = {}): void {
+    const deadline = keyframeRecovery ? NATIVE_KEYFRAME_DEADLINE_MS : MEDIA_DEADLINE_MS;
+    const minimumWireBps = minimumMediaWireBps(framedMediaBytes(bytes, maxMessageSize, keyframeRecovery), deadline);
     if (minimumWireBps <= this.budget.wireBps) return;
     // An already encoded keyframe can restart delivery if the configured cap
     // can carry it. Leave room for framing and existing pacing work.

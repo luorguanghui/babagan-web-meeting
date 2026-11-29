@@ -1,4 +1,5 @@
-import { CONTROL_LABEL, MEDIA_LABEL, MEDIA_DEADLINE_MS, MAX_QUEUED_VIDEO_FRAMES, softwareBudget } from './protocol.js';
+import { CONTROL_LABEL, MEDIA_LABEL, MEDIA_DEADLINE_MS, MAX_QUEUED_VIDEO_FRAMES,
+  NATIVE_KEYFRAME_RECOVERY_PROTOCOL, softwareBudget } from './protocol.js';
 import { parseControl } from './control.js';
 import { ChannelSender, fitsMediaDeadline } from './channel-sender.js';
 import { ProjectCaptureEncoder, type VideoPacket, type ProjectStats } from './encoder.js';
@@ -8,10 +9,12 @@ import { StatsSampler } from './stats-sampler.js';
 import type { NativeVideoCodec } from '@meeting/contracts';
 import { nvencProtocols } from './video-codecs.js';
 import { NativeDeliveryRate } from './native-delivery-rate.js';
+import { FrameCadence } from './frame-cadence.js';
 export class ProjectPeerSender {
   private readonly control: RTCDataChannel;
   private readonly media: RTCDataChannel;
-  private readonly encoder: Pick<ProjectCaptureEncoder, 'stats' | 'start' | 'close' | 'requestKeyframe' | 'setBitrate'> & { readonly effectiveBitrate?: number };
+  private readonly encoder: Pick<ProjectCaptureEncoder, 'stats' | 'start' | 'close' | 'requestKeyframe' | 'setBitrate'>
+    & Partial<Pick<NativeNvencEncoder, 'effectiveBitrate' | 'getCadence'>>;
   private readyTimeout?: ReturnType<typeof setTimeout>;
   private pacer?: ChannelSender;
   private generation = 1;
@@ -20,6 +23,7 @@ export class ProjectPeerSender {
   private closed = false;
   private ready = false;
   private decoderReady = false;
+  private keyframeRecovery = false;
   private waitingKey = true;
   private readonly startupFrames: Array<{ packet: VideoPacket; id: number }> = [];
   private frameId = 0;
@@ -30,11 +34,14 @@ export class ProjectPeerSender {
   private receiverSupportsFeedback = false;
   private lastKeyRequest = -Infinity;
   private keyframeRequests = 0;
+  private repairSuppressed = 0;
+  private retiredResentFragments = 0;
   private timer?: ReturnType<typeof setInterval>;
   private audio?: ProjectAudioCapture;
   private audioId = 0;
   private closing?: Promise<void>;
   private readonly sampler = new StatsSampler();
+  private readonly submittedCadence = new FrameCadence();
   constructor(private readonly deps: { nativeNvenc?: boolean; nativeCodec?: NativeVideoCodec; pc: RTCPeerConnection; stream: MediaStream; options: { codec: string; frameRate: number; maxBitrate: number }; onError: (message: string) => void }) {
     const nativeCodec = deps.nativeCodec ?? 'h264';
     const wasmCodec = deps.options.codec === 'vp8' ? 'vp8' : 'h264';
@@ -42,7 +49,7 @@ export class ProjectPeerSender {
     const codec = deps.nativeNvenc ? nativeCodec : wasmCodec;
     this.control = deps.pc.createDataChannel(CONTROL_LABEL, { ordered: true, ...(deps.nativeNvenc ? { protocol: nvencProtocols[nativeCodec] } : {}) });
     this.media = deps.pc.createDataChannel(MEDIA_LABEL, { ordered: false,
-      ...(deps.nativeNvenc ? { maxPacketLifeTime: MEDIA_DEADLINE_MS } : { maxRetransmits: 0 }) });
+      ...(deps.nativeNvenc ? { maxPacketLifeTime: MEDIA_DEADLINE_MS, protocol: NATIVE_KEYFRAME_RECOVERY_PROTOCOL } : { maxRetransmits: 0 }) });
     const budget = softwareBudget(deps.options.maxBitrate, 1);
     if (deps.nativeNvenc) this.deliveryRate = new NativeDeliveryRate(budget);
     this.encoder = deps.nativeNvenc
@@ -64,7 +71,9 @@ export class ProjectPeerSender {
           if (!message.codecs.includes(codec)) throw new Error('Viewer cannot decode project codec; refresh or choose compatibility/SFU');
           if (deps.stream.getAudioTracks().length && !message.audio) throw new Error('Viewer cannot decode shared sound; choose compatibility/SFU');
           if (!this.started) { this.started = true; void this.begin().catch(error => { if (!this.closed) deps.onError(String(error)); }); }
-        } else if (message.type === 'ready' && message.generation === this.generation) {
+        } else if (message.type === 'ready' && message.generation === this.generation && !this.decoderReady) {
+          this.keyframeRecovery = Boolean(deps.nativeNvenc && message.keyframeRecovery);
+          if (this.keyframeRecovery) this.pacer?.enableKeyframeRecovery();
           this.decoderReady = true; this.startDelivery();
         } else if (message.type === 'feedback' && message.generation === 0 && !this.started) {
           this.receiverSupportsFeedback = true;
@@ -72,8 +81,14 @@ export class ProjectPeerSender {
           this.receiverSupportsFeedback = true;
           this.deliveryRate.observe({ at: performance.now(), encodedFrames: this.encoder.stats.encodedFrames, decodedFrames: message.decodedFrames,
             sentBytes: this.pacer?.sentBytes ?? 0, receivedBytes: message.receivedBytes, droppedFrames: this.encoder.stats.droppedFrames,
-            effectiveVideoBps: this.encoder.effectiveBitrate, bufferedBytes: this.media.bufferedAmount, encodedBytes: this.encoder.stats.encodedBytes });
+            effectiveVideoBps: this.encoder.effectiveBitrate, bufferedBytes: this.media.bufferedAmount, encodedBytes: this.encoder.stats.encodedBytes,
+            pressure: this.keyframeRecovery ? message.pressure : undefined });
           this.applyBudget(this.deliveryRate.budget);
+        } else if (message.type === 'keyframe-repair' && message.generation === this.generation && this.ready && this.keyframeRecovery) {
+          void this.pacer?.repairKeyframe(message.id, message.missing,
+            () => this.deliveryRate?.canRepair(performance.now(), this.media.bufferedAmount) === true).then(sent => {
+            if (!sent && !this.closed && message.generation === this.generation) this.repairSuppressed++;
+          });
         } else if (message.type === 'keyframe' && message.generation === this.generation && this.ready) this.requestKey();
         else if (message.type === 'error') deps.onError(message.message);
       } catch (error) { deps.onError(String(error)); }
@@ -131,9 +146,11 @@ export class ProjectPeerSender {
     this.currentStaticKey = undefined;
     if (packet.revision !== this.revision) {
       this.revision = packet.revision; this.generation++; this.ready = false; this.decoderReady = false; this.waitingKey = true;
+      this.keyframeRecovery = false;
       this.deliveryRate?.resetGeneration();
       if (this.deps.nativeNvenc) this.awaitViewerReady();
       this.startupFrames.length = 0;
+      this.retiredResentFragments += this.pacer?.resentFragments ?? 0;
       this.pacer?.close(); this.pacer = new ChannelSender(this.media, this.generation, () => this.deps.pc.sctp?.maxMessageSize ?? 12288, this.encoder.stats.wireBps);
       this.control.send(JSON.stringify({ type: 'config', generation: this.generation, codec: packet.codec, width: packet.width, height: packet.height, audio: this.deps.stream.getAudioTracks().length > 0 }));
     }
@@ -162,7 +179,7 @@ export class ProjectPeerSender {
       this.latestSubmittedKey = id;
       if (this.deliveryRate) {
         this.deliveryRate.oversizedKey(packet.data.byteLength, performance.now(), {
-          maxMessageSize: this.deps.pc.sctp?.maxMessageSize, bufferedBytes: this.media.bufferedAmount
+          maxMessageSize: this.deps.pc.sctp?.maxMessageSize, bufferedBytes: this.media.bufferedAmount, keyframeRecovery: this.keyframeRecovery
         });
         this.applyBudget(this.deliveryRate.budget);
       }
@@ -170,6 +187,7 @@ export class ProjectPeerSender {
     void this.pacer?.send({ kind: 'video', id, timestampUs: packet.timestampUs, keyframe: packet.keyframe, data: new Uint8Array(packet.data) }).then(sent => {
       if (sent && !this.closed && generation === this.generation) {
         this.sentFrames++;
+        if (this.deps.nativeNvenc) this.submittedCadence.note();
         if (this.deps.nativeNvenc && packet.keyframe && id === this.frameId - 1) this.currentStaticKey = { packet, id };
       }
       if (!sent && !this.closed && generation === this.generation) {
@@ -204,9 +222,15 @@ export class ProjectPeerSender {
     this.encoder.stats.nativeRateRecoveryUntil = this.deliveryRate?.recoveryUntil;
     this.encoder.setBitrate(budget.videoBps); this.pacer?.setBitrate(budget.wireBps);
   }
-  getStats(): ProjectStats { return this.sampler.sample({ ...this.encoder.stats, ...this.deliveryRate?.viewerRates(performance.now()),
-    nativeEffectiveVideoBps: this.encoder.effectiveBitrate,
-    keyframeRequests: this.keyframeRequests, mediaBufferedBytes: this.media.bufferedAmount, sentFrames: this.sentFrames, sentBytes: this.pacer?.sentBytes ?? 0 }); }
+  getStats(): ProjectStats {
+    const now = performance.now();
+    return this.sampler.sample({ ...this.encoder.stats, ...this.deliveryRate?.viewerRates(now),
+      nativeEffectiveVideoBps: this.encoder.effectiveBitrate,
+      keyframeRequests: this.keyframeRequests, mediaBufferedBytes: this.media.bufferedAmount, sentFrames: this.sentFrames, sentBytes: this.pacer?.sentBytes ?? 0,
+      nativeCadence: this.deps.nativeNvenc ? { ...this.encoder.getCadence?.(now), submitted: this.submittedCadence.snapshot(now) } : undefined,
+      keyframeRepair: this.keyframeRecovery ? { resentFragments: this.retiredResentFragments + (this.pacer?.resentFragments ?? 0),
+        suppressed: this.repairSuppressed } : undefined });
+  }
   close(): Promise<void> {
     if (this.closing) return this.closing; this.closed = true;
     this.currentStaticKey = undefined;

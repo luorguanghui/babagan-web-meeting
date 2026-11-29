@@ -1,5 +1,6 @@
 import { expect, it } from 'vitest';
 import { ChannelSender } from './channel-sender.js';
+import { parseFragment } from './protocol.js';
 const video = { kind: 'video' as const, id: 1, timestampUs: 1, keyframe: true, data: new Uint8Array(30000) };
 function connection(bufferedAmount = 0) {
   let now = 0;
@@ -22,6 +23,48 @@ it('refuses oversized frame budget before sending any partial reference frame', 
   const sender = new ChannelSender(link.channel, 7, () => 12288, 1000000, link.clock);
   expect(await sender.send(video)).toBe(false);
   expect(link.sent.length).toBe(0);
+});
+it('uses the 200 ms allowance for an agreed native keyframe while leaving delta-frame deadlines at 150 ms', async () => {
+  const link = connection();
+  const sender = new ChannelSender(link.channel, 7, () => 12288, 10_000_000, link.clock);
+  const large = { ...video, data: new Uint8Array(180_000) };
+  expect(await sender.send(large)).toBe(false);
+  sender.enableKeyframeRecovery();
+  expect(await sender.send({ ...large, keyframe: false })).toBe(false);
+  expect(await sender.send(large)).toBe(true);
+  expect(link.sent.length).toBe(15);
+  expect(link.now()).toBeLessThan(200);
+});
+it('paces a bounded repair from cached fragments and suppresses it when the link is congested', async () => {
+  const link = connection();
+  const sender = new ChannelSender(link.channel, 7, () => 12288, 10_000_000, link.clock);
+  sender.enableKeyframeRecovery();
+  expect(await sender.send(video)).toBe(true);
+  expect(await sender.repairKeyframe(video.id, [1], () => false)).toBe(false);
+  expect(link.sent).toHaveLength(3);
+  expect(await sender.repairKeyframe(video.id, [1], () => true)).toBe(true);
+  expect(link.sent).toHaveLength(4);
+  expect(link.sent.at(-1)!.bytes).toBe(link.sent[1].bytes);
+  expect(await sender.repairKeyframe(video.id, [1], () => true)).toBe(false);
+});
+it('releases queued deltas from the older GOP when they would crowd out the next keyframe’s successor', async () => {
+  const link = connection();
+  const submittedIds: number[] = [];
+  const send = link.channel.send;
+  link.channel.send = data => { submittedIds.push(parseFragment(data).id); send(data); };
+  const sender = new ChannelSender(link.channel, 7, () => 12288, 10_000_000, link.clock);
+  sender.enableKeyframeRecovery();
+  const deltas = { ...video, keyframe: false };
+  const results = await Promise.all([
+    sender.send({ ...deltas, id: 1, data: new Uint8Array(8_000) }),
+    sender.send({ ...deltas, id: 2, data: new Uint8Array(30_000) }),
+    sender.send({ ...video, id: 3, data: new Uint8Array(135_000) }),
+    sender.send({ ...deltas, id: 4, data: new Uint8Array(20_000) })
+  ]);
+  expect(results).toEqual([true, false, true, true]);
+  expect(new Set(submittedIds)).toEqual(new Set([1, 3, 4]));
+  expect(sender.droppedFrames).toBe(1);
+  expect(link.now()).toBeLessThan(150);
 });
 it('charges already submitted bytes at the updated pace so an in-budget recovery frame is not rejected', async () => {
   const link = connection();

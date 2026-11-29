@@ -82,7 +82,8 @@ const peer = (iceServers, iceTransportPolicy) => {
     if (channel.label === MEDIA_LABEL) channel.addEventListener('message', ({ data }) => {
       if (!(data instanceof ArrayBuffer)) return;
       const id = parseFragment(data).generation;
-      if (generation !== id) { generation = id; inspector = new FrameAssembler(id); }
+      // This page can also be compiled against revisions whose assembler only accepts a generation.
+      if (generation !== id) { generation = id; inspector = new FrameAssembler(id, channel.protocol === 'babagan-native-keyframe-repair-v1'); }
       const frame = inspector.push(data, performance.now());
       if (frame) cold?.mark('received', frame.id, frame.keyframe, frame.data.length, frame.timestampUs);
       if (frame && withAudio) observe(frame.kind + 'Received', frame.timestampUs);

@@ -1,4 +1,5 @@
-import { CONTROL_LABEL, MEDIA_LABEL, MEDIA_DEADLINE_MS, MAX_QUEUED_VIDEO_FRAMES, FrameAssembler, type EncodedFrame } from './protocol.js';
+import { CONTROL_LABEL, MEDIA_LABEL, MEDIA_DEADLINE_MS, MAX_QUEUED_VIDEO_FRAMES, NATIVE_KEYFRAME_RECOVERY_PROTOCOL,
+  FrameAssembler, type EncodedFrame } from './protocol.js';
 import { parseControl, type ControlMessage } from './control.js';
 import { emptyStats, type ProjectStats } from './encoder.js';
 import { NATIVE_DELIVERY_FALLBACK } from '../motion-delivery.js';
@@ -6,10 +7,18 @@ import { PlaybackClock } from './playback-clock.js';
 import { ProjectAudioPlayback } from './audio.js';
 import { StatsSampler } from './stats-sampler.js';
 import { decoderCodecName, nvencProtocols, protocolCodec, type ProjectVideoCodecName } from './video-codecs.js';
+import { NativeLinkPressure } from './native-link-pressure.js';
+import { FrameCadence, markNativePlaybackStream } from './frame-cadence.js';
 export class ProjectPeerReceiver {
   private control?: RTCDataChannel;
   private media?: RTCDataChannel;
   private assembler?: FrameAssembler;
+  private configReady = false;
+  private keyframeRecovery = false;
+  private readonly linkPressure = new NativeLinkPressure();
+  private reportedRandomLoss = false;
+  private repairRequests = 0;
+  private retiredCompletedAfterRepair = 0;
   private observedVideoLoss = 0;
   private nextFeedbackAt = Infinity;
   private firstKeyDue = Infinity;
@@ -36,6 +45,8 @@ export class ProjectPeerReceiver {
   private audio?: ProjectAudioPlayback;
   private audioInitialization?: Promise<void>;
   private readonly sampler = new StatsSampler();
+  private readonly cadence = { receiveStart: new FrameCadence(), received: new FrameCadence(),
+    decoded: new FrameCadence(), drawn: new FrameCadence() };
   constructor(private readonly deps: { pc: RTCPeerConnection; onStream: (stream: MediaStream) => void; onError: (message: string) => void }) {
     deps.pc.ondatachannel = event => this.acceptChannel(event.channel);
     this.timer = setInterval(() => this.tick(), 10);
@@ -79,9 +90,16 @@ export class ProjectPeerReceiver {
       channel.onmessage = event => {
         if (this.closed || !(event.data instanceof ArrayBuffer) || !this.assembler) return;
         this.stats.receivedBytes += event.data.byteLength;
-        try { const frame = this.assembler.push(event.data, performance.now()); if (frame?.kind === 'video') this.video(frame); else if (frame?.kind === 'audio') this.audio?.packet(frame.data, frame.timestampUs); }
-        catch { this.requestKey(); }
+        try {
+          const now = performance.now();
+          const frame = this.assembler.push(event.data, now);
+          if (frame?.kind === 'video') {
+            if (this.stats.implementation) this.cadence.received.note(now);
+            this.video(frame);
+          } else if (frame?.kind === 'audio') this.audio?.packet(frame.data, frame.timestampUs);
+        } catch { this.requestKey(); }
       };
+      this.acknowledgeConfig();
     } else channel.close();
   }
   private fail(message: string): void {
@@ -111,7 +129,12 @@ export class ProjectPeerReceiver {
     this.firstKeyDue = Infinity;
     this.clearVideo(); this.clock.reset();
     this.syncAudio = message.audio;
-    this.assembler?.clear(); this.assembler = new FrameAssembler(message.generation);
+    this.retiredCompletedAfterRepair += this.assembler?.completedAfterRepair ?? 0;
+    this.assembler?.clear(); this.assembler = undefined;
+    this.configReady = false;
+    this.keyframeRecovery = false;
+    this.reportedRandomLoss = false;
+    this.linkPressure.reset();
     this.observedVideoLoss = 0;
     const config = { codec: message.codec, codedWidth: message.width, codedHeight: message.height, optimizeForLatency: true };
     const support = await VideoDecoder.isConfigSupported(config).catch(() => ({ supported: false }));
@@ -128,11 +151,23 @@ export class ProjectPeerReceiver {
     }
     this.audio?.clear();
     this.stats.codec = name; this.stats.width = message.width; this.stats.height = message.height;
-    if (this.control?.readyState === 'open') {
-      this.control.send(JSON.stringify({ type: 'ready', generation: this.generation }));
-      if (this.stats.implementation) {
-        this.nextFeedbackAt = performance.now(); this.firstKeyDue = this.nextFeedbackAt + 500;
-      }
+    this.configReady = true;
+    this.acknowledgeConfig();
+  }
+  private acknowledgeConfig(): void {
+    const native = this.stats.implementation;
+    // A native sender waits for ready and an open media channel. Identify the media protocol before acknowledging.
+    if (!this.configReady || this.control?.readyState !== 'open' || (native && !this.media)) return;
+    this.configReady = false;
+    this.keyframeRecovery = Boolean(native && this.media?.protocol === NATIVE_KEYFRAME_RECOVERY_PROTOCOL);
+    this.assembler = new FrameAssembler(this.generation, this.keyframeRecovery, native ? {
+      onBurst: burst => this.linkPressure.record(burst), onVideoStart: at => this.cadence.receiveStart.note(at)
+    } : undefined);
+    const ready: ControlMessage = { type: 'ready', generation: this.generation,
+      ...(this.keyframeRecovery ? { keyframeRecovery: true } : {}) };
+    this.control.send(JSON.stringify(ready));
+    if (native) {
+      this.nextFeedbackAt = performance.now(); this.firstKeyDue = this.nextFeedbackAt + 500;
     }
   }
   private makeDecoder(): void {
@@ -143,6 +178,7 @@ export class ProjectPeerReceiver {
       if (frame.displayWidth > 3840 || frame.displayHeight > 2160) { frame.close(); this.requestKey(); return; }
       this.stats.firstDecodeAfterChannelMs ??= Math.round(performance.now() - this.channelStart);
       this.stats.decodedFrames++;
+      if (this.stats.implementation) this.cadence.decoded.note();
       this.decodeErrors = 0;
       clearTimeout(this.decodeTimer); this.decodeTimer = undefined;
       // Without shared audio there is no timeline to synchronize to. Render
@@ -199,16 +235,29 @@ export class ProjectPeerReceiver {
       // Losing the whole first IDR leaves no incomplete frame for the assembler to expire.
       if (this.waitingKey && !this.assembler?.pendingFrames && !this.pending.size) this.requestKey();
     }
-    if (now >= this.nextFeedbackAt && this.control?.readyState === 'open') {
-      this.nextFeedbackAt = now + 500;
-      this.control.send(JSON.stringify({ type: 'feedback', generation: this.generation,
-        decodedFrames: this.stats.decodedFrames, receivedBytes: this.stats.receivedBytes }));
-    }
     if (this.assembler) {
       this.assembler.expire(now);
       if (this.assembler.lostVideoFrames !== this.observedVideoLoss) {
         this.observedVideoLoss = this.assembler.lostVideoFrames;
         if (this.assembler.highestLostVideoId >= (this.expectedId ?? 0)) this.requestKey();
+      }
+    }
+    if (this.control?.readyState === 'open') {
+      if (now >= this.nextFeedbackAt) {
+        this.nextFeedbackAt = now + 500;
+        const pressure = this.keyframeRecovery ? this.linkPressure.current(now).kind : undefined;
+        this.reportedRandomLoss = pressure === 'random-loss';
+        const feedback: ControlMessage = { type: 'feedback', generation: this.generation,
+          decodedFrames: this.stats.decodedFrames, receivedBytes: this.stats.receivedBytes, pressure };
+        this.control.send(JSON.stringify(feedback));
+      }
+      if (this.reportedRandomLoss && this.fallbackTimer === undefined) {
+        const repair = this.assembler?.takeKeyframeRepair(now);
+        if (repair) {
+          const request: ControlMessage = { type: 'keyframe-repair', generation: this.generation, ...repair };
+          this.control.send(JSON.stringify(request));
+          this.repairRequests++;
+        }
       }
     }
     if ([...this.pending.values()].some(item => now - item.arrived > MEDIA_DEADLINE_MS)) this.requestKey();
@@ -242,9 +291,15 @@ export class ProjectPeerReceiver {
       if (this.canvas.width !== frame.displayWidth) this.canvas.width = frame.displayWidth;
       if (this.canvas.height !== frame.displayHeight) this.canvas.height = frame.displayHeight;
       this.canvas.getContext('2d')?.drawImage(frame, 0, 0);
-      if (!this.stream) { this.stream = this.canvas.captureStream(0); if (this.syncAudio && this.audio?.track) this.stream.addTrack(this.audio.track); this.deps.onStream(this.stream); }
+      if (!this.stream) {
+        this.stream = this.canvas.captureStream(0);
+        if (this.stats.implementation) markNativePlaybackStream(this.stream);
+        if (this.syncAudio && this.audio?.track) this.stream.addTrack(this.audio.track);
+        this.deps.onStream(this.stream);
+      }
       (this.stream.getVideoTracks()[0] as CanvasCaptureMediaStreamTrack).requestFrame();
       this.stats.renderedFrames++;
+      if (this.stats.implementation) this.cadence.drawn.note();
     } finally { frame.close(); }
   }
   private requestKey(): void {
@@ -268,7 +323,16 @@ export class ProjectPeerReceiver {
       this.control.send(JSON.stringify({ type: 'error', message: NATIVE_DELIVERY_FALLBACK }));
     }
   }
-  getStats(): ProjectStats { return this.sampler.sample({ ...this.stats, audioBlocked: this.audio?.blocked }); }
+  getStats(): ProjectStats {
+    const now = performance.now();
+    const pressure = this.keyframeRecovery ? this.linkPressure.current(now) : undefined;
+    return this.sampler.sample({ ...this.stats, audioBlocked: this.audio?.blocked,
+      nativeCadence: this.stats.implementation ? { receiveStart: this.cadence.receiveStart.snapshot(now), received: this.cadence.received.snapshot(now),
+        decoded: this.cadence.decoded.snapshot(now), drawn: this.cadence.drawn.snapshot(now) } : undefined,
+      keyframeRepair: pressure ? { requested: this.repairRequests,
+        completedAfterRequest: this.retiredCompletedAfterRepair + (this.assembler?.completedAfterRepair ?? 0),
+        pressure: pressure.kind, correlation: pressure.correlation } : undefined });
+  }
   resumeAudio(): Promise<void> { return this.audio?.resume() ?? Promise.resolve(); }
   async close(): Promise<void> {
     this.closed = true; clearInterval(this.timer); clearTimeout(this.fallbackTimer); this.clearVideo(); this.assembler?.clear();

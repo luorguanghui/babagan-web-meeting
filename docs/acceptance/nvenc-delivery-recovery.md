@@ -76,3 +76,5 @@ RTX 4070 Ti 与 Edge 158。所有对照使用同一个 1080p60 合成滚动图�
 基线为 `cold-1795976056003` 和 `cold-1795976172769`，经 RTP 编码核对的对照为 `cold-1795976309567`，候选为 `cold-1795977747094` 和 `cold-1795977806401`，均在本机 `output/native-validation`。1080p 点对点真机表现、Android 播放和真实公网变化需要现场复验。 [画质复现命令](../../apps/native-capture/diagnostics/COLD-JOINS.md)
 
 Windows 0.1.17（`63ecc72`）的发布配置为 AV1 NVENC 200 ms VBV，每人最高 8 Mbps 起播，视频通道发送时限 150 ms。上表的候选版是 100 ms VBV 的本机对照。200 ms 版通过 NVENC 参数和硬件编解码测试，现场画质和呈现延迟待测。
+
+Windows 0.1.18 已恢复 AV1 NVENC 的 100 ms VBV。关键帧发送时限、分片补包和卡顿记录的后续对照见 [NVENC 关键帧时限与补包](nvenc-keyframe-repair.md)。

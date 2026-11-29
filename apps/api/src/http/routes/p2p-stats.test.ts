@@ -193,6 +193,44 @@ describe('screen-share quality uploads', () => {
     }
   });
 
+  it('logs native cadence and keyframe repair aggregates and validates their ranges', async () => {
+    const log = vi.spyOn(fixture.app.log, 'info');
+    const { slug } = await fixture.createMeeting();
+    const joined = await fixture.join(slug, 'Diagnostics');
+    const headers = { cookie: cookiePair(joined.headers['set-cookie']), origin: config.publicBaseUrl.origin };
+    const url = `/api/v1/meetings/${slug}/screen-share-quality`;
+    const gap = { maxGapMs: 66.5, gapsOver50Ms: 2 };
+    const playback = { readyState: 4, paused: false, cadence: gap };
+    const project = {
+      codec: 'av1', implementation: 'av1_nvenc', width: 1920, height: 1080,
+      queueDrops: 0, expiredDrops: 0, droppedFrames: 0,
+      nativeCadence: { receiveStart: gap, received: gap, decoded: gap, drawn: gap },
+      keyframeRepair: {
+        requested: 2, resentFragments: 0, completedAfterRequest: 1, suppressed: 1,
+        pressure: 'random-loss', correlation: -0.4
+      }
+    };
+    const samples = [{ at: 1000, mode: 'turn', playback, links: [{ link: 1, transport: 'turn', project }] }];
+    const post = (nextSamples: unknown) => fixture.app.inject({
+      method: 'POST', url, headers, payload: { ...payload, samples: nextSamples }
+    });
+
+    const accepted = await post(samples);
+    expect(accepted.statusCode, accepted.body).toBe(204);
+    expect(log.mock.calls.some(([row]) => typeof row === 'object' && row !== null && 'samples' in row
+      && JSON.stringify(row.samples) === JSON.stringify(samples))).toBe(true);
+    for (const invalidCadence of [{ ...gap, maxGapMs: -1 }, { ...gap, gapsOver50Ms: 0.5 }, { ...gap, presentationTime: 15 }]) {
+      expect((await post([{ ...samples[0], playback: { ...playback, cadence: invalidCadence } }])).statusCode).toBe(400);
+    }
+    for (const invalidRepair of [
+      { ...project.keyframeRepair, correlation: 1.1 },
+      { ...project.keyframeRepair, pressure: 'poor' },
+      { ...project.keyframeRepair, suppressed: -1 }
+    ]) {
+      expect((await post([{ ...samples[0], links: [{ ...samples[0].links[0], project: { ...project, keyframeRepair: invalidRepair } }] }])).statusCode).toBe(400);
+    }
+  });
+
   it('rejects a final batch once its participant session is revoked', async () => {
     const { slug } = await fixture.createMeeting();
     const joined = await fixture.join(slug, 'Ada');

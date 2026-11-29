@@ -1,3 +1,4 @@
+import type { ScreenShareKeyframeRepair, ScreenShareNativeCadence } from '@meeting/contracts';
 import { FrameRateLimiter } from './frame-rate.js';
 import type { NvencImplementation, ProjectVideoCodecName } from './video-codecs.js';
 export interface ProjectStats {
@@ -7,6 +8,8 @@ export interface ProjectStats {
   nativeEffectiveVideoBps?: number;
   viewerDecodedFps?: number; viewerReceivedBps?: number;
   implementation?: NvencImplementation;
+  nativeCadence?: ScreenShareNativeCadence;
+  keyframeRepair?: ScreenShareKeyframeRepair;
   sentFrames?: number; sentFps?: number;
   mediaBufferedBytes?: number; keyframeRequests?: number; firstDecodeAfterChannelMs?: number;
   audioBlocked?: boolean;

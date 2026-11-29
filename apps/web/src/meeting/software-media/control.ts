@@ -1,5 +1,6 @@
 import { Type, type Static } from '@sinclair/typebox';
 import { Value } from '@sinclair/typebox/value';
+import { MAX_REPAIR_FRAGMENTS } from './protocol.js';
 import { decoderCodecName } from './video-codecs.js';
 const count = Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER });
 const generation = Type.Integer({ minimum: 0, maximum: 0xffffffff });
@@ -11,8 +12,11 @@ const schema = Type.Union([
   object({ type: Type.Literal('config'), generation, codec: Type.String({ maxLength: 64 }), width: dimension,
     height: Type.Integer({ minimum: 16, maximum: 2160 }), audio: Type.Boolean() }),
   object({ type: Type.Literal('keyframe'), generation }),
-  object({ type: Type.Literal('ready'), generation }),
-  object({ type: Type.Literal('feedback'), generation, decodedFrames: count, receivedBytes: count }),
+  object({ type: Type.Literal('ready'), generation, keyframeRecovery: Type.Optional(Type.Literal(true)) }),
+  object({ type: Type.Literal('feedback'), generation, decodedFrames: count, receivedBytes: count,
+    pressure: Type.Optional(Type.Union([Type.Literal('unknown'), Type.Literal('congested'), Type.Literal('random-loss')])) }),
+  object({ type: Type.Literal('keyframe-repair'), generation, id: generation,
+    missing: Type.Array(Type.Integer({ minimum: 0, maximum: 255 }), { minItems: 1, maxItems: MAX_REPAIR_FRAGMENTS, uniqueItems: true }) }),
   object({ type: Type.Literal('stats'), generation, rawFrames: count, encodedFrames: count, encodedBytes: count,
     queueDrops: count, expiredDrops: count, encodeMs: Type.Number({ minimum: 0, maximum: 1000000 }),
     filter: Type.Union([Type.Literal(1), Type.Literal(2), Type.Literal(4), Type.Literal(8)]), width: dimension,

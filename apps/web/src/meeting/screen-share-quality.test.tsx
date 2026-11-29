@@ -4,6 +4,7 @@ import * as nativeCapture from './native-capture.js';
 import { describe, expect, it, vi } from 'vitest';
 import { ScreenShareQualityRecorder, viewerLinkKey } from './screen-share-quality.js';
 import { emptyStats } from './software-media/encoder.js';
+import { markNativePlaybackStream } from './software-media/frame-cadence.js';
 import { ApiRequestError } from '../api/client.js';
 
 function report(timestamp: number, frames: number, qpSum: number): RTCStatsReport {
@@ -12,6 +13,36 @@ function report(timestamp: number, frames: number, qpSum: number): RTCStatsRepor
     ['video', { id: 'video', type: 'outbound-rtp', kind: 'video', timestamp,
       mediaSourceId: 'source', framesSent: frames / 2, framesEncoded: frames / 2, qpSum }]
   ]) as unknown as RTCStatsReport;
+}
+
+function playbackVideo() {
+  const element = document.createElement('video');
+  let nextCallback = 0;
+  const callbacks = new Map<number, VideoFrameRequestCallback>();
+  Object.defineProperties(element, {
+    requestVideoFrameCallback: { value: (callback: VideoFrameRequestCallback) => {
+      callbacks.set(++nextCallback, callback);
+      return nextCallback;
+    } },
+    cancelVideoFrameCallback: { value: (id: number) => callbacks.delete(id) }
+  });
+  return {
+    element,
+    get pending() { return callbacks.size; },
+    present(presentationTime: number, presentedFrames: number, callbackTime = presentationTime) {
+      for (const [id, callback] of [...callbacks]) {
+        callbacks.delete(id);
+        callback(callbackTime, { presentationTime, presentedFrames, expectedDisplayTime: presentationTime + 16,
+          mediaTime: presentationTime / 1000, width: 1920, height: 1080 });
+      }
+    }
+  };
+}
+
+function nativePlaybackStream(): MediaStream {
+  const stream = {} as MediaStream;
+  markNativePlaybackStream(stream);
+  return stream;
 }
 
 describe('screen sharing quality uploads', () => {
@@ -37,7 +68,20 @@ describe('screen sharing quality uploads', () => {
     for (const role of ['viewer', 'sender'] as const) {
       const upload = vi.fn<(body: ScreenShareQualityReport) => Promise<void>>().mockResolvedValue(undefined);
       const recorder = new ScreenShareQualityRecorder('room', role, Promise.resolve('a'.repeat(32)), upload);
-      const project = { ...emptyStats('av1'), implementation: 'av1_nvenc' as const, encodedFrames: 59, encodedBytes: 123456,
+      const nativeCadence = role === 'sender' ? {
+        capture: { maxGapMs: 16, gapsOver50Ms: 0 },
+        encoded: { maxGapMs: 31.5, gapsOver50Ms: 0 },
+        submitted: { maxGapMs: 73.5, gapsOver50Ms: 1 }
+      } : {
+        receiveStart: { maxGapMs: 69, gapsOver50Ms: 1 },
+        received: { maxGapMs: 80, gapsOver50Ms: 2 },
+        decoded: { maxGapMs: 82, gapsOver50Ms: 2 },
+        drawn: { maxGapMs: 82, gapsOver50Ms: 2 }
+      };
+      const keyframeRepair = { requested: 2, resentFragments: 5, completedAfterRequest: 1, suppressed: 0,
+        pressure: 'random-loss' as const, correlation: -0.2 };
+      const project = { ...emptyStats('av1'), nativeCadence, keyframeRepair,
+        implementation: 'av1_nvenc' as const, encodedFrames: 59, encodedBytes: 123456,
         sentFrames: 55, sentFps: 55, sentBytes: 116000, receivedBytes: 72000, decodedFrames: 18, renderedFrames: 15,
         viewerDecodedFps: 18, viewerReceivedBps: 576000, mediaBufferedBytes: 24000, keyframeRequests: 2,
         videoBps: 1800000, wireBps: 2200000, firstDecodeAfterChannelMs: 910 };
@@ -48,6 +92,8 @@ describe('screen sharing quality uploads', () => {
       const link = body.samples[0].links[0];
       expect(link.viewerLinkKey).toBe(peerKey);
       expect(link.project).toMatchObject({ implementation: 'av1_nvenc', encodedFrames: 59, keyframeRequests: 2 });
+      expect(link.project?.nativeCadence).toEqual(nativeCadence);
+      expect(link.project?.keyframeRepair).toEqual(keyframeRepair);
       expect(link.project?.encodeMs).toBeUndefined();
       if (role === 'sender') {
         expect(link.project).toMatchObject({ channelFrames: 55, channelBytes: 116000, viewerReceivedBps: 576000,
@@ -135,6 +181,78 @@ describe('screen sharing quality uploads', () => {
       playback: { renderedFps: 17, droppedFrames: 3 }
     });
     expect(JSON.stringify(body)).not.toContain('turn:private');
+  });
+
+  it('uses compositor times for native playback gaps and skips intervals with unobserved callbacks', async () => {
+    const upload = vi.fn<(body: ScreenShareQualityReport) => Promise<void>>().mockResolvedValue(undefined);
+    const recorder = new ScreenShareQualityRecorder('room', 'viewer', Promise.resolve('a'.repeat(32)), upload);
+    const video = playbackVideo();
+    video.element.srcObject = nativePlaybackStream();
+    const now = vi.spyOn(performance, 'now').mockReturnValue(1000);
+    try {
+      recorder.sample({ at: 1000, mode: 'turn', links: [], playback: video.element });
+      video.present(800, 1, 920);
+      video.present(866, 2, 935);
+      video.present(956, 8, 956);
+      video.present(972, 9, 975);
+      recorder.sample({ at: 2000, mode: 'turn', links: [], playback: video.element });
+      await recorder.finish();
+      const samples = upload.mock.calls[0][0].samples;
+      expect(samples[0].playback?.cadence).toBeUndefined();
+      expect(samples[1].playback?.cadence).toEqual({ maxGapMs: 66, gapsOver50Ms: 1 });
+    } finally { now.mockRestore(); }
+  });
+
+  it('releases native playback callbacks on source switches and recorder finish', async () => {
+    const upload = vi.fn<(body: ScreenShareQualityReport) => Promise<void>>().mockResolvedValue(undefined);
+    const recorder = new ScreenShareQualityRecorder('room', 'viewer', Promise.resolve('a'.repeat(32)), upload);
+    const video = playbackVideo();
+    const sample = (at: number) => recorder.sample({ at, mode: 'turn', links: [], playback: video.element });
+    video.element.srcObject = nativePlaybackStream();
+    sample(1000);
+    expect(video.pending).toBe(1);
+    video.present(100, 1);
+    video.present(170, 2);
+
+    video.element.srcObject = {} as MediaStream;
+    video.present(200, 3);
+    expect(video.pending).toBe(0);
+    sample(2000);
+    expect(video.pending).toBe(0);
+
+    video.element.srcObject = nativePlaybackStream();
+    sample(3000);
+    expect(video.pending).toBe(1);
+    video.present(260, 4);
+    sample(4000);
+    await recorder.finish();
+    expect(video.pending).toBe(0);
+    expect(upload.mock.calls[0][0].samples.every(sample => sample.playback?.cadence === undefined)).toBe(true);
+  });
+
+  it('drops playback cadence on a legacy API retry while retaining playback counters', async () => {
+    const upload = vi.fn<(body: ScreenShareQualityReport) => Promise<void>>()
+      .mockRejectedValueOnce(new ApiRequestError('unsupported playback fields', 400)).mockResolvedValue(undefined);
+    const recorder = new ScreenShareQualityRecorder('room', 'viewer', Promise.resolve('a'.repeat(32)), upload);
+    const video = playbackVideo();
+    video.element.srcObject = nativePlaybackStream();
+    Object.defineProperty(video.element, 'getVideoPlaybackQuality', { value: vi.fn()
+      .mockReturnValueOnce({ totalVideoFrames: 100, droppedVideoFrames: 1 })
+      .mockReturnValueOnce({ totalVideoFrames: 160, droppedVideoFrames: 3 })
+    });
+    const now = vi.spyOn(performance, 'now').mockReturnValue(1000);
+    try {
+      recorder.sample({ at: 1000, mode: 'turn', links: [], playback: video.element });
+      video.present(900, 100);
+      video.present(968, 101);
+      recorder.sample({ at: 2000, mode: 'turn', links: [], playback: video.element });
+      await recorder.finish();
+      expect(upload).toHaveBeenCalledTimes(2);
+      const [first, retry] = upload.mock.calls.map(([body]) => body.samples[1].playback);
+      expect(first?.cadence).toEqual({ maxGapMs: 68, gapsOver50Ms: 1 });
+      expect(retry?.cadence).toBeUndefined();
+      expect(retry).toMatchObject({ renderedFps: 58, droppedFrames: 2 });
+    } finally { now.mockRestore(); }
   });
 
   it('uploads both selected ICE types and only aggregate direct-check evidence', async () => {

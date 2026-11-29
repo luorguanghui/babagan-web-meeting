@@ -125,7 +125,7 @@ export async function createNativeCaptureServer(options: NativeCaptureServerOpti
         stats.encoders.open(response, bitrate, (nvenc[3] ?? 'h264') as NativeVideoCodec); return;
       }
       response.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-      response.end(JSON.stringify({ ...stats.sender.stats(), at: performance.now() }));
+      response.end(JSON.stringify({ ...stats.sender.stats(), captureCadence: stats.encoders?.captureCadence(), at: performance.now() }));
       return;
     }
     if (!/^application\/json(?:;\s*charset=utf-8)?$/i.test(request.headers['content-type'] ?? '')) {

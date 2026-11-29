@@ -47,9 +47,36 @@ const EncodingSchema = Type.Object({
   degradationPreference: Type.Optional(textEnum('balanced', 'maintain-framerate', 'maintain-resolution'))
 }, { additionalProperties: false });
 
+const counter = () => Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER });
+const FrameCadenceSchema = Type.Object({
+  maxGapMs: number(),
+  gapsOver50Ms: counter()
+}, { additionalProperties: false });
+
+const NativeCadenceSchema = Type.Object({
+  capture: Type.Optional(FrameCadenceSchema),
+  encoded: Type.Optional(FrameCadenceSchema),
+  submitted: Type.Optional(FrameCadenceSchema),
+  receiveStart: Type.Optional(FrameCadenceSchema),
+  received: Type.Optional(FrameCadenceSchema),
+  decoded: Type.Optional(FrameCadenceSchema),
+  drawn: Type.Optional(FrameCadenceSchema)
+}, { additionalProperties: false });
+
+const KeyframeRepairSchema = Type.Object({
+  requested: Type.Optional(counter()),
+  resentFragments: Type.Optional(counter()),
+  completedAfterRequest: Type.Optional(counter()),
+  suppressed: Type.Optional(counter()),
+  pressure: Type.Optional(textEnum('unknown', 'congested', 'random-loss')),
+  correlation: Type.Optional(Type.Number({ minimum: -1, maximum: 1 }))
+}, { additionalProperties: false });
+
 const ProjectQualitySchema = Type.Object({
   codec: textEnum('h264', 'vp8', 'h265', 'av1'),
   implementation: Type.Optional(textEnum('h264_nvenc', 'hevc_nvenc', 'av1_nvenc')),
+  nativeCadence: Type.Optional(NativeCadenceSchema),
+  keyframeRepair: Type.Optional(KeyframeRepairSchema),
   encodedFrames: optionalNumber(), encodedBytes: optionalNumber(), encodedBps: optionalNumber(),
   channelFrames: optionalNumber(), channelFps: optionalNumber(), channelBytes: optionalNumber(),
   receivedBytes: optionalNumber(), decodedFrames: optionalNumber(), renderedFrames: optionalNumber(),
@@ -138,6 +165,7 @@ const SampleSchema = Type.Object({
   capture: Type.Optional(CaptureSchema),
   playback: Type.Optional(Type.Object({
     renderedFps: optionalNumber(), droppedFrames: optionalNumber(),
+    cadence: Type.Optional(FrameCadenceSchema),
     paused: Type.Boolean(), readyState: Type.Integer({ minimum: 0, maximum: 4 })
   }, { additionalProperties: false })),
   links: Type.Array(LinkSchema, { maxItems: SCREEN_SHARE_QUALITY_MAX_LINKS })
@@ -163,3 +191,6 @@ export type ScreenShareQualityLink = Static<typeof LinkSchema>;
 export type ScreenShareEncoding = Static<typeof EncodingSchema>;
 export type ScreenShareRtcQuality = Static<typeof RtcQualitySchema>;
 export type ScreenShareIceQuality = Static<typeof IceQualitySchema>;
+export type ScreenShareFrameCadence = Static<typeof FrameCadenceSchema>;
+export type ScreenShareNativeCadence = Static<typeof NativeCadenceSchema>;
+export type ScreenShareKeyframeRepair = Static<typeof KeyframeRepairSchema>;

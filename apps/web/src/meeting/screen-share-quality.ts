@@ -4,6 +4,7 @@ import {
   SCREEN_SHARE_QUALITY_MAX_LINKS,
   type ClientHostInfo,
   type ScreenShareEncoding,
+  type ScreenShareFrameCadence,
   type ScreenShareQualityLink,
   type ScreenShareQualityReport,
   type ScreenShareQualitySample,
@@ -14,6 +15,7 @@ import { getNativePacingStats, isNativeCaptureTrack } from './native-capture.js'
 import { readScreenIceQuality, type ScreenIceSource } from './screen-ice-diagnostics.js';
 import type { ScreenCaptureConstraintResult, ScreenSharePublishOptions } from './screen-share.js';
 import type { ProjectStats } from './software-media/encoder.js';
+import { FrameCadence, isNativePlaybackStream } from './software-media/frame-cadence.js';
 import { sameCounter, summarizeWebRtcStats, type WebRtcStatsSnapshot } from './webrtc-stats.js';
 
 type Role = ScreenShareQualityReport['role'];
@@ -71,6 +73,7 @@ export class ScreenShareQualityRecorder {
   private samples: ScreenShareQualitySample[] = [];
   private native?: { track: MediaStreamTrack; at: number; stats: NativeStats };
   private playback?: { element: HTMLVideoElement; source: MediaProvider | null; at: number; rendered: number; dropped: number };
+  private playbackCadence?: { element: HTMLVideoElement; source: MediaStream; cadence: FrameCadence; callback: number };
   private finished = false;
   private sending = false;
   private unavailable = false;
@@ -103,7 +106,8 @@ export class ScreenShareQualityRecorder {
     const { at, mode, recovering } = input;
     const links = input.links.slice(0, SCREEN_SHARE_QUALITY_MAX_LINKS).map(source => this.readLink(source, at));
     const capture = input.capture && this.readCapture(input.capture, at);
-    const playback = input.playback ? this.readPlayback(input.playback, at) : undefined;
+    const cadence = this.readPlaybackCadence(input.playback);
+    const playback = input.playback ? this.readPlayback(input.playback, at, cadence) : undefined;
     this.samples.push({ at, mode, recovering, hidden: document.hidden, links, capture, playback });
     if (this.samples.length > SCREEN_SHARE_QUALITY_BATCH_SIZE) this.samples.shift();
     if ((this.retry || this.samples.length === SCREEN_SHARE_QUALITY_BATCH_SIZE) && !this.sending && at >= this.retryAt) {
@@ -114,6 +118,7 @@ export class ScreenShareQualityRecorder {
   finish(): Promise<void> | undefined {
     if (this.finished) return;
     this.finished = true;
+    this.stopPlaybackCadence();
     return this.flush(true);
   }
 
@@ -132,6 +137,7 @@ export class ScreenShareQualityRecorder {
     }))).catch(error => {
       if (error instanceof ApiRequestError && [400, 401, 403, 404, 410, 413].includes(error.status)) {
         this.unavailable = true;
+        this.stopPlaybackCadence();
       } else if (!this.finished) {
         // Retry a failed batch once while keeping a separate, bounded recent tail.
         if (!retry) this.retry = batch;
@@ -143,7 +149,10 @@ export class ScreenShareQualityRecorder {
   }
 
   private async uploadReport(report: ScreenShareQualityReport): Promise<void> {
-    if (!report.samples.some(sample => sample.links.some(l => l.project || l.viewerLinkKey || l.nativeFallback || l.requestedEngine || l.requestedCodec))) return this.upload(report);
+    if (!report.samples.some(sample => sample.playback?.cadence
+      || sample.links.some(link => link.project || link.viewerLinkKey || link.nativeFallback || link.requestedEngine || link.requestedCodec))) {
+      return this.upload(report);
+    }
     if (!this.legacyQualitySchema) {
       try { return await this.upload(report); }
       catch (error) {
@@ -151,15 +160,22 @@ export class ScreenShareQualityRecorder {
       }
     }
     // Older servers strictly validate field names. Keep their supported counters through a staggered deployment.
-    await this.upload({ ...report, samples: report.samples.map(sample => ({ ...sample, links: sample.links.map(link => {
-      const { link: id, transport, turnProvider, ice, rtc, encoding, project: p } = link;
-      const project = p && p.encodeMs !== undefined && (p.codec === 'h264' || p.codec === 'vp8') ? {
-        codec: p.codec, width: p.width, height: p.height, captureFps: p.captureFps, encodedFps: p.encodedFps,
-        decodedFps: p.decodedFps, renderedFps: p.renderedFps, encodeMs: p.encodeMs, sentBps: p.sentBps,
-        queueDrops: p.queueDrops, expiredDrops: p.expiredDrops, droppedFrames: p.droppedFrames
-      } : undefined;
-      return { link: id, transport, turnProvider, ice, rtc, encoding, project };
-    }) })) });
+    await this.upload({ ...report, samples: report.samples.map(sample => ({
+      ...sample,
+      playback: sample.playback && {
+        renderedFps: sample.playback.renderedFps, droppedFrames: sample.playback.droppedFrames,
+        paused: sample.playback.paused, readyState: sample.playback.readyState
+      },
+      links: sample.links.map(link => {
+        const { link: id, transport, turnProvider, ice, rtc, encoding, project: p } = link;
+        const project = p && p.encodeMs !== undefined && (p.codec === 'h264' || p.codec === 'vp8') ? {
+          codec: p.codec, width: p.width, height: p.height, captureFps: p.captureFps, encodedFps: p.encodedFps,
+          decodedFps: p.decodedFps, renderedFps: p.renderedFps, encodeMs: p.encodeMs, sentBps: p.sentBps,
+          queueDrops: p.queueDrops, expiredDrops: p.expiredDrops, droppedFrames: p.droppedFrames
+        } : undefined;
+        return { link: id, transport, turnProvider, ice, rtc, encoding, project };
+      })
+    })) });
     this.legacyQualitySchema = true;
   }
 
@@ -178,6 +194,8 @@ export class ScreenShareQualityRecorder {
       rtc: readRtcQuality(this.role, snapshot, previous),
       project: project && {
         codec: project.codec, width: project.width, height: project.height, implementation: project.implementation,
+        nativeCadence: project.implementation ? project.nativeCadence : undefined,
+        keyframeRepair: project.implementation ? project.keyframeRepair : undefined,
         encodedFrames: finite(project.encodedFrames), encodedBytes: finite(project.encodedBytes), encodedBps: finite(project.encodedBps),
         channelFrames: sending ? finite(project.sentFrames) : undefined, channelFps: sending ? finite(project.sentFps) : undefined,
         keyframeRequests: finite(project.keyframeRequests), mediaBufferedBytes: sending ? finite(project.mediaBufferedBytes) : undefined,
@@ -224,7 +242,42 @@ export class ScreenShareQualityRecorder {
     };
   }
 
-  private readPlayback(element: HTMLVideoElement, at: number): ScreenShareQualitySample['playback'] {
+  private readPlaybackCadence(element: SampleInput['playback']): ScreenShareFrameCadence | undefined {
+    const source = element?.srcObject;
+    const active = this.playbackCadence;
+    if (active && active.element === element && active.source === source) return active.cadence.snapshot();
+
+    this.stopPlaybackCadence();
+    if (!element || !isNativePlaybackStream(source) || typeof element.requestVideoFrameCallback !== 'function'
+      || typeof element.cancelVideoFrameCallback !== 'function') return undefined;
+
+    const watch = { element, source, cadence: new FrameCadence(), callback: 0 };
+    let previousPresentedFrames: number | undefined;
+    const observe: VideoFrameRequestCallback = (_now, { presentationTime, presentedFrames }) => {
+      if (this.playbackCadence !== watch) return;
+      if (element.srcObject !== source) {
+        this.stopPlaybackCadence();
+        return;
+      }
+      // The compositor may present several frames before the browser runs another callback.
+      const consecutive = previousPresentedFrames !== undefined && presentedFrames === previousPresentedFrames + 1;
+      watch.cadence.note(performance.now(), presentationTime, consecutive);
+      previousPresentedFrames = presentedFrames;
+      watch.callback = element.requestVideoFrameCallback(observe);
+    };
+    this.playbackCadence = watch;
+    watch.callback = element.requestVideoFrameCallback(observe);
+    return undefined;
+  }
+
+  private stopPlaybackCadence(): void {
+    const watch = this.playbackCadence;
+    if (!watch) return;
+    this.playbackCadence = undefined;
+    watch.element.cancelVideoFrameCallback(watch.callback);
+  }
+
+  private readPlayback(element: HTMLVideoElement, at: number, cadence?: ScreenShareFrameCadence): ScreenShareQualitySample['playback'] {
     const quality = element.getVideoPlaybackQuality?.();
     const previous = this.playback?.element === element && this.playback.source === element.srcObject
       ? this.playback : undefined;
@@ -235,7 +288,7 @@ export class ScreenShareQualityRecorder {
     return {
       renderedFps: rate(rendered, previous?.rendered, previous && at - previous.at),
       droppedFrames: delta(dropped, previous?.dropped),
-      paused: element.paused, readyState: element.readyState
+      paused: element.paused, readyState: element.readyState, cadence
     };
   }
 }

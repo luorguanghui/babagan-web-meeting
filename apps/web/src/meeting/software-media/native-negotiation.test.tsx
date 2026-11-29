@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { ProjectPeerReceiver } from './peer-receiver.js';
 import { ProjectPeerSender } from './peer-sender.js';
-import { CONTROL_LABEL, MEDIA_LABEL, fragmentFrame } from './protocol.js';
+import { CONTROL_LABEL, MEDIA_LABEL, NATIVE_KEYFRAME_RECOVERY_PROTOCOL, fragmentFrame, stampMediaFragment } from './protocol.js';
 import { parseControl } from './control.js';
 
 afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers(); });
@@ -48,10 +48,71 @@ it.each(['av1', 'h265'] as const)('refuses to open a native %s encoder when a le
   const sender = new ProjectPeerSender({ nativeNvenc: true, nativeCodec: codec, options: { codec: 'auto', frameRate: 60, maxBitrate: 8000000 },
     pc: { createDataChannel } as unknown as RTCPeerConnection, stream: {} as MediaStream, onError });
   expect(createDataChannel).toHaveBeenCalledWith(CONTROL_LABEL, { ordered: true, protocol: codec === 'av1' ? 'av1_nvenc' : 'hevc_nvenc' });
-  expect(createDataChannel).toHaveBeenCalledWith(MEDIA_LABEL, { ordered: false, maxPacketLifeTime: 150 });
+  expect(createDataChannel).toHaveBeenCalledWith(MEDIA_LABEL, { ordered: false, maxPacketLifeTime: 150, protocol: NATIVE_KEYFRAME_RECOVERY_PROTOCOL });
   control.onmessage({ data: JSON.stringify({ type: 'hello', version: 1, codecs: ['h264', 'vp8'], audio: true }) });
   expect(onError).toHaveBeenCalledWith(expect.stringContaining('cannot decode'));
   return sender.close();
+});
+
+it.each(['', NATIVE_KEYFRAME_RECOVERY_PROTOCOL])('acknowledges native recovery only when the publisher advertises media protocol %s', async protocol => {
+  vi.useFakeTimers();
+  vi.stubGlobal('VideoDecoder', class {
+    static async isConfigSupported() { return { supported: true }; }
+    state = 'configured';
+    configure() {} close() { this.state = 'closed'; }
+  });
+  const control = channel(CONTROL_LABEL, 'av1_nvenc'), media = channel(MEDIA_LABEL, protocol);
+  const receiver = new ProjectPeerReceiver({ pc: {} as RTCPeerConnection, onStream: vi.fn(), onError: vi.fn() });
+  receiver.acceptChannel(control as unknown as RTCDataChannel);
+  control.onmessage({ data: JSON.stringify({ type: 'config', codec: 'av01.0.09M.08', width: 1920, height: 1080, generation: 2, audio: false }) });
+  await vi.advanceTimersByTimeAsync(15);
+  expect(control.send.mock.calls.map(([s]) => parseControl(s)).some(message => message.type === 'ready')).toBe(false);
+  receiver.acceptChannel(media as unknown as RTCDataChannel);
+  expect(parseControl(control.send.mock.lastCall![0])).toEqual({ type: 'ready', generation: 2, ...(protocol ? { keyframeRecovery: true } : {}) });
+  await vi.advanceTimersByTimeAsync(50);
+  expect(parseControl(control.send.mock.lastCall![0])).toEqual({ type: 'feedback', generation: 2, decodedFrames: 0, receivedBytes: 0,
+    ...(protocol ? { pressure: 'unknown' } : {}) });
+  await receiver.close();
+});
+
+it.each([false, true])('requests only the missing keyframe fragment under sparse loss (growing delay: %s)', async growingDelay => {
+  vi.useFakeTimers();
+  vi.stubGlobal('EncodedVideoChunk', class {});
+  vi.stubGlobal('VideoDecoder', class {
+    static async isConfigSupported() { return { supported: true }; }
+    state = 'configured'; decodeQueueSize = 0;
+    configure() {} decode() {} close() { this.state = 'closed'; }
+  });
+  const control = channel(CONTROL_LABEL, 'av1_nvenc'), media = channel(MEDIA_LABEL, NATIVE_KEYFRAME_RECOVERY_PROTOCOL);
+  const receiver = new ProjectPeerReceiver({ pc: {} as RTCPeerConnection, onStream: vi.fn(), onError: vi.fn() });
+  receiver.acceptChannel(control as unknown as RTCDataChannel);
+  receiver.acceptChannel(media as unknown as RTCDataChannel);
+  control.onmessage({ data: JSON.stringify({ type: 'config', codec: 'av01.0.09M.08', width: 1920, height: 1080, generation: 2, audio: false }) });
+  await vi.advanceTimersByTimeAsync(100);
+  const burst = (id: number, keyframe: boolean, delayMs: number, lose: boolean) => {
+    const parts = fragmentFrame({ kind: 'video', id, keyframe, timestampUs: id * 16_667, data: new Uint8Array(40_000) }, 2, 12_288, true);
+    parts.forEach((data, index) => {
+      stampMediaFragment(data, performance.now() - delayMs);
+      if (!lose || index !== 1) media.onmessage({ data });
+    });
+    return parts;
+  };
+  for (let id = 0; id < 24; id++) {
+    const lose = id === 6 || id === 13 || id === 20;
+    burst(id, id === 0, 5 + 2 * (id % 3) + (growingDelay && lose ? 30 : 0), lose);
+    await vi.advanceTimersByTimeAsync(20);
+  }
+  await vi.advanceTimersByTimeAsync(500);
+  expect(receiver.getStats().keyframeRepair?.pressure).toBe(growingDelay ? 'congested' : 'random-loss');
+  const missingKeyframe = burst(24, true, 7, true);
+  await vi.advanceTimersByTimeAsync(80);
+  const requests = control.send.mock.calls.map(([s]) => parseControl(s)).filter(message => message.type === 'keyframe-repair');
+  expect(requests).toEqual(growingDelay ? [] : [{ type: 'keyframe-repair', generation: 2, id: 24, missing: [1] }]);
+  if (!growingDelay) {
+    media.onmessage({ data: missingKeyframe[1] });
+    expect(receiver.getStats().keyframeRepair).toMatchObject({ requested: 1, completedAfterRequest: 1 });
+  }
+  await receiver.close();
 });
 
 it.each([true, false])('requests fallback when the decoder rejects frames or gives no output (throws %s)', async throws => {

@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import type { ServerResponse } from 'node:http';
-import { NATIVE_VIDEO_CODECS, type NativeCaptureFormat, type NativeVideoCodec } from '@meeting/contracts';
+import { FrameCadence, NATIVE_VIDEO_CODECS, type NativeCaptureFormat, type NativeVideoCodec } from '@meeting/contracts';
 import { writeHttpError } from './http-stream.js';
 import { buildNvencArguments, createNvencEncoder, type NvencFrame } from './nvenc.js';
 import type { TimedFrame } from './timestamps.js';
@@ -42,6 +42,7 @@ interface Viewers {
 export class CaptureNvencStreams {
   format?: NativeCaptureFormat;
   private latest?: TimedFrame;
+  private readonly cadence = new FrameCadence();
   private closed = false;
   private readonly clients = new Map<ServerResponse, Client>();
   // Include terminating processes until close, even when a viewer already reconnected.
@@ -60,12 +61,15 @@ export class CaptureNvencStreams {
 
   push(frame: TimedFrame) {
     if (this.closed) return;
+    this.cadence.note(performance.now(), frame.captureUs / 1000);
     this.latest = frame;
     for (const [encoder, viewers] of this.processes) {
       viewers.currentKey = undefined;
       if (viewers.responses.size) encoder.push(frame);
     }
   }
+
+  captureCadence() { return this.cadence.snapshot(); }
 
   open(response: ServerResponse, bitrate: number, codec: NativeVideoCodec) {
     if (this.closed || !this.format) {
