@@ -275,6 +275,7 @@ function makeHarness(options: {
   onPcCreated?: (pc: FakeRTCPeerConnection) => void;
   turnProvider?: 'coturn';
   turnCredentialsExpiresAt?: number;
+  isRemoteControlEngaged?: (peer: RTCPeerConnection) => boolean;
 } = {}) {
   const signaling: P2pShareSignaling = { sendOffer: vi.fn(), sendIce: vi.fn(), sendBye: vi.fn() };
   const onViewerFallback = vi.fn();
@@ -304,7 +305,7 @@ function makeHarness(options: {
     },
     onViewerFallback,
     onAllViewersClosed,
-
+    isRemoteControlEngaged: options.isRemoteControlEngaged
   });
   const runTransportChecks = async () => {
     await Promise.all([...transportChecks].map((check) => check()));
@@ -500,6 +501,81 @@ describe('p2p share controller', () => {
     replacement.senderStats = { qualityLimitationReason: 'bandwidth', framesPerSecond: 30, frameWidth: 1152, frameHeight: 720 };
     for (let sample = 0; sample < 12; sample += 1) await runTransportChecks();
     expect(controller.getViewerStates().get('viewer-1')).toBe('p2p');
+    expect(FakeRTCPeerConnection.instances).toHaveLength(2);
+  });
+
+  it('keeps the remote-control peer alive during in-place repairs and rebuilds it after control ends', async () => {
+    let engagedPeer: RTCPeerConnection | undefined;
+    const { controller, runTransportChecks } = makeHarness({
+      isRemoteControlEngaged: peer => peer === engagedPeer
+    });
+    await controller.start(makeStream(true, false, { width: 1728, height: 1080 }), shareOptions, viewers.slice(0, 2));
+    const [controlled, other] = FakeRTCPeerConnection.instances;
+    engagedPeer = controlled as unknown as RTCPeerConnection;
+    controlled.setIceConnectionState('connected');
+    other.setIceConnectionState('connected');
+    controller.handleMediaReady('viewer-1');
+    controller.handleMediaReady('viewer-2');
+    await runTransportChecks();
+    const sender = videoSender(controlled);
+    sender.seedParameters({
+      ...sender.getParameters(), degradationPreference: 'maintain-framerate',
+      encodings: [{ maxBitrate: 4_000_000, maxFramerate: 30, scaleResolutionDownBy: 1.5 }]
+    });
+    controlled.senderStats = other.senderStats = {
+      qualityLimitationReason: 'bandwidth', framesPerSecond: 30, frameWidth: 1152, frameHeight: 720
+    };
+    for (let sample = 0; sample < 8; sample += 1) await runTransportChecks();
+    await vi.waitFor(() => expect(other.closed).toBe(true));
+    expect(controlled.closed).toBe(false);
+    expect(controller.getViewerStates().get('viewer-1')).toBe('p2p');
+    expect(sender.getParameters()).toMatchObject({
+      degradationPreference: 'maintain-resolution', encodings: [{ scaleResolutionDownBy: 1 }]
+    });
+    expect(FakeRTCPeerConnection.instances).toHaveLength(3);
+
+    engagedPeer = undefined;
+    for (let sample = 0; sample < 4; sample += 1) await runTransportChecks();
+    expect(controlled.closed).toBe(false);
+    await runTransportChecks();
+    await vi.waitFor(() => expect(controlled.closed).toBe(true));
+    expect(FakeRTCPeerConnection.instances).toHaveLength(4);
+  });
+
+  it.each(['ICE credentials', 'fresh stats'] as const)('keeps the peer when consent begins while recovery waits for %s', async stage => {
+    let engaged = false;
+    const { controller, fetchIceServers, runTransportChecks } = makeHarness({ isRemoteControlEngaged: () => engaged });
+    await controller.start(makeStream(true, false, { width: 1728, height: 1080 }), shareOptions, [viewers[0]]);
+    const pc = FakeRTCPeerConnection.instances[0];
+    pc.setIceConnectionState('connected');
+    controller.handleMediaReady('viewer-1');
+    await runTransportChecks();
+    pc.senderStats = { qualityLimitationReason: 'bandwidth', framesPerSecond: 30, frameWidth: 1152, frameHeight: 720 };
+    for (let sample = 0; sample < 4; sample += 1) await runTransportChecks();
+
+    let enteredRecovery = false;
+    let finishRecovery!: () => void;
+    const gate = new Promise<void>(resolve => { finishRecovery = resolve; });
+    if (stage === 'ICE credentials') {
+      fetchIceServers.mockImplementationOnce(async () => { enteredRecovery = true; await gate; return iceServers; });
+    } else {
+      const report = () => statsReport(pc.statsCandidateType, pc.senderStats);
+      pc.getStats.mockImplementationOnce(async () => report())
+        .mockImplementationOnce(async () => { enteredRecovery = true; await gate; return report(); });
+    }
+    await runTransportChecks();
+    await vi.waitFor(() => expect(enteredRecovery).toBe(true));
+    const statsCalls = pc.getStats.mock.calls.length;
+    engaged = true;
+    finishRecovery();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(pc.closed).toBe(false);
+    expect(FakeRTCPeerConnection.instances).toHaveLength(1);
+    if (stage === 'ICE credentials') expect(pc.getStats).toHaveBeenCalledTimes(statsCalls);
+
+    engaged = false;
+    for (let sample = 0; sample < 5; sample += 1) await runTransportChecks();
+    await vi.waitFor(() => expect(pc.closed).toBe(true));
     expect(FakeRTCPeerConnection.instances).toHaveLength(2);
   });
 

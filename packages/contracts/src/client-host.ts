@@ -5,6 +5,8 @@ export interface ClientHostInfo {
   protocol: 1;
   screenCapture: boolean;
   systemAudio?: boolean;
+  /** A Windows client can authorize an individual native screen-capture session. */
+  nativeDisplayConsent?: boolean;
   /** Absent on older Android clients, whose native capture is limited to 30 fps. */
   maxScreenFrameRate?: 30 | 60;
   /** Explicit native Activity PiP support; absent on Android clients before 0.1.4. */

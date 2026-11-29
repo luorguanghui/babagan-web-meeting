@@ -53,6 +53,18 @@ namespace Babagan {
       Check(input.Apply(new Dictionary<string, object> { { "kind", "text" }, { "text", "你🙂" } }), "Unicode text succeeds");
       Check(injected.Count == 6 && injected[0].Data.Keyboard.Scan == '你' && injected[1].Data.Keyboard.Flags == 6, "Unicode input emits UTF-16 down/up pairs");
 
+      injected.Clear();
+      var reservedShortcut = new RemoteInput(events => { injected.AddRange(events); return (uint)events.Length; }, key => key == 0x11);
+      Check(reservedShortcut.Apply(Key("F11", true), true) && reservedShortcut.Apply(Key("F11", false), true)
+        && injected.Count == 2, "Remote F11 remains available outside the local stop chord");
+      Check(reservedShortcut.Apply(Key("AltRight", true), true) && reservedShortcut.Apply(Key("F11", true), true)
+        && reservedShortcut.Apply(Key("F11", false), true) && injected.Count == 3,
+        "Remote input cannot trigger the local shortcut with mixed physical and injected modifiers");
+      Check(reservedShortcut.Apply(Key("ControlRight", true), true) && reservedShortcut.Apply(Key("F11", true), true)
+        && injected.Count == 4, "The active local stop hotkey consumes remote Ctrl+Alt+F11");
+      Check(reservedShortcut.Apply(Key("F11", true)) && reservedShortcut.Release() && injected.Count == 8,
+        "Without a registered shortcut F11 passes through and all remotely held keys release");
+
       bool canInject = true;
       var recovery = new RemoteInput(events => canInject ? (uint)events.Length : 0);
       Check(recovery.Apply(Key("KeyB", true)), "Records a pressed key after successful injection");

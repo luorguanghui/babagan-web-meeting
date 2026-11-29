@@ -2,7 +2,7 @@
 
 观看者直接使用普通会议网页，无需安装。只有发送屏幕画面的电脑需要本机组件。
 
-本手册适用于配合专用 Edge 窗口使用的高质量共享组件。Babagan Windows 客户端 0.1.7 提供独立会议窗口、自带原生采集助手，并可作为 P2P 远控被控端。从主页选择对应的安装包。 [Babagan 客户端下载](https://meet.babagan.cloud/#downloads)
+本手册适用于配合专用 Edge 窗口使用的高质量共享组件。Babagan Windows 客户端 0.1.8 自带原生采集助手。它在单显示器上使用 Babagan 自己的共享确认框和顶部停止按钮，并可作为 P2P 远控被控端。电脑声音和窗口共享可在会议设置中切换到浏览器选源。 [Babagan 客户端下载](https://meet.babagan.cloud/#downloads)
 
 ## 安装与启动
 

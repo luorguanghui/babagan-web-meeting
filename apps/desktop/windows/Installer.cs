@@ -41,11 +41,6 @@ namespace Babagan {
         return launcher;
       } finally { Package.RemoveStage(stage, root); }
     }
-    internal static void Shortcut(string executable, string folder) {
-      Directory.CreateDirectory(folder); dynamic shell = Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell"));
-      dynamic shortcut = shell.CreateShortcut(Path.Combine(folder, "Babagan 客户端.lnk")); shortcut.TargetPath = executable; shortcut.WorkingDirectory = Path.GetDirectoryName(executable); shortcut.Description = "Babagan Windows 会议客户端"; shortcut.IconLocation = executable + ",0"; shortcut.Save();
-      System.Runtime.InteropServices.Marshal.FinalReleaseComObject(shortcut); System.Runtime.InteropServices.Marshal.FinalReleaseComObject(shell);
-    }
   }
   internal sealed class SetupWindow : Form {
     readonly Label status; readonly Button install; readonly CancellationTokenSource cancel = new CancellationTokenSource(); bool busy; string executable;
@@ -64,8 +59,9 @@ namespace Babagan {
           busy = true; install.Enabled = false;
           try {
             var installed = await DesktopInstaller.Install(Package.Root, Package.Child(Package.Root, "downloads"), new Progress<string>(text => { if (!IsDisposed) status.Text = text; }), cancel.Token);
-            DesktopInstaller.Shortcut(installed, Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory));
-            DesktopInstaller.Shortcut(installed, Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.StartMenu), "Programs", "Babagan"));
+            foreach (var folder in ShellIdentity.ShortcutFolders()) {
+              if (Path.IsPathRooted(folder)) ShellIdentity.WriteShortcut(installed, folder);
+            }
             executable = installed;
             status.Text = "安装完成。更新会在会议结束后准备，下次打开客户端生效。"; install.Text = "打开 Babagan";
           } catch (OperationCanceledException) { status.Text = "安装已取消。"; }

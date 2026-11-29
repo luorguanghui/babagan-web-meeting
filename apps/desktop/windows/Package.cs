@@ -8,7 +8,7 @@ using System.Web.Script.Serialization;
 
 namespace Babagan {
   internal static class Package {
-    internal const string Version = "0.1.7";
+    internal const string Version = "0.1.8";
     internal const int MinimumWebViewMajor = 156;
     internal static bool SupportedWebView(string value) {
       System.Version version;
@@ -65,7 +65,7 @@ namespace Babagan {
     internal static string ClientStartUrl(string nativeLaunchUrl) {
       if (!TrustedUrl(nativeLaunchUrl)) throw new InvalidDataException("无效客户端启动地址。");
       var url = new UriBuilder(nativeLaunchUrl) { Path = "/client", Query = "clientVersion=" + Version };
-      if (String.IsNullOrEmpty(url.Fragment)) throw new InvalidDataException("本机采集连接信息缺失。");
+      if (!String.IsNullOrEmpty(url.Fragment)) throw new InvalidDataException("客户端启动地址不得包含本机采集凭据。");
       return url.Uri.AbsoluteUri;
     }
     internal static void AtomicJson(string path, object value) {

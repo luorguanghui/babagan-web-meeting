@@ -26,6 +26,7 @@ export class RemoteControlViewer {
 
   getSnapshot = () => this.status;
   subscribe = (listener: () => void) => { this.listeners.add(listener); return () => this.listeners.delete(listener); };
+  isEngagedOn = (peer: RTCPeerConnection): boolean => this.link?.pc === peer && this.id !== undefined;
   matchesStream(stream: MediaStream | undefined): boolean { return Boolean(stream && stream === this.link?.getStream()); }
 
   setSignalingAvailable(available: boolean): void {

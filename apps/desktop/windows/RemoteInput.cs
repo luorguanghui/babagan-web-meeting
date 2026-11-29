@@ -29,16 +29,18 @@ namespace Babagan {
       { "BracketRight", 0x1B }, { "Quote", 0x28 }, { "IntlBackslash", 0x56 }
     };
     readonly Func<NativeInput[], uint> inject;
+    readonly Func<int, bool> modifierDown;
     readonly HashSet<ushort> heldKeys = new HashSet<ushort>();
     readonly HashSet<int> heldButtons = new HashSet<int>();
     NativeInput? pendingTextRelease;
 
-    internal RemoteInput(Func<NativeInput[], uint> send = null) {
+    internal RemoteInput(Func<NativeInput[], uint> send = null, Func<int, bool> modifierDown = null) {
       inject = send ?? (events => SendInput((uint)events.Length, events, Marshal.SizeOf(typeof(NativeInput))));
+      this.modifierDown = modifierDown ?? (key => GetAsyncKeyState(key) < 0);
     }
     internal bool HasHeldInput { get { return pendingTextRelease.HasValue || heldKeys.Count != 0 || heldButtons.Count != 0; } }
 
-    internal bool Apply(Dictionary<string, object> input) {
+    internal bool Apply(Dictionary<string, object> input, bool protectStopHotkey = false) {
       string kind;
       if (input == null || !StringValue(input, "kind", out kind)) return false;
       switch (kind) {
@@ -46,6 +48,10 @@ namespace Babagan {
         case "key":
           string code; bool keyDown; ushort key;
           if (input.Count != 3 || !StringValue(input, "code", out code) || !TryKey(code, out key) || !BooleanValue(input, "down", out keyDown)) return false;
+          // Reserve the local stop chord, including mixed local and remote modifiers.
+          if (protectStopHotkey && keyDown && code == "F11"
+              && (heldKeys.Contains(Keys["ControlLeft"]) || heldKeys.Contains(Keys["ControlRight"]) || modifierDown(0x11))
+              && (heldKeys.Contains(Keys["AltLeft"]) || heldKeys.Contains(Keys["AltRight"]) || modifierDown(0x12))) return true;
           if (!keyDown && !heldKeys.Contains(key)) return true;
           if (!Send(Key(key, keyDown))) return false;
           if (keyDown) heldKeys.Add(key); else heldKeys.Remove(key);
@@ -175,6 +181,7 @@ namespace Babagan {
     }
 
     [DllImport("user32.dll")] static extern uint SendInput(uint count, NativeInput[] input, int size);
+    [DllImport("user32.dll")] static extern short GetAsyncKeyState(int key);
     [DllImport("user32.dll")] static extern IntPtr OpenInputDesktop(uint flags, bool inherit, uint access);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool GetUserObjectInformation(IntPtr handle, int index, StringBuilder name, int length, out uint requiredLength);
     [DllImport("user32.dll")] static extern bool CloseDesktop(IntPtr desktop);

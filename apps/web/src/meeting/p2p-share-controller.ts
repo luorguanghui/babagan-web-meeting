@@ -108,6 +108,7 @@ export interface P2pShareSignaling {
 
 export interface P2pShareControllerDependencies {
   attachRemoteControl?: (identity: string, channel: RTCDataChannel, pc: RTCPeerConnection, track: MediaStreamTrack) => () => void;
+  isRemoteControlEngaged?: (peer: RTCPeerConnection) => boolean;
   createProjectSender?: (options: ConstructorParameters<typeof ProjectPeerSender>[0]) => Pick<ProjectPeerSender, 'setBudget' | 'getStats' | 'close'>;
   onProjectMediaError?: (message: string) => void;
   slug: string;
@@ -813,7 +814,9 @@ class P2pShareControllerImpl implements P2pShareController {
       }
       const hasOutput = sender.frameWidth !== undefined && sender.frameHeight !== undefined
         && sender.frameWidth > 0 && sender.frameHeight > 0;
-      session.directLowResolutionSamples = collapsed && !session.senderParametersPending && this.directOutputCanRecover(session, sender)
+      // Rebuilding a flowing share replaces this viewer's remote-control channel.
+      session.directLowResolutionSamples = !this.deps.isRemoteControlEngaged?.(session.pc) && collapsed
+        && !session.senderParametersPending && this.directOutputCanRecover(session, sender)
         ? session.directLowResolutionSamples + 1 : 0;
       session.directHealthyResolutionSamples = hasOutput && !collapsed
         ? session.directHealthyResolutionSamples + 1 : 0;
@@ -868,13 +871,14 @@ class P2pShareControllerImpl implements P2pShareController {
       // Keep the existing stream alive until fresh credentials are available.
       const configuration = await this.resolveIceServers(true).catch(() => undefined);
       if (!configuration || this.sessions.get(session.identity) !== session || session.pcClosed
-        || session.state !== 'p2p' || !this.activeStream || !this.activeOptions) return;
+        || session.state !== 'p2p' || !this.activeStream || !this.activeOptions
+        || this.deps.isRemoteControlEngaged?.(session.pc)) return;
       const latestReport = await session.pc.getStats();
       if (inspectP2pMediaHealth(latestReport).path !== 'direct') return;
       const latest = inspectSenderVideoStats(latestReport);
       if (!this.hasCollapsedResolution(session, latest) || !this.directOutputCanRecover(session, latest)) return;
       if (this.sessions.get(session.identity) !== session || session.pcClosed || session.state !== 'p2p'
-        || !this.activeStream || !this.activeOptions) return;
+        || !this.activeStream || !this.activeOptions || this.deps.isRemoteControlEngaged?.(session.pc)) return;
       this.closeSession(session);
       const replacement = this.createSession(session.identity, this.activeStream, this.activeOptions, configuration, 'encoder-recovery');
       replaced = true;
@@ -888,9 +892,12 @@ class P2pShareControllerImpl implements P2pShareController {
     } finally {
       session.directEncoderRecoveryPending = false;
       if (!replaced && this.sessions.get(session.identity) === session && !session.pcClosed) {
-        // Preparing a rebuild is not a completed recovery attempt. Back off
-        // while keeping the old stream, then allow a fresh attempt.
-        session.directEncoderRecoveryRetryAt = this.nowMs() + P2P_RESOLUTION_RECOVERY_RETRY_MS;
+        if (this.deps.isRemoteControlEngaged?.(session.pc)) {
+          session.directLowResolutionSamples = 0;
+        } else {
+          // Back off after a failed recovery probe while the old stream can still run.
+          session.directEncoderRecoveryRetryAt = this.nowMs() + P2P_RESOLUTION_RECOVERY_RETRY_MS;
+        }
       }
     }
   }

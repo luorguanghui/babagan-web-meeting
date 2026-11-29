@@ -14,21 +14,24 @@ export interface NativeCaptureServerOptions {
   ffmpeg?: string;
   origin?: string;
   preferredPort?: number;
+  requireDesktopGrant?: boolean;
   spawnProcess?: CaptureSpawner;
   startupTimeoutMs?: number;
   statsIntervalMs?: number;
   getActiveDisplayCount?: () => Promise<number>;
   getDesktopAvailability?: () => Promise<boolean>;
   onDiagnostic?: (event: CaptureDiagnostic) => void;
-  onActivity?: (captureActive: boolean) => void;
+  onActivity?: (captureActive: boolean, sessionId?: string) => void;
 }
 export interface NativeCaptureServer {
   port: number;
-  token: string;
+  token?: string;
   origin: string;
   launchUrl: string;
   closed: Promise<void>;
   close(): Promise<void>;
+  grantCapture(sessionId: string): string | undefined;
+  revokeCapture(sessionId: string): void;
 }
 export function validateOrigin(origin: string): string {
   let parsed: URL;
@@ -41,6 +44,17 @@ export function validateOrigin(origin: string): string {
   return origin;
 }
 
+export function isDesktopCaptureSessionId(value: unknown): value is string {
+  return typeof value === 'string' && value.length === 36 && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(value);
+}
+
+function matchesCapability(supplied: Buffer, expected: Buffer | undefined): boolean {
+  return expected !== undefined && supplied.length === expected.length && timingSafeEqual(supplied, expected);
+}
+
+interface DesktopCaptureAuthorization { sessionId: string; bearer: Buffer }
+interface PendingDesktopGrant extends DesktopCaptureAuthorization { deadline: number; expiry: ReturnType<typeof setTimeout> }
+
 export async function createNativeCaptureServer(options: NativeCaptureServerOptions = {}): Promise<NativeCaptureServer> {
   const origin = validateOrigin(options.origin ?? 'https://meet.babagan.cloud');
   for (const value of [options.startupTimeoutMs, options.statsIntervalMs]) {
@@ -48,9 +62,19 @@ export async function createNativeCaptureServer(options: NativeCaptureServerOpti
   }
   const ffmpeg = options.ffmpeg ?? process.env.BABAGAN_FFMPEG ?? 'ffmpeg';
   if (!ffmpeg || ffmpeg.includes('\0')) throw new Error('Invalid FFmpeg executable');
-  const token = randomBytes(32).toString('base64url');
-  const capability = Buffer.from(`auth.${token}`);
-  const bearer = Buffer.from(`Bearer ${token}`);
+  const requireDesktopGrant = options.requireDesktopGrant === true;
+  const token = requireDesktopGrant ? undefined : randomBytes(32).toString('base64url');
+  const capability = token ? Buffer.from(`auth.${token}`) : undefined;
+  const legacyBearer = token ? Buffer.from(`Bearer ${token}`) : undefined;
+  let pendingDesktopGrant: PendingDesktopGrant | undefined;
+  const clearGrant = () => {
+    clearTimeout(pendingDesktopGrant?.expiry);
+    pendingDesktopGrant = undefined;
+  };
+  const currentGrant = () => {
+    if (pendingDesktopGrant && performance.now() >= pendingDesktopGrant.deadline) clearGrant();
+    return pendingDesktopGrant;
+  };
   const http = createServer({ maxHeaderSize: 8192 }, (request, response) => {
     const rejectRequest = (status: number, code: string, message: string) => {
       response.once('finish', () => request.destroy());
@@ -74,7 +98,9 @@ export async function createNativeCaptureServer(options: NativeCaptureServerOpti
       response.end(); return;
     }
     const supplied = Buffer.from(request.headers.authorization ?? '');
-    if (request.method !== method || supplied.length !== bearer.length || !timingSafeEqual(supplied, bearer)) {
+    const grant = statsId ? undefined : currentGrant();
+    const bearer = statsId ? owner?.desktopAuthorization?.bearer ?? legacyBearer : grant?.bearer ?? legacyBearer;
+    if (request.method !== method || !matchesCapability(supplied, bearer)) {
       rejectRequest(403, 'unauthorized', 'Native capture request is not authorized.'); return;
     }
     if (statsId) {
@@ -93,6 +119,16 @@ export async function createNativeCaptureServer(options: NativeCaptureServerOpti
       try {
         const { frameRate, sourcePolicy } = await readHttpStart(request);
         if (response.destroyed || closing) return;
+        if (requireDesktopGrant) {
+          // The parent can revoke or expire authorization while the HTTP body arrives.
+          if (!grant || grant !== currentGrant()) {
+            rejectRequest(403, 'unauthorized', 'Native capture request is not authorized.'); return;
+          }
+          if (sourcePolicy !== 'single-active-monitor') {
+            rejectRequest(400, 'invalid_control', 'Desktop capture requires verified single-monitor selection.'); return;
+          }
+          clearGrant();
+        }
         if (owner) { rejectRequest(409, 'capture_busy', 'A capture is already active. Stop it before starting another.'); return; }
         const sender = new FrameSender(httpFrameTransport(response));
         const id = randomBytes(16).toString('hex');
@@ -103,13 +139,15 @@ export async function createNativeCaptureServer(options: NativeCaptureServerOpti
           onCaptureFrame: (stage) => sender.observeCaptureFrame(stage), onFrame: (frame) => sender.send(frame),
           onError: (code, message) => writeHttpError(response, code === 'UNSUPPORTED_SOURCE' ? 422 : 502, code, message)
         });
-        owner = { connection: response, session, httpStats: { id, response, sender } };
-        options.onActivity?.(true);
+        const sessionId = grant?.sessionId;
+        owner = { connection: response, session, httpStats: { id, response, sender },
+          desktopAuthorization: grant && { sessionId: grant.sessionId, bearer: grant.bearer } };
+        options.onActivity?.(true, sessionId);
         response.once('close', () => session.stop());
         response.once('error', () => session.stop());
         void session.done.then(() => {
           if (!response.destroyed && !response.writableEnded) response.end();
-          if (owner?.session === session) { owner = undefined; options.onActivity?.(false); }
+          if (owner?.session === session) { owner = undefined; options.onActivity?.(false, sessionId); }
         });
       } catch (error) {
         if (error instanceof HttpCaptureError) rejectRequest(error.status, error.code, error.message);
@@ -122,14 +160,31 @@ export async function createNativeCaptureServer(options: NativeCaptureServerOpti
   http.keepAliveTimeout = 1000;
   const wss = new WebSocketServer({ noServer: true, maxPayload: 1024, perMessageDeflate: false,
     handleProtocols: () => NATIVE_CAPTURE_PROTOCOL });
-  let owner: { connection: WebSocket | ServerResponse; session: CaptureSession;
+  let owner: { connection: WebSocket | ServerResponse; session: CaptureSession; desktopAuthorization?: DesktopCaptureAuthorization;
     httpStats?: { id: string; response: ServerResponse; sender: FrameSender } } | undefined;
   let closing = false;
+  const grantCapture = (sessionId: string): string | undefined => {
+    if (!requireDesktopGrant || closing || owner || currentGrant() || !isDesktopCaptureSessionId(sessionId)) return;
+    const token = randomBytes(32).toString('base64url');
+    const timeoutMs = options.startupTimeoutMs ?? 15_000;
+    const expiry = setTimeout(clearGrant, timeoutMs);
+    expiry.unref();
+    pendingDesktopGrant = { sessionId, bearer: Buffer.from(`Bearer ${token}`), deadline: performance.now() + timeoutMs, expiry };
+    return token;
+  };
+  const revokeCapture = (sessionId: string) => {
+    if (pendingDesktopGrant?.sessionId === sessionId) clearGrant();
+    if (!owner || owner.desktopAuthorization?.sessionId !== sessionId) return;
+    owner.desktopAuthorization = undefined;
+    owner.session.stop();
+    owner.httpStats?.response.destroy();
+  };
   let resolveClosed!: () => void;
   const closed = new Promise<void>((resolve) => resolveClosed = resolve);
   const close = async () => {
     if (closing) return closed;
     closing = true;
+    clearGrant();
     const pendingCapture = owner?.session;
     pendingCapture?.stop();
     http.closeAllConnections();
@@ -145,7 +200,7 @@ export async function createNativeCaptureServer(options: NativeCaptureServerOpti
     const protocols = (request.headers['sec-websocket-protocol'] ?? '').split(',').map((part) => part.trim());
     const auth = Buffer.from(protocols.find((protocol) => protocol.startsWith('auth.')) ?? '');
     if (closing || request.url !== '/frames' || request.headers.origin !== origin || protocols.length !== 2
-      || !protocols.includes(NATIVE_CAPTURE_PROTOCOL) || auth.length !== capability.length || !timingSafeEqual(auth, capability)) {
+      || !protocols.includes(NATIVE_CAPTURE_PROTOCOL) || !matchesCapability(auth, capability)) {
       socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
       return;
     }
@@ -212,5 +267,6 @@ export async function createNativeCaptureServer(options: NativeCaptureServerOpti
   }
   const address = http.address();
   if (!address || typeof address === 'string') throw new Error('Unable to bind loopback capture server');
-  return { port: address.port, token, origin, launchUrl: `${origin}/#nativeCapture=1.${address.port}.${token}`, closed, close };
+  const launchUrl = token ? `${origin}/#nativeCapture=1.${address.port}.${token}` : `${origin}/`;
+  return { port: address.port, token, origin, launchUrl, closed, close, grantCapture, revokeCapture };
 }

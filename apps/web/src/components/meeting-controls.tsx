@@ -49,6 +49,7 @@ export interface MeetingControlsProps {
   screenCodec?: ScreenShareCodec;
   screenEncodingEngine?: 'project' | 'browser';
   nativeCaptureAvailable?: boolean;
+  nativeDisplayConsent?: boolean;
   nativeCapturePlatform?: 'windows' | 'android';
   nativeCaptureMaxFrameRate?: 30 | 60;
   nativeCaptureEnabled?: boolean;
@@ -313,8 +314,9 @@ export function MeetingSettings(props: MeetingSettingsProps) {
         {props.nativeCaptureAvailable && props.nativeCapturePlatform !== 'android' && <label className="meeting-settings-field-wide">{t('native.captureLabel')}<select aria-label={t('native.captureLabel')}
           value={props.nativeCaptureEnabled ? 'native' : 'browser'} disabled={props.screenShareActive || props.screenShareBusy}
           onChange={event => props.onNativeCaptureChange?.(event.target.value === 'native')}>
-          <option value="native">{t('native.primaryScreen')}</option><option value="browser">{t('native.browserCapture')}</option>
-        </select>{props.nativeCaptureEnabled && <span>{t('native.primaryHint')}</span>}</label>}
+          <option value="native">{t(props.nativeDisplayConsent ? 'native.desktopScreen' : 'native.primaryScreen')}</option>
+          <option value="browser">{t(props.nativeDisplayConsent ? 'native.desktopBrowserCapture' : 'native.browserCapture')}</option>
+        </select>{props.nativeCaptureEnabled && <span>{t(props.nativeDisplayConsent ? 'native.desktopHint' : 'native.primaryHint')}</span>}</label>}
         <label className="meeting-settings-field-wide">{t('controls.screenQuality')}<select aria-label={t('controls.screenQuality')} aria-describedby={qualityDescriptionId} value={quality} disabled={props.screenShareActive || props.screenShareBusy} onChange={(event) => props.onScreenQualityChange?.(event.target.value as ScreenShareQuality)}>
           <option value="flow">{t('controls.flowShort')}</option><option value="standard">{t('controls.standardShort')}</option><option value="motion" disabled={props.nativeCapturePlatform === 'android' && props.nativeCaptureMaxFrameRate !== 60}>{t('controls.motionShort')}</option><option value="detail60" disabled={props.nativeCapturePlatform === 'android' && props.nativeCaptureMaxFrameRate !== 60}>{t('controls.detail60Short')}</option>
         </select><span id={qualityDescriptionId}>{(singleUpload || (props.screenEncodingEngine ?? 'browser') === 'browser') ? `${t(`controls.${quality}Short`)} · ${t('controls.browserQualityHint')}` : t(`controls.${quality}`)}</span></label>

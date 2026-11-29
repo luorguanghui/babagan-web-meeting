@@ -13,7 +13,7 @@ async function helper(options: NativeCaptureServerOptions = {}) {
   const server = await createNativeCaptureServer({ getActiveDisplayCount: async () => 1, ...options });
   servers.push(server); return server;
 }
-function headers(server: NativeCaptureServer) { return { Origin: server.origin, Authorization: `Bearer ${server.token}`, 'Content-Type': 'application/json' }; }
+function headers(server: NativeCaptureServer, token = server.token) { return { Origin: server.origin, Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }; }
 async function call(server: NativeCaptureServer, options: { method?: string; path?: string; headers?: Record<string, string>; body?: string } = {}) {
   return new Promise<{ status: number | undefined; headers: IncomingMessage['headers']; body: Buffer }>((resolve, reject) => {
     const req = request({ hostname: '127.0.0.1', port: server.port, path: options.path ?? '/frames-http', method: options.method ?? 'POST', headers: options.headers ?? headers(server) }, (response) => {
@@ -24,12 +24,99 @@ async function call(server: NativeCaptureServer, options: { method?: string; pat
     req.on('error', reject); req.end(options.body ?? '{"frameRate":60}');
   });
 }
-async function startStreaming(server: NativeCaptureServer): Promise<IncomingMessage> {
+async function startStreaming(server: NativeCaptureServer, token = server.token, body = '{"frameRate":60}'): Promise<IncomingMessage> {
   return new Promise((resolve, reject) => {
-    const req = request({ hostname: '127.0.0.1', port: server.port, path: '/frames-http', method: 'POST', headers: headers(server) }, resolve);
-    req.on('error', reject); req.end('{"frameRate":60}');
+    const req = request({ hostname: '127.0.0.1', port: server.port, path: '/frames-http', method: 'POST', headers: headers(server, token) }, resolve);
+    req.on('error', reject); req.end(body);
   });
 }
+
+describe('desktop capture authorization', () => {
+  const sessionId = '210b2be3-8836-4e1a-bdac-3cfc19937220';
+  const otherSessionId = '39609ffd-3810-4480-874e-f92a2d03a409';
+  const source = '{"frameRate":60,"sourcePolicy":"single-active-monitor"}';
+
+  it('rejects legacy bearer and WebSocket start before a grant', async () => {
+    const server = await helper({ requireDesktopGrant: true,
+      spawnProcess: () => spawn(process.execPath, ['-e', validStream], { windowsHide: true }) });
+    expect((await call(server, { body: source })).status).toBe(403);
+    const ws = new WebSocket(`ws://127.0.0.1:${server.port}/frames`, ['babagan-native-v1', `auth.${server.token}`], { origin: server.origin });
+    clients.push(ws);
+    await expect(once(ws, 'open')).rejects.toThrow('Unexpected server response: 403');
+    expect(new URL(server.launchUrl).hash === '').toBe(true);
+  });
+
+  it('allows one attested start and keeps its private statistics until the matching owner is revoked', async () => {
+    const activity: [boolean, string | undefined][] = [];
+    const children: ChildProcessWithoutNullStreams[] = [];
+    const server = await helper({ requireDesktopGrant: true, onActivity: (active, owner) => { activity.push([active, owner]); }, spawnProcess: () => {
+      const child = spawn(process.execPath, ['-e', validStream + 'setInterval(()=>{},1000);'], { windowsHide: true });
+      children.push(child);
+      return child;
+    } });
+    const token = server.grantCapture?.(sessionId);
+    expect(/^[A-Za-z0-9_-]{43}$/.test(token ?? '')).toBe(true);
+    expect(server.grantCapture(otherSessionId)).toBeUndefined();
+    expect((await call(server, { body: source })).status).toBe(403);
+    const authorized = headers(server, token!);
+    expect((await call(server, { headers: authorized })).status).toBe(400);
+    expect(children).toHaveLength(0);
+
+    const response = await startStreaming(server, token, source);
+    expect(response.statusCode).toBe(200);
+    const chunks: Buffer[] = [];
+    response.on('error', () => {});
+    response.on('data', (chunk: Buffer) => chunks.push(chunk));
+    const format = await vi.waitFor(() => {
+      const data = Buffer.concat(chunks);
+      expect(data.length).toBeGreaterThan(4);
+      const length = data.readUInt32BE(0);
+      expect(data.length).toBeGreaterThanOrEqual(4 + length);
+      return JSON.parse(data.subarray(4, 4 + length).toString());
+    });
+    expect(format.source).toEqual({ kind: 'sole-active-monitor', activeDisplayCount: 1, outputIndex: 0 });
+    const stats = { method: 'GET', path: `/capture-stats/${format.statsId}`, body: '' };
+    expect((await call(server, { ...stats, headers: authorized })).status).toBe(200);
+    expect((await call(server, stats)).status).toBe(403);
+    expect((await call(server, { headers: authorized, body: source })).status).toBe(403);
+    expect(server.grantCapture(otherSessionId)).toBeUndefined();
+    server.revokeCapture(otherSessionId);
+    expect((await call(server, { ...stats, headers: authorized })).status).toBe(200);
+
+    const stopped = once(children[0], 'close');
+    server.revokeCapture(sessionId);
+    await stopped;
+    expect((await call(server, { ...stats, headers: authorized })).status).toBe(403);
+    expect((await call(server, { headers: authorized, body: source })).status).toBe(403);
+    expect(activity).toEqual([[true, sessionId], [false, sessionId]]);
+    expect(children).toHaveLength(1);
+    expect(/^[A-Za-z0-9_-]{43}$/.test(server.grantCapture(otherSessionId) ?? '')).toBe(true);
+  });
+
+  it.each(['revoked', 'expired'])('rejects a grant %s while the HTTP start body is pending', async reason => {
+    let spawned = false;
+    const server = await helper({ requireDesktopGrant: true, startupTimeoutMs: 100,
+      spawnProcess: () => { spawned = true; throw new Error('Must not capture'); } });
+    const token = server.grantCapture?.(sessionId);
+    expect(/^[A-Za-z0-9_-]{43}$/.test(token ?? '')).toBe(true);
+    const status = await new Promise<number | undefined>((resolve, reject) => {
+      const req = request({ hostname: '127.0.0.1', port: server.port, path: '/frames-http', method: 'POST',
+        headers: { ...headers(server, token!), Expect: '100-continue' } }, (response) => {
+        response.resume(); response.once('end', () => resolve(response.statusCode));
+      });
+      req.once('error', reject);
+      req.once('continue', () => {
+        if (reason === 'expired') { setTimeout(() => req.end(source), 125); return; }
+        server.revokeCapture(sessionId);
+        req.end(source);
+      });
+      req.flushHeaders();
+    });
+    expect(status).toBe(403);
+    expect(spawned).toBe(false);
+    expect(/^[A-Za-z0-9_-]{43}$/.test(server.grantCapture(otherSessionId) ?? '')).toBe(true);
+  });
+});
 
 describe('authenticated HTTP native frame stream', () => {
   it('does not spawn after an attested HTTP request is aborted during display inventory', async () => {

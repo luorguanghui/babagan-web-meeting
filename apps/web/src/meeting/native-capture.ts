@@ -1,6 +1,7 @@
 import { NATIVE_CAPTURE_HEADER_BYTES, NATIVE_CAPTURE_MAX_PIXELS, NATIVE_CAPTURE_PACKET_MAGIC,
   NATIVE_CAPTURE_PROTOCOL, type NativeCaptureCounters, type NativeCaptureFormat, type NativeCaptureSourceProof,
   type NativeCaptureSourcePolicy, type NativeCaptureStart } from '@meeting/contracts';
+import type { ClientHost } from '../client/host-bridge.js';
 import { abortableCapture, captureAborted, stopCaptureStream } from './capture-abort.js';
 import { NativeWorkerPacer, localNativePacer, type NativePacer } from './worker-pacer.js';
 
@@ -321,6 +322,75 @@ export function openNativeVideoTrack(connection: NativeCaptureConnection, frameR
   });
 }
 
+function nativeFrameRate(constraints: DisplayMediaStreamOptions): 30 | 60 {
+  const requested = typeof constraints.video === 'object' ? constraints.video.frameRate : undefined;
+  const rate = typeof requested === 'number' ? requested : requested?.ideal ?? 30;
+  return rate >= 60 ? 60 : 30;
+}
+
+/** The desktop process owns consent, the one-use capture token, and local Stop. */
+export async function captureWindowsScreen(host: ClientHost, constraints: DisplayMediaStreamOptions, deps: {
+  signal?: AbortSignal;
+  open?: typeof openNativeVideoTrack;
+  createStream?: (track: MediaStreamTrack) => MediaStream;
+} = {}): Promise<MediaStream | undefined> {
+  if (deps.signal?.aborted) throw captureAborted();
+  const sessionId = crypto.randomUUID();
+  const abort = new AbortController();
+  const stop = () => abort.abort();
+  const unsubscribe = host.subscribe(event => {
+    if (event.sessionId === sessionId && event.event === 'capture.ended') stop();
+  });
+  deps.signal?.addEventListener('abort', stop, { once: true });
+  window.addEventListener('pagehide', stop, { once: true });
+  let released = false;
+  const release = (notifyHost = true) => {
+    if (released) return;
+    released = true;
+    unsubscribe();
+    deps.signal?.removeEventListener('abort', stop);
+    window.removeEventListener('pagehide', stop);
+    if (notifyHost) void host.request('capture.stop', { sessionId }, { timeoutMs: 3_000 }).catch(() => undefined);
+  };
+  let native: MediaStreamTrack | undefined;
+  try {
+    const selection = await abortableCapture(() => host.request<{ sessionId: string; mode: string }>('capture.start', { sessionId }, {
+      signal: abort.signal, timeoutMs: 45_000
+    }), abort.signal);
+    if (abort.signal.aborted) throw captureAborted();
+    if (selection?.sessionId !== sessionId) throw new NativeCaptureError('protocol', 'Invalid native screen consent response.');
+    if (selection.mode === 'browser' || selection.mode === 'cancel') {
+      release(false);
+      if (selection.mode === 'cancel') throw captureAborted();
+      return undefined;
+    }
+    if (selection.mode !== 'native' || !validConnection(selection)) {
+      throw new NativeCaptureError('protocol', 'Invalid native screen capture connection.');
+    }
+    const { port, token } = selection;
+    native = await abortableCapture(() => (deps.open ?? openNativeVideoTrack)({ port, token }, nativeFrameRate(constraints), {
+      signal: abort.signal, sourcePolicy: 'single-active-monitor'
+    }), abort.signal, track => track.stop());
+    if (abort.signal.aborted || native.readyState === 'ended') throw captureAborted();
+    if (!nativeSources.has(native)) throw new NativeCaptureError('unsupported-source', 'Native capture did not verify the selected monitor.');
+    const getSettings = native.getSettings.bind(native);
+    const originalStop = native.stop.bind(native);
+    const onEnded = () => release();
+    native.getSettings = () => ({ ...getSettings(), displaySurface: 'monitor' });
+    native.addEventListener('ended', onEnded, { once: true });
+    native.stop = () => {
+      native!.removeEventListener('ended', onEnded);
+      release();
+      originalStop();
+    };
+    return (deps.createStream ?? (track => new MediaStream([track])))(native);
+  } catch (error) {
+    native?.stop();
+    release();
+    throw error;
+  }
+}
+
 export async function captureNativeScreen(connection: NativeCaptureConnection, constraints: DisplayMediaStreamOptions, deps: {
   capture?: (options: DisplayMediaStreamOptions) => Promise<MediaStream>;
   open?: typeof openNativeVideoTrack;
@@ -360,9 +430,7 @@ export async function captureNativeScreen(connection: NativeCaptureConnection, c
     // Keep browser permission and its Stop sharing action alive without running
     // a second high-cadence capture beside DXGI. This track is never published.
     await abortableCapture(() => video.applyConstraints?.({ frameRate: { ideal: 1, max: 1 } }).catch(() => undefined), abort.signal);
-    const requested = typeof constraints.video === 'object' ? constraints.video.frameRate : undefined;
-    const rate = typeof requested === 'number' ? requested : typeof requested?.ideal === 'number' ? requested.ideal : 30;
-    const native = await abortableCapture(() => (deps.open ?? openNativeVideoTrack)(connection, rate >= 60 ? 60 : 30,
+    const native = await abortableCapture(() => (deps.open ?? openNativeVideoTrack)(connection, nativeFrameRate(constraints),
       { signal: abort.signal, ...(requireSourceProof ? { sourcePolicy: 'single-active-monitor' } : {}) }),
       abort.signal, track => track.stop()).catch(async error => {
       if (!deps.onBrowserFallback || !(error instanceof NativeCaptureError) || error.code !== 'unavailable' || abort.signal.aborted) throw error;

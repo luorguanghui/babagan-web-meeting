@@ -63,7 +63,7 @@ import {
   type UnrestrictedSystemAudioChoice
 } from '../meeting/screen-share.js';
 import { createP2pStatsCollector, type P2pStatsCollector } from '../meeting/p2p-stats.js';
-import { captureNativeScreen, NativeCaptureError, readNativeCaptureConnection } from '../meeting/native-capture.js';
+import { captureNativeScreen, captureWindowsScreen, NativeCaptureError, readNativeCaptureConnection } from '../meeting/native-capture.js';
 import { acquireClientMeeting, getClientSnapshot, setClientMicrophoneEnabled, useClientHost } from '../client/client-host.js';
 import { RemoteControlHost } from '../meeting/remote-control-host.js';
 import { RemoteControlViewer } from '../meeting/remote-control-viewer.js';
@@ -232,6 +232,8 @@ export function MeetingRoomPage({
   const androidMaxFrameRateRef = useRef(androidMaxFrameRate);
   androidMaxFrameRateRef.current = androidMaxFrameRate;
   const isAndroidClient = clientHost?.platform === 'android';
+  const isWindowsClient = clientHost?.platform === 'windows';
+  const nativeDisplayConsent = isWindowsClient && clientInfo?.nativeDisplayConsent === true;
   const browserCaptureUnsupported = !clientHost && !getDisplayMedia && typeof navigator.mediaDevices?.getDisplayMedia !== 'function';
   const [controller] = useState(() => providedController ?? controllerFactory());
   const [p2pStats] = useState(() => (createStatsCollector ?? (() => createP2pStatsCollector({ slug })))());
@@ -288,8 +290,8 @@ export function MeetingRoomPage({
   const [hostAuthorization, setHostAuthorization] = useState<HostAuthorizationState>('unknown');
   const hostAuthorizedRef = useRef(false);
   const [nativeCaptureConnection] = useState(() => readNativeCaptureConnection());
-  const [screenCodec, setScreenCodec] = useState<ScreenShareCodec>(nativeCaptureConnection || isAndroidClient ? 'auto' : 'h264');
-  const [nativeCaptureEnabled, setNativeCaptureEnabled] = useState(Boolean(nativeCaptureConnection) || isAndroidClient);
+  const [screenCodec, setScreenCodec] = useState<ScreenShareCodec>(nativeCaptureConnection || isAndroidClient || isWindowsClient ? 'auto' : 'h264');
+  const [nativeCaptureEnabled, setNativeCaptureEnabled] = useState(Boolean(nativeCaptureConnection) || isAndroidClient || isWindowsClient);
   const nativeCaptureEnabledRef = useRef(nativeCaptureEnabled);
   const [nativeBrowserFallback, setNativeBrowserFallback] = useState(false);
   const [androidSystemAudioEnabled, setAndroidSystemAudioEnabled] = useState(true);
@@ -306,7 +308,7 @@ export function MeetingRoomPage({
   const browserEncodingPreferenceRef = useRef<'hardware' | 'compatible'>('hardware');
   const [projectMediaError, setProjectMediaError] = useState<string>();
   const [screenBitrate, setScreenBitrate] = useState<ScreenShareBitrate>(() => readScreenBitrate());
-  const [screenQuality, setScreenQuality] = useState<ScreenShareQuality>(nativeCaptureConnection && !isAndroidClient ? 'motion' : screenShareDefaultQuality);
+  const [screenQuality, setScreenQuality] = useState<ScreenShareQuality>((nativeCaptureConnection || isWindowsClient) && !isAndroidClient ? 'motion' : screenShareDefaultQuality);
   const [screenState, setScreenState] = useState<ScreenShareState>({ status: 'idle' });
   const screenQualityRecorder = useRef<ScreenShareQualityRecorder | undefined>(undefined);
   const screenPlaybackRef = useRef<HTMLVideoElement>(null);
@@ -439,7 +441,8 @@ export function MeetingRoomPage({
         },
         ...(relayOnly ? { iceTransportPolicy: 'relay', icePolicyReason: 'cloudflare-recovery' } : {}),
         ...(!relayOnly && host?.platform === 'windows' && info?.remoteControl
-          ? { attachRemoteControl: (identity, channel, pc, track) => remoteHost.attach(identity, channel, pc, track) }
+          ? { attachRemoteControl: (identity, channel, pc, track) => remoteHost.attach(identity, channel, pc, track),
+              isRemoteControlEngaged: remoteHost.isEngagedOn }
           : {}),
         ...deps
       });
@@ -457,14 +460,18 @@ export function MeetingRoomPage({
       ? meetingApi.grantShare(slug, join.participantIdentity)
       : meetingApi.verifyParticipantShare(slug),
     releaseGrant: () => meetingApi.releaseOwnShare(slug),
-    getDisplayMedia: getDisplayMedia ?? ((constraints, signal) => {
+    getDisplayMedia: getDisplayMedia ?? (async (constraints, signal) => {
       if (clientHost?.platform === 'android') {
         setAndroidAudioUnavailable(undefined);
         return captureAndroidScreen(clientHost, { ...constraints, audio: androidSystemAudioRef.current }, {
           signal, maxFrameRate: androidMaxFrameRateRef.current, onSystemAudioUnavailable: setAndroidAudioUnavailable
         });
       }
-      if (nativeCaptureEnabledRef.current && nativeCaptureConnection) {
+      if (nativeCaptureEnabledRef.current && nativeDisplayConsent && clientHost) {
+        const stream = await captureWindowsScreen(clientHost, constraints, { signal });
+        if (stream) return stream;
+        setNativeBrowserFallback(true);
+      } else if (nativeCaptureEnabledRef.current && nativeCaptureConnection) {
         return captureNativeScreen(nativeCaptureConnection, constraints, {
           signal,
           onBrowserFallback: () => {
@@ -551,7 +558,7 @@ export function MeetingRoomPage({
         if (hybrid) await hybrid.release(stream);
       }
     }
-  }), [chooseUnrestrictedSystemAudio, resolveSystemAudioDecision, controller, createShareController, getDisplayMedia, join.participantIdentity, meetingApi, slug, supportsOwnAudioRestriction, nativeCaptureConnection, clientHost, publishMoq, stopMoq, remoteHost]);
+  }), [chooseUnrestrictedSystemAudio, resolveSystemAudioDecision, controller, createShareController, getDisplayMedia, join.participantIdentity, meetingApi, slug, supportsOwnAudioRestriction, nativeCaptureConnection, nativeDisplayConsent, clientHost, publishMoq, stopMoq, remoteHost]);
 
   useEffect(() => { screenShareRef.current = screenShare; }, [screenShare]);
   useEffect(() => {
@@ -689,6 +696,7 @@ export function MeetingRoomPage({
       if (viewerP2pRef.current === undefined) {
         const viewerController = new P2pViewerController(signaling, iceConfiguration.iceServers, {
           attachRemoteControl: (channel, pc, getStream) => remoteViewer.attach(channel, pc, getStream),
+          isRemoteControlEngaged: remoteViewer.isEngagedOn,
           onProjectMediaError: setProjectMediaError,
           iceTransportPolicy: cfRef.current.sourceIdentityRef.current ? 'relay' : viewerTransportPreferenceToIcePolicy(viewerTransportPreferenceRef.current),
           icePolicyReason: cfRef.current.sourceIdentityRef.current ? 'cloudflare-recovery' : undefined,
@@ -1047,6 +1055,7 @@ export function MeetingRoomPage({
       if (screenState.status === 'sharing') await screenShare.stop();
       else await screenShare.start(screenCodec, screenBitrate, screenQuality, screenSourceTransportRef.current === 'p2p' ? screenEncodingEngine : 'browser');
     } catch (error) {
+      if (error instanceof DOMException && error.name === 'AbortError') return;
       if (error instanceof ClientHostError) setNotice(t(error.code === 'unsupported' ? 'client.mobileShareUnsupported' : 'client.captureFailed'));
       else if (error instanceof NativeCaptureError) setNotice(t(`native.error.${error.code}`));
       else if (screenSourceTransportRef.current === 'cloudflare-sfu') cf.reportError(error);
@@ -1345,8 +1354,9 @@ export function MeetingRoomPage({
       browserEncodingPreferenceRef.current = value; setBrowserEncodingPreference(value);
     },
     screenEncodingEngine,
-    nativeCaptureAvailable: Boolean(nativeCaptureConnection) || isAndroidClient,
+    nativeCaptureAvailable: Boolean(nativeCaptureConnection) || isAndroidClient || nativeDisplayConsent,
     nativeCapturePlatform: clientHost?.platform,
+    nativeDisplayConsent,
     nativeCaptureMaxFrameRate: clientInfo?.maxScreenFrameRate,
     nativeCaptureEnabled,
     systemAudioAvailable: isAndroidClient && Boolean(clientInfo?.systemAudio),
@@ -1444,7 +1454,7 @@ export function MeetingRoomPage({
         : !moq.stream && <p role="status">{t('controls.moqConnecting')}</p>)}
       {projectMediaError && <p role="alert">{projectMediaError} — {t('controls.browserEncoding')} / SFU</p>}
       {(connectionError || notice) && <p role={connectionError ? 'alert' : 'status'}>{connectionError ?? notice}</p>}
-      {nativeBrowserFallback && !notice && <p role="status">{t('native.browserFallback')}</p>}
+      {nativeBrowserFallback && !notice && <p role="status">{t(nativeDisplayConsent ? 'native.desktopBrowserFallback' : 'native.browserFallback')}</p>}
       {androidAudioUnavailable && <p role="status">{t(`client.androidAudio.${androidAudioUnavailable}`)}</p>}
       {screenState.audioGuidance && !(isAndroidClient && !androidSystemAudioEnabled) && <p role="status">{isAndroidClient ? t(clientInfo?.systemAudio ? 'client.androidDeviceAudioHint' : 'client.androidAudioHint') : localizedScreenGuidance(screenState.audioGuidance, t)}</p>}
       {browserCaptureUnsupported && <p role="status">{t('client.mobileShareUnsupported')} <a href="/#downloads" target="_blank" rel="noopener noreferrer">{t('client.getAndroid')}</a></p>}

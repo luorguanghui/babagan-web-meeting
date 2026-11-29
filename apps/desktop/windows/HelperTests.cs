@@ -4,21 +4,91 @@ using System.Threading;
 
 namespace Babagan {
   internal static class HelperTests {
+    const string SessionId = "aa1932e1-d350-401d-a078-821e9a7c2876";
+    const int Port = 12345;
+    const string PipeFixture = @"
+import('node:readline').then(({ createInterface }) => {
+  const input = createInterface({ input: process.stdin, crlfDelay: Infinity });
+  const sessionId = '__SESSION_ID__';
+  const origin = process.argv[process.argv.indexOf('--origin') + 1];
+  let next = 'capture-grant';
+  const send = message => process.stdout.write(JSON.stringify({ v: 1, ...message }) + '\n');
+  const fail = () => { process.exitCode = 1; input.close(); process.stdin.destroy(); };
+  input.on('line', line => {
+    const command = JSON.parse(line);
+    if (command.v !== 1 || command.type !== next) return fail();
+    if (command.type === 'stop') {
+      if (Object.keys(command).length !== 2) return fail();
+      next = 'eof';
+      return;
+    }
+    if (Object.keys(command).length !== 3 || command.sessionId !== sessionId) return fail();
+    if (command.type === 'capture-grant') {
+      send({ type: 'capture-grant', sessionId: sessionId.toUpperCase(), port: 12346, token: 'B'.repeat(43) });
+      send({ type: 'capture-grant', sessionId, port: 12345, token: 'A'.repeat(43) });
+      send({ type: 'activity', sessionId, captureActive: true });
+      next = 'capture-revoke';
+    } else {
+      send({ type: 'activity', sessionId, captureActive: false });
+      next = 'stop';
+    }
+  });
+  input.on('close', () => { if (next !== 'eof') process.exitCode = 1; });
+  send({ type: 'ready', launchUrl: origin + '/', port: 12345 });
+});";
+
+    static void Check(bool condition, string message) {
+      if (!condition) throw new Exception(message);
+    }
+
     static int Main(string[] args) {
-      var root = Path.GetFullPath(args[0]); Directory.CreateDirectory(root);
-      var entry = Package.Child(root, "apps/native-capture/dist/desktop-host.js"); Directory.CreateDirectory(Path.GetDirectoryName(entry));
-      File.WriteAllText(entry, "process.stdout.write(JSON.stringify({v:1,type:'ready',launchUrl:'https://meet.babagan.cloud/#nativeCapture=fixture',port:12345})+'\\n'+JSON.stringify({v:1,type:'activity',captureActive:true})+'\\n');");
+      var root = Path.GetFullPath(args[0]);
+      Directory.CreateDirectory(root);
+      var entry = Package.Child(root, "apps/native-capture/dist/desktop-host.js");
+      Directory.CreateDirectory(Path.GetDirectoryName(entry));
       RuntimeDependencies.Save(root, new RuntimePaths { node = args[1], ffmpeg = args[1] });
+
+      File.WriteAllText(entry, PipeFixture.Replace("__SESSION_ID__", SessionId));
+      CheckPipeRoundTrip(root);
+      File.WriteAllText(entry, "process.stdout.write(JSON.stringify({v:1,type:'ready',launchUrl:'" + Package.Origin + "/',port:12345})+'\\n'+"
+        + "JSON.stringify({v:1,type:'activity',sessionId:'" + SessionId + "',captureActive:true})+'\\n');");
+      CheckExitRaces(root);
+      Console.WriteLine("Desktop helper IPC and 12 real-process exit races passed.");
+      return 0;
+    }
+
+    static void CheckPipeRoundTrip(string root) {
+      using (var started = new ManualResetEvent(false)) using (var stopped = new ManualResetEvent(false)) using (var helper = new DesktopHelper()) {
+        helper.ActivityChanged += (id, active) => {
+          if (id != SessionId) return;
+          if (active) started.Set();
+          else stopped.Set();
+        };
+        Check(helper.Start(root).GetAwaiter().GetResult() == Package.Origin + "/", "Helper ready must use the fragmentless meeting URL.");
+        var grant = helper.GrantCapture(SessionId).GetAwaiter().GetResult();
+        Check(grant != null && grant.Port == Port && grant.Token == new string('A', 43), "The helper did not return the matching grant.");
+        Check(started.WaitOne(3000) && helper.CaptureActive, "The helper did not report the active capture session.");
+        helper.RevokeCapture(SessionId);
+        Check(stopped.WaitOne(3000) && !helper.CaptureActive, "The helper did not report the revoked capture session.");
+        Check(helper.Stop(), "The helper did not exit after stop and parent EOF.");
+      }
+    }
+
+    static void CheckExitRaces(string root) {
       for (int i = 0; i < 12; i++) {
-        using (var helper = new DesktopHelper()) using (var ended = new ManualResetEvent(false)) {
+        using (var ended = new ManualResetEvent(false)) using (var helper = new DesktopHelper()) {
           helper.Failed += () => ended.Set();
-          try { helper.Start(root).GetAwaiter().GetResult(); } catch (IOException) { /* Exit can win readiness. */ }
-          if (!ended.WaitOne(3000)) throw new Exception("Owned helper did not exit");
+          try {
+            Check(helper.Start(root).GetAwaiter().GetResult() == Package.Origin + "/", "The exit fixture returned an invalid meeting URL.");
+          } catch (IOException error) {
+            // Only the process-exited callback is allowed to win readiness.
+            if (error.Message != "本机采集组件提前退出。") throw;
+          }
+          Check(ended.WaitOne(3000), "The owned helper did not exit.");
           Thread.Sleep(60);
-          if (helper.CaptureActive) throw new Exception("Late activity revived a dead helper");
+          Check(!helper.CaptureActive, "Late activity revived a dead helper.");
         }
       }
-      Console.WriteLine("PASS: 12 real-process exit/stdout races leave capture inactive"); return 0;
     }
   }
 }

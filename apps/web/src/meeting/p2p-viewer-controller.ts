@@ -39,6 +39,7 @@ export interface P2pViewerSignaling {
 
 export interface P2pViewerControllerDependencies {
   attachRemoteControl?: (channel: RTCDataChannel, pc: RTCPeerConnection, getStream: () => MediaStream | undefined) => () => void;
+  isRemoteControlEngaged?: (peer: RTCPeerConnection) => boolean;
   onProjectMediaError?: (message: string) => void;
   /** PC factory; defaults to `window.RTCPeerConnection` with the given ICE servers and policy. */
   createPeerConnection?: (iceServers: RTCIceServer[], iceTransportPolicy?: RTCIceTransportPolicy) => RTCPeerConnection;
@@ -113,6 +114,7 @@ interface ViewerPcSession {
 export class P2pViewerController {
   private readonly onProjectMediaError?: (message: string) => void;
   private readonly attachRemoteControl?: P2pViewerControllerDependencies['attachRemoteControl'];
+  private readonly isRemoteControlEngaged?: P2pViewerControllerDependencies['isRemoteControlEngaged'];
   private readonly createPeerConnection: (iceServers: RTCIceServer[]) => RTCPeerConnection;
   private iceTransportPolicy: RTCIceTransportPolicy;
   private readonly relayPolicyReason: ScreenIcePolicyReason;
@@ -150,6 +152,7 @@ export class P2pViewerController {
     this.onFallback = dependencies.onFallback;
     this.onProjectMediaError = dependencies.onProjectMediaError;
     this.attachRemoteControl = dependencies.attachRemoteControl;
+    this.isRemoteControlEngaged = dependencies.isRemoteControlEngaged;
     this.onFallbackRequested = dependencies.onFallbackRequested;
     this.healthSampleIntervalMs = dependencies.healthSampleIntervalMs ?? 1_000;
     this.now = dependencies.now ?? Date.now;
@@ -563,7 +566,10 @@ export class P2pViewerController {
     session.lastPacketsLost = health.packetsLost;
     session.lastFreezeCount = health.freezeCount;
 
-    if (previousReceived === undefined || previousLost === undefined || previousFreezes === undefined) {
+    // A soft quality retry replaces the peer and ends its remote-control grant.
+    // Keep sampling decode progress so actual media loss can still recover.
+    if (this.isRemoteControlEngaged?.(session.pc)
+      || previousReceived === undefined || previousLost === undefined || previousFreezes === undefined) {
       session.poorQualitySamples = 0;
       return false;
     }
@@ -711,6 +717,10 @@ export class P2pViewerController {
 
   private requestPeerRecovery(session: ViewerPcSession): void {
     if (!this.ownsSession(session) || session.recoveryTimer !== undefined) return;
+    if (session.recoveryReason === 'media-quality' && this.isRemoteControlEngaged?.(session.pc)) {
+      session.recoveringPeer = false;
+      return;
+    }
     // Allow the sharer's full negotiation window before repeating a request.
     // Keep retrying if signaling/credential refresh was unavailable during the
     // outage; a new offer, decoded media, explicit SFU or close cancels this.
