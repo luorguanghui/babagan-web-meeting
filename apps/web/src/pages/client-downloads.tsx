@@ -52,6 +52,12 @@ export function readClientCatalog(value: unknown): Catalog {
   return { windows: readRelease(releases.windows, 'windows'), android: readRelease(releases.android, 'android') };
 }
 
+async function loadClientCatalog(path: string, signal: AbortSignal): Promise<Catalog> {
+  const response = await fetch(path, { cache: 'no-store', signal });
+  if (!response.ok) throw new Error('Client catalog unavailable');
+  return readClientCatalog(await response.json());
+}
+
 export function ClientDownloads() {
   const { locale } = useI18n();
   const copy = homeCopy[locale];
@@ -62,12 +68,16 @@ export function ClientDownloads() {
   const platforms: readonly Platform[] = androidFirst ? ['android', 'windows'] : ['windows', 'android'];
   useEffect(() => {
     const controller = new AbortController();
-    void fetch('/downloads/clients/catalog.json', { cache: 'no-store', signal: controller.signal })
-      .then(async response => {
-        if (!response.ok) throw new Error('Client catalog unavailable');
-        const result = readClientCatalog(await response.json());
-        if (!controller.signal.aborted) setCatalog(result);
-      }).catch(() => { if (!controller.signal.aborted) setFailed(true); });
+    void Promise.allSettled([
+      loadClientCatalog('/downloads/clients/catalog.json', controller.signal),
+      loadClientCatalog('/downloads/clients/windows-current/catalog.json', controller.signal)
+    ]).then(([legacy, current]) => {
+      if (controller.signal.aborted) return;
+      if (legacy.status === 'rejected' && current.status === 'rejected') { setFailed(true); return; }
+      const legacyCatalog = legacy.status === 'fulfilled' ? legacy.value : undefined;
+      const windows = current.status === 'fulfilled' ? current.value.windows : undefined;
+      setCatalog({ android: legacyCatalog?.android, windows: windows ?? legacyCatalog?.windows });
+    });
     return () => controller.abort();
   }, [attempt]);
 

@@ -10,7 +10,7 @@ $source = Join-Path $projectRoot 'apps/desktop/windows'
 $native = Join-Path $projectRoot 'apps/native-capture/windows'
 $compiler = Join-Path $env:WINDIR 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
 if (-not (Test-Path -LiteralPath $compiler)) { throw '.NET Framework compiler is required.' }
-$key = Join-Path $PSScriptRoot 'client-update-public-key.json'
+$key = Join-Path $PSScriptRoot 'windows-update-public-key.json'
 if (-not (Test-Path -LiteralPath $key)) { throw 'The pinned public update key is required.' }
 $keyInfo = Get-Content -LiteralPath $key -Raw | ConvertFrom-Json
 if ($keyInfo.schema -ne 1 -or $keyInfo.algorithm -ne 'RS256' -or -not $keyInfo.modulusBase64 -or -not $keyInfo.exponentBase64) { throw 'Invalid update public key.' }
@@ -82,5 +82,6 @@ $installer = Join-Path $buildRoot "BabaganClientSetup-$version.exe"
 & $compiler @options "/out:$installer" "/resource:$zip,client.zip" "/resource:$(Join-Path $source 'runtime-artifacts.json'),webview-runtime.json" @common (Join-Path $source 'Installer.cs')
 if ($LASTEXITCODE -ne 0) { throw 'Desktop installer build failed.' }
 $manifest = @{ schema = 1; product = 'babagan-client'; platform = 'windows'; channel = 'stable'; version = $version; sequence = $Sequence; source = (& git -C $projectRoot rev-parse HEAD).Trim(); dirty = [bool](& git -C $projectRoot status --porcelain); payload = $payload; zip = @{ file = 'client.zip'; sha256 = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant(); bytes = (Get-Item -LiteralPath $zip).Length }; installer = @{ file = [IO.Path]::GetFileName($installer); sha256 = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLowerInvariant(); bytes = (Get-Item -LiteralPath $installer).Length }; webViewSdk = $sdkVersion }
+$manifest.updateKeyId = $keyInfo.keyId
 $manifest | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $buildRoot 'release.json') -Encoding utf8
 Write-Output "Desktop client built: $installer"

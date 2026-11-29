@@ -15,7 +15,7 @@ namespace Babagan {
       return !String.IsNullOrWhiteSpace(value) && System.Version.TryParse(value.Split(' ')[0], out version) && version.Major >= MinimumWebViewMajor;
     }
     internal const string Origin = "https://meet.babagan.cloud";
-    internal const string FeedUrl = Origin + "/downloads/clients/windows/stable.json";
+    internal const string FeedUrl = Origin + "/downloads/clients/windows-current/stable.json";
     internal const string NodeUrl = Origin + "/downloads/runtime/node-v24.15.0-win-x64.zip";
     internal const string NodeHash = "cc5149eabd53779ce1e7bdc5401643622d0c7e6800ade18928a767e940bb0e62";
     internal const string FfmpegUrl = Origin + "/downloads/runtime/ffmpeg-9.0.2-essentials_build.zip";

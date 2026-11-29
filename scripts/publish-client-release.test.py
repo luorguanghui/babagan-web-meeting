@@ -20,6 +20,9 @@ OPENSSL = os.environ.get("OPENSSL") or shutil.which("openssl")
 if not OPENSSL and Path("C:/Program Files/Git/usr/bin/openssl.exe").is_file():
     OPENSSL = "C:/Program Files/Git/usr/bin/openssl.exe"
 
+WINDOWS_METADATA = ("windows-current/release-manifest.json", "windows-current/release-proof.json",
+                    "windows-current/stable.json", "windows-current/catalog.json")
+
 
 @unittest.skipUnless(OPENSSL, "OpenSSL required for real RSA signature tests")
 class PublisherTests(unittest.TestCase):
@@ -45,18 +48,23 @@ class PublisherTests(unittest.TestCase):
         self.root = Path(self.temporary.name)
         self.downloads = self.root / "downloads"
         self.state = self.root / ".downloads-client-publisher"
+        self.windows_state = self.root / ".downloads-windows-client-publisher"
 
     def sign(self, value):
         payload = publisher.encoded(value)[:-1]
         signature = subprocess.run([OPENSSL, "dgst", "-sha256", "-sign", str(self.private)], input=payload, check=True, capture_output=True).stdout
         return {"schema": 1, "keyId": self.key["keyId"], "payloadBase64": base64.b64encode(payload).decode(), "signatureBase64": base64.b64encode(signature).decode()}
 
-    def stage(self, sequence=1, version="1.0.0", content=b"first", name=None, mutate_manifest=None, mutate_feed=None):
+    def stage(self, sequence=1, version="1.0.0", content=b"first", name=None, mutate_manifest=None, mutate_feed=None,
+              windows_only=False):
         source = self.root / (name or f"stage-{sequence}")
         source.mkdir()
+        metadata_dir = source / "windows-current" if windows_only else source
+        metadata_dir.mkdir(exist_ok=True)
+        platforms = ("windows",) if windows_only else ("windows", "android")
         manifest = {"schema": 1, "product": "babagan-client-release", "sequence": sequence, "source": "a" * 40, "releases": {}}
         catalog, envelopes = {"schema": 1, "releases": {}}, {}
-        for platform in ("windows", "android"):
+        for platform in platforms:
             filenames = ["client.zip", f"BabaganClientSetup-{version}.exe"] if platform == "windows" else ["Babagan.apk"]
             artifacts = []
             for filename in filenames:
@@ -73,17 +81,18 @@ class PublisherTests(unittest.TestCase):
             if mutate_feed:
                 mutate_feed(feed)
             envelope = self.sign(feed)
-            (source / platform / "stable.json").write_bytes(publisher.encoded(envelope))
+            feed_dir = metadata_dir if windows_only else source / platform
+            (feed_dir / "stable.json").write_bytes(publisher.encoded(envelope))
             envelopes[platform] = envelope
             catalog["releases"][platform] = {"available": True, "version": version, "url": "/downloads/clients/" + artifacts[-1]["path"],
                                             "sha256": artifacts[-1]["sha256"], "bytes": artifacts[-1]["bytes"]}
         if mutate_manifest:
             mutate_manifest(manifest)
-        (source / "release-manifest.json").write_bytes(publisher.encoded(self.sign(manifest)))
-        (source / "catalog.json").write_bytes(publisher.encoded(catalog))
-        proof = {"source": "a" * 40, "keyId": self.key["keyId"], "sequence": sequence, "versions": {"windows": version, "android": version},
+        (metadata_dir / "release-manifest.json").write_bytes(publisher.encoded(self.sign(manifest)))
+        (metadata_dir / "catalog.json").write_bytes(publisher.encoded(catalog))
+        proof = {"source": "a" * 40, "keyId": self.key["keyId"], "sequence": sequence, "versions": {p: version for p in platforms},
                  "signedFeedSha256": {p: publisher.sha(publisher.encoded(e)[:-1]) for p, e in envelopes.items()}}
-        (source / "release-proof.json").write_bytes(publisher.encoded(proof))
+        (metadata_dir / "release-proof.json").write_bytes(publisher.encoded(proof))
         return source
 
     def publish(self, source, **kwargs):
@@ -91,6 +100,56 @@ class PublisherTests(unittest.TestCase):
 
     def metadata(self):
         return {p: (self.downloads / "clients" / p).read_bytes() for p in publisher.METADATA}
+
+    def test_windows_only_publish_uses_its_own_metadata_and_state(self):
+        self.publish(self.stage(10))
+        legacy = self.metadata()
+        windows = self.stage(1, "2.0.0", windows_only=True)
+        with publisher.publication_lock(self.state):
+            result = self.publish(windows, windows_only=True)
+
+        self.assertEqual(result, {"published": True, "sequence": 1, "versions": {"windows": "2.0.0"}})
+        clients = self.downloads / "clients"
+        for path in (*WINDOWS_METADATA, "windows/2.0.0/client.zip", "windows/2.0.0/BabaganClientSetup-2.0.0.exe"):
+            self.assertEqual((clients / path).read_bytes(), (windows / path).read_bytes())
+        self.assertEqual(self.metadata(), legacy)
+        self.assertFalse((clients / "android/2.0.0").exists())
+        self.assertEqual(len(list((self.windows_state / "history").glob("*.json"))), 1)
+        self.assertEqual(len(list((self.state / "history").glob("*.json"))), 1)
+
+    def test_windows_only_rejects_tampered_feed_signature(self):
+        windows = self.stage(windows_only=True)
+        path = windows / "windows-current/stable.json"
+        envelope = publisher.parse_json(path.read_bytes())
+        payload = publisher.parse_json(base64.b64decode(envelope["payloadBase64"]))
+        payload["sequence"] = 20
+        envelope["payloadBase64"] = base64.b64encode(publisher.encoded(payload)).decode()
+        path.write_bytes(publisher.encoded(envelope))
+        with self.assertRaisesRegex(publisher.ReleaseError, "signature mismatch"):
+            self.publish(windows, windows_only=True)
+        self.assertFalse(self.downloads.exists())
+
+    def test_windows_only_rejects_sequence_or_version_rollback(self):
+        self.publish(self.stage(5, "2.0.0", windows_only=True), windows_only=True)
+        feed = self.downloads / "clients/windows-current/stable.json"
+        current = feed.read_bytes()
+        for sequence, version in ((4, "3.0.0"), (6, "1.0.0")):
+            with self.subTest(sequence=sequence, version=version):
+                windows = self.stage(sequence, version, windows_only=True)
+                with self.assertRaisesRegex(publisher.ReleaseError, "rollback refused"):
+                    self.publish(windows, windows_only=True)
+                self.assertEqual(feed.read_bytes(), current)
+
+    def test_windows_only_cli_uses_windows_public_key_by_default(self):
+        source = self.stage(windows_only=True)
+        script = self.root / "publish-client-release.py"
+        shutil.copyfile(publisher.__file__, script)
+        shutil.copyfile(self.key_path, self.root / "windows-update-public-key.json")
+        result = subprocess.run([sys.executable, "-B", str(script), str(source), "--windows-only", "--dry-run",
+                                 "--downloads-root", str(self.downloads), "--openssl", OPENSSL], capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
+        self.assertEqual(publisher.parse_json(result.stdout), {"dryRun": True, "sequence": 1, "artifacts": 2})
+        self.assertFalse(self.downloads.exists())
 
     def test_publish_idempotent_preserves_legacy_and_runtime(self):
         self.downloads.mkdir()
@@ -223,24 +282,30 @@ class PublisherTests(unittest.TestCase):
         self.assertFalse((clients / "release-manifest.json").exists())
         self.assertFalse((self.state / "pending.json").exists())
 
-    def test_process_interruption_leaves_recoverable_journal(self):
-        self.publish(self.stage())
-        before = self.metadata()
-        source = self.stage(2, "2.0.0")
+    def interrupt_publication(self, source, feed_path, windows_only=False):
         code = """
 import importlib.util, os, pathlib, sys
 spec = importlib.util.spec_from_file_location('publisher', sys.argv[1])
 p = importlib.util.module_from_spec(spec); spec.loader.exec_module(p)
 original = p.atomic_write
+feed_path = pathlib.Path(sys.argv[3]) / 'clients' / sys.argv[6]
 def crash(path, data, mode=0o644):
     original(path, data, mode)
-    if str(path).replace('\\\\', '/').endswith('/clients/windows/stable.json'):
+    if path == feed_path:
         os._exit(73)
 p.atomic_write = crash
-p.publish(pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3]), pathlib.Path(sys.argv[4]), sys.argv[5])
+p.publish(pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3]), pathlib.Path(sys.argv[4]), sys.argv[5],
+          windows_only=sys.argv[7] == 'True')
 """
-        result = subprocess.run([sys.executable, "-c", code, str(Path(publisher.__file__)), str(source), str(self.downloads), str(self.key_path), OPENSSL], capture_output=True)
+        result = subprocess.run([sys.executable, "-B", "-c", code, str(publisher.__file__), str(source), str(self.downloads),
+                                 str(self.key_path), OPENSSL, feed_path, str(windows_only)], capture_output=True)
         self.assertEqual(result.returncode, 73, result.stderr.decode(errors="replace"))
+
+    def test_process_interruption_leaves_recoverable_journal(self):
+        self.publish(self.stage())
+        before = self.metadata()
+        source = self.stage(2, "2.0.0")
+        self.interrupt_publication(source, "windows/stable.json")
         self.assertTrue((self.state / "pending.json").exists())
         self.assertNotEqual(self.metadata(), before)
         with self.assertRaisesRegex(publisher.ReleaseError, "Interrupted publication"):
@@ -248,6 +313,27 @@ p.publish(pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3]), pathlib.Path(sys
         self.assertTrue(self.publish(None, recover_only=True)["recovered"])
         self.assertEqual(self.metadata(), before)
         self.assertTrue(self.publish(source)["published"])
+
+    def test_windows_only_recovers_interrupted_metadata_publication(self):
+        self.publish(self.stage())
+        legacy = self.metadata()
+        first = self.stage(2, "2.0.0", windows_only=True)
+        self.publish(first, windows_only=True)
+        second = self.stage(3, "3.0.0", windows_only=True)
+        self.interrupt_publication(second, "windows-current/stable.json", windows_only=True)
+        clients = self.downloads / "clients"
+        for path in WINDOWS_METADATA[:-1]:
+            self.assertEqual((clients / path).read_bytes(), (second / path).read_bytes())
+        self.assertEqual((clients / "windows-current/catalog.json").read_bytes(),
+                         (first / "windows-current/catalog.json").read_bytes())
+        with self.assertRaisesRegex(publisher.ReleaseError, "--recover-only --windows-only"):
+            self.publish(second, dry_run=True, windows_only=True)
+        self.assertFalse(self.publish(None, recover_only=True)["recovered"])
+        self.assertTrue(self.publish(None, recover_only=True, windows_only=True)["recovered"])
+        for path in WINDOWS_METADATA:
+            self.assertEqual((clients / path).read_bytes(), (first / path).read_bytes())
+        self.assertEqual(self.metadata(), legacy)
+        self.assertTrue(self.publish(second, windows_only=True)["published"])
 
     def test_source_change_during_copy_never_switches_feeds(self):
         source = self.stage()

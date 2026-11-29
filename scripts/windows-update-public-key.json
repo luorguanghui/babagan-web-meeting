@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "keyId": "babagan-ef6f227fa1e57bfc",
+  "algorithm": "RS256",
+  "spkiBase64": "MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEA9nXCa3N9oWGINaQha6WuNjEKZbZtcy4iZsSCcatuIUyp8sGIvJhfFWnHmS7ID6Ubg9xfj8+P5wUutQfg40NhHyu3Ze94lNSGWUyZJCZ+2awvMhiiE0qLT+IYBq2j/UVF4KJ+IFAFgqHtwRfkasHA602wR+mIcrPQqDFWjKv38imCsnw3adGbsrKSU8I2kDUAiinSAyBUUtA2NP1RYpfj/J+oGsBFgfB6ra/qNQQV32V+nCLonUnyhNloNhpP+eARbas+B1wRxDPoHd9IMUszZKhFkGSwck7mCOxSJYro3N/frmLZn7T9htb4aVfFjjrhmFaqNi6l/CvqxruCdq8baxeIayQIWHB57H1zfBiths7xSyyzuTK3lN5/0nwjkEZPlf/qaX0SgiT5l0S+rJ+F2VkZwOULSCqNs6jOiYuLEClOvsL2XvmEMS4j4RbKPQdv5aVDNiysDE/OCjfa3h8U/DpUWaSjafmWh5bNVc2c7xYOnosgw/KoEJ/BQc1LSvyvAgMBAAE=",
+  "modulusBase64": "9nXCa3N9oWGINaQha6WuNjEKZbZtcy4iZsSCcatuIUyp8sGIvJhfFWnHmS7ID6Ubg9xfj8+P5wUutQfg40NhHyu3Ze94lNSGWUyZJCZ+2awvMhiiE0qLT+IYBq2j/UVF4KJ+IFAFgqHtwRfkasHA602wR+mIcrPQqDFWjKv38imCsnw3adGbsrKSU8I2kDUAiinSAyBUUtA2NP1RYpfj/J+oGsBFgfB6ra/qNQQV32V+nCLonUnyhNloNhpP+eARbas+B1wRxDPoHd9IMUszZKhFkGSwck7mCOxSJYro3N/frmLZn7T9htb4aVfFjjrhmFaqNi6l/CvqxruCdq8baxeIayQIWHB57H1zfBiths7xSyyzuTK3lN5/0nwjkEZPlf/qaX0SgiT5l0S+rJ+F2VkZwOULSCqNs6jOiYuLEClOvsL2XvmEMS4j4RbKPQdv5aVDNiysDE/OCjfa3h8U/DpUWaSjafmWh5bNVc2c7xYOnosgw/KoEJ/BQc1LSvyv",
+  "exponentBase64": "AQAB"
+}

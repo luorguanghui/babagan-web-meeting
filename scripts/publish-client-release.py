@@ -15,14 +15,31 @@ import stat
 import subprocess
 import sys
 import tempfile
+from typing import NamedTuple
 import uuid
 
 
 MAX_METADATA = 65536
 MAX_ARTIFACT = 400_000_000
 ORIGIN = "https://meet.babagan.cloud/downloads/clients/"
-METADATA = ("release-manifest.json", "release-proof.json", "windows/stable.json",
-            "android/stable.json", "catalog.json")
+
+
+class PublicationPaths(NamedTuple):
+    manifest: str
+    proof: str
+    feeds: dict[str, str]
+    catalog: str
+
+    @property
+    def metadata(self):
+        return (self.manifest, self.proof, *self.feeds.values(), self.catalog)
+
+
+LEGACY_PATHS = PublicationPaths("release-manifest.json", "release-proof.json",
+                                {"windows": "windows/stable.json", "android": "android/stable.json"}, "catalog.json")
+WINDOWS_PATHS = PublicationPaths("windows-current/release-manifest.json", "windows-current/release-proof.json",
+                                 {"windows": "windows-current/stable.json"}, "windows-current/catalog.json")
+METADATA = LEGACY_PATHS.metadata
 
 
 class ReleaseError(Exception):
@@ -202,16 +219,16 @@ def validate_feed(payload, platform):
     return payload
 
 
-def prepare(source, verifier):
-    metadata = {path: read_metadata(child(source, path)) for path in METADATA}
-    manifest = verifier.verify(metadata["release-manifest.json"])
+def prepare(source, verifier, paths=LEGACY_PATHS):
+    metadata = {path: read_metadata(child(source, path)) for path in paths.metadata}
+    manifest = verifier.verify(metadata[paths.manifest])
     fields(manifest, "schema product sequence source releases", "release manifest")
     require(type(manifest["schema"]) is int and manifest["schema"] == 1 and manifest["product"] == "babagan-client-release"
             and integer(manifest["sequence"]) and type(manifest["source"]) is str
             and re.fullmatch(r"(?:[a-f0-9]{40}|[a-f0-9]{64})", manifest["source"]) is not None, "Invalid release manifest identity")
-    fields(manifest["releases"], "windows android", "manifest platforms")
+    fields(manifest["releases"], " ".join(paths.feeds), "manifest platforms")
     artifacts, feeds, catalog = [], {}, {"schema": 1, "releases": {}}
-    for platform in ("windows", "android"):
+    for platform, feed_path in paths.feeds.items():
         item = manifest["releases"][platform]
         fields(item, "version artifacts", "platform manifest")
         version(item["version"])
@@ -226,7 +243,7 @@ def prepare(source, verifier):
             found[artifact["path"]] = artifact
             verify_file(child(source, artifact["path"]), artifact)
             artifacts.append(artifact)
-        feed = validate_feed(verifier.verify(metadata[platform + "/stable.json"]), platform)
+        feed = validate_feed(verifier.verify(metadata[feed_path]), platform)
         require(feed["sequence"] == manifest["sequence"] and feed["version"] == item["version"], "Feed/manifest release mismatch")
         update_path = f"{platform}/{item['version']}/{filenames[0]}"
         require(feed["artifact"] == {"url": ORIGIN + update_path, "sha256": found[update_path]["sha256"], "bytes": found[update_path]["bytes"]}, "Feed/manifest artifact mismatch")
@@ -234,11 +251,11 @@ def prepare(source, verifier):
         catalog["releases"][platform] = {"available": True, "version": item["version"], "url": "/downloads/clients/" + installer_path,
                                         "sha256": found[installer_path]["sha256"], "bytes": found[installer_path]["bytes"]}
         feeds[platform] = feed
-    require(same_json(parse_json(metadata["catalog.json"]), catalog), "Catalog differs from signed installer metadata")
+    require(same_json(parse_json(metadata[paths.catalog]), catalog), "Catalog differs from signed installer metadata")
     proof = {"source": manifest["source"], "keyId": verifier.key_id, "sequence": manifest["sequence"],
              "versions": {p: feeds[p]["version"] for p in feeds},
-             "signedFeedSha256": {p: sha(encoded(parse_json(metadata[p + "/stable.json"]))[:-1]) for p in feeds}}
-    require(same_json(parse_json(metadata["release-proof.json"]), proof), "Release proof mismatch")
+             "signedFeedSha256": {p: sha(encoded(parse_json(metadata[path]))[:-1]) for p, path in paths.feeds.items()}}
+    require(same_json(parse_json(metadata[paths.proof]), proof), "Release proof mismatch")
     return {"metadata": metadata, "manifest": manifest, "artifacts": artifacts, "feeds": feeds}
 
 
@@ -322,14 +339,14 @@ def archive_journal(state, suffix):
     fsync_directory(state)
 
 
-def recover(clients, state):
+def recover(clients, state, metadata_paths=METADATA):
     pending = child(state, "pending.json")
     if not pending.exists():
         return False
     journal = parse_json(read_metadata(pending, MAX_METADATA * 10))
     fields(journal, "schema status previous", "publication journal")
     require(type(journal["schema"]) is int and journal["schema"] == 1 and journal["status"] in ("pending", "committed"), "Invalid publication journal")
-    fields(journal["previous"], " ".join(METADATA), "journal paths")
+    fields(journal["previous"], " ".join(metadata_paths), "journal paths")
     # Validate every stored path and backup before the first recovery write.
     backups = {path: None if data is None else b"" if data == "" else b64(data, MAX_METADATA * 2)
                for path, data in journal["previous"].items()}
@@ -339,7 +356,7 @@ def recover(clients, state):
     if journal["status"] == "committed":
         archive_journal(state, "committed")
         return False
-    for path in reversed(METADATA):
+    for path in reversed(metadata_paths):
         target, data = child(clients, path), backups[path]
         if data is None:
             if target.exists():
@@ -352,24 +369,25 @@ def recover(clients, state):
     return True
 
 
-def check_destination(clients, release, verifier):
+def check_destination(clients, release, verifier, paths=LEGACY_PATHS):
     for artifact in release["artifacts"]:
         target = child(clients, artifact["path"])
         if target.exists():
             verify_file(target, artifact)
-    for path in METADATA:
+    for path in paths.metadata:
         target = child(clients, path)
         if target.exists():
             read_metadata(target)
     for platform, feed in release["feeds"].items():
-        current = child(clients, platform + "/stable.json")
+        feed_path = paths.feeds[platform]
+        current = child(clients, feed_path)
         if current.exists():
             old_bytes = read_metadata(current)
             old = validate_feed(verifier.verify(old_bytes), platform)
             require(feed["sequence"] >= old["sequence"] and version(feed["version"]) >= version(old["version"]), "Release rollback refused")
             if feed["sequence"] == old["sequence"]:
-                require(old_bytes == release["metadata"][platform + "/stable.json"], "Sequence reuse with changed feed refused")
-    current_manifest = child(clients, "release-manifest.json")
+                require(old_bytes == release["metadata"][feed_path], "Sequence reuse with changed feed refused")
+    current_manifest = child(clients, paths.manifest)
     if current_manifest.exists():
         old = verifier.verify(read_metadata(current_manifest))
         require(integer(old.get("sequence")) and release["manifest"]["sequence"] >= old["sequence"], "Manifest sequence rollback refused")
@@ -407,15 +425,17 @@ def copy_immutable(source, target, metadata):
             checked_path(temporary).unlink()
 
 
-def publish(source, downloads_root, key_path, openssl="openssl", dry_run=False, recover_only=False):
+def publish(source, downloads_root, key_path, openssl="openssl", dry_run=False, recover_only=False, windows_only=False):
+    paths = WINDOWS_PATHS if windows_only else LEGACY_PATHS
+    publisher_name = "windows-client-publisher" if windows_only else "client-publisher"
     downloads = checked_path(downloads_root)
     clients = child(downloads, "clients")
-    state = checked_path(downloads.parent / ("." + downloads.name + "-client-publisher"))
+    state = checked_path(downloads.parent / ("." + downloads.name + "-" + publisher_name))
     require(downloads != downloads.parent, "Downloads root cannot be a filesystem root")
     if recover_only:
         require(not dry_run, "--recover-only and --dry-run cannot be combined")
         with publication_lock(state):
-            recovered = recover(clients, state)
+            recovered = recover(clients, state, paths.metadata)
         return {"recovered": recovered}
     require(source is not None, "Prepared client directory is required")
     source = checked_path(source)
@@ -424,29 +444,30 @@ def publish(source, downloads_root, key_path, openssl="openssl", dry_run=False, 
     require(source != state and source not in state.parents and state not in source.parents,
             "Staging and publisher state must not overlap")
     verifier = Verifier(key_path, openssl)
-    release = prepare(source, verifier)
+    release = prepare(source, verifier, paths)
     if dry_run:
-        require(not child(state, "pending.json").exists(), "Interrupted publication exists; run --recover-only first")
-        check_destination(clients, release, verifier)
+        recovery_flags = "--recover-only --windows-only" if windows_only else "--recover-only"
+        require(not child(state, "pending.json").exists(), f"Interrupted publication exists; run {recovery_flags} first")
+        check_destination(clients, release, verifier, paths)
         return {"dryRun": True, "sequence": release["manifest"]["sequence"], "artifacts": len(release["artifacts"])}
     with publication_lock(state):
-        recover(clients, state)
-        check_destination(clients, release, verifier)
+        recover(clients, state, paths.metadata)
+        check_destination(clients, release, verifier, paths)
         for artifact in release["artifacts"]:
             copy_immutable(child(source, artifact["path"]), child(clients, artifact["path"]), artifact)
         previous = {}
-        for path in METADATA:
+        for path in paths.metadata:
             target = child(clients, path)
             previous[path] = base64.b64encode(read_metadata(target)).decode("ascii") if target.exists() else None
         journal = {"schema": 1, "status": "pending", "previous": previous}
         atomic_write(child(state, "pending.json"), encoded(journal), 0o600)
         try:
-            for path in METADATA:
+            for path in paths.metadata:
                 atomic_write(child(clients, path), release["metadata"][path])
             journal["status"] = "committed"
             atomic_write(child(state, "pending.json"), encoded(journal), 0o600)
         except BaseException:
-            recover(clients, state)
+            recover(clients, state, paths.metadata)
             raise
         archive_journal(state, "committed")
     return {"published": True, "sequence": release["manifest"]["sequence"],
@@ -457,13 +478,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("prepared_clients", nargs="?", type=Path)
     parser.add_argument("--downloads-root", type=Path, default=Path("/opt/babagan-web-meeting/var/downloads"))
-    parser.add_argument("--public-key", type=Path, default=Path(__file__).with_name("client-update-public-key.json"))
+    parser.add_argument("--public-key", type=Path)
     parser.add_argument("--openssl", default="openssl")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--recover-only", action="store_true")
+    parser.add_argument("--windows-only", action="store_true", help="publish or recover the Windows-current release")
     args = parser.parse_args()
+    key_name = "windows-update-public-key.json" if args.windows_only else "client-update-public-key.json"
+    key_path = args.public_key if args.public_key is not None else Path(__file__).with_name(key_name)
     try:
-        result = publish(args.prepared_clients, args.downloads_root, args.public_key, args.openssl, args.dry_run, args.recover_only)
+        result = publish(args.prepared_clients, args.downloads_root, key_path, args.openssl, args.dry_run, args.recover_only,
+                         windows_only=args.windows_only)
     except (ReleaseError, OSError, subprocess.SubprocessError) as error:
         print("Client publication failed: " + str(error), file=sys.stderr)
         return 1
