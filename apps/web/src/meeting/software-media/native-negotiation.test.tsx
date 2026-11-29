@@ -44,6 +44,7 @@ it.each(['av1', 'h265'] as const)('refuses to open a native %s encoder when a le
   const sender = new ProjectPeerSender({ nativeNvenc: true, nativeCodec: codec, options: { codec: 'auto', frameRate: 60, maxBitrate: 8000000 },
     pc: { createDataChannel } as unknown as RTCPeerConnection, stream: {} as MediaStream, onError });
   expect(createDataChannel).toHaveBeenCalledWith(CONTROL_LABEL, { ordered: true, protocol: codec === 'av1' ? 'av1_nvenc' : 'hevc_nvenc' });
+  expect(createDataChannel).toHaveBeenCalledWith(MEDIA_LABEL, { ordered: false, maxPacketLifeTime: 150 });
   control.onmessage({ data: JSON.stringify({ type: 'hello', version: 1, codecs: ['h264', 'vp8'], audio: true }) });
   expect(onError).toHaveBeenCalledWith(expect.stringContaining('cannot decode'));
   return sender.close();

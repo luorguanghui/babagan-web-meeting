@@ -698,6 +698,7 @@ export function MeetingRoomPage({
       if (iceConfiguration === undefined) return undefined;
       if (viewerP2pRef.current === undefined) {
         const viewerController = new P2pViewerController(signaling, iceConfiguration.iceServers, {
+          getPlaybackElement: () => screenPlaybackRef.current,
           attachRemoteControl: (channel, pc, getStream) => remoteViewer.attach(channel, pc, getStream),
           isRemoteControlEngaged: remoteViewer.isEngagedOn,
           onProjectMediaError: setProjectMediaError,

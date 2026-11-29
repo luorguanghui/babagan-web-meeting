@@ -14,6 +14,8 @@ import {
   type ViewerP2pState
 } from './p2p-viewer-controller.js';
 import { advertiseRemoteControl, hasRemoteControl, REMOTE_CONTROL_CHANNEL, REMOTE_CONTROL_CHANNEL_OPTIONS } from './remote-control-protocol.js';
+import { NATIVE_DELIVERY_FALLBACK } from './motion-delivery.js';
+import { CONTROL_LABEL } from './software-media/protocol.js';
 
 const iceServers: RTCIceServer[] = [{ urls: ['stun:stun.example.test:3478'] }];
 
@@ -162,6 +164,7 @@ function makeHarness(options: {
   now?: () => number;
   attachRemoteControl?: P2pViewerControllerDependencies['attachRemoteControl'];
   isRemoteControlEngaged?: (peer: RTCPeerConnection) => boolean;
+  getPlaybackElement?: () => HTMLVideoElement | null;
 } = {}) {
   let healthCheck: (() => Promise<void>) | undefined;
   const signaling: P2pViewerSignaling = {
@@ -171,6 +174,7 @@ function makeHarness(options: {
   const controller = new P2pViewerController(signaling, iceServers, {
     attachRemoteControl: options.attachRemoteControl,
     isRemoteControlEngaged: options.isRemoteControlEngaged,
+    getPlaybackElement: options.getPlaybackElement,
     createPeerConnection: (servers) => {
       const pc = new FakeRTCPeerConnection({ iceServers: servers });
       options.onPcCreated?.(pc);
@@ -209,6 +213,81 @@ afterEach(() => {
 });
 
 describe('p2p viewer controller', () => {
+  it.each(['playing', 'hidden', 'paused', 'other-stage-stream', 'active-remote-control'] as const)(
+    'uses displayed video-element counters for the native TURN-to-RTP request (%s)', async mode => {
+      let now = 0, blocked = false, total = 0, dropped = 0;
+      const stage = document.createElement('video'), canvas = document.createElement('canvas');
+      const track = { kind: 'video', muted: false, requestFrame() {}, stop() {} };
+      const stream = { getVideoTracks: () => [track], getTracks: () => [track] } as unknown as MediaStream;
+      const otherStream = makeStream();
+      const quality = vi.fn(() => ({ totalVideoFrames: total, droppedVideoFrames: dropped }));
+      Object.defineProperties(stage, {
+        srcObject: { get: () => blocked && mode === 'other-stage-stream' ? otherStream : stream },
+        paused: { get: () => blocked && mode === 'paused' },
+        readyState: { value: 4 },
+        getVideoPlaybackQuality: { value: quality }
+      });
+      Object.assign(canvas, { captureStream: () => stream, getContext: () => ({ drawImage() {} }) });
+      const makeElement = document.createElement.bind(document);
+      const elements = vi.spyOn(document, 'createElement').mockImplementation((name, options) =>
+        name === 'canvas' ? canvas : makeElement(name, options));
+      const visibility = vi.spyOn(document, 'hidden', 'get').mockImplementation(() => blocked && mode === 'hidden');
+      let output!: VideoDecoderInit['output'];
+      vi.stubGlobal('VideoDecoder', class {
+        static async isConfigSupported() { return { supported: true }; }
+        state = 'configured';
+        constructor(init: VideoDecoderInit) { output = init.output; }
+        configure() {} close() { this.state = 'closed'; }
+      });
+      const { controller, signaling, runHealthCheck } = makeHarness({
+        now: () => now, iceTransportPolicy: 'relay', getPlaybackElement: () => stage,
+        isRemoteControlEngaged: () => blocked && mode === 'active-remote-control'
+      });
+      try {
+        await controller.acceptOffer('sharer-1', 'offer', 'generation-1');
+        const pc = FakeRTCPeerConnection.instances[0];
+        pc.statsCandidateType = 'relay';
+        const control = { label: CONTROL_LABEL, protocol: 'av1_nvenc', readyState: 'open', close() {}, send: vi.fn(), onmessage: vi.fn() };
+        pc.ondatachannel!({ channel: control } as unknown as RTCDataChannelEvent);
+        control.onmessage({ data: JSON.stringify({ type: 'config', generation: 2, codec: 'av01.0.09M.08', width: 1920, height: 1080, audio: false }) });
+        await vi.advanceTimersByTimeAsync(0);
+        const decoded = () => output({ displayWidth: 1920, displayHeight: 1080, close() {} } as VideoFrame);
+        decoded();
+        await runHealthCheck();
+        expect(controller.getState()).toBe('turn');
+        expect(controller.getStream()).toBe(stream);
+        await runHealthCheck(); // Baseline after the stage's first decoded frame.
+        const recovery = () => control.send.mock.calls.map(([s]) => JSON.parse(s))
+          .filter(m => m.type === 'error' && m.message === NATIVE_DELIVERY_FALLBACK);
+        const sample = async () => {
+          now += 1000; total += 60; dropped += 25;
+          control.onmessage({ data: JSON.stringify({ type: 'stats', generation: 2, encodedFrames: total, rawFrames: total, encodedBytes: total * 1000,
+            queueDrops: 0, expiredDrops: 0, encodeMs: 0, filter: 1, width: 1920, height: 1080 }) });
+          for (let i = 0; i < 60; i++) decoded();
+          await runHealthCheck();
+        };
+        await sample(); await sample();
+        expect(recovery()).toHaveLength(0);
+        blocked = mode !== 'playing';
+        await sample(); expect(recovery()).toHaveLength(0);
+        await sample();
+        if (blocked) {
+          await sample(); await sample();
+          expect(recovery()).toHaveLength(0);
+          blocked = false;
+          await sample(); // Resume samples from a fresh baseline.
+          for (let i = 0; i < 3; i++) { await sample(); expect(recovery()).toHaveLength(0); }
+          await sample();
+        }
+        expect(quality).toHaveBeenCalled();
+        expect(recovery()).toHaveLength(1);
+        expect(signaling.sendRetry).not.toHaveBeenCalled();
+        expect(pc.closed).toBe(false);
+      } finally {
+        controller.close(); visibility.mockRestore(); elements.mockRestore(); vi.unstubAllGlobals();
+      }
+    }
+  );
   it('opens the negotiated input channel only for an opted-in offer', async () => {
     const unsubscribe = vi.fn();
     const attachRemoteControl = vi.fn(() => unsubscribe);

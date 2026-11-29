@@ -1,6 +1,8 @@
 export const CONTROL_LABEL = 'meeting-screen-control-v1';
 export const MEDIA_LABEL = 'meeting-screen-media-v1';
 export const HEADER_BYTES = 32;
+export const MEDIA_DEADLINE_MS = 150;
+export const MAX_QUEUED_VIDEO_FRAMES = Math.ceil(MEDIA_DEADLINE_MS * 60 / 1000);
 const MAX_MESSAGE = 12 * 1024;
 const MAX_FRAME = 2 * 1024 * 1024;
 const MAX_AUDIO_FRAME = 64 * 1024;
@@ -59,26 +61,39 @@ interface Assembly { first: MediaFragment; started: number; parts: Map<number, U
 export class FrameAssembler {
   private readonly frames = new Map<string, Assembly>();
   private readonly delivered = new Set<string>();
+  private minimumVideoId = 0;
   pendingBytes = 0;
   droppedFrames = 0;
   lostVideoFrames = 0;
+  highestLostVideoId = -1;
   constructor(private readonly generation: number) {}
   get pendingFrames(): number { return this.frames.size; }
   expire(now: number): void {
-    for (const [key, frame] of this.frames) if (now - frame.started > 150) this.remove(key, true);
+    for (const [key, frame] of this.frames) if (now - frame.started > MEDIA_DEADLINE_MS) this.remove(key, true);
   }
-  clear(): void { this.frames.clear(); this.delivered.clear(); this.pendingBytes = 0; }
+  clear(): void { this.frames.clear(); this.delivered.clear(); this.pendingBytes = 0; this.minimumVideoId = 0; }
+  discardVideoBefore(id: number): void {
+    this.minimumVideoId = Math.max(id, this.minimumVideoId);
+    for (const [key, frame] of this.frames) {
+      if (frame.first.kind === 'video' && frame.first.id < this.minimumVideoId) this.remove(key, false);
+    }
+  }
   private remove(key: string, dropped: boolean): void {
     const frame = this.frames.get(key);
     if (!frame) return;
     this.pendingBytes -= frame.first.total;
     this.frames.delete(key);
-    if (dropped) { this.droppedFrames++; if (frame.first.kind === 'video') this.lostVideoFrames++; }
+    if (dropped) {
+      this.droppedFrames++;
+      if (frame.first.kind === 'video') {
+        this.lostVideoFrames++; this.highestLostVideoId = Math.max(this.highestLostVideoId, frame.first.id);
+      }
+    }
   }
   push(buffer: ArrayBuffer, now: number): EncodedFrame | null {
     this.expire(now);
     const fragment = parseFragment(buffer);
-    if (fragment.generation !== this.generation) return null;
+    if (fragment.generation !== this.generation || (fragment.kind === 'video' && fragment.id < this.minimumVideoId)) return null;
     const key = `${fragment.kind}:${fragment.id}`;
     if (this.delivered.has(key)) return null;
     let frame = this.frames.get(key);

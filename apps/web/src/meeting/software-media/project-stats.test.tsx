@@ -16,3 +16,14 @@ it('identifies the native encoder without reporting an unmeasured encode time', 
   expect(screen.queryByText('OpenH264 2.6.0')).toBeNull();
   expect(screen.queryByText('0.00 ms')).toBeNull();
 });
+
+it('separates frames submitted by the sender from local viewer counts', () => {
+  const stats = { ...emptyStats(), sentFrames: 132, sentFps: 44.5, decodedFrames: 16 };
+  const { rerender } = render(<ProjectMediaSection stats={stats} />);
+  expect(screen.getByText('44.5')).toBeTruthy();
+  expect(screen.getByText('132')).toBeTruthy();
+  expect(screen.queryByText('16')).toBeNull();
+  rerender(<ProjectMediaSection viewer stats={stats} />);
+  expect(screen.queryByText('132')).toBeNull();
+  expect(screen.getByText('16')).toBeTruthy();
+});

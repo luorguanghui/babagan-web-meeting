@@ -40,6 +40,17 @@ it('stops queued traffic and reports failure after channel closure', async () =>
   expect(await sender.send(video)).toBe(false);
   expect(link.sent.length).toBe(0);
 });
+it('paces a seven-frame animation burst that fits the 150ms byte budget without dropping a reference', async () => {
+  const link = connection();
+  const sender = new ChannelSender(link.channel, 7, () => 12288, 8_000_000, link.clock);
+  // A delayed fetch/encoder callback releases 100ms of 60fps frames together, including a larger intra frame.
+  const sizes = [36_000, 8_000, 7_000, 8_000, 9_000, 6_000, 8_000];
+  const sent = await Promise.all(sizes.map((size, id) => sender.send({ ...video, id, keyframe: id === 0, data: new Uint8Array(size) })));
+  expect(sent).toEqual(sizes.map(() => true));
+  expect(sender.droppedFrames).toBe(0);
+  expect(link.now()).toBeLessThan(150);
+  expect((sender.sentBytes - link.sent.at(-1)!.bytes) * 8 * 1.12).toBeLessThanOrEqual(8_000_000 * link.now() / 1000 + 1);
+});
 it.each([8, 16])('sustains below-budget 60fps traffic with %ims minimum browser wakeups', async wakeupMs => {
   let now = 0;
   const sent: Array<{ at: number; bytes: number }> = [];

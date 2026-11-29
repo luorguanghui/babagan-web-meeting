@@ -5,6 +5,7 @@ import {
   P2P_RTP_STALL_TIMEOUT_MS,
   type P2pTurnProvider
 } from '@meeting/contracts';
+import { MotionDeliveryWindow } from './motion-delivery.js';
 import { ProjectPeerReceiver } from './software-media/peer-receiver.js';
 import type { ProjectStats } from './software-media/encoder.js';
 
@@ -38,6 +39,7 @@ export interface P2pViewerSignaling {
 }
 
 export interface P2pViewerControllerDependencies {
+  getPlaybackElement?: () => HTMLVideoElement | null;
   attachRemoteControl?: (channel: RTCDataChannel, pc: RTCPeerConnection, getStream: () => MediaStream | undefined) => () => void;
   isRemoteControlEngaged?: (peer: RTCPeerConnection) => boolean;
   onProjectMediaError?: (message: string) => void;
@@ -57,6 +59,7 @@ export interface P2pViewerControllerDependencies {
 }
 
 interface ViewerPcSession {
+  delivery?: MotionDeliveryWindow;
   project?: ProjectPeerReceiver;
   pc: RTCPeerConnection;
   iceTransportPolicy: RTCIceTransportPolicy;
@@ -113,6 +116,7 @@ interface ViewerPcSession {
  */
 export class P2pViewerController {
   private readonly onProjectMediaError?: (message: string) => void;
+  private readonly getPlaybackElement?: () => HTMLVideoElement | null;
   private readonly attachRemoteControl?: P2pViewerControllerDependencies['attachRemoteControl'];
   private readonly isRemoteControlEngaged?: P2pViewerControllerDependencies['isRemoteControlEngaged'];
   private readonly createPeerConnection: (iceServers: RTCIceServer[]) => RTCPeerConnection;
@@ -151,6 +155,7 @@ export class P2pViewerController {
     this.turnProvider = dependencies.turnProvider ?? 'coturn';
     this.onFallback = dependencies.onFallback;
     this.onProjectMediaError = dependencies.onProjectMediaError;
+    this.getPlaybackElement = dependencies.getPlaybackElement;
     this.attachRemoteControl = dependencies.attachRemoteControl;
     this.isRemoteControlEngaged = dependencies.isRemoteControlEngaged;
     this.onFallbackRequested = dependencies.onFallbackRequested;
@@ -473,6 +478,18 @@ export class P2pViewerController {
       const project = session.project?.getStats();
       if (project) { health.bytesReceived = project.receivedBytes; health.framesDecoded = project.decodedFrames; }
       if (!this.ownsSession(session) || session.fallbackPending) return;
+      if (project?.implementation && session.mediaReadySent && this.getPlaybackElement) {
+        const video = this.getPlaybackElement();
+        const count = video?.getVideoPlaybackQuality?.();
+        if (count && video && !video.paused && video.readyState >= 2 && video.srcObject === session.stream
+          && (!document.hidden || document.pictureInPictureElement === video) && !this.isRemoteControlEngaged?.(session.pc)) {
+          session.delivery ??= new MotionDeliveryWindow();
+          if (session.delivery.sample(this.now(), project.encodedFrames, count.totalVideoFrames - count.droppedVideoFrames)) {
+            session.project?.requestVideoTrack();
+            session.delivery.reset();
+          }
+        } else session.delivery?.reset();
+      }
       // Receiving undecodable packets does not mean the picture is moving.
       const progressed = health.framesDecoded > session.lastFramesDecoded;
       const poorQuality = this.observeQuality(session, health);

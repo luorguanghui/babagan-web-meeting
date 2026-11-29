@@ -18,6 +18,8 @@ const ffmpeg = process.env.BABAGAN_TEST_FFMPEG;
 if (!ffmpeg) throw new Error('Set BABAGAN_TEST_FFMPEG to the bundled FFmpeg executable');
 const seconds = Number(process.argv[2] ?? 30), bitrate = Number(process.argv[3] ?? 10_000_000);
 const publisher = process.argv[4] ?? 'auto';
+const localTurn = process.argv.includes('--local-turn');
+const expectedTransport = localTurn ? 'turn' : 'p2p';
 const withAudio = process.argv.includes('--audio');
 const denyViewerAv1 = process.argv.includes('--viewer-no-av1');
 if (!['auto', 'h265', 'h264'].includes(publisher) || !Number.isInteger(seconds) || seconds < 5 || seconds > 600
@@ -28,7 +30,7 @@ const root = fileURLToPath(new URL('../../../', import.meta.url));
 const config = { root, publicDir: resolve(root, 'apps/web/public'), configFile: false,
   resolve: { alias: { '@meeting/contracts': resolve(root, 'packages/contracts/src/index.ts') } } };
 const hosting = { host: '127.0.0.1', port: 0, headers: { 'Cross-Origin-Opener-Policy': 'same-origin', 'Cross-Origin-Embedder-Policy': 'require-corp' } };
-let vite, bundle, helper, browser, sender, viewer;
+let vite, bundle, helper, relay, browser, sender, viewer;
 const errors = [], samples = [], session = randomUUID();
 try {
   // Serve production bundles for reproducible worker/worklet startup time across all trials.
@@ -44,6 +46,11 @@ try {
   const args = edgeLaunchArguments('', origin).filter(flag => !flag.startsWith('--user-data-dir=') && !flag.startsWith('--app='));
   browser = await chromium.launch({ channel: 'msedge', headless: true, args });
   const context = await browser.newContext({ viewport: { width: 1280, height: 720 } });
+  if (localTurn) {
+    relay = fork(fileURLToPath(new URL('./loopback-turn.mjs', import.meta.url)), { stdio: ['ignore', 'ignore', 'inherit', 'ipc'], windowsHide: true });
+    const [server] = await Promise.race([once(relay, 'message'), once(relay, 'exit').then(() => { throw new Error('Local relay failed to start'); })]);
+    await context.addInitScript(config => { globalThis.testTurn = config; }, server);
+  }
   [sender, viewer] = await Promise.all([context.newPage(), context.newPage()]);
   const url = origin + '/apps/native-capture/diagnostics/nvenc-p2p.html?session=' + session + '&sound=' + Number(withAudio) + '&denyAv1=' + Number(denyViewerAv1);
   for (const [name, page] of [['sender', sender], ['viewer', viewer]]) {
@@ -75,7 +82,7 @@ try {
   do {
     row = await snapshot();
     if (row.tx.offers.some(offer => offer.videoRtp) || row.tx.errors.length || row.rx.errors.length || errors.length) break;
-    if (row.rx.presentedFrames >= 60 && row.rx.state === 'p2p' && (!withAudio || row.rx.audioRms > 0.01)) break;
+    if (row.rx.presentedFrames >= 60 && row.rx.state === expectedTransport && (!withAudio || row.rx.audioRms > 0.01)) break;
     await sleep(150);
   } while (Date.now() < deadline);
   if (row.rx.presentedFrames < 60 || !row.rx.project?.implementation || (withAudio && !(row.rx.audioRms > 0.01))) {
@@ -107,7 +114,7 @@ try {
   const expectedEncoder = { av1: 'av1_nvenc', h265: 'hevc_nvenc', h264: 'h264_nvenc' }[expectedCodec];
   const rmsSamples = samples.slice(1).map(s => s.rx.audioRms).filter(Number.isFinite).sort((a, b) => a - b);
   const summary = { browser: browser.version(), source: '1920x1080p60 testsrc2 horizontal scroll', requestedBitrate: bitrate,
-    publisherCeiling: publisher, advertisedCodecs: tx.advertisedCodecs, decoderSupport: rx.decoderSupport, expectedEncoder,
+    localTurn, publisherCeiling: publisher, advertisedCodecs: tx.advertisedCodecs, decoderSupport: rx.decoderSupport, expectedEncoder,
     ...(denyViewerAv1 ? { deniedViewerCodec: 'av1', physicalDecoderSupport: rx.physicalDecoderSupport } : {}),
     measureSeconds: Number((rxMs / 1000).toFixed(2)), nativeEncoder: tx.project?.implementation, receiverEncoder: rx.project?.implementation,
     width: rx.videoWidth, height: rx.videoHeight, senderState: tx.state, receiverState: rx.state,
@@ -128,12 +135,12 @@ try {
     errors: [...errors, ...tx.errors, ...rx.errors] };
   const out = resolve(root, 'output/native-validation');
   await mkdir(out, { recursive: true });
-  const path = resolve(out, 'nvenc-p2p-' + publisher + (denyViewerAv1 ? '-viewer-no-av1' : '') + (withAudio ? '-audio-' : '-') + Date.now() + '.json');
+  const path = resolve(out, 'nvenc-p2p-' + publisher + (localTurn ? '-local-turn' : '') + (denyViewerAv1 ? '-viewer-no-av1' : '') + (withAudio ? '-audio-' : '-') + Date.now() + '.json');
   await writeFile(path, JSON.stringify({ summary, intervals, samples }, null, 2));
   console.log(JSON.stringify({ path, ...summary }, null, 2));
   if (summary.errors.length || !expectedEncoder || summary.nativeEncoder !== expectedEncoder || summary.receiverEncoder !== expectedEncoder
-    || rx.state !== 'p2p' || tx.state !== 'p2p' || tx.offers.some(s => s.videoRtp) || !rx.channels.some(c => c.protocol === expectedEncoder)
-    || !rx.channels.some(c => c.ordered === false && c.maxRetransmits === 0) || rx.videoWidth !== 1920 || rx.videoHeight !== 1080
+    || rx.state !== expectedTransport || tx.state !== expectedTransport || (localTurn && [tx, rx].some(peer => peer.transport.candidate !== 'relay' || peer.transport.remoteCandidate !== 'relay')) || tx.offers.some(s => s.videoRtp) || !rx.channels.some(c => c.protocol === expectedEncoder)
+    || !rx.channels.some(c => c.ordered === false && c.maxPacketLifeTime === 150) || rx.videoWidth !== 1920 || rx.videoHeight !== 1080
     || !(summary.decodedFps > 0 && summary.videoPresentedFps > 0 && summary.oneSecondFps.received.avg > 0)
     || (denyViewerAv1 && publisher === 'auto' && tx.advertisedCodecs.includes('av1') && !rx.channels.some(c => c.protocol === 'av1_nvenc'))
     || (withAudio && !(summary.receivedOpusPackets > 0 && summary.viewerAudioRms.median > 0.01 && summary.decodedToCanvasMs.samples > 0))) {
@@ -143,6 +150,7 @@ try {
   await Promise.allSettled([sender, viewer].filter(Boolean).map(page => page.evaluate(() => globalThis.shutdown?.())));
   await browser?.close();
   if (helper?.connected) { const exited = once(helper, 'exit'); helper.send('stop'); await exited; }
+  if (relay?.connected) { const stopped = once(relay, 'exit'); relay.send('stop'); await stopped; }
   await vite?.close();
   if (bundle && dirname(bundle) === resolve(tmpdir()) && basename(bundle).startsWith('babagan-nvenc-e2e-')) {
     await rm(bundle, { recursive: true, force: true });

@@ -2,6 +2,7 @@ import { FrameRateLimiter } from './frame-rate.js';
 import type { NvencImplementation, ProjectVideoCodecName } from './video-codecs.js';
 export interface ProjectStats {
   implementation?: NvencImplementation;
+  sentFrames?: number; sentFps?: number;
   audioBlocked?: boolean;
   rawFps?: number; encodedFps?: number; decodedFps?: number; renderedFps?: number; encodedBps?: number; sentBps?: number;
   codec: ProjectVideoCodecName; width: number; height: number; rawFrames: number; encodedFrames: number;

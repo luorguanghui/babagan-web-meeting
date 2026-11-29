@@ -12,8 +12,10 @@ export interface NvencOptions extends NvencSettings {
   onError(code: string, message: string): void;
 }
 export interface NvencEncoder {
-  /** An admitted frame waiting on FFmpeg expires after one capture period. */
+  /** During backpressure the newest input replaces the single waiting frame. */
   push(frame: TimedFrame): boolean;
+  /** Forget unsent pixels when the previously authorized desktop becomes unavailable. */
+  clearWaitingFrame(): void;
   stop(): void;
   done: Promise<void>;
 }
@@ -229,8 +231,6 @@ export function createNvencEncoder(options: NvencOptions): NvencEncoder {
   // Only frames written to FFmpeg participate in the output timestamp FIFO.
   const pending: Array<Pick<TimedFrame, 'index' | 'captureUs'>> = [];
   let waiting: TimedFrame | undefined;
-  let waitingUntil = 0;
-  const framePeriodMs = 1000 / options.frameRate;
   let stopped = false, blocked = false;
   let deadline: ReturnType<typeof setTimeout> | undefined;
   let closed!: () => void;
@@ -261,9 +261,7 @@ export function createNvencEncoder(options: NvencOptions): NvencEncoder {
     return true;
   };
   const flushWaiting = () => {
-    if (!waiting) return;
-    if (performance.now() > waitingUntil) { waiting = undefined; return; }
-    if (blocked || pending.length >= 4) return;
+    if (!waiting || blocked || pending.length >= 4) return;
     const frame = waiting;
     waiting = undefined;
     write(frame);
@@ -290,15 +288,13 @@ export function createNvencEncoder(options: NvencOptions): NvencEncoder {
   child.once('error', fail);
   child.once('close', () => { fail(); closed(); });
   const frameBytes = options.width * options.height * 3 / 2;
-  return { stop, done, push(frame) {
+  return { stop, done, clearWaitingFrame() { waiting = undefined; }, push(frame) {
     if (stopped) return false;
     if (frame.frame.length !== frameBytes) { fail(); return false; }
     if (!blocked && pending.length < 4) return write(frame);
-    // Absorb a brief drain delay without retaining screen pixels in a growing queue.
-    const now = performance.now();
-    if (waiting && now <= waitingUntil) return false;
+    // With dup_frames=0 the last changed image may also be the last input for minutes.
+    // Supersede it only with newer pixels; a slow pipe cannot make that image obsolete.
     waiting = frame;
-    waitingUntil = now + framePeriodMs;
     return true;
   } };
 }

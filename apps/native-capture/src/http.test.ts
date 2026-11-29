@@ -52,7 +52,7 @@ describe('desktop capture authorization', () => {
       codecs.push(options.codec);
       let finish!: () => void;
       const done = new Promise<void>(resolve => { finish = resolve; });
-      return { done, stop() { stopEncoder(); finish(); }, push(frame) {
+      return { done, clearWaitingFrame() {}, stop() { stopEncoder(); finish(); }, push(frame) {
         expect(frame.frame.toString()).toBe('abcdefghijkl');
         options.onFrame({ keyframe: true, captureUs: frame.captureUs, index: frame.index, data: Buffer.from([0, 0, 1, 0x65]),
           ...(options.codec === 'av1' ? { codecString: 'av01.0.09M.08' } : {}) });
@@ -239,7 +239,7 @@ describe('authenticated HTTP native frame stream', () => {
     const encode: typeof createNvencEncoder = options => {
       attached();
       let finish!: () => void;
-      return { done: new Promise<void>(resolve => { finish = resolve; }), stop: () => finish(), push(frame) {
+      return { done: new Promise<void>(resolve => { finish = resolve; }), clearWaitingFrame() {}, stop: () => finish(), push(frame) {
         push(frame.frame.toString());
         options.onFrame({ index: frame.index, captureUs: frame.captureUs, keyframe: true, data: Buffer.from([0, 0, 1, 0x65]) });
         return true;

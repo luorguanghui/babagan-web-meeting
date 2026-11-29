@@ -7,7 +7,8 @@ export interface NativeAutoCodecSelection { hardwareAv1Profiles: string[]; hardw
 
 interface NegotiatedScreenEncoding { codec: RTCRtpCodecParameters; scalabilityMode?: 'L1T1' }
 
-function nativeAutoTypes(offerHevc: boolean) {
+function nativeAutoTypes(offerHevc: boolean, preferHevc = false) {
+  if (offerHevc && preferHevc) return ['video/h265', 'video/av1', 'video/h264', 'video/vp8'];
   return offerHevc ? ['video/av1', 'video/h265', 'video/h264', 'video/vp8'] : ['video/av1', 'video/h264', 'video/vp8'];
 }
 const repairCodec = /^video\/(?:rtx|red|ulpfec|flexfec-03)$/i;
@@ -77,7 +78,7 @@ export async function applyBrowserVideoCodecPreference(
     });
     const support = await probeEncoders(candidates, options, settings);
     // Explicit H264 hardware mode restricts the offer to verified profiles if available.
-    const preferred = nativeAuto ? orderNativeAutoCodecs(capabilities, support, allowHevc)
+    const preferred = nativeAuto ? orderNativeAutoCodecs(capabilities, support, allowHevc, options.encodingEngine === 'native-hevc-first')
       : candidates.filter(c => support.get(c)?.powerEfficient && support.get(c)?.supported)
         .sort((a, b) => Number(/profile-level-id\s*=\s*64/i.test(b.sdpFmtpLine ?? '')) - Number(/profile-level-id\s*=\s*64/i.test(a.sdpFmtpLine ?? '')));
     try {
@@ -117,12 +118,12 @@ async function probeEncoders(codecs: RTCRtpCodec[], options: ScreenSharePublishO
   return support;
 }
 
-function orderNativeAutoCodecs(capabilities: RTCRtpCodec[], support: Map<RTCRtpCodec, MediaCapabilitiesInfo>, allowHevc: boolean) {
+function orderNativeAutoCodecs(capabilities: RTCRtpCodec[], support: Map<RTCRtpCodec, MediaCapabilitiesInfo>, allowHevc: boolean, preferHevc: boolean) {
   const probeRank = (codec: RTCRtpCodec) => {
     const info = support.get(codec);
     return info ? Number(!(info.supported && info.powerEfficient)) : 2;
   };
-  const byCodec = nativeAutoTypes(allowHevc).flatMap(type => capabilities
+  const byCodec = nativeAutoTypes(allowHevc, preferHevc).flatMap(type => capabilities
     .filter(c => c.mimeType.toLowerCase() === type && (type === 'video/vp8' || support.get(c)?.supported !== false)
       && (type !== 'video/h265' || (support.get(c)?.supported && support.get(c)?.powerEfficient && support.get(c)?.smooth !== false)))
     .sort((a, b) => probeRank(a) - probeRank(b) || h264ProfileRank(a) - h264ProfileRank(b)));

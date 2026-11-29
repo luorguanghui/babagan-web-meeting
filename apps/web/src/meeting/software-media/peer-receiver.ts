@@ -1,6 +1,7 @@
-import { CONTROL_LABEL, MEDIA_LABEL, FrameAssembler, type EncodedFrame } from './protocol.js';
+import { CONTROL_LABEL, MEDIA_LABEL, MEDIA_DEADLINE_MS, MAX_QUEUED_VIDEO_FRAMES, FrameAssembler, type EncodedFrame } from './protocol.js';
 import { parseControl, type ControlMessage } from './control.js';
 import { emptyStats, type ProjectStats } from './encoder.js';
+import { NATIVE_DELIVERY_FALLBACK } from '../motion-delivery.js';
 import { PlaybackClock } from './playback-clock.js';
 import { ProjectAudioPlayback } from './audio.js';
 import { StatsSampler } from './stats-sampler.js';
@@ -9,6 +10,7 @@ export class ProjectPeerReceiver {
   private control?: RTCDataChannel;
   private media?: RTCDataChannel;
   private assembler?: FrameAssembler;
+  private observedVideoLoss = 0;
   private generation = -1;
   private decoder?: VideoDecoder;
   private config?: VideoDecoderConfig;
@@ -94,6 +96,7 @@ export class ProjectPeerReceiver {
     this.clearVideo(); this.clock.reset();
     this.syncAudio = message.audio;
     this.assembler?.clear(); this.assembler = new FrameAssembler(message.generation);
+    this.observedVideoLoss = 0;
     const config = { codec: message.codec, codedWidth: message.width, codedHeight: message.height, optimizeForLatency: true };
     const support = await VideoDecoder.isConfigSupported(config).catch(() => ({ supported: false }));
     if (this.closed || this.generation !== message.generation) return;
@@ -134,22 +137,28 @@ export class ProjectPeerReceiver {
       this.scheduleDisplay();
     }, error: () => { if (!this.closed && this.decoder === decoder && generation === this.generation) this.decodeFailed(); } });
     this.decoder = decoder; decoder.configure(this.config!);
+    decoder.ondequeue = () => { if (!this.closed && this.decoder === decoder) this.drainVideo(); };
   }
   private video(frame: EncodedFrame): void {
     if (!this.decoder || !this.config || this.fallbackTimer !== undefined) return;
+    if (this.expectedId !== undefined && frame.id < this.expectedId) return;
     if (frame.keyframe) {
       if (this.waitingKey || this.decoder.state === 'closed') {
         try { this.makeDecoder(); } catch { this.decodeFailed(); return; }
       }
-      this.pending.clear(); this.waitingKey = false; this.expectedId = frame.id;
+      this.assembler?.discardVideoBefore(frame.id);
+      for (const id of this.pending.keys()) if (id < frame.id) this.pending.delete(id);
+      this.waitingKey = false; this.expectedId = frame.id;
     }
-    if (this.waitingKey || (this.expectedId !== undefined && frame.id < this.expectedId)) return;
-    if (this.pending.size >= 8) { this.requestKey(); return; }
+    if (this.pending.size >= MAX_QUEUED_VIDEO_FRAMES && frame.id !== this.expectedId) { this.requestKey(); return; }
     this.pending.set(frame.id, { frame, arrived: performance.now() });
-    while (this.expectedId !== undefined && this.pending.has(this.expectedId)) {
+    this.drainVideo();
+  }
+  private drainVideo(): void {
+    if (!this.decoder || this.waitingKey || this.fallbackTimer !== undefined) return;
+    while (this.decoder.decodeQueueSize <= 6 && this.expectedId !== undefined && this.pending.has(this.expectedId)) {
       const current = this.pending.get(this.expectedId)!.frame;
       this.pending.delete(this.expectedId); this.expectedId++;
-      if (this.decoder.decodeQueueSize > 6) { this.requestKey(); break; }
       if (this.stats.implementation) this.decodeTimer ??= setTimeout(() => this.fail('Native video decoder produced no output'), 4000);
       try { this.decoder.decode(new EncodedVideoChunk({ type: current.keyframe ? 'key' : 'delta', timestamp: current.timestampUs, data: current.data })); }
       catch { this.decodeFailed(); break; }
@@ -163,10 +172,13 @@ export class ProjectPeerReceiver {
     if (this.closed) return;
     const now = performance.now();
     if (this.assembler) {
-      const lost = this.assembler.lostVideoFrames; this.assembler.expire(now);
-      if (this.assembler.lostVideoFrames > lost) this.requestKey();
+      this.assembler.expire(now);
+      if (this.assembler.lostVideoFrames !== this.observedVideoLoss) {
+        this.observedVideoLoss = this.assembler.lostVideoFrames;
+        if (this.assembler.highestLostVideoId >= (this.expectedId ?? 0)) this.requestKey();
+      }
     }
-    if ([...this.pending.values()].some(item => now - item.arrived > 150)) this.requestKey();
+    if ([...this.pending.values()].some(item => now - item.arrived > MEDIA_DEADLINE_MS)) this.requestKey();
     this.presentDue(now);
   }
   private scheduleDisplay(): void {
@@ -203,7 +215,7 @@ export class ProjectPeerReceiver {
     } finally { frame.close(); }
   }
   private requestKey(): void {
-    this.pending.clear(); this.waitingKey = true; this.expectedId = undefined;
+    this.pending.clear(); this.waitingKey = true;
     if (performance.now() - this.lastRequest < 500 || this.control?.readyState !== 'open') return;
     this.lastRequest = performance.now();
     const message: ControlMessage = { type: 'keyframe', generation: this.generation };
@@ -216,6 +228,11 @@ export class ProjectPeerReceiver {
     for (const frame of this.display.splice(0)) frame.close();
     if (this.decoder && this.decoder.state !== 'closed') this.decoder.close();
     this.decoder = undefined;
+  }
+  requestVideoTrack(): void {
+    if (!this.closed && this.control?.readyState === 'open') {
+      this.control.send(JSON.stringify({ type: 'error', message: NATIVE_DELIVERY_FALLBACK }));
+    }
   }
   getStats(): ProjectStats { return this.sampler.sample({ ...this.stats, audioBlocked: this.audio?.blocked }); }
   resumeAudio(): Promise<void> { return this.audio?.resume() ?? Promise.resolve(); }

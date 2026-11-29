@@ -1,6 +1,6 @@
-import { CONTROL_LABEL, MEDIA_LABEL, softwareBudget } from './protocol.js';
+import { CONTROL_LABEL, MEDIA_LABEL, MEDIA_DEADLINE_MS, MAX_QUEUED_VIDEO_FRAMES, softwareBudget } from './protocol.js';
 import { parseControl } from './control.js';
-import { ChannelSender } from './channel-sender.js';
+import { ChannelSender, fitsMediaDeadline } from './channel-sender.js';
 import { ProjectCaptureEncoder, type VideoPacket, type ProjectStats } from './encoder.js';
 import { NativeNvencEncoder } from './native-nvenc.js';
 import { ProjectAudioCapture } from './audio.js';
@@ -19,8 +19,10 @@ export class ProjectPeerSender {
   private closed = false;
   private ready = false;
   private waitingKey = true;
-  private startupKey?: { packet: VideoPacket; id: number };
+  private readonly startupFrames: Array<{ packet: VideoPacket; id: number }> = [];
   private frameId = 0;
+  private latestSubmittedKey = -1;
+  private sentFrames = 0;
   private lastKeyRequest = -Infinity;
   private timer?: ReturnType<typeof setInterval>;
   private audio?: ProjectAudioCapture;
@@ -33,7 +35,8 @@ export class ProjectPeerSender {
     if (!deps.nativeNvenc && !['auto', 'h264', 'vp8'].includes(deps.options.codec)) throw new Error('Project encoding supports H264 and VP8 only');
     const codec = deps.nativeNvenc ? nativeCodec : wasmCodec;
     this.control = deps.pc.createDataChannel(CONTROL_LABEL, { ordered: true, ...(deps.nativeNvenc ? { protocol: nvencProtocols[nativeCodec] } : {}) });
-    this.media = deps.pc.createDataChannel(MEDIA_LABEL, { ordered: false, maxRetransmits: 0 });
+    this.media = deps.pc.createDataChannel(MEDIA_LABEL, { ordered: false,
+      ...(deps.nativeNvenc ? { maxPacketLifeTime: MEDIA_DEADLINE_MS } : { maxRetransmits: 0 }) });
     const budget = softwareBudget(deps.options.maxBitrate, 1);
     this.encoder = deps.nativeNvenc
       ? new NativeNvencEncoder({ bitrate: budget.videoBps, codec: nativeCodec }, packet => this.packet(packet), deps.onError)
@@ -56,11 +59,11 @@ export class ProjectPeerSender {
         } else if (message.type === 'ready' && message.generation === this.generation) {
           clearTimeout(this.readyTimeout);
           this.ready = true;
-          const first = this.startupKey;
-          this.startupKey = undefined;
-          if (first) {
-            this.sendVideo(first.packet, first.id);
-            this.waitingKey = first.id !== this.frameId - 1;
+          const startup = this.startupFrames.splice(0);
+          if (startup.length) {
+            this.waitingKey = startup.at(-1)!.id !== this.frameId - 1;
+            // A partial GOP cannot restore live references. Show its IDR while requesting a fresh one.
+            for (const item of this.waitingKey ? startup.slice(0, 1) : startup) this.sendVideo(item.packet, item.id);
           }
           if (this.waitingKey) this.requestKey();
         } else if (message.type === 'keyframe' && message.generation === this.generation) this.requestKey();
@@ -99,23 +102,38 @@ export class ProjectPeerSender {
     if (packet.revision !== this.revision) {
       this.revision = packet.revision; this.generation++; this.ready = false; this.waitingKey = true;
       if (this.deps.nativeNvenc) this.awaitViewerReady();
-      this.startupKey = undefined;
+      this.startupFrames.length = 0;
       this.pacer?.close(); this.pacer = new ChannelSender(this.media, this.generation, () => this.deps.pc.sctp?.maxMessageSize ?? 12288, this.encoder.stats.wireBps);
       this.control.send(JSON.stringify({ type: 'config', generation: this.generation, codec: packet.codec, width: packet.width, height: packet.height, audio: this.deps.stream.getAudioTracks().length > 0 }));
     }
     const id = this.frameId++;
     if (!this.ready) {
-      if (this.deps.nativeNvenc && packet.keyframe) this.startupKey = { packet, id };
+      if (this.deps.nativeNvenc) this.bufferStartupFrame(packet, id);
       return;
     }
     if (this.waitingKey && !packet.keyframe) return;
     if (packet.keyframe) this.waitingKey = false;
     this.sendVideo(packet, id);
   }
+  private bufferStartupFrame(packet: VideoPacket, id: number): void {
+    if (packet.keyframe) {
+      this.startupFrames.length = 0; this.startupFrames.push({ packet, id }); return;
+    }
+    const first = this.startupFrames[0], last = this.startupFrames.at(-1);
+    if (!first || !last || last.id !== id - 1 || this.startupFrames.length >= MAX_QUEUED_VIDEO_FRAMES
+      || packet.timestampUs - first.packet.timestampUs > MEDIA_DEADLINE_MS * 1000) return;
+    const bytes = this.startupFrames.reduce((sum, item) => sum + item.packet.data.byteLength, packet.data.byteLength);
+    if (fitsMediaDeadline(bytes, this.encoder.stats.wireBps)) this.startupFrames.push({ packet, id });
+  }
   private sendVideo(packet: VideoPacket, id: number): void {
     const generation = this.generation;
+    if (packet.keyframe) this.latestSubmittedKey = id;
     void this.pacer?.send({ kind: 'video', id, timestampUs: packet.timestampUs, keyframe: packet.keyframe, data: new Uint8Array(packet.data) }).then(sent => {
-      if (!sent && !this.closed && generation === this.generation) { this.waitingKey = true; this.encoder.stats.droppedFrames++; this.requestKey(); }
+      if (sent && !this.closed && generation === this.generation) this.sentFrames++;
+      if (!sent && !this.closed && generation === this.generation) {
+        this.encoder.stats.droppedFrames++;
+        if (id >= this.latestSubmittedKey) { this.waitingKey = true; this.requestKey(); }
+      }
     });
   }
   private requestKey(): void {
@@ -128,9 +146,10 @@ export class ProjectPeerSender {
     Object.assign(this.encoder.stats, budget);
     this.encoder.setBitrate(budget.videoBps); this.pacer?.setBitrate(budget.wireBps);
   }
-  getStats(): ProjectStats { return this.sampler.sample({ ...this.encoder.stats, sentBytes: this.pacer?.sentBytes ?? 0 }); }
+  getStats(): ProjectStats { return this.sampler.sample({ ...this.encoder.stats, sentFrames: this.sentFrames, sentBytes: this.pacer?.sentBytes ?? 0 }); }
   close(): Promise<void> {
     if (this.closing) return this.closing; this.closed = true;
+    this.startupFrames.length = 0;
     clearTimeout(this.readyTimeout);
     if (this.timer) clearInterval(this.timer);
     this.pacer?.close(); this.control.close(); this.media.close();

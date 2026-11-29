@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { PassThrough, Writable } from 'node:stream';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { CaptureSpawner } from './capture.js';
 import { buildNvencArguments, createNvencEncoder, type NvencFrame } from './nvenc.js';
 
@@ -32,7 +32,6 @@ function setup(codec: 'av1' | 'h264' | 'h265' = 'h264') {
 }
 
 describe('NVENC access units', () => {
-  beforeEach(() => { vi.spyOn(performance, 'now').mockReturnValue(0); });
   afterEach(() => { vi.restoreAllMocks(); });
   it('reassembles arbitrary pipe boundaries and timestamps key/delta units in capture order', async () => {
     const { child, encoder, push, onFrame, onError } = setup();
@@ -52,10 +51,10 @@ describe('NVENC access units', () => {
     const { child, encoder, push, onFrame } = setup();
     const write = vi.spyOn(child.stdin, 'write');
     const admitted = Array.from({ length: 6 }, (_, i) => push(i));
-    expect(admitted).toEqual([true, true, true, true, true, false]);
+    expect(admitted).toEqual([true, true, true, true, true, true]);
     expect(write).toHaveBeenCalledTimes(4);
     child.stdout.write(Buffer.concat([flvHeader, tag(configuration), tag(idr)]));
-    expect(write).toHaveBeenNthCalledWith(5, Buffer.alloc(24, 4));
+    expect(write).toHaveBeenNthCalledWith(5, Buffer.alloc(24, 5));
     expect(push(100)).toBe(true);
     encoder.stop(); encoder.stop(); await encoder.done;
     expect(push(101)).toBe(false); expect(child.kill).toHaveBeenCalledTimes(1);
@@ -74,7 +73,6 @@ describe('NVENC access units', () => {
     const write = vi.spyOn(child.stdin, 'write').mockReturnValueOnce(false).mockReturnValueOnce(true);
     expect(push(0)).toBe(true);
     expect(push(1)).toBe(true);
-    expect(push(2)).toBe(false);
     expect(write).toHaveBeenCalledTimes(1);
     child.stdin.emit('drain');
     expect(write).toHaveBeenCalledTimes(2);
@@ -82,18 +80,34 @@ describe('NVENC access units', () => {
     expect(onFrame.mock.calls.map(([f]) => [f.index, f.captureUs])).toEqual([[0, 40000], [1, 57000]]);
     encoder.stop(); await encoder.done;
   });
-  it.each(['drain', 'push'])('drops a waiting frame older than one frame period on %s', async event => {
+  it.each([false, true])('delivers the most recent changed desktop after idle and a slow drain (newer capture: %s)', async newer => {
+    const { child, encoder, push, onFrame } = setup();
+    const write = vi.spyOn(child.stdin, 'write').mockReturnValue(true);
+    const clock = vi.spyOn(performance, 'now');
+    push(0);
+    child.stdout.write(Buffer.concat([flvHeader, tag(configuration), tag(idr)]));
+    // A one-second static interval has no duplicate capture samples. The first
+    // changed picture occupies the FFmpeg pipe until just after two more display ticks.
+    clock.mockReturnValue(1000); write.mockReturnValueOnce(false); push(1);
+    clock.mockReturnValue(1017); push(2);
+    if (newer) { clock.mockReturnValue(1033); push(3); }
+    clock.mockReturnValue(1035); child.stdin.emit('drain');
+    expect(write.mock.calls.map(([pixels]) => (pixels as Buffer)[0])).toEqual([0, 1, newer ? 3 : 2]);
+    child.stdout.write(Buffer.concat([tag(delta), tag(delta)]));
+    expect(onFrame.mock.calls.map(([frame]) => frame.index)).toEqual([0, 1, newer ? 3 : 2]);
+    if (!newer) {
+      clock.mockReturnValue(1050); push(3); child.stdout.write(tag(delta));
+      expect(onFrame.mock.calls.map(([frame]) => frame.index)).toEqual([0, 1, 2, 3]);
+    }
+    encoder.stop(); await encoder.done;
+  });
+  it('discards unsent desktop pixels on interruption while allowing fresh input after recovery', async () => {
     const { child, encoder, push } = setup();
     const write = vi.spyOn(child.stdin, 'write').mockReturnValueOnce(false).mockReturnValue(true);
-    const clock = vi.spyOn(performance, 'now').mockReturnValue(100);
-    try {
-      expect(push(0)).toBe(true); expect(push(1)).toBe(true);
-      clock.mockReturnValue(117);
-      if (event === 'push') expect(push(2)).toBe(true);
-      child.stdin.emit('drain');
-      if (event === 'drain') expect(push(2)).toBe(true);
-      expect(write.mock.calls.map(([frame]) => (frame as Buffer)[0])).toEqual([0, 2]);
-    } finally { clock.mockRestore(); encoder.stop(); await encoder.done; }
+    push(0); push(1); encoder.clearWaitingFrame();
+    child.stdin.emit('drain'); push(2);
+    expect(write.mock.calls.map(([pixels]) => (pixels as Buffer)[0])).toEqual([0, 2]);
+    encoder.stop(); await encoder.done;
   });
   it('rejects an oversized tag before buffering its body', async () => {
     const { child, encoder, onError } = setup();
@@ -177,8 +191,8 @@ it.skipIf(!hardwareFfmpeg).each(['h264', 'av1', 'h265'] as const)('decodes live 
       const pixels = Buffer.from(source);
       pixels.fill(32 + i * 2, i * 8000, (i + 1) * 8000);
       await until(() => encoder.push({ index: i, captureUs: Math.round(1000 + i * 1e6 / 60), frame: pixels }));
-      // This lossless decode fixture waits for each output. The live path may drop
-      // a waiting input if the GPU or pipe stalls longer than a capture period.
+      // This lossless decode fixture waits for each output. The live path can
+      // coalesce waiting inputs while the GPU or pipe is backpressured.
       await until(() => frames.length === i + 1);
     }
   } finally { encoder.stop(); await encoder.done; }

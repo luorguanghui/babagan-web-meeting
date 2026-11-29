@@ -28,7 +28,8 @@ import {
 import type { Peer } from './p2p-signaling.js';
 import { advertiseRemoteControl, hasRemoteControl, REMOTE_CONTROL_CHANNEL, REMOTE_CONTROL_CHANNEL_OPTIONS } from './remote-control-protocol.js';
 import type { ScreenEncodingEngine } from './screen-share.js';
-import { getNativeNvencSource } from './native-capture.js';
+import { MotionDeliveryWindow, NATIVE_DELIVERY_FALLBACK } from './motion-delivery.js';
+import { getNativeNvencSource, getNativePacingStats } from './native-capture.js';
 import { ProjectPeerSender } from './software-media/peer-sender.js';
 import type { ProjectStats } from './software-media/encoder.js';
 import { readScreenSenderEncoding, type ScreenQualitySource } from './screen-share-quality.js';
@@ -93,6 +94,7 @@ export interface P2pShareController {
 }
 
 export interface P2pEncodingDiagnostics {
+  recoveredDelivery?: boolean;
   project?: ProjectStats;
   profileTargetBitrateBps: number;
   transportBitrateCapBps: number;
@@ -169,6 +171,8 @@ export function deserializeIceCandidate(raw: string): RTCIceCandidateInit {
 }
 
 interface ViewerSession {
+  delivery?: MotionDeliveryWindow;
+  deliveryRecoveryPending?: boolean;
   project?: Pick<ProjectPeerSender, 'setBudget' | 'getStats' | 'close'>;
   projectClose?: Promise<void>;
   projectError?: string;
@@ -223,6 +227,7 @@ class P2pShareControllerImpl implements P2pShareController {
   private readonly scheduleTransportChecks: (check: () => Promise<void>, intervalMs: number) => () => void;
   private readonly nowMs: () => number;
   private readonly sessions = new Map<string, ViewerSession>();
+  private readonly rtpRecoveryViewers = new Set<string>();
   private readonly failedNativeCodecs = new Map<string, Set<NativeVideoCodec>>();
   private readonly listeners = new Set<(states: ReadonlyMap<string, ViewerSessionState>) => void>();
   private iceConfiguration?: P2pIceServerConfiguration;
@@ -326,6 +331,7 @@ class P2pShareControllerImpl implements P2pShareController {
   }
 
   handleViewerLeft(identity: string): void {
+    this.rtpRecoveryViewers.delete(identity);
     this.failedNativeCodecs.delete(identity);
     this.pendingRetryTokens.delete(identity);
     const session = this.sessions.get(identity);
@@ -400,6 +406,7 @@ class P2pShareControllerImpl implements P2pShareController {
     this.iceRefreshTimer = undefined;
     this.activeStream = undefined;
     this.activeOptions = undefined;
+    this.rtpRecoveryViewers.clear();
     this.failedNativeCodecs.clear();
 
     this.pendingRetryTokens.clear();
@@ -441,6 +448,7 @@ class P2pShareControllerImpl implements P2pShareController {
       const sourceScale = computeResolutionScale(session.videoSender?.track?.getSettings?.() ?? {}) ?? 1;
       const project = sampled?.find(source => source.key === session.pc)?.project ?? session.project?.getStats();
       snapshot.set(identity, {
+        ...(this.rtpRecoveryViewers.has(identity) ? { recoveredDelivery: true } : {}),
         ...(project ? { project } : {}),
         profileTargetBitrateBps: this.activeOptions?.maxBitrate
           ?? session.options.maxBitrate,
@@ -588,13 +596,18 @@ class P2pShareControllerImpl implements P2pShareController {
     const nativeSource = source && options.nativeCapture && (options.encodingEngine === 'native-auto' || preferHevc)
       ? getNativeNvencSource(source) : undefined;
     const candidates: readonly NativeVideoCodec[] = preferHevc ? ['h265', 'av1', 'h264'] : NATIVE_VIDEO_CODECS;
-    const nativeCodec = nativeSource && candidates.find(codec =>
+    const nativeCodec = nativeSource && !this.rtpRecoveryViewers.has(identity) ? candidates.find(codec =>
       (options.codec === 'auto' || options.codec === codec) && nativeSource.codecs.includes(codec)
-      && !this.failedNativeCodecs.get(identity)?.has(codec));
+      && !this.failedNativeCodecs.get(identity)?.has(codec)) : undefined;
     if (options.encodingEngine === 'project' || nativeCodec) {
       const factory = this.deps.createProjectSender ?? (settings => new ProjectPeerSender(settings));
+      if (nativeCodec) session.delivery = new MotionDeliveryWindow();
       session.project = factory({ pc, stream, options, nativeNvenc: !!nativeCodec, nativeCodec, onError: message => {
         if (session.pcClosed || this.sessions.get(identity) !== session) return;
+        if (nativeCodec && message === NATIVE_DELIVERY_FALLBACK) {
+          void this.recoverDelivery(session);
+          return;
+        }
         if (nativeCodec) {
           const failed = this.failedNativeCodecs.get(identity) ?? new Set<NativeVideoCodec>();
           failed.add(nativeCodec);
@@ -798,12 +811,41 @@ class P2pShareControllerImpl implements P2pShareController {
       }
       const sender = inspectSenderVideoStats(report);
       this.syncSessionProviderFromStats(session, sender);
-      if (session.project) return;
+      if (session.project) {
+        const track = this.activeStream?.getVideoTracks()[0];
+        if (session.delivery && track && session.mediaReadyConfirmed) {
+          const sample = getNativePacingStats(track)?.pipeline;
+          const sent = session.project.getStats().sentFrames;
+          if (sample && sent !== undefined && session.delivery.sample(sample.at, sample.counters.capturedFrames, sent)) {
+            void this.recoverDelivery(session);
+          }
+        }
+        return;
+      }
       await this.adaptEncodingPressure(session, sender);
     } catch {
       // Candidate-pair stats may be briefly unavailable after media-ready.
       // The usable session remains active and later UI stats can classify it.
     }
+  }
+
+  private async recoverDelivery(session: ViewerSession): Promise<void> {
+    const eligible = () => !session.pcClosed && this.sessions.get(session.identity) === session
+      && !this.deps.isRemoteControlEngaged?.(session.pc);
+    if (!session.delivery || session.deliveryRecoveryPending || !eligible()) return;
+    session.deliveryRecoveryPending = true;
+    // Keep the current stream live while refreshing credentials. A later health check can retry.
+    const configuration = await this.resolveIceServers().catch(() => undefined);
+    session.deliveryRecoveryPending = false;
+    if (!configuration || !this.activeStream || !this.activeOptions || !eligible()) return;
+    this.rtpRecoveryViewers.add(session.identity);
+    let next: ViewerSession;
+    try { next = this.createSession(session.identity, this.activeStream, this.activeOptions, configuration, 'encoder-recovery'); }
+    catch { this.rtpRecoveryViewers.delete(session.identity); return; }
+    this.closeSession(session);
+    this.emit();
+    await this.rebalanceBitrates();
+    await this.establishSession(next);
   }
 
   private syncSessionProviderFromStats(session: ViewerSession, sender: SenderVideoStats): void {

@@ -1,6 +1,10 @@
-import { fragmentFrame, type EncodedFrame } from './protocol.js';
+import { fragmentFrame, MAX_QUEUED_VIDEO_FRAMES, MEDIA_DEADLINE_MS, type EncodedFrame } from './protocol.js';
 interface Channel { readyState: RTCDataChannelState; bufferedAmount: number; send(data: ArrayBuffer): void; }
 interface Pending { frame: EncodedFrame; created: number; finish: (sent: boolean) => void; }
+const wireOverhead = 1.12;
+export function fitsMediaDeadline(bytes: number, wireBps: number): boolean {
+  return bytes * wireOverhead * 8000 <= wireBps * MEDIA_DEADLINE_MS;
+}
 export class ChannelSender {
   private readonly queue: Pending[] = [];
   private running = false;
@@ -22,7 +26,12 @@ export class ChannelSender {
   send(frame: EncodedFrame): Promise<boolean> {
     if (this.closed || this.channel.readyState !== 'open') return Promise.resolve(false);
     const queuedKind = this.queue.filter(pending => pending.frame.kind === frame.kind).length;
-    if (queuedKind >= (frame.kind === 'audio' ? 8 : 3)) { this.droppedFrames++; return Promise.resolve(false); }
+    // A delayed encoder callback can release several small reference frames together. Bound the queue by
+    // the bytes that can leave within the deadline and by 150ms worth of 60fps video / 20ms audio packets.
+    const queuedBytes = this.queue.reduce((sum, p) => sum + p.frame.data.byteLength, frame.data.byteLength);
+    if (queuedKind >= (frame.kind === 'audio' ? 8 : MAX_QUEUED_VIDEO_FRAMES) || !fitsMediaDeadline(queuedBytes, this.wireBps)) {
+      this.droppedFrames++; return Promise.resolve(false);
+    }
     return new Promise(resolve => {
       this.queue.push({ frame, created: this.clock.now(), finish: resolve });
       if (!this.running) void this.drain();
@@ -40,9 +49,9 @@ export class ChannelSender {
     this.running = false;
   }
   private async transmit(pending: Pending): Promise<boolean> {
-    const deadline = pending.created + 150;
+    const deadline = pending.created + MEDIA_DEADLINE_MS;
     const fragments = fragmentFrame(pending.frame, this.generation, this.maxMessageSize());
-    const estimatedMs = fragments.reduce((sum, bytes) => sum + bytes.byteLength, 0) * 1.12 * 8000 / this.wireBps;
+    const estimatedMs = fragments.reduce((sum, bytes) => sum + bytes.byteLength, 0) * wireOverhead * 8000 / this.wireBps;
     if (Math.max(this.clock.now(), this.nextSendAt) + estimatedMs > deadline) return false;
     for (const fragment of fragments) {
       while (!this.closed && this.channel.readyState === 'open') {
@@ -57,8 +66,8 @@ export class ChannelSender {
       // Keep the pacing deadline when a timer wakes late, rather than charging
       // its scheduling delay to every fragment. Bound catch-up to one message
       // so an idle/stalled channel cannot accumulate an unlimited burst.
-      const creditMs = Math.min(12 * 1024, this.maxMessageSize() || 12 * 1024) * 1.12 * 8000 / this.wireBps;
-      this.nextSendAt = Math.max(this.nextSendAt, this.clock.now() - creditMs) + fragment.byteLength * 1.12 * 8000 / this.wireBps;
+      const creditMs = Math.min(12 * 1024, this.maxMessageSize() || 12 * 1024) * wireOverhead * 8000 / this.wireBps;
+      this.nextSendAt = Math.max(this.nextSendAt, this.clock.now() - creditMs) + fragment.byteLength * wireOverhead * 8000 / this.wireBps;
     }
     return true;
   }

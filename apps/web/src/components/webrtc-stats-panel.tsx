@@ -65,7 +65,7 @@ export function WebRtcStatsPanel({
       : <div className="webrtc-stats-grid">
         {snapshot?.sender && <StatsSection title={t('stats.sender')} stats={snapshot.sender} sender />}
         {snapshot?.receiver && <StatsSection title={t('stats.receiver')} stats={snapshot.receiver} />}
-        {projectReceiver && <ProjectMediaSection stats={projectReceiver} onResumeAudio={onProjectAudioResume} />}
+        {projectReceiver && <ProjectMediaSection viewer stats={projectReceiver} onResumeAudio={onProjectAudioResume} />}
         {encodingDiagnostics && encodingDiagnostics.size > 0 && <EncodingDiagnosticsSection diagnostics={encodingDiagnostics} />}
       </div>}
   </>;
@@ -168,6 +168,7 @@ function EncodingDiagnosticsSection({ diagnostics }: { diagnostics: ReadonlyMap<
     <h3>{t('stats.encodingDiagnostics')}</h3>
     {[...diagnostics.entries()].map(([identity, state]) => <section key={identity}>
       <h4>{identity}</h4>
+      {state.recoveredDelivery && <p>{t('stats.deliveryRecovery')}</p>}
       {state.project && <ProjectMediaSection stats={state.project} />}
       <dl>
         <div><dt>{t('stats.selectedProvider')}</dt><dd>{state.provider ?? '—'}</dd></div>

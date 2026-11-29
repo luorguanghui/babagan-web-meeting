@@ -8,7 +8,8 @@ export class StatsSampler {
     const now = this.now(), seconds = (now - this.at) / 1000;
     if (seconds >= .5) {
       const delta = (field: 'rawFrames' | 'encodedFrames' | 'decodedFrames' | 'renderedFrames' | 'encodedBytes' | 'sentBytes') => Math.max(0, current[field] - this.previous[field]) / seconds;
-      this.rates = { rawFps: delta('rawFrames'), encodedFps: delta('encodedFrames'), decodedFps: delta('decodedFrames'), renderedFps: delta('renderedFrames'),
+      this.rates = { sentFps: current.sentFrames === undefined ? undefined : Math.max(0, current.sentFrames - (this.previous.sentFrames ?? 0)) / seconds,
+        rawFps: delta('rawFrames'), encodedFps: delta('encodedFrames'), decodedFps: delta('decodedFrames'), renderedFps: delta('renderedFrames'),
         encodedBps: delta('encodedBytes') * 8, sentBps: delta('sentBytes') * 8 };
       this.previous = { ...current }; this.at = now;
     }
