@@ -138,7 +138,7 @@ describe('worker-owned frame pacing', () => {
     const frames = [frame(1000), frame(17667), frame(34333)];
     frames.forEach((value, index) => worker.handle({ type: 'frame', id: index + 1, frame: value }));
     expect(posted.filter(message => message.type === 'ack')).toHaveLength(3); expect(write).not.toHaveBeenCalled();
-    await vi.advanceTimersByTimeAsync(58);
+    await vi.advanceTimersByTimeAsync(35);
     expect(write.mock.calls.map(args => args[0])).toEqual(frames.slice(0, 2));
     expect(posted.filter(message => message.type === 'delivered')).toHaveLength(2);
     worker.handle({ type: 'stop' }); await vi.advanceTimersByTimeAsync(0);

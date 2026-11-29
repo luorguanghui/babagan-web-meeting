@@ -17,7 +17,7 @@ export function withNativeScreenBitrateHints(sdp: string, maxBitrate: number): s
     if (!/^m=video\s+(?!0(?:\s|\/))\d+\s/.test(section[0])) { result.push(...section); continue; }
     const payloads = new Set(section[0].split(/\s+/).slice(3));
     const codecs = new Set(section.flatMap(line => {
-      const match = /^a=rtpmap:(\d+)\s+(H264|AV1|VP8|VP9)\/90000(?:\s|$)/i.exec(line);
+      const match = /^a=rtpmap:(\d+)\s+(H264|H265|AV1|VP8|VP9)\/90000(?:\s|$)/i.exec(line);
       return match && payloads.has(match[1]) ? [match[1]] : [];
     }));
     const configured = new Set<string>();

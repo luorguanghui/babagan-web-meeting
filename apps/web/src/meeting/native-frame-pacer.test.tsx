@@ -14,7 +14,7 @@ it('smooths packet arrival jitter using original timestamps without duplicating 
   await vi.advanceTimersByTimeAsync(19); pacer.push(frames[3]);
   await vi.advanceTimersByTimeAsync(100);
   expect(delivered.map(item => item.frame)).toEqual(frames);
-  expect(delivered.map(item => item.at)).toEqual([40, 57, 74, 90]);
+  expect(delivered.map(item => item.at)).toEqual([17, 34, 50, 67]);
   for (const value of frames) expect(value.close).toHaveBeenCalledOnce();
   await vi.advanceTimersByTimeAsync(1000); expect(delivered).toHaveLength(4);
   pacer.close();

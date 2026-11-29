@@ -29,7 +29,7 @@ export class NativeFramePacer<T extends PacedFrame> {
     if (this.closed) { frame.close(); return; }
     const now = this.now();
     if (this.anchorTimestamp === undefined || (!this.queue.length && Math.abs(this.due(frame) - now) > 250)) {
-      this.anchorTimestamp = frame.timestamp; this.anchorTime = now + 40;
+      this.anchorTimestamp = frame.timestamp; this.anchorTime = now + this.interval;
     }
     this.queue.push(frame);
     if (this.queue.length > 4) {

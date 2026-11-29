@@ -9,6 +9,12 @@ describe('native screen bandwidth probe ceiling', () => {
     expect(result).toContain('a=fmtp:97 apt=96\r\n'); expect(result).toContain('a=fmtp:111 stereo=1\r\n');
     expect(result).not.toContain('x-google-min-bitrate');
   });
+  it('uses the per-viewer ceiling for HEVC while preserving its negotiated profile', () => {
+    const sdp = 'm=video 9 RTP/SAVPF 103\na=rtpmap:103 H265/90000\na=fmtp:103 profile-id=1;tier-flag=0\n';
+    expect(withNativeScreenBitrateHints(sdp, 10_000_000)).toContain(
+      'a=fmtp:103 profile-id=1;tier-flag=0;x-google-start-bitrate=10000;x-google-max-bitrate=10000\n'
+    );
+  });
   it('replaces existing hints idempotently when a viewer fair-share cap is lower', () => {
     const sdp='m=video 9 RTP/SAVPF 96\na=rtpmap:96 VP8/90000\na=fmtp:96 x-google-start-bitrate=20000;x-google-max-bitrate=20000;foo=bar\n';
     const result=withNativeScreenBitrateHints(sdp,10_000_000);

@@ -616,7 +616,7 @@ class P2pShareControllerImpl implements P2pShareController {
     try {
       if (session.videoTransceiver) {
         session.codecSelection = await applyBrowserVideoCodecPreference(session.videoTransceiver, session.options,
-          session.options.encodingPreference ?? 'hardware', session.videoSender?.track?.getSettings?.() ?? {});
+          session.options.encodingPreference ?? 'hardware', session.videoSender?.track?.getSettings?.() ?? {}, 'p2p');
       }
       if (session.pcClosed || this.sessions.get(session.identity) !== session) return;
       if (session.videoSender) {

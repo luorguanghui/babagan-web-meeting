@@ -92,6 +92,21 @@ describe('native capture Auto offer', () => {
     expect(setCodecPreferences).toHaveBeenCalledWith([av1, high, baseline, vp8, rtx]);
   });
 
+  it.each([true, false])('prefers even software AV1, then mutually negotiated efficient HEVC (HEVC efficient: %s)', async efficient => {
+    const hevc = { mimeType: 'video/H265', clockRate: 90000, sdpFmtpLine: 'profile-id=1;tier-flag=0' };
+    vi.stubGlobal('RTCRtpSender', { getCapabilities: () => ({ codecs: [vp8, high, hevc, av1, rtx] }) });
+    vi.stubGlobal('navigator', { mediaCapabilities: { encodingInfo: async (config: MediaEncodingConfiguration) => ({
+      supported: true, smooth: true, powerEfficient: efficient && config.video!.contentType.startsWith('video/H265')
+    }) } });
+    const setCodecPreferences = vi.fn();
+    const selection = await applyBrowserVideoCodecPreference({ setCodecPreferences } as unknown as RTCRtpTransceiver, nativeOptions, 'hardware', {}, 'p2p');
+    expect(setCodecPreferences).toHaveBeenCalledWith(efficient ? [av1, hevc, high, vp8, rtx] : [av1, high, vp8, rtx]);
+    const h264 = { ...high, payloadType: 96 }, h265 = { ...hevc, payloadType: 97 }, a1 = { ...av1, payloadType: 98 };
+    expect(negotiatedNativeScreenEncoding(selection!, [h264, h265, a1])).toEqual({ codec: a1 });
+    expect(negotiatedNativeScreenEncoding(selection!, [h264, h265])).toEqual({ codec: efficient ? h265 : h264 });
+    expect(negotiatedNativeScreenEncoding(selection!, [h264])).toEqual({ codec: h264 });
+  });
+
   it.each(['absent', 'throws'])('orders advertised formats when the capability probe is %s', async mode => {
     vi.stubGlobal('RTCRtpSender', { getCapabilities: () => ({ codecs: [vp8, high, av1, rtx] }) });
     vi.stubGlobal('navigator', mode === 'absent' ? {} : { mediaCapabilities: { encodingInfo: async () => {
