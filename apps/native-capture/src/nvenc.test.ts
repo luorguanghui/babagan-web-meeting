@@ -1,0 +1,152 @@
+import { execFileSync } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import { PassThrough, Writable } from 'node:stream';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { CaptureSpawner } from './capture.js';
+import { buildNvencArguments, createNvencEncoder, type NvencFrame } from './nvenc.js';
+
+const settings = { width: 1920, height: 1080, frameRate: 60 as const, bitrate: 10_000_000 };
+const flvHeader = Buffer.from('464c5601010000000900000000', 'hex');
+const configuration = Buffer.from('17000000000142c02affe100046742c02a01000268ce', 'hex');
+const idr = Buffer.from('17010000000000000265ab', 'hex');
+const delta = Buffer.from('27010000000000000241cd', 'hex');
+
+function tag(payload: Buffer) {
+  const bytes = Buffer.alloc(15 + payload.length);
+  bytes[0] = 9;
+  bytes.writeUIntBE(payload.length, 1, 3);
+  payload.copy(bytes, 11);
+  bytes.writeUInt32BE(payload.length + 11, bytes.length - 4);
+  return bytes;
+}
+function setup() {
+  const child = Object.assign(new EventEmitter(), {
+    stdin: new Writable({ write(_data, _encoding, cb) { cb(); } }), stdout: new PassThrough(), stderr: new PassThrough(),
+    kill: vi.fn(() => { queueMicrotask(() => child.emit('close', null)); return true; })
+  });
+  const onFrame = vi.fn(), onError = vi.fn();
+  const encoder = createNvencEncoder({ ...settings, width: 4, height: 4, ffmpeg: 'test',
+    spawnProcess: (() => child) as unknown as CaptureSpawner, onFrame, onError });
+  const push = (index: number) => encoder.push({ frame: Buffer.alloc(24, index), captureUs: 40_000 + index * 17_000, index });
+  return { child, encoder, push, onFrame, onError };
+}
+
+describe('NVENC access units', () => {
+  beforeEach(() => { vi.spyOn(performance, 'now').mockReturnValue(0); });
+  afterEach(() => { vi.restoreAllMocks(); });
+  it('reassembles arbitrary pipe boundaries and timestamps key/delta units in capture order', async () => {
+    const { child, encoder, push, onFrame, onError } = setup();
+    expect([push(0), push(4), push(7)]).toEqual([true, true, true]);
+    const wire = Buffer.concat([flvHeader, tag(configuration), tag(idr), tag(delta), tag(idr)]);
+    for (const byte of wire) child.stdout.write(Buffer.from([byte]));
+    expect(onError).not.toHaveBeenCalled();
+    const key = Buffer.from('000000016742c02a0000000168ce0000000165ab', 'hex');
+    expect(onFrame.mock.calls.flat()).toEqual([
+      { index: 0, captureUs: 40000, keyframe: true, data: key },
+      { index: 4, captureUs: 108000, keyframe: false, data: Buffer.from('0000000141cd', 'hex') },
+      { index: 7, captureUs: 159000, keyframe: true, data: key }
+    ]);
+    encoder.stop(); await encoder.done;
+  });
+  it('bounds work awaiting output, admits fresh input after an output, and releases the child on stop', async () => {
+    const { child, encoder, push, onFrame } = setup();
+    const write = vi.spyOn(child.stdin, 'write');
+    const admitted = Array.from({ length: 6 }, (_, i) => push(i));
+    expect(admitted).toEqual([true, true, true, true, true, false]);
+    expect(write).toHaveBeenCalledTimes(4);
+    child.stdout.write(Buffer.concat([flvHeader, tag(configuration), tag(idr)]));
+    expect(write).toHaveBeenNthCalledWith(5, Buffer.alloc(24, 4));
+    expect(push(100)).toBe(true);
+    encoder.stop(); encoder.stop(); await encoder.done;
+    expect(push(101)).toBe(false); expect(child.kill).toHaveBeenCalledTimes(1);
+    child.stdin.emit('drain'); child.stdout.write(tag(delta));
+    expect(onFrame).toHaveBeenCalledTimes(1); expect(write).toHaveBeenCalledTimes(5);
+  });
+  it('closes invalid output and reports encoder failure once', async () => {
+    const { child, encoder, push, onError, onFrame } = setup();
+    push(3);
+    child.stdout.write(Buffer.concat([flvHeader, tag(configuration), tag(Buffer.from('1701000000ffffffffff', 'hex'))]));
+    child.stdin.emit('error', new Error('pipe closed')); await encoder.done;
+    expect(onError).toHaveBeenCalledTimes(1); expect(onFrame).not.toHaveBeenCalled();
+  });
+  it('queues a single input on raw pipe backpressure and preserves its timestamp on drain', async () => {
+    const { child, encoder, push, onFrame } = setup();
+    const write = vi.spyOn(child.stdin, 'write').mockReturnValueOnce(false).mockReturnValueOnce(true);
+    expect(push(0)).toBe(true);
+    expect(push(1)).toBe(true);
+    expect(push(2)).toBe(false);
+    expect(write).toHaveBeenCalledTimes(1);
+    child.stdin.emit('drain');
+    expect(write).toHaveBeenCalledTimes(2);
+    child.stdout.write(Buffer.concat([flvHeader, tag(configuration), tag(idr), tag(delta)]));
+    expect(onFrame.mock.calls.map(([f]) => [f.index, f.captureUs])).toEqual([[0, 40000], [1, 57000]]);
+    encoder.stop(); await encoder.done;
+  });
+  it.each(['drain', 'push'])('drops a waiting frame older than one frame period on %s', async event => {
+    const { child, encoder, push } = setup();
+    const write = vi.spyOn(child.stdin, 'write').mockReturnValueOnce(false).mockReturnValue(true);
+    const clock = vi.spyOn(performance, 'now').mockReturnValue(100);
+    try {
+      expect(push(0)).toBe(true); expect(push(1)).toBe(true);
+      clock.mockReturnValue(117);
+      if (event === 'push') expect(push(2)).toBe(true);
+      child.stdin.emit('drain');
+      if (event === 'drain') expect(push(2)).toBe(true);
+      expect(write.mock.calls.map(([frame]) => (frame as Buffer)[0])).toEqual([0, 2]);
+    } finally { clock.mockRestore(); encoder.stop(); await encoder.done; }
+  });
+  it('rejects an oversized tag before buffering its body', async () => {
+    const { child, encoder, onError } = setup();
+    const header = Buffer.alloc(11);
+    header[0] = 9;
+    header.writeUIntBE(2 * 1024 * 1024 + 6, 1, 3);
+    child.stdout.write(Buffer.concat([flvHeader, header]));
+    await encoder.done;
+    expect(onError).toHaveBeenCalledTimes(1);
+  });
+  it('rejects invalid geometry or bitrate before launch', () => {
+    for (const invalid of [{ width: 1919 }, { height: -2 }, { bitrate: 99_999 }, { bitrate: 40_000_001 }]) {
+      expect(() => buildNvencArguments({ ...settings, ...invalid })).toThrow();
+    }
+  });
+});
+
+const hardwareFfmpeg = process.env.BABAGAN_NVENC_TEST_FFMPEG;
+it.skipIf(!hardwareFfmpeg)('decodes live 1080p60 NVENC output and starts an independent decoder at the second IDR', async () => {
+  const frames: NvencFrame[] = [];
+  const now = () => new Promise(resolve => setTimeout(resolve, 2));
+  const encoder = createNvencEncoder({ ...settings, ffmpeg: hardwareFfmpeg!,
+    onFrame: frame => frames.push(frame), onError: (_code, message) => { error = new Error(message); } });
+  let error: Error | undefined;
+  const source = Buffer.alloc(1920 * 1080 * 3 / 2, 128);
+  for (let i = 0; i < 1920 * 1080; i++) source[i] = 16 + (i % 211);
+  const until = async (condition: () => boolean) => {
+    const deadline = Date.now() + 6000;
+    while (!condition()) {
+      if (error) throw error;
+      if (Date.now() > deadline) throw new Error('Timed out awaiting live encoded output');
+      await now();
+    }
+  };
+  try {
+    for (let i = 0; i < 65; i++) {
+      const pixels = Buffer.from(source);
+      pixels.fill(32 + i * 2, i * 8000, (i + 1) * 8000);
+      await until(() => encoder.push({ index: i, captureUs: Math.round(1000 + i * 1e6 / 60), frame: pixels }));
+      // This lossless decode fixture waits for each output. The live path may drop
+      // a waiting input if the GPU or pipe stalls longer than a capture period.
+      await until(() => frames.length === i + 1);
+    }
+  } finally { encoder.stop(); await encoder.done; }
+  expect(frames.map(f => f.index)).toEqual(Array.from({ length: 65 }, (_, i) => i));
+  expect(frames.filter(f => f.keyframe).map(f => f.index)).toEqual([0, 30, 60]);
+  for (const start of [0, 30]) {
+    const checksum = execFileSync(hardwareFfmpeg!, ['-hide_banner', '-v', 'error', '-xerror', '-f', 'h264', '-i', 'pipe:0',
+      '-fps_mode', 'passthrough', '-f', 'framemd5', 'pipe:1'], {
+      input: Buffer.concat(frames.slice(start).map(f => f.data)), windowsHide: true, timeout: 10_000
+    }).toString();
+    expect(checksum).toMatch(/^#dimensions 0: 1920x1080/m);
+    expect(checksum.match(/^\d+,/gm)).toHaveLength(65 - start);
+    expect(new Set(checksum.split(/\r?\n/).filter(s => /^\d+,/.test(s)).map(s => s.split(',').at(-1))).size).toBe(65 - start);
+  }
+}, 30_000);

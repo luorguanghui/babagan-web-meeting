@@ -13,6 +13,8 @@ export interface NativeCaptureFormat {
   source?: NativeCaptureSourceProof;
   /** Present only when the helper serves per-capture HTTP diagnostics. */
   statsId?: string;
+  /** GET /nvenc/{statsId}?bitrate={bps} yields Annex B units from this capture. */
+  nativeEncoder?: 'h264_nvenc';
 }
 export interface NativeCaptureCounters {
   type: 'stats'; capturedFrames: number; sentFrames: number; droppedFrames: number;
@@ -25,3 +27,5 @@ export type NativeCaptureMessage = NativeCaptureFormat | NativeCaptureCounters
   | { type: 'error'; code: string; message: string } | { type: 'stopped' };
 // Binary messages: BE uint32 magic, BE uint32 sequence, BE float64 capture Unix microseconds,
 // followed by exactly width*height*3/2 bytes of planar I420 BT.709 limited-range pixels.
+// NVENC record: BE uint32 record size, BE uint64 capture Unix microseconds, byte IDR flag (0/1),
+// then one H.264 Annex B access unit. The record size includes the timestamp and flag.

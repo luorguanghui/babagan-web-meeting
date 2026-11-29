@@ -16,7 +16,7 @@ it('grants and revokes desktop capture over the parent pipe and reports its sess
   }
   output.on('data', chunk => { text += chunk; });
   const run = runDesktopHost([], { input, output, verify: async () => {}, createServer: options => createNativeCaptureServer({
-    ...options, preferredPort: 0, getActiveDisplayCount: () => new Promise<number>(() => {}),
+    ...options, preferredPort: 0, probeNvenc: async () => false, getActiveDisplayCount: () => new Promise<number>(() => {}),
     spawnProcess: () => { throw new Error('The test stops capture while display inventory is pending.'); }
   }) });
   try {

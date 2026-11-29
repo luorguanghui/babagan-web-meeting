@@ -25,6 +25,8 @@ import {
 } from './p2p-media-health.js';
 import type { Peer } from './p2p-signaling.js';
 import { advertiseRemoteControl, hasRemoteControl, REMOTE_CONTROL_CHANNEL, REMOTE_CONTROL_CHANNEL_OPTIONS } from './remote-control-protocol.js';
+import type { ScreenEncodingEngine } from './screen-share.js';
+import { canUseNativeNvenc } from './native-capture.js';
 import { ProjectPeerSender } from './software-media/peer-sender.js';
 import type { ProjectStats } from './software-media/encoder.js';
 import { readScreenSenderEncoding, type ScreenQualitySource } from './screen-share-quality.js';
@@ -49,7 +51,7 @@ const P2P_RESOLUTION_RECOVERY_RETRY_MS = 30_000;
 export interface P2pShareOptions {
   nativeCapture?: boolean;
   encodingPreference?: 'hardware' | 'compatible';
-  encodingEngine?: 'project' | 'browser';
+  encodingEngine?: ScreenEncodingEngine;
   maxBitrate: number;
   frameRate: number;
   degradationPreference: RTCDegradationPreference;
@@ -219,6 +221,7 @@ class P2pShareControllerImpl implements P2pShareController {
   private readonly scheduleTransportChecks: (check: () => Promise<void>, intervalMs: number) => () => void;
   private readonly nowMs: () => number;
   private readonly sessions = new Map<string, ViewerSession>();
+  private readonly browserFallbackViewers = new Set<string>();
   private readonly listeners = new Set<(states: ReadonlyMap<string, ViewerSessionState>) => void>();
   private iceConfiguration?: P2pIceServerConfiguration;
   private iceRefreshTimer?: ReturnType<typeof setTimeout>;
@@ -321,6 +324,7 @@ class P2pShareControllerImpl implements P2pShareController {
   }
 
   handleViewerLeft(identity: string): void {
+    this.browserFallbackViewers.delete(identity);
     this.pendingRetryTokens.delete(identity);
     const session = this.sessions.get(identity);
     if (!session) return;
@@ -394,6 +398,7 @@ class P2pShareControllerImpl implements P2pShareController {
     this.iceRefreshTimer = undefined;
     this.activeStream = undefined;
     this.activeOptions = undefined;
+    this.browserFallbackViewers.clear();
 
     this.pendingRetryTokens.clear();
     for (const session of this.sessions.values()) {
@@ -576,10 +581,22 @@ class P2pShareControllerImpl implements P2pShareController {
       directEncoderRecoveryAttempted: false,
       directEncoderRecoveryPending: false
     };
-    if (options.encodingEngine === 'project') {
+    const source = stream.getVideoTracks()[0];
+    const nativeNvenc = options.encodingEngine === 'native-auto' && options.nativeCapture === true
+      && !this.browserFallbackViewers.has(identity)
+      && (options.codec === 'auto' || options.codec === 'h264') && !!source && canUseNativeNvenc(source);
+    if (options.encodingEngine === 'project' || nativeNvenc) {
       const factory = this.deps.createProjectSender ?? (settings => new ProjectPeerSender(settings));
-      session.project = factory({ pc, stream, options, onError: message => {
+      session.project = factory({ pc, stream, options, nativeNvenc, onError: message => {
         if (session.pcClosed || this.sessions.get(identity) !== session) return;
+        if (nativeNvenc) {
+          this.browserFallbackViewers.add(identity);
+          this.closeSession(session);
+          const replacement = this.createSession(identity, stream, options, iceConfiguration, 'encoder-recovery');
+          this.emit();
+          void this.rebalanceBitrates().then(() => this.establishSession(replacement));
+          return;
+        }
         session.projectError = message; this.clearTimers(session); this.closePc(session); session.state = 'closed';
         this.deps.signaling.sendBye(identity, message.slice(0, 512)); this.emit(); this.deps.onProjectMediaError?.(message);
       } });
@@ -591,7 +608,7 @@ class P2pShareControllerImpl implements P2pShareController {
       session.videoTransceiver = transceiver;
       session.videoSender = transceiver.sender;
     }
-    for (const track of options.encodingEngine === 'project' ? [] : stream.getAudioTracks().slice(0, 1)) {
+    for (const track of session.project ? [] : stream.getAudioTracks().slice(0, 1)) {
       track.contentHint = 'music';
       pc.addTrack(track, stream);
     }

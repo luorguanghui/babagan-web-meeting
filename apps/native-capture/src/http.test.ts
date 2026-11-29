@@ -4,13 +4,14 @@ import { request, type IncomingMessage } from 'node:http';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { WebSocket } from 'ws';
 import { createNativeCaptureServer, type NativeCaptureServer, type NativeCaptureServerOptions } from './server.js';
+import type { createNvencEncoder } from './nvenc.js';
 
 const servers: NativeCaptureServer[] = [];
 const clients: WebSocket[] = [];
 const validStream = "process.stderr.write('[Parsed_showinfo_1 @ 1] n:0 pts:0 pts_time:0 pos:-1\\n');process.stdout.write('YUV4MPEG2 W4 H2 F60:1 Ip C420mpeg2\\nFRAME\\nabcdefghijkl');";
 afterEach(async () => { clients.splice(0).forEach((client) => client.terminate()); await Promise.all(servers.splice(0).map((server) => server.close())); });
 async function helper(options: NativeCaptureServerOptions = {}) {
-  const server = await createNativeCaptureServer({ getActiveDisplayCount: async () => 1, ...options });
+  const server = await createNativeCaptureServer({ getActiveDisplayCount: async () => 1, probeNvenc: async () => false, ...options });
   servers.push(server); return server;
 }
 function headers(server: NativeCaptureServer, token = server.token) { return { Origin: server.origin, Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }; }
@@ -35,6 +36,88 @@ describe('desktop capture authorization', () => {
   const sessionId = '210b2be3-8836-4e1a-bdac-3cfc19937220';
   const otherSessionId = '39609ffd-3810-4480-874e-f92a2d03a409';
   const source = '{"frameRate":60,"sourcePolicy":"single-active-monitor"}';
+
+  it('encodes only the current authorized frames and closes all delegated streams on revocation', async () => {
+    const ffmpeg = 'custom-ffmpeg';
+    const probe = vi.fn(async (executable: string) => executable === ffmpeg);
+    const capture = vi.fn(() => spawn(process.execPath, ['-e', validStream + 'setInterval(()=>{},1000);'], { windowsHide: true }));
+    const stopEncoder = vi.fn();
+    const encode: typeof createNvencEncoder = options => {
+      expect(options).toMatchObject({ ffmpeg, width: 4, height: 2, frameRate: 60, bitrate: 5_000_000 });
+      let finish!: () => void;
+      const done = new Promise<void>(resolve => { finish = resolve; });
+      return { done, stop() { stopEncoder(); finish(); }, push(frame) {
+        expect(frame.frame.toString()).toBe('abcdefghijkl');
+        options.onFrame({ keyframe: true, captureUs: frame.captureUs, index: frame.index, data: Buffer.from([0, 0, 1, 0x65]) });
+        return true;
+      } };
+    };
+    const server = await helper({ ffmpeg, requireDesktopGrant: true, spawnProcess: capture, probeNvenc: probe, createEncoder: encode });
+    const token = server.grantCapture(sessionId)!;
+    const raw = await startStreaming(server, token, source);
+    const chunks: Buffer[] = [];
+    raw.on('error', () => {}); raw.on('data', chunk => chunks.push(chunk));
+    const { format, timestamp } = await vi.waitFor(() => {
+      const buf = Buffer.concat(chunks);
+      expect(buf.length).toBeGreaterThan(4);
+      const end = 4 + buf.readUInt32BE(0);
+      expect(buf.length).toBeGreaterThanOrEqual(end + 28);
+      return { format: JSON.parse(buf.subarray(4, end).toString()), timestamp: buf.readDoubleBE(end + 8) };
+    });
+    expect(format.nativeEncoder).toBe('h264_nvenc');
+    expect(probe).toHaveBeenCalledTimes(1);
+    expect(probe.mock.calls[0][0]).toBe(ffmpeg);
+    const path = `/nvenc/${format.statsId}?bitrate=5000000`;
+    const query = { method: 'GET', path, headers: headers(server, token), body: '' };
+    expect((await call(server, { ...query, headers: headers(server, 'incorrect') })).status).toBe(403);
+    expect((await call(server, { ...query, headers: { ...query.headers, Origin: 'https://other.example' } })).status).toBe(403);
+    expect((await call(server, { ...query, path: '/nvenc/' + 'a'.repeat(32) + '?bitrate=5000000' })).status).toBe(404);
+    for (const bad of ['0', '40000001', 'NaN', '5000000&bitrate=1']) {
+      expect((await call(server, { ...query, path: path.replace('5000000', bad) })).status).toBeGreaterThanOrEqual(400);
+    }
+    expect((await call(server, { method: 'OPTIONS', path, body: '', headers: {
+      Origin: server.origin, 'Access-Control-Request-Method': 'GET', 'Access-Control-Request-Headers': 'authorization'
+    } })).status).toBe(204);
+
+    const open = () => new Promise<IncomingMessage>((resolve, reject) => {
+      const req = request({ hostname: '127.0.0.1', port: server.port, ...query }, resolve);
+      req.on('error', reject); req.end();
+    });
+    const responses = await Promise.all(Array.from({ length: 4 }, open));
+    for (const response of responses) {
+      expect(response.statusCode).toBe(200);
+      const parts: Buffer[] = [];
+      response.on('error', () => {}); response.on('data', chunk => parts.push(chunk));
+      await vi.waitFor(() => expect(Buffer.concat(parts)).toHaveLength(17));
+      const record = Buffer.concat(parts);
+      expect(record.readUInt32BE(0)).toBe(13);
+      expect(record.readBigUInt64BE(4)).toBe(BigInt(timestamp));
+      expect([...record.subarray(12)]).toEqual([1, 0, 0, 1, 0x65]);
+    }
+    expect((await call(server, query)).status).toBe(429);
+    responses[0].destroy();
+    await vi.waitFor(() => expect(stopEncoder).toHaveBeenCalledTimes(1));
+    const replacement = await open();
+    expect(replacement.statusCode).toBe(200); replacement.on('error', () => {}); replacement.resume();
+    server.revokeCapture(sessionId);
+    await vi.waitFor(() => expect(stopEncoder).toHaveBeenCalledTimes(5));
+    expect((await call(server, query)).status).toBe(403);
+    expect(capture).toHaveBeenCalledTimes(1);
+  });
+
+  it('rechecks the desktop grant after probing the encoder', async () => {
+    let finish!: (available: boolean) => void;
+    const probe = vi.fn(() => new Promise<boolean>(resolve => { finish = resolve; }));
+    const capture = vi.fn(() => { throw new Error('Revoked capture started'); });
+    const server = await helper({ requireDesktopGrant: true, probeNvenc: probe, spawnProcess: capture });
+    const token = server.grantCapture(sessionId)!;
+    const started = call(server, { body: source, headers: headers(server, token) });
+    await vi.waitFor(() => expect(probe).toHaveBeenCalledOnce());
+    server.revokeCapture(sessionId);
+    finish(true);
+    expect((await started).status).toBe(403);
+    expect(capture).not.toHaveBeenCalled();
+  });
 
   it('rejects legacy bearer and WebSocket start before a grant', async () => {
     const server = await helper({ requireDesktopGrant: true,
@@ -119,6 +202,59 @@ describe('desktop capture authorization', () => {
 });
 
 describe('authenticated HTTP native frame stream', () => {
+  it('keeps raw I420 capture available and caches a failed encoder probe across sessions', async () => {
+    const probe = vi.fn(async () => { throw new Error('No NVIDIA driver'); });
+    const server = await helper({ probeNvenc: probe, spawnProcess: () =>
+      spawn(process.execPath, ['-e', validStream], { windowsHide: true }) });
+    for (let i = 0; i < 2; i++) {
+      const result = await call(server);
+      expect(result.status).toBe(200);
+      const end = 4 + result.body.readUInt32BE(0);
+      expect(JSON.parse(result.body.subarray(4, end).toString()).nativeEncoder).toBeUndefined();
+      expect(result.body.subarray(end + 16).toString()).toBe('abcdefghijkl');
+    }
+    expect(probe).toHaveBeenCalledOnce();
+  });
+
+  it('waits for a fresh frame when an encoder joins during desktop recovery', async () => {
+    let available = false, attempts = 0, paused!: () => void, attached!: () => void;
+    const reachedPause = new Promise<void>(resolve => { paused = resolve; });
+    const reachedEncoder = new Promise<void>(resolve => { attached = resolve; });
+    const push = vi.fn();
+    const encode: typeof createNvencEncoder = options => {
+      attached();
+      let finish!: () => void;
+      return { done: new Promise<void>(resolve => { finish = resolve; }), stop: () => finish(), push(frame) {
+        push(frame.frame.toString());
+        options.onFrame({ index: frame.index, captureUs: frame.captureUs, keyframe: true, data: Buffer.from([0, 0, 1, 0x65]) });
+        return true;
+      } };
+    };
+    const server = await helper({ probeNvenc: async () => true, createEncoder: encode, getDesktopAvailability: async () => available,
+      onDiagnostic: event => { if (event.event === 'paused') paused(); }, spawnProcess: () => {
+        const fixture = attempts++ === 0 ? validStream + "setTimeout(()=>process.stderr.write('Desktop duplication access denied\\n'),100);"
+          : validStream.replace('abcdefghijkl', 'mnopqrstuvwx');
+        return spawn(process.execPath, ['-e', fixture + 'setInterval(()=>{},1000);'], { windowsHide: true });
+      } });
+    const raw = await startStreaming(server);
+    const chunks: Buffer[] = []; raw.on('error', () => {}); raw.on('data', chunk => chunks.push(chunk));
+    await reachedPause;
+    const buf = Buffer.concat(chunks);
+    const format = JSON.parse(buf.subarray(4, 4 + buf.readUInt32BE(0)).toString());
+    const response = new Promise<IncomingMessage>((resolve, reject) => {
+      const req = request({ hostname: '127.0.0.1', port: server.port, path: `/nvenc/${format.statsId}?bitrate=8000000`,
+        method: 'GET', headers: headers(server) }, resolve);
+      req.on('error', reject); req.end();
+    });
+    await reachedEncoder;
+    expect(push).not.toHaveBeenCalled();
+    available = true;
+    const stream = await response;
+    stream.on('error', () => {}); stream.resume();
+    expect(push.mock.calls).toEqual([['mnopqrstuvwx']]);
+    expect(attempts).toBe(2);
+    stream.destroy();
+  });
   it('does not spawn after an attested HTTP request is aborted during display inventory', async () => {
     let resolveCount!: (count: number) => void, checked!: () => void, stopped!: () => void, spawned = false;
     const inventory = new Promise<number>(resolve => { resolveCount = resolve; });

@@ -1,0 +1,106 @@
+<!doctype html><meta charset="utf-8"><title>Native NVENC P2P diagnostic</title>
+<video autoplay playsinline muted width="960" height="540"></video>
+<script type="module">
+import { openNativeVideoTrack, canUseNativeNvenc, getNativePacingStats } from '/apps/web/src/meeting/native-capture.ts';
+import { createP2pShareController } from '/apps/web/src/meeting/p2p-share-controller.ts';
+import { P2pViewerController } from '/apps/web/src/meeting/p2p-viewer-controller.ts';
+import { FrameAssembler, MEDIA_LABEL, parseFragment } from '/apps/web/src/meeting/software-media/protocol.ts';
+
+const { role, session } = Object.fromEntries(new URLSearchParams(location.search));
+const bus = new BroadcastChannel('nvenc-p2p-' + session);
+const video = document.querySelector('video');
+const errors = [], offers = [], channels = [];
+const drawAges = [];
+const seconds = [];
+let measurementStart, inspector, generation;
+function count(field, increment = 1) {
+  if (measurementStart === undefined) return;
+  const second = Math.floor((performance.now() - measurementStart) / 1000);
+  seconds[second] ??= { received: 0, presented: 0 };
+  seconds[second][field] += increment;
+}
+let share, viewer, pc, track, presentedFrames = 0;
+const report = reason => errors.push(String(reason));
+const send = type => (_to, value, generation) => bus.postMessage({ type, value, generation });
+const peer = (iceServers, iceTransportPolicy) => {
+  pc = new RTCPeerConnection({ iceServers, iceTransportPolicy });
+  pc.addEventListener('datachannel', ({ channel }) => {
+    channels.push({ label: channel.label, protocol: channel.protocol, ordered: channel.ordered, maxRetransmits: channel.maxRetransmits });
+    if (channel.label === MEDIA_LABEL) channel.addEventListener('message', ({ data }) => {
+      if (!(data instanceof ArrayBuffer)) return;
+      const id = parseFragment(data).generation;
+      if (generation !== id) { generation = id; inspector = new FrameAssembler(id); }
+      if (inspector.push(data, performance.now())?.kind === 'video') count('received');
+    });
+  });
+  return pc;
+};
+
+if (role === 'viewer') {
+  // Observe the production renderer after its real draw. VideoDecoder retains the sender's capture timestamp.
+  const draw = CanvasRenderingContext2D.prototype.drawImage;
+  CanvasRenderingContext2D.prototype.drawImage = function(image, ...args) {
+    const result = Reflect.apply(draw, this, [image, ...args]);
+    if (image instanceof VideoFrame) drawAges.push(performance.timeOrigin + performance.now() - image.timestamp / 1000);
+    return result;
+  };
+  viewer = new P2pViewerController({ sendAnswer: send('answer'), sendIce: send('ice'), sendMediaReady: send('mediaReady'),
+    sendRetry: send('retry'), sendBye: send('bye') }, [], {
+    createPeerConnection: peer, onFallback: () => report('Viewer switched to SFU'), onProjectMediaError: report
+  });
+  viewer.subscribe(() => {
+    const stream = viewer.getStream();
+    if (stream && video.srcObject !== stream) { video.srcObject = stream; void video.play().catch(report); }
+  });
+  const presented = (_time, metadata) => {
+    count('presented', metadata.presentedFrames - presentedFrames);
+    presentedFrames = metadata.presentedFrames; video.requestVideoFrameCallback(presented);
+  };
+  video.requestVideoFrameCallback(presented);
+} else {
+  share = createP2pShareController({ slug: 'synthetic', fetchIceServers: async () => [], createPeerConnection: peer,
+    onViewerFallback: () => report('Sender switched to SFU'), onProjectMediaError: report,
+    signaling: { sendOffer: (_to, sdp, generation) => {
+      offers.push({ videoRtp: /^m=video /m.test(sdp), application: /^m=application /m.test(sdp) });
+      send('offer')(_to, sdp, generation);
+    }, sendIce: send('ice'), sendBye: send('bye') }
+  });
+}
+bus.onmessage = async ({ data: { type, value, generation } }) => {
+  try {
+    if (role === 'viewer') {
+      if (type === 'offer') await viewer.acceptOffer('sender', value, generation);
+      if (type === 'ice') await viewer.handleIce('sender', value, generation);
+    } else {
+      if (type === 'answer') await share.handleAnswer('viewer', value, generation);
+      if (type === 'ice') await share.handleIce('viewer', value, generation);
+      if (type === 'mediaReady') share.handleMediaReady('viewer', value);
+      if (type === 'retry') share.handleRetry('viewer');
+    }
+  } catch (error) { report(error); }
+};
+
+window.start = async ({ port, token, bitrate }) => {
+  track = await openNativeVideoTrack({ port, token }, 60, { sourcePolicy: 'single-active-monitor' });
+  await share.start(new MediaStream([track]), { nativeCapture: true, encodingEngine: 'native-auto',
+    codec: 'auto', frameRate: 60, maxBitrate: bitrate, degradationPreference: 'maintain-framerate' }, [{ identity: 'viewer', nickname: 'Viewer' }]);
+};
+window.measure = () => { measurementStart = performance.now(); };
+window.completeSeconds = () => Array.from({ length: Math.floor((performance.now() - measurementStart) / 1000) },
+  (_, i) => seconds[i] ?? { received: 0, presented: 0 });
+window.snapshot = async () => {
+  const stats = pc ? [...(await pc.getStats()).values()] : [];
+  const pair = stats.find(s => s.id === stats.find(s => s.type === 'transport')?.selectedCandidatePairId);
+  const candidate = stats.find(s => s.id === pair?.localCandidateId);
+  const transport = { pair: pair?.state, candidate: candidate?.candidateType, protocol: candidate?.protocol,
+    dtls: stats.find(s => s.type === 'transport')?.dtlsState,
+    dataChannels: stats.filter(s => s.type === 'data-channel').map(({ label, state, messagesSent, messagesReceived }) =>
+      ({ label, state, messagesSent, messagesReceived })),
+    videoRtp: stats.some(s => (s.type === 'outbound-rtp' || s.type === 'inbound-rtp') && s.kind === 'video') };
+  return { time: performance.timeOrigin + performance.now(), state: share?.getViewerStates().get('viewer') ?? viewer?.getState(),
+    project: share?.getEncodingDiagnostics().get('viewer')?.project ?? viewer?.getProjectStats(),
+    nvencAdvertised: track ? canUseNativeNvenc(track) : undefined, capture: track ? getNativePacingStats(track) : undefined,
+    channels, offers, transport, errors, presentedFrames, drawAges: drawAges.splice(0), videoWidth: video.videoWidth, videoHeight: video.videoHeight };
+};
+window.shutdown = async () => { await share?.stop(); viewer?.close(); track?.stop(); bus.close(); };
+</script>

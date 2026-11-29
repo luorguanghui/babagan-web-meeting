@@ -1,6 +1,8 @@
 # Windows native screen capture
 
-This local helper supplies I420 video frames to the existing meeting page. The page continues to own screen-share permission, system audio, WebRTC encoding, P2P, TURN and SFU transport. Native mode currently requires Windows and **exactly one active display**; it refuses ambiguous display layouts instead of guessing which desktop the browser selected.
+Native whole-screen capture requires Windows and **exactly one active display**. The page manages screen selection, system audio and transport. The helper supplies I420 frames for preview and for browser-encoded shares.
+
+For P2P shares, the Windows client's default engine also tries FFmpeg's H.264 NVENC encoder when the codec is Auto or H.264. The helper opens a real hardware encoder to check availability and encodes the same authorized capture for each viewer's bitrate budget. Viewers decode the resulting H.264 stream with WebCodecs. An incompatible viewer falls back to WebRTC video for their connection. Select **Browser encoding** to use the original path explicitly. SFU shares continue to use the browser encoder. Connection statistics show **FFmpeg / h264_nvenc** when the native path is active.
 
 Requirements: Node 24, the repository's pnpm dependencies, Microsoft Edge, and an FFmpeg build whose `-hide_banner -h filter=ddagrab` output lists the boolean `dup_frames` option. Merely having `ddagrab` is insufficient: older builds can repeat the previous desktop frame internally without providing an opt-out. The CLI inspects this feature before reporting readiness and rejects incompatible builds with an actionable `--ffmpeg`/`BABAGAN_FFMPEG` error. PowerShell 7 is required only for the convenience launcher. A compatible portable FFmpeg can be selected without replacing any system installation.
 

@@ -34,6 +34,7 @@ export class ProjectPeerReceiver {
     if (this.closed) { channel.close(); return; }
     if (channel.label === CONTROL_LABEL && !this.control) {
       this.control = channel;
+      if (channel.protocol === 'h264_nvenc') this.stats.implementation = 'h264_nvenc';
       channel.onmessage = event => { void this.controlMessage(String(event.data)).catch(error => this.deps.onError(String(error))); };
       const hello = async () => {
         const codecs: Array<'h264' | 'vp8'> = [];

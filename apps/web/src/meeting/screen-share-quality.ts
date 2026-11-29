@@ -141,7 +141,7 @@ export class ScreenShareQualityRecorder {
       rtc: readRtcQuality(this.role, snapshot, previous),
       project: project && {
         codec: project.codec, width: project.width, height: project.height,
-        captureFps: finite(project.rawFps), encodedFps: finite(project.encodedFps),
+        captureFps: project.implementation === 'h264_nvenc' ? undefined : finite(project.rawFps), encodedFps: finite(project.encodedFps),
         decodedFps: finite(project.decodedFps), renderedFps: finite(project.renderedFps),
         sentBps: finite(project.sentBps), encodeMs: project.encodeMs, queueDrops: project.queueDrops,
         expiredDrops: project.expiredDrops, droppedFrames: project.droppedFrames

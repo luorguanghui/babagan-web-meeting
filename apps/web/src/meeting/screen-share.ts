@@ -11,6 +11,8 @@ import { isNativeCaptureTrack } from './native-capture.js';
 import { abortableCapture, captureAborted, stopCaptureStream } from './capture-abort.js';
 import { isAndroidPlaybackAudioTrack } from '../client/android-capture.js';
 
+export type ScreenEncodingEngine = 'native-auto' | 'browser' | 'project';
+
 export interface ScreenShareQualityPreset {
   width: number;
   height: number;
@@ -81,7 +83,7 @@ export interface ScreenShareController {
     codec?: ScreenShareCodec,
     maxBitrate?: ScreenShareBitrate,
     quality?: ScreenShareQuality,
-    encodingEngine?: 'project' | 'browser'
+    encodingEngine?: ScreenEncodingEngine
   ): Promise<void>;
   stop(): Promise<void>;
   getState(): ScreenShareState;
@@ -124,7 +126,7 @@ class BrowserScreenShareController implements ScreenShareController {
     codec: ScreenShareCodec = 'h264',
     maxBitrate: ScreenShareBitrate = screenShareDefaultBitrate,
     quality: ScreenShareQuality = screenShareDefaultQuality,
-    encodingEngine?: 'project' | 'browser'
+    encodingEngine?: ScreenEncodingEngine
   ): Promise<void> {
     const request = ++this.startRequest;
     if (this.stopPromise) await this.stopPromise;
@@ -144,7 +146,7 @@ class BrowserScreenShareController implements ScreenShareController {
   }
 
   private async startCapture(codec: ScreenShareCodec, maxBitrate: ScreenShareBitrate,
-    quality: ScreenShareQuality, encodingEngine: 'project' | 'browser' | undefined, myGen: number, signal: AbortSignal): Promise<void> {
+    quality: ScreenShareQuality, encodingEngine: ScreenEncodingEngine | undefined, myGen: number, signal: AbortSignal): Promise<void> {
     const settings = screenShareQualityPresets[quality];
     let grantAcquired = false;
     let publicationStarted = false;
@@ -416,7 +418,7 @@ export interface HybridScreenSharePublisherDependencies {
 export interface ScreenSharePublishOptions {
   nativeCapture?: boolean;
   encodingPreference?: 'hardware' | 'compatible';
-  encodingEngine?: 'project' | 'browser';
+  encodingEngine?: ScreenEncodingEngine;
   maxBitrate: number;
   frameRate: number;
   degradationPreference: RTCDegradationPreference;

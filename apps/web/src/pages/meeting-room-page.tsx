@@ -58,6 +58,7 @@ import {
   HybridScreenSharePublisher,
   screenShareDefaultQuality,
   type ScreenShareBitrate,
+  type ScreenEncodingEngine,
   type ScreenSharePublishOptions,
   type ScreenShareState,
   type UnrestrictedSystemAudioChoice
@@ -304,7 +305,7 @@ export function MeetingRoomPage({
   const cfPublisherRef = useRef<CloudflareScreenRecovery | undefined>(undefined);
   const cfRelayRef = useRef<CloudflareTurnFallback | undefined>(undefined);
   const cfRelayRequestedRef = useRef(false);
-  const [screenEncodingEngine, setScreenEncodingEngine] = useState<'project' | 'browser'>('browser');
+  const [screenEncodingEngine, setScreenEncodingEngine] = useState<ScreenEncodingEngine>(isWindowsClient || nativeCaptureConnection ? 'native-auto' : 'browser');
   const [browserEncodingPreference, setBrowserEncodingPreference] = useState<'hardware' | 'compatible'>('hardware');
   const browserEncodingPreferenceRef = useRef<'hardware' | 'compatible'>('hardware');
   const [projectMediaError, setProjectMediaError] = useState<string>();
@@ -1348,13 +1349,14 @@ export function MeetingRoomPage({
     screenShareStopping: screenState.status === 'stopping',
     screenCodec,
     screenSourceTransport,
-    onScreenSourceTransportChange: (transport) => { screenSourceTransportRef.current = transport; setScreenSourceTransport(transport); if (transport !== 'p2p') setScreenEncodingEngine('browser'); },
+    onScreenSourceTransportChange: (transport) => { screenSourceTransportRef.current = transport; setScreenSourceTransport(transport); },
     cloudflareSfuAvailable: cf.available,
     cloudflareMoqAvailable: moq.publishAvailable,
     browserEncodingPreference,
     onBrowserEncodingPreferenceChange: (value: 'hardware' | 'compatible') => {
       browserEncodingPreferenceRef.current = value; setBrowserEncodingPreference(value);
     },
+    nativeEncodingAvailable: Boolean(isWindowsClient || nativeCaptureConnection),
     screenEncodingEngine,
     nativeCaptureAvailable: Boolean(nativeCaptureConnection) || isAndroidClient || nativeDisplayConsent || nativeDisplayPicker,
     nativeCapturePlatform: clientHost?.platform,

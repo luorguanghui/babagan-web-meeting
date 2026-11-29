@@ -7,6 +7,8 @@ import { createRecoveringCaptureSession as createCaptureSession, type CaptureDia
 import { FrameSender } from './frame-sender.js';
 import { sendControl as send } from './control-sender.js';
 import { HttpCaptureError, httpFrameTransport, readHttpStart, writeHttpError, writeHttpFormat } from './http-stream.js';
+import { CaptureNvencStreams, probeNvenc } from './nvenc-http.js';
+import type { createNvencEncoder } from './nvenc.js';
 
 export const PREFERRED_NATIVE_CAPTURE_PORT = 6851;
 
@@ -16,6 +18,8 @@ export interface NativeCaptureServerOptions {
   preferredPort?: number;
   requireDesktopGrant?: boolean;
   spawnProcess?: CaptureSpawner;
+  probeNvenc?: typeof probeNvenc;
+  createEncoder?: typeof createNvencEncoder;
   startupTimeoutMs?: number;
   statsIntervalMs?: number;
   getActiveDisplayCount?: () => Promise<number>;
@@ -66,6 +70,8 @@ export async function createNativeCaptureServer(options: NativeCaptureServerOpti
   const token = requireDesktopGrant ? undefined : randomBytes(32).toString('base64url');
   const capability = token ? Buffer.from(`auth.${token}`) : undefined;
   const legacyBearer = token ? Buffer.from(`Bearer ${token}`) : undefined;
+  const probeController = new AbortController();
+  let nvencCapability: Promise<boolean> | undefined;
   let pendingDesktopGrant: PendingDesktopGrant | undefined;
   const clearGrant = () => {
     clearTimeout(pendingDesktopGrant?.expiry);
@@ -81,13 +87,15 @@ export async function createNativeCaptureServer(options: NativeCaptureServerOpti
       writeHttpError(response, status, code, message);
     };
     const statsId = /^\/capture-stats\/([a-f0-9]{32})$/.exec(request.url ?? '')?.[1];
-    if (closing || (request.url !== '/frames-http' && !statsId) || request.headers.origin !== origin) {
+    const nvenc = /^\/nvenc\/([a-f0-9]{32})\?bitrate=([0-9]{1,8})$/.exec(request.url ?? '');
+    const captureId = statsId ?? nvenc?.[1];
+    if (closing || (request.url !== '/frames-http' && !captureId) || request.headers.origin !== origin) {
       rejectRequest(403, 'unauthorized', 'Native capture request is not authorized.'); return;
     }
     response.setHeader('Access-Control-Allow-Origin', origin);
     response.setHeader('Vary', 'Origin');
-    const method = statsId ? 'GET' : 'POST';
-    const allowedHeaders = statsId ? 'authorization' : 'authorization,content-type';
+    const method = captureId ? 'GET' : 'POST';
+    const allowedHeaders = captureId ? 'authorization' : 'authorization,content-type';
     if (request.method === 'OPTIONS') {
       const headers = (request.headers['access-control-request-headers'] ?? '').toLowerCase().split(',').map((header) => header.trim()).sort();
       if (request.headers['access-control-request-method'] !== method || headers.join(',') !== allowedHeaders) {
@@ -98,15 +106,23 @@ export async function createNativeCaptureServer(options: NativeCaptureServerOpti
       response.end(); return;
     }
     const supplied = Buffer.from(request.headers.authorization ?? '');
-    const grant = statsId ? undefined : currentGrant();
-    const bearer = statsId ? owner?.desktopAuthorization?.bearer ?? legacyBearer : grant?.bearer ?? legacyBearer;
+    const grant = captureId ? undefined : currentGrant();
+    const bearer = captureId ? owner?.desktopAuthorization?.bearer ?? legacyBearer : grant?.bearer ?? legacyBearer;
     if (request.method !== method || !matchesCapability(supplied, bearer)) {
       rejectRequest(403, 'unauthorized', 'Native capture request is not authorized.'); return;
     }
-    if (statsId) {
+    if (captureId) {
       const stats = owner?.httpStats;
-      if (stats?.id !== statsId || stats.response.destroyed || stats.response.writableEnded) {
-        writeHttpError(response, 404, 'capture_inactive', 'Native capture statistics are no longer available.'); return;
+      if (stats?.id !== captureId || stats.response.destroyed || stats.response.writableEnded) {
+        writeHttpError(response, 404, 'capture_inactive', 'Native capture is no longer available.'); return;
+      }
+      if (nvenc) {
+        const bitrate = Number(nvenc[2]);
+        if (bitrate < 100_000 || bitrate > 40_000_000) {
+          writeHttpError(response, 400, 'invalid_bitrate', 'Requested encoder bitrate is outside the supported range.'); return;
+        }
+        if (!stats.encoders) { writeHttpError(response, 503, 'encoder_unavailable', 'Native H.264 encoding is unavailable.'); return; }
+        stats.encoders.open(response, bitrate); return;
       }
       response.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
       response.end(JSON.stringify({ ...stats.sender.stats(), at: performance.now() }));
@@ -118,6 +134,11 @@ export async function createNativeCaptureServer(options: NativeCaptureServerOpti
     void (async () => {
       try {
         const { frameRate, sourcePolicy } = await readHttpStart(request);
+        if (response.destroyed || closing) return;
+        // Concurrent starts share one bounded synthetic probe. Check the grant
+        // again below because revocation and expiry can occur during the probe.
+        nvencCapability ??= (options.probeNvenc ?? probeNvenc)(ffmpeg, probeController.signal).catch(() => false);
+        const hasNvenc = await nvencCapability;
         if (response.destroyed || closing) return;
         if (requireDesktopGrant) {
           // The parent can revoke or expire authorization while the HTTP body arrives.
@@ -132,21 +153,29 @@ export async function createNativeCaptureServer(options: NativeCaptureServerOpti
         if (owner) { rejectRequest(409, 'capture_busy', 'A capture is already active. Stop it before starting another.'); return; }
         const sender = new FrameSender(httpFrameTransport(response));
         const id = randomBytes(16).toString('hex');
+        const encoders = hasNvenc ? new CaptureNvencStreams(ffmpeg, options.createEncoder) : undefined;
         const session = createCaptureSession({ ffmpeg, frameRate, sourcePolicy, spawnProcess: options.spawnProcess,
           startupTimeoutMs: options.startupTimeoutMs, getActiveDisplayCount: options.getActiveDisplayCount,
           getDesktopAvailability: options.getDesktopAvailability, onDiagnostic: options.onDiagnostic,
-          onFormat: (format) => writeHttpFormat(response, { ...format, statsId: id }),
-          onCaptureFrame: (stage) => sender.observeCaptureFrame(stage), onFrame: (frame) => sender.send(frame),
+          onInterrupted: () => encoders?.clearLatest(),
+          onFormat: (format) => {
+            if (encoders) encoders.format = format;
+            writeHttpFormat(response, { ...format, statsId: id, ...(encoders ? { nativeEncoder: 'h264_nvenc' } : {}) });
+          },
+          onCaptureFrame: (stage) => sender.observeCaptureFrame(stage),
+          onFrame: (frame) => { sender.send(frame); encoders?.push(frame); },
           onError: (code, message) => writeHttpError(response, code === 'UNSUPPORTED_SOURCE' ? 422 : 502, code, message)
         });
         const sessionId = grant?.sessionId;
-        owner = { connection: response, session, httpStats: { id, response, sender },
+        owner = { connection: response, session, httpStats: { id, response, sender, encoders },
           desktopAuthorization: grant && { sessionId: grant.sessionId, bearer: grant.bearer } };
         options.onActivity?.(true, sessionId);
-        response.once('close', () => session.stop());
-        response.once('error', () => session.stop());
-        void session.done.then(() => {
+        const stop = () => { session.stop(); void encoders?.stop(); };
+        response.once('close', stop);
+        response.once('error', stop);
+        void session.done.then(async () => {
           if (!response.destroyed && !response.writableEnded) response.end();
+          if (encoders) await encoders.stop();
           if (owner?.session === session) { owner = undefined; options.onActivity?.(false, sessionId); }
         });
       } catch (error) {
@@ -161,7 +190,7 @@ export async function createNativeCaptureServer(options: NativeCaptureServerOpti
   const wss = new WebSocketServer({ noServer: true, maxPayload: 1024, perMessageDeflate: false,
     handleProtocols: () => NATIVE_CAPTURE_PROTOCOL });
   let owner: { connection: WebSocket | ServerResponse; session: CaptureSession; desktopAuthorization?: DesktopCaptureAuthorization;
-    httpStats?: { id: string; response: ServerResponse; sender: FrameSender } } | undefined;
+    httpStats?: { id: string; response: ServerResponse; sender: FrameSender; encoders?: CaptureNvencStreams } } | undefined;
   let closing = false;
   const grantCapture = (sessionId: string): string | undefined => {
     if (!requireDesktopGrant || closing || owner || currentGrant() || !isDesktopCaptureSessionId(sessionId)) return;
@@ -176,6 +205,7 @@ export async function createNativeCaptureServer(options: NativeCaptureServerOpti
     if (pendingDesktopGrant?.sessionId === sessionId) clearGrant();
     if (!owner || owner.desktopAuthorization?.sessionId !== sessionId) return;
     owner.desktopAuthorization = undefined;
+    void owner.httpStats?.encoders?.stop();
     owner.session.stop();
     owner.httpStats?.response.destroy();
   };
@@ -184,12 +214,14 @@ export async function createNativeCaptureServer(options: NativeCaptureServerOpti
   const close = async () => {
     if (closing) return closed;
     closing = true;
+    probeController.abort();
     clearGrant();
     const pendingCapture = owner?.session;
     pendingCapture?.stop();
     http.closeAllConnections();
     for (const client of wss.clients) client.terminate();
     await Promise.all([
+      owner?.httpStats?.encoders?.stop(),
       pendingCapture?.done,
       new Promise<void>((resolve) => wss.close(() => resolve())),
       new Promise<void>((resolve) => http.close(() => resolve()))

@@ -9,6 +9,7 @@ export interface CaptureDiagnostic { event: 'starting' | 'recovering' | 'paused'
 export function createRecoveringCaptureSession(options: CaptureOptions & {
   recoveryDelayMs?: number; recoveryTimeoutMs?: number; maxRecoveryAttempts?: number; desktopPollMs?: number;
   onDiagnostic?: (event: CaptureDiagnostic) => void;
+  onInterrupted?: () => void;
 }): CaptureSession {
   let current: CaptureSession | undefined, stopped = false, finished = false;
   let retry: ReturnType<typeof setTimeout> | undefined, deadline: ReturnType<typeof setTimeout> | undefined;
@@ -54,6 +55,7 @@ export function createRecoveringCaptureSession(options: CaptureOptions & {
     }
   };
   const pause = async () => {
+    options.onInterrupted?.();
     suspendDeadline(); clearTimeout(retry); probeVersion++;
     if (!paused) diagnostic({ event: 'paused', code: 'desktop_unavailable', attempt: attempts });
     paused = true; recovering = true;
@@ -122,7 +124,7 @@ export function createRecoveringCaptureSession(options: CaptureOptions & {
         lastTimestamp = Math.max(frame.captureUs, lastTimestamp + 1);
         options.onFrame({ ...frame, index: index++, captureUs: lastTimestamp });
       },
-      onError(code, message) { failure = { code, message }; }
+      onError(code, message) { options.onInterrupted?.(); failure = { code, message }; }
     });
     current = session;
     void session.done.then(() => {

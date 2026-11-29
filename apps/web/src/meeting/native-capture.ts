@@ -13,6 +13,15 @@ function packetLength(value: unknown): number {
 const nativeTracks = new WeakSet<MediaStreamTrack>();
 const nativePacing = new WeakMap<MediaStreamTrack, { pacer: NativePacer; channel?: NativeHttpChannel }>();
 const nativeSources = new WeakMap<MediaStreamTrack, NativeCaptureSourceProof>();
+export interface NativeNvencSource {
+  width: number; height: number; signal: AbortSignal;
+  open(bitrate: number, signal: AbortSignal): Promise<Response>;
+}
+const nativeEncoders = new WeakMap<MediaStreamTrack, NativeNvencSource>();
+export function getNativeNvencSource(track: MediaStreamTrack): NativeNvencSource | undefined {
+  return track.readyState === 'ended' ? undefined : nativeEncoders.get(track);
+}
+export function canUseNativeNvenc(track: MediaStreamTrack): boolean { return !!getNativeNvencSource(track); }
 export function isNativeCaptureTrack(track: MediaStreamTrack): boolean { return nativeTracks.has(track); }
 export function registerNativeCaptureTrack(track: MediaStreamTrack): void { nativeTracks.add(track); }
 export function getNativePacingStats(track: MediaStreamTrack) {
@@ -88,7 +97,8 @@ function parseFormat(message: Record<string, unknown>, frameRate: number): Nativ
   }
   const statsId = typeof message.statsId === 'string' && /^[a-f0-9]{32}$/.test(message.statsId) ? message.statsId : undefined;
   return { type: 'format', format: 'I420', width, height, frameRate: frameRate as 30 | 60,
-    ...(source ? { source } : {}), ...(statsId ? { statsId } : {}) };
+    ...(source ? { source } : {}), ...(statsId ? { statsId } : {}),
+    ...(statsId && message.nativeEncoder === 'h264_nvenc' ? { nativeEncoder: 'h264_nvenc' as const } : {}) };
 }
 
 function readCaptureDiagnostics(value: unknown): { at: number; counters: NativeCaptureCounters } | undefined {
@@ -204,12 +214,14 @@ export function openNativeVideoTrack(connection: NativeCaptureConnection, frameR
     let track: MediaStreamTrack, originalStop: (() => void) | undefined, pacer: NativePacer | undefined;
     let socket: NativeFrameChannel | undefined, closed = false, ready = false;
     let format: NativeCaptureFormat | undefined;
+    const lifetime = new AbortController();
     let sequence = -1, timestamp = -Infinity;
     const unavailable = () => new NativeCaptureError('unavailable', 'Reopen the native meeting launcher and allow local network access.');
     const cleanup = (error?: Error, signalEnded = false) => {
       if (closed) return;
       closed = true; clearTimeout(timer); void pacer?.close(); deps.signal?.removeEventListener('abort', abort);
-      if (track) nativeSources.delete(track);
+      if (track) { nativeSources.delete(track); nativeEncoders.delete(track); }
+      lifetime.abort();
       if (socket?.readyState === 1) { try { socket.send(JSON.stringify({ type: 'stop' })); } catch { /* Already closed. */ } }
       socket?.close(); originalStop?.();
       if (!ready) reject(error ?? unavailable());
@@ -257,6 +269,16 @@ export function openNativeVideoTrack(connection: NativeCaptureConnection, frameR
                 format = parseFormat(message, frameRate);
                 if (deps.sourcePolicy && !format.source) throw new NativeCaptureError('unsupported-source', 'Native capture did not verify the selected monitor.');
                 if (format.source) nativeSources.set(track, format.source);
+                if (format.nativeEncoder === 'h264_nvenc' && format.statsId
+                  && format.width >= 16 && format.width <= 3840 && format.height >= 16 && format.height <= 2160) {
+                  const { statsId, width, height } = format;
+                  const request = deps.fetch ?? globalThis.fetch.bind(globalThis);
+                  nativeEncoders.set(track, { width, height, signal: lifetime.signal,
+                    open: (bitrate, signal) => request(`http://127.0.0.1:${connection.port}/nvenc/${statsId}?bitrate=${bitrate}`, {
+                      method: 'GET', mode: 'cors', cache: 'no-store', credentials: 'omit', redirect: 'error',
+                      signal: AbortSignal.any([signal, lifetime.signal]), headers: { Authorization: `Bearer ${connection.token}` }
+                    }) });
+                }
                 const getSettings = track.getSettings?.bind(track);
                 track.getSettings = () => ({ ...getSettings?.(), width: format!.width, height: format!.height,
                   aspectRatio: format!.width / format!.height, frameRate });

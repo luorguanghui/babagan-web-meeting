@@ -1,5 +1,6 @@
 import { FrameRateLimiter } from './frame-rate.js';
 export interface ProjectStats {
+  implementation?: 'h264_nvenc';
   audioBlocked?: boolean;
   rawFps?: number; encodedFps?: number; decodedFps?: number; renderedFps?: number; encodedBps?: number; sentBps?: number;
   codec: 'h264' | 'vp8'; width: number; height: number; rawFrames: number; encodedFrames: number;

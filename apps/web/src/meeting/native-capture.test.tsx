@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { NATIVE_CAPTURE_PACKET_MAGIC } from '@meeting/contracts';
 import type { ClientHost } from '../client/host-bridge.js';
-import { initializeNativeCaptureConnection, readNativeCaptureConnection, openNativeVideoTrack, captureNativeScreen, captureWindowsScreen, captureWindowsPickerScreen, getNativePacingStats, NativeCaptureError } from './native-capture.js';
+import { initializeNativeCaptureConnection, readNativeCaptureConnection, openNativeVideoTrack, captureNativeScreen, captureWindowsScreen, captureWindowsPickerScreen, getNativePacingStats, NativeCaptureError, canUseNativeNvenc, getNativeNvencSource, registerNativeCaptureTrack } from './native-capture.js';
 import { createScreenShareController } from './screen-share.js';
 
 const token = 'a'.repeat(43);
@@ -216,6 +216,39 @@ function httpStream(parts: Uint8Array[]) {
   return { response: new Response(stream), cancel };
 }
 describe('native HTTP frame channel', () => {
+  it('binds the encoder to its live capture and reuses the loopback bearer only for that capture', async () => {
+    const h = nativeHarness(), statsId = 'a'.repeat(32);
+    const metadata = new TextEncoder().encode(JSON.stringify({ ...JSON.parse(format), width: 16, height: 16,
+      nativeEncoder: 'h264_nvenc', statsId }));
+    const bytes = new Uint8Array(4 + metadata.length + 16 + 384);
+    new DataView(bytes.buffer).setUint32(0, metadata.length);
+    bytes.set(metadata, 4);
+    bytes.set(new Uint8Array(packet(1)), metadata.length + 4);
+    const source = httpStream([bytes]);
+    const request = vi.fn<typeof fetch>().mockResolvedValueOnce(source.response)
+      .mockResolvedValueOnce(Response.json({})).mockResolvedValueOnce(new Response());
+    const track = await openNativeVideoTrack(connection, 60, { ...h.deps, createSocket: undefined, fetch: request });
+    expect(canUseNativeNvenc(track)).toBe(true);
+    expect(request).toHaveBeenCalledTimes(2);
+    const binding = getNativeNvencSource(track)!;
+    await binding.open(2_000_000, new AbortController().signal);
+    expect(request).toHaveBeenLastCalledWith(`http://127.0.0.1:25191/nvenc/${statsId}?bitrate=2000000`,
+      expect.objectContaining({ method: 'GET', credentials: 'omit', redirect: 'error', headers: { Authorization: `Bearer ${token}` } }));
+    track.stop();
+    expect(binding.signal.aborted).toBe(true);
+    expect(canUseNativeNvenc(track)).toBe(false);
+  });
+  it.each([{ statsId: 'broken', nativeEncoder: 'h264_nvenc' }, { statsId: 'a'.repeat(32), nativeEncoder: 'vp8' },
+    { statsId: 'a'.repeat(32) }])('ignores unadvertised or malformed NVENC capabilities %j', async fields => {
+    const h = nativeHarness(), pending = openNativeVideoTrack(connection, 60, h.deps);
+    h.socket.open(); h.socket.message(JSON.stringify({ ...JSON.parse(format), width: 16, height: 16, ...fields }));
+    const frame = new Uint8Array(16 + 384);
+    frame.set(new Uint8Array(packet(1))); h.socket.message(frame.buffer);
+    const track = await pending;
+    registerNativeCaptureTrack(track);
+    expect(canUseNativeNvenc(track)).toBe(false);
+    track.stop();
+  });
   it('invokes the browser fetch with its Window receiver', async () => {
     const encoded = new TextEncoder().encode(format); const bytes = new Uint8Array(4 + encoded.length + 28);
     new DataView(bytes.buffer).setUint32(0, encoded.length); bytes.set(encoded, 4); bytes.set(new Uint8Array(packet(1)), 4 + encoded.length);

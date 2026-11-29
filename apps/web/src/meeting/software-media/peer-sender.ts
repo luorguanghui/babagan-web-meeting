@@ -2,12 +2,14 @@ import { CONTROL_LABEL, MEDIA_LABEL, softwareBudget } from './protocol.js';
 import { parseControl } from './control.js';
 import { ChannelSender } from './channel-sender.js';
 import { ProjectCaptureEncoder, type VideoPacket, type ProjectStats } from './encoder.js';
+import { NativeNvencEncoder } from './native-nvenc.js';
 import { ProjectAudioCapture } from './audio.js';
 import { StatsSampler } from './stats-sampler.js';
 export class ProjectPeerSender {
   private readonly control: RTCDataChannel;
   private readonly media: RTCDataChannel;
-  private readonly encoder: ProjectCaptureEncoder;
+  private readonly encoder: Pick<ProjectCaptureEncoder, 'stats' | 'start' | 'close' | 'requestKeyframe' | 'setBitrate'>;
+  private readyTimeout?: ReturnType<typeof setTimeout>;
   private pacer?: ChannelSender;
   private generation = 1;
   private revision = -1;
@@ -15,6 +17,7 @@ export class ProjectPeerSender {
   private closed = false;
   private ready = false;
   private waitingKey = true;
+  private startupKey?: { packet: VideoPacket; id: number };
   private frameId = 0;
   private lastKeyRequest = -Infinity;
   private timer?: ReturnType<typeof setInterval>;
@@ -22,14 +25,24 @@ export class ProjectPeerSender {
   private audioId = 0;
   private closing?: Promise<void>;
   private readonly sampler = new StatsSampler();
-  constructor(private readonly deps: { pc: RTCPeerConnection; stream: MediaStream; options: { codec: string; frameRate: number; maxBitrate: number }; onError: (message: string) => void }) {
+  constructor(private readonly deps: { nativeNvenc?: boolean; pc: RTCPeerConnection; stream: MediaStream; options: { codec: string; frameRate: number; maxBitrate: number }; onError: (message: string) => void }) {
     const codec = deps.options.codec === 'auto' ? 'h264' : deps.options.codec;
     if (codec !== 'h264' && codec !== 'vp8') throw new Error('Project encoding supports H264 and VP8 only');
-    this.control = deps.pc.createDataChannel(CONTROL_LABEL, { ordered: true });
+    this.control = deps.pc.createDataChannel(CONTROL_LABEL, { ordered: true, ...(deps.nativeNvenc ? { protocol: 'h264_nvenc' } : {}) });
     this.media = deps.pc.createDataChannel(MEDIA_LABEL, { ordered: false, maxRetransmits: 0 });
     const budget = softwareBudget(deps.options.maxBitrate, 1);
-    this.encoder = new ProjectCaptureEncoder({ codec, frameRate: deps.options.frameRate, bitrate: budget.videoBps,
-      threads: Math.min(4, Math.max(1, Math.floor((navigator.hardwareConcurrency || 4) / 2))) }, packet => this.packet(packet), deps.onError);
+    this.encoder = deps.nativeNvenc
+      ? new NativeNvencEncoder({ bitrate: budget.videoBps }, packet => this.packet(packet), deps.onError)
+      : new ProjectCaptureEncoder({ codec, frameRate: deps.options.frameRate, bitrate: budget.videoBps,
+        threads: Math.min(4, Math.max(1, Math.floor((navigator.hardwareConcurrency || 4) / 2))) }, packet => this.packet(packet), deps.onError);
+    if (deps.nativeNvenc) {
+      this.encoder.stats.implementation = 'h264_nvenc';
+      this.control.onopen = () => {
+        this.readyTimeout = setTimeout(() => {
+          if (!this.closed && !this.ready) deps.onError('Native video decoder handshake timed out');
+        }, 8000);
+      };
+    }
     Object.assign(this.encoder.stats, budget);
     this.control.onmessage = event => {
       try {
@@ -38,8 +51,17 @@ export class ProjectPeerSender {
           if (!message.codecs.includes(codec)) throw new Error('Viewer cannot decode project codec; refresh or choose compatibility/SFU');
           if (deps.stream.getAudioTracks().length && !message.audio) throw new Error('Viewer cannot decode shared sound; choose compatibility/SFU');
           if (!this.started) { this.started = true; void this.begin().catch(error => deps.onError(String(error))); }
-        } else if (message.type === 'ready' && message.generation === this.generation) { this.ready = true; this.requestKey(); }
-        else if (message.type === 'keyframe' && message.generation === this.generation) this.requestKey();
+        } else if (message.type === 'ready' && message.generation === this.generation) {
+          clearTimeout(this.readyTimeout);
+          this.ready = true;
+          const first = this.startupKey;
+          this.startupKey = undefined;
+          if (first) {
+            this.sendVideo(first.packet, first.id);
+            this.waitingKey = first.id !== this.frameId - 1;
+          }
+          if (this.waitingKey) this.requestKey();
+        } else if (message.type === 'keyframe' && message.generation === this.generation) this.requestKey();
         else if (message.type === 'error') deps.onError(message.message);
       } catch (error) { deps.onError(String(error)); }
     };
@@ -68,14 +90,23 @@ export class ProjectPeerSender {
     if (this.closed || this.control.readyState !== 'open' || this.media.readyState !== 'open') return;
     if (packet.revision !== this.revision) {
       this.revision = packet.revision; this.generation++; this.ready = false; this.waitingKey = true;
+      this.startupKey = undefined;
       this.pacer?.close(); this.pacer = new ChannelSender(this.media, this.generation, () => this.deps.pc.sctp?.maxMessageSize ?? 12288, this.encoder.stats.wireBps);
       this.control.send(JSON.stringify({ type: 'config', generation: this.generation, codec: packet.codec, width: packet.width, height: packet.height, audio: this.deps.stream.getAudioTracks().length > 0 }));
     }
     const id = this.frameId++;
-    if (!this.ready || (this.waitingKey && !packet.keyframe)) return;
+    if (!this.ready) {
+      if (this.deps.nativeNvenc && packet.keyframe) this.startupKey = { packet, id };
+      return;
+    }
+    if (this.waitingKey && !packet.keyframe) return;
     if (packet.keyframe) this.waitingKey = false;
+    this.sendVideo(packet, id);
+  }
+  private sendVideo(packet: VideoPacket, id: number): void {
+    const generation = this.generation;
     void this.pacer?.send({ kind: 'video', id, timestampUs: packet.timestampUs, keyframe: packet.keyframe, data: new Uint8Array(packet.data) }).then(sent => {
-      if (!sent && !this.closed) { this.waitingKey = true; this.encoder.stats.droppedFrames++; this.requestKey(); }
+      if (!sent && !this.closed && generation === this.generation) { this.waitingKey = true; this.encoder.stats.droppedFrames++; this.requestKey(); }
     });
   }
   private requestKey(): void {
@@ -91,6 +122,7 @@ export class ProjectPeerSender {
   getStats(): ProjectStats { return this.sampler.sample({ ...this.encoder.stats, sentBytes: this.pacer?.sentBytes ?? 0 }); }
   close(): Promise<void> {
     if (this.closing) return this.closing; this.closed = true;
+    clearTimeout(this.readyTimeout);
     if (this.timer) clearInterval(this.timer);
     this.pacer?.close(); this.control.close(); this.media.close();
     this.closing = Promise.all([this.encoder.close(), this.audio?.close()]).then(() => undefined);

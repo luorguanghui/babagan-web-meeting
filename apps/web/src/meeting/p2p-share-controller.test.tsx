@@ -7,6 +7,8 @@ import {
 } from '@meeting/contracts';
 
 import type { Peer } from './p2p-signaling.js';
+import * as nativeCapture from './native-capture.js';
+import { emptyStats } from './software-media/encoder.js';
 import {
   computeResolutionScale,
   configureOpusSdp,
@@ -14,6 +16,7 @@ import {
   deserializeIceCandidate,
   serializeIceCandidate,
   type P2pShareOptions,
+  type P2pShareControllerDependencies,
   type P2pShareSignaling,
   type ViewerSessionState
 } from './p2p-share-controller.js';
@@ -272,6 +275,7 @@ function makeCandidate(raw: string, sdpMid = '0', sdpMLineIndex = 0): RTCPeerCon
 }
 
 function makeHarness(options: {
+  createProjectSender?: P2pShareControllerDependencies['createProjectSender'];
   onPcCreated?: (pc: FakeRTCPeerConnection) => void;
   turnProvider?: 'coturn';
   turnCredentialsExpiresAt?: number;
@@ -293,6 +297,7 @@ function makeHarness(options: {
   const controller = createP2pShareController({
     slug: 'meeting-slug',
     signaling,
+    createProjectSender: options.createProjectSender,
     createPeerConnection: (servers) => {
       const pc = new FakeRTCPeerConnection({ iceServers: servers });
       options.onPcCreated?.(pc);
@@ -332,6 +337,39 @@ afterEach(() => {
 });
 
 describe('p2p share controller', () => {
+  it('uses NVENC only on capable native shares and renegotiates one incompatible viewer using RTP', async () => {
+    const capable = vi.spyOn(nativeCapture, 'canUseNativeNvenc').mockReturnValue(true);
+    const callbacks: Array<(message: string) => void> = [];
+    const createProjectSender: NonNullable<P2pShareControllerDependencies['createProjectSender']> = settings => {
+      expect(settings.nativeNvenc).toBe(true);
+      callbacks.push(settings.onError);
+      return { setBudget() {}, getStats: () => emptyStats(), async close() {} };
+    };
+    const { controller, signaling } = makeHarness({ createProjectSender });
+    try {
+      const stream = makeStream(true, true, { width: 1920, height: 1080 });
+      const options = { ...shareOptions, encodingEngine: 'native-auto' as const, nativeCapture: true };
+      await controller.start(stream, options, viewers.slice(0, 2));
+      expect(callbacks).toHaveLength(2);
+      expect(FakeRTCPeerConnection.instances[0].transceivers).toHaveLength(0);
+      callbacks[0]('Viewer has no H.264 WebCodecs decoder');
+      await vi.advanceTimersByTimeAsync(0);
+      expect(signaling.sendOffer).toHaveBeenCalledTimes(3);
+      expect(FakeRTCPeerConnection.instances[1].closed).toBe(false);
+      expect(FakeRTCPeerConnection.instances[2].transceivers).toHaveLength(1);
+      controller.handleRetry(viewers[0].identity);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(callbacks).toHaveLength(2);
+      expect(FakeRTCPeerConnection.instances[3].transceivers).toHaveLength(1);
+      await controller.stop();
+      capable.mockReturnValue(false);
+      await controller.start(stream, options, viewers.slice(0, 1));
+      expect(FakeRTCPeerConnection.instances[4].transceivers).toHaveLength(1);
+    } finally {
+      capable.mockRestore();
+      await controller.stop();
+    }
+  });
   it.each([30, 60])('keeps TURN at the SFU resolution-first policy through %i fps bandwidth pressure and path migration', async frameRate => {
     const { controller, runTransportChecks } = makeHarness({ turnProvider: 'coturn' });
     await controller.start(makeStream(true, true, { width: 1920, height: 1080 }), { ...shareOptions, frameRate }, [viewers[0]]);

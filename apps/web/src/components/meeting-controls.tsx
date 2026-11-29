@@ -15,6 +15,7 @@ import {
   screenShareBitrates,
   screenShareDefaultBitrate,
   screenShareDefaultQuality,
+  type ScreenEncodingEngine,
   type ScreenShareBitrate
 } from '../meeting/screen-share.js';
 
@@ -47,7 +48,8 @@ export interface MeetingControlsProps {
   /** Presentational context only; permission and capture rules remain unchanged. */
   screenShareOccupied?: boolean;
   screenCodec?: ScreenShareCodec;
-  screenEncodingEngine?: 'project' | 'browser';
+  nativeEncodingAvailable?: boolean;
+  screenEncodingEngine?: ScreenEncodingEngine;
   nativeCaptureAvailable?: boolean;
   nativeDisplayConsent?: boolean;
   nativeDisplayPicker?: boolean;
@@ -64,7 +66,7 @@ export interface MeetingControlsProps {
   cloudflareMoqAvailable?: boolean;
   browserEncodingPreference?: 'hardware' | 'compatible';
   onBrowserEncodingPreferenceChange?: (value: 'hardware' | 'compatible') => void;
-  onScreenEncodingEngineChange?: (value: 'project' | 'browser') => void;
+  onScreenEncodingEngineChange?: (value: ScreenEncodingEngine) => void;
   screenBitrate?: ScreenShareBitrate;
   screenQuality?: ScreenShareQuality;
   screenViewerCount?: number;
@@ -320,7 +322,7 @@ export function MeetingSettings(props: MeetingSettingsProps) {
         </select>{props.nativeCaptureEnabled && <span>{t(props.nativeDisplayConsent ? 'native.desktopHint' : 'native.primaryHint')}</span>}</label>}
         <label className="meeting-settings-field-wide">{t('controls.screenQuality')}<select aria-label={t('controls.screenQuality')} aria-describedby={qualityDescriptionId} value={quality} disabled={props.screenShareActive || props.screenShareBusy} onChange={(event) => props.onScreenQualityChange?.(event.target.value as ScreenShareQuality)}>
           <option value="flow">{t('controls.flowShort')}</option><option value="standard">{t('controls.standardShort')}</option><option value="motion" disabled={props.nativeCapturePlatform === 'android' && props.nativeCaptureMaxFrameRate !== 60}>{t('controls.motionShort')}</option><option value="detail60" disabled={props.nativeCapturePlatform === 'android' && props.nativeCaptureMaxFrameRate !== 60}>{t('controls.detail60Short')}</option>
-        </select><span id={qualityDescriptionId}>{(singleUpload || (props.screenEncodingEngine ?? 'browser') === 'browser') ? `${t(`controls.${quality}Short`)} · ${t('controls.browserQualityHint')}` : t(`controls.${quality}`)}</span></label>
+        </select><span id={qualityDescriptionId}>{(singleUpload || props.screenEncodingEngine !== 'project') ? `${t(`controls.${quality}Short`)} · ${t('controls.browserQualityHint')}` : t(`controls.${quality}`)}</span></label>
       </div>
       {screenShareProviderDisabled && <p className="meeting-settings-share-hint">{t('controls.sharingSettingsLocked')}</p>}
     </section>
@@ -338,7 +340,8 @@ export function MeetingSettings(props: MeetingSettingsProps) {
         <label>{t('controls.screenCodec')}<select aria-label={t('controls.screenCodec')} value={props.screenCodec ?? 'h264'} disabled={props.screenShareActive || props.screenShareBusy} onChange={(event) => props.onScreenCodecChange?.(event.target.value as ScreenShareCodec)}>
           <option value="h264">{t('controls.codecH264')}</option><option value="auto">{t('controls.codecAuto')}</option><option value="vp8">{t('controls.codecVp8')}</option>
         </select></label>
-        <label>{t('controls.encodingEngine')}<select aria-label={t('controls.encodingEngine')} value={singleUpload ? 'browser' : props.screenEncodingEngine ?? 'browser'} disabled={singleUpload || props.screenShareActive || props.screenShareBusy} onChange={event => props.onScreenEncodingEngineChange?.(event.target.value as 'project' | 'browser')}>
+        <label>{t('controls.encodingEngine')}<select aria-label={t('controls.encodingEngine')} value={singleUpload ? 'browser' : props.screenEncodingEngine ?? 'browser'} disabled={singleUpload || props.screenShareActive || props.screenShareBusy} onChange={event => props.onScreenEncodingEngineChange?.(event.target.value as ScreenEncodingEngine)}>
+          {props.nativeEncodingAvailable && <option value="native-auto">{t('controls.nativeAutoEncoding')}</option>}
           <option value="browser">{t('controls.browserEncoding')}</option><option value="project">{t('controls.projectEncoding')}</option>
         </select></label>
         {props.screenSourceTransport !== 'cloudflare-moq' && (singleUpload || (props.screenEncodingEngine ?? 'browser') === 'browser') && (props.screenCodec ?? 'h264') === 'h264' && <label>{t('controls.browserEncodingPreference')}<select aria-label={t('controls.browserEncodingPreference')} value={props.browserEncodingPreference ?? 'hardware'} disabled={props.screenShareActive || props.screenShareBusy} onChange={event => props.onBrowserEncodingPreferenceChange?.(event.target.value as 'hardware' | 'compatible')}>

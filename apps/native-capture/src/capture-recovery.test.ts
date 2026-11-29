@@ -194,12 +194,20 @@ it.each(['timeout', 'corruption', 'probe-error'])('terminates %s without indefin
 });
 it.each(['AcquireNextFrame failed: 887A0026', 'Output parameters changed!', 'Desktop duplication access denied'])('keeps one format and continuous sequence across %s', async message => {
   let count = 0, checks = 0;
+  let original: ChildProcessWithoutNullStreams;
   const formats: unknown[] = [], frames: TimedFrame[] = [], errors: string[] = [], events: string[] = [];
   const session = createRecoveringCaptureSession({ ffmpeg: 'unused', frameRate: 60, recoveryDelayMs: 1,
     getDesktopAvailability: async () => true,
     getActiveDisplayCount: async () => { checks++; return 1; },
-    spawnProcess: () => spawn(process.execPath, ['-e', frame + (count++ === 0 ? `process.stderr.write(${JSON.stringify(message + '\n')});process.exitCode=1;` : '')], { windowsHide: true }),
-    onFormat: f => formats.push(f), onFrame: f => frames.push(f), onError: c => errors.push(c), onDiagnostic: e => events.push(e.event) });
+    spawnProcess: () => {
+      if (count++ > 0) return spawn(process.execPath, ['-e', frame], { windowsHide: true });
+      // stdout and stderr are independent pipes. Trigger access loss after the parent receives the first frame.
+      const loseAfterDelivery = `process.stdin.once('data', () => process.stderr.write(${JSON.stringify(message + '\n')}));`;
+      original = spawn(process.execPath, ['-e', frame + loseAfterDelivery], { windowsHide: true });
+      return original;
+    },
+    onFormat: f => formats.push(f), onFrame: f => { frames.push(f); if (frames.length === 1) original.stdin.end('delivered'); },
+    onError: c => errors.push(c), onDiagnostic: e => events.push(e.event) });
   await session.done;
   expect(count).toBe(2); expect(checks).toBe(2); expect(formats).toHaveLength(1);
   expect(frames.map(f => f.index)).toEqual([0, 1]); expect(frames[1].captureUs).toBeGreaterThan(frames[0].captureUs);
