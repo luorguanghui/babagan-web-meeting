@@ -4,6 +4,10 @@
 
 ## 当前版本与安装
 
+2026-11-30 发布了 **Windows 0.1.15（发布序号 16）** 和对应网页，构建提交为 `8f3373b8f3d844d82f8bd479c84ec8bbd0d07bdc`。本次在 `0398fde` 的源码上应用 Phase 1 补丁，原调速网页改动已撤回并保存在 `codex/archive-nvenc-pacing-5add902`。日志 API 构建为 `ed06959`，Android 稳定版为 0.1.6。 [Windows 0.1.15 安装包](https://meet.babagan.cloud/downloads/clients/windows/0.1.15/BabaganClientSetup-0.1.15.exe)
+
+### Windows 0.1.14 发布记录
+
 2026-11-30 发布了 **Windows 0.1.14（发布序号 15）**、对应网页和支持新日志字段的 API，构建提交为 `ed06959d4a1981ee921817de08e2d91578a610a3`。Android 当前版本为 0.1.6（发布序号 7）。
 
 | Windows 0.1.14 文件 | SHA-256 |
@@ -94,11 +98,11 @@ sudo docker compose --env-file infra/.env.production "${compose_files[@]}" \
 ## 构建和签名 Windows 下一版本
 
 1. 更新 `apps/desktop/windows/Package.cs` 的 `Version`，同步 `AssemblyInfo.cs` 的三个程序集版本字段。
-2. 提交源码并在干净检出中构建。读取 `windows-current/stable.json`，选择比线上更大的 `sequence`。当前 Windows 序号为 15，下次可用 16。
+2. 提交源码并在干净检出中构建。读取 `windows-current/stable.json`，选择比线上更大的 `sequence`。当前 Windows 序号为 16，下次可用 17。
 3. 在配置了现有 Windows 签名私钥的发布机运行。构建和签名使用同一个序号。Windows 单独发布所需的两份软件包由 Windows 安装器构建脚本生成。
 
 ```powershell
-$releaseSequence = 16
+$releaseSequence = 17
 ./scripts/build-desktop-client.ps1 -Sequence $releaseSequence
 node scripts/prepare-client-release.mjs --windows-only --sequence $releaseSequence `
   --destination "output/client-releases/windows-$releaseSequence"
