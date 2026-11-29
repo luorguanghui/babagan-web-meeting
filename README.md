@@ -66,7 +66,7 @@ Windows 10/11 的 Chrome/Edge 可作为网页收发端，并可选原生共享�
 
 ## P2P 远程协助
 
-1. 被控电脑使用 Windows 客户端 0.1.7 或更新版本加入会议，启用原生采集，在 P2P 模式下选择整块屏幕。首版远控适用于一块未旋转的显示器。
+1. 被控电脑使用官网 Windows 客户端 0.1.7 或更新版本加入会议，启用原生采集，在 P2P 模式下选择整块屏幕。首版远控适用于一块未旋转的显示器。 [Windows 安装包](https://meet.babagan.cloud/downloads/clients/windows/0.1.7/BabaganClientSetup-0.1.7.exe)
 2. 主控从电脑或手机加入同一会议，等共享画面建立 P2P 直连，再点画面下方的 **请求远控**。被控电脑会显示 Windows 确认窗口，每次连接需要本人点击 **允许**。
 3. 电脑主控可在画面上移动鼠标、点击、拖拽、滚动和使用键盘。手机全屏时直接滑动画面移动鼠标，单点或双点在触点处点击，长按后滑动可拖拽。非全屏时，画面下方的 **触控板** 用于移动虚拟光标，点击和长按作用在当前光标处。可用 **右键** 或 **滚动** 切换触控模式，用 **键盘** 发送文字或常用按键。电脑按 `Shift+Esc` 可退出画面的键盘焦点。
 4. 双方都能停止远控。被控电脑也可以使用始终置顶的 **停止远控**，或在提示显示快捷键时按 `Ctrl+Alt+F11`。停共享、离开会议、屏幕连接切换或失去连接后，再次远控需要重新同意。
@@ -77,4 +77,6 @@ Windows 10/11 的 Chrome/Edge 可作为网页收发端，并可选原生共享�
 
 ## 客户端与主页
 
-主页提供网页、共享组件和 Windows / Android 客户端入口，采用原创西格莉卡萌系同人主题，会议布局保持原结构。客户端发布使用独立签名清单、不可变文件和持久下载卷，详见 [客户端发布指南](docs/runbooks/client-releases.md)、[手机验收步骤](docs/runbooks/android-client-testing.md)及[本轮验收记录](docs/acceptance/native-clients-2026-11-07.md)。Windows正式发布者代码签名仍待接入；Android APK和客户端更新清单已具备独立签名机制。
+主页提供网页入口、Windows 0.1.7 和 Android 0.1.6 客户端，以及供 Edge 使用的高质量共享组件。Windows 0.1.7 自带采集助手，安装器按需准备 Node.js、FFmpeg 和 WebView2。 [客户端下载](https://meet.babagan.cloud/#downloads)
+
+Windows 0.1.7 使用新的更新签名公钥。使用原公钥的旧客户端从官网下载并手动安装一次，后续版本通过 `windows-current/stable.json` 自动更新。`.exe` 用于手动安装，`client.zip` 由客户端验签后自动下载。Android 使用自己的下载 APK 与更新清单。 [发布与软件包说明](docs/runbooks/client-releases.md) · [手机验收步骤](docs/runbooks/android-client-testing.md)

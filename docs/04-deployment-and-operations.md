@@ -444,6 +444,8 @@ sudo bash scripts/update.sh --app-dir /opt/babagan-web-meeting --ref '<发布分
 
 本地构建后可使用 `--commit <完整 SHA> --prebuilt-dir <已验收的产物目录>`。目录含 `web/` 静态文件、`api/` 编译输出及原始 SQL 迁移、`contracts/` 编译输出，以及记录完整提交和各文件 SHA-256 的 `manifest.json`。仅更新网页时目录只需要 `web/` 和清单。上传后应先比对归档的 SHA-256。更新器核对清单、迁移和运行镜像的依赖输入，以现有镜像离线封装候选版本，继续执行备份、发布和验收。预构建模式要求 512 MiB 可用内存。运行依赖或镜像配置变更时，使用完整镜像构建。
 
+Windows 客户端的安装器与更新 ZIP 通过持久下载卷发布。自 0.1.7 起，Windows 发布使用 `publish-client-release.py --windows-only` 和独立的 `windows-current` 签名清单及主页下载索引。签名材料生成于发布机，服务器从可信源码获取 `scripts/windows-update-public-key.json` 做预检和正式发布。页面代码变更走上述网页更新流程。 [客户端发布步骤](runbooks/client-releases.md)
+
 默认检测已配置的Cloudflare SFU并要求鉴权检查通过。旧Cloudflare TURN的`--skip-cloudflare-smoke`参数已移除，不适用于SFU。API更新override向当前Compose链注入服务端SFU密钥引用并取消旧TURN配置，web-only不重配API。配置Cloudflare SFU或移除旧TURN时必须更新API和web。
 
 ### 4.3 发布记录与失败恢复

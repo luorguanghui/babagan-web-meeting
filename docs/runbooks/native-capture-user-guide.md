@@ -2,6 +2,8 @@
 
 观看者直接使用普通会议网页，无需安装。只有发送屏幕画面的电脑需要本机组件。
 
+本手册适用于配合专用 Edge 窗口使用的高质量共享组件。Babagan Windows 客户端 0.1.7 提供独立会议窗口、自带原生采集助手，并可作为 P2P 远控被控端。从主页选择对应的安装包。 [Babagan 客户端下载](https://meet.babagan.cloud/#downloads)
+
 ## 安装与启动
 
 1. 打开 `https://meet.babagan.cloud/native`，下载 Windows 安装器。
@@ -37,6 +39,8 @@ FFmpeg 的重复补帧默认关闭。无新画面时最多每秒一次保活，�
 如果旧版助手已经退出，更新后的网页会沿用这次选屏已授权的画面和声音，并提示切换到浏览器采集。重新打开托盘组件后，可以用它打开的页面恢复原生采集。
 
 更新时先停止共享、退出托盘组件，再运行新版安装器。安装器将新版放在独立版本目录，最后更新桌面和开始菜单快捷方式。旧版本目录保留，已安装依赖直接复用，不重复下载或解压。下载新增的依赖存放在 NativeShare/runtime，共享给后续版本；归档按校验值缓存。runtime.json 保存实际使用的依赖路径。
+
+切换到 Windows 客户端后，可以退出共享组件托盘程序。清理旧组件目录前，打开 `%LOCALAPPDATA%/Babagan/DesktopClient/current.json`，查看它指向的版本目录中的 `runtime.json`。若 `node` 或 `ffmpeg` 路径位于 `NativeShare`，先保留该目录或让安装器为客户端准备独立依赖。 [Windows 软件包与发布说明](client-releases.md)
 
 旧开发脚本仍供开发者使用，需要自行提供 Node.js、兼容 FFmpeg 和 PowerShell 7。脚本会显示助手 PID，便于手动结束。成员可使用网页安装器和桌面快捷方式。
 

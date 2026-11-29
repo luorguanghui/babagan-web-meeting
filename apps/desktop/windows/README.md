@@ -12,7 +12,7 @@ The build pins and verifies the WebView2 SDK NuGet archive and embeds the reposi
 
 Outputs under `output/desktop-client/`:
 
-- `BabaganClientSetup-0.1.0.exe`: current-user installer, with the client payload embedded.
+- `BabaganClientSetup-0.1.7.exe`: current-user installer, with the client payload embedded.
 - `client.zip`: immutable update payload, without Node/FFmpeg or mutable WebView profile data.
 - `release.json`: artifact hashes, sizes, source commit, dirty flag, and release sequence.
 
@@ -20,7 +20,7 @@ The installer reuses compatible Node 24, FFmpeg with `ddagrab dup_frames`, and a
 
 Installation uses `%LOCALAPPDATA%/Babagan/DesktopClient`. The root `Babagan.exe` is a stable bootstrap; versioned application files live beneath `versions/`, and `current.json` is replaced atomically. The profile and runtime files live outside version directories. The preceding version is retained. An owned child must initialize WebView2 and the helper within 35 seconds before the bootstrap accepts a pending version; otherwise it restores the preceding version while retaining the highest sequence, preventing retries of the failed release.
 
-The signed feed is `/downloads/clients/windows/stable.json`. The verifier checks RSASSA-PKCS1-v1_5/SHA-256 over exact decoded payload bytes, the pinned key ID, product/platform/channel/protocol, strictly versioned artifact URL, size, and SHA-256. It rejects lower/repeated sequences. A signature or network error leaves the installed application usable. Windows Authenticode signing is independent of this release signature; these builds are not automatically OS-trusted.
+The homepage installer for version 0.1.7 embeds `scripts/windows-update-public-key.json` and uses `/downloads/clients/windows-current/stable.json`. Install it once over any build that uses the original signing key. Subsequent Windows releases use the same new signing identity. The verifier checks RSASSA-PKCS1-v1_5/SHA-256 over the exact decoded payload bytes, the pinned key ID, product, platform, channel, protocol, versioned artifact URL, size, and SHA-256. A signature or network error leaves the installed application usable. Windows applies its own publisher checks to the installer. [Download Windows 0.1.7](https://meet.babagan.cloud/#downloads) · [Release workflow](../../../docs/runbooks/client-releases.md)
 
 Only a small manifest check is allowed during a meeting. Large downloads and version activation wait until both `meeting.state.joined` and the helper's authoritative `captureActive` are false. Entering a meeting cancels an in-progress payload download. Activation takes effect at next launch, without a forced restart or webpage reload.
 

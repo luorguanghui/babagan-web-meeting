@@ -1,31 +1,45 @@
 # Windows / Android 客户端发布
 
-网页和原生客户端分别发布：网页部署继续更新会议界面；发布新的 Windows ZIP / 安装器及 Android APK 后，客户端从同域名的签名清单发现更新。服务器只需要已固定的**公钥**，不需要任何签名私钥。
+会议网页和原生软件包有各自的发布流程。用户从 [Babagan 主页](https://meet.babagan.cloud/#downloads) 下载对应的安装包，客户端从本站的签名清单检查后续更新。发布机保管私钥，服务器使用仓库内已固定的公钥验签。
+
+## 当前版本与安装
+
+截至 2026-11-29，主页提供 **Windows 0.1.7（发布序号 8）** 和 **Android 0.1.6（发布序号 7）**。Windows 0.1.7 使用新的更新签名公钥 `babagan-ef6f227fa1e57bfc`，构建提交为 `694542ba3a5fc843ffda30ae2d415cbac0da79a7`。已核对主页下载链接、公开清单签名以及两个 Windows 文件的 SHA-256。官网 0.1.7 安装器 SHA-256 为 `5833612aa72e79d6b5f349f30527768153d89474a08f9c4359023c27546d8a75`。
+
+Windows 0.1.6 及更早版本内置原公钥。升级时关闭旧客户端，从主页手动下载安装 **0.1.7** 一次。安装本次官网版后，客户端从 `windows-current/stable.json` 检查后续新版本。曾安装过带原公钥的 0.1.7 试包的用户也使用这次官网安装包完成迁移。
+
+Windows 安装器包含客户端和原生采集助手，并按需复用或下载 Node.js、FFmpeg 和 WebView2。已安装共享组件的电脑可能复用其目录中的运行依赖，清理前先核对客户端版本目录下的 `runtime.json`。被控端使用 Windows 0.1.7 或更新版，在单个未旋转显示器上以原生采集共享整个屏幕并建立 P2P 直连，手机即可在共享画面下请求远控。
 
 ## 文件和信任边界
 
-客户端稳定清单为：
+以 `/downloads/clients/` 为公共根目录。Windows 0.1.7 起使用 `windows-current/stable.json`。旧 Windows 读取 `windows/stable.json`，Android 读取 `android/stable.json`。主页分别从 `windows-current/catalog.json` 与 `catalog.json` 读取 Windows 和 Android 下载信息。
 
-- `https://meet.babagan.cloud/downloads/clients/windows/stable.json`
-- `https://meet.babagan.cloud/downloads/clients/android/stable.json`
-
-`scripts/prepare-client-release.mjs` 输出以下内容，整个目录作为一次发布上传：
+`node scripts/prepare-client-release.mjs --windows-only` 生成以下目录。每次上传完整目录。
 
 ```text
-clients/
+<Windows 暂存目录>/
   windows/<版本>/client.zip
   windows/<版本>/BabaganClientSetup-<版本>.exe
-  windows/stable.json
-  android/<版本>/Babagan.apk
-  android/stable.json
-  release-manifest.json
-  release-proof.json
-  catalog.json
+  windows-current/stable.json
+  windows-current/release-manifest.json
+  windows-current/release-proof.json
+  windows-current/catalog.json
 ```
 
-两个 `stable.json` 与 `release-manifest.json` 都是 RSA-3072 / SHA-256 签名信封：`schema`、`keyId`、`payloadBase64`、`signatureBase64`。发布器直接验证 `payloadBase64` 解码后的原始字节，不重新序列化后验签。完整 manifest 的已签名内容包含 `product: babagan-client-release`、发布序号、源码提交和三个安装文件的严格相对路径、大小、SHA-256；因此 Windows 首次安装器也在签名保护范围内。未签名的 `catalog.json` 必须与该 manifest 推导出的下载信息完全一致。
+| 文件 | 用途 |
+| --- | --- |
+| `BabaganClientSetup-<版本>.exe` | 首次安装和跨签名公钥迁移，由用户从主页运行。 |
+| `client.zip` | 已安装 Windows 客户端自动下载的更新载荷，内含客户端与采集助手。 |
+| `stable.json` | 客户端校验的签名清单，记录版本、序号、更新 ZIP 地址、大小和 SHA-256。 |
+| `release-manifest.json` | 发布器验签的清单，记录构建提交和 ZIP、EXE 的精确路径、大小与 SHA-256。 |
+| `release-proof.json` | 记录提交、序号、公钥身份和签名清单的摘要，用于核对发布材料。 |
+| `catalog.json` | 主页下载索引，发布器会从签名发布清单推导并核对其内容。 |
 
-服务器固定使用受信任检出的 `scripts/client-update-public-key.json`，**不要使用上传包携带的公钥**。签名私钥保留在现有外部密钥目录；不要重新生成发布身份。Android APK 必须继续使用现有 Android 签名证书，这与更新清单的 RSA 私钥是两套独立身份。
+`stable.json` 和 `release-manifest.json` 使用 RSA-3072 / SHA-256。发布器对 `payloadBase64` 解码后的原始字节验签。文件变更会产生新哈希和新签名，现有签名只能用于它认证的清单。
+
+Windows 发布器和安装器使用可信检出中的 `scripts/windows-update-public-key.json`。对应私钥在发布机的受限目录使用和备份。默认文件为 `%LOCALAPPDATA%/Babagan/signing/windows-update-private.pem`，也可用 `BABAGAN_WINDOWS_UPDATE_KEY` 指定已有文件。`node scripts/client-release-tools.mjs --init-key --windows-only` 用于首次建立签名身份。已有公钥时，发布机沿用与其配对的原私钥，初始化工具会拒绝替换身份。
+
+历史联合发布材料使用 `scripts/client-update-public-key.json`，其 Windows、Android 稳定清单和 APK 保留在原地址。Android APK 的安装签名证书和 Android 更新清单使用不同的签名身份。继续发布历史渠道需要与其中各已安装客户端匹配的密钥和构建产物。
 
 ## 首次启用持久下载目录
 
@@ -68,31 +82,24 @@ sudo docker compose --env-file infra/.env.production "${compose_files[@]}" \
 
 运行时文件继续存放于宿主 `downloads/runtime/`。Windows WebView2 的固定版本、文件名、大小和 SHA-256 以 `apps/desktop/windows/runtime-artifacts.json` 为准；Node / FFmpeg 沿用现有固定镜像和来源记录。客户端发布器只处理 `downloads/clients/`，不会替换或清理运行时文件。
 
-## 构建和签名下一版本
+## 构建和签名 Windows 下一版本
 
 1. 更新 `apps/desktop/windows/Package.cs` 的 `Version`，同步 `AssemblyInfo.cs` 的三个程序集版本字段。
-2. 更新 `apps/android/app/build.gradle` 的 `versionName`，并增加 `versionCode`。Android 安装升级同时要求版本号和 APK 证书符合现有安装。
-3. 提交所有源码变更，保持干净检出。两个平台必须来自同一源码提交。选择比服务器已有清单更大的全局 `sequence`，并将同一序号传给 Windows 构建和清单准备工具。
-4. 在具备既有构建工具和密钥的 Windows 发布机器运行；路径示例需要换成现有私钥/证书路径，密码使用外部文件，不放入命令参数明文或仓库。
+2. 提交源码并在干净检出中构建。读取 `windows-current/stable.json`，选择比线上更大的 `sequence`。当前 Windows 序号为 8，下次可用 9。
+3. 在配置了现有 Windows 签名私钥的发布机运行。构建和签名使用同一个序号。Windows 单独发布所需的两份软件包由 Windows 安装器构建脚本生成。
 
 ```powershell
-$releaseSequence = 4 # 当前线上序号为 3；后续每次发布继续递增
+$releaseSequence = 9
 ./scripts/build-desktop-client.ps1 -Sequence $releaseSequence
-./scripts/build-android-client.ps1 -Configuration Release `
-  -SigningStore 'C:/private/Babagan.p12' `
-  -SigningAlias babagan -SigningPasswordFile 'C:/private/password.txt'
-
-# 如未使用既有默认私钥位置，只指定原有私钥；不要初始化新身份。
-$env:BABAGAN_CLIENT_UPDATE_KEY = 'C:/private/client-updates-private.pem'
-node scripts/prepare-client-release.mjs --sequence $releaseSequence `
-  --destination "output/client-releases/$releaseSequence"
+node scripts/prepare-client-release.mjs --windows-only --sequence $releaseSequence `
+  --destination "output/client-releases/windows-$releaseSequence"
 ```
 
-`output/client-releases/<序号>` 是上传目录，其内容对应上面的 `clients/` 根目录。不要只上传 `stable.json`，不要在已发布版本目录中替换 ZIP / EXE / APK。内容有变更时必须使用新版本号。网页自身更新不要求重建原生安装包；涉及宿主桥接、权限或原生行为的修改需要对应客户端新版本。
+`output/client-releases/windows-<序号>` 是上传目录。`release.json` 记录 Windows 构建使用的公钥身份，签名工具在生成清单前核对该身份和两份软件包的哈希。已发布的版本文件保持不可变，有内容变更时发布更高版本和序号。涉及宿主桥接、权限或原生行为的变更使用新的客户端版本，网页改动沿用网页发布流程。
 
 ## 服务器验证与发布
 
-将完整准备目录上传到服务目录以外的独立 staging，例如 `/opt/babagan-web-meeting/var/client-staging/4`。不要直接解包进生产下载目录。服务器需要 Python 3.10+ 与 `openssl`；脚本只用 Python 标准库，不安装操作系统依赖。
+将完整目录上传到公开下载目录之外的暂存区，例如 `/opt/babagan-web-meeting/var/client-staging/windows-9`。服务器需要 Python 3.10+ 和 `openssl`。上传使用归档时，先与本地 SHA-256 比对，再解包到暂存区。
 
 生产主检出不一定等于当前网页发布版本。应使用部署记录指向的受信任源码目录中的发布器与公钥；下面从现有发布记录定位它，不使用待发布包中的代码或公钥。首次下载卷迁移已经完成，后续客户端发布无需重启网页容器。
 
@@ -100,12 +107,12 @@ node scripts/prepare-client-release.mjs --sequence $releaseSequence `
 python3 --version
 openssl version
 release_source="$(sudo python3 -c 'import json,pathlib; r=json.load(open("/opt/babagan-web-meeting/var/releases/current-update.json")); print(pathlib.Path(r["rollbackScript"]).parent / "source")')"
-sudo python3 "$release_source/scripts/publish-client-release.py" /opt/babagan-web-meeting/var/client-staging/4 \
-  --public-key "$release_source/scripts/client-update-public-key.json" \
+sudo python3 "$release_source/scripts/publish-client-release.py" /opt/babagan-web-meeting/var/client-staging/windows-9 \
+  --windows-only --public-key "$release_source/scripts/windows-update-public-key.json" \
   --downloads-root /opt/babagan-web-meeting/var/downloads --dry-run
 
-sudo python3 "$release_source/scripts/publish-client-release.py" /opt/babagan-web-meeting/var/client-staging/4 \
-  --public-key "$release_source/scripts/client-update-public-key.json" \
+sudo python3 "$release_source/scripts/publish-client-release.py" /opt/babagan-web-meeting/var/client-staging/windows-9 \
+  --windows-only --public-key "$release_source/scripts/windows-update-public-key.json" \
   --downloads-root /opt/babagan-web-meeting/var/downloads
 ```
 
@@ -113,23 +120,23 @@ sudo python3 "$release_source/scripts/publish-client-release.py" /opt/babagan-we
 
 正式发布按以下顺序进行：
 
-1. 验证三份签名、全部文件和 unsigned catalog 与 signed manifest 的一致性。
+1. 验证签名更新清单和发布清单，核对两份软件包、发布证明及主页下载索引。
 2. 获取宿主排他锁，恢复任何上次未完成的事务，再检查当前版本/序号。
 3. 先复制不可变版本文件，在复制过程中再次检查 SHA-256 / 大小，完成 `fsync` 后以不覆盖目标的原子链接发布。相同路径相同内容可重复执行；相同路径不同内容直接失败。
-4. 在下载目录外保存已同步落盘的旧元数据备份和事务日志，再逐文件原子替换 manifest、proof、两个平台清单；`catalog.json` 最后替换。
-5. 写入提交状态并归档日志，返回发布序号和两个平台版本。
+4. 在下载目录外保存元数据备份和事务日志，再逐文件原子替换 `windows-current` 下的发布清单、证明和更新清单，最后替换 `catalog.json`。
+5. 写入提交状态并归档日志，返回发布序号和 Windows 版本。
 
-各个 HTTP 清单文件的替换是原子的，两个独立 URL 不具有跨文件同时切换保证。短暂读到不同平台的不同发布序号不会指向未完成的安装包：所有对应版本文件已先落盘。目录不支持硬链接时，发布会失败并保持旧清单，不能换成直接覆盖生产文件的复制操作。Debian 常规本地文件系统支持此流程；不要将此目录放在未经验证的网络文件系统上。
+每个 HTTP 清单文件单独原子替换。即使请求在切换期间读到不同批次的索引和更新清单，各自引用的软件包也已经落盘。发布目录应使用支持硬链接和原子替换的文件系统，例如 Debian 本机文件系统。
 
-发布后下载两份公共稳定清单和 catalog，比对 staging 文件的 SHA-256；再检查 catalog 指向的安装器/APK 的大小和 SHA-256。确认反向代理/CDN 没有长期缓存 `stable.json` 与 `catalog.json`。原生客户端检查更新后，观察验证完成、下载以及空闲后应用更新。无需重启 Web 容器即可看到宿主目录新文件。
+发布后通过官网取回 `windows-current/stable.json` 和 `release-manifest.json` 验签，下载 ZIP 和 EXE 并比对 SHA-256。打开主页确认 Windows 按钮指向新安装器。客户端检查更新后，可在空闲时观察下载和版本切换。持久下载卷支持软件包发布后直接对外提供，主页代码变更按网页部署流程另行上线。
 
 ## 中断恢复及错误版本处理
 
-状态默认保存在 `/opt/babagan-web-meeting/var/.downloads-client-publisher/`，不在公开下载目录内。`pending.json` 包含旧元数据的备份；`history/` 保留提交与回滚记录。发布进程正常捕获到失败时立即恢复旧元数据。进程被强制终止或主机断电后，下次正式发布会先恢复未提交事务；也可单独执行：
+Windows 发布状态保存在 `/opt/babagan-web-meeting/var/.downloads-windows-client-publisher/`。历史联合发布仍使用 `.downloads-client-publisher/`。`pending.json` 包含元数据备份，`history/` 保留提交与回滚记录。进程捕获错误时恢复原元数据，下次正式发布也会先恢复被中断的事务。单独恢复 Windows 发布时运行以下命令。
 
 ```bash
 sudo python3 "$release_source/scripts/publish-client-release.py" \
-  --public-key "$release_source/scripts/client-update-public-key.json" \
+  --windows-only --public-key "$release_source/scripts/windows-update-public-key.json" \
   --downloads-root /opt/babagan-web-meeting/var/downloads --recover-only
 ```
 
@@ -139,7 +146,7 @@ sudo python3 "$release_source/scripts/publish-client-release.py" \
 
 ## 用户体验与验收边界
 
-- Windows 客户端会检查签名清单并安排更新，会议/共享期间暂停大文件下载和版本切换，空闲后应用。首次安装器仍需要用户主动运行。
+- Windows 客户端会检查签名清单并安排更新，会议或共享期间暂停大文件下载和版本切换，空闲后应用。首次安装和本次公钥迁移由用户运行官网安装器完成。
 - Android 会自动发现、验证和下载兼容更新，并在空闲且前台时提交安装。Android 的“允许此来源安装应用”和系统安装确认仍可能需要用户操作，不能宣称无人值守静默升级。
 - 更新清单的 RSA 签名证明更新来源和内容完整性，**不等于 Windows Authenticode 代码签名或受信任 CA 证书**。当前未解决的 Windows SmartScreen / 未知发布者提示不能标为已解决。
 - 构建通过、验签通过和服务器发布通过，不等于真实设备的端到端升级验收。Android 真机/可用模拟器实际安装、Windows 旧版升级、会议期间延迟和恢复都需分别留下测试证据。
