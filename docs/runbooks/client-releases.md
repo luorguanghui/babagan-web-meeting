@@ -19,6 +19,8 @@ Windows 安装器自带采集助手，按需复用或下载 Node.js、FFmpeg 和
 
 Android 0.1.6 用户可退出会议并重新打开客户端，载入支持 NVENC 接收反馈和日志上传的新版网页。 [手机验收步骤](android-client-testing.md)
 
+2026-11-30 网页热修部署为 `5add9028cdf1185ca6f4984a6c73067326dbee23`。Windows 稳定渠道仍为 0.1.14（发布序号 15），API 日志服务构建为 `ed06959`。Windows 和 Android 用户完全退出后重新打开现有客户端，即可载入 NVENC 调速修复。 [现场日志和本机 A/B](../acceptance/nvenc-delivery-recovery.md)
+
 ## 文件和信任边界
 
 以 `/downloads/clients/` 为公共根目录。Windows 0.1.7 起使用 `windows-current/stable.json`。旧 Windows 读取 `windows/stable.json`，Android 读取 `android/stable.json`。主页分别从 `windows-current/catalog.json` 与 `catalog.json` 读取 Windows 和 Android 下载信息。
