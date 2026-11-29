@@ -4,6 +4,10 @@
 
 ## 当前版本与安装
 
+2026-11-30 发布了 **Windows 0.1.20（发布序号 21）**、对应网页和日志 API，构建提交为 `68f65918ee6d83c28b805853756dd628a053b15a`。本版修复原生 NVENC 的分片入队和编码器交接，H.265 VBV 设为 90 ms。 [Windows 0.1.20 安装包](https://meet.babagan.cloud/downloads/clients/windows/0.1.20/BabaganClientSetup-0.1.20.exe) · [验收记录](../acceptance/nvenc-keyframe-repair.md)
+
+### Windows 0.1.19 发布记录
+
 2026-11-30 发布了 **Windows 0.1.19（发布序号 20）**、对应网页及日志 API，构建提交为 `134adfa0865ed5476166f7999b70fcd65affe6f9`。原生 NVENC 新增 200 ms 关键帧时限、按链路压力补发缺片和分阶段卡顿记录。 [Windows 0.1.19 安装包](https://meet.babagan.cloud/downloads/clients/windows/0.1.19/BabaganClientSetup-0.1.19.exe) · [验收记录](../acceptance/nvenc-keyframe-repair.md)
 
 ### Windows 0.1.18 发布记录
@@ -112,11 +116,11 @@ sudo docker compose --env-file infra/.env.production "${compose_files[@]}" \
 ## 构建和签名 Windows 下一版本
 
 1. 更新 `apps/desktop/windows/Package.cs` 的 `Version`，同步 `AssemblyInfo.cs` 的三个程序集版本字段。
-2. 提交源码并在干净检出中构建。读取 `windows-current/stable.json`，选择比线上更大的 `sequence`。当前 Windows 序号为 20，下次可用 21。
+2. 提交源码并在干净检出中构建。读取 `windows-current/stable.json`，选择比线上更大的 `sequence`。当前 Windows 序号为 21，下次可用 22。
 3. 在配置了现有 Windows 签名私钥的发布机运行。构建和签名使用同一个序号。Windows 单独发布所需的两份软件包由 Windows 安装器构建脚本生成。
 
 ```powershell
-$releaseSequence = 21
+$releaseSequence = 22
 ./scripts/build-desktop-client.ps1 -Sequence $releaseSequence
 node scripts/prepare-client-release.mjs --windows-only --sequence $releaseSequence `
   --destination "output/client-releases/windows-$releaseSequence"
