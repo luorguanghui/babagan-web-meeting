@@ -4,6 +4,10 @@
 
 ## 当前版本与安装
 
+2026-11-30 发布了 **Windows 0.1.18（发布序号 19）**，构建提交为 `a1c34284a3ca17ef765275e33464bb94bf84fbdf`，AV1 NVENC 的 VBV 恢复为 100 ms。对应网页使用构建 `63ecc72`。 [Windows 0.1.18 安装包](https://meet.babagan.cloud/downloads/clients/windows/0.1.18/BabaganClientSetup-0.1.18.exe)
+
+### Windows 0.1.17 发布记录
+
 2026-11-30 发布了 **Windows 0.1.17（发布序号 18）** 和对应网页，构建提交为 `63ecc7213883edfed2633aa2b3c9b28679b92881`。本次发布基于 `597e231`，将 AV1 NVENC VBV 调到 200 ms，每名观看者起播上限为 8 Mbps。 [Windows 0.1.17 安装包](https://meet.babagan.cloud/downloads/clients/windows/0.1.17/BabaganClientSetup-0.1.17.exe)
 
 ### Windows 0.1.16 发布记录
@@ -104,11 +108,11 @@ sudo docker compose --env-file infra/.env.production "${compose_files[@]}" \
 ## 构建和签名 Windows 下一版本
 
 1. 更新 `apps/desktop/windows/Package.cs` 的 `Version`，同步 `AssemblyInfo.cs` 的三个程序集版本字段。
-2. 提交源码并在干净检出中构建。读取 `windows-current/stable.json`，选择比线上更大的 `sequence`。当前 Windows 序号为 18，下次可用 19。
+2. 提交源码并在干净检出中构建。读取 `windows-current/stable.json`，选择比线上更大的 `sequence`。当前 Windows 序号为 19，下次可用 20。
 3. 在配置了现有 Windows 签名私钥的发布机运行。构建和签名使用同一个序号。Windows 单独发布所需的两份软件包由 Windows 安装器构建脚本生成。
 
 ```powershell
-$releaseSequence = 19
+$releaseSequence = 20
 ./scripts/build-desktop-client.ps1 -Sequence $releaseSequence
 node scripts/prepare-client-release.mjs --windows-only --sequence $releaseSequence `
   --destination "output/client-releases/windows-$releaseSequence"
