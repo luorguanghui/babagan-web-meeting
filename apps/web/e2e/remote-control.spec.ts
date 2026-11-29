@@ -5,7 +5,8 @@ import { createMeeting, e2eOrigin, localE2eMode, requireE2EConfiguration } from 
 interface NativeTestRequest { v: number; id: string; method: string; params?: Record<string, unknown>; }
 interface NativeTestState {
   pending?: NativeTestRequest;
-  capturePending?: NativeTestRequest;
+  pickerPending: boolean;
+  captureStarts: number;
   lastRequestedAt: number;
   inputs: Record<string, unknown>[];
   stops: number;
@@ -23,25 +24,34 @@ async function installWindowsHost(context: BrowserContext) {
     const target = window as unknown as HostPage;
     const token = 'A'.repeat(43);
     Object.defineProperty(navigator.mediaDevices, 'getDisplayMedia', { configurable: true, value: async () => {
-      throw new Error('Windows native sharing must not invoke the browser picker');
+      throw new Error('Windows should use the client wrapper for the original picker');
     } });
 
     const channel = new EventTarget();
-    let sessionId: unknown, captureId: unknown;
+    let sessionId: unknown, captureId: string | undefined;
+    let pendingPicker: { id: string; resolve: (stream: MediaStream) => void } | undefined;
+    let chooserVideo: MediaStreamTrack | undefined;
     const respond = (id: string, result: unknown) => channel.dispatchEvent(new MessageEvent('message', { data: { v: 1, id, ok: true, result } }));
     const state: NativeTestState = {
-      lastRequestedAt: 0, inputs: [], stops: 0,
+      lastRequestedAt: 0, inputs: [], stops: 0, pickerPending: false, captureStarts: 0,
       allowCapture() {
-        if (!state.capturePending) throw new Error('No screen sharing consent request');
-        const pending = state.capturePending;
-        state.capturePending = undefined;
-        captureId = pending.params?.sessionId;
-        respond(pending.id, { sessionId: captureId, mode: 'native', port: 65431, token });
+        const pending = pendingPicker;
+        if (!pending) throw new Error('No original picker approval pending');
+        pendingPicker = undefined;
+        state.pickerPending = false;
+        const canvas = document.createElement('canvas');
+        canvas.width = 320; canvas.height = 180;
+        const stream = canvas.captureStream(1);
+        [chooserVideo] = stream.getVideoTracks();
+        chooserVideo.getSettings = () => ({ displaySurface: 'monitor', deviceId: 'screen:fixture', width: 320, height: 180 });
+        captureId = pending.id;
+        pending.resolve(stream);
       },
       stopCapture() {
         if (!captureId) throw new Error('No screen sharing grant');
         const former = captureId;
         captureId = undefined;
+        chooserVideo?.dispatchEvent(new Event('ended'));
         channel.dispatchEvent(new MessageEvent('message', { data: { v: 1, event: 'capture.ended', sessionId: former } }));
       },
       decide(allow) {
@@ -59,12 +69,21 @@ async function installWindowsHost(context: BrowserContext) {
       }
     };
     target.remoteControlTest = state;
+    Object.defineProperty(target, '__babaganPickDisplay', { value: (_options: DisplayMediaStreamOptions, id: string) => new Promise<MediaStream>(resolve => {
+      if (pendingPicker) throw new Error('Picker opened more than once for the same share');
+      state.pickerPending = true;
+      pendingPicker = { id, resolve };
+    }) });
     const chrome = (window as unknown as { chrome?: object }).chrome ?? {};
     Object.defineProperty(chrome, 'webview', { value: Object.assign(channel, { postMessage: (request: NativeTestRequest) => {
       queueMicrotask(() => {
         const id = request.params?.sessionId;
-        if (request.method === 'client.info') respond(request.id, { protocol: 1, platform: 'windows', appVersion: '0.1.8', screenCapture: true, nativeDisplayConsent: true, remoteControl: true });
-        else if (request.method === 'capture.start') state.capturePending = request;
+        if (request.method === 'client.info') respond(request.id, { protocol: 1, platform: 'windows', appVersion: '0.1.9', screenCapture: true, nativeDisplayPicker: true, remoteControl: true });
+        else if (request.method === 'capture.start') {
+          state.captureStarts++;
+          if (id && id === captureId && chooserVideo?.readyState === 'live') respond(request.id, { sessionId: id, mode: 'native', port: 65431, token });
+          else respond(request.id, { sessionId: id, mode: 'browser' });
+        }
         else if (request.method === 'remoteControl.request') {
           state.lastRequestedAt = Date.now();
           state.pending = request;
@@ -203,7 +222,8 @@ test('Windows approval gates desktop and touch control over the real P2P screen 
     await join(touch, meeting, 'Touch Viewer');
     await join(legacy, meeting, 'Legacy Viewer');
     await sharingAction(page, 'Share screen');
-    await expect.poll(() => page.evaluate(() => (window as unknown as HostPage).remoteControlTest.capturePending?.method)).toBe('capture.start');
+    await expect.poll(() => page.evaluate(() => (window as unknown as HostPage).remoteControlTest.pickerPending)).toBe(true);
+    expect(await page.evaluate(() => (window as unknown as HostPage).remoteControlTest.captureStarts)).toBe(0);
     await page.evaluate(() => (window as unknown as HostPage).remoteControlTest.allowCapture());
     const request = (viewer: Page) => viewer.getByRole('button', { name: 'Request remote control' });
     const surface = (viewer: Page) => viewer.getByRole('application', { name: /Remote desktop/ });

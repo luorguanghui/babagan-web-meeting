@@ -7,6 +7,8 @@ export interface ClientHostInfo {
   systemAudio?: boolean;
   /** A Windows client can authorize an individual native screen-capture session. */
   nativeDisplayConsent?: boolean;
+  /** A Windows client uses its WebView2 picker to authorize native monitor capture. */
+  nativeDisplayPicker?: boolean;
   /** Absent on older Android clients, whose native capture is limited to 30 fps. */
   maxScreenFrameRate?: 30 | 60;
   /** Explicit native Activity PiP support; absent on Android clients before 0.1.4. */

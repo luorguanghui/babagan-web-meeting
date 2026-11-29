@@ -104,6 +104,7 @@ export function validClientInfo(value: unknown, platform: ClientHostInfo['platfo
     && typeof value.appVersion === 'string' && /^\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(value.appVersion)
     && typeof value.screenCapture === 'boolean' && (value.systemAudio === undefined || typeof value.systemAudio === 'boolean')
     && (value.nativeDisplayConsent === undefined || typeof value.nativeDisplayConsent === 'boolean')
+    && (value.nativeDisplayPicker === undefined || typeof value.nativeDisplayPicker === 'boolean')
     && (value.maxScreenFrameRate === undefined || value.maxScreenFrameRate === 30 || value.maxScreenFrameRate === 60)
     && (value.pictureInPicture === undefined || typeof value.pictureInPicture === 'boolean')
     && (value.audioRouting === undefined || typeof value.audioRouting === 'boolean')
