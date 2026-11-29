@@ -50,6 +50,7 @@ export interface MeetingControlsProps {
   screenEncodingEngine?: 'project' | 'browser';
   nativeCaptureAvailable?: boolean;
   nativeDisplayConsent?: boolean;
+  nativeDisplayPicker?: boolean;
   nativeCapturePlatform?: 'windows' | 'android';
   nativeCaptureMaxFrameRate?: 30 | 60;
   nativeCaptureEnabled?: boolean;
@@ -311,7 +312,7 @@ export function MeetingSettings(props: MeetingSettingsProps) {
         {!props.nativeCaptureAvailable && <a className="meeting-settings-field-wide" href="/native" target="_blank" rel="noopener noreferrer">{t('native.downloadNav')}</a>}
         {props.nativeCapturePlatform === 'android' && <div className="meeting-settings-field-wide"><strong>{t('client.androidCapture')}</strong>{props.nativeCaptureMaxFrameRate !== 60 && <p className="meeting-settings-share-hint">{t('client.androidCaptureHint')}</p>}<p className="meeting-settings-share-hint">{t(props.systemAudioAvailable ? 'client.androidDeviceAudioHint' : 'client.androidAudioHint')}</p></div>}
         {props.nativeCapturePlatform === 'android' && props.systemAudioAvailable && props.onSystemAudioChange && <label className="meeting-settings-field-wide meeting-device-audio-choice"><input type="checkbox" checked={props.systemAudioEnabled ?? true} disabled={screenShareProviderDisabled} onChange={event => props.onSystemAudioChange?.(event.target.checked)} />{t('client.androidDeviceAudioLabel')}</label>}
-        {props.nativeCaptureAvailable && props.nativeCapturePlatform !== 'android' && <label className="meeting-settings-field-wide">{t('native.captureLabel')}<select aria-label={t('native.captureLabel')}
+        {props.nativeCaptureAvailable && !props.nativeDisplayPicker && props.nativeCapturePlatform !== 'android' && <label className="meeting-settings-field-wide">{t('native.captureLabel')}<select aria-label={t('native.captureLabel')}
           value={props.nativeCaptureEnabled ? 'native' : 'browser'} disabled={props.screenShareActive || props.screenShareBusy}
           onChange={event => props.onNativeCaptureChange?.(event.target.value === 'native')}>
           <option value="native">{t(props.nativeDisplayConsent ? 'native.desktopScreen' : 'native.primaryScreen')}</option>

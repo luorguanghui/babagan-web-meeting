@@ -17,3 +17,12 @@ it('offers a native primary-screen choice only when the local launcher supplied 
   view.rerender(<LanguageProvider><MeetingSettings {...props} nativeCaptureAvailable={false} section="share" /></LanguageProvider>);
   expect(screen.queryByRole('combobox', { name: 'Screen capture' })).not.toBeInTheDocument();
 });
+
+it('uses the share button for all sources when Windows provides the original picker', () => {
+  render(<LanguageProvider><MeetingSettings section="share" connection="connected" microphoneEnabled={false}
+    audioPlaybackBlocked={false} devices={[]} leaving={false} onMicrophoneToggle={vi.fn()} onMicrophoneDeviceChange={vi.fn()}
+    onSpeakerDeviceChange={vi.fn()} onResumeAudio={vi.fn()} onLeave={vi.fn()}
+    nativeCaptureAvailable nativeCaptureEnabled nativeCapturePlatform="windows" nativeDisplayPicker /></LanguageProvider>);
+  expect(screen.queryByRole('combobox', { name: 'Screen capture' })).not.toBeInTheDocument();
+  expect(screen.getByRole('combobox', { name: 'Screen quality' })).toBeInTheDocument();
+});

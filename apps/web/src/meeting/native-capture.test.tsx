@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { NATIVE_CAPTURE_PACKET_MAGIC } from '@meeting/contracts';
 import type { ClientHost } from '../client/host-bridge.js';
-import { initializeNativeCaptureConnection, readNativeCaptureConnection, openNativeVideoTrack, captureNativeScreen, captureWindowsScreen, getNativePacingStats, NativeCaptureError } from './native-capture.js';
+import { initializeNativeCaptureConnection, readNativeCaptureConnection, openNativeVideoTrack, captureNativeScreen, captureWindowsScreen, captureWindowsPickerScreen, getNativePacingStats, NativeCaptureError } from './native-capture.js';
 import { createScreenShareController } from './screen-share.js';
 
 const token = 'a'.repeat(43);
@@ -121,6 +121,90 @@ describe('standalone Windows screen consent', () => {
     if (mode === 'browser') await expect(pending).resolves.toBeUndefined();
     else await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
     expect(h.open).not.toHaveBeenCalled();
+  });
+
+  it('opens the original picker once and keeps its system audio alongside the approved native screen', async () => {
+    const h = start('native');
+    const selected = selectedScreen(true, 'screen:document-specific');
+    const picker = Promise.withResolvers<MediaStream>();
+    const pick = vi.fn<(options: DisplayMediaStreamOptions, sessionId: string) => Promise<MediaStream>>(() => picker.promise);
+    const pending = captureWindowsPickerScreen(h.host, { video: { frameRate: 60 }, audio: true }, { ...h, pick });
+    expect(pick).toHaveBeenCalledExactlyOnceWith({ video: { frameRate: 60 }, audio: true }, expect.any(String));
+    expect(h.requests).not.toHaveBeenCalled();
+    picker.resolve(selected.stream);
+    await vi.waitFor(() => expect(h.id()).toBeDefined());
+    expect(h.id()).toBe(pick.mock.calls[0][1]);
+    h.approve();
+    await vi.waitFor(() => expect(h.createSocket).toHaveBeenCalledOnce());
+    h.socket.open(); h.socket.message(attestedFormat); h.socket.message(packet(1));
+    const stream = await pending;
+    expect(stream).toBe(selected.stream);
+    expect(stream.getAudioTracks()).toEqual([selected.audio]);
+    expect(stream.getVideoTracks()[0]).toBe(h.track);
+    expect(selected.video.stop).not.toHaveBeenCalled();
+    selected.video.dispatchEvent(new Event('ended'));
+    expect(h.socket.close).toHaveBeenCalledOnce();
+    expect(h.requests).toHaveBeenLastCalledWith('capture.stop', { sessionId: h.id() }, expect.any(Object));
+  });
+
+  it('shares the selected window and audio without starting native monitor capture', async () => {
+    const h = start('native');
+    const selected = selectedScreen(true);
+    vi.spyOn(selected.video, 'getSettings').mockReturnValue({ displaySurface: 'window' });
+    const pick = vi.fn(async () => selected.stream);
+    const stream = await captureWindowsPickerScreen(h.host, { video: true, audio: true }, { ...h, pick });
+    expect(pick).toHaveBeenCalledOnce();
+    expect(stream.getTracks()).toEqual([selected.video, selected.audio]);
+    expect(h.requests).not.toHaveBeenCalled();
+  });
+
+  it('reuses the authorized browser screen if the native helper cannot capture the selected display', async () => {
+    const h = start('browser');
+    const selected = selectedScreen(true);
+    const pick = vi.fn(async () => selected.stream);
+    const pending = captureWindowsPickerScreen(h.host, { video: true, audio: true }, { ...h, pick });
+    await vi.waitFor(() => expect(h.id()).toBeDefined());
+    h.approve();
+    expect(await pending).toBe(selected.stream);
+    expect(pick).toHaveBeenCalledOnce();
+    expect(h.open).not.toHaveBeenCalled();
+    expect(selected.video.applyConstraints).toHaveBeenLastCalledWith({});
+    expect(selected.video.stop).not.toHaveBeenCalled();
+  });
+
+  it('reuses the authorized browser screen and audio if the native connection fails before the first frame', async () => {
+    const h = start('native');
+    const selected = selectedScreen(true);
+    const pending = captureWindowsPickerScreen(h.host, { video: true, audio: true }, { ...h, pick: async () => selected.stream });
+    await vi.waitFor(() => expect(h.id()).toBeDefined());
+    h.approve();
+    await vi.waitFor(() => expect(h.createSocket).toHaveBeenCalledOnce());
+    h.socket.dispatchEvent(new Event('error'));
+    expect(await pending).toBe(selected.stream);
+    expect(selected.video.stop).not.toHaveBeenCalled();
+    expect(selected.audio?.stop).not.toHaveBeenCalled();
+    expect(selected.video.applyConstraints).toHaveBeenLastCalledWith({});
+    expect(h.requests).toHaveBeenLastCalledWith('capture.stop', { sessionId: h.id() }, expect.any(Object));
+  });
+
+  it('ends the whole selection if browser permission is revoked while native capture starts', async () => {
+    const h = start('native');
+    const selected = selectedScreen(true);
+    const pending = captureWindowsPickerScreen(h.host, { video: true, audio: true }, { ...h, pick: async () => selected.stream });
+    await vi.waitFor(() => expect(h.id()).toBeDefined());
+    h.stopFromHost();
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+    h.approve();
+    expect(h.open).not.toHaveBeenCalled();
+    expect(selected.video.stop).toHaveBeenCalledOnce();
+    expect(selected.audio?.stop).toHaveBeenCalledOnce();
+  });
+
+  it('does not start the helper if the original picker is cancelled', async () => {
+    const h = start('native');
+    const pick = vi.fn(async () => { throw new DOMException('Picker cancelled', 'NotAllowedError'); });
+    await expect(captureWindowsPickerScreen(h.host, { video: true }, { ...h, pick })).rejects.toMatchObject({ name: 'NotAllowedError' });
+    expect(h.requests).not.toHaveBeenCalled();
   });
 });
 

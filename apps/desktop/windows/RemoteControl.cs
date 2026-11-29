@@ -66,7 +66,6 @@ namespace Babagan {
     readonly Action<string> stopped;
     DesktopConsentNotice consent;
     DesktopActivityNotice activity;
-    Action stopSharing;
     TaskCompletionSource<bool> approval;
 
     internal RemoteControl(Form meeting, Func<bool> sharing, Action<string> stopped) {
@@ -117,19 +116,9 @@ namespace Babagan {
     internal bool Pulse(string id) { return lease.Pulse(id); }
     internal void Stop(string id = null) { lease.Stop(id); }
 
-    internal void SetSharingNotice(bool active, Action stopSharing) {
-      this.stopSharing = active ? stopSharing : null;
-      if (!lease.Active) ShowSharingNotice();
-    }
-
     DesktopActivityNotice ActivityNotice() {
       if (activity == null) activity = new DesktopActivityNotice(meeting);
       return activity;
-    }
-
-    void ShowSharingNotice() {
-      if (stopSharing != null) ActivityNotice().Present(null, stopSharing);
-      else if (activity != null) { activity.Dispose(); activity = null; }
     }
 
     void DismissConsent() {
@@ -141,11 +130,13 @@ namespace Babagan {
     void OnStopped(string id) {
       input.Release();
       DismissConsent();
+      var notice = activity;
+      activity = null;
+      if (notice != null) notice.Dispose();
       var pending = approval;
       approval = null;
       if (pending != null) pending.TrySetResult(false);
       else stopped(id);
-      ShowSharingNotice();
     }
 
     static string DisplayName(string nickname) {
@@ -168,9 +159,7 @@ namespace Babagan {
     }
 
     public void Dispose() {
-      stopSharing = null;
       lease.Stop();
-      ShowSharingNotice();
       watchdog.Dispose();
     }
   }
@@ -320,26 +309,22 @@ namespace Babagan {
     internal void Present(string nickname, Action stop) {
       var workArea = Screen.FromControl(meeting).WorkingArea;
       if (!IsHandleCreated) Location = workArea.Location;
-      var controlling = nickname != null;
       // MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_F11.
-      if (controlling) {
-        if (!HasStopHotkey && RegisterHotKey(Handle, StopHotkeyId, 0x4003, 0x7A)) hotkeyWindow = Handle;
-      } else ReleaseHotkey();
+      if (!HasStopHotkey && RegisterHotKey(Handle, StopHotkeyId, 0x4003, 0x7A)) hotkeyWindow = Handle;
       this.stop = stop;
-      Text = controlling ? "Babagan · 远程控制中" : "Babagan · 正在共享屏幕";
+      Text = "Babagan · 远程控制中";
       AccessibleName = Text;
-      status.Text = controlling ? "远程控制中" : "正在共享屏幕";
-      detail.Text = nickname ?? "";
+      status.Text = "远程控制中";
+      detail.Text = nickname;
       detail.AccessibleName = nickname;
-      detail.Visible = controlling;
       shortcut.Visible = HasStopHotkey;
-      stopButton.Text = controlling ? "停止远程控制" : "停止共享";
+      stopButton.Text = "停止远程控制";
       stopButton.AccessibleDescription = HasStopHotkey ? "快捷键 " + Shortcut : null;
-      LayoutContents(workArea, controlling);
+      LayoutContents(workArea);
       if (!Visible) Show();
     }
 
-    void LayoutContents(Rectangle workArea, bool controlling) {
+    void LayoutContents(Rectangle workArea) {
       using (var graphics = CreateGraphics()) {
         Func<int, int> px = value => DesktopNoticeStyle.Pixels(graphics, value);
         var padding = px(16);
@@ -349,7 +334,7 @@ namespace Babagan {
         var iconGap = px(8);
         var titleSize = DesktopNoticeStyle.Measure(graphics, status);
         var detailSize = DesktopNoticeStyle.Measure(graphics, detail);
-        var statusWidth = controlling ? Math.Max(titleSize.Width, Math.Min(detailSize.Width, px(144))) : titleSize.Width;
+        var statusWidth = Math.Max(titleSize.Width, Math.Min(detailSize.Width, px(144)));
         var keySize = DesktopNoticeStyle.Measure(graphics, shortcut);
         var keyWidth = HasStopHotkey ? keySize.Width + px(12) : 0;
         var buttonWidth = DesktopNoticeStyle.Measure(graphics, stopButton).Width + px(24);
@@ -359,7 +344,7 @@ namespace Babagan {
         var inlineWidth = keyInline ? gap + keyWidth : 0;
         if (HasStopHotkey && !keyInline) statusWidth = Math.Max(statusWidth, keyWidth);
         var width = Math.Min(fixedWidth + statusWidth + inlineWidth, maxWidth);
-        var textHeight = titleSize.Height + (controlling ? detailSize.Height : 0)
+        var textHeight = titleSize.Height + detailSize.Height
           + (HasStopHotkey && !keyInline ? keySize.Height + px(4) : 0);
         var height = Math.Max(buttonHeight, textHeight) + px(16);
         var textTop = (height - textHeight) / 2;

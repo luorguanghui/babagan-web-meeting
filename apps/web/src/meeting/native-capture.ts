@@ -1,7 +1,7 @@
 import { NATIVE_CAPTURE_HEADER_BYTES, NATIVE_CAPTURE_MAX_PIXELS, NATIVE_CAPTURE_PACKET_MAGIC,
   NATIVE_CAPTURE_PROTOCOL, type NativeCaptureCounters, type NativeCaptureFormat, type NativeCaptureSourceProof,
   type NativeCaptureSourcePolicy, type NativeCaptureStart } from '@meeting/contracts';
-import type { ClientHost } from '../client/host-bridge.js';
+import { ClientHostError, type ClientHost } from '../client/host-bridge.js';
 import { abortableCapture, captureAborted, stopCaptureStream } from './capture-abort.js';
 import { NativeWorkerPacer, localNativePacer, type NativePacer } from './worker-pacer.js';
 
@@ -334,8 +334,15 @@ export async function captureWindowsScreen(host: ClientHost, constraints: Displa
   open?: typeof openNativeVideoTrack;
   createStream?: (track: MediaStreamTrack) => MediaStream;
 } = {}): Promise<MediaStream | undefined> {
+  const track = await openWindowsTrack(host, crypto.randomUUID(), nativeFrameRate(constraints), 45_000, deps);
+  if (!track) return undefined;
+  try { return (deps.createStream ?? (video => new MediaStream([video])))(track); }
+  catch (error) { track.stop(); throw error; }
+}
+
+async function openWindowsTrack(host: ClientHost, sessionId: string, frameRate: 30 | 60,
+  consentTimeoutMs: number, deps: { signal?: AbortSignal; open?: typeof openNativeVideoTrack }): Promise<MediaStreamTrack | undefined> {
   if (deps.signal?.aborted) throw captureAborted();
-  const sessionId = crypto.randomUUID();
   const abort = new AbortController();
   const stop = () => abort.abort();
   const unsubscribe = host.subscribe(event => {
@@ -355,7 +362,7 @@ export async function captureWindowsScreen(host: ClientHost, constraints: Displa
   let native: MediaStreamTrack | undefined;
   try {
     const selection = await abortableCapture(() => host.request<{ sessionId: string; mode: string }>('capture.start', { sessionId }, {
-      signal: abort.signal, timeoutMs: 45_000
+      signal: abort.signal, timeoutMs: consentTimeoutMs
     }), abort.signal);
     if (abort.signal.aborted) throw captureAborted();
     if (selection?.sessionId !== sessionId) throw new NativeCaptureError('protocol', 'Invalid native screen consent response.');
@@ -368,27 +375,55 @@ export async function captureWindowsScreen(host: ClientHost, constraints: Displa
       throw new NativeCaptureError('protocol', 'Invalid native screen capture connection.');
     }
     const { port, token } = selection;
-    native = await abortableCapture(() => (deps.open ?? openNativeVideoTrack)({ port, token }, nativeFrameRate(constraints), {
+    native = await abortableCapture(() => (deps.open ?? openNativeVideoTrack)({ port, token }, frameRate, {
       signal: abort.signal, sourcePolicy: 'single-active-monitor'
     }), abort.signal, track => track.stop());
     if (abort.signal.aborted || native.readyState === 'ended') throw captureAborted();
     if (!nativeSources.has(native)) throw new NativeCaptureError('unsupported-source', 'Native capture did not verify the selected monitor.');
-    const getSettings = native.getSettings.bind(native);
-    const originalStop = native.stop.bind(native);
+    const track = native;
+    const getSettings = track.getSettings.bind(track);
+    const originalStop = track.stop.bind(track);
     const onEnded = () => release();
-    native.getSettings = () => ({ ...getSettings(), displaySurface: 'monitor' });
-    native.addEventListener('ended', onEnded, { once: true });
-    native.stop = () => {
-      native!.removeEventListener('ended', onEnded);
+    track.getSettings = () => ({ ...getSettings(), displaySurface: 'monitor' });
+    track.addEventListener('ended', onEnded, { once: true });
+    track.stop = () => {
+      track.removeEventListener('ended', onEnded);
       release();
       originalStop();
     };
-    return (deps.createStream ?? (track => new MediaStream([track])))(native);
+    return track;
   } catch (error) {
     native?.stop();
     release();
     throw error;
   }
+}
+
+type WindowsDisplayPicker = (options: DisplayMediaStreamOptions, sessionId: string) => Promise<MediaStream>;
+
+function browserPicker(options: DisplayMediaStreamOptions): Promise<MediaStream> {
+  return navigator.mediaDevices.getDisplayMedia(options);
+}
+
+/** Keep the chooser's source and audio. Upgrade only a consented full monitor to native frames. */
+export async function captureWindowsPickerScreen(host: ClientHost, constraints: DisplayMediaStreamOptions, deps: {
+  signal?: AbortSignal;
+  open?: typeof openNativeVideoTrack;
+  pick?: WindowsDisplayPicker;
+} = {}): Promise<MediaStream> {
+  const sessionId = crypto.randomUUID();
+  const picker = deps.pick ?? (window as Window & { __babaganPickDisplay?: WindowsDisplayPicker }).__babaganPickDisplay;
+  const stream = await abortableCapture(() => typeof picker === 'function' ? picker(constraints, sessionId) : browserPicker(constraints),
+    deps.signal, stopCaptureStream);
+  if (deps.signal?.aborted) { stopCaptureStream(stream); throw captureAborted(); }
+  if (typeof picker !== 'function' || stream.getVideoTracks()[0]?.getSettings().displaySurface !== 'monitor') return stream;
+  return replaceBrowserCapture(stream, {
+    signal: deps.signal,
+    requireSourceProof: true,
+    open: signal => openWindowsTrack(host, sessionId, nativeFrameRate(constraints), 7_000, { signal, open: deps.open }),
+    canFallback: error => (error instanceof NativeCaptureError && error.code !== 'protocol')
+      || (error instanceof ClientHostError && ['unavailable', 'timeout', 'unsupported_request'].includes(error.code))
+  });
 }
 
 export async function captureNativeScreen(connection: NativeCaptureConnection, constraints: DisplayMediaStreamOptions, deps: {
@@ -398,11 +433,29 @@ export async function captureNativeScreen(connection: NativeCaptureConnection, c
   onBrowserFallback?: () => void;
 } = {}): Promise<MediaStream> {
   // The standard picker preserves deliberate screen/audio selection and permission.
-  const stream = await abortableCapture(() => (deps.capture ?? (options => navigator.mediaDevices.getDisplayMedia(options)))(constraints),
+  const stream = await abortableCapture(() => (deps.capture ?? browserPicker)(constraints),
     deps.signal, stopCaptureStream);
+  return replaceBrowserCapture(stream, {
+    signal: deps.signal,
+    open: (signal, requireSourceProof) => (deps.open ?? openNativeVideoTrack)(connection, nativeFrameRate(constraints), {
+      signal, ...(requireSourceProof ? { sourcePolicy: 'single-active-monitor' } : {})
+    }),
+    canFallback: deps.onBrowserFallback ? error => error instanceof NativeCaptureError && error.code === 'unavailable' : undefined,
+    onBrowserFallback: deps.onBrowserFallback
+  });
+}
+
+async function replaceBrowserCapture(stream: MediaStream, deps: {
+  signal?: AbortSignal;
+  requireSourceProof?: boolean;
+  open: (signal: AbortSignal, requireSourceProof: boolean) => Promise<MediaStreamTrack | undefined>;
+  canFallback?: (error: unknown) => boolean;
+  onBrowserFallback?: () => void;
+}): Promise<MediaStream> {
   const video = stream.getVideoTracks()[0];
   const abort = new AbortController();
   const ended = () => abort.abort();
+  const selectionEnded = () => video?.readyState === 'ended';
   let sentinelReleased = false;
   const detachSentinel = () => {
     video?.removeEventListener('ended', ended);
@@ -415,7 +468,7 @@ export async function captureNativeScreen(connection: NativeCaptureConnection, c
     video?.stop();
   };
   try {
-    if (deps.signal?.aborted || video?.readyState === 'ended') throw captureAborted();
+    if (deps.signal?.aborted || selectionEnded()) throw captureAborted();
     deps.signal?.addEventListener('abort', ended, { once: true });
     const settings = video?.getSettings();
     // Device identifiers can vary by document/browser. Only the legacy known
@@ -424,24 +477,25 @@ export async function captureNativeScreen(connection: NativeCaptureConnection, c
     if (settings?.displaySurface !== 'monitor') {
       throw new NativeCaptureError('unsupported-source', 'Native capture requires an entire monitor selected in the browser picker.');
     }
-    const requireSourceProof = settings.deviceId !== 'screen:0:0';
+    const requireSourceProof = deps.requireSourceProof === true || settings.deviceId !== 'screen:0:0';
     video.addEventListener('ended', ended, { once: true });
-    const browserConstraints = deps.onBrowserFallback ? video.getConstraints?.() ?? {} : undefined;
+    const browserConstraints = video.getConstraints?.() ?? {};
     // Keep browser permission and its Stop sharing action alive without running
     // a second high-cadence capture beside DXGI. This track is never published.
     await abortableCapture(() => video.applyConstraints?.({ frameRate: { ideal: 1, max: 1 } }).catch(() => undefined), abort.signal);
-    const native = await abortableCapture(() => (deps.open ?? openNativeVideoTrack)(connection, nativeFrameRate(constraints),
-      { signal: abort.signal, ...(requireSourceProof ? { sourcePolicy: 'single-active-monitor' } : {}) }),
-      abort.signal, track => track.stop()).catch(async error => {
-      if (!deps.onBrowserFallback || !(error instanceof NativeCaptureError) || error.code !== 'unavailable' || abort.signal.aborted) throw error;
+    const native = await abortableCapture(() => deps.open(abort.signal, requireSourceProof), abort.signal, track => track?.stop())
+      .catch((error: unknown) => {
+        if (abort.signal.aborted || !deps.canFallback?.(error)) throw error;
+        return undefined;
+      });
+    if (!native) {
       await abortableCapture(() => video.applyConstraints?.(browserConstraints).catch(() => undefined), abort.signal);
-      if (abort.signal.aborted || video.readyState === 'ended') throw captureAborted();
+      if (abort.signal.aborted || selectionEnded()) throw captureAborted();
       detachSentinel();
       abort.abort();
-      deps.onBrowserFallback();
-      return undefined;
-    });
-    if (!native) return stream;
+      deps.onBrowserFallback?.();
+      return stream;
+    }
     if (abort.signal.aborted) { native.stop(); throw new DOMException('Screen selection ended.', 'AbortError'); }
     if (requireSourceProof && !nativeSources.has(native)) {
       native.stop(); throw new NativeCaptureError('unsupported-source', 'Native capture did not verify the selected monitor.');

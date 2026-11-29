@@ -63,7 +63,7 @@ import {
   type UnrestrictedSystemAudioChoice
 } from '../meeting/screen-share.js';
 import { createP2pStatsCollector, type P2pStatsCollector } from '../meeting/p2p-stats.js';
-import { captureNativeScreen, captureWindowsScreen, NativeCaptureError, readNativeCaptureConnection } from '../meeting/native-capture.js';
+import { captureNativeScreen, captureWindowsPickerScreen, captureWindowsScreen, NativeCaptureError, readNativeCaptureConnection } from '../meeting/native-capture.js';
 import { acquireClientMeeting, getClientSnapshot, setClientMicrophoneEnabled, useClientHost } from '../client/client-host.js';
 import { RemoteControlHost } from '../meeting/remote-control-host.js';
 import { RemoteControlViewer } from '../meeting/remote-control-viewer.js';
@@ -234,6 +234,7 @@ export function MeetingRoomPage({
   const isAndroidClient = clientHost?.platform === 'android';
   const isWindowsClient = clientHost?.platform === 'windows';
   const nativeDisplayConsent = isWindowsClient && clientInfo?.nativeDisplayConsent === true;
+  const nativeDisplayPicker = isWindowsClient && clientInfo?.nativeDisplayPicker === true;
   const browserCaptureUnsupported = !clientHost && !getDisplayMedia && typeof navigator.mediaDevices?.getDisplayMedia !== 'function';
   const [controller] = useState(() => providedController ?? controllerFactory());
   const [p2pStats] = useState(() => (createStatsCollector ?? (() => createP2pStatsCollector({ slug })))());
@@ -467,6 +468,7 @@ export function MeetingRoomPage({
           signal, maxFrameRate: androidMaxFrameRateRef.current, onSystemAudioUnavailable: setAndroidAudioUnavailable
         });
       }
+      if (nativeDisplayPicker && clientHost) return captureWindowsPickerScreen(clientHost, constraints, { signal });
       if (nativeCaptureEnabledRef.current && nativeDisplayConsent && clientHost) {
         const stream = await captureWindowsScreen(clientHost, constraints, { signal });
         if (stream) return stream;
@@ -558,7 +560,7 @@ export function MeetingRoomPage({
         if (hybrid) await hybrid.release(stream);
       }
     }
-  }), [chooseUnrestrictedSystemAudio, resolveSystemAudioDecision, controller, createShareController, getDisplayMedia, join.participantIdentity, meetingApi, slug, supportsOwnAudioRestriction, nativeCaptureConnection, nativeDisplayConsent, clientHost, publishMoq, stopMoq, remoteHost]);
+  }), [chooseUnrestrictedSystemAudio, resolveSystemAudioDecision, controller, createShareController, getDisplayMedia, join.participantIdentity, meetingApi, slug, supportsOwnAudioRestriction, nativeCaptureConnection, nativeDisplayConsent, nativeDisplayPicker, clientHost, publishMoq, stopMoq, remoteHost]);
 
   useEffect(() => { screenShareRef.current = screenShare; }, [screenShare]);
   useEffect(() => {
@@ -1354,9 +1356,10 @@ export function MeetingRoomPage({
       browserEncodingPreferenceRef.current = value; setBrowserEncodingPreference(value);
     },
     screenEncodingEngine,
-    nativeCaptureAvailable: Boolean(nativeCaptureConnection) || isAndroidClient || nativeDisplayConsent,
+    nativeCaptureAvailable: Boolean(nativeCaptureConnection) || isAndroidClient || nativeDisplayConsent || nativeDisplayPicker,
     nativeCapturePlatform: clientHost?.platform,
     nativeDisplayConsent,
+    nativeDisplayPicker,
     nativeCaptureMaxFrameRate: clientInfo?.maxScreenFrameRate,
     nativeCaptureEnabled,
     systemAudioAvailable: isAndroidClient && Boolean(clientInfo?.systemAudio),
