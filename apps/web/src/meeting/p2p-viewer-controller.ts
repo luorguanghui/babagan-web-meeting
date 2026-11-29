@@ -13,6 +13,8 @@ import type { ScreenQualitySource } from './screen-share-quality.js';
 import { iceElapsedMs, incrementIceCounter, type ScreenIceAttemptReason,
   type ScreenIcePolicyReason, type ScreenIceRetryReason } from './screen-ice-diagnostics.js';
 import { configureOpusSdp, deserializeIceCandidate, serializeIceCandidate } from './p2p-share-controller.js';
+import { advertiseRemoteControl, hasRemoteControl, REMOTE_CONTROL_CHANNEL, REMOTE_CONTROL_CHANNEL_OPTIONS } from './remote-control-protocol.js';
+import { CONTROL_LABEL, MEDIA_LABEL } from './software-media/protocol.js';
 
 export type ViewerP2pState = 'idle' | 'negotiating' | 'p2p' | 'turn' | 'livekit';
 
@@ -36,6 +38,7 @@ export interface P2pViewerSignaling {
 }
 
 export interface P2pViewerControllerDependencies {
+  attachRemoteControl?: (channel: RTCDataChannel, pc: RTCPeerConnection, getStream: () => MediaStream | undefined) => () => void;
   onProjectMediaError?: (message: string) => void;
   /** PC factory; defaults to `window.RTCPeerConnection` with the given ICE servers and policy. */
   createPeerConnection?: (iceServers: RTCIceServer[], iceTransportPolicy?: RTCIceTransportPolicy) => RTCPeerConnection;
@@ -64,6 +67,7 @@ interface ViewerPcSession {
   turnProvider: P2pTurnProvider;
   generation?: string;
   pcClosed: boolean;
+  detachRemoteControl?: () => void;
   queuedCandidates: Array<RTCIceCandidateInit | undefined>;
   mediaTimer?: ReturnType<typeof setTimeout>;
   disconnectTimer?: ReturnType<typeof setTimeout>;
@@ -108,6 +112,7 @@ interface ViewerPcSession {
  */
 export class P2pViewerController {
   private readonly onProjectMediaError?: (message: string) => void;
+  private readonly attachRemoteControl?: P2pViewerControllerDependencies['attachRemoteControl'];
   private readonly createPeerConnection: (iceServers: RTCIceServer[]) => RTCPeerConnection;
   private iceTransportPolicy: RTCIceTransportPolicy;
   private readonly relayPolicyReason: ScreenIcePolicyReason;
@@ -144,6 +149,7 @@ export class P2pViewerController {
     this.turnProvider = dependencies.turnProvider ?? 'coturn';
     this.onFallback = dependencies.onFallback;
     this.onProjectMediaError = dependencies.onProjectMediaError;
+    this.attachRemoteControl = dependencies.attachRemoteControl;
     this.onFallbackRequested = dependencies.onFallbackRequested;
     this.healthSampleIntervalMs = dependencies.healthSampleIntervalMs ?? 1_000;
     this.now = dependencies.now ?? Date.now;
@@ -184,6 +190,13 @@ export class P2pViewerController {
     this.session = session;
     this.transition('negotiating');
     try {
+      if (this.attachRemoteControl && hasRemoteControl(sdp)) {
+        let channel: RTCDataChannel | undefined;
+        try {
+          channel = session.pc.createDataChannel(REMOTE_CONTROL_CHANNEL, REMOTE_CONTROL_CHANNEL_OPTIONS);
+          session.detachRemoteControl = this.attachRemoteControl(channel, session.pc, () => session.stream);
+        } catch { channel?.close(); }
+      }
       await session.pc.setRemoteDescription({ type: 'offer', sdp });
       if (!this.ownsSession(session)) return;
       const answer = await session.pc.createAnswer();
@@ -192,8 +205,9 @@ export class P2pViewerController {
       await session.pc.setLocalDescription(answerWithSdp);
       if (!this.ownsSession(session)) return;
       if (answerWithSdp.sdp === undefined) throw new Error('createAnswer returned no SDP');
-      if (session.generation === undefined) this.signaling.sendAnswer(this.sharerIdentity, answerWithSdp.sdp);
-      else this.signaling.sendAnswer(this.sharerIdentity, answerWithSdp.sdp, session.generation);
+      const signaledSdp = session.detachRemoteControl ? advertiseRemoteControl(answerWithSdp.sdp) : answerWithSdp.sdp;
+      if (session.generation === undefined) this.signaling.sendAnswer(this.sharerIdentity, signaledSdp);
+      else this.signaling.sendAnswer(this.sharerIdentity, signaledSdp, session.generation);
       await this.flushCandidates(session);
       if (!this.ownsSession(session)) return;
       this.armMediaTimer(session);
@@ -386,7 +400,9 @@ export class P2pViewerController {
     };
     pc.ontrack = (event) => this.handleTrack(session, event);
     pc.ondatachannel = event => {
-      if (!this.ownsSession(session)) { event.channel.close(); return; }
+      if (!this.ownsSession(session) || (event.channel.label !== CONTROL_LABEL && event.channel.label !== MEDIA_LABEL)) {
+        event.channel.close(); return;
+      }
       session.project ??= new ProjectPeerReceiver({ pc,
         onStream: stream => {
           if (!this.ownsSession(session)) return;
@@ -664,6 +680,7 @@ export class P2pViewerController {
   private handoverToSfu(session: ViewerPcSession): void {
     if (!this.ownsSession(session) || session.fallbackPending) return;
     session.fallbackPending = true;
+    session.detachRemoteControl?.();
     this.clearMediaTimer(session);
     this.clearDisconnectTimer(session);
     this.clearRecoveryTimer(session);
@@ -733,6 +750,7 @@ export class P2pViewerController {
     void session.project?.close();
     if (session.pcClosed) return;
     session.pcClosed = true;
+    session.detachRemoteControl?.();
     try {
       session.pc.close();
     } catch {

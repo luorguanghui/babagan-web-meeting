@@ -1,5 +1,5 @@
 import type { P2pClientMessage, P2pServerMessage } from '@meeting/contracts';
-import { parseP2pClientMessage } from '@meeting/contracts';
+import { P2P_CLOSE_PARTICIPANT_SESSION, parseP2pClientMessage } from '@meeting/contracts';
 
 import type { P2pRoomRegistry, P2pSocket } from './room-registry.js';
 
@@ -52,6 +52,7 @@ export class P2pSignalingSession {
   private readonly nickname: string;
   private readonly socket: P2pSocket;
   private readonly getShareIdentity: () => string | null;
+  private readonly isSessionActive?: () => boolean;
   private readonly clock: { now(): number };
   private readonly heartbeatTimeoutMs: number;
   private readonly messageRateLimit: { max: number; windowMs: number };
@@ -70,6 +71,7 @@ export class P2pSignalingSession {
     socket: P2pSocket;
     /** Current `meetings.share_identity`, read fresh for every message. */
     getShareIdentity: () => string | null;
+    isSessionActive?: () => boolean;
     clock?: { now(): number };
     heartbeatTimeoutMs?: number;
     messageRateLimit?: { max: number; windowMs: number };
@@ -80,6 +82,7 @@ export class P2pSignalingSession {
     this.nickname = dependencies.nickname;
     this.socket = dependencies.socket;
     this.getShareIdentity = dependencies.getShareIdentity;
+    this.isSessionActive = dependencies.isSessionActive;
     this.clock = dependencies.clock ?? { now: Date.now };
     this.heartbeatTimeoutMs = dependencies.heartbeatTimeoutMs ?? P2P_HEARTBEAT_TIMEOUT_MS;
     this.messageRateLimit = dependencies.messageRateLimit ?? P2P_MESSAGE_RATE_LIMIT;
@@ -88,6 +91,7 @@ export class P2pSignalingSession {
 
   /** Registers the peer in the room, sends `welcome` and announces `peer-joined`. */
   start(): void {
+    if (this.isSessionActive?.() === false) { this.close(P2P_CLOSE_PARTICIPANT_SESSION); return; }
     this.registry.join(this.slug, this.identity, this.nickname, this.socket);
     this.send({
       type: 'welcome',
@@ -154,6 +158,7 @@ export class P2pSignalingSession {
         }
         return;
       case 'ping':
+        if (this.isSessionActive?.() === false) { this.close(P2P_CLOSE_PARTICIPANT_SESSION); return; }
         this.send({ type: 'pong' });
         return;
       case 'screen-transport': {

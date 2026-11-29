@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { P2P_CLOSE_PARTICIPANT_SESSION } from '@meeting/contracts';
 import { P2pViewerController } from './p2p-viewer-controller.js';
 
 import {
@@ -318,6 +319,31 @@ describe('p2p signaling client', () => {
     expect(socket.sent[1]).toEqual({ type: 'ping' });
     vi.advanceTimersByTime(25_000);
     expect(socket.sent[2]).toEqual({ type: 'ping' });
+  });
+
+  it('expires remote control signaling if the open socket no longer replies', async () => {
+    const onDisconnected = vi.fn();
+    const client = createClient({ ...eventHandlers(), onDisconnected });
+    const socket = await connectClient(client);
+    const stop = client.watchRemoteLiveness();
+    expect(socket.sent.at(-1)).toEqual({ type: 'ping' });
+    vi.advanceTimersByTime(4_000);
+    socket.message({ type: 'pong' });
+    vi.advanceTimersByTime(4_000);
+    expect(onDisconnected).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(2_000);
+    expect(onDisconnected).toHaveBeenCalledOnce();
+    stop();
+  });
+
+  it('stops automatic reconnect when a newer socket has displaced the participant session', async () => {
+    const onDisconnected = vi.fn();
+    const client = createClient({ ...eventHandlers(), onDisconnected });
+    const socket = await connectClient(client);
+    socket.fail(P2P_CLOSE_PARTICIPANT_SESSION);
+    vi.advanceTimersByTime(30_000);
+    expect(onDisconnected).toHaveBeenCalledOnce();
+    expect(FakeWebSocket.instances).toHaveLength(1);
   });
 
   it('reconnects with exponential backoff and restores the roster from the new welcome', async () => {

@@ -62,12 +62,13 @@ export function registerParticipantRoutes(app: FastifyInstance, dependencies: {
     // leaveMeeting releases the share lock only when the leaver is the sharer;
     // read the holder first so `share-gone` is only announced in that case.
     const wasSharer = dependencies.participants.getShareIdentity(value) === participant.identity;
-    await dependencies.meetings.leaveMeeting(value, participant.identity);
+    await dependencies.meetings.leaveMeeting(value, participant.identity,
+      () => dependencies.p2p.disconnectParticipant(value, participant.identity));
+    if (wasSharer) dependencies.p2p.broadcastShareGone(value);
     await Promise.all([
       dependencies.screenMoq.closeParticipant(value, participant.identity),
       dependencies.screenSfu.closeParticipant(value, participant.identity)
     ]);
-    if (wasSharer) dependencies.p2p.broadcastShareGone(value);
     // Revocation rejects further room use, but retain the bounded cookie for
     // final stats and to avoid a late leave response deleting a newer rejoin.
     return reply.status(204).send();
@@ -80,11 +81,11 @@ export function registerParticipantRoutes(app: FastifyInstance, dependencies: {
     const wasSharer = dependencies.participants.getShareIdentity(value) === active.identity;
     await dependencies.hosts.releaseParticipantShare(value, active.identity);
     if (wasSharer) {
+      dependencies.p2p.broadcastShareGone(value);
       await Promise.all([
         dependencies.screenMoq.closeParticipant(value, active.identity),
         dependencies.screenSfu.closeParticipant(value, active.identity)
       ]);
-      dependencies.p2p.broadcastShareGone(value);
     }
     return reply.status(204).send();
   });

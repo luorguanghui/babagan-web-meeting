@@ -64,6 +64,17 @@ sudo bash scripts/update.sh --app-dir /opt/babagan-web-meeting
 
 Windows 10/11 的 Chrome/Edge 可作为网页收发端，并可选原生共享组件或独立 Windows 客户端。Android 客户端新增整屏共享与签名更新，首版最高30fps、暂不采集系统声音，实际设备验收由用户进行；手机浏览器保留语音与观看，整屏共享需使用客户端。macOS、Firefox、Safari 暂无完整平台验收。
 
+## P2P 远程协助
+
+1. 被控电脑使用 Windows 客户端 0.1.7 或更新版本加入会议，启用原生采集，在 P2P 模式下选择整块屏幕。首版远控适用于一块未旋转的显示器。
+2. 主控从电脑或手机加入同一会议，等共享画面建立 P2P 直连，再点画面下方的 **请求远控**。被控电脑会显示 Windows 确认窗口，每次连接需要本人点击 **允许**。
+3. 电脑主控可在画面上移动鼠标、点击、拖拽、滚动和使用键盘。手机上滑动手指移动虚拟光标，单点或双点在光标处点击，长按按住左键，按住后滑动即可拖拽。可用 **右键** 或 **滚动** 切换触控模式，用 **键盘** 发送文字或常用按键。电脑按 `Shift+Esc` 可退出画面的键盘焦点。
+4. 双方都能停止远控。被控电脑也可以使用始终置顶的 **停止远控**，或在提示显示快捷键时按 `Ctrl+Alt+F11`。停共享、离开会议、屏幕连接切换或失去连接后，再次远控需要重新同意。
+
+每次只授予一位参会者控制权。首版授权面向 Windows 普通桌面，要求画面与输入使用 WebRTC 直连。网络只支持 TURN 或 SFU 时仍可观看共享。系统登录和 UAC 界面由 Windows 本地操作。
+
+交互参考了网易 UU 远程的跨设备协助流程和 RustDesk 的逐次确认。传输沿用项目现有的 WebRTC 连接，输入使用专用 DataChannel。 [网易 UU 远程](https://adl.netease.com/d/g/uuremote/c/brand_broadcast1) · [RustDesk](https://github.com/rustdesk/rustdesk) · [Neko WebRTC 文档](https://github.com/m1k1o/neko/blob/master/webpage/docs/configuration/webrtc.md)
+
 ## 客户端与主页
 
 主页提供网页、共享组件和 Windows / Android 客户端入口，采用原创西格莉卡萌系同人主题，会议布局保持原结构。客户端发布使用独立签名清单、不可变文件和持久下载卷，详见 [客户端发布指南](docs/runbooks/client-releases.md)、[手机验收步骤](docs/runbooks/android-client-testing.md)及[本轮验收记录](docs/acceptance/native-clients-2026-11-07.md)。Windows正式发布者代码签名仍待接入；Android APK和客户端更新清单已具备独立签名机制。

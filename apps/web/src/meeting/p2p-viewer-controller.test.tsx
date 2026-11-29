@@ -9,9 +9,11 @@ import {
 
 import {
   P2pViewerController,
+  type P2pViewerControllerDependencies,
   type P2pViewerSignaling,
   type ViewerP2pState
 } from './p2p-viewer-controller.js';
+import { advertiseRemoteControl, hasRemoteControl, REMOTE_CONTROL_CHANNEL, REMOTE_CONTROL_CHANNEL_OPTIONS } from './remote-control-protocol.js';
 
 const iceServers: RTCIceServer[] = [{ urls: ['stun:stun.example.test:3478'] }];
 
@@ -45,6 +47,7 @@ class FakeRTCPeerConnection {
   setRemoteDescriptionGate?: Promise<void>;
   iceConnectionState: RTCIceConnectionState = 'new';
   ontrack: ((event: RTCTrackEvent) => void) | null = null;
+  ondatachannel: ((event: RTCDataChannelEvent) => void) | null = null;
   onicecandidate: ((event: RTCPeerConnectionIceEvent) => void) | null = null;
   oniceconnectionstatechange: (() => void) | null = null;
   statsCandidateType: RTCIceCandidateType = 'srflx';
@@ -69,6 +72,7 @@ class FakeRTCPeerConnection {
     this.addedIceCandidates.push(candidate === undefined ? undefined : (candidate as RTCIceCandidateInit));
   });
   readonly setConfiguration = vi.fn();
+  readonly createDataChannel = vi.fn((label: string) => ({ label, close: vi.fn() }));
   readonly getStats = vi.fn(async () => {
     const report = this.statsOmitPair
       ? new Map<string, RTCStats>([
@@ -156,6 +160,7 @@ function makeHarness(options: {
   iceTransportPolicy?: RTCIceTransportPolicy;
   turnProvider?: 'coturn';
   now?: () => number;
+  attachRemoteControl?: P2pViewerControllerDependencies['attachRemoteControl'];
 } = {}) {
   let healthCheck: (() => Promise<void>) | undefined;
   const signaling: P2pViewerSignaling = {
@@ -163,6 +168,7 @@ function makeHarness(options: {
   };
   const onFallback = vi.fn();
   const controller = new P2pViewerController(signaling, iceServers, {
+    attachRemoteControl: options.attachRemoteControl,
     createPeerConnection: (servers) => {
       const pc = new FakeRTCPeerConnection({ iceServers: servers });
       options.onPcCreated?.(pc);
@@ -201,6 +207,25 @@ afterEach(() => {
 });
 
 describe('p2p viewer controller', () => {
+  it('opens the negotiated input channel only for an opted-in offer', async () => {
+    const unsubscribe = vi.fn();
+    const attachRemoteControl = vi.fn(() => unsubscribe);
+    const sdp = 'v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\n';
+    const { controller, signaling } = makeHarness({ attachRemoteControl,
+      onPcCreated: pc => pc.createAnswer.mockResolvedValue({ type: 'answer', sdp }) });
+    await controller.acceptOffer('sharer-1', sdp);
+    expect(FakeRTCPeerConnection.instances[0].createDataChannel).not.toHaveBeenCalled();
+    expect(signaling.sendAnswer).toHaveBeenLastCalledWith('sharer-1', sdp);
+    await controller.acceptOffer('sharer-1', advertiseRemoteControl(sdp));
+    const pc = FakeRTCPeerConnection.instances[1];
+    expect(pc.createDataChannel).toHaveBeenCalledWith(REMOTE_CONTROL_CHANNEL, REMOTE_CONTROL_CHANNEL_OPTIONS);
+    expect(attachRemoteControl).toHaveBeenCalledWith(pc.createDataChannel.mock.results[0].value, pc, expect.any(Function));
+    const lastAnswer = vi.mocked(signaling.sendAnswer).mock.lastCall?.[1];
+    expect(lastAnswer && hasRemoteControl(lastAnswer)).toBe(true);
+    controller.close();
+    expect(unsubscribe).toHaveBeenCalledOnce();
+  });
+
   it('retries peer transport on failure without starting an automatic SFU handover', async () => {
     const onFallbackRequested = vi.fn();
     const { controller, signaling, onFallback } = makeHarness({ onFallbackRequested });

@@ -1,4 +1,4 @@
-import type { CloudflareSfuPublication, P2pServerMessage } from '@meeting/contracts';
+import { P2P_CLOSE_PARTICIPANT_SESSION, type CloudflareSfuPublication, type P2pServerMessage } from '@meeting/contracts';
 
 /**
  * Minimal socket surface used by the registry and signaling sessions.
@@ -42,6 +42,8 @@ export class P2pRoomRegistry {
   }
 
   join(slug: string, identity: string, nickname: string, socket: P2pSocket): void {
+    const previous = this.rooms.get(slug)?.get(identity);
+    if (previous && previous.socket !== socket) this.disconnectParticipant(slug, identity);
     let room = this.rooms.get(slug);
     if (!room) {
       room = new Map();
@@ -64,6 +66,14 @@ export class P2pRoomRegistry {
     room.delete(identity);
     if (room.size === 0) this.rooms.delete(slug);
     return true;
+  }
+
+  /** Revokes presence and its peer connections before potentially slow media cleanup. */
+  disconnectParticipant(slug: string, identity: string): void {
+    const entry = this.rooms.get(slug)?.get(identity);
+    if (!entry || !this.leave(slug, identity, entry.socket)) return;
+    this.broadcast(slug, { type: 'peer-left', peer: { identity } });
+    try { entry.socket.close(P2P_CLOSE_PARTICIPANT_SESSION); } catch { /* Presence was already removed. */ }
   }
 
   listPeers(slug: string): P2pPeer[] {

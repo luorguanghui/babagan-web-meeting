@@ -1,0 +1,48 @@
+.remote-control-host,
+.remote-control-bar {
+  display: flex;
+  align-items: center;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 8px 12px;
+  color: var(--text);
+  background: var(--surface);
+  border-top: 1px solid var(--border);
+  font-size: .875rem;
+}
+.remote-control-bar { width: 100%; max-height: 55%; overflow-y: auto; overscroll-behavior: contain; }
+.remote-control-host { border: 1px solid var(--border); border-radius: 8px; }
+.remote-control-bar p { margin: 0; }
+.remote-control-actions { display: flex; align-items: center; flex-wrap: wrap; width: 100%; gap: 8px; }
+.remote-control-bar button,
+.remote-control-host button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 36px; padding: 6px 11px; font-size: inherit; touch-action: manipulation; }
+.remote-control-bar button[aria-pressed="true"] { outline: 2px solid var(--accent); outline-offset: -2px; }
+.remote-control-bar .remote-control-touch { display: none; }
+.remote-control-active-label { font-weight: 600; margin-inline-end: auto; }
+.remote-control-keyboard { display: flex; flex: 1 1 100%; align-items: end; flex-wrap: wrap; gap: 8px; }
+.remote-control-text { display: flex; flex: 1; min-width: 12ch; flex-direction: column; gap: 4px; }
+.remote-control-text textarea { width: 100%; resize: vertical; max-height: 20dvh; font: inherit; padding: 6px 8px; border: 1px solid var(--border); border-radius: 8px; }
+.screen-stage-media:has(.remote-control-surface) { position: relative; }
+.remote-control-surface { position: absolute; inset: 0; touch-action: none; -webkit-touch-callout: none; user-select: none; cursor: crosshair; }
+.remote-control-surface[data-touch-mode="scroll"] { cursor: ns-resize; }
+.remote-control-surface:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.remote-control-cursor {
+  display: none;
+  position: absolute;
+  top: -4px;
+  left: -4px;
+  pointer-events: none;
+  line-height: 0;
+  color: #251f21;
+  filter: drop-shadow(0 1px 2px #0008);
+}
+.remote-control-cursor svg { fill: #fff; }
+.remote-control-surface[data-pointer="touch"] .remote-control-cursor:not([hidden]) { display: block; }
+@media (pointer: coarse) {
+  .remote-control-surface:not([data-pointer]) .remote-control-cursor:not([hidden]) { display: block; }
+}
+@media (any-pointer: coarse) {
+  .remote-control-bar .remote-control-touch { display: inline-flex; }
+  .remote-control-bar button { min-height: 44px; }
+}

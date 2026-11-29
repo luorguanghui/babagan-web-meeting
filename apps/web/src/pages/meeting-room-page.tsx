@@ -8,7 +8,7 @@ import {
   type ScreenShareCodec,
   type ScreenShareQuality
 } from '@meeting/contracts';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { X } from 'lucide-react';
 import { useAndroidAudioRoutes } from '../client/android-audio-routes.js';
 import { readScreenBitrate, saveScreenBitrate } from '../meeting/screen-bitrate-preference.js';
@@ -29,6 +29,7 @@ import { MeetingTopBar } from '../components/meeting-top-bar.js';
 import { ParticipantList } from '../components/participant-list.js';
 import { MeetingBrandNote } from '../components/meeting-brand-note.js';
 import { ScreenStage } from '../components/screen-stage.js';
+import { RemoteControlHostNotice } from '../components/remote-control.js';
 import { WebRtcStatsPanel } from '../components/webrtc-stats-panel.js';
 import { useExitPresence } from '../components/use-exit-presence.js';
 import { type MessageKey, type Translate, useI18n } from '../i18n/i18n.js';
@@ -63,7 +64,9 @@ import {
 } from '../meeting/screen-share.js';
 import { createP2pStatsCollector, type P2pStatsCollector } from '../meeting/p2p-stats.js';
 import { captureNativeScreen, NativeCaptureError, readNativeCaptureConnection } from '../meeting/native-capture.js';
-import { acquireClientMeeting, setClientMicrophoneEnabled, useClientHost } from '../client/client-host.js';
+import { acquireClientMeeting, getClientSnapshot, setClientMicrophoneEnabled, useClientHost } from '../client/client-host.js';
+import { RemoteControlHost } from '../meeting/remote-control-host.js';
+import { RemoteControlViewer } from '../meeting/remote-control-viewer.js';
 import { captureAndroidScreen } from '../client/android-capture.js';
 import { ClientHostError } from '../client/host-bridge.js';
 import { ClientUpdateStatus } from '../client/client-update-status.js';
@@ -323,6 +326,33 @@ export function MeetingRoomPage({
   const viewerSharerIdentityRef = useRef<string | undefined>(undefined);
   const signalingRef = useRef<P2pSignalingClient | undefined>(undefined);
   const viewerRosterRef = useRef<Peer[]>([]);
+  const [remoteHost] = useState(() => new RemoteControlHost(() => {
+    const { host, info } = getClientSnapshot();
+    return host?.platform === 'windows' && info?.remoteControl ? host : undefined;
+  }, identity => viewerRosterRef.current.find(peer => peer.identity === identity)?.nickname));
+  const [remoteViewer] = useState(() => new RemoteControlViewer());
+  const remoteHostStatus = useSyncExternalStore(remoteHost.subscribe, remoteHost.getSnapshot);
+  const remoteViewerStatus = useSyncExternalStore(remoteViewer.subscribe, remoteViewer.getSnapshot);
+  const watchingRemoteControl = Boolean(remoteHostStatus || remoteViewerStatus?.phase === 'active' || remoteViewerStatus?.phase === 'requesting');
+  useEffect(() => {
+    if (watchingRemoteControl) return signalingRef.current?.watchRemoteLiveness();
+  }, [watchingRemoteControl]);
+  useEffect(() => {
+    if (remoteViewerStatus?.phase === 'active' && document.hidden) remoteViewer.stop();
+  }, [remoteViewer, remoteViewerStatus?.phase]);
+  useEffect(() => {
+    const hide = () => {
+      if (document.hidden && remoteViewer.getSnapshot()?.phase === 'active') remoteViewer.stop();
+    };
+    const revoke = () => { remoteHost.stop(); remoteViewer.stop(); };
+    window.addEventListener('pagehide', revoke);
+    document.addEventListener('visibilitychange', hide);
+    return () => {
+      window.removeEventListener('pagehide', revoke);
+      document.removeEventListener('visibilitychange', hide);
+      revoke();
+    };
+  }, [remoteHost, remoteViewer]);
   const p2pShareRef = useRef<P2pShareController | undefined>(undefined);
   const p2pShareUnsubscribeRef = useRef<(() => void) | undefined>(undefined);
   const [shareViewerStates, setShareViewerStates] = useState<ReadonlyMap<string, ViewerSessionState>>(() => new Map());
@@ -397,6 +427,7 @@ export function MeetingRoomPage({
     } else {
       const signaling = signalingRef.current;
       if (!signaling) throw new Error('P2P signaling is not connected.');
+      const { host, info } = getClientSnapshot();
       share = createP2pShareController({
         onProjectMediaError: setProjectMediaError,
         slug,
@@ -407,6 +438,9 @@ export function MeetingRoomPage({
           return configuration;
         },
         ...(relayOnly ? { iceTransportPolicy: 'relay', icePolicyReason: 'cloudflare-recovery' } : {}),
+        ...(!relayOnly && host?.platform === 'windows' && info?.remoteControl
+          ? { attachRemoteControl: (identity, channel, pc, track) => remoteHost.attach(identity, channel, pc, track) }
+          : {}),
         ...deps
       });
     }
@@ -417,7 +451,7 @@ export function MeetingRoomPage({
       p2pStats.observeShareStates(states);
     });
     return share;
-  }, [p2pStats, requestMeetingIceServers, shareControllerFactory, slug]);
+  }, [p2pStats, remoteHost, requestMeetingIceServers, shareControllerFactory, slug]);
   const screenShare = useMemo(() => createScreenShareController({
     requestGrant: () => hostAuthorizedRef.current
       ? meetingApi.grantShare(slug, join.participantIdentity)
@@ -500,6 +534,7 @@ export function MeetingRoomPage({
       },
       cancelPendingPublish: () => { void stopMoq(); },
       release: async (stream) => {
+        remoteHost.stop();
         screenPublishOptions.current = undefined;
         const cfSession = cfPublisherRef.current; cfPublisherRef.current = undefined;
         const relay = cfRelayRef.current; cfRelayRef.current = undefined;
@@ -516,7 +551,7 @@ export function MeetingRoomPage({
         if (hybrid) await hybrid.release(stream);
       }
     }
-  }), [chooseUnrestrictedSystemAudio, resolveSystemAudioDecision, controller, createShareController, getDisplayMedia, join.participantIdentity, meetingApi, slug, supportsOwnAudioRestriction, nativeCaptureConnection, clientHost, publishMoq, stopMoq]);
+  }), [chooseUnrestrictedSystemAudio, resolveSystemAudioDecision, controller, createShareController, getDisplayMedia, join.participantIdentity, meetingApi, slug, supportsOwnAudioRestriction, nativeCaptureConnection, clientHost, publishMoq, stopMoq, remoteHost]);
 
   useEffect(() => { screenShareRef.current = screenShare; }, [screenShare]);
   useEffect(() => {
@@ -653,6 +688,7 @@ export function MeetingRoomPage({
       if (iceConfiguration === undefined) return undefined;
       if (viewerP2pRef.current === undefined) {
         const viewerController = new P2pViewerController(signaling, iceConfiguration.iceServers, {
+          attachRemoteControl: (channel, pc, getStream) => remoteViewer.attach(channel, pc, getStream),
           onProjectMediaError: setProjectMediaError,
           iceTransportPolicy: cfRef.current.sourceIdentityRef.current ? 'relay' : viewerTransportPreferenceToIcePolicy(viewerTransportPreferenceRef.current),
           icePolicyReason: cfRef.current.sourceIdentityRef.current ? 'cloudflare-recovery' : undefined,
@@ -855,6 +891,8 @@ export function MeetingRoomPage({
         else if (!cfRef.current.sourceIdentityRef.current && viewerTransportPreferenceRef.current === 'sfu') signaling.sendScreenTransport('sfu');
         const previous = viewerRosterRef.current;
         viewerRosterRef.current = peers;
+        remoteHost.setSignalingAvailable(true);
+        remoteViewer.setSignalingAvailable(true);
         setViewerCount(peers.length);
         // A welcome replaces the roster wholesale; identities missing from the
         // fresh list are no longer in the room (server restart / disconnect
@@ -870,6 +908,10 @@ export function MeetingRoomPage({
         }
         hybridShareRef.current?.viewerRosterChanged(true);
       },
+      onDisconnected: () => {
+        remoteHost.setSignalingAvailable(false);
+        remoteViewer.setSignalingAvailable(false);
+      },
       onPeerJoined: (peer) => {
         if (peer.identity === missingSharerIdentity) cancelMissingSharer();
         const roster = viewerRosterRef.current;
@@ -880,6 +922,7 @@ export function MeetingRoomPage({
         hybridShareRef.current?.viewerRosterChanged();
       },
       onPeerLeft: ({ identity }) => {
+        if (viewerSharerIdentityRef.current === identity) remoteViewer.stop();
         cfRelayRef.current?.release(identity);
         viewerRosterRef.current = viewerRosterRef.current.filter((peer) => peer.identity !== identity);
         setViewerCount(viewerRosterRef.current.length);
@@ -895,6 +938,8 @@ export function MeetingRoomPage({
     void signaling.connect().catch(() => undefined);
     return () => {
       cancelled = true;
+      remoteHost.setSignalingAvailable(false);
+      remoteViewer.setSignalingAvailable(false);
       cancelMissingSharer();
       pendingViewerSignals.length = 0;
       if (retryTimer !== undefined) clearTimeout(retryTimer);
@@ -910,7 +955,7 @@ export function MeetingRoomPage({
       p2pShareUnsubscribeRef.current = undefined;
       signaling.close();
     };
-  }, [controller, createSignalingClient, join.participantIdentity, p2pStats, requestMeetingIceServers, slug]);
+  }, [controller, createSignalingClient, join.participantIdentity, p2pStats, remoteHost, remoteViewer, requestMeetingIceServers, slug]);
 
   useEffect(() => {
     void controller.setRemoteScreenShareSubscribed(!cf.sourceIdentity && viewerTransportPreference === 'sfu').catch(() => undefined);
@@ -959,11 +1004,15 @@ export function MeetingRoomPage({
     };
   }, []);
   useEffect(() => {
-    if (reconnectState.kind === 'terminal') onTerminal?.(reconnectState.reason);
-    if (reconnectState.kind === 'rejoin-required') onTerminal?.('rejoin-required');
-  }, [onTerminal, reconnectState]);
+    if (reconnectState.kind !== 'terminal' && reconnectState.kind !== 'rejoin-required') return;
+    remoteHost.setSignalingAvailable(false);
+    remoteViewer.setSignalingAvailable(false);
+    onTerminal?.(reconnectState.kind === 'terminal' ? reconnectState.reason : 'rejoin-required');
+  }, [onTerminal, reconnectState, remoteHost, remoteViewer]);
 
   async function leave() {
+    remoteHost.setSignalingAvailable(false);
+    remoteViewer.setSignalingAvailable(false);
     const finalQualityUpload = screenQualityRecorder.current?.finish();
     setSessionActive(false);
     stopRecovery();
@@ -1055,6 +1104,10 @@ export function MeetingRoomPage({
   const stageStream = screenState.stream ?? (moq.remote ? moq.stream : cf.sourceIdentity
     ? (cf.recovering ? p2pViewerStream ?? cf.stream : cf.stream ?? p2pViewerStream) : p2pViewerStream);
   const stageTrack = stageStream || moq.remote ? undefined : livekitViewerTrack;
+  const showRemoteViewer = Boolean(!screenState.stream && stageStream === p2pViewerStream && remoteViewer.matchesStream(stageStream));
+  useEffect(() => {
+    if (!showRemoteViewer && (remoteViewerStatus?.phase === 'active' || remoteViewerStatus?.phase === 'requesting')) remoteViewer.stop();
+  }, [remoteViewer, remoteViewerStatus?.phase, showRemoteViewer]);
   const stageAudioTrack = stageStream || moq.remote || viewerTransportPreference !== 'sfu' ? undefined : state.remoteScreenShare?.audioTrack;
   const stageMuted = Boolean(screenState.stream) || (!moq.stream && !cf.stream && p2pViewerStream === undefined && stageAudioTrack === undefined);
   const hasActiveScreenShare = Boolean(stageStream || stageTrack);
@@ -1379,6 +1432,7 @@ export function MeetingRoomPage({
       showTransport={hasActiveScreenShare}
     />
     <section className="meeting-notices" aria-live="polite">
+      {remoteHostStatus && <RemoteControlHostNotice status={remoteHostStatus} stop={remoteHost.stop} />}
       {cf.error && <p role="alert">{cf.error}</p>}
       {(cf.recovering || cf.publisherRecovering) && <p role="status">{t('controls.cloudflareSfuRecovering')}</p>}
       {cf.error && screenState.stream && screenSourceTransport === 'cloudflare-sfu' && <button type="button" disabled={cf.publisherRecovering} onClick={() => void retryCloudflareSource()}>{t('controls.cloudflareSfuRetry')}</button>}
@@ -1426,9 +1480,9 @@ export function MeetingRoomPage({
             waitForVideoFrame={Boolean(cf.sourceIdentity || moq.remote)}
             onSourceReady={handleStageSourceReady}
             sharedAudioVolume={sharedAudioVolume / 100}
+            remoteControl={showRemoteViewer && remoteViewerStatus ? { viewer: remoteViewer, status: remoteViewerStatus } : undefined}
             independentAudio
-          >
-          </ScreenStage>
+          />
     {displayedPanel === 'settings' && <MeetingDrawer
       modal={false}
       exiting={panelPresence.exiting}

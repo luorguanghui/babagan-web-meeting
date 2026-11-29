@@ -214,7 +214,7 @@ export class MeetingService {
     });
   }
 
-  async leaveMeeting(slug: string, identity: string): Promise<void> {
+  async leaveMeeting(slug: string, identity: string, onRevoked?: () => void): Promise<void> {
     const meeting = this.requireMeeting(slug);
     await this.mutex.runExclusive(meeting.id, async () => {
       const current = this.requireMeeting(slug);
@@ -222,6 +222,7 @@ export class MeetingService {
         this.dependencies.repository.deleteReservation(identity);
         this.dependencies.repository.revokeParticipantSession(identity, this.dependencies.clock.now());
       });
+      onRevoked?.();
       await this.dependencies.media.removeParticipant(current.id, identity);
       this.dependencies.repository.clearShareIdentityIfMatches(current.id, identity);
       await this.synchronize(current);

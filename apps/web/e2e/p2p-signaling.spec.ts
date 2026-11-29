@@ -68,7 +68,7 @@ async function joinLocalRoom(page: Page, meetingUrl: string, nickname: string): 
   await page.goto(meetingUrl);
   await page.getByLabel('Nickname').fill(nickname);
   await page.getByRole('button', { name: 'Join muted' }).click();
-  await expect(page.getByRole('heading', { name: `${nickname}, you are in` })).toBeVisible();
+  await expect(page.getByRole('region', { name: 'Shared screen stage' })).toBeVisible();
 }
 
 async function joinWithSignalingCapture(browser: Browser, meetingUrl: string, nickname: string): Promise<{ context: import('@playwright/test').BrowserContext; page: Page; frames: SignalingFrames }> {

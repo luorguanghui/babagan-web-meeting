@@ -3,7 +3,7 @@ import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { P2P_MESSAGE_MAX_BYTES } from '@meeting/contracts';
+import { P2P_CLOSE_PARTICIPANT_SESSION, P2P_MESSAGE_MAX_BYTES } from '@meeting/contracts';
 import type Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import WebSocket from 'ws';
@@ -134,6 +134,47 @@ describe('P2P signaling websocket endpoint', () => {
     ws.send(JSON.stringify({ type: 'ping' }));
     expect(await inbox.waitFor((message) => message.type === 'pong')).toEqual({ type: 'pong' });
     ws.close();
+  });
+
+  it.each(['kick', 'leave'] as const)('evicts a revoked viewer before media cleanup during %s', async action => {
+    const created = await fixture.createMeeting();
+    const sharer = await fixture.join(created.slug, 'Sharer');
+    const viewer = await fixture.join(created.slug, 'Viewer');
+    await fixture.grantShare(created.slug, created.hostCookie, sharer.identity);
+    const sending = await fixture.connect(created.slug, sharer.cookie);
+    const receiving = await fixture.connect(created.slug, viewer.cookie);
+    const inbox = collect(sending);
+    const closed = new Promise<void>(resolve => receiving.once('close', () => resolve()));
+    const remove = fixture.media.removeParticipant;
+    fixture.media.removeParticipant = async () => { throw new Error('Media cleanup failed'); };
+    try {
+      const result = await fixture.app.inject({
+        method: 'POST', url: `/api/v1/meetings/${created.slug}/${action}`,
+        headers: { origin: config.publicBaseUrl.origin, cookie: action === 'kick' ? created.hostCookie : viewer.cookie },
+        ...(action === 'kick' ? { payload: { participantIdentity: viewer.identity } } : {})
+      });
+      expect(result.statusCode).toBeGreaterThanOrEqual(500);
+      await inbox.waitFor(message => message.type === 'peer-left' && (message.peer as { identity: string }).identity === viewer.identity);
+      await closed;
+    } finally {
+      fixture.media.removeParticipant = remove;
+      sending.close(); receiving.close();
+    }
+  });
+
+  it('rechecks the participant session before acknowledging a heartbeat', async () => {
+    const created = await fixture.createMeeting();
+    const joined = await fixture.join(created.slug, 'Viewer');
+    const ws = await fixture.connect(created.slug, joined.cookie);
+    try {
+      const inbox = collect(ws);
+      await inbox.waitFor(message => message.type === 'welcome');
+      fixture.db.prepare('UPDATE participant_sessions SET revoked_at = ? WHERE identity = ?').run(1_001, joined.identity);
+      const closed = new Promise<number>(resolve => ws.once('close', resolve));
+      ws.send(JSON.stringify({ type: 'ping' }));
+      expect(await closed).toBe(P2P_CLOSE_PARTICIPANT_SESSION);
+      expect(inbox.messages).not.toContainEqual({ type: 'pong' });
+    } finally { ws.close(); }
   });
 
   it('disconnects when hello identity does not match the session', async () => {

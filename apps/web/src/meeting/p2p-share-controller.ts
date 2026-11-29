@@ -24,6 +24,7 @@ import {
   type SenderVideoStats
 } from './p2p-media-health.js';
 import type { Peer } from './p2p-signaling.js';
+import { advertiseRemoteControl, hasRemoteControl, REMOTE_CONTROL_CHANNEL, REMOTE_CONTROL_CHANNEL_OPTIONS } from './remote-control-protocol.js';
 import { ProjectPeerSender } from './software-media/peer-sender.js';
 import type { ProjectStats } from './software-media/encoder.js';
 import { readScreenSenderEncoding, type ScreenQualitySource } from './screen-share-quality.js';
@@ -106,6 +107,7 @@ export interface P2pShareSignaling {
 }
 
 export interface P2pShareControllerDependencies {
+  attachRemoteControl?: (identity: string, channel: RTCDataChannel, pc: RTCPeerConnection, track: MediaStreamTrack) => () => void;
   createProjectSender?: (options: ConstructorParameters<typeof ProjectPeerSender>[0]) => Pick<ProjectPeerSender, 'setBudget' | 'getStats' | 'close'>;
   onProjectMediaError?: (message: string) => void;
   slug: string;
@@ -184,6 +186,7 @@ interface ViewerSession {
   pendingOffer: boolean;
   offerSent: boolean;
   pcClosed: boolean;
+  remoteControl?: { channel: RTCDataChannel; track: MediaStreamTrack; detach?: () => void };
   transportConnected: boolean;
   mediaReadyReceived: boolean;
   mediaReadyConfirmed: boolean;
@@ -273,6 +276,13 @@ class P2pShareControllerImpl implements P2pShareController {
     try {
       await session.pc.setRemoteDescription({ type: 'answer', sdp: session.options.nativeCapture
         ? withNativeScreenBitrateHints(sdp, session.options.maxBitrate) : sdp });
+      const control = session.remoteControl;
+      if (!session.pcClosed && control && !control.detach) {
+        if (hasRemoteControl(sdp)) {
+          try { control.detach = this.deps.attachRemoteControl?.(from, control.channel, session.pc, control.track); }
+          catch { control.channel.close(); }
+        } else control.channel.close();
+      }
       if (session.codecSelection) await this.applySenderParameters(session);
       await this.flushCandidates(session);
     } catch {
@@ -584,6 +594,15 @@ class P2pShareControllerImpl implements P2pShareController {
       track.contentHint = 'music';
       pc.addTrack(track, stream);
     }
+    if (options.nativeCapture && this.deps.attachRemoteControl) {
+      const track = stream.getVideoTracks()[0];
+      if (track?.getSettings?.().displaySurface === 'monitor') {
+        try {
+          const channel = pc.createDataChannel(REMOTE_CONTROL_CHANNEL, REMOTE_CONTROL_CHANNEL_OPTIONS);
+          session.remoteControl = { channel, track };
+        } catch { /* The screen can still be shared. */ }
+      }
+    }
     pc.onicecandidate = (event) => this.handleLocalCandidate(session, event);
     pc.onicecandidateerror = () => { session.localCandidateErrors = incrementIceCounter(session.localCandidateErrors); };
     pc.oniceconnectionstatechange = () => this.handleIceConnectionState(session);
@@ -616,7 +635,8 @@ class P2pShareControllerImpl implements P2pShareController {
       if (session.senderParametersPending) await this.applySenderParameters(session);
       if (session.pcClosed || this.sessions.get(session.identity) !== session) return;
       if (offerWithSdp.sdp === undefined) throw new Error('createOffer returned no SDP');
-      this.deps.signaling.sendOffer(session.identity, offerWithSdp.sdp, session.generation, session.turnProvider);
+      const signaledSdp = session.remoteControl ? advertiseRemoteControl(offerWithSdp.sdp) : offerWithSdp.sdp;
+      this.deps.signaling.sendOffer(session.identity, signaledSdp, session.generation, session.turnProvider);
       session.offerSent = true;
       this.flushLocalCandidates(session);
       this.armNegotiationTimer(session);
@@ -1006,6 +1026,7 @@ class P2pShareControllerImpl implements P2pShareController {
   private closePc(session: ViewerSession): void {
     if (session.pcClosed) return;
     session.pcClosed = true;
+    session.remoteControl?.detach?.();
     session.projectClose = session.project?.close();
     try {
       session.pc.close();

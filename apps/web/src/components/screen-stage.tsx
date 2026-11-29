@@ -6,6 +6,8 @@ import { keepTrackVisibleInPictureInPicture, openScreenPictureInPicture, ScreenP
 import './screen-stage.css';
 import { ScreenAudio } from './screen-audio.js';
 import { getClientHost } from '../client/client-host.js';
+import { RemoteControlBar, RemoteControlSurface, type RemoteTouchMode } from './remote-control.js';
+import type { RemoteControlViewer, RemoteControlViewerStatus } from '../meeting/remote-control-viewer.js';
 
 type StageTrack = Pick<LiveKitTrackAdapter, 'attach' | 'detach'>;
 
@@ -71,6 +73,7 @@ export function ScreenStage({
   playbackRef,
   sharedAudioVolume = 1,
   independentAudio = false,
+  remoteControl,
   children
 }: {
   stream?: MediaStream;
@@ -94,6 +97,7 @@ export function ScreenStage({
   sharedAudioVolume?: number;
   /** Receivers use an audio-only player so background video suspension cannot pause sound. */
   independentAudio?: boolean;
+  remoteControl?: { viewer: RemoteControlViewer; status: RemoteControlViewerStatus };
   children?: ReactNode;
 }) {
   const { t } = useI18n();
@@ -105,6 +109,13 @@ export function ScreenStage({
   const previousFullscreenRef = useRef(false);
   const localVideoRef = useRef<HTMLVideoElement>(null);
   const videoRef = playbackRef ?? localVideoRef;
+  const remoteStopRef = useRef<HTMLButtonElement>(null);
+  const [touchMode, setTouchMode] = useState<RemoteTouchMode>('pointer');
+  const remoteActive = remoteControl?.status.phase === 'active';
+  const remoteRequested = remoteControl?.status.phase === 'requesting';
+  const remoteController = remoteControl?.viewer;
+  const releaseRemoteFocus = useCallback(() => remoteStopRef.current?.focus({ preventScroll: true }), []);
+  useEffect(() => { if (!remoteActive) setTouchMode('pointer'); }, [remoteActive]);
   const videoElementRef = useRef<HTMLVideoElement | null>(null);
   const committedRef = useRef<StageSource>(null);
   const pendingSourceRef = useRef<StageSource>(null);
@@ -475,6 +486,8 @@ export function ScreenStage({
           playsInline
           style={{ objectFit: 'contain' }}
         />}
+        {remoteActive && remoteController && !pipKind && <RemoteControlSurface videoRef={videoRef}
+          viewer={remoteController} touchMode={touchMode} onReleaseFocus={releaseRemoteFocus} />}
         {independentAudio && <ScreenAudio
           stream={track ? undefined : stream}
           track={track ? audioTrack : undefined}
@@ -487,13 +500,15 @@ export function ScreenStage({
       </div>}
     </div>
     {hasSource && <div className="screen-stage-actions screen-stage-tools" hidden={isFullscreen}>
-      {pipAllowed && <button type="button" className="screen-stage-pip" aria-label={pipKind ? t('screen.pipReturn') : t('screen.pip')} title={pipKind ? t('screen.pipReturn') : t('screen.pip')} aria-pressed={Boolean(pipKind)} disabled={pipBusy || (sourcePending && !pipKind)} onClick={() => { void togglePip(); }}>
+      {pipAllowed && <button type="button" className="screen-stage-pip" aria-label={pipKind ? t('screen.pipReturn') : t('screen.pip')} title={pipKind ? t('screen.pipReturn') : t('screen.pip')} aria-pressed={Boolean(pipKind)} disabled={pipBusy || remoteRequested || remoteActive || (sourcePending && !pipKind)} onClick={() => { void togglePip(); }}>
         <PictureInPicture2 size={18} aria-hidden="true" /><span>{pipKind ? t('screen.pipReturnAction') : t('screen.pipAction')}</span>
       </button>}
       <button ref={fullscreenButtonRef} type="button" className="screen-stage-fullscreen" disabled={pipBusy} aria-label={t('screen.fullscreen')} title={t('screen.fullscreen')} onClick={() => { void toggleFullscreen(); }}>
         <Maximize size={18} aria-hidden="true" /><span>{t('screen.fullscreenAction')}</span>
       </button>
     </div>}
+    {hasSource && remoteControl && !pipKind && !pipBusy && <RemoteControlBar key={remoteControl.status.phase}
+      viewer={remoteControl.viewer} status={remoteControl.status} touchMode={touchMode} onTouchMode={setTouchMode} stopRef={remoteStopRef} />}
     {displayMessage && <p className="screen-stage-display-message" role="status">{displayMessage}</p>}
     {hasSource && children}
   </section>;

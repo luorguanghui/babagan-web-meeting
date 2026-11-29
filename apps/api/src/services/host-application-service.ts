@@ -97,7 +97,7 @@ export class HostApplicationService {
     this.insertAudit('meeting_ended_by_admin_password', meeting.id, null);
   }
 
-  async kickParticipant(host: ActiveHostSession, slug: string, identity: string): Promise<void> {
+  async kickParticipant(host: ActiveHostSession, slug: string, identity: string, onRevoked?: () => void): Promise<void> {
     const meeting = this.authorize(host, slug);
     await this.mutex.runExclusive(meeting.id, async () => {
       const activeParticipant = this.dependencies.repository.findParticipantSessionByIdentity(
@@ -121,6 +121,7 @@ export class HostApplicationService {
         });
       });
       if (!participant || participant.meetingId !== meeting.id) return;
+      onRevoked?.();
       try {
         await this.dependencies.media.removeParticipant(meeting.id, identity);
       } catch {

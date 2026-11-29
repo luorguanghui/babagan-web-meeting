@@ -1,9 +1,11 @@
-import { P2P_TURN_PROVIDERS, CloudflareSfuPublicationSchema, type CloudflareSfuPublication, type P2pTurnProvider } from '@meeting/contracts';
+import { P2P_CLOSE_PARTICIPANT_SESSION, P2P_TURN_PROVIDERS, CloudflareSfuPublicationSchema, type CloudflareSfuPublication, type P2pTurnProvider } from '@meeting/contracts';
 import { Value } from '@sinclair/typebox/value';
 import type { P2pClientMessage } from '@meeting/contracts';
 
 /** Interval at which the client pings the server to keep the connection alive. */
 export const P2P_HEARTBEAT_INTERVAL_MS = 25_000;
+const REMOTE_SIGNALING_PROBE_INTERVAL_MS = 2_000;
+const REMOTE_SIGNALING_TIMEOUT_MS = 6_000;
 /** A stalled HTTP upgrade or missing welcome must not disable P2P forever. */
 export const P2P_CONNECT_TIMEOUT_MS = 10_000;
 /** First reconnect delay; doubles on every consecutive failure. */
@@ -32,6 +34,7 @@ export interface Peer {
 export interface P2pSignalingEvents {
   onScreenSfu?(publication: CloudflareSfuPublication | null): void;
   onWelcome(peers: Peer[]): void;
+  onDisconnected?(): void;
   onPeerJoined(peer: Peer): void;
   onPeerLeft(peer: { identity: string }): void;
   onOffer(from: string, sdp: string, generation?: string, turnProvider?: P2pTurnProvider): void;
@@ -106,6 +109,8 @@ export class P2pSignalingClient {
   private resolveConnect?: () => void;
   private rejectConnect?: (reason: Error) => void;
   private heartbeatTimer?: ReturnType<typeof setInterval>;
+  private stopRemoteProbe?: () => void;
+  private lastPongAt = 0;
   private connectTimer?: ReturnType<typeof setTimeout>;
   private reconnectTimer?: ReturnType<typeof setTimeout>;
   /** Consecutive failed connections since the last `welcome`; reset on success. */
@@ -194,6 +199,28 @@ export class P2pSignalingClient {
     this.sendOrQueue(reason === undefined ? { type: 'bye', to } : { type: 'bye', to, reason });
   }
 
+  /** A direct screen connection can outlive the meeting socket. Probe it while control is requested or granted. */
+  watchRemoteLiveness(): () => void {
+    this.stopRemoteProbe?.();
+    if (this.closed) return () => undefined;
+    const startedAt = Date.now();
+    const probe = () => {
+      if (!this.ready || !this.socket) return;
+      if (Date.now() - Math.max(startedAt, this.lastPongAt) >= REMOTE_SIGNALING_TIMEOUT_MS) {
+        const socket = this.socket;
+        this.markDisconnected();
+        socket.close();
+        return;
+      }
+      this.sendEphemeral({ type: 'ping' });
+    };
+    const timer = setInterval(probe, REMOTE_SIGNALING_PROBE_INTERVAL_MS);
+    const stop = () => { clearInterval(timer); if (this.stopRemoteProbe === stop) this.stopRemoteProbe = undefined; };
+    this.stopRemoteProbe = stop;
+    probe();
+    return stop;
+  }
+
   /** Terminates the client: closes the socket and stops any reconnect attempt. */
   close(): void {
     if (this.closed) return;
@@ -205,6 +232,7 @@ export class P2pSignalingClient {
     this.cancelReconnect();
     this.disarmConnectTimeout();
     this.disarmHeartbeat();
+    this.stopRemoteProbe?.();
     if (this.socket) {
       const socket = this.socket;
       this.socket = undefined;
@@ -229,14 +257,15 @@ export class P2pSignalingClient {
     socket.onerror = () => {
       // The close event always follows an error; reconnecting is handled there.
     };
-    socket.onclose = () => {
+    socket.onclose = ({ code }) => {
       if (!this.ownsSocket(socket)) return;
       this.disarmConnectTimeout();
       this.socket = undefined;
       this.socketOpen = false;
-      this.ready = false;
+      this.markDisconnected();
       this.disarmHeartbeat();
       this.rejectPendingConnect(new Error('P2P signaling connection failed before the server welcome'));
+      if (code === P2P_CLOSE_PARTICIPANT_SESSION) { this.close(); return; }
       if (this.closed) return;
       this.scheduleReconnect();
     };
@@ -275,9 +304,11 @@ export class P2pSignalingClient {
         const peers = message.peers;
         this.backoff = 0;
         this.ready = true;
+        this.lastPongAt = Date.now();
         this.flushOutboundQueue();
         if (message.screenSfu === null || Value.Check(CloudflareSfuPublicationSchema, message.screenSfu)) this.events.onScreenSfu?.(message.screenSfu as CloudflareSfuPublication | null);
         this.events.onWelcome(Array.isArray(peers) ? peers.filter(isPeer) : []);
+        if (!this.ready) this.events.onDisconnected?.();
         this.resolvePendingConnect();
         break;
       }
@@ -295,6 +326,7 @@ export class P2pSignalingClient {
         break;
       }
       case 'pong':
+        this.lastPongAt = Date.now();
         break;
       case 'share-gone':
         this.events.onShareGone();
@@ -362,7 +394,7 @@ export class P2pSignalingClient {
         this.socket.send(JSON.stringify(message));
         return;
       } catch {
-        this.ready = false;
+        this.markDisconnected();
       }
     }
     if (this.outboundQueue.length >= P2P_OUTBOUND_QUEUE_MAX_MESSAGES) {
@@ -380,6 +412,7 @@ export class P2pSignalingClient {
     try {
       this.socket.send(JSON.stringify(message));
     } catch {
+      this.markDisconnected();
       // The close event owns reconnect scheduling; heartbeat frames are not replayed.
     }
   }
@@ -391,9 +424,15 @@ export class P2pSignalingClient {
         this.socket.send(JSON.stringify(message));
         this.outboundQueue.shift();
       } catch {
-        this.ready = false;
+        this.markDisconnected();
       }
     }
+  }
+
+  private markDisconnected(): void {
+    if (!this.ready) return;
+    this.ready = false;
+    this.events.onDisconnected?.();
   }
 
   private armHeartbeat(): void {

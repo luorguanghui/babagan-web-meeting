@@ -3,9 +3,11 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
+using Microsoft.Win32;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.WinForms;
 
@@ -37,7 +39,7 @@ namespace Babagan {
   }
   internal sealed class MeetingWindow : Form {
     readonly WebView2 web = new WebView2(); readonly DesktopHelper helper = new DesktopHelper(); readonly CancellationTokenSource cancel = new CancellationTokenSource();
-    readonly ClientUpdater updater; readonly string health; readonly Label status = new Label(); readonly EventWaitHandle open; readonly System.Windows.Forms.Timer poll;
+    readonly ClientUpdater updater; readonly RemoteControl remoteControl; readonly string health; readonly Label status = new Label(); readonly EventWaitHandle open; readonly System.Windows.Forms.Timer poll;
     readonly Dictionary<CoreWebView2PermissionKind, CoreWebView2PermissionState> permissions = new Dictionary<CoreWebView2PermissionKind, CoreWebView2PermissionState>();
     bool joined, closing, initialized, resourcesDisposed; string updateState = "current";
     internal MeetingWindow(string healthFile) {
@@ -48,7 +50,18 @@ namespace Babagan {
       Controls.Add(web); Controls.Add(status);
       open = new EventWaitHandle(false, EventResetMode.AutoReset, Package.MutexName + ".open");
       updater = new ClientUpdater(Package.Root, AppDomain.CurrentDomain.BaseDirectory, () => joined || helper.CaptureActive, UpdateChanged);
-      helper.ActivityChanged += () => Ui(async () => { updater.ActivityChanged(); if (!joined && !helper.CaptureActive && updateState == "available") await updater.Check(cancel.Token); });
+      remoteControl = new RemoteControl(() => !closing && joined && helper.CaptureActive,
+        id => Reply(new { v = 1, @event = "remoteControl.stopped", sessionId = id }));
+      SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
+      SystemEvents.SessionSwitch += OnSessionSwitch;
+      helper.ActivityChanged += () => {
+        var capturing = helper.CaptureActive;
+        Ui(async () => {
+          if (!capturing) remoteControl.Stop();
+          updater.ActivityChanged();
+          if (!joined && !helper.CaptureActive && updateState == "available") await updater.Check(cancel.Token);
+        });
+      };
       helper.Failed += () => Ui(() => { if (!closing) status.Text = "本机采集组件已退出；重新打开客户端可恢复高质量共享。"; });
       poll = new System.Windows.Forms.Timer { Interval = 500 };
       var nextCheck = DateTime.UtcNow.AddMinutes(30);
@@ -60,7 +73,7 @@ namespace Babagan {
       FormClosing += (_, e) => {
         if (closing) return;
         if ((joined || helper.CaptureActive) && MessageBox.Show("关闭客户端会离开会议并停止本机共享。是否继续？", "Babagan", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) { e.Cancel = true; return; }
-        closing = true; cancel.Cancel(); poll.Stop();
+        remoteControl.Stop(); closing = true; cancel.Cancel(); poll.Stop();
         // Stop our own helper before permitting a pending update to activate.
         helper.Dispose(); joined = false; helper.CaptureActive = false; updater.TryActivate();
       };
@@ -80,7 +93,7 @@ namespace Babagan {
         web.CoreWebView2.Settings.AreDefaultContextMenusEnabled = false;
         web.CoreWebView2.Settings.IsPasswordAutosaveEnabled = false;
         web.CoreWebView2.Settings.IsGeneralAutofillEnabled = false;
-        web.CoreWebView2.NavigationStarting += (_, e) => { if (!Package.TrustedUrl(e.Uri)) { e.Cancel = true; External(e.Uri); } };
+        web.CoreWebView2.NavigationStarting += (_, e) => { remoteControl.Stop(); if (!Package.TrustedUrl(e.Uri)) { e.Cancel = true; External(e.Uri); } };
         web.CoreWebView2.FrameNavigationStarting += (_, e) => { if (!Package.TrustedUrl(e.Uri) && e.Uri != "about:blank") e.Cancel = true; };
         web.CoreWebView2.NewWindowRequested += (_, e) => { e.Handled = true; if (Package.TrustedUrl(e.Uri)) web.CoreWebView2.Navigate(e.Uri); else External(e.Uri); };
         web.CoreWebView2.PermissionRequested += (_, e) => {
@@ -96,6 +109,7 @@ namespace Babagan {
           e.State = decision;
         };
         web.CoreWebView2.WebMessageReceived += OnMessage;
+        web.CoreWebView2.ProcessFailed += (_, e) => remoteControl.Stop();
         web.CoreWebView2.NavigationCompleted += (_, e) => { if (!closing) status.Text = e.IsSuccess ? "Babagan · Windows 客户端 " + Package.Version : "网页连接失败，请检查网络后重新打开客户端。"; };
         if (health != null) File.WriteAllText(health, "ready");
         initialized = true; web.CoreWebView2.Navigate(Package.ClientStartUrl(launch));
@@ -115,17 +129,41 @@ namespace Babagan {
         if (request == null || !request.ContainsKey("v") || Convert.ToInt32(request["v"]) != 1 || !request.ContainsKey("id")) throw new InvalidDataException();
         id = request["id"]; if (!(id is string) || ((string)id).Length > 128) throw new InvalidDataException();
         var method = Convert.ToString(request["method"]); object result;
-        if (method == "client.info") result = new { protocol = 1, platform = "windows", appVersion = Package.Version, screenCapture = true, systemAudio = false, autoUpdate = true, updateState = updater.State };
+        if (method == "client.info") result = new { protocol = 1, platform = "windows", appVersion = Package.Version, screenCapture = true, systemAudio = false, remoteControl = true, autoUpdate = true, updateState = updater.State };
         else if (method == "meeting.state") {
           var parameters = request.ContainsKey("params") ? request["params"] as Dictionary<string, object> : null;
           if (parameters == null || parameters.Count != 1 || !parameters.ContainsKey("joined") || !(parameters["joined"] is bool)) throw new InvalidDataException();
-          joined = (bool)parameters["joined"]; updater.ActivityChanged(); if (!joined && !helper.CaptureActive && updateState == "available") await updater.Check(cancel.Token); result = new { joined = joined };
+          joined = (bool)parameters["joined"]; if (!joined) remoteControl.Stop(); updater.ActivityChanged(); if (!joined && !helper.CaptureActive && updateState == "available") await updater.Check(cancel.Token); result = new { joined = joined };
         } else if (method == "update.check") { await updater.Check(cancel.Token); result = updater.State; }
+        else if (method.StartsWith("remoteControl.", StringComparison.Ordinal)) {
+          var parameters = request.ContainsKey("params") ? request["params"] as Dictionary<string, object> : null;
+          if (parameters == null || !parameters.ContainsKey("sessionId") || !(parameters["sessionId"] is string)) throw new InvalidDataException();
+          var sessionId = (string)parameters["sessionId"];
+          Guid parsed;
+          if (!Guid.TryParseExact(sessionId, "D", out parsed)) throw new InvalidDataException();
+          if (method == "remoteControl.request" && parameters.Count == 2 && parameters.ContainsKey("nickname")) {
+            result = new { allowed = await remoteControl.Request(sessionId, parameters["nickname"] as string) };
+          } else if (method == "remoteControl.input" && parameters.Count == 2 && parameters.ContainsKey("event")) {
+            result = new { ok = remoteControl.Apply(sessionId, parameters["event"] as Dictionary<string, object>) };
+          } else if (method == "remoteControl.pulse" && parameters.Count == 1) {
+            result = new { ok = remoteControl.Pulse(sessionId) };
+          } else if (method == "remoteControl.stop" && parameters.Count == 1) {
+            remoteControl.Stop(sessionId); result = new { ok = true };
+          } else throw new InvalidDataException();
+        }
         else throw new InvalidDataException();
         Reply(new { v = 1, id = id, ok = true, result = result });
       } catch { if (id != null) Reply(new { v = 1, id = id, ok = false, error = new { code = "unsupported_request", message = "客户端不支持此请求。" } }); }
     }
-    void Reply(object value) { if (!closing && initialized && Package.TrustedUrl(web.CoreWebView2.Source)) web.CoreWebView2.PostWebMessageAsJson(Package.Json().Serialize(value)); }
+    void Reply(object value) {
+      if (closing || !initialized) return;
+      try {
+        var core = web.CoreWebView2;
+        if (core != null && Package.TrustedUrl(core.Source)) core.PostWebMessageAsJson(Package.Json().Serialize(value));
+      } catch (InvalidOperationException) {} catch (COMException) { /* The renderer may have stopped. */ }
+    }
+    void OnDisplaySettingsChanged(object sender, EventArgs e) { Ui(() => remoteControl.Stop()); }
+    void OnSessionSwitch(object sender, SessionSwitchEventArgs e) { Ui(() => remoteControl.Stop()); }
     void UpdateChanged(string state, string text) {
       updateState = state; if (closing || IsDisposed) return; status.Text = text;
       var current = updater.State;
@@ -133,7 +171,7 @@ namespace Babagan {
         downloadedBytes = current.downloadedBytes, totalBytes = current.totalBytes, updateRevision = current.updateRevision });
     }
     protected override void Dispose(bool disposing) {
-      if (disposing && !resourcesDisposed) { resourcesDisposed = true; closing = true; cancel.Cancel(); helper.Dispose(); poll.Dispose(); open.Dispose(); web.Dispose(); cancel.Dispose(); }
+      if (disposing && !resourcesDisposed) { resourcesDisposed = true; closing = true; SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged; SystemEvents.SessionSwitch -= OnSessionSwitch; remoteControl.Dispose(); cancel.Cancel(); helper.Dispose(); poll.Dispose(); open.Dispose(); web.Dispose(); cancel.Dispose(); }
       base.Dispose(disposing);
     }
   }

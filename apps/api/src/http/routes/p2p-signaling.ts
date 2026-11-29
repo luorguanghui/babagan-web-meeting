@@ -24,6 +24,7 @@ export interface P2pSignalingDependencies {
 export interface P2pHandshakeSession {
   identity: string;
   nickname: string;
+  isActive: () => boolean;
 }
 
 declare module 'fastify' {
@@ -47,7 +48,7 @@ export function authenticateP2pHandshake(
   const raw = readMeetingSessionCookie(request, participantCookie, slugValue);
   if (!raw) throw new SessionAuthenticationError();
   const session = participants.authenticate(raw, slugValue);
-  return { identity: session.identity, nickname: session.nickname };
+  return { identity: session.identity, nickname: session.nickname, isActive: () => participants.isParticipantActive(session, slugValue) };
 }
 
 export function registerP2pSignalingRoute(app: FastifyInstance, dependencies: P2pSignalingDependencies): void {
@@ -61,10 +62,8 @@ export function registerP2pSignalingRoute(app: FastifyInstance, dependencies: P2
     // also hangs the upgrade with @fastify/websocket 11.x, so we avoid it.
     onRequest: async (request) => {
       assertTrustedOrigin(request, dependencies.config.publicBaseUrl);
-      // Auth is performed once, before the upgrade, so a throw becomes an HTTP
-      // error response. The result is reused by the ws handler — re-running
-      // authentication there could throw uncaught inside the socket callback
-      // (e.g. when a session is revoked between upgrade and first message).
+      // Authenticate before the upgrade so an invalid cookie gets an HTTP
+      // response. The socket rechecks that session after this async reconcile.
       request.p2pAuth = authenticateP2pHandshake(request, dependencies.participants, slug(request.params));
       await dependencies.screenSfu?.reconcile(slug(request.params));
     }
@@ -78,7 +77,8 @@ export function registerP2pSignalingRoute(app: FastifyInstance, dependencies: P2
       identity: auth.identity,
       nickname: auth.nickname,
       socket: adapter,
-      getShareIdentity: () => dependencies.participants.getShareIdentity(value)
+      getShareIdentity: () => dependencies.participants.getShareIdentity(value),
+      isSessionActive: auth.isActive
     });
     adapter.on('message', (raw) => session.handleMessage(String(raw)));
     adapter.on('close', () => session.teardown());

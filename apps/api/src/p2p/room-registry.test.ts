@@ -127,12 +127,17 @@ describe('P2pRoomRegistry', () => {
     const registry = new P2pRoomRegistry();
     const stale = new FakeSocket();
     const fresh = new FakeSocket();
+    const observer = new FakeSocket();
+    registry.join('meeting-a', 'bob', 'Bob', observer);
     registry.join('meeting-a', 'ada', 'Ada', stale);
     registry.join('meeting-a', 'ada', 'Ada', fresh);
 
     expect(registry.leave('meeting-a', 'ada', stale)).toBe(false);
-    expect(registry.listPeers('meeting-a')).toEqual([{ identity: 'ada', nickname: 'Ada' }]);
+    expect(observer.messages()).toContainEqual({ type: 'peer-left', peer: { identity: 'ada' } });
+    expect(stale.closeCalls).toHaveLength(1);
+    expect(registry.listPeers('meeting-a')).toEqual([{ identity: 'bob', nickname: 'Bob' }, { identity: 'ada', nickname: 'Ada' }]);
     expect(registry.leave('meeting-a', 'ada', fresh)).toBe(true);
+    registry.leave('meeting-a', 'bob', observer);
     expect(registry.listPeers('meeting-a')).toEqual([]);
   });
 });

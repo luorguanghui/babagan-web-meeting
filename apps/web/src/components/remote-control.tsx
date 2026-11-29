@@ -1,0 +1,346 @@
+import { useCallback, useEffect, useRef, useState, type PointerEvent, type RefObject } from 'react';
+import { Keyboard, MousePointer2, MoveVertical, Pointer } from 'lucide-react';
+
+import { useI18n, type MessageKey } from '../i18n/i18n.js';
+import type { RemoteControlHostStatus } from '../meeting/remote-control-host.js';
+import { isRemoteKeyCode, remotePositionFromFraction, remoteScreenBounds, remoteScreenPosition, REMOTE_TEXT_LIMIT,
+  type RemoteEndReason, type RemoteInput, type RemotePosition, type RemoteScreenBounds } from '../meeting/remote-control-protocol.js';
+import type { RemoteControlViewer, RemoteControlViewerStatus } from '../meeting/remote-control-viewer.js';
+import './remote-control.css';
+
+export type RemoteTouchMode = 'pointer' | 'right' | 'scroll';
+
+const reasonLabels: Record<RemoteEndReason, MessageKey> = {
+  declined: 'remote.declined', busy: 'remote.busy', unavailable: 'remote.disconnected', timeout: 'remote.timeout', ended: 'remote.ended'
+};
+const quickKeys = ['Escape', 'Tab', 'Backspace', 'Enter'] as const;
+const quickKeyNames: Record<typeof quickKeys[number], MessageKey> = {
+  Escape: 'remote.escape', Tab: 'remote.tab', Backspace: 'remote.backspace', Enter: 'remote.enter'
+};
+
+export function RemoteControlHostNotice({ status, stop }: { status: RemoteControlHostStatus; stop: () => void }) {
+  const { t } = useI18n();
+  const active = status.phase === 'active';
+  return <div className="remote-control-host">
+    <span role="status">{t(active ? 'remote.hostActive' : 'remote.hostPending', { name: status.nickname })}</span>
+    <button type="button" className="danger" onClick={stop}>{t(active ? 'remote.stop' : 'remote.cancel')}</button>
+  </div>;
+}
+
+export function RemoteControlBar({ viewer, status, touchMode, onTouchMode, stopRef }: {
+  viewer: RemoteControlViewer;
+  status: RemoteControlViewerStatus;
+  touchMode: RemoteTouchMode;
+  onTouchMode: (mode: RemoteTouchMode) => void;
+  stopRef: RefObject<HTMLButtonElement | null>;
+}) {
+  const { t } = useI18n();
+  const [keyboard, setKeyboard] = useState(false);
+  const [text, setText] = useState('');
+  const [textSent, setTextSent] = useState(false);
+
+  if (status.phase === 'unavailable') return <div className="remote-control-bar">
+    <p role="status">{t(status.reason ? reasonLabels[status.reason] : 'remote.directRequired')}</p>
+  </div>;
+  if (status.phase === 'ready') return <div className="remote-control-bar">
+    <button type="button" className="secondary" onClick={viewer.request}><MousePointer2 size={16} aria-hidden="true" /> {t('remote.request')}</button>
+    {status.reason && <p role="status">{t(reasonLabels[status.reason])}</p>}
+  </div>;
+  if (status.phase === 'requesting') return <div className="remote-control-bar">
+    <p role="status">{t('remote.pending')}</p>
+    <button type="button" className="secondary" onClick={viewer.stop}>{t('remote.cancel')}</button>
+  </div>;
+
+  return <div className="remote-control-bar remote-control-active">
+    <div className="remote-control-actions">
+      <p role="status" className="remote-control-active-label">{t('remote.active')}</p>
+      <button type="button" className="secondary remote-control-touch" aria-pressed={touchMode === 'right'} onClick={() => onTouchMode(touchMode === 'right' ? 'pointer' : 'right')}><Pointer size={16} aria-hidden="true" />{t('remote.rightClick')}</button>
+      <button type="button" className="secondary remote-control-touch" aria-pressed={touchMode === 'scroll'} onClick={() => onTouchMode(touchMode === 'scroll' ? 'pointer' : 'scroll')}><MoveVertical size={16} aria-hidden="true" />{t('remote.scroll')}</button>
+      <button type="button" className="secondary" aria-expanded={keyboard} onClick={() => setKeyboard(current => !current)}><Keyboard size={17} aria-hidden="true" />{t('remote.keyboard')}</button>
+      <button ref={stopRef} type="button" className="danger" onClick={viewer.stop}>{t('remote.stop')}</button>
+    </div>
+    {keyboard && <form className="remote-control-keyboard" onSubmit={event => {
+      event.preventDefault();
+      if (text && viewer.sendInput({ kind: 'text', text })) { setText(''); setTextSent(true); }
+    }}>
+      <div className="remote-control-actions" aria-label={t('remote.quickKeys')} role="group">
+        {quickKeys.map(code => <button key={code} type="button" className="secondary" onClick={() => {
+          if (viewer.sendInput({ kind: 'key', code, down: true })) viewer.sendInput({ kind: 'key', code, down: false });
+        }}>{t(quickKeyNames[code])}</button>)}
+      </div>
+      <label className="remote-control-text"><span>{t('remote.text')}</span>
+        <textarea value={text} rows={2} maxLength={REMOTE_TEXT_LIMIT} autoComplete="off" spellCheck={false}
+          onChange={event => { setText(event.target.value.replaceAll('\0', '')); setTextSent(false); }} />
+      </label>
+      <button type="submit" disabled={!text}>{t('remote.sendText')}</button>
+      {textSent && <p role="status">{t('remote.textSent')}</p>}
+    </form>}
+  </div>;
+}
+
+interface PointerPress {
+  id: number;
+  button: 0 | 1 | 2;
+  origin: RemotePosition;
+  x: number;
+  y: number;
+  pressed: boolean;
+}
+
+type TouchpadPress = PointerPress & { kind: 'touchpad'; moved: boolean; hold?: ReturnType<typeof setTimeout> };
+type RemotePointer = TouchpadPress | (PointerPress & { kind: 'screen'; mode: RemoteTouchMode });
+
+const TOUCH_SLOP = 6;
+const TOUCH_HOLD_MS = 420;
+
+function clampFraction(value: number): number { return Math.max(0, Math.min(1, value)); }
+function wheelAmount(delta: number): number { return Math.round(Math.max(-1_200, Math.min(1_200, delta))); }
+
+export function RemoteControlSurface({ videoRef, viewer, touchMode, onReleaseFocus }: {
+  videoRef: RefObject<HTMLVideoElement | null>;
+  viewer: RemoteControlViewer;
+  touchMode: RemoteTouchMode;
+  onReleaseFocus: () => void;
+}) {
+  const { t } = useI18n();
+  const surface = useRef<HTMLDivElement>(null);
+  const cursorMarker = useRef<HTMLSpanElement>(null);
+  const cursor = useRef({ x: 0.5, y: 0.5 });
+  const pointer = useRef<RemotePointer>(undefined);
+  const keys = useRef(new Set<string>());
+  const frame = useRef<number>(undefined);
+  const pendingMove = useRef<RemotePosition>(undefined);
+  const lastMoveAt = useRef(0);
+
+  const playableVideo = useCallback(() => {
+    const video = videoRef.current;
+    return video && video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && !video.paused ? video : undefined;
+  }, [videoRef]);
+
+  const position = useCallback((x: number, y: number, clamp = false) => {
+    const video = playableVideo();
+    return video && remoteScreenPosition(video.getBoundingClientRect(), video.videoWidth, video.videoHeight, x, y, clamp);
+  }, [playableVideo]);
+
+  const videoBounds = useCallback(() => {
+    const video = playableVideo();
+    return video && remoteScreenBounds(video.getBoundingClientRect(), video.videoWidth, video.videoHeight);
+  }, [playableVideo]);
+
+  const paintCursor = useCallback((bounds?: RemoteScreenBounds) => {
+    const marker = cursorMarker.current;
+    const element = surface.current;
+    if (!marker || !element) return;
+    marker.hidden = !bounds;
+    if (!bounds) return;
+    const surfaceBounds = element.getBoundingClientRect();
+    const x = bounds.left - surfaceBounds.left + cursor.current.x * bounds.width;
+    const y = bounds.top - surfaceBounds.top + cursor.current.y * bounds.height;
+    marker.style.transform = `translate(${x}px, ${y}px)`;
+  }, []);
+
+  const cursorPosition = () => remotePositionFromFraction(cursor.current.x, cursor.current.y);
+
+  const cancelMove = useCallback(() => {
+    if (frame.current !== undefined) cancelAnimationFrame(frame.current);
+    frame.current = undefined;
+    pendingMove.current = undefined;
+  }, []);
+
+  const release = useCallback(() => {
+    cancelMove();
+    const previous = pointer.current;
+    pointer.current = undefined;
+    if (previous?.kind === 'touchpad') clearTimeout(previous.hold);
+    if (previous && surface.current?.hasPointerCapture?.(previous.id)) surface.current.releasePointerCapture(previous.id);
+    if (keys.current.size || previous?.pressed) viewer.sendInput({ kind: 'release' });
+    keys.current.clear();
+  }, [cancelMove, viewer]);
+
+  useEffect(() => {
+    const element = surface.current;
+    const video = videoRef.current;
+    const wheel = (event: WheelEvent) => {
+      const point = position(event.clientX, event.clientY);
+      if (!point) return;
+      event.preventDefault();
+      const multiplier = event.deltaMode === 1 ? 40 : event.deltaMode === 2 ? 120 : 1;
+      const dx = wheelAmount(event.deltaX * multiplier), dy = wheelAmount(event.deltaY * multiplier);
+      if (dx || dy) { cancelMove(); viewer.sendInput({ kind: 'wheel', ...point, dx, dy }); }
+    };
+    const refreshCursor = () => paintCursor(videoBounds());
+    const resizeObserver = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(refreshCursor) : undefined;
+    if (element) resizeObserver?.observe(element);
+    if (video) resizeObserver?.observe(video);
+    const cursorEvents = ['loadeddata', 'playing', 'resize'];
+    for (const event of cursorEvents) video?.addEventListener(event, refreshCursor);
+    window.addEventListener('resize', refreshCursor);
+    refreshCursor();
+    element?.addEventListener('wheel', wheel, { passive: false });
+    element?.focus({ preventScroll: true });
+    window.addEventListener('blur', release);
+    const playbackEvents = ['pause', 'emptied', 'ended'];
+    for (const event of playbackEvents) video?.addEventListener(event, viewer.stop);
+    let frameCallback: number | undefined;
+    let timer: ReturnType<typeof setInterval> | undefined;
+    if (video && typeof video.requestVideoFrameCallback === 'function') {
+      let latestFrameAt = performance.now();
+      const watchFrame = () => { latestFrameAt = performance.now(); frameCallback = video.requestVideoFrameCallback(watchFrame); };
+      frameCallback = video.requestVideoFrameCallback(watchFrame);
+      timer = setInterval(() => { if (performance.now() - latestFrameAt >= 5_000) viewer.stop(); }, 1_000);
+    }
+    return () => {
+      element?.removeEventListener('wheel', wheel);
+      window.removeEventListener('blur', release);
+      window.removeEventListener('resize', refreshCursor);
+      for (const event of cursorEvents) video?.removeEventListener(event, refreshCursor);
+      resizeObserver?.disconnect();
+      for (const event of playbackEvents) video?.removeEventListener(event, viewer.stop);
+      if (frameCallback !== undefined) video?.cancelVideoFrameCallback(frameCallback);
+      clearInterval(timer);
+      release();
+    };
+  }, [cancelMove, paintCursor, position, release, videoBounds, videoRef, viewer]);
+
+  const sendButton = (press: RemotePointer, point: RemotePosition, down: boolean) => viewer.sendInput({ kind: 'button', ...point, button: press.button, down });
+  const moveTo = (point: RemotePosition) => {
+    pendingMove.current = point;
+    if (frame.current !== undefined) return;
+    const send = (now: number) => {
+      if (now - lastMoveAt.current < 15) { frame.current = requestAnimationFrame(send); return; }
+      frame.current = undefined;
+      const latest = pendingMove.current;
+      pendingMove.current = undefined;
+      if (latest) { lastMoveAt.current = now; viewer.sendInput({ kind: 'move', ...latest }); }
+    };
+    frame.current = requestAnimationFrame(send);
+  };
+
+  const moveTouchpad = (press: TouchpadPress, x: number, y: number) => {
+    const dx = x - press.x, dy = y - press.y;
+    if ((!dx && !dy) || (!press.moved && Math.hypot(dx, dy) < TOUCH_SLOP)) return;
+    press.moved = true;
+    clearTimeout(press.hold);
+    press.hold = undefined;
+    press.x = x; press.y = y;
+    const bounds = videoBounds();
+    if (!bounds) return;
+    const next = {
+      x: clampFraction(cursor.current.x + dx / bounds.width),
+      y: clampFraction(cursor.current.y + dy / bounds.height)
+    };
+    if (next.x === cursor.current.x && next.y === cursor.current.y) return;
+    cursor.current = next;
+    paintCursor(bounds);
+    moveTo(cursorPosition());
+  };
+
+  const pointerDown = (event: PointerEvent<HTMLDivElement>) => {
+    if (!event.isPrimary && event.pointerType !== 'mouse') { release(); return; }
+    if (pointer.current) return;
+    const touch = event.pointerType === 'touch';
+    const bounds = touch ? videoBounds() : undefined;
+    const origin = touch ? (bounds && cursorPosition()) : position(event.clientX, event.clientY);
+    if (!origin || event.button < 0 || event.button > 2) return;
+    event.preventDefault();
+    event.currentTarget.focus({ preventScroll: true });
+    event.currentTarget.dataset.pointer = touch ? 'touch' : 'direct';
+    if (bounds) paintCursor(bounds);
+    cancelMove();
+    const mode = event.pointerType === 'mouse' ? 'pointer' : touchMode;
+    const base: PointerPress = {
+      id: event.pointerId, button: mode === 'right' ? 2 : event.button as 0 | 1 | 2,
+      origin, x: event.clientX, y: event.clientY, pressed: false
+    };
+    const press: RemotePointer = touch && mode !== 'scroll'
+      ? { ...base, kind: 'touchpad', moved: false }
+      : { ...base, kind: 'screen', mode };
+    try { event.currentTarget.setPointerCapture(event.pointerId); } catch { /* The pointer may already have ended. */ }
+    pointer.current = press;
+    if (event.pointerType === 'mouse') press.pressed = sendButton(press, origin, true);
+    if (press.kind === 'touchpad' && press.button === 0) {
+      press.hold = setTimeout(() => {
+        press.hold = undefined;
+        if (pointer.current === press && videoBounds()) press.pressed = sendButton(press, origin, true);
+      }, TOUCH_HOLD_MS);
+    }
+  };
+
+  const pointerMove = (event: PointerEvent<HTMLDivElement>) => {
+    const press = pointer.current;
+    if (!press && (event.pointerType !== 'mouse' || event.currentTarget !== document.activeElement)) return;
+    if (press && press.id !== event.pointerId) return;
+    if (press?.kind === 'touchpad') {
+      moveTouchpad(press, event.clientX, event.clientY);
+      return;
+    }
+    const point = position(event.clientX, event.clientY, Boolean(press));
+    if (!point) return;
+    if (event.pointerType !== 'touch' && event.currentTarget.dataset.pointer !== 'direct') event.currentTarget.dataset.pointer = 'direct';
+    if (press?.mode === 'scroll') {
+      const dx = wheelAmount((press.x - event.clientX) * 2.5), dy = wheelAmount((press.y - event.clientY) * 2.5);
+      if (dx || dy) {
+        press.x = event.clientX; press.y = event.clientY;
+        viewer.sendInput({ kind: 'wheel', ...press.origin, dx, dy });
+      }
+      return;
+    }
+    if (press?.mode === 'right') return;
+    if (press && !press.pressed) {
+      if (Math.hypot(event.clientX - press.x, event.clientY - press.y) < TOUCH_SLOP) return;
+      press.pressed = sendButton(press, press.origin, true);
+    }
+    moveTo(point);
+  };
+
+  const pointerUp = (event: PointerEvent<HTMLDivElement>) => {
+    const press = pointer.current;
+    if (!press || press.id !== event.pointerId) return;
+    pointer.current = undefined;
+    if (press.kind === 'touchpad') {
+      clearTimeout(press.hold);
+      moveTouchpad(press, event.clientX, event.clientY);
+      const latest = pendingMove.current;
+      cancelMove();
+      if (latest) {
+        lastMoveAt.current = performance.now();
+        viewer.sendInput({ kind: 'move', ...latest });
+      }
+      const point = cursorPosition();
+      if (press.pressed) sendButton(press, point, false);
+      else if (!press.moved && videoBounds() && sendButton(press, point, true)) sendButton(press, point, false);
+      return;
+    }
+    cancelMove();
+    if (press.mode === 'scroll') return;
+    const point = position(event.clientX, event.clientY, press.pressed);
+    if (press.pressed) sendButton(press, point ?? press.origin, false);
+    else if (point && sendButton(press, point, true)) sendButton(press, point, false);
+  };
+
+  const sendKey = (code: string, down: boolean) => {
+    if (!down && !keys.current.has(code)) return;
+    const input: RemoteInput = { kind: 'key', code, down };
+    if (viewer.sendInput(input)) {
+      if (down) keys.current.add(code); else keys.current.delete(code);
+    }
+  };
+
+  return <div ref={surface} className="remote-control-surface" data-touch-mode={touchMode} tabIndex={0}
+    role="application" aria-label={t('remote.surface')}
+    onPointerDown={pointerDown} onPointerMove={pointerMove} onPointerUp={pointerUp}
+    onPointerCancel={release} onLostPointerCapture={event => { if (pointer.current?.id === event.pointerId) release(); }} onBlur={release}
+    onContextMenu={event => event.preventDefault()}
+    onKeyDown={event => {
+      if (event.shiftKey && event.code === 'Escape') { event.preventDefault(); release(); onReleaseFocus(); return; }
+      if (event.nativeEvent.isComposing || !isRemoteKeyCode(event.code)) return;
+      event.preventDefault(); event.stopPropagation(); sendKey(event.code, true);
+    }} onKeyUp={event => {
+      if (!keys.current.has(event.code)) return;
+      event.preventDefault(); event.stopPropagation(); sendKey(event.code, false);
+    }}>
+    <span ref={cursorMarker} className="remote-control-cursor" aria-hidden="true" hidden>
+      <MousePointer2 size={24} strokeWidth={1.75} />
+    </span>
+  </div>;
+}

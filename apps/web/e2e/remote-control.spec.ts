@@ -1,0 +1,278 @@
+import { expect, test, type BrowserContext, type Page } from '@playwright/test';
+
+import { createMeeting, e2eOrigin, localE2eMode, requireE2EConfiguration } from './helpers.js';
+
+interface NativeTestRequest { v: number; id: string; method: string; params?: Record<string, unknown>; }
+interface NativeTestState {
+  pending?: NativeTestRequest;
+  lastRequestedAt: number;
+  inputs: Record<string, unknown>[];
+  stops: number;
+  decide(allow: boolean): void;
+  revoke(): void;
+}
+type HostPage = Window & { remoteControlTest: NativeTestState };
+
+// Substitute the two native boundaries. The meeting, ICE, frame pacing,
+// WebRTC data channel, and the controlling UI all run as they do in the app.
+async function installWindowsHost(context: BrowserContext) {
+  await context.addInitScript(() => {
+    const target = window as unknown as HostPage;
+    const token = 'A'.repeat(43);
+    sessionStorage.setItem('babagan.native-capture', JSON.stringify({ port: 65431, token }));
+    Object.defineProperty(navigator.mediaDevices, 'getDisplayMedia', { configurable: true, value: async () => {
+      const canvas = document.createElement('canvas');
+      canvas.width = 320; canvas.height = 180;
+      canvas.getContext('2d')?.fillRect(0, 0, 320, 180);
+      const stream = canvas.captureStream(1);
+      const [track] = stream.getVideoTracks();
+      track.getSettings = () => ({ width: 320, height: 180, displaySurface: 'monitor', deviceId: 'screen:test' });
+      return stream;
+    } });
+
+    const channel = new EventTarget();
+    let sessionId: unknown;
+    const respond = (id: string, result: unknown) => channel.dispatchEvent(new MessageEvent('message', { data: { v: 1, id, ok: true, result } }));
+    const state: NativeTestState = {
+      lastRequestedAt: 0, inputs: [], stops: 0,
+      decide(allow) {
+        if (!state.pending) throw new Error('No pending request');
+        const pending = state.pending;
+        state.pending = undefined;
+        if (allow) sessionId = pending.params?.sessionId;
+        respond(pending.id, { allowed: allow });
+      },
+      revoke() {
+        if (!sessionId) throw new Error('No native grant');
+        const former = sessionId;
+        sessionId = undefined;
+        channel.dispatchEvent(new MessageEvent('message', { data: { v: 1, event: 'remoteControl.stopped', sessionId: former } }));
+      }
+    };
+    target.remoteControlTest = state;
+    const chrome = (window as unknown as { chrome?: object }).chrome ?? {};
+    Object.defineProperty(chrome, 'webview', { value: Object.assign(channel, { postMessage: (request: NativeTestRequest) => {
+      queueMicrotask(() => {
+        const id = request.params?.sessionId;
+        if (request.method === 'client.info') respond(request.id, { protocol: 1, platform: 'windows', appVersion: '0.1.7', screenCapture: true, remoteControl: true });
+        else if (request.method === 'remoteControl.request') {
+          state.lastRequestedAt = Date.now();
+          state.pending = request;
+        } else if (request.method === 'remoteControl.input') {
+          if (id && id === sessionId) state.inputs.push(request.params?.event as Record<string, unknown>);
+          respond(request.id, { ok: Boolean(id && id === sessionId) });
+        } else if (request.method === 'remoteControl.pulse') respond(request.id, { ok: Boolean(id && id === sessionId) });
+        else if (request.method === 'remoteControl.stop') {
+          if (id === sessionId) { sessionId = undefined; state.stops++; }
+          if (state.pending?.params?.sessionId === id) state.decide(false);
+          respond(request.id, { ok: true });
+        } else respond(request.id, {});
+      });
+    } }) });
+    if (!(window as unknown as { chrome?: object }).chrome) Object.defineProperty(window, 'chrome', { value: chrome });
+
+    const realFetch = window.fetch.bind(window);
+    window.fetch = async (url, options) => {
+      if (url !== 'http://127.0.0.1:65431/frames-http') return realFetch(url, options);
+      const { frameRate } = JSON.parse(String(options?.body));
+      const metadata = new TextEncoder().encode(JSON.stringify({ type: 'format', format: 'I420', width: 320, height: 180, frameRate,
+        source: { kind: 'sole-active-monitor', activeDisplayCount: 1, outputIndex: 0 } }));
+      let timer: ReturnType<typeof setInterval>;
+      const source = new ReadableStream({ type: 'bytes', start(controller) {
+        const prefix = new Uint8Array(4 + metadata.length);
+        new DataView(prefix.buffer).setUint32(0, metadata.length);
+        prefix.set(metadata, 4);
+        controller.enqueue(prefix);
+        let sequence = 0;
+        timer = setInterval(() => {
+          const frame = new Uint8Array(16 + 320 * 180 * 3 / 2);
+          frame.fill(126 + (sequence % 4), 16);
+          const header = new DataView(frame.buffer);
+          header.setUint32(0, 0x424e4331); header.setUint32(4, sequence++); header.setFloat64(8, Date.now() * 1000);
+          controller.enqueue(frame);
+        }, 1000 / frameRate);
+      }, cancel() { clearInterval(timer); } });
+      return new Response(source);
+    };
+  });
+}
+
+async function join(page: Page, url: string, nickname: string) {
+  await page.goto(url);
+  await page.getByLabel('Nickname').fill(nickname);
+  await page.getByRole('button', { name: 'Join muted' }).click();
+  await expect(page.getByRole('region', { name: 'Shared screen stage' })).toBeVisible();
+}
+
+async function sharingAction(page: Page, name: string) {
+  // The local harness has no LiveKit SFU, so the room's normal media gate
+  // leaves the action disabled. Invoke its real handler after checking the UI.
+  const button = page.getByRole('button', { name, exact: true });
+  await expect(button).toBeVisible();
+  await button.evaluate(element => {
+    const key = Object.keys(element).find(property => property.startsWith('__reactProps'));
+    if (!key) throw new Error('Cannot invoke the share action');
+    (element as unknown as Record<string, { onClick: () => void }>)[key].onClick();
+  });
+}
+
+const readNativeInputs = (host: Page) => host.evaluate(() => (window as unknown as HostPage).remoteControlTest.inputs);
+
+async function emulateLegacyViewer(context: BrowserContext) {
+  await context.addInitScript(() => {
+    const receivedChannels: string[] = [];
+    Object.assign(window, { receivedChannels });
+    const NativePeerConnection = window.RTCPeerConnection;
+    window.RTCPeerConnection = class extends NativePeerConnection {
+      constructor(options?: RTCConfiguration) {
+        super(options);
+        this.addEventListener('datachannel', event => receivedChannels.push(event.channel.label));
+      }
+      override createDataChannel(label: string, options?: RTCDataChannelInit): RTCDataChannel {
+        if (label === 'babagan-remote-control-v1') throw new Error('Legacy viewer does not negotiate remote input');
+        return super.createDataChannel(label, options);
+      }
+    };
+  });
+}
+
+test('Windows approval gates desktop and touch control over the real P2P screen connection', async ({ browser, page }) => {
+  test.skip(!localE2eMode, 'The test substitutes the local native host and its screen capture.');
+  test.setTimeout(50_000);
+  await installWindowsHost(page.context());
+  const meeting = await createMeeting(page);
+  const slug = new URL(meeting).pathname.split('/').pop();
+  const desktopContext = await browser.newContext({ baseURL: e2eOrigin });
+  const legacyContext = await browser.newContext({ baseURL: e2eOrigin });
+  const touchContext = await browser.newContext({ baseURL: e2eOrigin, hasTouch: true, isMobile: true,
+    viewport: { width: 390, height: 844 }, deviceScaleFactor: 2 });
+  await emulateLegacyViewer(legacyContext);
+  const desktop = await desktopContext.newPage();
+  const touch = await touchContext.newPage();
+  const legacy = await legacyContext.newPage();
+  try {
+    await join(page, meeting, 'Windows Host');
+    await join(desktop, meeting, 'Desk Viewer');
+    await join(touch, meeting, 'Touch Viewer');
+    await join(legacy, meeting, 'Legacy Viewer');
+    await sharingAction(page, 'Share screen');
+    const request = (viewer: Page) => viewer.getByRole('button', { name: 'Request remote control' });
+    const surface = (viewer: Page) => viewer.getByRole('application', { name: /Remote desktop/ });
+    const pending = () => page.evaluate(() => (window as unknown as HostPage).remoteControlTest.pending?.params?.nickname);
+    const waitForRequestCooldown = () => page.waitForFunction(() => Date.now() - (window as unknown as HostPage).remoteControlTest.lastRequestedAt >= 5_000,
+      undefined, { polling: 100 });
+    await expect(request(desktop)).toBeEnabled();
+    await expect(request(touch)).toBeEnabled();
+    await expect.poll(() => legacy.locator('.screen-stage video').evaluate((element: HTMLVideoElement) => element.currentTime)).toBeGreaterThan(0);
+    await expect(request(legacy)).toHaveCount(0);
+    expect(await legacy.evaluate(() => (window as unknown as { receivedChannels: string[] }).receivedChannels)).toEqual([]);
+
+    await test.step('requires local consent and handles decline before approval', async () => {
+      await desktop.bringToFront();
+      await request(desktop).click();
+      await expect.poll(pending).toBe('Desk Viewer');
+      await expect(surface(desktop)).toHaveCount(0);
+      expect(await readNativeInputs(page)).toEqual([]);
+      await page.evaluate(() => (window as unknown as HostPage).remoteControlTest.decide(false));
+      await expect(desktop.getByText(/declined or expired/)).toBeVisible();
+      await expect(surface(desktop)).toHaveCount(0);
+      await waitForRequestCooldown();
+      await desktop.bringToFront();
+      await request(desktop).click();
+      await expect.poll(pending).toBe('Desk Viewer');
+      await expect.poll(() => desktop.evaluate(() => document.visibilityState)).toBe('visible');
+      await page.evaluate(() => (window as unknown as HostPage).remoteControlTest.decide(true));
+      await expect(surface(desktop)).toBeVisible();
+      await expect(surface(touch)).toHaveCount(0);
+    });
+
+    await test.step('forwards desktop mouse buttons and keys and honors local revocation', async () => {
+      const video = desktop.locator('.screen-stage video');
+      await expect.poll(() => video.evaluate((element: HTMLVideoElement) => element.readyState)).toBeGreaterThan(1);
+      await surface(desktop).click();
+      await desktop.keyboard.press('A');
+      await surface(desktop).click({ button: 'right' });
+      await expect.poll(() => readNativeInputs(page)).toEqual(expect.arrayContaining([
+        expect.objectContaining({ kind: 'button', button: 0, down: true }),
+        expect.objectContaining({ kind: 'button', button: 0, down: false }),
+        { kind: 'key', code: 'KeyA', down: true }, { kind: 'key', code: 'KeyA', down: false },
+        expect.objectContaining({ kind: 'button', button: 2, down: true })
+      ]));
+      await page.evaluate(() => (window as unknown as HostPage).remoteControlTest.revoke());
+      await expect(desktop.getByText('Remote control ended.')).toBeVisible();
+      await expect(surface(desktop)).toHaveCount(0);
+      await expect(video).toBeVisible();
+    });
+
+    await test.step('supports phone touchpad gestures and Unicode text and stops with screen sharing', async () => {
+      await waitForRequestCooldown();
+      await touch.bringToFront();
+      await request(touch).tap();
+      await expect.poll(pending).toBe('Touch Viewer');
+      await page.evaluate(() => (window as unknown as HostPage).remoteControlTest.decide(true));
+      await expect(surface(touch)).toBeVisible();
+      const inputCount = (await readNativeInputs(page)).length;
+      await surface(touch).tap();
+      await touch.getByRole('button', { name: 'Right click' }).tap();
+      await surface(touch).tap();
+      await touch.getByRole('button', { name: 'Keyboard' }).tap();
+      await touch.getByLabel('Text for the remote computer').fill('你好🙂', { timeout: 5_000 });
+      await touch.getByRole('button', { name: 'Send text' }).tap({ timeout: 5_000 });
+      await touch.getByRole('button', { name: 'Keyboard' }).tap();
+      await expect.poll(async () => (await readNativeInputs(page)).slice(inputCount)).toEqual(expect.arrayContaining([
+        expect.objectContaining({ kind: 'button', button: 0, down: true }),
+        expect.objectContaining({ kind: 'button', button: 2, down: true }),
+        { kind: 'text', text: '你好🙂' }
+      ]));
+      await touch.getByRole('button', { name: 'Right click' }).tap();
+
+      const bounds = await touch.locator('.screen-stage video').boundingBox();
+      if (!bounds) throw new Error('The remote screen is not displayed');
+      const client = await touchContext.newCDPSession(touch);
+      const point = { x: bounds.x + bounds.width / 3, y: bounds.y + bounds.height / 2 };
+      const start = () => client.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [point] });
+      const move = (dx: number, dy: number) => client.send('Input.dispatchTouchEvent', {
+        type: 'touchMove', touchPoints: [{ x: point.x + dx, y: point.y + dy }]
+      });
+      const end = () => client.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+      const eventsAfter = async (count: number) => (await readNativeInputs(page)).slice(count);
+
+      const beforeMove = (await readNativeInputs(page)).length;
+      await start(); await move(35, 10);
+      await expect.poll(() => eventsAfter(beforeMove)).toContainEqual(expect.objectContaining({ kind: 'move' }));
+      await end();
+      const movement = await eventsAfter(beforeMove);
+      expect(movement.every(event => event.kind === 'move')).toBe(true);
+      const cursor = movement.at(-1)!;
+      expect(cursor.x).toBeGreaterThan(32_768);
+      const beforeClicks = (await readNativeInputs(page)).length;
+      await start(); await end(); await start(); await end();
+      const clickAtCursor = (down: boolean) => ({ kind: 'button', button: 0, down, x: cursor.x, y: cursor.y });
+      await expect.poll(() => eventsAfter(beforeClicks)).toEqual([
+        clickAtCursor(true), clickAtCursor(false), clickAtCursor(true), clickAtCursor(false)
+      ]);
+
+      const beforeHold = (await readNativeInputs(page)).length;
+      await start();
+      await expect.poll(() => eventsAfter(beforeHold)).toEqual([clickAtCursor(true)]);
+      await move(22, 0);
+      await expect.poll(() => eventsAfter(beforeHold)).toContainEqual(expect.objectContaining({ kind: 'move' }));
+      await end();
+      await expect.poll(() => eventsAfter(beforeHold)).toContainEqual(expect.objectContaining({ kind: 'button', button: 0, down: false }));
+
+      await touch.getByRole('button', { name: 'Scroll', exact: true }).evaluate(button => (button as HTMLButtonElement).click());
+      const beforeScroll = (await readNativeInputs(page)).length;
+      await start(); await move(0, -20); await end();
+      await client.detach();
+      await expect.poll(() => eventsAfter(beforeScroll)).toContainEqual(expect.objectContaining({ kind: 'wheel', dx: 0, dy: 50 }));
+      await sharingAction(page, 'Stop sharing screen');
+      await expect(surface(touch)).toHaveCount(0);
+      await expect.poll(() => page.evaluate(() => (window as unknown as HostPage).remoteControlTest.stops)).toBe(1);
+    });
+  } finally {
+    await page.request.post(`/api/v1/meetings/${slug}/admin-end`, {
+      headers: { origin: e2eOrigin }, data: { adminPassword: requireE2EConfiguration() }
+    }).catch(() => undefined);
+    await Promise.all([desktopContext.close(), touchContext.close(), legacyContext.close()]);
+  }
+});

@@ -11,6 +11,8 @@ export interface ClientHostInfo {
   pictureInPicture?: boolean;
   /** Native Android communication route selection; microphone follows the selected route. */
   audioRouting?: boolean;
+  /** The Windows client can present a local consent prompt and apply remote input. */
+  remoteControl?: boolean;
 }
 export type ClientAudioDeviceType = 'default' | 'speaker' | 'earpiece' | 'bluetooth' | 'wired' | 'usb';
 export interface ClientAudioDevice { id: string; label: string; type: ClientAudioDeviceType; }
@@ -30,7 +32,8 @@ export interface ClientHostRequest {
   v: 1; id: string;
   method: 'client.info' | 'meeting.state' | 'microphone.state' | 'update.check' | 'capture.start' | 'capture.signal' | 'capture.stop'
     | 'pictureInPicture.enter' | 'pictureInPicture.exit' | 'pictureInPicture.update'
-    | 'audio.routes' | 'audio.select' | 'audio.bluetoothPermission';
+    | 'audio.routes' | 'audio.select' | 'audio.bluetoothPermission'
+    | 'remoteControl.request' | 'remoteControl.input' | 'remoteControl.pulse' | 'remoteControl.stop';
   params?: Record<string, unknown>;
 }
 export interface ClientHostResponse {

@@ -58,9 +58,10 @@ if (-not (Test-Path -LiteralPath $icon)) { $icon = Join-Path $native 'assets/bab
 $options = @('/nologo', '/target:winexe', '/platform:x64', '/optimize+', '/utf8output', "/win32icon:$icon", "/win32manifest:$(Join-Path $native 'app.manifest')", '/reference:System.Windows.Forms.dll', '/reference:System.Drawing.dll', '/reference:System.IO.Compression.dll', '/reference:System.IO.Compression.FileSystem.dll', '/reference:System.Web.Extensions.dll', '/reference:System.Net.Http.dll', '/reference:Microsoft.CSharp.dll')
 $minimal = @((Join-Path $source 'AssemblyInfo.cs'), (Join-Path $source 'Package.cs'), (Join-Path $source 'Release.cs'))
 $common = @($minimal) + @((Join-Path $native 'RuntimeDependencies.cs'), (Join-Path $source 'Downloads.cs'), (Join-Path $source 'Updater.cs'))
+$remoteControl = @((Join-Path $source 'RemoteControl.cs'), (Join-Path $source 'RemoteInput.cs'))
 & $compiler @options "/out:$(Join-Path $payload 'Babagan.exe')" @minimal (Join-Path $source 'Bootstrap.cs')
 if ($LASTEXITCODE -ne 0) { throw 'Desktop bootstrap build failed.' }
-& $compiler @options "/out:$(Join-Path $payload 'Babagan.Client.exe')" "/reference:$(Join-Path $payload 'Microsoft.Web.WebView2.Core.dll')" "/reference:$(Join-Path $payload 'Microsoft.Web.WebView2.WinForms.dll')" "/resource:$key,update-key.json" "/resource:$(Join-Path $source 'runtime-artifacts.json'),webview-runtime.json" @common (Join-Path $source 'Helper.cs') (Join-Path $source 'Client.cs')
+& $compiler @options "/out:$(Join-Path $payload 'Babagan.Client.exe')" "/reference:$(Join-Path $payload 'Microsoft.Web.WebView2.Core.dll')" "/reference:$(Join-Path $payload 'Microsoft.Web.WebView2.WinForms.dll')" "/resource:$key,update-key.json" "/resource:$(Join-Path $source 'runtime-artifacts.json'),webview-runtime.json" @common @remoteControl (Join-Path $source 'Helper.cs') (Join-Path $source 'Client.cs')
 if ($LASTEXITCODE -ne 0) { throw 'Desktop client build failed.' }
 if (-not $SkipTests) {
   $test = Join-Path $buildRoot 'UpdaterTests.exe'
@@ -68,6 +69,11 @@ if (-not $SkipTests) {
   if ($LASTEXITCODE -ne 0) { throw 'Updater tests compilation failed.' }
   & $test (Join-Path $buildRoot ('test-' + [guid]::NewGuid().ToString('N')))
   if ($LASTEXITCODE -ne 0) { throw 'Updater tests failed.' }
+  $test = Join-Path $buildRoot 'RemoteControlTests.exe'
+  & $compiler /nologo /target:exe /platform:x64 /utf8output /reference:System.Windows.Forms.dll /reference:System.Drawing.dll "/out:$test" @remoteControl (Join-Path $source 'RemoteControlTests.cs')
+  if ($LASTEXITCODE -ne 0) { throw 'Remote control tests compilation failed.' }
+  & $test
+  if ($LASTEXITCODE -ne 0) { throw 'Remote control tests failed.' }
 }
 $zip = Join-Path $buildRoot 'client.zip'
 if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip }
