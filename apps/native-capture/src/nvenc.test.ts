@@ -167,9 +167,9 @@ describe('NVENC access units', () => {
       expect(() => buildNvencArguments({ ...settings, ...invalid })).toThrow();
     }
   });
-  it('uses 200 ms of AV1 rate-control buffer at 60 fps and keeps the configured maximum rate', () => {
+  it('uses 100 ms of AV1 rate-control buffer at 60 fps and keeps the configured maximum rate', () => {
     const av1 = buildNvencArguments({ ...settings, codec: 'av1' });
-    expect(av1[av1.indexOf('-bufsize') + 1]).toBe('2000000');
+    expect(av1[av1.indexOf('-bufsize') + 1]).toBe('1000000');
     expect(av1[av1.indexOf('-maxrate') + 1]).toBe('10000000');
   });
 });
