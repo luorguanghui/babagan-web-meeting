@@ -20,10 +20,14 @@ it.each(['', 'h264_nvenc', 'av1_nvenc', 'hevc_nvenc'])('uses a hello compatible 
   const control = channel(CONTROL_LABEL, protocol);
   const receiver = new ProjectPeerReceiver({ pc: {} as RTCPeerConnection, onStream: vi.fn(), onError: vi.fn() });
   receiver.acceptChannel(control as unknown as RTCDataChannel);
-  await vi.waitFor(() => expect(control.send).toHaveBeenCalledOnce());
-  const modern = protocol === 'av1_nvenc' || protocol === 'hevc_nvenc';
-  expect(parseControl(control.send.mock.calls[0][0])).toMatchObject({ type: 'hello', codecs: modern ? ['h264', 'vp8', 'av1'] : ['h264', 'vp8'] });
-  expect(probe).toHaveBeenCalledTimes(modern ? 4 : 2);
+  // A datachannel may already report open while its open event is still queued.
+  (control as unknown as RTCDataChannel).onopen?.call(control as unknown as RTCDataChannel, new Event('open'));
+  await vi.waitFor(() => expect(control.send).toHaveBeenCalledTimes(protocol ? 2 : 1));
+  const selected = ({ av1_nvenc: 'av1', hevc_nvenc: 'h265', h264_nvenc: 'h264' } as Record<string,string>)[protocol];
+  // A dimensionless guess returning false must not prevent negotiation of the actual NVENC stream.
+  if (selected) expect(parseControl(control.send.mock.calls[0][0])).toMatchObject({ type: 'feedback', generation: 0, receivedBytes: 0, decodedFrames: 0 });
+  expect(parseControl(control.send.mock.calls.at(-1)![0])).toMatchObject({ type: 'hello', codecs: selected ? [selected] : ['h264', 'vp8'] });
+  expect(probe).toHaveBeenCalledTimes(selected ? 0 : 2);
   await receiver.close();
 });
 

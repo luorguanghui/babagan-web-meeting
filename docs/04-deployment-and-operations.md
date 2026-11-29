@@ -637,6 +637,9 @@ sudo docker logs --since 30m babagan-meeting-api-1 2>&1 | grep -F '"event":"scre
 
 用 `meetingKey` 和 `sourceKey` 找到同一房间的同一个共享者，再按样本 `at`（Unix 毫秒）对齐发送端和观看端。`traceId` 标识某一端的一次采集，`sequence` 是该端的批次序号，`link` 区分连接。浏览器缺失的指标或重建连接后的首个差分样本会省略。
 
+- 从 0.1.14 开始，`viewerLinkKey` 将同一观看者两端的样本关联起来。它在一次共享内跨重协商保留，观看者离开或共享结束后重新生成。先按它区分两台手机，再按 `at` 对齐。缺少新字段的旧客户端仍按原方式记录。
+- 在 `links[].project` 中查看实际 `implementation`。发送端的 `encodedFrames/encodedBytes` 是编码输出，`channelFrames/channelBytes` 是应用向媒体通道的提交计数；`viewerReceivedBps/viewerDecodedFps` 来自该观看端最近的有效反馈。结合 `mediaBufferedBytes`、累计 `keyframeRequests`、`userCapBps`、`wireBudgetBps` 、`videoTargetBps` 和编码器已生效的 `effectiveVideoBps`，可以区分上限、当前目标和已交付的媒体。反馈缺失或过期的指标省略。
+- 观看端记录 `receivedBytes`、`decodedFrames`、`renderedFrames` 和从接收数据通道到首帧解码的 `firstDecodeAfterChannelMs`。画面最终呈现仍以 `playback.renderedFps` 为准。改走 RTP 时核对 `nativeFallback`、`previousNativeCodec` 和 `rejectedNativeCodecs`，分别区分发送端提交不足、观看端呈现不足和原生编码候选耗尽。`rateRecoveryRemainingMs` 表示已触发的码率修正尚有多长观察期。
 - 查协商时，从 `links[].ice` 比较 `requestedPolicy`、`appliedPolicy`、`policyReason` 和两端选中的候选类型。用 `attemptReason`、`lastRetryReason` 和候选检查计数核对连接何时重建、程序当时检测到了什么。浏览器缺失的协商统计会省略。
 - 先比较 `requestedFps`、`configuredFps` 和实测 `sourceFps`。静止画面可能自然降帧。Windows 原生采集还提供浏览器收到、提交、保活帧率和队列丢帧。
 - Windows 采集组件 0.2.5 增加 `capture.native.pipeline`。按 `dxgiFps`（进入 FFmpeg 滤镜链）、`filteredFps`（筛帧后）、`helperFps`（组件从 FFmpeg 读取）、`loopbackSentFps`（本机写出完成）的顺序比较各段。用 `contentChangedFps` 看筛帧后实际变化的画面数，用 `loopbackDroppedFrames` 查本机传输丢帧。帧率和丢帧量对应 `intervalMs` 所示的采样时长。

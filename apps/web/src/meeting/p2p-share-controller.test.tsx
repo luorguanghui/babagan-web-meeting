@@ -1,3 +1,4 @@
+import { NATIVE_DELIVERY_FALLBACK } from './motion-delivery.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
@@ -337,21 +338,24 @@ afterEach(() => {
 });
 
 describe('p2p share controller', () => {
-  it.each(['host', 'relay'])('recovers only the persistently slow native viewer on %s ICE', async path => {
+  it.each([['host', false], ['relay', false], ['host', true]] as const)('checks fresh native submissions before replacing a %s viewer (recovery %s)', async (path, recovers) => {
+    const startedAt = performance.now();
     const binding = vi.spyOn(nativeCapture, 'getNativeNvencSource').mockReturnValue({
       width: 1920, height: 1080, codecs: ['av1','h264'], signal: new AbortController().signal, open: vi.fn()
     });
     let seconds = 0, peers = 0;
-    const pipeline = vi.spyOn(nativeCapture, 'getNativePacingStats').mockImplementation(() => ({
-      mode: 'worker', scheduler: 'atomics', submittedFrames: 0, receivedFrames: 0, queuedFrames: 0, inFlightFrames: 0, droppedFrames: 0, refreshFrames: 0,
-      pipeline: { at: seconds * 1000, counters: { type: 'stats', capturedFrames: seconds * 60, sentFrames: seconds * 60, droppedFrames: 0 } }
+    const pipeline = vi.spyOn(nativeCapture, 'readNativeDeliveryCounters').mockImplementation(async () => ({
+      at: seconds * 1000, counters: { type: 'stats', capturedFrames: seconds * 60, sentFrames: seconds * 60, droppedFrames: 0 }
     }));
     const { controller, runTransportChecks } = makeHarness({ createProjectSender: () => {
       const deliveredFps = peers++ === 0 ? 35 : 60;
-      return { setBudget() {}, getStats: () => ({ ...emptyStats('av1'), sentFrames: seconds * deliveredFps }), async close() {} };
+      return { setBudget() {}, getStats: () => ({ ...emptyStats('av1'), sentFrames: Math.floor((performance.now() - startedAt) / 1000 * deliveredFps + (recovers && deliveredFps === 35 ? Math.max(0, (performance.now() - startedAt) / 1000 - 4) * 19 : 0)) }), async close() {} };
     } });
     try {
       await controller.start(makeStream(), { ...shareOptions, codec: 'auto', frameRate: 60, nativeCapture: true, encodingEngine: 'native-auto' }, viewers.slice(0, 2));
+      const before = await controller.getQualitySources!();
+      expect(before[0].viewerLinkKey).toMatch(/^[a-f0-9]{32}$/);
+      expect(before[1].viewerLinkKey).not.toBe(before[0].viewerLinkKey);
       for (let i = 0; i < 2; i++) {
         const pc = FakeRTCPeerConnection.instances[i];
         pc.statsCandidateType = path as RTCIceCandidateType;
@@ -359,13 +363,43 @@ describe('p2p share controller', () => {
         controller.handleMediaReady(viewers[i].identity);
       }
       await vi.advanceTimersByTimeAsync(0);
-      for (seconds = 1; seconds <= 5; seconds++) { await runTransportChecks(); await vi.advanceTimersByTimeAsync(0); }
+      for (seconds = 1; seconds <= 5; seconds++) { await vi.advanceTimersByTimeAsync(1000); await runTransportChecks(); await vi.advanceTimersByTimeAsync(0); }
+      await vi.advanceTimersByTimeAsync(451);
       expect(peers).toBe(2);
+      if (recovers) {
+        expect(FakeRTCPeerConnection.instances).toHaveLength(2);
+        return;
+      }
       expect(FakeRTCPeerConnection.instances).toHaveLength(3);
       expect(FakeRTCPeerConnection.instances[1].closed).toBe(false);
       expect(FakeRTCPeerConnection.instances[2].transceivers).toHaveLength(1);
       expect(controller.getEncodingDiagnostics?.().get(viewers[0].identity)?.recoveredDelivery).toBe(true);
+      const after = await controller.getQualitySources!();
+      expect(after.find(link => link.nativeFallback)).toMatchObject({ viewerLinkKey: before[0].viewerLinkKey,
+        previousNativeCodec: 'av1', nativeFallback: 'sender-delivery', requestedEngine: 'native-auto' });
     } finally { binding.mockRestore(); pipeline.mockRestore(); await controller.stop(); }
+  });
+  it('lets a corrective NVENC rate change take effect and still honors sustained viewer stalls', async () => {
+    const source = vi.spyOn(nativeCapture, 'getNativeNvencSource').mockReturnValue({
+      width: 1920, height: 1080, codecs: ['av1'], signal: new AbortController().signal, open: vi.fn()
+    });
+    const deadline = performance.now() + 3000;
+    let fail!: (message: string) => void;
+    const { controller } = makeHarness({ createProjectSender: settings => {
+      fail = settings.onError;
+      return { setBudget() {}, getStats: () => ({ ...emptyStats('av1'), nativeRateRecoveryUntil: deadline }), async close() {} };
+    } });
+    try {
+      await controller.start(makeStream(), { ...shareOptions, codec: 'auto', nativeCapture: true, encodingEngine: 'native-auto' }, [viewers[0]]);
+      fail(NATIVE_DELIVERY_FALLBACK);
+      await vi.advanceTimersByTimeAsync(20);
+      expect(FakeRTCPeerConnection.instances).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(3001);
+      fail(NATIVE_DELIVERY_FALLBACK);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(FakeRTCPeerConnection.instances).toHaveLength(2);
+      expect(controller.getEncodingDiagnostics?.().get(viewers[0].identity)?.deliveryBottleneck).toBe('viewer');
+    } finally { source.mockRestore(); await controller.stop(); }
   });
   it.each(['native-auto', 'native-hevc-first'] as const)('exhausts per-viewer hardware candidates before browser RTP in %s mode', async engine => {
     const expected = engine === 'native-auto' ? ['av1', 'h265', 'h264'] : ['h265', 'av1', 'h264'];

@@ -168,7 +168,7 @@ function EncodingDiagnosticsSection({ diagnostics }: { diagnostics: ReadonlyMap<
     <h3>{t('stats.encodingDiagnostics')}</h3>
     {[...diagnostics.entries()].map(([identity, state]) => <section key={identity}>
       <h4>{identity}</h4>
-      {state.recoveredDelivery && <p>{t('stats.deliveryRecovery')}</p>}
+      {state.recoveredDelivery && <p>{t(state.deliveryBottleneck === 'viewer' ? 'stats.viewerDeliveryRecovery' : 'stats.deliveryRecovery')}</p>}
       {state.project && <ProjectMediaSection stats={state.project} />}
       <dl>
         <div><dt>{t('stats.selectedProvider')}</dt><dd>{state.provider ?? '—'}</dd></div>

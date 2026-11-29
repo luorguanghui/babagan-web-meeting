@@ -213,7 +213,7 @@ afterEach(() => {
 });
 
 describe('p2p viewer controller', () => {
-  it.each(['playing', 'hidden', 'paused', 'other-stage-stream', 'active-remote-control'] as const)(
+  it.each(['playing', 'recently-recovered', 'hidden-during-review', 'hidden', 'paused', 'other-stage-stream', 'active-remote-control'] as const)(
     'uses displayed video-element counters for the native TURN-to-RTP request (%s)', async mode => {
       let now = 0, blocked = false, total = 0, dropped = 0;
       const stage = document.createElement('video'), canvas = document.createElement('canvas');
@@ -231,7 +231,7 @@ describe('p2p viewer controller', () => {
       const makeElement = document.createElement.bind(document);
       const elements = vi.spyOn(document, 'createElement').mockImplementation((name, options) =>
         name === 'canvas' ? canvas : makeElement(name, options));
-      const visibility = vi.spyOn(document, 'hidden', 'get').mockImplementation(() => blocked && mode === 'hidden');
+      const visibility = vi.spyOn(document, 'hidden', 'get').mockImplementation(() => blocked && (mode === 'hidden' || mode === 'hidden-during-review'));
       let output!: VideoDecoderInit['output'];
       vi.stubGlobal('VideoDecoder', class {
         static async isConfigSupported() { return { supported: true }; }
@@ -268,7 +268,7 @@ describe('p2p viewer controller', () => {
         };
         await sample(); await sample();
         expect(recovery()).toHaveLength(0);
-        blocked = mode !== 'playing';
+        blocked = mode === 'hidden' || mode === 'paused' || mode === 'other-stage-stream' || mode === 'active-remote-control';
         await sample(); expect(recovery()).toHaveLength(0);
         await sample();
         if (blocked) {
@@ -279,8 +279,15 @@ describe('p2p viewer controller', () => {
           for (let i = 0; i < 3; i++) { await sample(); expect(recovery()).toHaveLength(0); }
           await sample();
         }
+        expect(recovery()).toHaveLength(0);
+        // Both decoders produce 27 frames. Only the element's final 450ms distinguishes recovered delivery.
+        now += 450; total += 27;
+        if (mode !== 'recently-recovered') dropped += 11;
+        if (mode === 'hidden-during-review') blocked = true;
+        for (let i = 0; i < 27; i++) decoded();
+        await vi.advanceTimersByTimeAsync(450);
         expect(quality).toHaveBeenCalled();
-        expect(recovery()).toHaveLength(1);
+        expect(recovery()).toHaveLength(mode === 'recently-recovered' || mode === 'hidden-during-review' ? 0 : 1);
         expect(signaling.sendRetry).not.toHaveBeenCalled();
         expect(pc.closed).toBe(false);
       } finally {

@@ -142,6 +142,16 @@ it('cancels during initialization even if the helper has only sent half a prefix
   expect(h.output).not.toHaveBeenCalled(); expect(h.error).not.toHaveBeenCalled();
   expect(h.first.cancel).toHaveBeenCalledOnce();
 });
+it('does not abort an already-opening bitrate replacement when viewer recovery requests arrive before its first IDR', async () => {
+  const h = setup(); h.first.push(packet(epoch)); await h.start;
+  h.encoder.setBitrate(800_000);
+  await vi.waitFor(() => expect(h.open).toHaveBeenCalledTimes(2));
+  h.encoder.requestKeyframe();
+  await new Promise(resolve => setTimeout(resolve, 700));
+  expect(h.open.mock.calls[1][1].aborted).toBe(false);
+  h.second.push(packet(epoch + 20000)); await vi.waitFor(() => expect(h.output).toHaveBeenCalledTimes(2));
+  await h.encoder.close();
+});
 
 it('retries a bitrate replacement when the previous GET still occupies the last helper slot', async () => {
   const h = setup();
@@ -151,6 +161,96 @@ it('retries a bitrate replacement when the previous GET still occupies the last 
   await vi.waitFor(() => expect(h.output).toHaveBeenCalledTimes(2));
   expect(h.open.mock.calls.map(([bitrate]) => bitrate)).toEqual([800_000, 800_000]);
   expect(h.output.mock.calls[1][0].revision).toBe(1);
+  await h.encoder.close();
+});
+
+it('keeps sending at the original rate throughout an upgrade and switches only on a current independently decodable key', async () => {
+  const h = setup();
+  h.first.push(packet(epoch)); await h.start;
+  h.encoder.setBitrate(8_000_000);
+  await vi.waitFor(() => expect(h.open).toHaveBeenCalledTimes(2));
+  expect(h.first.cancel).not.toHaveBeenCalled();
+  h.first.push(packet(epoch + 30_000, 0, delta));
+  await vi.waitFor(() => expect(h.output).toHaveBeenCalledTimes(2));
+  // Cold FFmpeg emits its seed after the running encoder has already moved on.
+  h.second.push(packet(epoch + 10_000));
+  h.second.push(packet(epoch + 40_000, 0, delta));
+  h.first.push(packet(epoch + 50_000, 0, delta));
+  await vi.waitFor(() => expect(h.output).toHaveBeenCalledTimes(3));
+  expect(h.encoder.effectiveBitrate).toBe(4_000_000);
+  h.second.push(packet(epoch + 60_000)); h.second.push(packet(epoch + 70_000, 0, delta));
+  await vi.waitFor(() => expect(h.output).toHaveBeenCalledTimes(5));
+  expect(h.output.mock.calls.map(([p]) => [p.timestampUs - epoch, p.keyframe, p.revision])).toEqual([
+    [0, true, 1], [30_000, false, 1], [50_000, false, 1], [60_000, true, 1], [70_000, false, 1]
+  ]);
+  expect(h.first.cancel).toHaveBeenCalledOnce(); expect(h.encoder.effectiveBitrate).toBe(8_000_000);
+  await h.encoder.close(); expect(h.second.cancel).toHaveBeenCalledOnce();
+});
+
+it('cancels a pending upgrade and the old higher stream before lowering a cap', async () => {
+  const h = setup(), low = http();
+  h.open.mockResolvedValueOnce(low.response);
+  h.first.push(packet(epoch)); await h.start;
+  h.encoder.setBitrate(6_000_000);
+  await vi.waitFor(() => expect(h.open).toHaveBeenCalledTimes(2));
+  h.encoder.setBitrate(1_000_000);
+  expect(h.open.mock.calls.slice(0, 2).every(([, sig]) => sig.aborted)).toBe(true);
+  await vi.waitFor(() => expect(h.open).toHaveBeenCalledTimes(3));
+  low.push(packet(epoch + 30_000));
+  await vi.waitFor(() => expect(h.encoder.effectiveBitrate).toBe(1_000_000));
+  expect(h.output).toHaveBeenCalledTimes(2);
+  await h.encoder.close(); expect(h.error).not.toHaveBeenCalled();
+});
+
+it('keeps the active stream on an upgrade 429 and releases its slot only after a second capacity rejection', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  const h = setup();
+  try {
+    h.first.push(packet(epoch)); await h.start;
+    h.open.mockReset().mockResolvedValueOnce(new Response(null, { status: 429 }))
+      .mockResolvedValueOnce(new Response(null, { status: 429 })).mockResolvedValueOnce(h.second.response);
+    h.encoder.setBitrate(6_000_000); await vi.advanceTimersByTimeAsync(0);
+    expect(h.open).toHaveBeenCalledOnce(); expect(h.first.cancel).not.toHaveBeenCalled();
+    h.first.push(packet(epoch + 20_000, 0, delta)); await vi.advanceTimersByTimeAsync(0);
+    expect(h.output).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(h.first.cancel).toHaveBeenCalledOnce(); expect(h.open).toHaveBeenCalledTimes(3);
+    h.second.push(packet(epoch + 40_000)); await vi.advanceTimersByTimeAsync(0);
+    expect(h.encoder.effectiveBitrate).toBe(6_000_000); expect(h.error).not.toHaveBeenCalled();
+  } finally { await h.encoder.close(); vi.useRealTimers(); }
+});
+
+it('times out just the incomplete upgrade and cancels both a later probe and the live stream on source revocation', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  const h = setup(), third = http();
+  try {
+    h.first.push(packet(epoch)); await h.start; h.open.mockResolvedValueOnce(third.response);
+    h.encoder.setBitrate(6_000_000); h.second.push(new Uint8Array([0, 0]));
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(h.second.cancel).toHaveBeenCalledOnce(); expect(h.first.cancel).not.toHaveBeenCalled();
+    h.first.push(packet(epoch + 1, 0, delta)); await vi.advanceTimersByTimeAsync(0);
+    expect(h.output).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(h.open).toHaveBeenCalledTimes(3);
+    h.lifetime.abort();
+    await h.encoder.close();
+    expect(h.first.cancel).toHaveBeenCalledOnce(); expect(third.cancel).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(15_000); expect(h.open).toHaveBeenCalledTimes(3);
+    expect(h.error).not.toHaveBeenCalled();
+  } finally { await h.encoder.close(); vi.useRealTimers(); }
+});
+
+it('never publishes an unvalidated replacement and can supersede an upgrade while the original keeps sending', async () => {
+  const h = setup(), third = http();
+  h.first.push(packet(epoch)); await h.start;
+  h.open.mockResolvedValueOnce(third.response);
+  h.encoder.setBitrate(6_000_000); h.second.push(packet(epoch + 1, 1, delta));
+  await vi.waitFor(() => expect(h.second.cancel).toHaveBeenCalledOnce());
+  expect(h.encoder.effectiveBitrate).toBe(4_000_000); expect(h.error).not.toHaveBeenCalled();
+  h.encoder.setBitrate(8_000_000); await vi.waitFor(() => expect(h.open).toHaveBeenCalledTimes(3));
+  expect(h.first.cancel).not.toHaveBeenCalled(); third.push(packet(epoch + 2));
+  await vi.waitFor(() => expect(h.encoder.effectiveBitrate).toBe(8_000_000));
+  expect(h.output.mock.calls.map(([p]) => p.timestampUs - epoch)).toEqual([0, 2]);
   await h.encoder.close();
 });
 

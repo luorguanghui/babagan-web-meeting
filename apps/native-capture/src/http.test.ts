@@ -95,7 +95,7 @@ describe('desktop capture authorization', () => {
       req.on('error', reject); req.end();
     });
     const responses = await Promise.all([open(), open('av1'), open('h264'), open('av1')]);
-    expect(codecs.toSorted()).toEqual(['av1', 'av1', 'h264', 'h264']);
+    expect(codecs.toSorted()).toEqual(['av1', 'h264']);
     expect(responses[1].headers['x-native-video-codec']).toBe('av01.0.09M.08');
     expect(responses[1].headers['access-control-expose-headers']).toBe('X-Native-Video-Codec');
     for (const response of responses) {
@@ -110,11 +110,15 @@ describe('desktop capture authorization', () => {
     }
     expect((await call(server, query)).status).toBe(429);
     responses[0].destroy();
-    await vi.waitFor(() => expect(stopEncoder).toHaveBeenCalledTimes(1));
-    const replacement = await open();
+    const replacement = await vi.waitFor(async () => {
+      const response = await open();
+      if (response.statusCode === 429) { response.resume(); throw new Error('Previous viewer is disconnecting'); }
+      return response;
+    });
     expect(replacement.statusCode).toBe(200); replacement.on('error', () => {}); replacement.resume();
+    expect(stopEncoder).not.toHaveBeenCalled(); expect(codecs).toHaveLength(2);
     server.revokeCapture(sessionId);
-    await vi.waitFor(() => expect(stopEncoder).toHaveBeenCalledTimes(5));
+    await vi.waitFor(() => expect(stopEncoder).toHaveBeenCalledTimes(2));
     expect((await call(server, query)).status).toBe(403);
     expect(capture).toHaveBeenCalledTimes(1);
   });

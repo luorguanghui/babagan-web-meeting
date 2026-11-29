@@ -2,7 +2,7 @@ import { SCREEN_SHARE_QUALITY_BODY_LIMIT, ScreenShareQualityReportSchema, type S
 import { Value } from '@sinclair/typebox/value';
 import * as nativeCapture from './native-capture.js';
 import { describe, expect, it, vi } from 'vitest';
-import { ScreenShareQualityRecorder } from './screen-share-quality.js';
+import { ScreenShareQualityRecorder, viewerLinkKey } from './screen-share-quality.js';
 import { emptyStats } from './software-media/encoder.js';
 import { ApiRequestError } from '../api/client.js';
 
@@ -28,6 +28,36 @@ describe('screen sharing quality uploads', () => {
     expect(first[0].samples[0].links[0].project?.codec).toBe('h265');
     expect(retry[0].samples[0].links[0].project).toBeUndefined();
     expect(retry[0].samples[0].links[1].project?.codec).toBe('h264');
+  });
+  it('correlates both peers across RTP fallback and reports measured NVENC stages by role', async () => {
+    const peerKey = 'c'.repeat(32);
+    expect(viewerLinkKey('share-' + peerKey + '-2')).toBe(peerKey);
+    expect(viewerLinkKey('share-' + peerKey + '-3')).toBe(peerKey);
+    expect(viewerLinkKey('private peer name')).toBeUndefined();
+    for (const role of ['viewer', 'sender'] as const) {
+      const upload = vi.fn<(body: ScreenShareQualityReport) => Promise<void>>().mockResolvedValue(undefined);
+      const recorder = new ScreenShareQualityRecorder('room', role, Promise.resolve('a'.repeat(32)), upload);
+      const project = { ...emptyStats('av1'), implementation: 'av1_nvenc' as const, encodedFrames: 59, encodedBytes: 123456,
+        sentFrames: 55, sentFps: 55, sentBytes: 116000, receivedBytes: 72000, decodedFrames: 18, renderedFrames: 15,
+        viewerDecodedFps: 18, viewerReceivedBps: 576000, mediaBufferedBytes: 24000, keyframeRequests: 2,
+        videoBps: 1800000, wireBps: 2200000, firstDecodeAfterChannelMs: 910 };
+      recorder.sample({ at: 1000, mode: 'turn', links: [{ key: {}, viewerLinkKey: peerKey, transport: 'turn', userCapBps: 10000000, project }] });
+      await recorder.finish();
+      const body = JSON.parse(JSON.stringify(upload.mock.calls[0][0])) as ScreenShareQualityReport;
+      expect(Value.Check(ScreenShareQualityReportSchema, body)).toBe(true);
+      const link = body.samples[0].links[0];
+      expect(link.viewerLinkKey).toBe(peerKey);
+      expect(link.project).toMatchObject({ implementation: 'av1_nvenc', encodedFrames: 59, keyframeRequests: 2 });
+      expect(link.project?.encodeMs).toBeUndefined();
+      if (role === 'sender') {
+        expect(link.project).toMatchObject({ channelFrames: 55, channelBytes: 116000, viewerReceivedBps: 576000,
+          viewerDecodedFps: 18, videoTargetBps: 1800000, wireBudgetBps: 2200000, mediaBufferedBytes: 24000 });
+        expect(link.project?.decodedFrames).toBeUndefined();
+      } else {
+        expect(link.project).toMatchObject({ receivedBytes: 72000, decodedFrames: 18, renderedFrames: 15, firstDecodeAfterChannelMs: 910 });
+        expect(link.project?.channelFrames).toBeUndefined();
+      }
+    }
   });
   it('uses each connection’s own baseline and omits raw WebRTC identifiers', async () => {
     const upload = vi.fn<(body: ScreenShareQualityReport) => Promise<void>>().mockResolvedValue(undefined);

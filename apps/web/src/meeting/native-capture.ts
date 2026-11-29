@@ -31,6 +31,10 @@ export function getNativePacingStats(track: MediaStreamTrack) {
   const pipeline = state.channel?.getDiagnostics();
   return { ...state.pacer.stats(), ...(pipeline ? { pipeline } : {}) };
 }
+/** A new helper observation, aligned with the channel's current submitted-frame count. */
+export function readNativeDeliveryCounters(track: MediaStreamTrack) {
+  return nativePacing.get(track)?.channel?.freshDiagnostics();
+}
 export interface NativeCaptureConnection { port: number; token: string; }
 function validConnection(value: unknown): value is NativeCaptureConnection {
   if (!value || typeof value !== 'object') return false;
@@ -128,8 +132,9 @@ class NativeHttpChannel extends EventTarget implements NativeFrameChannel {
   private readonly abort = new AbortController();
   private reader?: ReadableStreamBYOBReader;
   private statsId?: string;
-  private statsPending = false;
+  private statsPending?: Promise<ReturnType<typeof readCaptureDiagnostics>>;
   private statsRequestedAt = -Infinity;
+  private freshAt = -Infinity;
   private diagnostics?: { at: number; counters: NativeCaptureCounters };
   constructor(private readonly connection: NativeCaptureConnection, private readonly request: typeof fetch) {
     super();
@@ -154,15 +159,26 @@ class NativeHttpChannel extends EventTarget implements NativeFrameChannel {
   }
   getDiagnostics() {
     const now = performance.now();
-    if (this.statsId && this.readyState === 1 && !this.statsPending && now - this.statsRequestedAt >= 800) {
-      this.statsRequestedAt = now;
-      this.statsPending = true;
-      void this.readDiagnostics(this.statsId).finally(() => { this.statsPending = false; });
-    }
+    if (now - this.statsRequestedAt >= 800) void this.freshDiagnostics();
     return this.diagnostics;
   }
 
-  private async readDiagnostics(id: string): Promise<void> {
+  freshDiagnostics(): Promise<ReturnType<typeof readCaptureDiagnostics>> {
+    if (!this.statsId || this.readyState !== 1) return Promise.resolve(undefined);
+    if (this.statsPending) return this.statsPending;
+    const start = performance.now();
+    if (this.diagnostics && start - this.freshAt < 50) return Promise.resolve(this.diagnostics);
+    this.statsRequestedAt = start;
+    // UI and per-viewer health polls share the request. A late reply may still be displayed,
+    // but is too far from the sender observation to drive a transport change.
+    this.statsPending = this.readDiagnostics(this.statsId)
+      .then(sample => {
+        if (sample && performance.now() - start <= 200) { this.freshAt = start; return sample; }
+      })
+      .finally(() => { this.statsPending = undefined; });
+    return this.statsPending;
+  }
+  private async readDiagnostics(id: string): Promise<ReturnType<typeof readCaptureDiagnostics>> {
     try {
       const response = await this.request(`http://127.0.0.1:${this.connection.port}/capture-stats/${id}`, {
         method: 'GET', mode: 'cors', credentials: 'omit', cache: 'no-store',
@@ -171,7 +187,7 @@ class NativeHttpChannel extends EventTarget implements NativeFrameChannel {
       });
       if (!response.ok) { void response.body?.cancel().catch(() => undefined); return; }
       const diagnostics = readCaptureDiagnostics(await response.json());
-      if (diagnostics && this.readyState === 1) this.diagnostics = diagnostics;
+      if (diagnostics && this.readyState === 1) { this.diagnostics = diagnostics; return diagnostics; }
     } catch { /* A diagnostics error must not interrupt capture. */ }
   }
 

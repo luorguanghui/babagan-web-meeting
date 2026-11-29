@@ -22,7 +22,19 @@ type Capture = NonNullable<ScreenShareQualitySample['capture']>;
 type NativeStats = NonNullable<ReturnType<typeof getNativePacingStats>>;
 type Transport = ScreenShareQualityLink['transport'];
 
+/** This per-share random label follows renegotiations of one peer, including the switch to RTP. */
+export function viewerLinkKey(generation?: string): string | undefined {
+  return /^share-([a-f0-9]{32})-\d+$/.exec(generation ?? '')?.[1];
+}
+
 export interface ScreenQualitySource {
+  viewerLinkKey?: string;
+  requestedEngine?: ScreenShareQualityLink['requestedEngine'];
+  requestedCodec?: ScreenShareQualityLink['requestedCodec'];
+  nativeFallback?: ScreenShareQualityLink['nativeFallback'];
+  previousNativeCodec?: ScreenShareQualityLink['previousNativeCodec'];
+  rejectedNativeCodecs?: ScreenShareQualityLink['rejectedNativeCodecs'];
+  userCapBps?: number;
   key: object;
   transport: Transport;
   report?: RTCStatsReport;
@@ -62,7 +74,7 @@ export class ScreenShareQualityRecorder {
   private finished = false;
   private sending = false;
   private unavailable = false;
-  private legacyProjectCodecs = false;
+  private legacyQualitySchema = false;
   private retry?: Batch;
   private retryAt = 0;
 
@@ -131,19 +143,24 @@ export class ScreenShareQualityRecorder {
   }
 
   private async uploadReport(report: ScreenShareQualityReport): Promise<void> {
-    const modern = (link: ScreenShareQualityLink) => link.project?.codec === 'av1' || link.project?.codec === 'h265';
-    if (!report.samples.some(sample => sample.links.some(modern))) return this.upload(report);
-    if (!this.legacyProjectCodecs) {
+    if (!report.samples.some(sample => sample.links.some(l => l.project || l.viewerLinkKey || l.nativeFallback || l.requestedEngine || l.requestedCodec))) return this.upload(report);
+    if (!this.legacyQualitySchema) {
       try { return await this.upload(report); }
       catch (error) {
         if (!(error instanceof ApiRequestError) || error.status !== 400) throw error;
       }
     }
-    // Older APIs validate a two-codec enum. Preserve capture, playback and ICE diagnostics during staggered upgrades.
-    await this.upload({ ...report, samples: report.samples.map(sample => ({ ...sample,
-      links: sample.links.map(link => modern(link) ? { ...link, project: undefined } : link)
-    })) });
-    this.legacyProjectCodecs = true;
+    // Older servers strictly validate field names. Keep their supported counters through a staggered deployment.
+    await this.upload({ ...report, samples: report.samples.map(sample => ({ ...sample, links: sample.links.map(link => {
+      const { link: id, transport, turnProvider, ice, rtc, encoding, project: p } = link;
+      const project = p && p.encodeMs !== undefined && (p.codec === 'h264' || p.codec === 'vp8') ? {
+        codec: p.codec, width: p.width, height: p.height, captureFps: p.captureFps, encodedFps: p.encodedFps,
+        decodedFps: p.decodedFps, renderedFps: p.renderedFps, encodeMs: p.encodeMs, sentBps: p.sentBps,
+        queueDrops: p.queueDrops, expiredDrops: p.expiredDrops, droppedFrames: p.droppedFrames
+      } : undefined;
+      return { link: id, transport, turnProvider, ice, rtc, encoding, project };
+    }) })) });
+    this.legacyQualitySchema = true;
   }
 
   private readLink(source: ScreenQualitySource, at: number): ScreenShareQualityLink {
@@ -153,14 +170,29 @@ export class ScreenShareQualityRecorder {
     entry.snapshot = snapshot;
     this.connections.set(source.key, entry);
     const { transport, turnProvider, encoding, project } = source;
-    return { link: entry.link, transport, turnProvider, encoding,
+    const sending = this.role === 'sender';
+    return { link: entry.link, transport, turnProvider, encoding, viewerLinkKey: source.viewerLinkKey,
+      nativeFallback: source.nativeFallback, previousNativeCodec: source.previousNativeCodec, rejectedNativeCodecs: source.rejectedNativeCodecs,
+      requestedEngine: source.requestedEngine, requestedCodec: source.requestedCodec,
       ice: source.ice && readScreenIceQuality(source.ice, source.report, transport),
       rtc: readRtcQuality(this.role, snapshot, previous),
       project: project && {
-        codec: project.codec, width: project.width, height: project.height,
+        codec: project.codec, width: project.width, height: project.height, implementation: project.implementation,
+        encodedFrames: finite(project.encodedFrames), encodedBytes: finite(project.encodedBytes), encodedBps: finite(project.encodedBps),
+        channelFrames: sending ? finite(project.sentFrames) : undefined, channelFps: sending ? finite(project.sentFps) : undefined,
+        keyframeRequests: finite(project.keyframeRequests), mediaBufferedBytes: sending ? finite(project.mediaBufferedBytes) : undefined,
+        firstDecodeAfterChannelMs: sending ? undefined : finite(project.firstDecodeAfterChannelMs),
+        channelBytes: sending ? finite(project.sentBytes) : undefined, receivedBytes: sending ? undefined : finite(project.receivedBytes),
+        decodedFrames: sending ? undefined : finite(project.decodedFrames), renderedFrames: sending ? undefined : finite(project.renderedFrames),
+        viewerDecodedFps: sending ? finite(project.viewerDecodedFps) : undefined, viewerReceivedBps: sending ? finite(project.viewerReceivedBps) : undefined,
+        effectiveVideoBps: sending ? finite(project.nativeEffectiveVideoBps) : undefined,
+        videoTargetBps: sending ? finite(project.videoBps) : undefined, wireBudgetBps: sending ? finite(project.wireBps) : undefined,
+        userCapBps: finite(source.userCapBps),
+        rateRecoveryRemainingMs: sending && project.nativeRateRecoveryUntil !== undefined
+          ? Math.max(0, Math.min(3000, Math.ceil(project.nativeRateRecoveryUntil - performance.now()))) : undefined,
         captureFps: project.implementation !== undefined ? undefined : finite(project.rawFps), encodedFps: finite(project.encodedFps),
-        decodedFps: finite(project.decodedFps), renderedFps: finite(project.renderedFps),
-        sentBps: finite(project.sentBps), encodeMs: project.encodeMs, queueDrops: project.queueDrops,
+        decodedFps: sending ? undefined : finite(project.decodedFps), renderedFps: sending ? undefined : finite(project.renderedFps),
+        sentBps: finite(project.sentBps), encodeMs: project.implementation ? undefined : finite(project.encodeMs), queueDrops: project.queueDrops,
         expiredDrops: project.expiredDrops, droppedFrames: project.droppedFrames
       }
     };

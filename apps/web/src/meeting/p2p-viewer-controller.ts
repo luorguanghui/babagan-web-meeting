@@ -10,7 +10,7 @@ import { ProjectPeerReceiver } from './software-media/peer-receiver.js';
 import type { ProjectStats } from './software-media/encoder.js';
 
 import { inspectP2pMediaHealth, type P2pMediaHealth } from './p2p-media-health.js';
-import type { ScreenQualitySource } from './screen-share-quality.js';
+import { viewerLinkKey, type ScreenQualitySource } from './screen-share-quality.js';
 import { iceElapsedMs, incrementIceCounter, type ScreenIceAttemptReason,
   type ScreenIcePolicyReason, type ScreenIceRetryReason } from './screen-ice-diagnostics.js';
 import { configureOpusSdp, deserializeIceCandidate, serializeIceCandidate } from './p2p-share-controller.js';
@@ -60,6 +60,7 @@ export interface P2pViewerControllerDependencies {
 
 interface ViewerPcSession {
   delivery?: MotionDeliveryWindow;
+  deliveryConfirmation?: ReturnType<typeof setTimeout>;
   project?: ProjectPeerReceiver;
   pc: RTCPeerConnection;
   iceTransportPolicy: RTCIceTransportPolicy;
@@ -326,7 +327,7 @@ export class P2pViewerController {
     const now = this.now();
     const lastRetry = this.lastIceRetry;
     return {
-      key: session.pc, transport: state === 'p2p' || state === 'turn' ? state : 'negotiating',
+      key: session.pc, viewerLinkKey: viewerLinkKey(session.generation), transport: state === 'p2p' || state === 'turn' ? state : 'negotiating',
       turnProvider: state === 'turn' ? session.turnProvider : undefined,
       ice: {
         requestedPolicy: this.iceTransportPolicy,
@@ -479,16 +480,18 @@ export class P2pViewerController {
       if (project) { health.bytesReceived = project.receivedBytes; health.framesDecoded = project.decodedFrames; }
       if (!this.ownsSession(session) || session.fallbackPending) return;
       if (project?.implementation && session.mediaReadySent && this.getPlaybackElement) {
-        const video = this.getPlaybackElement();
-        const count = video?.getVideoPlaybackQuality?.();
-        if (count && video && !video.paused && video.readyState >= 2 && video.srcObject === session.stream
-          && (!document.hidden || document.pictureInPictureElement === video) && !this.isRemoteControlEngaged?.(session.pc)) {
+        const stage = this.stagePresentation(session);
+        if (stage) {
           session.delivery ??= new MotionDeliveryWindow();
-          if (session.delivery.sample(this.now(), project.encodedFrames, count.totalVideoFrames - count.droppedVideoFrames)) {
-            session.project?.requestVideoTrack();
+          const now = this.now();
+          if (session.delivery.sample(now, project.encodedFrames, stage.presented)) {
+            this.confirmStageDelivery(session, stage, now, session.delivery.sourceFps);
             session.delivery.reset();
           }
-        } else session.delivery?.reset();
+        } else {
+          clearTimeout(session.deliveryConfirmation); session.deliveryConfirmation = undefined;
+          session.delivery?.reset();
+        }
       }
       // Receiving undecodable packets does not mean the picture is moving.
       const progressed = health.framesDecoded > session.lastFramesDecoded;
@@ -556,6 +559,28 @@ export class P2pViewerController {
         this.recoverPeer(session, 'media-stalled');
       }
     }
+  }
+
+  private stagePresentation(session: ViewerPcSession): { video: HTMLVideoElement; presented: number } | undefined {
+    const video = this.getPlaybackElement?.();
+    if (!video || video.paused || video.readyState < 2 || video.srcObject !== session.stream
+      || (document.hidden && document.pictureInPictureElement !== video) || this.isRemoteControlEngaged?.(session.pc)) return;
+    try {
+      const count = video.getVideoPlaybackQuality?.();
+      if (count) return { video, presented: count.totalVideoFrames - count.droppedVideoFrames };
+    } catch { /* A detached media element can stop exposing playback quality. */ }
+  }
+
+  private confirmStageDelivery(session: ViewerPcSession, start: { video: HTMLVideoElement; presented: number }, at: number, sourceFps: number): void {
+    if (session.deliveryConfirmation !== undefined) return;
+    session.deliveryConfirmation = setTimeout(() => {
+      session.deliveryConfirmation = undefined;
+      if (!this.ownsSession(session) || session.fallbackPending) return;
+      const elapsed = this.now() - at, latest = this.stagePresentation(session);
+      if (!latest || latest.video !== start.video || elapsed <= 0 || elapsed > 500 || latest.presented < start.presented) return;
+      // The two preceding poor windows may cover a path which has just recovered. Confirm at the actual player.
+      if (latest.presented - start.presented < Math.floor(sourceFps * elapsed / 1000 * 0.8)) session.project?.requestVideoTrack();
+    }, 450);
   }
 
   private armHealthMonitor(session: ViewerPcSession): void {
@@ -767,6 +792,7 @@ export class P2pViewerController {
   }
 
   private clearHealthMonitor(session: ViewerPcSession): void {
+    clearTimeout(session.deliveryConfirmation); session.deliveryConfirmation = undefined;
     if (session.stopHealthMonitor !== undefined) {
       session.stopHealthMonitor();
       session.stopHealthMonitor = undefined;

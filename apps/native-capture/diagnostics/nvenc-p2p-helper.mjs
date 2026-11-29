@@ -1,9 +1,13 @@
 import { spawn } from 'node:child_process';
 import console from 'node:console';
 import process from 'node:process';
-import { createNativeCaptureServer } from '../dist/server.js';
-import { probeNvenc } from '../dist/nvenc-http.js';
-import { createNvencEncoder } from '../dist/nvenc.js';
+import { pathToFileURL, URL } from 'node:url';
+const base = process.argv[4] ? pathToFileURL(process.argv[4] + '/').href : new URL('../dist/', import.meta.url).href;
+const { createNativeCaptureServer } = await import(new URL('server.js', base).href);
+const { probeNvenc } = await import(new URL('nvenc-http.js', base).href);
+const { createNvencEncoder } = await import(new URL('nvenc.js', base).href);
+const encoded = [];
+let encoderNumber = 0;
 
 const availability = { auto: ['av1', 'h265', 'h264'], h265: ['h265', 'h264'], h264: ['h264'] }[process.argv[3]];
 if (!availability) throw new Error('Invalid synthetic publisher capabilities');
@@ -17,7 +21,9 @@ const helper = await createNativeCaptureServer({
     return supported && availability.includes(codec);
   },
   createEncoder(options) {
+    const instance = ++encoderNumber;
     const encoder = createNvencEncoder({ ...options, onFrame(frame) {
+      if (process.env.BABAGAN_COLD_TRACE) encoded.push([Date.now(), options.codec, options.bitrate, frame.index, frame.captureUs, frame.keyframe, frame.data.length, instance]);
       ages.encoded.push(Date.now() - frame.captureUs / 1000);
       options.onFrame(frame);
     } });
@@ -43,6 +49,7 @@ const helper = await createNativeCaptureServer({
   }
 });
 process.on('message', message => {
+  if (message === 'encoded') { process.send(encoded); return; }
   if (message === 'timings') {
     process.send(Object.fromEntries(Object.entries(ages).map(([key, values]) => {
       const sorted = [...values].sort((a, b) => a - b);

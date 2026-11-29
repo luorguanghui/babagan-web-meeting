@@ -11,6 +11,8 @@ export class ProjectPeerReceiver {
   private media?: RTCDataChannel;
   private assembler?: FrameAssembler;
   private observedVideoLoss = 0;
+  private nextFeedbackAt = Infinity;
+  private firstKeyDue = Infinity;
   private generation = -1;
   private decoder?: VideoDecoder;
   private config?: VideoDecoderConfig;
@@ -27,6 +29,7 @@ export class ProjectPeerReceiver {
   private syncAudio = false;
   private canvas?: HTMLCanvasElement;
   private stream?: MediaStream;
+  private readonly channelStart = performance.now();
   private lastRequest = -Infinity;
   private readonly timer: ReturnType<typeof setInterval>;
   private readonly stats = emptyStats();
@@ -44,19 +47,30 @@ export class ProjectPeerReceiver {
       const native = protocolCodec(channel.protocol);
       if (native) this.stats.implementation = nvencProtocols[native];
       channel.onmessage = event => { void this.controlMessage(String(event.data)).catch(error => this.fail(String(error))); };
+      let helloStarted = false;
       const hello = async () => {
+        if (helloStarted || this.closed) return;
+        helloStarted = true;
         const codecs: ProjectVideoCodecName[] = [];
         if (typeof VideoDecoder !== 'undefined') {
-          // Old project senders validate an exact two-codec hello schema.
-          const probes: [ProjectVideoCodecName, string][] = [['h264', 'avc1.42c02a'], ['vp8', 'vp8']];
-          if (native === 'av1' || native === 'h265') probes.push(['av1', 'av01.0.09M.08'], ['h265', 'hev1.1.6.L123.90']);
-          const supported = await Promise.all(probes.map(async ([name, codec]) => {
-            try { return (await VideoDecoder.isConfigSupported({ codec })).supported ? name : undefined; }
-            catch { return undefined; }
-          }));
-          for (const name of supported) if (name) codecs.push(name);
+          if (native) {
+            // The subprotocol chooses one format. Only the config message contains the encoder's actual
+            // profile, level and dimensions. Validate that config before sending ready.
+            codecs.push(native);
+          } else {
+            const probes: [ProjectVideoCodecName, string][] = [['h264', 'avc1.42c02a'], ['vp8', 'vp8']];
+            const supported = await Promise.all(probes.map(async ([name, codec]) => {
+              try { return (await VideoDecoder.isConfigSupported({ codec })).supported ? name : undefined; }
+              catch { return undefined; }
+            }));
+            for (const name of supported) if (name) codecs.push(name);
+          }
         }
-        if (!this.closed && channel.readyState === 'open') channel.send(JSON.stringify({ type: 'hello', version: 1, codecs, audio: typeof AudioDecoder !== 'undefined' }));
+        if (!this.closed && channel.readyState === 'open') {
+          // Let a feedback-aware publisher probe this path at startup. Older publishers ignore feedback.
+          if (native && codecs.length) channel.send(JSON.stringify({ type: 'feedback', generation: 0, decodedFrames: 0, receivedBytes: 0 }));
+          channel.send(JSON.stringify({ type: 'hello', version: 1, codecs, audio: typeof AudioDecoder !== 'undefined' }));
+        }
       };
       channel.onopen = () => { void hello().catch(error => this.fail(String(error))); };
       if (channel.readyState === 'open') void hello().catch(error => this.fail(String(error)));
@@ -93,6 +107,8 @@ export class ProjectPeerReceiver {
     const native = protocolCodec(this.control?.protocol ?? '');
     if (native ? name !== native : name !== 'vp8' && name !== 'h264') throw new Error('Video codec differs from negotiated channel');
     this.generation = message.generation;
+    this.nextFeedbackAt = Infinity;
+    this.firstKeyDue = Infinity;
     this.clearVideo(); this.clock.reset();
     this.syncAudio = message.audio;
     this.assembler?.clear(); this.assembler = new FrameAssembler(message.generation);
@@ -112,7 +128,12 @@ export class ProjectPeerReceiver {
     }
     this.audio?.clear();
     this.stats.codec = name; this.stats.width = message.width; this.stats.height = message.height;
-    if (this.control?.readyState === 'open') this.control.send(JSON.stringify({ type: 'ready', generation: this.generation }));
+    if (this.control?.readyState === 'open') {
+      this.control.send(JSON.stringify({ type: 'ready', generation: this.generation }));
+      if (this.stats.implementation) {
+        this.nextFeedbackAt = performance.now(); this.firstKeyDue = this.nextFeedbackAt + 500;
+      }
+    }
   }
   private makeDecoder(): void {
     if (this.decoder && this.decoder.state !== 'closed') this.decoder.close();
@@ -120,6 +141,7 @@ export class ProjectPeerReceiver {
     const decoder = new VideoDecoder({ output: frame => {
       if (this.closed || this.fallbackTimer !== undefined || generation !== this.generation || this.decoder !== decoder) { frame.close(); return; }
       if (frame.displayWidth > 3840 || frame.displayHeight > 2160) { frame.close(); this.requestKey(); return; }
+      this.stats.firstDecodeAfterChannelMs ??= Math.round(performance.now() - this.channelStart);
       this.stats.decodedFrames++;
       this.decodeErrors = 0;
       clearTimeout(this.decodeTimer); this.decodeTimer = undefined;
@@ -143,6 +165,7 @@ export class ProjectPeerReceiver {
     if (!this.decoder || !this.config || this.fallbackTimer !== undefined) return;
     if (this.expectedId !== undefined && frame.id < this.expectedId) return;
     if (frame.keyframe) {
+      this.firstKeyDue = Infinity;
       if (this.waitingKey || this.decoder.state === 'closed') {
         try { this.makeDecoder(); } catch { this.decodeFailed(); return; }
       }
@@ -171,6 +194,16 @@ export class ProjectPeerReceiver {
   private tick(): void {
     if (this.closed) return;
     const now = performance.now();
+    if (now >= this.firstKeyDue) {
+      this.firstKeyDue = now + 500;
+      // Losing the whole first IDR leaves no incomplete frame for the assembler to expire.
+      if (this.waitingKey && !this.assembler?.pendingFrames && !this.pending.size) this.requestKey();
+    }
+    if (now >= this.nextFeedbackAt && this.control?.readyState === 'open') {
+      this.nextFeedbackAt = now + 500;
+      this.control.send(JSON.stringify({ type: 'feedback', generation: this.generation,
+        decodedFrames: this.stats.decodedFrames, receivedBytes: this.stats.receivedBytes }));
+    }
     if (this.assembler) {
       this.assembler.expire(now);
       if (this.assembler.lostVideoFrames !== this.observedVideoLoss) {
@@ -218,6 +251,7 @@ export class ProjectPeerReceiver {
     this.pending.clear(); this.waitingKey = true;
     if (performance.now() - this.lastRequest < 500 || this.control?.readyState !== 'open') return;
     this.lastRequest = performance.now();
+    this.stats.keyframeRequests = (this.stats.keyframeRequests ?? 0) + 1;
     const message: ControlMessage = { type: 'keyframe', generation: this.generation };
     this.control.send(JSON.stringify(message));
   }

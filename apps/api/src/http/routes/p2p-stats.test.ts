@@ -169,6 +169,30 @@ describe('screen-share quality uploads', () => {
     expect(JSON.stringify(rows)).not.toContain(slug);
   });
 
+  it('logs per-viewer hardware delivery and the subsequent fallback with the same anonymous link key', async () => {
+    const log = vi.spyOn(fixture.app.log, 'info');
+    const { slug } = await fixture.createMeeting();
+    const joined = await fixture.join(slug, 'Diagnostics');
+    const headers = { cookie: cookiePair(joined.headers['set-cookie']), origin: config.publicBaseUrl.origin };
+    const url = `/api/v1/meetings/${slug}/screen-share-quality`;
+    const viewerLinkKey = 'c'.repeat(32);
+    const link = { link: 1, viewerLinkKey, transport: 'turn', requestedEngine: 'native-hevc-first', requestedCodec: 'auto',
+      project: { codec: 'h265', implementation: 'hevc_nvenc', width: 1920, height: 1080, encodedFrames: 60,
+        encodedBytes: 800000, channelFrames: 55, channelBytes: 780000, viewerDecodedFps: 14, viewerReceivedBps: 700000,
+        mediaBufferedBytes: 90000, keyframeRequests: 2, userCapBps: 10000000, videoTargetBps: 1660000, wireBudgetBps: 2000000,
+        rateRecoveryRemainingMs: 1500, queueDrops: 0, expiredDrops: 0, droppedFrames: 3 } };
+    const report = { ...payload, role: 'sender', samples: [
+      { at: 1000, mode: 'turn', links: [link] },
+      { at: 6000, mode: 'turn', links: [{ link: 2, viewerLinkKey, transport: 'turn', nativeFallback: 'viewer-playback', rtc: { codec: 'AV1' } }] }
+    ] };
+    const accepted = await fixture.app.inject({ method: 'POST', url, headers, payload: report });
+    expect(accepted.statusCode, accepted.body).toBe(204);
+    expect(log.mock.calls.some(([row]) => typeof row === 'object' && row !== null && 'samples' in row && JSON.stringify(row.samples) === JSON.stringify(report.samples))).toBe(true);
+    for (const invalid of [{ ...link, viewerLinkKey: 'peer-name' }, { ...link, project: { ...link.project, clientAddress: 'arbitrary' } }]) {
+      expect((await fixture.app.inject({ method: 'POST', url, headers, payload: { ...report, samples: [{ at: 1, mode: 'turn', links: [invalid] }] } })).statusCode).toBe(400);
+    }
+  });
+
   it('rejects a final batch once its participant session is revoked', async () => {
     const { slug } = await fixture.createMeeting();
     const joined = await fixture.join(slug, 'Ada');

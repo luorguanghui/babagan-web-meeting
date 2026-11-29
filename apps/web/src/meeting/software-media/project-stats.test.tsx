@@ -18,10 +18,12 @@ it('identifies the native encoder without reporting an unmeasured encode time', 
 });
 
 it('separates frames submitted by the sender from local viewer counts', () => {
-  const stats = { ...emptyStats(), sentFrames: 132, sentFps: 44.5, decodedFrames: 16 };
+  const stats = { ...emptyStats(), sentFrames: 132, sentFps: 44.5, decodedFrames: 16, viewerReceivedBps: 1_720_000, viewerDecodedFps: 14.6 };
   const { rerender } = render(<ProjectMediaSection stats={stats} />);
   expect(screen.getByText('44.5')).toBeTruthy();
   expect(screen.getByText('132')).toBeTruthy();
+  expect(screen.getByText('1.72 Mbps')).toBeTruthy();
+  expect(screen.getByText('14.6')).toBeTruthy();
   expect(screen.queryByText('16')).toBeNull();
   rerender(<ProjectMediaSection viewer stats={stats} />);
   expect(screen.queryByText('132')).toBeNull();

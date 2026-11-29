@@ -2,15 +2,17 @@
 export class MotionDeliveryWindow {
   private previous?: { at: number; source: number; output: number };
   private poorWindows = 0;
+  private observedFps = 0;
+  get sourceFps(): number { return this.observedFps; }
   private lastPoorAt = -Infinity;
 
-  reset(): void { this.previous = undefined; this.poorWindows = 0; }
+  reset(): void { this.previous = undefined; this.poorWindows = 0; this.observedFps = 0; }
 
   sample(at: number, source: number, output: number): boolean {
     const last = this.previous;
     if (!last || source < last.source || output < last.output || at < last.at || at - last.at > 5000) {
       this.previous = { at, source, output };
-      this.poorWindows = 0;
+      this.poorWindows = 0; this.observedFps = 0;
       return false;
     }
     const seconds = (at - last.at) / 1000;
@@ -24,6 +26,7 @@ export class MotionDeliveryWindow {
     const sustainedLoss = input >= 20 * seconds && delivered < input * 0.8 && input - delivered >= 8 * seconds;
     // An entire window animation can contain only a dozen real frames between long static periods.
     const missedBurst = input >= 8 && delivered < input / 2;
+    this.observedFps = input / seconds;
     const poor = sustainedLoss || missedBurst;
     if (poor) this.lastPoorAt = at;
     this.poorWindows = poor ? this.poorWindows + 1 : 0;

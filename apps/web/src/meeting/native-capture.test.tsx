@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { NATIVE_CAPTURE_PACKET_MAGIC } from '@meeting/contracts';
 import type { ClientHost } from '../client/host-bridge.js';
-import { initializeNativeCaptureConnection, readNativeCaptureConnection, openNativeVideoTrack, captureNativeScreen, captureWindowsScreen, captureWindowsPickerScreen, getNativePacingStats, NativeCaptureError, canUseNativeNvenc, getNativeNvencSource, registerNativeCaptureTrack } from './native-capture.js';
+import { initializeNativeCaptureConnection, readNativeCaptureConnection, openNativeVideoTrack, captureNativeScreen, captureWindowsScreen, captureWindowsPickerScreen, getNativePacingStats, readNativeDeliveryCounters, NativeCaptureError, canUseNativeNvenc, getNativeNvencSource, registerNativeCaptureTrack } from './native-capture.js';
 import { createScreenShareController } from './screen-share.js';
 
 const token = 'a'.repeat(43);
@@ -298,6 +298,22 @@ describe('native HTTP frame channel', () => {
     }));
     expect(getNativePacingStats(track)?.pipeline).toEqual({ at: 1234, counters });
     expect(request).toHaveBeenCalledTimes(2);
+    const now = vi.spyOn(performance, 'now');
+    let resolve!: (value: Response) => void;
+    try {
+      const start = performance.now() + 1000;
+      now.mockReturnValue(start);
+      request.mockReturnValueOnce(new Promise<Response>(r => { resolve = r; }));
+      const first = readNativeDeliveryCounters(track);
+      const second = readNativeDeliveryCounters(track);
+      expect(first).toBe(second);
+      resolve(Response.json({ ...counters, at: 2234 }));
+      now.mockReturnValue(start + 250);
+      expect(await first).toBeUndefined();
+      expect(getNativePacingStats(track)?.pipeline?.at).toBe(2234);
+      request.mockResolvedValueOnce(Response.json({ ...counters, at: 2500 }));
+      expect((await readNativeDeliveryCounters(track))?.at).toBe(2500);
+    } finally { now.mockRestore(); }
     track.stop();
     expect(source.cancel).toHaveBeenCalledOnce();
   });

@@ -49,8 +49,16 @@ const EncodingSchema = Type.Object({
 
 const ProjectQualitySchema = Type.Object({
   codec: textEnum('h264', 'vp8', 'h265', 'av1'),
+  implementation: Type.Optional(textEnum('h264_nvenc', 'hevc_nvenc', 'av1_nvenc')),
+  encodedFrames: optionalNumber(), encodedBytes: optionalNumber(), encodedBps: optionalNumber(),
+  channelFrames: optionalNumber(), channelFps: optionalNumber(), channelBytes: optionalNumber(),
+  receivedBytes: optionalNumber(), decodedFrames: optionalNumber(), renderedFrames: optionalNumber(),
+  viewerDecodedFps: optionalNumber(), viewerReceivedBps: optionalNumber(),
+  mediaBufferedBytes: optionalNumber(), keyframeRequests: optionalNumber(), firstDecodeAfterChannelMs: optionalNumber(),
+  videoTargetBps: optionalNumber(), effectiveVideoBps: optionalNumber(), wireBudgetBps: optionalNumber(), userCapBps: optionalNumber(),
+  rateRecoveryRemainingMs: Type.Optional(Type.Integer({ minimum: 0, maximum: 3000 })),
   width: number(), height: number(), captureFps: optionalNumber(), encodedFps: optionalNumber(),
-  decodedFps: optionalNumber(), renderedFps: optionalNumber(), encodeMs: number(),
+  decodedFps: optionalNumber(), renderedFps: optionalNumber(), encodeMs: optionalNumber(),
   sentBps: optionalNumber(), queueDrops: number(), expiredDrops: number(), droppedFrames: number()
 }, { additionalProperties: false });
 
@@ -84,6 +92,12 @@ const IceQualitySchema = Type.Object({
 }, { additionalProperties: false });
 
 const LinkSchema = Type.Object({
+  viewerLinkKey: Type.Optional(key),
+  requestedEngine: Type.Optional(textEnum('browser', 'project', 'native-auto', 'native-hevc-first')),
+  requestedCodec: Type.Optional(textEnum('auto', 'h264', 'vp8')),
+  nativeFallback: Type.Optional(textEnum('sender-delivery', 'viewer-playback', 'codec-options-exhausted')),
+  previousNativeCodec: Type.Optional(textEnum('av1', 'h265', 'h264')),
+  rejectedNativeCodecs: Type.Optional(Type.Array(textEnum('av1', 'h265', 'h264'), { maxItems: 3, uniqueItems: true })),
   link: Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER }),
   transport: textEnum('p2p', 'turn', 'sfu', 'cloudflare-sfu', 'negotiating'),
   turnProvider: Type.Optional(textEnum('coturn', 'cloudflare')),

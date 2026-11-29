@@ -80,3 +80,13 @@ it('requests a keyframe when an audio arrival expires the last incomplete video 
   await vi.advanceTimersByTimeAsync(9);
   expect(h.keys()).toHaveLength(1); await h.receiver.close();
 });
+it('requests a new picture if the entire initial keyframe was lost and the source then stays idle', async () => {
+  const h = await setup();
+  await vi.advanceTimersByTimeAsync(700);
+  expect(h.keys()).toHaveLength(1);
+  h.send(1, true);
+  await vi.advanceTimersByTimeAsync(1300);
+  expect(h.keys()).toHaveLength(1);
+  expect(h.receiver.getStats().keyframeRequests).toBe(1);
+  await h.receiver.close();
+});

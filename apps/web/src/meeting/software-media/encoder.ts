@@ -1,8 +1,14 @@
 import { FrameRateLimiter } from './frame-rate.js';
 import type { NvencImplementation, ProjectVideoCodecName } from './video-codecs.js';
 export interface ProjectStats {
+  /** Sender's local performance.now() deadline for the first measured rate correction in this episode. */
+  nativeRateRecoveryUntil?: number;
+  /** Bitrate of the current helper stream, confirmed by its first accepted encoded keyframe. */
+  nativeEffectiveVideoBps?: number;
+  viewerDecodedFps?: number; viewerReceivedBps?: number;
   implementation?: NvencImplementation;
   sentFrames?: number; sentFps?: number;
+  mediaBufferedBytes?: number; keyframeRequests?: number; firstDecodeAfterChannelMs?: number;
   audioBlocked?: boolean;
   rawFps?: number; encodedFps?: number; decodedFps?: number; renderedFps?: number; encodedBps?: number; sentBps?: number;
   codec: ProjectVideoCodecName; width: number; height: number; rawFrames: number; encodedFrames: number;
