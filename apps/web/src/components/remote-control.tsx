@@ -39,6 +39,7 @@ export function RemoteControlBar({ viewer, status, touchMode, onTouchMode, stopR
   const [keyboard, setKeyboard] = useState(false);
   const [text, setText] = useState('');
   const [textSent, setTextSent] = useState(false);
+  const composing = useRef(false);
 
   if (status.phase === 'unavailable') return <div className="remote-control-bar">
     <p role="status">{t(status.reason ? reasonLabels[status.reason] : 'remote.directRequired')}</p>
@@ -63,15 +64,30 @@ export function RemoteControlBar({ viewer, status, touchMode, onTouchMode, stopR
     {touchpad}
     {keyboard && <form className="remote-control-keyboard" onSubmit={event => {
       event.preventDefault();
-      if (text && viewer.sendInput({ kind: 'text', text })) { setText(''); setTextSent(true); }
+      if (!composing.current && text && viewer.sendInput({ kind: 'text', text })) { setText(''); setTextSent(true); }
     }}>
       <div className="remote-control-actions" aria-label={t('remote.quickKeys')} role="group">
         {quickKeys.map(code => <button key={code} type="button" className="secondary" onClick={() => {
           if (viewer.sendInput({ kind: 'key', code, down: true })) viewer.sendInput({ kind: 'key', code, down: false });
         }}>{t(quickKeyNames[code])}</button>)}
+        {(['A', 'C', 'V', 'Z'] as const).map(letter => <button key={letter} type="button" className="secondary" onClick={() => {
+          if (!viewer.sendInput({ kind: 'key', code: 'ControlLeft', down: true })) return;
+          const code = 'Key' + letter;
+          if (viewer.sendInput({ kind: 'key', code, down: true })) viewer.sendInput({ kind: 'key', code, down: false });
+          viewer.sendInput({ kind: 'key', code: 'ControlLeft', down: false });
+        }}>Ctrl+{letter}</button>)}
       </div>
       <label className="remote-control-text"><span>{t('remote.text')}</span>
         <textarea value={text} rows={2} maxLength={REMOTE_TEXT_LIMIT} autoComplete="off" spellCheck={false}
+          onCompositionStart={() => { composing.current = true; }}
+          onCompositionEnd={() => { composing.current = false; }}
+          onBlur={() => { composing.current = false; }}
+          onKeyDown={event => {
+            if (event.key === 'Enter' && (event.ctrlKey || event.metaKey) && !event.nativeEvent.isComposing && !composing.current) {
+              event.preventDefault();
+              event.currentTarget.form?.requestSubmit();
+            }
+          }}
           onChange={event => { setText(event.target.value.replaceAll('\0', '')); setTextSent(false); }} />
       </label>
       <button type="submit" disabled={!text}>{t('remote.sendText')}</button>
@@ -117,7 +133,7 @@ export function useRemoteControlInput({ videoRef, viewer, touchMode, fullscreen,
   const keys = useRef(new Set<string>());
   const frame = useRef<number>(undefined);
   const pendingMove = useRef<RemotePosition>(undefined);
-  const lastMoveAt = useRef(0);
+  const lastMoveAt = useRef(-Infinity);
   const sendInput = useCallback((input: RemoteInput) => viewer?.sendInput(input) ?? false, [viewer]);
 
   const playableVideo = useCallback(() => {
@@ -219,6 +235,13 @@ export function useRemoteControlInput({ videoRef, viewer, touchMode, fullscreen,
 
   const sendButton = (press: RemotePointer, point: RemotePosition, down: boolean) => sendInput({ kind: 'button', ...point, button: press.button, down });
   const moveTo = (point: RemotePosition) => {
+    const now = performance.now();
+    if (now - lastMoveAt.current >= 15) {
+      cancelMove();
+      lastMoveAt.current = now;
+      sendInput({ kind: 'move', ...point });
+      return;
+    }
     pendingMove.current = point;
     if (frame.current !== undefined) return;
     const send = (now: number) => {

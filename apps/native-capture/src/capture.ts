@@ -86,8 +86,8 @@ export function buildCaptureArguments(frameRate: 30 | 60, outputSize?: { width: 
   return [
     '-hide_banner', '-nostdin', '-nostats', '-loglevel', 'info', '-filter_threads', '2',
     '-f', 'lavfi', '-i', `ddagrab=framerate=${frameRate * 2}:output_idx=0:draw_mouse=1:dup_frames=0`,
-    // Count DXGI frames on the hardware surface, then keep the existing cadence and timestamp pairing.
-    '-vf', `showinfo@capture_input=checksum=0,hwdownload,format=bgra,${resize},format=yuv420p,select='${selection}',showinfo=checksum=0`,
+    // Count all DXGI samples, then discard unselected hardware surfaces before readback and scaling.
+    '-vf', `showinfo@capture_input=checksum=0,select='${selection}',hwdownload,format=bgra,${resize},format=yuv420p,showinfo=checksum=0`,
     '-an', '-pix_fmt', 'yuv420p', '-color_range', 'tv', '-colorspace', 'bt709',
     '-color_primaries', 'bt709', '-color_trc', 'bt709', '-fps_mode', 'passthrough',
     '-f', 'yuv4mpegpipe', 'pipe:1'

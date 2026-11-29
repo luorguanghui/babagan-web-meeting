@@ -2,7 +2,7 @@ import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { RemoteControlViewer } from '../meeting/remote-control-viewer.js';
-import { useRemoteControlInput, type RemoteTouchMode } from './remote-control.js';
+import { RemoteControlBar, useRemoteControlInput, type RemoteTouchMode } from './remote-control.js';
 
 function setup(fullscreen = false) {
   const video = document.createElement('video');
@@ -71,6 +71,18 @@ describe('remote touchpad', () => {
     touch('up', 140, 160);
     advance(500);
     expect(inputs()).toEqual([{ kind: 'move', x: 39_321, y: 38_593 }]);
+  });
+
+  it('sends the first movement immediately and coalesces a burst to its latest position', () => {
+    const { touch, inputs } = setup();
+    touch('down', 100, 140);
+    touch('move', 120, 140);
+    expect(inputs()).toEqual([{ kind: 'move', x: 36_044, y: 32_768 }]);
+    touch('move', 130, 140);
+    touch('move', 140, 140);
+    advance(35);
+    touch('up', 140, 140);
+    expect(inputs()).toEqual([{ kind: 'move', x: 36_044, y: 32_768 }, { kind: 'move', x: 39_321, y: 32_768 }]);
   });
 
   it('sends consecutive clicks at the cursor during a rapid double tap', () => {
@@ -190,4 +202,29 @@ describe('fullscreen direct touch', () => {
     touch('up', 160, 170, screen.getByRole('application', { name: /^Remote desktop/ }));
     expect(inputs()).toEqual([{ kind: 'button', x: 16_384, y: 32_768, button: 0, down: true }, { kind: 'release' }]);
   });
+});
+
+it('sends a complete remote shortcut and commits composed text only on submission', () => {
+  const viewer = new RemoteControlViewer();
+  const send = vi.spyOn(viewer, 'sendInput').mockReturnValue(true);
+  const view = render(<RemoteControlBar viewer={viewer} status={{ phase: 'active' }} touchMode="pointer"
+    onTouchMode={() => undefined} stopRef={{ current: null }} />);
+  try {
+    fireEvent.click(screen.getByRole('button', { name: /keyboard/i }));
+    fireEvent.click(screen.getByRole('button', { name: 'Ctrl+C' }));
+    expect(send.mock.calls.map(([e]) => e)).toEqual([
+      { kind: 'key', code: 'ControlLeft', down: true }, { kind: 'key', code: 'KeyC', down: true },
+      { kind: 'key', code: 'KeyC', down: false }, { kind: 'key', code: 'ControlLeft', down: false }
+    ]);
+    send.mockClear();
+    const edit = screen.getByRole('textbox');
+    fireEvent.compositionStart(edit);
+    fireEvent.change(edit, { target: { value: 'ni' } });
+    fireEvent.submit(edit.closest('form')!);
+    expect(send).not.toHaveBeenCalled();
+    fireEvent.compositionEnd(edit);
+    fireEvent.change(edit, { target: { value: '你好' } });
+    fireEvent.keyDown(edit, { key: 'Enter', ctrlKey: true });
+    expect(send.mock.calls).toEqual([[{ kind: 'text', text: '你好' }]]);
+  } finally { view.unmount(); }
 });
