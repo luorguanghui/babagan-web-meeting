@@ -69,12 +69,15 @@ describe('meeting creation', () => {
     await userEvent.click(screen.getByRole('button', { name: 'Create meeting' }));
 
     expect(screen.getByText('Meeting name is required.')).toBeVisible();
+    expect(screen.getByLabelText('Meeting name')).toHaveFocus();
+    expect(screen.getByLabelText('Meeting name')).toHaveAttribute('aria-invalid', 'true');
+    expect(screen.getByLabelText('Meeting name')).toHaveAccessibleDescription('Meeting name is required.');
     expect(fetchMock.mock.calls.some(([, init]) => (init as RequestInit | undefined)?.method === 'POST')).toBe(false);
   });
 
   it('displays and copies the meeting link after creation', async () => {
     installBrowserFakes();
-    const writeText = vi.fn().mockResolvedValue(undefined);
+    const writeText = vi.fn().mockRejectedValueOnce(new Error('Permission denied')).mockResolvedValue(undefined);
     Object.defineProperty(window.navigator, 'clipboard', { configurable: true, value: { writeText } });
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => String(input).endsWith('/meetings/open')
       ? success({ meetings: [], maxOpenMeetings: 3 })
@@ -86,8 +89,13 @@ describe('meeting creation', () => {
     await userEvent.click(screen.getByRole('button', { name: 'Create meeting' }));
 
     expect(await screen.findByText(`https://meet.example/m/${slug}`)).toBeVisible();
+    const result = screen.getByRole('region', { name: 'Meeting link' });
+    expect(result).toHaveFocus();
     expect(screen.getByRole('link', { name: 'Enter as host' })).toHaveAttribute('href', `https://meet.example/m/${slug}`);
     await userEvent.click(screen.getByRole('button', { name: 'Copy link' }));
+    expect(result).toHaveTextContent('Copy the link manually.');
+    await userEvent.click(screen.getByRole('button', { name: 'Copy link' }));
+    expect(result).toHaveTextContent('Link copied.');
     expect(writeText).toHaveBeenCalledWith(`https://meet.example/m/${slug}`);
   });
 

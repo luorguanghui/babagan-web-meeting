@@ -103,13 +103,19 @@ describe('native capture launcher configuration', () => {
     expect(() => parseCliArgs(args, {})).toThrow();
   });
   it('keeps the isolated meeting renderer and pacing timers active while its window is in the background', () => {
-    expect(edgeLaunchArguments('C:\\Users\\Example Name\\AppData\\Local\\Babagan\\MeetingEdge', 'https://meet.babagan.cloud/#nativeCapture=1.12345.capability')).toEqual([
+    expect(edgeLaunchArguments('C:\\Users\\Example Name\\AppData\\Local\\Babagan\\MeetingEdge', 'https://meet.babagan.cloud/#nativeCapture=1.12345.capability')).toEqual(expect.arrayContaining([
       '--user-data-dir=C:\\Users\\Example Name\\AppData\\Local\\Babagan\\MeetingEdge',
       '--disable-features=MediaFoundationUseSWBRCForH264Camera,MediaFoundationUseSWBRCForH264Desktop',
       '--enable-features=WebRtcAV1HWEncode',
-      '--disable-background-timer-throttling', '--disable-renderer-backgrounding',
-      '--no-first-run', '--new-window', 'https://meet.babagan.cloud/#nativeCapture=1.12345.capability'
-    ]);
+      '--disable-background-timer-throttling', '--disable-renderer-backgrounding', '--no-first-run'
+    ]));
+  });
+
+  it('opens the current helper URL as an Edge app window outside normal tab restoration', () => {
+    const launchUrl = 'https://meet.babagan.cloud/#nativeCapture=1.6851.' + 'Ab_'.repeat(14) + 'X';
+    const args = edgeLaunchArguments('C:\\Meeting Profile', launchUrl);
+    expect(args.filter(arg => arg.includes(launchUrl))).toEqual([`--app=${launchUrl}`]);
+    expect(args).not.toContain('--new-window');
   });
 
   it('accepts an explicit launcher status path without exposing a capability', () => {

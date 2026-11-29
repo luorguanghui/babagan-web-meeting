@@ -434,7 +434,7 @@ function Preview() {
     // Production brand / created-room anchors must remain in the QA entry.
     const keepLocal = (event: MouseEvent) => {
       const anchor = (event.target as Element).closest<HTMLAnchorElement>('a[href]');
-      if (!anchor) return;
+      if (!anchor || anchor.getAttribute('href')?.startsWith('#')) return;
       const url = new URL(anchor.href, location.href);
       event.preventDefault();
       if (url.pathname === '/create') selectScene('create');

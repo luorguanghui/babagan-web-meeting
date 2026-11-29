@@ -32,7 +32,8 @@ export function edgeLaunchArguments(profileDirectory: string, launchUrl: string)
     '--disable-features=MediaFoundationUseSWBRCForH264Camera,MediaFoundationUseSWBRCForH264Desktop',
     '--enable-features=WebRtcAV1HWEncode',
     '--disable-background-timer-throttling', '--disable-renderer-backgrounding',
-    '--no-first-run', '--new-window', launchUrl
+    // A normal cold start can foreground a restored tab with the previous helper's credentials.
+    '--no-first-run', `--app=${launchUrl}`
   ];
 }
 
