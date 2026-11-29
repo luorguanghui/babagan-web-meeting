@@ -81,10 +81,10 @@ export function buildCaptureArguments(frameRate: 30 | 60, outputSize?: { width: 
   const period = `1/${frameRate}`;
   const selection = `if(isnan(prev_selected_t),st(0,t+${period})*0+1,if(gte(t+49/${frameRate * 100}+0.00000001,ld(0)),st(0,if(gte(t-ld(0),${period}-0.00000001),t+${period},ld(0)+${period}))*0+1,0))`;
   const resize = outputSize
-    ? `scale=${outputSize.width}:${outputSize.height}:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=fast_bilinear:out_color_matrix=bt709:out_range=tv,pad=${outputSize.width}:${outputSize.height}:(ow-iw)/2:(oh-ih)/2`
-    : `scale=w='trunc(iw*${scale}/2)*2':h='trunc(ih*${scale}/2)*2':flags=fast_bilinear:out_color_matrix=bt709:out_range=tv`;
+    ? `scale=${outputSize.width}:${outputSize.height}:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=bicubic+accurate_rnd+full_chroma_int:out_color_matrix=bt709:out_range=tv,pad=${outputSize.width}:${outputSize.height}:(ow-iw)/2:(oh-ih)/2`
+    : `scale=w='trunc(iw*${scale}/2)*2':h='trunc(ih*${scale}/2)*2':flags=bicubic+accurate_rnd+full_chroma_int:out_color_matrix=bt709:out_range=tv`;
   return [
-    '-hide_banner', '-nostdin', '-nostats', '-loglevel', 'info', '-filter_threads', '2',
+    '-hide_banner', '-nostdin', '-nostats', '-loglevel', 'info', '-filter_threads', '4',
     '-f', 'lavfi', '-i', `ddagrab=framerate=${frameRate * 2}:output_idx=0:draw_mouse=1:dup_frames=0`,
     // Count all DXGI samples, then discard unselected hardware surfaces before readback and scaling.
     '-vf', `showinfo@capture_input=checksum=0,select='${selection}',hwdownload,format=bgra,${resize},format=yuv420p,showinfo=checksum=0`,
@@ -103,7 +103,7 @@ export function createCaptureSession(options: CaptureOptions): CaptureSession {
   let accessLost = false;
   let killDeadline: ReturnType<typeof setTimeout> | undefined;
   let desktopWatch: ReturnType<typeof setInterval> | undefined;
-  let lastFrameAt = 0, frameGeneration = 0, checkingDesktop = false;
+  let lastFrameAt = 0, lastDesktopCheckAt = 0, frameGeneration = 0, checkingDesktop = false;
   let verifiedSource: NativeCaptureSourceProof | undefined;
   let resolveDone!: () => void;
   const done = new Promise<void>((resolve) => resolveDone = resolve);
@@ -131,7 +131,11 @@ export function createCaptureSession(options: CaptureOptions): CaptureSession {
     stop();
   };
   const checkIdleDesktop = async () => {
-    if (stopped || finished || checkingDesktop || Date.now() - lastFrameAt < 5000) return;
+    const now = Date.now();
+    if (stopped || finished || checkingDesktop || now - lastFrameAt < 5000) return;
+    // First idle check runs at 5s; subsequent checks back off to 15s to avoid repeated PowerShell/C# spawns.
+    if (lastDesktopCheckAt > 0 && now - lastDesktopCheckAt < 15_000) return;
+    lastDesktopCheckAt = now;
     checkingDesktop = true;
     const observedGeneration = frameGeneration;
     const stillIdle = () => !stopped && !finished && observedGeneration === frameGeneration && Date.now() - lastFrameAt >= 5000;
@@ -148,6 +152,7 @@ export function createCaptureSession(options: CaptureOptions): CaptureSession {
     hadFrame = true;
     frameGeneration++;
     lastFrameAt = Date.now();
+    lastDesktopCheckAt = 0;
     // dup_frames=0 may legitimately have no new frames on a static desktop.
     // Observe desktop availability, never infer a GPU failure from silence.
     desktopWatch ??= setInterval(() => void checkIdleDesktop(), 5000);

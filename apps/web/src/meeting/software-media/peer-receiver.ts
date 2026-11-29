@@ -18,6 +18,7 @@ export class ProjectPeerReceiver {
   private config?: VideoDecoderConfig;
   private closed = false;
   private waitingKey = true;
+  private decoderNeedsReset = false;
   private decodeErrors = 0;
   private decodeTimer?: ReturnType<typeof setTimeout>;
   private fallbackTimer?: ReturnType<typeof setTimeout>;
@@ -28,6 +29,9 @@ export class ProjectPeerReceiver {
   private readonly clock = new PlaybackClock();
   private syncAudio = false;
   private canvas?: HTMLCanvasElement;
+  private trackGenerator?: MediaStreamTrack & { writable: WritableStream<VideoFrame> };
+  private trackWriter?: WritableStreamDefaultWriter<VideoFrame>;
+  private pendingTrackWrites = 0;
   private stream?: MediaStream;
   private readonly channelStart = performance.now();
   private lastRequest = -Infinity;
@@ -158,7 +162,7 @@ export class ProjectPeerReceiver {
       this.display.push(frame);
       this.scheduleDisplay();
     }, error: () => { if (!this.closed && this.decoder === decoder && generation === this.generation) this.decodeFailed(); } });
-    this.decoder = decoder; decoder.configure(this.config!);
+    this.decoder = decoder; this.decoderNeedsReset = false; decoder.configure(this.config!);
     decoder.ondequeue = () => { if (!this.closed && this.decoder === decoder) this.drainVideo(); };
   }
   private video(frame: EncodedFrame): void {
@@ -166,7 +170,8 @@ export class ProjectPeerReceiver {
     if (this.expectedId !== undefined && frame.id < this.expectedId) return;
     if (frame.keyframe) {
       this.firstKeyDue = Infinity;
-      if (this.waitingKey || this.decoder.state === 'closed') {
+      // Reuse the configured hardware VideoDecoder across keyframes; only recreate after a decode failure or close.
+      if (this.decoderNeedsReset || this.decoder.state !== 'configured') {
         try { this.makeDecoder(); } catch { this.decodeFailed(); return; }
       }
       this.assembler?.discardVideoBefore(frame.id);
@@ -188,6 +193,7 @@ export class ProjectPeerReceiver {
     }
   }
   private decodeFailed(): void {
+    this.decoderNeedsReset = true;
     if (this.stats.implementation && ++this.decodeErrors >= 2) { this.fail('Native video decoder rejected successive keyframes'); return; }
     this.requestKey();
   }
@@ -236,7 +242,44 @@ export class ProjectPeerReceiver {
     }
     this.scheduleDisplay();
   }
+  private ensureTrackWriter(): WritableStreamDefaultWriter<VideoFrame> | undefined {
+    if (this.canvas) return undefined;
+    if (this.trackWriter) return this.trackWriter;
+    const Generator = (globalThis as unknown as {
+      MediaStreamTrackGenerator?: new (options: { kind: 'video' }) => MediaStreamTrack & { writable: WritableStream<VideoFrame> };
+    }).MediaStreamTrackGenerator;
+    if (typeof Generator !== 'function') return undefined;
+    try {
+      const track = new Generator({ kind: 'video' });
+      this.trackGenerator = track;
+      this.trackWriter = track.writable.getWriter();
+      this.stream = new MediaStream([track]);
+      if (this.syncAudio && this.audio?.track) this.stream.addTrack(this.audio.track);
+      this.deps.onStream(this.stream);
+      return this.trackWriter;
+    } catch {
+      this.trackGenerator?.stop();
+      this.trackGenerator = undefined;
+      this.trackWriter = undefined;
+      return undefined;
+    }
+  }
   private present(frame: VideoFrame): void {
+    const writer = this.ensureTrackWriter();
+    if (writer) {
+      if (this.pendingTrackWrites >= 2 || (this.pendingTrackWrites > 0 && (writer.desiredSize ?? 1) <= 0)) {
+        frame.close();
+        this.stats.droppedFrames++;
+        return;
+      }
+      this.pendingTrackWrites++;
+      this.stats.renderedFrames++;
+      void writer.write(frame).catch(() => undefined).finally(() => {
+        this.pendingTrackWrites = Math.max(0, this.pendingTrackWrites - 1);
+        frame.close();
+      });
+      return;
+    }
     try {
       this.canvas ??= document.createElement('canvas');
       if (this.canvas.width !== frame.displayWidth) this.canvas.width = frame.displayWidth;
@@ -257,7 +300,7 @@ export class ProjectPeerReceiver {
   }
   private clearVideo(): void {
     clearTimeout(this.displayTimer); this.displayTimer = undefined;
-    clearTimeout(this.decodeTimer); this.decodeTimer = undefined; this.decodeErrors = 0;
+    clearTimeout(this.decodeTimer); this.decodeTimer = undefined; this.decodeErrors = 0; this.decoderNeedsReset = false;
     this.pending.clear(); this.waitingKey = true; this.expectedId = undefined;
     for (const frame of this.display.splice(0)) frame.close();
     if (this.decoder && this.decoder.state !== 'closed') this.decoder.close();
@@ -272,6 +315,8 @@ export class ProjectPeerReceiver {
   resumeAudio(): Promise<void> { return this.audio?.resume() ?? Promise.resolve(); }
   async close(): Promise<void> {
     this.closed = true; clearInterval(this.timer); clearTimeout(this.fallbackTimer); this.clearVideo(); this.assembler?.clear();
+    const writer = this.trackWriter; this.trackWriter = undefined; this.trackGenerator = undefined;
+    void writer?.close().catch(() => undefined);
     this.control?.close(); this.media?.close(); this.stream?.getTracks().forEach(track => track.stop());
     await this.audio?.close();
   }

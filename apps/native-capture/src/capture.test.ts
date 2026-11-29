@@ -124,12 +124,34 @@ describe('owned FFmpeg capture session', () => {
     expect(source.child()).toBeUndefined();
   });
 
-  it('requests DXGI headroom and VFR output without ffmpeg frame duplication', () => {
+  it('requests DXGI headroom, bicubic chroma scaling, and VFR output without ffmpeg frame duplication', () => {
     const args = buildCaptureArguments(60);
     expect(args[args.indexOf('-i') + 1]).toBe('ddagrab=framerate=120:output_idx=0:draw_mouse=1:dup_frames=0');
+    expect(args[args.indexOf('-filter_threads') + 1]).toBe('4');
+    expect(args[args.indexOf('-vf') + 1]).toContain('flags=bicubic+accurate_rnd+full_chroma_int');
     expect(args[args.indexOf('-fps_mode') + 1]).toBe('passthrough');
     expect(args[args.indexOf('-f', args.indexOf('-i')) + 1]).toBe('yuv4mpegpipe');
     const args30 = buildCaptureArguments(30);
     expect(args30[args30.indexOf('-i') + 1]).toBe('ddagrab=framerate=60:output_idx=0:draw_mouse=1:dup_frames=0');
+  });
+
+  it('backs off repeated idle desktop probes to 15s after the initial 5s check', async () => {
+    vi.useFakeTimers();
+    const child = Object.assign(new EventEmitter(), { stdout: new PassThrough(), stderr: new PassThrough(),
+      kill() { queueMicrotask(() => this.emit('close', null)); return true; } }) as unknown as ChildProcessWithoutNullStreams;
+    const getDesktopAvailability = vi.fn(async () => true);
+    const session = createCaptureSession({ ffmpeg: 'unused', frameRate: 60, getActiveDisplayCount: async () => 1,
+      getDesktopAvailability, spawnProcess: () => child, onFormat() {}, onFrame() {}, onError() {} });
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      child.stderr.emit('data', Buffer.from('[Parsed_showinfo_7 @ 1] n:0 pts:0 pts_time:0 pos:-1\n'));
+      child.stdout.emit('data', Buffer.from('YUV4MPEG2 W4 H2 F120:1 Ip C420mpeg2\nFRAME\nabcdefghijkl'));
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(getDesktopAvailability).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(getDesktopAvailability).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(getDesktopAvailability).toHaveBeenCalledTimes(2);
+    } finally { session.stop(); await vi.advanceTimersByTimeAsync(0); await session.done; vi.useRealTimers(); }
   });
 });

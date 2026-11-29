@@ -19,6 +19,11 @@ export class FrameSender {
     this.captureCounts[stage] = (this.captureCounts[stage] ?? 0) + 1;
   }
 
+  /** Account for a captured frame whose raw loopback delivery is intentionally throttled while NVENC is active. */
+  recordCaptured(): void {
+    this.capturedFrames++;
+  }
+
   send({ frame, index, captureUs }: TimedFrame): void {
     this.capturedFrames++;
     // Count content transitions separately from actual capture samples, including candidates dropped by transport.

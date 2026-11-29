@@ -167,6 +167,25 @@ describe('NVENC access units', () => {
       expect(() => buildNvencArguments({ ...settings, ...invalid })).toThrow();
     }
   });
+  it('configures high-profile CABAC, spatial AQ, quarter-res multipass, 2s GOP and relaxed VBV', () => {
+    const h264 = buildNvencArguments({ ...settings, codec: 'h264' });
+    expect(h264[h264.indexOf('-profile:v') + 1]).toBe('high');
+    expect(h264[h264.indexOf('-coder') + 1]).toBe('cabac');
+    expect(h264[h264.indexOf('-preset') + 1]).toBe('p4');
+    expect(h264[h264.indexOf('-tune') + 1]).toBe('ll');
+    expect(h264[h264.indexOf('-spatial-aq') + 1]).toBe('1');
+    expect(h264[h264.indexOf('-multipass') + 1]).toBe('qres');
+    expect(h264[h264.indexOf('-rc') + 1]).toBe('vbr');
+    expect(h264[h264.indexOf('-g') + 1]).toBe('120');
+    expect(Number(h264[h264.indexOf('-bufsize') + 1])).toBe(2_200_000);
+    const h265 = buildNvencArguments({ ...settings, codec: 'h265' });
+    expect(h265[h265.indexOf('-profile:v') + 1]).toBe('main');
+    expect(h265).not.toContain('-coder');
+    const av1 = buildNvencArguments({ ...settings, codec: 'av1' });
+    expect(av1).not.toContain('-profile:v');
+    expect(av1).not.toContain('-coder');
+    expect(av1[av1.indexOf('-spatial-aq') + 1]).toBe('1');
+  });
 });
 
 const hardwareFfmpeg = process.env.BABAGAN_NVENC_TEST_FFMPEG;
@@ -187,19 +206,19 @@ it.skipIf(!hardwareFfmpeg).each(['h264', 'av1', 'h265'] as const)('decodes live 
     }
   };
   try {
-    for (let i = 0; i < 65; i++) {
+    for (let i = 0; i < 125; i++) {
       const pixels = Buffer.from(source);
-      pixels.fill(32 + i * 2, i * 8000, (i + 1) * 8000);
+      pixels.fill(32 + (i % 100) * 2, (i % 100) * 8000, ((i % 100) + 1) * 8000);
       await until(() => encoder.push({ index: i, captureUs: Math.round(1000 + i * 1e6 / 60), frame: pixels }));
       // This lossless decode fixture waits for each output. The live path can
       // coalesce waiting inputs while the GPU or pipe is backpressured.
       await until(() => frames.length === i + 1);
     }
   } finally { encoder.stop(); await encoder.done; }
-  expect(frames.map(f => f.index)).toEqual(Array.from({ length: 65 }, (_, i) => i));
-  expect(frames.filter(f => f.keyframe).map(f => f.index)).toEqual([0, 30, 60]);
+  expect(frames.map(f => f.index)).toEqual(Array.from({ length: 125 }, (_, i) => i));
+  expect(frames.filter(f => f.keyframe).map(f => f.index)).toEqual([0, 120]);
   let firstDecode: string[] = [];
-  for (const start of [0, 30]) {
+  for (const start of [0, 120]) {
     const demuxer = { h264: 'h264', h265: 'hevc', av1: 'obu' }[codec];
     const checksum = execFileSync(hardwareFfmpeg!, ['-hide_banner', '-v', 'error', '-xerror', '-f', demuxer, '-i', 'pipe:0',
       '-fps_mode', 'passthrough', '-f', 'framemd5', 'pipe:1'], {
@@ -207,8 +226,8 @@ it.skipIf(!hardwareFfmpeg).each(['h264', 'av1', 'h265'] as const)('decodes live 
     }).toString();
     expect(checksum).toMatch(/^#dimensions 0: 1920x1080/m);
     const hashes = checksum.split(/\r?\n/).filter(s => /^\d+,/.test(s)).map(s => s.split(',').at(-1)!.trim());
-    expect(hashes).toHaveLength(65 - start);
-    expect(new Set(hashes).size).toBe(65 - start);
+    expect(hashes).toHaveLength(125 - start);
+    expect(new Set(hashes).size).toBe(125 - start);
     if (start === 0) firstDecode = hashes;
     else expect(hashes).toEqual(firstDecode.slice(start));
   }
