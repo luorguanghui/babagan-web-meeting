@@ -79,6 +79,6 @@ Windows 10/11 的 Chrome 和 Edge 可作为网页收发端，也可以使用原�
 
 ## 客户端与主页
 
-主页提供网页入口、Windows 0.1.8 和 Android 0.1.6 客户端，以及供 Edge 使用的高质量共享组件。Windows 客户端自带采集助手，安装器按需准备 Node.js、FFmpeg 和 WebView2。 [客户端下载](https://meet.babagan.cloud/#downloads)
+主页提供网页入口、Windows 0.1.9 和 Android 0.1.6 客户端，以及供 Edge 使用的高质量共享组件。Windows 客户端自带采集助手，安装器按需准备 Node.js、FFmpeg 和 WebView2。 [客户端下载](https://meet.babagan.cloud/#downloads)
 
-官网 Windows 0.1.7 起使用 `windows-current/stable.json` 的独立签名渠道。已安装官网 0.1.7 的用户在空闲时接收更新，下次启动生效。使用原公钥的旧客户端从官网下载当前 `.exe` 手动完成迁移，之后由客户端验签并下载 `client.zip`。Android 0.1.6 上的远控随网页更新，关闭并重新打开 App 后进入会议。 [发布与软件包说明](docs/runbooks/client-releases.md) · [手机验收步骤](docs/runbooks/android-client-testing.md)
+官网 Windows 0.1.7 起使用 `windows-current/stable.json` 的独立签名渠道。已安装官网 0.1.7 或 0.1.8 的用户在空闲时接收更新，下次启动生效。使用原公钥的旧客户端从官网下载当前 `.exe` 手动完成迁移，之后由客户端验签并下载 `client.zip`。Android 0.1.6 上的远控随网页更新，关闭并重新打开 App 后进入会议。 [发布与软件包说明](docs/runbooks/client-releases.md) · [手机验收步骤](docs/runbooks/android-client-testing.md)
