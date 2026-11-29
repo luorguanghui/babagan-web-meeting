@@ -172,6 +172,11 @@ describe('NVENC access units', () => {
     expect(av1[av1.indexOf('-bufsize') + 1]).toBe('1000000');
     expect(av1[av1.indexOf('-maxrate') + 1]).toBe('10000000');
   });
+  it.each([30, 60] as const)('uses about 67 ms of HEVC rate-control buffer at %i fps and keeps the configured maximum rate', frameRate => {
+    const hevc = buildNvencArguments({ ...settings, frameRate, codec: 'h265' });
+    expect(hevc[hevc.indexOf('-bufsize') + 1]).toBe('666667');
+    expect(hevc[hevc.indexOf('-maxrate') + 1]).toBe('10000000');
+  });
 });
 
 const hardwareFfmpeg = process.env.BABAGAN_NVENC_TEST_FFMPEG;

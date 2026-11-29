@@ -25,7 +25,8 @@ function http(codecString?: string) {
   const cancel = vi.fn();
   const response = new Response(new ReadableStream<Uint8Array>({ start(c) { controller = c; }, cancel }),
     { headers: codecString ? { 'X-Native-Video-Codec': codecString } : undefined });
-  return { response, push: (value: Uint8Array) => controller.enqueue(value), cancel };
+  return { response, push: (value: Uint8Array) => controller.enqueue(value), end: () => controller.close(),
+    fail: () => controller.error(new TypeError('Failed to read loopback response')), cancel };
 }
 function setup(codec: NativeVideoCodec = 'h264', codecString?: string) {
   const first = http(codecString), second = http(codecString), lifetime = new AbortController();
@@ -118,6 +119,23 @@ it('reports a regressing timestamp after initialization and releases the reader'
   h.first.push(packet(epoch - 1, 0, delta));
   await vi.waitFor(() => expect(h.error).toHaveBeenCalledWith(expect.stringContaining('header')));
   await h.encoder.close(); expect(h.output).toHaveBeenCalledOnce(); expect(h.first.cancel).toHaveBeenCalledOnce();
+});
+
+it.each(['end', 'fail'] as const)('reopens the same established HEVC stream once after loopback %s, preserving the media generation', async interruption => {
+  const h = setup('h265', 'hev1.1.6.L123.90');
+  h.first.push(packet(epoch, 1, hevcKey)); await h.start;
+  h.first[interruption]();
+  await vi.waitFor(() => expect(h.open).toHaveBeenCalledTimes(2));
+  h.second.push(packet(epoch + 16667, 1, hevcKey));
+  await vi.waitFor(() => expect(h.output).toHaveBeenCalledTimes(2));
+  expect(h.open.mock.calls.map(([rate, , codec]) => [rate, codec])).toEqual([[4_000_000, 'h265'], [4_000_000, 'h265']]);
+  expect(h.output.mock.calls[1][0]).toMatchObject({ codec: 'hev1.1.6.L123.90', timestampUs: epoch + 16667, revision: 1, keyframe: true });
+  expect(h.encoder.stats.nativeEncoderReconnects).toBe(1);
+  expect(h.error).not.toHaveBeenCalled();
+  h.second[interruption]();
+  await vi.waitFor(() => expect(h.error).toHaveBeenCalledOnce());
+  expect(h.open).toHaveBeenCalledTimes(2);
+  await h.encoder.close();
 });
 
 it('recovers a lost keyframe even on a completely static desktop and keeps its snapshot on the live audio timeline', async () => {

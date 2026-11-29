@@ -119,6 +119,24 @@ it.each([8, 16])('sustains below-budget 60fps traffic with %ims minimum browser 
   const wireBytes = sent.reduce((sum, fragment) => sum + fragment.bytes, 0) * 1.12;
   expect(wireBytes * 8).toBeLessThan(8000000 * (now / 1000) + 2 * 12288 * 1.12 * 8);
 });
+it('keeps paced native output within its budget across repeated 20 ms scheduling stalls', async () => {
+  let now = 0;
+  const sent: Array<{ at: number; bytes: number }> = [];
+  const wireBps = 8_000_000;
+  const sender = new ChannelSender({ bufferedAmount: 0, readyState: 'open', send(data) { sent.push({ at: now, bytes: data.byteLength }); } },
+    7, () => 12288, wireBps, { now: () => now, async sleep(ms) { now += Math.max(20, ms); } });
+  sender.enableKeyframeRecovery();
+  let dropped = 0;
+  for (let id = 0; id < 300; id++) {
+    now = Math.max(now, id * 1000 / 60);
+    if (!(await sender.send({ ...video, keyframe: false, id, data: new Uint8Array(13750) }))) dropped++;
+  }
+  expect(dropped).toBe(0);
+  expect(now).toBeLessThan(5100);
+  expect(sender.sentBytes * 8 * 1.12).toBeLessThanOrEqual(wireBps * now / 1000 + 3 * 12288 * 1.12 * 8);
+  const byWakeup = Map.groupBy(sent, event => event.at);
+  expect(Math.max(...[...byWakeup.values()].map(group => group.reduce((size, event) => size + event.bytes, 0)))).toBeLessThanOrEqual(3 * 12288);
+});
 it('bounds catch-up after a long idle interval instead of releasing an unlimited burst', async () => {
   const link = connection();
   const sender = new ChannelSender(link.channel, 7, () => 12288, 8000000, link.clock);

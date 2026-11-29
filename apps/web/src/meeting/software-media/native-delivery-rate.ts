@@ -22,6 +22,7 @@ export class NativeDeliveryRate {
   private previousLocal?: LocalQueueSample;
   private lastChange = -Infinity;
   private lastProbe = -Infinity;
+  private videoProbe?: { bitrate: number; effectiveAt?: number };
   private lastKeyProbe = -Infinity;
   private probeDelay = 3000;
   private healthyMs = 0;
@@ -54,9 +55,11 @@ export class NativeDeliveryRate {
     if (unrestricted || this.budget.wireBps >= ceiling.wireBps) {
       this.budget = unrestricted ? ceiling : { wireBps: ceiling.wireBps, videoBps: Math.min(ceiling.videoBps, this.budget.videoBps) };
     }
+    if (this.videoProbe && this.videoProbe.bitrate !== this.budget.videoBps) this.videoProbe = undefined;
   }
 
   observe(current: DeliverySample): void {
+    this.recordEffectiveProbe(current);
     const previous = this.previous;
     if (current.pressure !== 'random-loss') this.repairEligibleAt = -Infinity;
     if (!previous || current.at - previous.at > 3000 || current.sentBytes < previous.sentBytes
@@ -119,6 +122,7 @@ export class NativeDeliveryRate {
   }
 
   observeLocal(current: LocalQueueSample): void {
+    this.recordEffectiveProbe(current);
     const previous = this.previousLocal;
     this.previousLocal = current;
     if (!previous || current.sentBytes < previous.sentBytes) return;
@@ -164,12 +168,15 @@ export class NativeDeliveryRate {
     let videoBps = keyLimited ? Math.min(budget.videoBps, Math.ceil(this.budget.videoBps * factor)) : budget.videoBps;
     if (budget.wireBps === this.ceiling.wireBps && Number.isFinite(peakEncodedBps)) {
       // A recovered decoder cadence alone does not show that more encoded bytes will fit.
-      const maxGrowth = this.budget.videoBps >= this.ceiling.videoBps * 0.75 ? 1.15 : factor;
-      const growth = Math.min(maxGrowth, this.ceiling.videoBps * 0.95 / peakEncodedBps);
+      const measuredHeadroom = this.ceiling.videoBps * 0.95 / peakEncodedBps;
+      const allowsFullStartup = this.probingStartup && this.budget.videoBps * measuredHeadroom >= this.ceiling.videoBps;
+      const maxGrowth = this.budget.videoBps >= this.ceiling.videoBps * 0.75 && !allowsFullStartup ? 1.15 : factor;
+      const growth = Math.min(maxGrowth, measuredHeadroom);
       const safeVideoBps = growth >= 1.08 ? Math.floor(this.budget.videoBps * growth) : this.budget.videoBps;
       videoBps = Math.min(videoBps, safeVideoBps);
     }
     if (videoBps === this.budget.videoBps && budget.wireBps === this.budget.wireBps) return;
+    if (videoBps > this.budget.videoBps) this.videoProbe = { bitrate: videoBps };
     this.budget = { wireBps: budget.wireBps, videoBps };
     if (this.budget.videoBps >= this.ceiling.videoBps) this.probingStartup = false;
     this.lastChange = this.lastProbe = at;
@@ -217,9 +224,16 @@ export class NativeDeliveryRate {
 
   private correction(at: number): void {
     if (!this.inRecovery) this.recoveryUntil = at + 3000;
-    if (at - this.lastProbe < 2500) this.probeDelay = Math.min(30_000, this.probeDelay * 2);
+    // FFmpeg can continue emitting the old rate while a replacement starts.
+    const probeAt = Math.max(this.lastProbe, this.videoProbe?.effectiveAt ?? -Infinity);
+    if (at - probeAt < 2500) this.probeDelay = Math.min(30_000, this.probeDelay * 2);
+    this.videoProbe = undefined;
     this.probingStartup = false; this.resetHealthyInterval();
     this.lastChange = at; this.inRecovery = true;
+  }
+
+  private recordEffectiveProbe({ at, effectiveVideoBps }: Pick<DeliverySample, 'at' | 'effectiveVideoBps'>): void {
+    if (this.videoProbe && effectiveVideoBps === this.videoProbe.bitrate) this.videoProbe.effectiveAt ??= at;
   }
 
   private resetHealthyInterval(): void {

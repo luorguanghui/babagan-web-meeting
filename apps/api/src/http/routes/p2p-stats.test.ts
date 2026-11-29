@@ -210,7 +210,8 @@ describe('screen-share quality uploads', () => {
         pressure: 'random-loss', correlation: -0.4
       }
     };
-    const samples = [{ at: 1000, mode: 'turn', playback, links: [{ link: 1, transport: 'turn', project }] }];
+    const samples = [{ at: 1000, mode: 'turn', playback,
+      links: [{ link: 1, transport: 'turn', project, nativeFailure: 'loopback-interrupted' }] }];
     const post = (nextSamples: unknown) => fixture.app.inject({
       method: 'POST', url, headers, payload: { ...payload, samples: nextSamples }
     });
@@ -219,6 +220,7 @@ describe('screen-share quality uploads', () => {
     expect(accepted.statusCode, accepted.body).toBe(204);
     expect(log.mock.calls.some(([row]) => typeof row === 'object' && row !== null && 'samples' in row
       && JSON.stringify(row.samples) === JSON.stringify(samples))).toBe(true);
+    expect((await post([{ ...samples[0], links: [{ ...samples[0].links[0], nativeFailure: 'raw-error-message' }] }])).statusCode).toBe(400);
     for (const invalidCadence of [{ ...gap, maxGapMs: -1 }, { ...gap, gapsOver50Ms: 0.5 }, { ...gap, presentationTime: 15 }]) {
       expect((await post([{ ...samples[0], playback: { ...playback, cadence: invalidCadence } }])).statusCode).toBe(400);
     }

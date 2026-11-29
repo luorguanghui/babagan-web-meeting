@@ -7,6 +7,7 @@ interface PendingRepair {
   frame: CachedKeyframe; fragments: ArrayBuffer[]; allowed: () => boolean; finish: (sent: boolean) => void;
 }
 const wireOverhead = 1.12;
+const nativeTimerCreditMs = 20;
 export function minimumMediaWireBps(bytes: number, deadlineMs = MEDIA_DEADLINE_MS): number {
   return bytes * wireOverhead * 8000 / deadlineMs;
 }
@@ -137,10 +138,10 @@ export class ChannelSender {
       this.sentBytes += fragment.byteLength;
       if (keyframe) keyframe.submitted++;
       if (repairAllowed) this.resentFragments++;
-      // Keep the pacing deadline when a timer wakes late, rather than charging
-      // its scheduling delay to every fragment. Bound catch-up to one message
-      // so an idle/stalled channel cannot accumulate an unlimited burst.
-      const creditMs = Math.min(12 * 1024, this.maxMessageSize() || 12 * 1024) * wireOverhead * 8000 / this.wireBps;
+      // Retain one native timer tick of pacing credit across a late wakeup.
+      // The credit scales with the link budget and cannot grow during longer stalls.
+      const oneMessageMs = Math.min(12 * 1024, this.maxMessageSize() || 12 * 1024) * wireOverhead * 8000 / this.wireBps;
+      const creditMs = this.keyframeRecovery ? Math.max(nativeTimerCreditMs, oneMessageMs) : oneMessageMs;
       this.nextSendAt = Math.max(this.nextSendAt, this.clock.now() - creditMs) + fragment.byteLength * wireOverhead * 8000 / this.wireBps;
     }
     return true;

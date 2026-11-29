@@ -101,7 +101,7 @@ function measuredDeliveryHarness(startup = false) {
   const sample: DeliverySample = { at: 0, encodedFrames: 0, encodedBytes: 0, decodedFrames: 0,
     sentBytes: 0, receivedBytes: 0, droppedFrames: 0, bufferedBytes: 0, effectiveVideoBps: rate.budget.videoBps };
   rate.observe({ ...sample });
-  const advance = (encodedBps: number, submittedBps: number, decoded: number, drops = 0) => {
+  const advance = (encodedBps: number, submittedBps: number, decoded: number, drops = 0, effectiveVideoBps = rate.budget.videoBps) => {
     sample.at += 1000;
     sample.encodedFrames += 60;
     sample.encodedBytes! += encodedBps / 8;
@@ -109,7 +109,7 @@ function measuredDeliveryHarness(startup = false) {
     sample.sentBytes += submittedBps / 8;
     sample.receivedBytes += submittedBps / 8;
     sample.droppedFrames += drops;
-    sample.effectiveVideoBps = rate.budget.videoBps;
+    sample.effectiveVideoBps = effectiveVideoBps;
     rate.observe({ ...sample });
   };
   return { rate, advance };
@@ -142,6 +142,29 @@ it('can grow the encoder again in modest steps when its actual output leaves pac
   expect(rate.budget.wireBps).toBe(10_000_000);
   expect(rate.budget.videoBps).toBeGreaterThan(7_600_000);
   expect(rate.budget.videoBps).toBeLessThan(8_300_000);
+});
+
+it('backs off when a delayed encoder upgrade overshoots after becoming effective', () => {
+  const { rate, advance } = replayCeilingPressure();
+  const previousTarget = rate.budget.videoBps;
+  for (let second = 0; second < 4; second++) advance(7_000_000, 7_000_000, 60);
+  const attemptedTarget = rate.budget.videoBps;
+  expect(attemptedTarget).toBeGreaterThan(previousTarget);
+  for (let second = 0; second < 2; second++) advance(7_000_000, 7_000_000, 60, 0, previousTarget);
+  for (let second = 0; second < 3; second++) advance(9_550_000, 8_880_000, 54);
+  const reduced = rate.budget;
+  expect(reduced.videoBps).toBeLessThan(attemptedTarget);
+  for (let second = 0; second < 4; second++) advance(7_000_000, 7_000_000, 60);
+  expect(rate.budget).toBe(reduced);
+  for (let second = 0; second < 3; second++) advance(7_000_000, 7_000_000, 60);
+  expect(rate.budget.videoBps).toBeGreaterThan(reduced.videoBps);
+});
+
+it('reaches the selected ceiling with one startup encoder handoff when measured output fits', () => {
+  const { rate, advance } = measuredDeliveryHarness(true);
+  advance(6_400_000, 6_415_000, 59);
+  advance(6_500_000, 6_515_000, 59);
+  expect(rate.budget).toEqual(softwareBudget(10_000_000, 1));
 });
 it('avoids a last encoder-only startup step when actual output already uses the full pacing allocation', () => {
   const { rate, advance } = measuredDeliveryHarness(true);

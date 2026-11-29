@@ -6,6 +6,7 @@ export interface ProjectStats {
   nativeRateRecoveryUntil?: number;
   /** Bitrate of the current helper stream, confirmed by its first accepted encoded keyframe. */
   nativeEffectiveVideoBps?: number;
+  nativeEncoderReconnects?: number;
   viewerDecodedFps?: number; viewerReceivedBps?: number;
   implementation?: NvencImplementation;
   nativeCadence?: ScreenShareNativeCadence;

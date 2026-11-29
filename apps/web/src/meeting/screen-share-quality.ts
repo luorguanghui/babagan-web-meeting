@@ -34,6 +34,7 @@ export interface ScreenQualitySource {
   requestedEngine?: ScreenShareQualityLink['requestedEngine'];
   requestedCodec?: ScreenShareQualityLink['requestedCodec'];
   nativeFallback?: ScreenShareQualityLink['nativeFallback'];
+  nativeFailure?: ScreenShareQualityLink['nativeFailure'];
   previousNativeCodec?: ScreenShareQualityLink['previousNativeCodec'];
   rejectedNativeCodecs?: ScreenShareQualityLink['rejectedNativeCodecs'];
   userCapBps?: number;
@@ -150,7 +151,7 @@ export class ScreenShareQualityRecorder {
 
   private async uploadReport(report: ScreenShareQualityReport): Promise<void> {
     if (!report.samples.some(sample => sample.playback?.cadence
-      || sample.links.some(link => link.project || link.viewerLinkKey || link.nativeFallback || link.requestedEngine || link.requestedCodec))) {
+      || sample.links.some(link => link.project || link.viewerLinkKey || link.nativeFallback || link.nativeFailure || link.requestedEngine || link.requestedCodec))) {
       return this.upload(report);
     }
     if (!this.legacyQualitySchema) {
@@ -188,7 +189,8 @@ export class ScreenShareQualityRecorder {
     const { transport, turnProvider, encoding, project } = source;
     const sending = this.role === 'sender';
     return { link: entry.link, transport, turnProvider, encoding, viewerLinkKey: source.viewerLinkKey,
-      nativeFallback: source.nativeFallback, previousNativeCodec: source.previousNativeCodec, rejectedNativeCodecs: source.rejectedNativeCodecs,
+      nativeFallback: source.nativeFallback, nativeFailure: source.nativeFailure,
+      previousNativeCodec: source.previousNativeCodec, rejectedNativeCodecs: source.rejectedNativeCodecs,
       requestedEngine: source.requestedEngine, requestedCodec: source.requestedCodec,
       ice: source.ice && readScreenIceQuality(source.ice, source.report, transport),
       rtc: readRtcQuality(this.role, snapshot, previous),
@@ -196,6 +198,7 @@ export class ScreenShareQualityRecorder {
         codec: project.codec, width: project.width, height: project.height, implementation: project.implementation,
         nativeCadence: project.implementation ? project.nativeCadence : undefined,
         keyframeRepair: project.implementation ? project.keyframeRepair : undefined,
+        nativeEncoderReconnects: sending ? project.nativeEncoderReconnects : undefined,
         encodedFrames: finite(project.encodedFrames), encodedBytes: finite(project.encodedBytes), encodedBps: finite(project.encodedBps),
         channelFrames: sending ? finite(project.sentFrames) : undefined, channelFps: sending ? finite(project.sentFps) : undefined,
         keyframeRequests: finite(project.keyframeRequests), mediaBufferedBytes: sending ? finite(project.mediaBufferedBytes) : undefined,

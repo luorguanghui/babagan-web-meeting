@@ -30,7 +30,8 @@ export function buildNvencArguments({ width, height, frameRate, bitrate, codec =
     || !['h264', 'h265', 'av1'].includes(codec)) throw new Error('Invalid NVENC settings');
   const encoder = { h264: 'h264_nvenc', h265: 'hevc_nvenc', av1: 'av1_nvenc' }[codec];
   const profile = codec === 'av1' ? [] : ['-profile:v', codec === 'h265' ? 'main' : 'baseline'];
-  const vbvSeconds = codec === 'av1' ? 0.1 : 2 / frameRate;
+  // HEVC and AV1 need room in the rate-control buffer for sharp intra frames.
+  const vbvSeconds = { h264: 2 / frameRate, h265: 1 / 15, av1: 0.1 }[codec];
   return [
     '-hide_banner', '-nostdin', '-nostats', '-loglevel', 'error', '-probesize', '32', '-fpsprobesize', '0',
     '-f', 'rawvideo', '-pixel_format', 'yuv420p', '-video_size', width + 'x' + height, '-framerate', String(frameRate),

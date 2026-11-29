@@ -8,6 +8,10 @@ const maxFrameBytes = 2 * 1024 * 1024; // Project media fragmenter limit.
 const restartStream = Symbol('restart NVENC stream');
 const probeTimeout = Symbol('NVENC upgrade timed out');
 const encoderBusy = Symbol('NVENC encoder capacity');
+const reconnectCooldownMs = 15_000;
+class NvencStreamInterrupted extends Error {
+  constructor() { super('Native NVENC loopback stream interrupted'); }
+}
 
 function checkBitrate(bitrate: number): number {
   if (!Number.isSafeInteger(bitrate) || bitrate < 100_000 || bitrate > 40_000_000) throw new Error('Invalid NVENC bitrate');
@@ -73,8 +77,8 @@ class PacketReader {
     let offset = 0;
     while (offset < length) {
       if (!this.remaining.length) {
-        const chunk = await this.reader.read();
-        if (chunk.done) throw new Error('Native NVENC stream ended');
+        const chunk = await this.reader.read().catch(() => { throw new NvencStreamInterrupted(); });
+        if (chunk.done) throw new NvencStreamInterrupted();
         this.remaining = chunk.value;
         continue;
       }
@@ -122,6 +126,7 @@ export class NativeNvencEncoder {
   private readonly runs = new Map<EncodingStream, Promise<void>>();
   private readonly encodedCadence = new FrameCadence();
   private retryCount = 0;
+  private lastReconnectAt = -Infinity;
   private retryTimer?: ReturnType<typeof setTimeout>;
   private keyTimer?: ReturnType<typeof setTimeout>;
   private readonly revoked = () => { void this.close(); };
@@ -163,10 +168,11 @@ export class NativeNvencEncoder {
   }
 
   private launch(source: NativeNvencSource, upgrading: boolean): void {
+    const reconnecting = !upgrading && performance.now() - this.lastReconnectAt < 2000;
     const stream: EncodingStream = { controller: new AbortController(), bitrate: this.bitrate, hasKey: false };
     if (upgrading) this.probe = stream;
     else this.active = stream;
-    const work = this.receive(source, stream, upgrading).catch(error => {
+    const work = this.receive(source, stream, upgrading, reconnecting).catch(error => {
       const reason = stream.controller.signal.reason ?? error;
       if (this.closed || reason === restartStream) return;
       if (this.probe === stream) {
@@ -180,6 +186,15 @@ export class NativeNvencEncoder {
           this.active?.controller.abort(restartStream);
         }
       } else if (this.active === stream) {
+        const now = performance.now();
+        if (stream.hasKey && reason instanceof NvencStreamInterrupted && now - this.lastReconnectAt >= reconnectCooldownMs) {
+          this.lastReconnectAt = now;
+          this.stats.nativeEncoderReconnects = (this.stats.nativeEncoderReconnects ?? 0) + 1;
+          this.waitingKey = true;
+          this.clearKeyTimer();
+          this.probe?.controller.abort(restartStream);
+          return;
+        }
         const initial = this.ready;
         this.ready = undefined;
         this.shutdown();
@@ -195,10 +210,10 @@ export class NativeNvencEncoder {
     this.runs.set(stream, work);
   }
 
-  private async receive(source: NativeNvencSource, stream: EncodingStream, upgrading: boolean): Promise<void> {
+  private async receive(source: NativeNvencSource, stream: EncodingStream, upgrading: boolean, reconnecting: boolean): Promise<void> {
     const { controller, bitrate } = stream, { signal } = controller;
     const timeout = setTimeout(() => controller.abort(upgrading ? probeTimeout : new Error('Native NVENC initialization timed out')),
-      upgrading ? 2000 : 15_000);
+      upgrading || reconnecting ? 2000 : 15_000);
     let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
     const cancel = () => { void reader?.cancel().catch(() => undefined); };
     signal.addEventListener('abort', cancel, { once: true });
