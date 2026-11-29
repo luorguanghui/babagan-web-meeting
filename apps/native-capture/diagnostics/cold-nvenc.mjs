@@ -18,6 +18,7 @@ const arg = (name, fallback) => process.argv.find(a => a.startsWith('--' + name 
 const revision = arg('revision', 'workspace'), routes = arg('routes', 'direct,turn,cold').split(','), codecs = arg('codecs', 'av1,h265').split(',');
 const repeats = Number(arg('repeats', '2')), seconds = Number(arg('seconds', '12')), viewers = Number(arg('viewers', '2'));
 const chart = process.env.BABAGAN_TEST_PAN_SOURCE ? resolve(process.env.BABAGAN_TEST_PAN_SOURCE) : undefined;
+const quality = process.argv.includes('--quality');
 const profiles = { direct: null, turn: null,
   hostcold: { coldMs: 4200, coldMbps: 3.6, steadyMbps: 30, rttMs: 6, queueMs: 35, icePriority: true },
   hoststall: { coldMs: 2500, coldMbps: 30, steadyMbps: 0.35, rttMs: 6, queueMs: 35, icePriority: true },
@@ -25,7 +26,7 @@ const profiles = { direct: null, turn: null,
   lowrtt: { coldMs: 4200, coldMbps: 3.6, steadyMbps: 30, rttMs: 6, queueMs: 35, icePriority: true },
   weak: { coldMs: 60000, coldMbps: 3.6, steadyMbps: 3.6, rttMs: 12, queueMs: 35 },
   wan: { coldMs: 4200, coldMbps: 4, steadyMbps: 14, rttMs: 80, queueMs: 45 } };
-if (!process.env.BABAGAN_TEST_FFMPEG || !routes.every(r => Object.hasOwn(profiles, r)) || !codecs.every(c => ['av1', 'h265'].includes(c))
+if (!process.env.BABAGAN_TEST_FFMPEG || (quality && !chart) || !routes.every(r => Object.hasOwn(profiles, r)) || !codecs.every(c => ['av1', 'h265', 'rtp-av1'].includes(c))
   || !Number.isInteger(repeats) || repeats < 1 || repeats > 20 || ![1, 2].includes(viewers) || !Number.isInteger(seconds) || seconds < 5 || seconds > 60)
   throw new Error('Invalid cold-run arguments');
 const temp = await mkdtemp(join(resolve(tmpdir()), 'babagan-cold-')), out = resolve(root, 'output/native-validation/cold-' + Date.now());
@@ -73,7 +74,7 @@ try {
     }
   }
   await writeFile(join(out, 'manifest.json'), JSON.stringify({ revision, head: execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim(),
-    routes, codecs, seconds, repeats, viewers, profiles, codeHashes,
+    routes, codecs, seconds, repeats, viewers, profiles, codeHashes, quality,
     stimulus: chart ? { type: 'pan-chart', sha256: createHash('sha256').update(await readFile(chart)).digest('hex') } : { type: 'testsrc2' }
   }, null, 2));
   site = await preview({ ...config, preview: { host: '127.0.0.1', port: 0, headers: {
@@ -118,7 +119,7 @@ try {
             await Promise.all(contexts.map(ctx => ctx.addInitScript(value => { globalThis.testTurn = value; }, server)));
           }
           helper = worker('./nvenc-p2p-helper.mjs', [origin, 'auto', compiled],
-            { BABAGAN_COLD_TRACE: '1', ...(chart ? { BABAGAN_TEST_PAN_SOURCE: chart } : {}) });
+            { BABAGAN_COLD_TRACE: '1', BABAGAN_TEST_QUALITY_PANEL: quality ? '1' : '0', ...(chart ? { BABAGAN_TEST_PAN_SOURCE: chart } : {}) });
           [tx, ...rx] = await Promise.all(contexts.map(ctx => ctx.newPage()));
           const peers = new Map([['sender', tx], ...ids.map((id, i) => [id, rx[i]])]);
           await Promise.all([tx, ...rx].map(async (page, i) => {
@@ -133,15 +134,22 @@ try {
           const grant = await request(helper, session);
           await tx.evaluate(args => globalThis.prepare(args), grant);
           await sleep(500); // Existing high-motion share; no viewer, transport or encoder has been warmed.
+          if (quality) {
+            const reference = await request(helper, 'quality-reference');
+            if (!reference) throw new Error('Missing reference text from the raw capture');
+            await Promise.all(rx.map(p => p.evaluate(ref => globalThis.setQualityReference(ref), reference)));
+          }
           joinMs = Date.now();
-          const start = tx.evaluate(args => globalThis.start(args), { bitrate: 10000000, viewerIds: ids, engine: codec === 'h265' ? 'native-hevc-first' : 'native-auto' })
+          const engines = { av1: 'native-auto', h265: 'native-hevc-first', 'rtp-av1': 'browser' };
+          const start = tx.evaluate(args => globalThis.start(args), { bitrate: 10000000, viewerIds: ids,
+            engine: engines[codec] })
             .catch(error => errors.push([Date.now(), 'start', error.message]));
           const end = joinMs + seconds * 1000;
           while (Date.now() < end) {
             const [sender, ...receivers] = await Promise.all([tx, ...rx].map(p => p.evaluate(async () => {
-              const { time, state, project, allProject, transport, offers, errors, presentedFrames, physicalDecoderSupport, capture, videoWidth, videoHeight } = await globalThis.snapshot();
+              const { time, state, project, allProject, transport, offers, errors, presentedFrames, physicalDecoderSupport, capture, videoWidth, videoHeight, drawAges } = await globalThis.snapshot();
               return { time, state, project, allProject, transport, offers, errors, presentedFrames, physicalDecoderSupport,
-                capture, videoWidth, videoHeight, visibility: globalThis.document.visibilityState };
+                capture, videoWidth, videoHeight, drawAges, visibility: globalThis.document.visibilityState };
             })));
             samples.push({ sender, receivers });
             await sleep(Math.max(0, Math.min(450, end - Date.now())));
@@ -152,6 +160,8 @@ try {
             relayStats = await request(relay, 'stats');
           [senderEvents, ...viewerEvents] = await Promise.all([tx, ...rx].map(p => p.evaluate(() => globalThis.coldEvents())));
           gpuEnd = await gpuStatus();
+          if (codec === 'rtp-av1' && samples.at(-1)?.receivers.some(r => r.transport.videoCodec !== 'video/AV1'))
+            throw new Error('Browser run did not negotiate AV1 RTP');
           if (hostShim) {
             relayStats = hostShim.stats;
             const last = samples.at(-1);
@@ -168,8 +178,9 @@ try {
           const events = spans(viewerEvents[i] ?? []), presentations = events.filter(e => e[1] === 'presented');
           const times = presentations.map(e => e[0]);
           const between = times.slice(1).map((t, j) => t - times[j]), off = senderEvents.filter(e => e[1] === 'offer' && e[4] === identity);
-          const firstFallback = off.find(e => e[2] === 'rtp'), last = samples.at(-1)?.receivers[i];
-          const nativeEnd = Math.min(end, firstFallback?.[0] ?? end);
+          const initialRtp = codec === 'rtp-av1';
+          const firstFallback = initialRtp ? undefined : off.find(e => e[2] === 'rtp'), last = samples.at(-1)?.receivers[i];
+          const nativeEnd = initialRtp ? joinMs : Math.min(end, firstFallback?.[0] ?? end);
           const native = presentations.filter(e => e[4] === 'native' && e[0] < nativeEnd).map(e => e[0]);
           const firstRtp = presentations.find(e => e[4] === 'rtp')?.[0];
           const nativeGaps = native.slice(1).map((t, j) => t - native[j]);
@@ -196,18 +207,23 @@ try {
             if (bin >= 0 && bin < seconds) buckets[bin] += delta;
           }
           const payloadBps = (start, stop) =>
-            nativePayload.filter(e => e[0] >= start).reduce((total, e) => total + e[4], 0) * 8000 / (stop - start);
+            stop > start ? nativePayload.filter(e => e[0] >= start).reduce((total, e) => total + e[4], 0) * 8000 / (stop - start) : 0;
+          const qualityEvents = events.filter(e => e[1] === 'quality');
+          const drawAges = samples.flatMap(sample => sample.receivers[i]?.drawAges ?? []).filter(Number.isFinite).sort((a, b) => a - b);
+          const drawAgeP95 = drawAges.length ? Math.round(drawAges[Math.ceil(drawAges.length * 0.95) - 1]) : undefined;
           return { identity, route: last?.transport.candidate, state: last?.state, codec: events.filter(e => e[1] === 'channel' && String(e[3]).endsWith('_nvenc')).map(e => e[3])[0],
-            nativePresented, nativeFps: nativePresented * 1000 / (nativeEnd - joinMs), nativeWindowMs: nativeEnd - joinMs, nativeFreezeMs,
+            nativePresented, nativeFps: initialRtp ? null : nativePresented * 1000 / (nativeEnd - joinMs), nativeWindowMs: nativeEnd - joinMs, nativeFreezeMs,
             nativeReceivedBps: payloadBps(joinMs, nativeEnd), tailNativeFps: nativeEnd === end ? tailNativePresented / 5 : null,
             tailNativeReceivedBps: nativeEnd === end ? payloadBps(tailAt, end) : null,
             confirmedInteriorNativeGapMs: Math.round(confirmedNativeGap),
             firstNativeMs: native.length ? Math.round(native[0] - joinMs) : null, nativeDecoded: events.filter(e => e[1] === 'decoded' && e[0] < nativeEnd).length,
+            drawAgeP95,
             configuredCodecs: [...new Set(events.filter(e => e[1] === 'decoderConfig').map(e => e[2].codec))],
             afterRtpOfferPresented: totalPresented - nativePresented, skippedCallbacks,
             firstRtpMs: firstRtp === undefined ? null : Math.round(firstRtp - joinMs),
             rtpPresented, rtpFps: firstRtp === undefined ? null : rtpPresented * 1000 / (end - firstRtp),
             rtpCodec: last?.transport.videoCodec,
+            ...(quality ? { quality: qualityEvents.map(e => [Math.round(e[0] - joinMs), e[2], e[3], e[4]]) } : {}),
             finalMode: last?.project?.implementation ?? (last?.transport?.videoRtp ? 'rtp' : 'none'),
             firstMs: times.length ? Math.round(times[0] - joinMs) : null, presented: totalPresented, fpsBuckets: buckets,
             longestPostFirstGapMs: times.length ? Math.round(Math.max(end - times.at(-1), 0, ...between)) : null,

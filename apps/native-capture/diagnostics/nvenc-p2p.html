@@ -7,6 +7,7 @@ import { P2pViewerController } from '/apps/web/src/meeting/p2p-viewer-controller
 import { FrameAssembler, MEDIA_LABEL, parseFragment } from '/apps/web/src/meeting/software-media/protocol.ts';
 import { observeTransitionVideo } from './transition-observer.mjs';
 import { coldTrace } from './cold-trace.mjs';
+import { qualityPanel } from './quality-panel.mjs';
 import { PlaybackClock } from '/apps/web/src/meeting/software-media/playback-clock.ts';
 
 const { role, session, sound, denyAv1, transition } = Object.fromEntries(new URLSearchParams(location.search));
@@ -42,6 +43,30 @@ function count(field, increment = 1) {
   seconds[second][field] += increment;
 }
 let share, viewer, pc, track, presentedFrames = 0, presentationPath;
+let sampleQuality;
+window.setQualityReference = encoded => {
+  const { x, y, w, h } = qualityPanel;
+  const reference = Float32Array.from(atob(encoded), value => (value.charCodeAt(0) - 16) * 255 / 219);
+  if (reference.length !== w * h) throw new Error('Unexpected quality reference dimensions');
+  const canvas = document.createElement('canvas');
+  canvas.width = w; canvas.height = h;
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  let nextSample = 0;
+  sampleQuality = (now, count) => {
+    if (now < nextSample || video.videoWidth !== 1920 || video.videoHeight !== 1080) return;
+    nextSample = now + 160;
+    ctx.drawImage(video, x, y, w, h, 0, 0, w, h);
+    const rgba = ctx.getImageData(0, 0, w, h).data;
+    let squared = 0;
+    for (let i = 0; i < reference.length; i++) {
+      const j = i * 4;
+      const luma = rgba[j] * 0.2126 + rgba[j + 1] * 0.7152 + rgba[j + 2] * 0.0722;
+      squared += (luma - reference[i]) ** 2;
+    }
+    const psnr = 10 * Math.log10(255 ** 2 * reference.length / Math.max(squared, 1));
+    cold?.mark('quality', Math.round(psnr * 100) / 100, presentationPath, count);
+  };
+};
 const report = reason => errors.push(String(reason));
 const send = type => (to, value, generation) => bus.postMessage({ type, value, generation, from: identity, to });
 const peer = (iceServers, iceTransportPolicy) => {
@@ -155,6 +180,7 @@ if (role === 'viewer') {
   });
   const presented = (_time, metadata) => {
     motion?.presented(_time); cold?.mark('presented', metadata.presentedFrames, metadata.mediaTime, presentationPath);
+    sampleQuality?.(_time, metadata.presentedFrames);
     count('presented', metadata.presentedFrames - presentedFrames);
     presentedFrames = metadata.presentedFrames; video.requestVideoFrameCallback(presented);
   };

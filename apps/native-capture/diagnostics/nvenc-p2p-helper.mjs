@@ -1,12 +1,26 @@
 import { spawn } from 'node:child_process';
+import { Buffer } from 'node:buffer';
 import console from 'node:console';
 import process from 'node:process';
 import { pathToFileURL, URL } from 'node:url';
 import { panArguments } from './synthetic-pan.mjs';
+import { qualityPanelFilter, samplePanel } from './quality-panel.mjs';
 const base = process.argv[4] ? pathToFileURL(process.argv[4] + '/').href : new URL('../dist/', import.meta.url).href;
 const { createNativeCaptureServer } = await import(new URL('server.js', base).href);
 const { probeNvenc } = await import(new URL('nvenc-http.js', base).href);
 const { createNvencEncoder } = await import(new URL('nvenc.js', base).href);
+const quality = process.env.BABAGAN_TEST_QUALITY_PANEL === '1';
+let reference;
+if (quality) {
+  const { FrameSender } = await import(new URL('frame-sender.js', base).href);
+  const sendFrame = FrameSender.prototype.send;
+  FrameSender.prototype.send = function (frame) {
+    if (!reference && frame.frame.length === 1920 * 1080 * 3 / 2) {
+      reference = Buffer.from(samplePanel(frame.frame, 1920)).toString('base64');
+    }
+    return sendFrame.call(this, frame);
+  };
+}
 const encoded = [];
 let encoderNumber = 0;
 
@@ -39,7 +53,7 @@ const helper = await createNativeCaptureServer({
       throw new Error('Unexpected capture pipeline; synthetic source substitution failed');
     }
     const chart = process.env.BABAGAN_TEST_PAN_SOURCE;
-    const actual = chart ? panArguments(args, chart) : [...args];
+    const actual = chart ? panArguments(args, chart, true, quality ? qualityPanelFilter : '') : [...args];
     if (!chart) {
       // Pace 120 Hz test input before the production 60 Hz selector and stamp actual acquisition time.
       actual[input + 1] = 'testsrc2=size=1920x1080:rate=120,scroll=h=0.0015';
@@ -50,6 +64,7 @@ const helper = await createNativeCaptureServer({
   }
 });
 process.on('message', message => {
+  if (message === 'quality-reference') { process.send(reference ?? null); return; }
   if (message === 'encoded') { process.send(encoded); return; }
   if (message === 'timings') {
     process.send(Object.fromEntries(Object.entries(ages).map(([key, values]) => {

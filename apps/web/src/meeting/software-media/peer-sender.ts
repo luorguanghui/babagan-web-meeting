@@ -27,7 +27,6 @@ export class ProjectPeerSender {
   private currentStaticKey?: { id: number; packet: VideoPacket };
   private sentFrames = 0;
   private readonly deliveryRate?: NativeDeliveryRate;
-  private viewerCount = 1;
   private receiverSupportsFeedback = false;
   private lastKeyRequest = -Infinity;
   private keyframeRequests = 0;
@@ -73,7 +72,7 @@ export class ProjectPeerSender {
           this.receiverSupportsFeedback = true;
           this.deliveryRate.observe({ at: performance.now(), encodedFrames: this.encoder.stats.encodedFrames, decodedFrames: message.decodedFrames,
             sentBytes: this.pacer?.sentBytes ?? 0, receivedBytes: message.receivedBytes, droppedFrames: this.encoder.stats.droppedFrames,
-            effectiveVideoBps: this.encoder.effectiveBitrate, bufferedBytes: this.media.bufferedAmount });
+            effectiveVideoBps: this.encoder.effectiveBitrate, bufferedBytes: this.media.bufferedAmount, encodedBytes: this.encoder.stats.encodedBytes });
           this.applyBudget(this.deliveryRate.budget);
         } else if (message.type === 'keyframe' && message.generation === this.generation && this.ready) this.requestKey();
         else if (message.type === 'error') deps.onError(message.message);
@@ -102,7 +101,7 @@ export class ProjectPeerSender {
     if (!track) throw new Error('No shared video track');
     if (this.closed) return;
     if (this.receiverSupportsFeedback && this.deliveryRate) {
-      this.deliveryRate.startProbe(this.viewerCount);
+      this.deliveryRate.startProbe();
       this.applyBudget(this.deliveryRate.budget);
     }
     await this.encoder.start(track);
@@ -197,8 +196,6 @@ export class ProjectPeerSender {
   setBudget(selected: number, viewers: number): void {
     const ceiling = softwareBudget(selected, viewers);
     this.deliveryRate?.setCeiling(ceiling);
-    if (viewers > this.viewerCount) this.deliveryRate?.shareUnconfirmedProbe(viewers);
-    this.viewerCount = viewers;
     this.applyBudget(this.deliveryRate?.budget ?? ceiling);
   }
   private applyBudget(budget: ReturnType<typeof softwareBudget>): void {

@@ -24,6 +24,15 @@ foreach ($viewerCount in 1,2) {
 node apps/native-capture/diagnostics/cold-nvenc.mjs --routes=hoststall --codecs=av1 --repeats=1 --seconds=16 --viewers=1
 ```
 
+To compare text detail, append `--quality` with the pan fixture set. A fixed grayscale text patch overlays the moving chart. The raw capture supplies the reference, and the viewer samples luma PSNR in the same pixels of the actual 1920×1080 video element. Each entry in `quality` contains time after join in milliseconds, PSNR in dB, transport path, and the video element's presented-frame counter. The first sample includes the first presented picture when it has full resolution. Samples repeat about every 160 ms. Higher PSNR means the text patch is closer to the source. No pixel data is put in the trace.
+
+```powershell
+node apps/native-capture/diagnostics/cold-nvenc.mjs --revision=5add902 --routes=direct --codecs=av1,rtp-av1 --repeats=2 --seconds=25 --viewers=1 --quality
+node apps/native-capture/diagnostics/cold-nvenc.mjs --routes=direct --codecs=av1 --repeats=2 --seconds=25 --viewers=1 --quality
+```
+
+`rtp-av1` uses the browser encoder from the first offer, on the same native capture track as the NVENC trial. The diagnostic records an error when the negotiated RTP codec differs from AV1. A native trial that changes to RTP keeps the two paths separate. `drawAgeP95` measures native capture to the renderer's draw call, in milliseconds. `firstNativeMs` separately measures the first observed presentation from viewer join.
+
 For a release comparison run `--routes=cold,direct,turn,hostcold,lowrtt,weak --repeats=2 --seconds=12 --final-matrix`. This repeats the primary routes, runs each supplementary constrained route once for both codecs, then watches one dual-viewer AV1 join for 30 seconds after the cold bottleneck clears. All trials use the same compiled code. The output manifest records hashes of the compiled helper and browser JavaScript.
 
 | Route | Local media treatment |

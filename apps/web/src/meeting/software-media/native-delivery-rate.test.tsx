@@ -58,12 +58,12 @@ it('keeps wire headroom when the first IDR cannot fit, and can restore encoder q
 });
 it('keeps the encoder target and gives the pacer room when submitted bytes arrive but local pacing drops video', () => {
   const { rate } = harness();
-  rate.startProbe(2);
+  rate.startProbe();
   // 0.1.14 HEVC sample: 59 encoded, 31 submitted, about 1.3 Mbps submitted and received.
   rate.observe({ at: 1000, encodedFrames: 59, decodedFrames: 31, sentBytes: 165_250,
     receivedBytes: 165_000, droppedFrames: 1, bufferedBytes: 0 });
-  expect(rate.budget.wireBps).toBeGreaterThan(2_000_000);
-  expect(rate.budget.videoBps).toBe(1_657_714);
+  expect(rate.budget.wireBps).toBeGreaterThan(8_000_000);
+  expect(rate.budget.videoBps).toBe(7_014_857);
   expect(rate.recoveryUntil).toBeUndefined();
 });
 it('recovers a keyframe that fits the user cap after real congestion leaves a smaller pacing budget', () => {
@@ -95,6 +95,67 @@ it('keeps pacing at the cap and reduces encoder pressure when local deadline los
   expect(rate.budget.wireBps).toBe(10_000_000);
   expect(rate.budget.videoBps).toBeLessThan(8_000_000);
 });
+function measuredDeliveryHarness(startup = false) {
+  const rate = new NativeDeliveryRate(softwareBudget(10_000_000, 1));
+  if (startup) rate.startProbe();
+  const sample: DeliverySample = { at: 0, encodedFrames: 0, encodedBytes: 0, decodedFrames: 0,
+    sentBytes: 0, receivedBytes: 0, droppedFrames: 0, bufferedBytes: 0, effectiveVideoBps: rate.budget.videoBps };
+  rate.observe({ ...sample });
+  const advance = (encodedBps: number, submittedBps: number, decoded: number, drops = 0) => {
+    sample.at += 1000;
+    sample.encodedFrames += 60;
+    sample.encodedBytes! += encodedBps / 8;
+    sample.decodedFrames += decoded;
+    sample.sentBytes += submittedBps / 8;
+    sample.receivedBytes += submittedBps / 8;
+    sample.droppedFrames += drops;
+    sample.effectiveVideoBps = rate.budget.videoBps;
+    rate.observe({ ...sample });
+  };
+  return { rate, advance };
+}
+function replayCeilingPressure() {
+  const { rate, advance } = measuredDeliveryHarness();
+  // The path delivered every submitted byte, but the AV1 encoder exceeded the local pacing budget.
+  advance(10_280_000, 5_800_000, 33, 2);
+  advance(10_120_000, 5_700_000, 35, 1);
+  return { rate, advance };
+}
+it('keeps a sustainable encoder rate when delivered frames recover but the encoder still fills the pacer', () => {
+  const { rate, advance } = replayCeilingPressure();
+  expect(rate.budget.videoBps).toBe(7_040_456);
+  for (let second = 0; second < 12; second++) advance(8_300_000, 8_310_000, 59);
+  expect(rate.budget).toEqual({ wireBps: 10_000_000, videoBps: 7_040_456 });
+});
+it('backs off sustained encoder overshoot at full wire speed when frames are lost intermittently', () => {
+  const { rate, advance } = measuredDeliveryHarness();
+  expect(rate.budget.wireBps).toBe(10_000_000);
+  advance(9_750_000, 8_890_000, 55, 1);
+  advance(9_550_000, 8_880_000, 54);
+  expect(rate.budget).toEqual({ wireBps: 10_000_000, videoBps: 7_040_456 });
+  for (let second = 0; second < 6; second++) advance(8_250_000, 8_265_000, 59);
+  expect(rate.budget.videoBps).toBe(7_040_456);
+});
+it('can grow the encoder again in modest steps when its actual output leaves pacing headroom', () => {
+  const { rate, advance } = replayCeilingPressure();
+  for (let second = 0; second < 5; second++) advance(6_200_000, 6_215_000, 60);
+  expect(rate.budget.wireBps).toBe(10_000_000);
+  expect(rate.budget.videoBps).toBeGreaterThan(7_600_000);
+  expect(rate.budget.videoBps).toBeLessThan(8_300_000);
+});
+it('avoids a last encoder-only startup step when actual output already uses the full pacing allocation', () => {
+  const { rate, advance } = measuredDeliveryHarness(true);
+  advance(7_200_000, 5_800_000, 34, 1);
+  expect(rate.budget.wireBps).toBe(10_000_000);
+  for (let second = 0; second < 6; second++) advance(8_500_000, 8_510_000, 59);
+  expect(rate.budget.videoBps).toBe(7_014_857);
+});
+it('gives pacing its full allocation without overshooting the encoder on the step that reaches the cap', () => {
+  const { rate, advance } = measuredDeliveryHarness(true);
+  expect(rate.budget.wireBps).toBe(8_000_000);
+  for (let second = 0; second < 2; second++) advance(8_100_000, 7_000_000, 54);
+  expect(rate.budget).toEqual({ wireBps: 10_000_000, videoBps: 7_014_857 });
+});
 it('accounts for SCTP fragment headers before deciding an IDR fits the selected cap', () => {
   const { rate } = harness();
   rate.oversizedKey(167_000, 0);
@@ -103,33 +164,34 @@ it('accounts for SCTP fragment headers before deciding an IDR fits the selected 
 });
 it('never increases the encoder target in response to congestion after a pacing-only probe', () => {
   const { rate, advance } = harness();
-  rate.startProbe(2);
+  advance(82_583, 1, 650_370);
   const initial = rate.budget.videoBps;
-  rate.oversizedKey(70_000, 100);
-  advance(300_000, 10, 600_000);
-  expect(rate.budget.wireBps).toBe(2_400_000);
+  rate.oversizedKey(70_000, 1200);
+  advance(400_000, 10, 800_000);
+  expect(rate.budget.wireBps).toBe(3_200_000);
   expect(rate.budget.videoBps).toBeLessThanOrEqual(initial);
-  rate.oversizedKey(70_000, 1300);
-  expect(rate.budget.wireBps).toBe(2_400_000);
+  rate.oversizedKey(70_000, 2300);
+  expect(rate.budget.wireBps).toBe(3_200_000);
 });
-it('repartitions the unconfirmed cold start when a new viewer arrives after a keyframe-only pacing allowance', () => {
-  const { rate } = harness();
-  rate.startProbe(1);
-  rate.oversizedKey(80_000, 0);
-  expect(rate.budget.wireBps).toBeGreaterThan(4_000_000);
-  rate.shareUnconfirmedProbe(2);
-  expect(rate.budget).toEqual({ videoBps: 1_657_714, wireBps: 2_000_000 });
+it('starts each viewer at up to 8 Mbps and honors a lower selected cap', () => {
+  const first = new NativeDeliveryRate(softwareBudget(10_000_000, 2));
+  const second = new NativeDeliveryRate(softwareBudget(10_000_000, 2));
+  const constrained = new NativeDeliveryRate(softwareBudget(5_000_000, 2));
+  for (const rate of [first, second, constrained]) rate.startProbe();
+  expect(first.budget.wireBps).toBe(8_000_000);
+  expect(second.budget.wireBps).toBe(8_000_000);
+  expect(constrained.budget.wireBps).toBe(5_000_000);
 });
-it('reaches the selected two-viewer ceiling in two successful probes without a 5% final encoder restart', () => {
+it('reaches the selected ceiling without a small final encoder restart', () => {
   const { rate, advance, limit } = harness();
-  rate.startProbe(2);
-  expect(rate.budget).toEqual(softwareBudget(2_000_000, 1));
+  rate.startProbe();
+  expect(rate.budget).toEqual(softwareBudget(8_000_000, 1));
   const encoderTargets = new Set([rate.budget.videoBps]);
   for (let i = 0; i < 7; i++) {
     advance(rate.budget.videoBps / 8, 60);
     encoderTargets.add(rate.budget.videoBps);
   }
-  expect(rate.budget).toEqual(limit); expect(encoderTargets.size).toBe(3);
+  expect(rate.budget).toEqual(limit); expect(encoderTargets.size).toBe(2);
 });
 it('backs off a legacy peer only on a real transmit queue stall, and never reports local drain as receiver telemetry', () => {
   const { rate, limit } = harness();
@@ -142,13 +204,13 @@ it('backs off a legacy peer only on a real transmit queue stall, and never repor
   expect(rate.budget.wireBps).toBeLessThan(limit.wireBps);
   expect(rate.viewerRates(2000)).toBeUndefined();
 });
-it('shares an unconfirmed startup probe across late-arriving viewers and obeys the four-viewer wire ceiling after ramp-up', () => {
+it('starts four viewers independently and obeys their shared wire ceiling after ramp-up', () => {
   const rates: NativeDeliveryRate[] = [];
   for (let viewers = 1; viewers <= 4; viewers++) {
     const ceiling = softwareBudget(40_000_000, viewers);
-    for (const existing of rates) { existing.setCeiling(ceiling); existing.shareUnconfirmedProbe(viewers); }
-    const newcomer = new NativeDeliveryRate(ceiling); newcomer.startProbe(viewers); rates.push(newcomer);
-    expect(rates.reduce((sum, r) => sum + r.budget.wireBps, 0)).toBeLessThanOrEqual(4_000_000);
+    for (const existing of rates) existing.setCeiling(ceiling);
+    const newcomer = new NativeDeliveryRate(ceiling); newcomer.startProbe(); rates.push(newcomer);
+    expect(newcomer.budget.wireBps).toBe(8_000_000);
   }
   for (const rate of rates) {
     let bytes = 0;
@@ -161,12 +223,12 @@ it('shares an unconfirmed startup probe across late-arriving viewers and obeys t
   expect(rates.reduce((sum, r) => sum + r.budget.wireBps, 0)).toBe(40_000_000);
 });
 it('continues reporting viewer rates during an encoder handoff without scheduling yet another upgrade', () => {
-  const { rate } = harness(); rate.startProbe(2);
+  const { rate } = harness(); rate.startProbe();
   const initial = rate.budget.videoBps;
   for (let second = 1; second <= 8; second++) {
     rate.observe({ at: second * 1000, encodedFrames: second * 60, decodedFrames: second * 59,
-      sentBytes: second * 200_000, receivedBytes: second * 200_000, droppedFrames: 0, effectiveVideoBps: initial });
+      sentBytes: second * 600_000, receivedBytes: second * 600_000, droppedFrames: 0, effectiveVideoBps: initial });
   }
-  expect(rate.budget.wireBps).toBe(4_500_000);
-  expect(rate.viewerRates(8000)).toEqual({ viewerDecodedFps: 59, viewerReceivedBps: 1_600_000 });
+  expect(rate.budget).toEqual({ wireBps: 10_000_000, videoBps: 8_800_571 });
+  expect(rate.viewerRates(8000)).toEqual({ viewerDecodedFps: 59, viewerReceivedBps: 4_800_000 });
 });

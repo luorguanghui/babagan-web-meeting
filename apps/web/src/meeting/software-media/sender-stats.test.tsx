@@ -23,7 +23,7 @@ it('reports live video stats while shared sound initializes and cleans up the ti
     await vi.advanceTimersByTimeAsync(2000); expect(messages).toHaveLength(1);
   } finally { sound.mockRestore(); audioReady.resolve(); await sender.close(); }
 });
-it.each([false, true])('shares the cold probe across ongoing viewers only when the receiver can confirm delivery (%s)', async feedback => {
+it.each([false, true])('starts at 8 Mbps when the receiver can provide feedback (%s)', async feedback => {
   const control = { readyState: 'open', send() {}, close() {}, onmessage: vi.fn() }, media = { readyState: 'open', close() {} };
   const sender = new ProjectPeerSender({ nativeNvenc: true, pc: { createDataChannel: (l: string) => l.includes('control') ? control : media } as unknown as RTCPeerConnection,
     stream: { getVideoTracks: () => [{}], getAudioTracks: () => [] } as unknown as MediaStream,
@@ -34,7 +34,7 @@ it.each([false, true])('shares the cold probe across ongoing viewers only when t
   if (feedback) control.onmessage({ data: JSON.stringify({ type: 'feedback', generation: 0, receivedBytes: 0, decodedFrames: 0 }) });
   control.onmessage({ data: JSON.stringify({ type: 'hello', version: 1, codecs: ['h264'], audio: false }) });
   await Promise.resolve();
-  expect(sender.getStats().wireBps).toBe(feedback ? 2_000_000 : 10_000_000);
+  expect(sender.getStats().wireBps).toBe(feedback ? 8_000_000 : 10_000_000);
   expect(sender.getStats().viewerDecodedFps).toBeUndefined();
   await sender.close();
 });
@@ -114,11 +114,11 @@ it('submits an outsize cold-start IDR within the selected cap without starting a
     deliver({ type: 'feedback', generation: 0, receivedBytes: 0, decodedFrames: 0 });
     deliver({ type: 'hello', version: 1, codecs: ['h264'], audio: false });
     internal.packet({ revision: 1, codec: 'avc1.42c02a', width: 1920, height: 1080, keyframe: true,
-      timestampUs: 1, data: new ArrayBuffer(56_000) } as VideoPacket);
+      timestampUs: 1, data: new ArrayBuffer(145_000) } as VideoPacket);
     deliver({ type: 'ready', generation: 2 });
     await vi.advanceTimersByTimeAsync(150);
-    expect([...submitted]).toEqual([0, 1, 2, 3, 4]);
-    expect(sender.getStats()).toMatchObject({ sentFrames: 1, videoBps: 1_657_714, droppedFrames: 0, keyframeRequests: 0 });
+    expect([...submitted]).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+    expect(sender.getStats()).toMatchObject({ sentFrames: 1, videoBps: 7_014_857, droppedFrames: 0, keyframeRequests: 0 });
     expect(sender.getStats().wireBps).toBeLessThanOrEqual(10_000_000);
   } finally { await sender.close(); }
 });
