@@ -7,7 +7,7 @@ from contextlib import closing
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import shlex
 import shutil
@@ -53,7 +53,7 @@ def save_failure(release, failure):
         print(f'WARNING: could not write failure.json in {release}; retain pending and inspect logs', file=sys.stderr)
 
 
-def preflight(app):
+def preflight(app, prebuilt=False):
     for name in ('git', 'docker', 'sqlite3', 'curl', 'bash', 'sha256sum', 'getent', 'timeout', 'grep', 'sed'):
         if not shutil.which(name):
             raise RuntimeError(f'A required command is missing: {name}')
@@ -65,8 +65,70 @@ def preflight(app):
         raise RuntimeError('At least 10 GiB free disk space is required; do not prune rollback images or backups blindly')
     available = next((int(line.split()[1]) for line in Path('/proc/meminfo').read_text().splitlines()
                       if line.startswith('MemAvailable:')), 0)
-    if available < 1100 * 1024:
-        raise RuntimeError('At least 1100 MiB available memory is required; retry in a quiet maintenance window')
+    minimum = 512 if prebuilt else 1100
+    if available < minimum * 1024:
+        raise RuntimeError(f'At least {minimum} MiB available memory is required; retry in a quiet maintenance window')
+
+
+def verify_prebuilt(root, commit, selected):
+    folders = {'web'} if selected == ['web'] else {'api', 'contracts', 'web'}
+    required = {'web/index.html'}
+    if 'api' in selected:
+        required.update({'api/server.js', 'api/db/migrate.js', 'contracts/index.js'})
+    if root.is_symlink() or not root.is_dir() or {p.name for p in root.iterdir()} != folders | {'manifest.json'}:
+        raise RuntimeError('Invalid prebuilt payload layout')
+    manifest_path = root / 'manifest.json'
+    if manifest_path.is_symlink() or not manifest_path.is_file():
+        raise RuntimeError('Invalid prebuilt manifest file')
+    manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
+    if not isinstance(manifest, dict) or set(manifest) != {'commit', 'files'} or manifest['commit'] != commit:
+        raise RuntimeError('Prebuilt payload commit does not match the reviewed release')
+    actual = {}
+    for folder in folders:
+        directory = root / folder
+        if directory.is_symlink() or not directory.is_dir():
+            raise RuntimeError('Invalid prebuilt payload directory')
+        for path in directory.rglob('*'):
+            if path.is_symlink() or not (path.is_dir() or path.is_file()):
+                raise RuntimeError('Prebuilt payload has an unsupported file type')
+            if path.is_file():
+                actual[path.relative_to(root).as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
+    if not required.issubset(actual) or actual != manifest['files']:
+        raise RuntimeError('Prebuilt payload checksum or entry point does not match the manifest')
+    return manifest
+
+
+def require_prebuilt_runtime(source, baseline, commit, selected):
+    paths = {
+        'api': ['package.json', 'pnpm-lock.yaml', 'pnpm-workspace.yaml', '.npmrc',
+                'apps/api/package.json', 'apps/api/Dockerfile', 'packages/contracts/package.json'],
+        'web': ['apps/web/Dockerfile', 'infra/web/Caddyfile'],
+    }
+    for service in selected:
+        if command(['git', '-C', str(source), 'diff', '--name-only', baseline[service], commit, '--', *paths[service]]):
+            raise RuntimeError(f'{service} runtime inputs changed; build a full image')
+
+
+def prebuilt_dockerfile(service, image, before, commit):
+    name = 'babagan-meeting-' + service + '-1'
+    baseline = next(c['Image'] for c in before if c['Name'] == '/' + name)
+    if not re.fullmatch(r'sha256:[a-f0-9]{64}', baseline):
+        raise RuntimeError('Prebuilt image requires an immutable running base')
+    base_tag = image + '-base'
+    command(['docker', 'tag', baseline, base_tag])
+    if command(['docker', 'image', 'inspect', base_tag, '--format', '{{.Id}}']) != baseline:
+        raise RuntimeError('Prebuilt base image did not verify')
+    if service == 'web':
+        files = 'RUN rm -rf /srv && mkdir /srv\nCOPY web/ /srv/\n'
+    else:
+        package = PurePosixPath(command(['docker', 'exec', name, 'readlink', '-f', '/app/node_modules/@meeting/contracts']))
+        if (not package.is_relative_to('/app/node_modules') or package.name != 'contracts' or '..' in package.parts):
+            raise RuntimeError('Could not locate the contracts package in the running API')
+        dist = str(package / 'dist')
+        files = ('USER root\nRUN ' + json.dumps(['rm', '-rf', '/app/dist', dist]) + '\n'
+                 'COPY --chown=10001:10001 api/ /app/dist/\n'
+                 'COPY --chown=10001:10001 ' + json.dumps(['contracts/', dist + '/']) + '\nUSER 10001:10001\n')
+    return f'FROM {base_tag}\n{files}LABEL org.opencontainers.image.revision="{commit}"\n'
 
 
 def container_metadata(containers):
@@ -355,7 +417,7 @@ def activate(compose, selected, rollback, verify, log_directory=None, verify_rol
 
 def update(options):
     app = options.app_dir.resolve()
-    preflight(app)
+    preflight(app, bool(getattr(options, 'prebuilt_dir', None)))
     env_file = app / 'infra/.env.production'
     if not env_file.is_file() or env_file.stat().st_mode & 0o777 != 0o600:
         raise RuntimeError('Existing production env must exist with mode 600')
@@ -448,15 +510,38 @@ def _perform_update(options, app, env_file, state, progress):
     require_no_meeting(database)
     save(release / 'before.json', container_metadata(before))
     save(release / 'source.json', {'commit': sha, 'ref': options.ref, 'services': selected})
+    prebuilt = getattr(options, 'prebuilt_dir', None)
+    prebuilt_manifest = None
+    if prebuilt:
+        progress['stage'] = 'prebuilt-verification'
+        prebuilt_manifest = verify_prebuilt(prebuilt, sha, selected)
+        require_prebuilt_runtime(source, baseline_commits, sha, selected)
+        if 'api' in selected:
+            prefix = 'api/db/migrations/'
+            migrations = {prefix + p.name: hashlib.sha256(p.read_bytes()).hexdigest()
+                          for p in (source / 'apps/api/src/db/migrations').glob('*.sql')}
+            if {p: digest for p, digest in prebuilt_manifest['files'].items() if p.startswith(prefix)} != migrations:
+                raise RuntimeError('Prebuilt SQL migrations do not match the reviewed source')
+        payload = release / 'prebuilt'
+        shutil.copytree(prebuilt, payload, symlinks=True)
+        if verify_prebuilt(payload, sha, selected) != prebuilt_manifest:
+            raise RuntimeError('Prebuilt payload changed during staging')
     image_ids = {}
     images = {}
     for service in selected:
         images[service] = f'babagan-meeting-{service}:update-{sha}-{stamp}'
         progress['stage'] = service + '-build'
         print(f'Building {service}...', flush=True)
+        if prebuilt:
+            dockerfile = release / f'Dockerfile.{service}-prebuilt'
+            dockerfile.write_text(prebuilt_dockerfile(service, images[service], before, sha))
+            build = ['docker', 'build', '--network=none', '--pull=false', '--progress=plain',
+                     '-f', str(dockerfile), '-t', images[service], str(payload)]
+        else:
+            build = ['docker', 'build', '--progress=plain', '-f', str(source / f'apps/{service}/Dockerfile'),
+                     '-t', images[service], str(source)]
         with (release / (service + '-build.log')).open('w') as log:
-            command(['docker', 'build', '--progress=plain', '-f', str(source / f'apps/{service}/Dockerfile'),
-                     '-t', images[service], str(source)], output=log)
+            command(build, output=log)
         image_ids[service] = command(['docker', 'image', 'inspect', images[service], '--format', '{{.Id}}'])
     progress['stage'] = 'post-build-preflight'
     require_unchanged(env_file, files, snapshot, before, inspect)
@@ -512,6 +597,8 @@ def _perform_update(options, app, env_file, state, progress):
         expected = command(['docker', 'exec', 'babagan-meeting-web-1', 'sha256sum', '/srv' + asset]).split()[0]
         if digest != expected:
             raise RuntimeError('Public JavaScript does not match the running container')
+        if prebuilt_manifest and digest != prebuilt_manifest['files'].get('web' + asset):
+            raise RuntimeError('Public JavaScript does not match the prebuilt artifact')
         if (source / 'apps/web/public/screen-codecs').is_dir():
             def response_headers(url):
                 raw = command(['curl', '--fail', '--silent', '--show-error', '--head', '--max-time', '30', '--proto', '=https', url])
@@ -555,6 +642,8 @@ def _perform_update(options, app, env_file, state, progress):
               'verifiedAtUtc': datetime.datetime.now(datetime.timezone.utc).isoformat(),
               'rollbackScript': str(rollback), 'composeFiles': files + [str(override)],
               **backup_record, **proof}
+    if prebuilt_manifest:
+        record['buildMethod'] = 'verified-prebuilt'
     save(release / 'release.json', record)
     save(state / 'current-update.json', record)
     pending.rename(release / 'pending-completed.json')
@@ -583,11 +672,14 @@ def main():
     parser.add_argument('--ref', default='main', help='reviewed remote branch (default: main)')
     parser.add_argument('--commit', help='optional exact reviewed 40-character commit')
     parser.add_argument('--web-only', action='store_true', help='only update the static web service')
+    parser.add_argument('--prebuilt-dir', type=Path, help='verified local build payload with manifest.json')
     options = parser.parse_args()
     if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._/-]*', options.ref) or '..' in options.ref:
         parser.error('invalid branch name')
     if options.commit and not re.fullmatch(r'[0-9a-f]{40}', options.commit):
         parser.error('--commit must be a full lowercase SHA')
+    if options.prebuilt_dir and not options.commit:
+        parser.error('--prebuilt-dir requires --commit')
     if sys.platform != 'linux':
         parser.error('run this updater on the existing Linux server')
     os.umask(0o077)

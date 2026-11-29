@@ -19,6 +19,29 @@ spec.loader.exec_module(updater)
 
 
 class UpdateTests(unittest.TestCase):
+    def test_prebuilt_payload_verifies_exact_commit_and_content(self):
+        with tempfile.TemporaryDirectory() as directory:
+            payload = Path(directory)
+            (payload / 'web').mkdir()
+            asset = payload / 'web/index.html'
+            asset.write_bytes(b'compiled site')
+            commit = 'a' * 40
+            updater.save(payload / 'manifest.json', {
+                'commit': commit, 'files': {'web/index.html': hashlib.sha256(asset.read_bytes()).hexdigest()}
+            })
+            updater.verify_prebuilt(payload, commit, ['web'])
+            with self.assertRaisesRegex(RuntimeError, 'commit'):
+                updater.verify_prebuilt(payload, 'b' * 40, ['web'])
+            asset.write_bytes(b'other site')
+            with self.assertRaisesRegex(RuntimeError, 'checksum'):
+                updater.verify_prebuilt(payload, commit, ['web'])
+
+    def test_prebuilt_image_assembly_refuses_changed_runtime_inputs(self):
+        with patch.object(updater, 'command', return_value='pnpm-lock.yaml') as run:
+            with self.assertRaisesRegex(RuntimeError, 'runtime inputs'):
+                updater.require_prebuilt_runtime(Path('/source'), {'api': 'a' * 40}, 'b' * 40, ['api'])
+            self.assertEqual(run.call_args.args[0][:4], ['git', '-C', str(Path('/source')), 'diff'])
+
     def test_codec_http_check_rejects_missing_isolation_and_modified_wasm(self):
         base = 'https://example.test'
         data = b'wasm bytes'

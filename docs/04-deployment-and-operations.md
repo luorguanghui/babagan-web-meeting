@@ -442,6 +442,8 @@ sudo bash scripts/update.sh --app-dir /opt/babagan-web-meeting --ref '<发布分
 
 版本检查按 API / web 分别进行，`--web-only` 不会把 API 冒认为网页的新版本。选中服务都已运行目标提交时打印 `ALREADY CURRENT`，不备份、不构建、不迁移、不重启。仍需读取运行状态及远端源码；这不是离线检查。其他更新要求目标为每个选中服务当前提交的 Git 后代，`--commit` 也不能绕过降级保护。已部署功能分支而 `main` 尚未包含它时，默认更新会拒绝，需显式选择包含现有版本的分支/提交；不要重置服务器工作树或强行回到旧 main。
 
+本地构建后可使用 `--commit <完整 SHA> --prebuilt-dir <已验收的产物目录>`。目录含 `web/` 静态文件、`api/` 编译输出及原始 SQL 迁移、`contracts/` 编译输出，以及记录完整提交和各文件 SHA-256 的 `manifest.json`。仅更新网页时目录只需要 `web/` 和清单。上传后应先比对归档的 SHA-256。更新器核对清单、迁移和运行镜像的依赖输入，以现有镜像离线封装候选版本，继续执行备份、发布和验收。预构建模式要求 512 MiB 可用内存。运行依赖或镜像配置变更时，使用完整镜像构建。
+
 默认检测已配置的Cloudflare SFU并要求鉴权检查通过。旧Cloudflare TURN的`--skip-cloudflare-smoke`参数已移除，不适用于SFU。API更新override向当前Compose链注入服务端SFU密钥引用并取消旧TURN配置，web-only不重配API。配置Cloudflare SFU或移除旧TURN时必须更新API和web。
 
 ### 4.3 发布记录与失败恢复
