@@ -58,28 +58,6 @@ describe('remote-control wire protocol', () => {
     expect(remoteScreenPosition(box, 1920, 1080, 600, 325, true)).toEqual({ x: 65535, y: 65535 });
     expect(remoteScreenPosition(box, 0, 0, 300, 160)).toBeUndefined();
   });
-
-  it('accepts signed relative motion and coordinate-free buttons and wheels', () => {
-    const events = [
-      { kind: 'move-relative', dx: -2_048, dy: 2_048 },
-      { kind: 'button-relative', button: 2, down: true },
-      { kind: 'wheel-relative', dx: -120, dy: 120 }
-    ];
-    for (const event of events) {
-      const message = { type: 'input', id: ID, event };
-      expect(parseRemoteControlMessage(JSON.stringify(message))).toEqual(message);
-      expect(parseRemoteControlMessage(JSON.stringify({ ...message, event: { ...event, x: 1, y: 2 } }))).toBeUndefined();
-    }
-    for (const dx of [2_049, -2_049, 0.5, '1', 0])
-      expect(parseRemoteControlMessage(JSON.stringify({ type: 'input', id: ID, event: { kind: 'move-relative', dx, dy: 0 } }))).toBeUndefined();
-  });
-
-  it('validates the session-bound host pointer mode', () => {
-    const message = { type: 'pointer-mode', id: ID, mode: 'relative' };
-    expect(parseRemoteControlMessage(JSON.stringify(message))).toEqual(message);
-    expect(parseRemoteControlMessage(JSON.stringify({ ...message, mode: 'unknown' }))).toBeUndefined();
-    expect(parseRemoteControlMessage(JSON.stringify({ ...message, cursor: 'hidden' }))).toBeUndefined();
-  });
 });
 
 describe('Windows host remote-control authorization', () => {
@@ -87,7 +65,7 @@ describe('Windows host remote-control authorization', () => {
   afterEach(() => vi.useRealTimers());
 
   function setup() {
-    let allow!: (result: { allowed: boolean; relativePointer?: boolean }) => void;
+    let allow!: (result: { allowed: boolean }) => void;
     const request = vi.fn<(method: string, params?: Record<string, unknown>) => Promise<unknown>>(method => method === 'remoteControl.request'
       ? new Promise(resolve => { allow = resolve; }) : Promise.resolve({ ok: true }));
     const native = { platform: 'windows', request, subscribe: () => () => undefined } as unknown as ClientHost;
@@ -98,79 +76,8 @@ describe('Windows host remote-control authorization', () => {
       const dispose = host.attach(identity, channel as unknown as RTCDataChannel, pc, track);
       return { channel, pc, track, ice, dispose };
     }
-    return { host, request, attach, allow: (result: boolean, relativePointer?: boolean) => allow({ allowed: result, relativePointer }) };
+    return { host, request, attach, allow: (result: boolean) => allow({ allowed: result }) };
   }
-
-  it.each([false, true])('authorizes relative input only when the native grant supports it (%s)', async capability => {
-    const { request, attach, allow } = setup();
-    const { channel, dispose } = attach('attendee-a');
-    const event = { kind: 'move-relative', dx: -11, dy: 17 };
-    const send = () => channel.receive({ type: 'input', id: ID, event });
-    try {
-      channel.receive({ type: 'request', id: ID });
-      send();
-      allow(true, capability);
-      await flushMessages();
-      const modes = channel.sent.filter(message => (message as { type: string }).type === 'relative-pointer');
-      expect(modes).toEqual(capability ? [{ type: 'relative-pointer', id: ID }] : []);
-      send();
-      await flushMessages();
-      expect(request.mock.calls.filter(([method]) => method === 'remoteControl.input').map(([, params]) => params?.event))
-        .toEqual(capability ? [event] : []);
-    } finally { dispose(); }
-  });
-
-  it('merges queued deltas in the same direction without losing reversals or crossing a button', async () => {
-    const { request, attach, allow } = setup();
-    const { channel, dispose } = attach('attendee-a');
-    try {
-      channel.receive({ type: 'request', id: ID });
-      allow(true, true);
-      await flushMessages();
-      request.mockImplementation(() => new Promise(resolve => setTimeout(() => resolve({ ok: true }), 250)));
-      const send = (event: unknown) => channel.receive({ type: 'input', id: ID, event });
-      const motion = (dx: number, dy: number) => ({ kind: 'move-relative', dx, dy });
-      const button = { kind: 'button-relative', button: 0, down: true };
-      send(motion(10, 0));
-      send(motion(500, 25));
-      send(motion(1400, 30));
-      send(motion(500, 0));
-      send(motion(-700, 0));
-      send(button);
-      send(motion(-100, 0));
-      await vi.advanceTimersByTimeAsync(1500);
-      expect(request.mock.calls.filter(([method]) => method === 'remoteControl.input').map(([, params]) => params?.event))
-        .toEqual([motion(10, 0), motion(1900, 55), motion(500, 0), motion(-700, 0), button, motion(-100, 0)]);
-    } finally { dispose(); }
-  });
-
-  it('relays changed pointer mode from the native heartbeat only to the granted desktop viewer', async () => {
-    const { request, attach, allow } = setup();
-    const { channel, dispose } = attach('attendee-a');
-    const other = attach('attendee-b');
-    try {
-      channel.receive({ type: 'request', id: ID });
-      allow(true, true);
-      await flushMessages();
-      let mode = 'relative';
-      request.mockImplementation(async () => ({ ok: true, pointerMode: mode }));
-      const pulse = (target: Channel, id = ID) => target.receive({ type: 'pulse', id });
-      pulse(other.channel);
-      pulse(channel, otherId);
-      pulse(channel);
-      await flushMessages();
-      pulse(channel);
-      await flushMessages();
-      mode = 'absolute';
-      pulse(channel);
-      await flushMessages();
-      expect(channel.sent.filter(message => (message as { type: string }).type === 'pointer-mode'))
-        .toEqual([{ type: 'pointer-mode', id: ID, mode: 'relative' }, { type: 'pointer-mode', id: ID, mode: 'absolute' }]);
-      expect(other.channel.sent.filter(message => (message as { type: string }).type === 'pointer-mode')).toEqual([]);
-      channel.receive({ type: 'pointer-mode', id: ID, mode: 'relative' });
-      expect(request.mock.calls.filter(([method]) => method === 'remoteControl.pulse')).toHaveLength(3);
-    } finally { dispose(); other.dispose(); }
-  });
 
   it('binds input to the approved request on the specific attendee channel', async () => {
     const { request, attach, allow } = setup();
@@ -317,41 +224,8 @@ describe('remote-control viewer lease', () => {
     channel.bufferWrites = true;
     const inputs = () => channel.sent.filter((message): message is { type: 'input'; event: unknown } =>
       (message as { type: string }).type === 'input').map(message => message.event);
-    return { channel, viewer, dispose, inputs, id };
+    return { channel, viewer, dispose, inputs };
   }
-
-  it('keeps every authorized relative delta ahead of a click on the buffered channel', () => {
-    const { channel, viewer, dispose, inputs, id } = activeViewer();
-    const right = { kind: 'move-relative', dx: 100, dy: 10 } as const;
-    const left = { ...right, dx: -50 };
-    const click = { kind: 'button-relative', button: 0, down: true } as const;
-    try {
-      channel.receive({ type: 'relative-pointer', id: otherId });
-      expect(viewer.sendInput(right)).toBe(false);
-      channel.receive({ type: 'relative-pointer', id });
-      expect(viewer.sendInput(right)).toBe(true);
-      expect(viewer.sendInput(left)).toBe(true);
-      expect(viewer.sendInput(click)).toBe(true);
-      expect(inputs()).toEqual([right, left, click]);
-    } finally { dispose(); }
-  });
-
-  it('accepts mode updates only for its own capable active grant and clears mode on stop', () => {
-    const { channel, viewer, dispose, id } = activeViewer();
-    try {
-      channel.receive({ type: 'pointer-mode', id, mode: 'relative' });
-      expect(viewer.getSnapshot()?.pointerMode).toBeUndefined();
-      channel.receive({ type: 'relative-pointer', id });
-      channel.receive({ type: 'pointer-mode', id: otherId, mode: 'relative' });
-      expect(viewer.getSnapshot()?.pointerMode).toBeUndefined();
-      channel.receive({ type: 'pointer-mode', id, mode: 'relative' });
-      expect(viewer.getSnapshot()?.pointerMode).toBe('relative');
-      channel.receive({ type: 'pointer-mode', id, mode: 'absolute' });
-      expect(viewer.getSnapshot()?.pointerMode).toBe('absolute');
-      viewer.stop();
-      expect(viewer.getSnapshot()?.pointerMode).toBeUndefined();
-    } finally { dispose(); }
-  });
 
   it('keeps only the newest unsent position while the control channel is buffered', () => {
     const { channel, viewer, dispose, inputs } = activeViewer();
@@ -389,24 +263,6 @@ describe('remote-control viewer lease', () => {
     channel.drain();
     expect(inputs()).toEqual([down, drag, wheel, up]);
     dispose();
-  });
-
-  it('discards unsent absolute drag positions at a format boundary while preserving release', () => {
-    const { channel, viewer, dispose, inputs, id } = activeViewer();
-    const down = { kind: 'button', button: 0, down: true, x: 100, y: 200 } as const;
-    const drag = { kind: 'move', x: 200, y: 200 } as const;
-    const relative = { kind: 'move-relative', dx: 12, dy: -5 } as const;
-    try {
-      viewer.sendInput(down);
-      viewer.sendInput(drag);
-      channel.receive({ type: 'relative-pointer', id });
-      channel.receive({ type: 'pointer-mode', id, mode: 'relative' });
-      viewer.discardPendingMove();
-      viewer.sendInput({ kind: 'release' });
-      viewer.sendInput(relative);
-      channel.drain();
-      expect(inputs()).toEqual([down, { kind: 'release' }, relative]);
-    } finally { dispose(); }
   });
 
   it('preserves queued movement before a keyboard action and discards it on revoke', () => {

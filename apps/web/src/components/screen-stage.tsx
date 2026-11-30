@@ -138,8 +138,7 @@ export function ScreenStage({
   const isFullscreen = nativeFullscreen || viewportFullscreen;
   useEffect(() => { setTouchMode('pointer'); }, [isFullscreen, remoteActive]);
   const remoteInput = useRemoteControlInput({ videoRef, viewer: remoteActive && !pipKind && !pipBusy ? remoteController : undefined,
-    touchMode, fullscreen: isFullscreen, onReleaseFocus: releaseRemoteFocus, relativePointer: remoteControl?.status.relativePointer,
-    hostPointerMode: remoteControl?.status.pointerMode });
+    touchMode, fullscreen: isFullscreen, onReleaseFocus: releaseRemoteFocus });
   const [displayMessage, setDisplayMessage] = useState<string | null>(null);
   const [dimensions, setDimensions] = useState<{ width: number; height: number } | null>(null);
   const hasSource = Boolean(stream || track);
@@ -533,9 +532,7 @@ export function ScreenStage({
       </button>
     </div>}
     {hasSource && remoteControl && !pipKind && !pipBusy && <RemoteControlBar key={remoteControl.status.phase}
-      viewer={remoteControl.viewer} status={remoteControl.status} touchMode={touchMode} onTouchMode={setTouchMode} stopRef={remoteStopRef}
-      touchpad={remoteInput.touchpad} relative={remoteInput.relative} toggleRelative={remoteInput.toggleRelative} pointerLockFailed={remoteInput.pointerLockFailed}
-      pointerPreference={remoteInput.pointerPreference} onPointerPreference={remoteInput.setPointerPreference} />}
+      viewer={remoteControl.viewer} status={remoteControl.status} touchMode={touchMode} onTouchMode={setTouchMode} stopRef={remoteStopRef} touchpad={remoteInput.touchpad} />}
     {displayMessage && <p className="screen-stage-display-message" role="status">{displayMessage}</p>}
     {hasSource && children}
   </section>;

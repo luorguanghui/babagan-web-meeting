@@ -2,10 +2,9 @@ import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { RemoteControlViewer } from '../meeting/remote-control-viewer.js';
-import type { RemotePointerMode } from '../meeting/remote-control-protocol.js';
 import { RemoteControlBar, useRemoteControlInput, type RemoteTouchMode } from './remote-control.js';
 
-function setup(fullscreen = false, relativePointer = false) {
+function setup(fullscreen = false) {
   const video = document.createElement('video');
   Object.defineProperties(video, {
     readyState: { value: HTMLMediaElement.HAVE_CURRENT_DATA },
@@ -17,11 +16,9 @@ function setup(fullscreen = false, relativePointer = false) {
   const viewer = new RemoteControlViewer();
   const send = vi.spyOn(viewer, 'sendInput').mockReturnValue(true);
   const props = { videoRef: { current: video }, viewer, onReleaseFocus: vi.fn() };
-  function Input({ touchMode, fullscreen, hostPointerMode }: { touchMode: RemoteTouchMode; fullscreen: boolean; hostPointerMode?: RemotePointerMode }) {
-    const input = useRemoteControlInput({ ...props, touchMode, fullscreen, relativePointer, hostPointerMode });
-    return <>{input.screen}{input.touchpad}<button onClick={input.toggleRelative}>Toggle relative input</button>
-      <button onClick={() => input.setPointerPreference?.('desktop')}>Force desktop</button>
-      <button onClick={() => input.setPointerPreference?.('auto')}>Follow host</button></>;
+  function Input({ touchMode, fullscreen }: { touchMode: RemoteTouchMode; fullscreen: boolean }) {
+    const input = useRemoteControlInput({ ...props, touchMode, fullscreen });
+    return <>{input.screen}{input.touchpad}</>;
   }
   const view = render(<Input touchMode="pointer" fullscreen={fullscreen} />);
   const surface = screen.getByRole('application', { name: /^Remote desktop/ });
@@ -42,8 +39,7 @@ function setup(fullscreen = false, relativePointer = false) {
     rejectNextInput: () => { send.mockReturnValueOnce(false); },
     inputs: () => send.mock.calls.map(([input]) => input),
     setMode: (touchMode: RemoteTouchMode) => view.rerender(<Input touchMode={touchMode} fullscreen={fullscreen} />),
-    setFullscreen: (enabled: boolean) => view.rerender(<Input touchMode="pointer" fullscreen={enabled} />),
-    setHostPointerMode: (hostPointerMode: RemotePointerMode) => view.rerender(<Input touchMode="pointer" fullscreen={fullscreen} hostPointerMode={hostPointerMode} />)
+    setFullscreen: (enabled: boolean) => view.rerender(<Input touchMode="pointer" fullscreen={enabled} />)
   };
 }
 
@@ -60,129 +56,6 @@ const click = (button: 0 | 2, point = center) => [
 describe('remote touchpad', () => {
   beforeEach(() => vi.useFakeTimers());
   afterEach(() => { cleanup(); vi.useRealTimers(); });
-
-  it('lets the native desktop cursor lead the touchpad and preserves absolute direct clicks', () => {
-    const { surface, mouse, touch, inputs } = setup(false, true);
-    touch('down', 100, 140);
-    touch('move', 110, 145);
-    touch('up', 110, 145);
-    touch('down', 100, 140);
-    touch('up', 100, 140);
-    expect(surface.querySelector('.remote-control-cursor')).toBeNull();
-    mouse('down', 160, 170);
-    mouse('up', 160, 170);
-    expect(inputs()).toEqual([
-      { kind: 'move-relative', dx: 48, dy: 24 },
-      { kind: 'button-relative', button: 0, down: true },
-      { kind: 'button-relative', button: 0, down: false },
-      ...click(0, { x: 16_384, y: 32_768 })
-    ]);
-  });
-
-  it('relays fullscreen game gestures as unbounded swipes and clicks without a screen position', () => {
-    const { surface, touch, inputs } = setup(true, true);
-    fireEvent.click(screen.getByRole('button', { name: 'Toggle relative input' }));
-    touch('down', 150, 170, surface);
-    touch('move', 440, 170, surface);
-    touch('move', 520, 190, surface);
-    touch('up', 540, 190, surface);
-    touch('down', 150, 170, surface);
-    touch('up', 150, 170, surface);
-    expect(inputs()).toEqual([
-      { kind: 'move-relative', dx: 290, dy: 0 },
-      { kind: 'move-relative', dx: 100, dy: 20 },
-      { kind: 'button-relative', button: 0, down: true },
-      { kind: 'button-relative', button: 0, down: false }
-    ]);
-    fireEvent.click(screen.getByRole('button', { name: 'Toggle relative input' }));
-    touch('down', 160, 170, surface);
-    touch('up', 160, 170, surface);
-    expect(inputs().slice(-2)).toEqual(click(0, { x: 16_384, y: 32_768 }));
-  });
-
-  it('flushes motion before a second mouse button fires and releases the held aim button on unlock', () => {
-    const { surface, mouse, inputs } = setup(false, true);
-    fireEvent.click(screen.getByRole('button', { name: 'Toggle relative input' }));
-    let locked: HTMLElement | null = null;
-    Object.defineProperties(document, {
-      pointerLockElement: { configurable: true, get: () => locked },
-      exitPointerLock: { configurable: true, value: () => { locked = null; } }
-    });
-    try {
-      Object.defineProperty(surface, 'requestPointerLock', { value: () => {
-        locked = surface;
-        fireEvent(document, new Event('pointerlockchange'));
-      } });
-      mouse('down', 160, 170);
-      fireEvent.mouseUp(surface, { button: 0 });
-      const movement = (dx: number, dy: number) => fireEvent(surface, Object.defineProperties(new MouseEvent('mousemove', { bubbles: true }), {
-        movementX: { value: dx }, movementY: { value: dy }
-      }));
-      movement(12, 1);
-      fireEvent.mouseDown(surface, { button: 2, buttons: 2 });
-      movement(4, 2);
-      fireEvent.mouseDown(surface, { button: 0, buttons: 3 });
-      fireEvent.mouseUp(surface, { button: 0, buttons: 2 });
-      fireEvent.keyDown(surface, { code: 'Escape' });
-      expect(inputs()).toEqual([
-        { kind: 'move-relative', dx: 12, dy: 1 },
-        { kind: 'button-relative', button: 2, down: true },
-        { kind: 'move-relative', dx: 4, dy: 2 },
-        { kind: 'button-relative', button: 0, down: true },
-        { kind: 'button-relative', button: 0, down: false },
-        { kind: 'release' }
-      ]);
-    } finally {
-      Reflect.deleteProperty(document, 'exitPointerLock');
-      Reflect.deleteProperty(document, 'pointerLockElement');
-    }
-  });
-
-  it('restores direct control when a browser reports an asynchronous pointer lock error', () => {
-    const { mouse, surface, inputs } = setup(false, true);
-    Object.defineProperty(surface, 'requestPointerLock', { value: () => undefined });
-    fireEvent.click(screen.getByRole('button', { name: 'Toggle relative input' }));
-    mouse('down', 160, 170);
-    fireEvent(document, new Event('pointerlockerror'));
-    expect(surface.hasAttribute('data-relative-pointer')).toBe(false);
-    expect(inputs()).toEqual([]);
-    mouse('down', 160, 170);
-    mouse('up', 160, 170);
-    expect(inputs()).toEqual(click(0, { x: 16_384, y: 32_768 }));
-  });
-
-  it('automatically sends game motion without locking and releases before restoring desktop clicks', () => {
-    const { mouse, surface, inputs, setHostPointerMode } = setup(false, true);
-    const requestPointerLock = vi.fn();
-    Object.defineProperty(surface, 'requestPointerLock', { value: requestPointerLock });
-    setHostPointerMode('relative');
-    fireEvent(surface, Object.defineProperties(new MouseEvent('mousemove', { bubbles: true, clientX: 200, clientY: 170 }), {
-      movementX: { value: 12 }, movementY: { value: -3 }
-    }));
-    mouse('down', 200, 170);
-    fireEvent.mouseDown(surface, { button: 0, clientX: 200, clientY: 170 });
-    setHostPointerMode('absolute');
-    mouse('down', 160, 170);
-    mouse('up', 160, 170);
-    expect(requestPointerLock).not.toHaveBeenCalled();
-    expect(inputs()).toEqual([
-      { kind: 'move-relative', dx: 12, dy: -3 },
-      { kind: 'button-relative', button: 0, down: true },
-      { kind: 'release' },
-      ...click(0, { x: 16_384, y: 32_768 })
-    ]);
-  });
-
-  it('allows desktop to override game detection and follows it again when set back to automatic', () => {
-    const { mouse, surface, inputs, setHostPointerMode } = setup(false, true);
-    setHostPointerMode('relative');
-    fireEvent.click(screen.getByRole('button', { name: 'Force desktop' }));
-    mouse('down', 160, 170);
-    mouse('up', 160, 170);
-    fireEvent.click(screen.getByRole('button', { name: 'Follow host' }));
-    expect(inputs()).toEqual(click(0, { x: 16_384, y: 32_768 }));
-    expect(surface.getAttribute('data-relative-pointer')).toBe('true');
-  });
 
   it('only forwards phone touches from the separate pad in windowed mode', () => {
     const { surface, touch, inputs } = setup();

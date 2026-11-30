@@ -1,8 +1,6 @@
 #Requires -Version 7.0
-param([string] $Destination = 'output/desktop-client', [long] $Sequence = 1, [switch] $SkipTests,
-  [string] $GStreamerRuntime, [string] $GStreamerSourceArchive)
+param([string] $Destination = 'output/desktop-client', [long] $Sequence = 1, [switch] $SkipTests, [string] $GStreamerRuntime)
 $ErrorActionPreference = 'Stop'
-if ($GStreamerSourceArchive -and -not $GStreamerRuntime) { throw 'A GStreamer source archive requires a portable runtime.' }
 $projectRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $buildRoot = [IO.Path]::GetFullPath((Join-Path $projectRoot $Destination))
 $allowedRoot = [IO.Path]::GetFullPath((Join-Path $projectRoot 'output')) + [IO.Path]::DirectorySeparatorChar
@@ -63,49 +61,8 @@ if ($GStreamerRuntime) {
   if ($LASTEXITCODE -ne 0 -or -not $probe.codecs) { throw 'The bundled GStreamer runtime failed its RTP probe.' }
   $runtime = Join-Path $payload 'runtime'
   New-Item -ItemType Directory -Path $runtime | Out-Null
-  $bundledGst = Join-Path $runtime 'gstreamer'
-  Copy-Item -Recurse -LiteralPath $gst -Destination $bundledGst
+  Copy-Item -Recurse -LiteralPath $gst -Destination (Join-Path $runtime 'gstreamer')
   Add-Content -LiteralPath (Join-Path $payload 'THIRD-PARTY-NOTICES.txt') -Value 'Python embeddable distribution: https://www.python.org/downloads/release/python-31210/. GStreamer Python wheels: https://gstreamer.freedesktop.org/download/. License files are in the bundled runtime and its installed wheel metadata.'
-  $sitePackages = Join-Path $bundledGst 'Lib/site-packages'
-  $dllEntry = 'gstreamer_plugins/lib/gstreamer-1.0/gstwebrtc.dll'
-  $dll = Join-Path $sitePackages $dllEntry
-  $fixedDllSha = '26ff8583b50432179821ab2a33b78ca7148c27fbf85e70f066c8cb0da44a6981'
-  $usesBackport = (Test-Path -LiteralPath $dll -PathType Leaf) -and (Get-FileHash -LiteralPath $dll -Algorithm SHA256).Hash -eq $fixedDllSha
-  if ($GStreamerSourceArchive -and -not $usesBackport) { throw 'The GStreamer source archive is for the verified WebRTC backport runtime.' }
-  if ($usesBackport) {
-    $sourcePackage = Join-Path $payload 'third-party/gstreamer-webrtc'
-    New-Item -ItemType Directory -Path $sourcePackage | Out-Null
-    $archiveName = 'gst-plugins-bad-1.28.9.tar.xz'
-    $archivePath = Join-Path $sourcePackage $archiveName
-    if ($GStreamerSourceArchive) {
-      Copy-Item -LiteralPath $GStreamerSourceArchive -Destination $archivePath
-    } else {
-      Invoke-WebRequest -Uri "https://gstreamer.freedesktop.org/src/gst-plugins-bad/$archiveName" -OutFile $archivePath
-    }
-    if ((Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash -ne '4a4e0b7bf84f868378c48f143a7ac3a98923b488a5b74f1a35ba46bc3c43f6b1') {
-      throw 'GStreamer WebRTC corresponding source archive hash mismatch.'
-    }
-    $recipe = Join-Path $PSScriptRoot 'gstreamer-webrtc-backport'
-    $patch = 'fbd5edbd6d63f4a3069d7f232214554c5493d0b4.patch'
-    foreach ($file in @('README.md', 'build.cmd', 'config.h', $patch)) {
-      Copy-Item -LiteralPath (Join-Path $recipe $file) -Destination $sourcePackage
-    }
-    if ((Get-FileHash -LiteralPath (Join-Path $sourcePackage $patch) -Algorithm SHA256).Hash -ne '4b59287763b5e5c31515088b38af6e8ad188a5eecacb7b647cd27ed3878e31e1') {
-      throw 'GStreamer WebRTC backport patch hash mismatch.'
-    }
-
-    $record = Join-Path $sitePackages 'gstreamer_plugins-1.28.9.dist-info/RECORD'
-    $rows = [IO.File]::ReadAllLines($record)
-    $recordPrefix = "$dllEntry,"
-    $matchingRows = @($rows | Where-Object { $_.StartsWith($recordPrefix, [StringComparison]::Ordinal) })
-    if ($matchingRows.Count -ne 1) { throw 'Unexpected GStreamer WebRTC wheel RECORD entry.' }
-    $hashBytes = [byte[]]([regex]::Matches($fixedDllSha, '..') | ForEach-Object { [Convert]::ToByte($_.Value, 16) })
-    $base64Hash = [Convert]::ToBase64String($hashBytes).TrimEnd('=').Replace('+', '-').Replace('/', '_')
-    $dllSize = (Get-Item -LiteralPath $dll).Length
-    $rows | ForEach-Object { if ($_ -eq $matchingRows[0]) { "${recordPrefix}sha256=$base64Hash,$dllSize" } else { $_ } } |
-      Set-Content -LiteralPath $record -Encoding utf8NoBOM
-    Add-Content -LiteralPath (Join-Path $payload 'THIRD-PARTY-NOTICES.txt') -Value 'GStreamer WebRTC gstwebrtc.dll (LGPL) is modified by Babagan, applying upstream fbd5edbd6d63f4a3069d7f232214554c5493d0b4 on 2026-12-01. Corresponding source, patch, license text in the source archive, and build instructions are included in third-party/gstreamer-webrtc/.'
-  }
 }
 $versionMatch = [regex]::Match((Get-Content -LiteralPath (Join-Path $source 'Package.cs') -Raw), 'Version = "([0-9.]+)"')
 $version = $versionMatch.Groups[1].Value

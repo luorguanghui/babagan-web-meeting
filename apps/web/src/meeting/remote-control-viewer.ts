@@ -1,5 +1,5 @@
-import { isRelativeInput, parseRemoteControlMessage, sendRemoteControlMessage, supersedesRemoteHover, REMOTE_LEASE_TIMEOUT_MS, REMOTE_PULSE_INTERVAL_MS,
-  REMOTE_REQUEST_TIMEOUT_MS, type RemoteEndReason, type RemoteInput, type RemotePointerMode } from './remote-control-protocol.js';
+import { parseRemoteControlMessage, sendRemoteControlMessage, supersedesRemoteHover, REMOTE_LEASE_TIMEOUT_MS, REMOTE_PULSE_INTERVAL_MS,
+  REMOTE_REQUEST_TIMEOUT_MS, type RemoteEndReason, type RemoteInput } from './remote-control-protocol.js';
 
 interface ViewerLink {
   channel: RTCDataChannel;
@@ -12,8 +12,6 @@ interface ViewerLink {
 export interface RemoteControlViewerStatus {
   phase: 'unavailable' | 'ready' | 'requesting' | 'active';
   reason?: RemoteEndReason;
-  relativePointer?: boolean;
-  pointerMode?: RemotePointerMode;
 }
 
 export class RemoteControlViewer {
@@ -69,10 +67,6 @@ export class RemoteControlViewer {
       if (!this.id || message.id !== this.id) return;
       if (message.type === 'ended') this.finish(message.reason, false);
       if (message.type === 'ack' && this.status?.phase === 'active') this.lastAck = Date.now();
-      if (message.type === 'relative-pointer' && this.status?.phase === 'active') this.update({ ...this.status, relativePointer: true });
-      if (message.type === 'pointer-mode' && this.status?.phase === 'active' && this.status.relativePointer) {
-        this.update({ ...this.status, pointerMode: message.mode });
-      }
       if (message.type === 'granted' && this.status?.phase === 'requesting') {
         clearTimeout(this.timeout);
         if (!this.available()) { this.finish('unavailable'); return; }
@@ -108,7 +102,6 @@ export class RemoteControlViewer {
     const { id, link } = this;
     if (this.status?.phase !== 'active' || !id || !link) return false;
     if (!this.available()) { this.finish('unavailable'); return false; }
-    if (isRelativeInput(event) && !this.status.relativePointer) return false;
     const pending = this.pendingMove;
     this.pendingMove = undefined;
     // Accept the latest position locally without queuing old coordinates ahead of clicks and keys.
@@ -118,7 +111,7 @@ export class RemoteControlViewer {
       this.finish('unavailable'); return false;
     }
     if (sendRemoteControlMessage(link.channel, { type: 'input', id, event })) {
-      if (event.kind === 'button' || event.kind === 'button-relative') {
+      if (event.kind === 'button') {
         if (event.down) this.pressedButtons.add(event.button);
         else this.pressedButtons.delete(event.button);
       } else if (event.kind === 'release') this.pressedButtons.clear();
@@ -129,7 +122,6 @@ export class RemoteControlViewer {
   };
 
   stop = (): void => { if (this.id) this.finish(); };
-  discardPendingMove(): void { this.pendingMove = undefined; }
 
   private available(): boolean {
     return this.signalingAvailable && this.link?.advertised === true && this.link.pc.connectionState === 'connected'
@@ -157,8 +149,7 @@ export class RemoteControlViewer {
   }
 
   private update(status?: RemoteControlViewerStatus): void {
-    if (this.status?.phase === status?.phase && this.status?.reason === status?.reason
-      && this.status?.relativePointer === status?.relativePointer && this.status?.pointerMode === status?.pointerMode) return;
+    if (this.status?.phase === status?.phase && this.status?.reason === status?.reason) return;
     this.status = status;
     for (const listener of this.listeners) listener();
   }

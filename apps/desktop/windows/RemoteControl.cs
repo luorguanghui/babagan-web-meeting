@@ -58,61 +58,10 @@ namespace Babagan {
     }
   }
 
-  internal sealed class RemotePointerMode {
-    const int StableSamples = 2, RecenterTolerance = 4, TargetTolerance = 12;
-    IntPtr foreground, recenteredWindow;
-    Point? position, requested, lastMiss;
-    int changing, misses, idleSamples;
-    internal bool Relative { get; private set; }
-
-    internal void AbsoluteMove(Point target) { requested = target; }
-
-    internal void Observe(IntPtr window, uint cursorFlags, bool confined, bool fullscreen, Point current) {
-      bool sameWindow = window == foreground;
-      bool hidden = window != IntPtr.Zero && cursorFlags == 0; // Windows uses a separate flag for touch/pen suppression.
-      if (!sameWindow || !hidden || !fullscreen) ClearMisses();
-      else if (requested.HasValue) {
-        if (position.HasValue && Near(current, position.Value, RecenterTolerance) && !Near(current, requested.Value, TargetTolerance)) {
-          if (!lastMiss.HasValue || !Near(lastMiss.Value, requested.Value, TargetTolerance)) {
-            lastMiss = requested;
-            misses++;
-            idleSamples = 0;
-          }
-        } else ClearMisses();
-      } else if (++idleSamples >= 4) ClearMisses();
-
-      if (!sameWindow && !Relative) changing = 0;
-      foreground = window;
-      position = current;
-      requested = null;
-
-      bool recentered = misses >= StableSamples;
-      if (recentered) recenteredWindow = window;
-      bool shouldBeRelative = hidden && (confined || fullscreen && recenteredWindow == window);
-      if (shouldBeRelative == Relative) { changing = 0; return; }
-      if (++changing < StableSamples && !recentered) return;
-      Relative = shouldBeRelative;
-      if (!Relative) recenteredWindow = IntPtr.Zero;
-      changing = 0;
-    }
-
-    internal void Reset() {
-      foreground = recenteredWindow = IntPtr.Zero;
-      Relative = false;
-      requested = position = null;
-      changing = 0;
-      ClearMisses();
-    }
-
-    void ClearMisses() { lastMiss = null; misses = idleSamples = 0; }
-    static bool Near(Point a, Point b, int tolerance) { return Math.Abs(a.X - b.X) <= tolerance && Math.Abs(a.Y - b.Y) <= tolerance; }
-  }
-
   internal sealed class RemoteControl : IDisposable {
     readonly Form meeting;
     readonly RemoteControlLease lease;
     readonly RemoteInput input = new RemoteInput();
-    readonly RemotePointerMode pointerMode = new RemotePointerMode();
     readonly Timer watchdog = new Timer { Interval = 250 };
     readonly Action<string> stopped;
     DesktopConsentNotice consent;
@@ -129,7 +78,6 @@ namespace Babagan {
         () => clock.ElapsedMilliseconds, OnStopped);
       watchdog.Tick += (_, e) => {
         lease.Check();
-        if (lease.Active) ObservePointer();
         if (!lease.Active && input.HasHeldInput && RemoteInput.IsOrdinaryDesktop()) input.Release();
         if (consent == null && !lease.Active && !input.HasHeldInput) watchdog.Stop();
       };
@@ -161,47 +109,12 @@ namespace Babagan {
 
     internal bool Apply(string id, Dictionary<string, object> command) {
       if (!lease.AcceptsInput(id)) return false;
-      if (input.Apply(command, activity != null && activity.HasStopHotkey)) {
-        if ((string)command["kind"] == "move") {
-          var bounds = Screen.PrimaryScreen.Bounds;
-          pointerMode.AbsoluteMove(new Point(bounds.Left + (int)Math.Round((int)command["x"] * (bounds.Width - 1) / 65535d),
-            bounds.Top + (int)Math.Round((int)command["y"] * (bounds.Height - 1) / 65535d)));
-        }
-        return true;
-      }
+      if (input.Apply(command, activity != null && activity.HasStopHotkey)) return true;
       lease.Stop(id);
       return false;
     }
     internal bool Pulse(string id) { return lease.Pulse(id); }
-    internal bool RelativePointer { get { return pointerMode.Relative; } }
     internal void Stop(string id = null) { lease.Stop(id); }
-
-    void ObservePointer() {
-      var window = GetForegroundWindow();
-      var cursor = new CursorInfo { Size = Marshal.SizeOf(typeof(CursorInfo)) };
-      PointerRect clip, app;
-      if (window == IntPtr.Zero || window == meeting.Handle || window == GetShellWindow() || window == GetDesktopWindow()
-        || !GetCursorInfo(ref cursor) || !GetClipCursor(out clip) || !GetWindowRect(window, out app)) {
-        pointerMode.Observe(IntPtr.Zero, 0, false, false, Point.Empty);
-        return;
-      }
-      var screen = Screen.PrimaryScreen.Bounds;
-      const int edgeTolerance = 8;
-      bool confined = clip.Left > screen.Left + edgeTolerance || clip.Top > screen.Top + edgeTolerance
-        || clip.Right < screen.Right - edgeTolerance || clip.Bottom < screen.Bottom - edgeTolerance;
-      bool fullscreen = app.Left <= screen.Left + edgeTolerance && app.Top <= screen.Top + edgeTolerance
-        && app.Right >= screen.Right - edgeTolerance && app.Bottom >= screen.Bottom - edgeTolerance;
-      pointerMode.Observe(window, cursor.Flags, confined, fullscreen, cursor.Position);
-    }
-
-    [StructLayout(LayoutKind.Sequential)] struct CursorInfo { internal int Size; internal uint Flags; internal IntPtr Handle; internal Point Position; }
-    [StructLayout(LayoutKind.Sequential)] struct PointerRect { internal int Left, Top, Right, Bottom; }
-    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
-    [DllImport("user32.dll")] static extern IntPtr GetShellWindow();
-    [DllImport("user32.dll")] static extern IntPtr GetDesktopWindow();
-    [DllImport("user32.dll")] static extern bool GetCursorInfo(ref CursorInfo info);
-    [DllImport("user32.dll")] static extern bool GetClipCursor(out PointerRect rect);
-    [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr window, out PointerRect rect);
 
     DesktopActivityNotice ActivityNotice() {
       if (activity == null) activity = new DesktopActivityNotice(meeting);
@@ -215,7 +128,6 @@ namespace Babagan {
     }
 
     void OnStopped(string id) {
-      pointerMode.Reset();
       input.Release();
       DismissConsent();
       var notice = activity;

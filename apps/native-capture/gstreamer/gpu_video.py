@@ -1,9 +1,6 @@
 """Windows DXGI to NVENC using Direct3D11 textures for every raw frame."""
 
 from collections import deque
-import ctypes
-from ctypes import wintypes
-from functools import cache
 import re
 import threading
 import time
@@ -15,35 +12,6 @@ _ENCODED_CAPS = {
     'h265': 'video/x-h265,profile=main,stream-format=byte-stream,alignment=au',
     'h264': 'video/x-h264,profile=constrained-baseline,stream-format=byte-stream,alignment=au',
 }
-
-
-@cache
-def _input_desktop_functions():
-    user32 = ctypes.WinDLL('user32')
-    open_desktop = user32.OpenInputDesktop
-    open_desktop.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
-    open_desktop.restype = wintypes.HANDLE
-    read_information = user32.GetUserObjectInformationW
-    read_information.argtypes = (wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD, wintypes.LPDWORD)
-    read_information.restype = wintypes.BOOL
-    close_desktop = user32.CloseDesktop
-    close_desktop.argtypes = (wintypes.HANDLE,)
-    close_desktop.restype = wintypes.BOOL
-    return open_desktop, read_information, close_desktop
-
-
-def _ordinary_desktop_available():
-    open_desktop, read_information, close_desktop = _input_desktop_functions()
-    desktop = open_desktop(0, False, 1)  # DESKTOP_READOBJECTS
-    if not desktop:
-        return False
-    try:
-        name = ctypes.create_unicode_buffer(32)
-        required = wintypes.DWORD()
-        return bool(read_information(desktop, 2, name, ctypes.sizeof(name), ctypes.byref(required))  # UOI_NAME
-                    and name.value == 'Default')
-    finally:
-        close_desktop(desktop)
 
 
 def _video_rate(bitrate_bps):
@@ -273,12 +241,8 @@ class GpuVideo:
         buffer = info.get_buffer()
         if buffer is None:
             return self.gst.PadProbeReturn.OK
-        if self.verify_dxgi:
-            if self.source.get_property('capture-api').value_nick != 'dxgi':
-                return self._error('The authorized monitor could not be captured using DXGI')
-            # GStreamer retries lost DXGI duplication. Forward new frames only on the ordinary desktop.
-            if stage == 'capture' and not _ordinary_desktop_available():
-                return self.gst.PadProbeReturn.DROP
+        if self.verify_dxgi and self.source.get_property('capture-api').value_nick != 'dxgi':
+            return self._error('The authorized monitor could not be captured using DXGI')
         if not buffer.n_memory():
             return self._error('GPU video did not produce a Direct3D11 texture')
         for index in range(buffer.n_memory()):

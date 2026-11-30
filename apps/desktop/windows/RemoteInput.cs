@@ -7,8 +7,7 @@ using System.Text;
 namespace Babagan {
   internal sealed class RemoteInput {
     const uint KeyUp = 2, Unicode = 4, Extended = 1, ScanCode = 8;
-    const uint MoveRelative = 0x0001, MoveAbsolute = 0x8001, VerticalWheel = 0x0800, HorizontalWheel = 0x1000;
-    const int MaxRelativeDelta = 2048;
+    const uint MoveAbsolute = 0x8001, VerticalWheel = 0x0800, HorizontalWheel = 0x1000;
     static readonly uint[] ButtonFlags = { 0x0002, 0x0020, 0x0008 };
     // KeyboardEvent.code names physical positions. Windows translates the
     // matching set-1 scan code through the layout of the remote application.
@@ -60,43 +59,27 @@ namespace Babagan {
         case "text":
           string text;
           return input.Count == 2 && StringValue(input, "text", out text) && text.Length > 0 && text.Length <= 256 && text.IndexOf('\0') < 0 && SendText(text);
-        case "move-relative":
-          int dx, dy;
-          return input.Count == 3 && IntegerValue(input, "dx", -MaxRelativeDelta, MaxRelativeDelta, out dx)
-            && IntegerValue(input, "dy", -MaxRelativeDelta, MaxRelativeDelta, out dy) && (dx != 0 || dy != 0) && Send(Mouse(MoveRelative, dx, dy));
-        case "button-relative": return input.Count == 3 && SendButton(input);
-        case "wheel-relative": return input.Count == 3 && SendWheel(input);
       }
       int x, y;
       if (!IntegerValue(input, "x", 0, 65535, out x) || !IntegerValue(input, "y", 0, 65535, out y)) return false;
       var move = Mouse(MoveAbsolute, x, y);
       switch (kind) {
         case "move": return input.Count == 3 && Send(move);
-        case "button": return input.Count == 5 && SendButton(input, move);
-        case "wheel": return input.Count == 5 && SendWheel(input, move);
+        case "button":
+          int button; bool buttonDown;
+          if (input.Count != 5 || !IntegerValue(input, "button", 0, 2, out button) || !BooleanValue(input, "down", out buttonDown)) return false;
+          if (!buttonDown && !heldButtons.Contains(button)) return true;
+          if (!Send(move, Mouse(buttonDown ? ButtonFlags[button] : ButtonFlags[button] << 1))) return false;
+          if (buttonDown) heldButtons.Add(button); else heldButtons.Remove(button);
+          return true;
+        case "wheel":
+          int dx, dy;
+          if (input.Count != 5 || !IntegerValue(input, "dx", -1200, 1200, out dx) || !IntegerValue(input, "dy", -1200, 1200, out dy) || dx == 0 && dy == 0) return false;
+          if (dy == 0) return Send(move, Mouse(HorizontalWheel, data: dx));
+          if (dx == 0) return Send(move, Mouse(VerticalWheel, data: -dy));
+          return Send(move, Mouse(VerticalWheel, data: -dy), Mouse(HorizontalWheel, data: dx));
         default: return false;
       }
-    }
-
-    bool SendButton(Dictionary<string, object> input, NativeInput? move = null) {
-      int button; bool down;
-      if (!IntegerValue(input, "button", 0, 2, out button) || !BooleanValue(input, "down", out down)) return false;
-      if (!down && !heldButtons.Contains(button)) return true;
-      var press = Mouse(down ? ButtonFlags[button] : ButtonFlags[button] << 1);
-      if (!(move.HasValue ? Send(move.Value, press) : Send(press))) return false;
-      if (down) heldButtons.Add(button); else heldButtons.Remove(button);
-      return true;
-    }
-
-    bool SendWheel(Dictionary<string, object> input, NativeInput? move = null) {
-      int dx, dy;
-      if (!IntegerValue(input, "dx", -1200, 1200, out dx) || !IntegerValue(input, "dy", -1200, 1200, out dy) || dx == 0 && dy == 0) return false;
-      var events = new NativeInput[(move.HasValue ? 1 : 0) + (dy != 0 ? 1 : 0) + (dx != 0 ? 1 : 0)];
-      int index = 0;
-      if (move.HasValue) events[index++] = move.Value;
-      if (dy != 0) events[index++] = Mouse(VerticalWheel, data: -dy);
-      if (dx != 0) events[index] = Mouse(HorizontalWheel, data: dx);
-      return Send(events);
     }
 
     internal bool Release() {

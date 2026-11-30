@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Drawing;
 using System.Runtime.InteropServices;
 
 namespace Babagan {
@@ -38,52 +37,6 @@ namespace Babagan {
       now += 25001;
       Check(!lease.Approve(First) && stopped == 3, "An expired prompt cannot be approved");
 
-      var pointer = new RemotePointerMode();
-      var foreground = new IntPtr(1);
-      var center = new Point(960, 540);
-      pointer.Observe(foreground, 2, true, true, center);
-      pointer.Observe(foreground, 2, true, true, center);
-      Check(!pointer.Relative, "Windows touch/pen suppression never activates relative mouse input");
-      pointer.Observe(foreground, 1, true, true, center);
-      pointer.Observe(foreground, 1, true, true, center);
-      Check(!pointer.Relative, "A visible Windows cursor remains absolute regardless of its shape");
-      pointer.Observe(foreground, 0, true, true, center);
-      Check(!pointer.Relative, "One hidden and confined sample cannot switch modes");
-      pointer.Observe(foreground, 0, true, true, center);
-      Check(pointer.Relative, "Sustained hidden and confined cursor enters relative mode");
-      pointer.Observe(foreground, 0, false, true, center);
-      pointer.Observe(foreground, 0, false, true, center);
-      Check(!pointer.Relative, "Releasing confinement restores absolute even in the same hidden fullscreen window");
-      pointer.Observe(foreground, 0, true, true, center);
-      pointer.Observe(foreground, 0, true, true, center);
-      pointer.Observe(foreground, 1, true, true, center);
-      Check(pointer.Relative, "One visible cursor sample cannot end a game gesture");
-      pointer.Observe(foreground, 1, false, false, center);
-      Check(!pointer.Relative, "A sustained visible cursor returns to desktop format");
-
-      pointer.Observe(foreground, 0, false, true, center);
-      pointer.Observe(foreground, 0, false, true, center);
-      Check(!pointer.Relative, "An idle hidden foreground fullscreen cursor is inconclusive");
-      pointer.AbsoluteMove(new Point(840, 500));
-      pointer.Observe(foreground, 0, false, true, new Point(840, 500));
-      pointer.AbsoluteMove(new Point(800, 500));
-      pointer.Observe(foreground, 0, false, true, new Point(800, 500));
-      Check(!pointer.Relative, "Fullscreen absolute movement that reaches its destination stays in desktop mode");
-      pointer.Observe(foreground, 0, false, true, center);
-      pointer.AbsoluteMove(new Point(700, 600));
-      pointer.Observe(foreground, 0, false, true, center);
-      Check(!pointer.Relative, "A single recentered absolute movement is inconclusive");
-      pointer.AbsoluteMove(new Point(1200, 600));
-      pointer.Observe(foreground, 0, false, true, center);
-      Check(pointer.Relative, "Distinct absolute targets snapping to the same point trigger relative format");
-      pointer.Observe(foreground, 0, false, true, center);
-      Check(pointer.Relative, "Relative input maintains game format after absolute attempts stop");
-      pointer.Observe(new IntPtr(2), 0, false, true, center);
-      pointer.Observe(new IntPtr(2), 0, false, true, center);
-      Check(!pointer.Relative, "A different fullscreen foreground is evaluated independently");
-      pointer.Reset();
-      Check(!pointer.Relative, "A new grant starts in desktop format");
-
       var injected = new List<RemoteInput.NativeInput>();
       var input = new RemoteInput(events => { injected.AddRange(events); return (uint)events.Length; });
       Check(Marshal.SizeOf(typeof(RemoteInput.NativeInput)) == 40, "Win32 INPUT is 40 bytes on x64");
@@ -96,26 +49,6 @@ namespace Babagan {
         && injected[1].Data.Mouse.X == 65535 && injected[2].Data.Mouse.Flags == 2, "Native input fields match the Windows ABI");
       Check(input.Release() && (injected[3].Data.Keyboard.Flags & 2) != 0 && injected[4].Data.Mouse.Flags == 4, "Revocation releases only remotely held inputs");
       Check(input.Release() && injected.Count == 5, "Releasing twice injects no more input");
-      injected.Clear();
-      Check(input.Apply(new Dictionary<string, object> { { "kind", "move-relative" }, { "dx", -2048 }, { "dy", 2048 } })
-        && injected.Count == 1 && injected[0].Data.Mouse.Flags == 1 && injected[0].Data.Mouse.X == -2048 && injected[0].Data.Mouse.Y == 2048,
-        "Relative motion reaches SendInput as signed deltas");
-      Check(!input.Apply(new Dictionary<string, object> { { "kind", "move-relative" }, { "dx", 2049 }, { "dy", 0 } })
-        && !input.Apply(new Dictionary<string, object> { { "kind", "move-relative" }, { "dx", 0 }, { "dy", 0 } })
-        && !input.Apply(new Dictionary<string, object> { { "kind", "move-relative" }, { "dx", 1.25 }, { "dy", 0 } })
-        && !input.Apply(new Dictionary<string, object> { { "kind", "move-relative" }, { "dx", 1 }, { "dy", 0 }, { "x", 1 } })
-        && injected.Count == 1, "Reject invalid deltas at the native boundary");
-      Check(input.Apply(new Dictionary<string, object> { { "kind", "button-relative" }, { "button", 2 }, { "down", true } })
-        && input.Apply(new Dictionary<string, object> { { "kind", "wheel-relative" }, { "dx", -120 }, { "dy", 240 } })
-        && !input.Apply(new Dictionary<string, object> { { "kind", "wheel-relative" }, { "dx", 1201 }, { "dy", 0 } })
-        && injected.Count == 4 && injected[1].Data.Mouse.Flags == 8
-        && injected[2].Data.Mouse.Flags == 0x0800 && injected[2].Data.Mouse.Data == -240
-        && injected[3].Data.Mouse.Flags == 0x1000 && injected[3].Data.Mouse.Data == -120,
-        "Relative right click and wheel never reposition the cursor");
-      Check(input.Release() && injected.Count == 5 && injected[4].Data.Mouse.Flags == 0x0010,
-        "Revocation releases buttons pressed in relative mode");
-      Check(input.Apply(new Dictionary<string, object> { { "kind", "move" }, { "x", 10 }, { "y", 20 } })
-        && injected.Count == 6 && injected[5].Data.Mouse.Flags == 0x8001, "A desktop coordinate after relative mode still moves absolutely");
       injected.Clear();
       Check(input.Apply(new Dictionary<string, object> { { "kind", "text" }, { "text", "你🙂" } }), "Unicode text succeeds");
       Check(injected.Count == 6 && injected[0].Data.Keyboard.Scan == '你' && injected[1].Data.Keyboard.Flags == 6, "Unicode input emits UTF-16 down/up pairs");

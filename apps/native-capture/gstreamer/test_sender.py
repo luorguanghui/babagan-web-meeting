@@ -2,7 +2,6 @@ import io
 import struct
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
 
 import sender
 
@@ -53,42 +52,6 @@ class SenderProtocolTest(unittest.TestCase):
         pair.remote = candidate('srflx')
         self.assertTrue(sender.is_direct_pair(*sender.selected_candidate_types(pair)))
         self.assertEqual(sender.selected_candidate_types(None), (None, None))
-
-    def test_default_and_explicit_relay_leave_ice_agent_alone(self):
-        peer = Mock()
-        with patch.dict('os.environ', {}, clear=True):
-            sender.configure_local_ice_address(peer, 'all')
-        with patch.dict('os.environ', {'BABAGAN_GSTREAMER_ICE_LOCAL_IPV4': '192.168.10.25'}):
-            sender.configure_local_ice_address(peer, 'relay')
-        self.assertEqual(peer.mock_calls, [])
-
-    def test_explicit_ice_address_requires_the_verified_binary_before_accessing_the_agent(self):
-        peer = Mock()
-        with patch.dict('os.environ', {'BABAGAN_GSTREAMER_ICE_LOCAL_IPV4': '192.168.10.25'}):
-            with patch.object(sender, 'has_fixed_ice_agent', return_value=False):
-                with self.assertRaisesRegex(ValueError, 'verified GStreamer'):
-                    sender.configure_local_ice_address(peer, 'all')
-        peer.get_property.assert_not_called()
-
-    def test_fixed_runtime_still_requires_an_active_physical_address(self):
-        peer = Mock()
-        with patch.dict('os.environ', {'BABAGAN_GSTREAMER_ICE_LOCAL_IPV4': '192.168.10.25'}):
-            with patch.object(sender, 'has_fixed_ice_agent', return_value=True):
-                with patch.object(sender, 'is_physical_ipv4', return_value=False):
-                    with self.assertRaisesRegex(ValueError, 'physical adapter'):
-                        sender.configure_local_ice_address(peer, 'all')
-        peer.get_property.assert_not_called()
-
-    def test_verified_and_physical_address_is_added_before_gathering(self):
-        agent = Mock()
-        peer = Mock()
-        peer.get_property.return_value = agent
-        with patch.dict('os.environ', {'BABAGAN_GSTREAMER_ICE_LOCAL_IPV4': '192.168.10.25'}):
-            with patch.object(sender, 'has_fixed_ice_agent', return_value=True):
-                with patch.object(sender, 'is_physical_ipv4', return_value=True):
-                    sender.configure_local_ice_address(peer, 'all')
-        peer.get_property.assert_called_once_with('ice-agent')
-        agent.emit.assert_called_once_with('add-local-ip-address', '192.168.10.25')
 
 
 if __name__ == '__main__':
