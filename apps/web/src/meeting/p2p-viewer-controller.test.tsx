@@ -332,6 +332,21 @@ describe('p2p viewer controller', () => {
       ice: { state: 'new', attemptReason: 'remote-offer', lastRetryReason: 'ice-failed' }
     });
   });
+  it('records ICE-server reachability only for gathering error 701', async () => {
+    const { controller } = makeHarness();
+    await controller.acceptOffer('sharer-1', 'offer');
+    const pc = FakeRTCPeerConnection.instances[0] as unknown as RTCPeerConnection;
+
+    pc.onicecandidateerror?.({ errorCode: 401 } as RTCPeerConnectionIceErrorEvent);
+    expect((await controller.getQualitySource())?.ice).toMatchObject({ localCandidateErrors: 1 });
+    expect((await controller.getQualitySource())?.ice?.iceServerUnreachableErrors).toBeUndefined();
+
+    pc.onicecandidateerror?.({ errorCode: 701 } as RTCPeerConnectionIceErrorEvent);
+    expect((await controller.getQualitySource())?.ice).toMatchObject({
+      localCandidateErrors: 2, iceServerUnreachableErrors: 1
+    });
+  });
+
   it('retries unanswered peer recovery once per negotiation window and stops on close', async () => {
     const { controller, signaling } = makeHarness();
     await controller.acceptOffer('sharer-1', 'offer');

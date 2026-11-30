@@ -79,6 +79,7 @@ export class ScreenShareQualityRecorder {
   private sending = false;
   private unavailable = false;
   private legacyQualitySchema = false;
+  private legacyIceEvidence = false;
   private retry?: Batch;
   private retryAt = 0;
 
@@ -150,6 +151,23 @@ export class ScreenShareQualityRecorder {
   }
 
   private async uploadReport(report: ScreenShareQualityReport): Promise<void> {
+    if (report.samples.some(sample => sample.links.some(link => link.ice?.evidence !== undefined))) {
+      if (!this.legacyIceEvidence && !this.legacyQualitySchema) {
+        try { return await this.upload(report); }
+        catch (error) {
+          if (!(error instanceof ApiRequestError) || error.status !== 400) throw error;
+        }
+      }
+      await this.uploadReport({
+        ...report, samples: report.samples.map(sample => ({
+          ...sample, links: sample.links.map(link => link.ice?.evidence === undefined ? link : ({
+            ...link, ice: { ...link.ice, evidence: undefined }
+          }))
+        }))
+      });
+      this.legacyIceEvidence = true;
+      return;
+    }
     if (!report.samples.some(sample => sample.playback?.cadence
       || sample.links.some(link => link.project || link.viewerLinkKey || link.nativeFallback || link.nativeFailure || link.requestedEngine || link.requestedCodec))) {
       return this.upload(report);

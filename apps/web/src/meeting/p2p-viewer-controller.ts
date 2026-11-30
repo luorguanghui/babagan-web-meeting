@@ -67,6 +67,7 @@ interface ViewerPcSession {
   startedAt: number;
   attemptReason: ScreenIceAttemptReason;
   localCandidateErrors: number;
+  iceServerUnreachableErrors?: number;
   remoteCandidateErrors: number;
   recoveryReason?: ScreenIceRetryReason;
   turnProvider: P2pTurnProvider;
@@ -340,6 +341,7 @@ export class P2pViewerController {
         lastRetryReason: lastRetry?.reason,
         lastRetryAgoMs: lastRetry && iceElapsedMs(now, lastRetry.at),
         localCandidateErrors: session.localCandidateErrors,
+        iceServerUnreachableErrors: session.iceServerUnreachableErrors,
         remoteCandidateErrors: session.remoteCandidateErrors
       },
       report, project: session.project?.getStats()
@@ -424,7 +426,12 @@ export class P2pViewerController {
       session.project.acceptChannel(event.channel);
     };
     pc.onicecandidate = (event) => this.handleLocalCandidate(session, event);
-    pc.onicecandidateerror = () => { session.localCandidateErrors = incrementIceCounter(session.localCandidateErrors); };
+    pc.onicecandidateerror = (event) => {
+      session.localCandidateErrors = incrementIceCounter(session.localCandidateErrors);
+      if (event.errorCode === 701) {
+        session.iceServerUnreachableErrors = incrementIceCounter(session.iceServerUnreachableErrors ?? 0);
+      }
+    };
     pc.oniceconnectionstatechange = () => this.handleIceConnectionState(session);
     return session;
   }

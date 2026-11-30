@@ -9,9 +9,11 @@ export type ScreenIceAttemptReason = ScreenShareIceQuality['attemptReason'];
 export type ScreenIcePolicyReason = ScreenShareIceQuality['policyReason'];
 export type ScreenIceSource = Pick<ScreenShareIceQuality,
   'requestedPolicy' | 'appliedPolicy' | 'policyReason' | 'state' | 'gatheringState' | 'ageMs' | 'attemptReason'
-  | 'lastRetryReason' | 'lastRetryAgoMs' | 'localCandidateErrors' | 'remoteCandidateErrors'>;
+  | 'lastRetryReason' | 'lastRetryAgoMs' | 'localCandidateErrors' | 'remoteCandidateErrors'> & { iceServerUnreachableErrors?: number };
 
 type Stat = RTCStats & Record<string, unknown>;
+type IceEvidence = NonNullable<ScreenShareIceQuality['evidence']>;
+type IceAdapter = NonNullable<IceEvidence['selectedLocalAdapter']>;
 
 export function iceElapsedMs(now: number, then: number): number {
   return Math.min(SCREEN_SHARE_ICE_AGE_MAX_MS, Math.max(0, Math.round(now - then)));
@@ -31,6 +33,23 @@ function candidateType(stat?: Stat): RTCIceCandidateType | undefined {
   }
 }
 
+function candidateAdapter(stat?: Stat): IceAdapter | undefined {
+  switch (stat?.networkType) {
+    case 'wifi':
+    case 'ethernet':
+    case 'cellular':
+    case 'vpn':
+    case 'bluetooth':
+      return stat.networkType;
+  }
+}
+
+function relayProtocol(stat?: Stat): IceEvidence['selectedRelayProtocol'] {
+  if (candidateType(stat) !== 'relay') return undefined;
+  const protocol = stat?.relayProtocol;
+  if (protocol === 'udp' || protocol === 'tcp' || protocol === 'tls') return protocol;
+}
+
 function addCounter(total: number | undefined, value: unknown): number | undefined {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
     ? Math.min(SCREEN_SHARE_ICE_COUNTER_MAX, (total ?? 0) + value)
@@ -47,6 +66,8 @@ export function readScreenIceQuality(
   let remoteDirectCandidates: number | undefined;
   let directChecksSent: number | undefined;
   let directResponsesReceived: number | undefined;
+  const evidence: IceEvidence = { iceServerUnreachableErrors: source.iceServerUnreachableErrors };
+  const directLocalAdapters = new Set<IceAdapter>();
   let transportPairId: unknown;
   let videoTransportId: unknown;
   let fallbackPair: Stat | undefined;
@@ -63,20 +84,38 @@ export function readScreenIceQuality(
       const type = candidateType(stat);
       if (type === undefined) return;
       const direct = type === 'relay' ? 0 : 1;
-      if (stat.type === 'local-candidate') localDirectCandidates = addCounter(localDirectCandidates, direct);
-      else remoteDirectCandidates = addCounter(remoteDirectCandidates, direct);
+      if (stat.type === 'local-candidate') {
+        localDirectCandidates = addCounter(localDirectCandidates, direct);
+        const adapter = candidateAdapter(stat);
+        if (direct && adapter !== undefined) directLocalAdapters.add(adapter);
+      } else remoteDirectCandidates = addCounter(remoteDirectCandidates, direct);
     }
     if (stat.type !== 'candidate-pair') return;
     if (stat.state === 'succeeded' && (stat.nominated === true || stat.selected === true)) fallbackPair ??= stat;
-    const local = candidateType(get(stat.localCandidateId));
-    const remote = candidateType(get(stat.remoteCandidateId));
-    if (!local || !remote || local === 'relay' || remote === 'relay') return;
+    const local = get(stat.localCandidateId);
+    const remote = get(stat.remoteCandidateId);
+    const localType = candidateType(local);
+    const remoteType = candidateType(remote);
+    if (!localType || !remoteType || localType === 'relay' || remoteType === 'relay') return;
     directChecksSent = addCounter(directChecksSent, stat.requestsSent);
     directResponsesReceived = addCounter(directResponsesReceived, stat.responsesReceived);
+    evidence.directChecksReceived = addCounter(evidence.directChecksReceived, stat.requestsReceived);
+    const protocol = local?.protocol;
+    if (protocol === remote?.protocol && (protocol === 'udp' || protocol === 'tcp')) {
+      evidence.directUdpPairs = addCounter(evidence.directUdpPairs, Number(protocol === 'udp'));
+      evidence.directTcpPairs = addCounter(evidence.directTcpPairs, Number(protocol === 'tcp'));
+    }
+    if (typeof stat.state === 'string') {
+      evidence.directSucceededPairs = addCounter(evidence.directSucceededPairs, Number(stat.state === 'succeeded'));
+    }
   });
 
   const pair = get(get(videoTransportId)?.selectedCandidatePairId) ?? get(transportPairId) ?? fallbackPair;
-  const localCandidateType = candidateType(get(pair?.localCandidateId));
+  const selectedLocal = get(pair?.localCandidateId);
+  evidence.selectedLocalAdapter = candidateAdapter(selectedLocal);
+  evidence.selectedRelayProtocol = relayProtocol(selectedLocal);
+  if (directLocalAdapters.size > 0) evidence.directLocalAdapters = [...directLocalAdapters].sort();
+  const localCandidateType = candidateType(selectedLocal);
   const remoteCandidateType = candidateType(get(pair?.remoteCandidateId));
   const selectedReason = localCandidateType === 'relay' || remoteCandidateType === 'relay' ? 'relay-pair'
     : localCandidateType && remoteCandidateType ? 'direct-pair'
@@ -99,6 +138,7 @@ export function readScreenIceQuality(
     localDirectCandidates,
     remoteDirectCandidates,
     directChecksSent,
-    directResponsesReceived
+    directResponsesReceived,
+    evidence: Object.values(evidence).some(value => value !== undefined) ? evidence : undefined
   };
 }

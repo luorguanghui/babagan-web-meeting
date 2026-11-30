@@ -194,6 +194,7 @@ interface ViewerSession {
   attemptReason: ScreenIceAttemptReason;
   lastIceRetry?: { reason: ScreenIceRetryReason; at: number };
   localCandidateErrors: number;
+  iceServerUnreachableErrors?: number;
   remoteCandidateErrors: number;
   turnProvider: P2pTurnProvider;
   videoSender?: RTCRtpSender;
@@ -528,6 +529,7 @@ class P2pShareControllerImpl implements P2pShareController {
           lastRetryReason: lastRetry?.reason,
           lastRetryAgoMs: lastRetry && iceElapsedMs(now, lastRetry.at),
           localCandidateErrors: session.localCandidateErrors,
+          iceServerUnreachableErrors: session.iceServerUnreachableErrors,
           remoteCandidateErrors: session.remoteCandidateErrors
         },
         report,
@@ -669,7 +671,12 @@ class P2pShareControllerImpl implements P2pShareController {
       }
     }
     pc.onicecandidate = (event) => this.handleLocalCandidate(session, event);
-    pc.onicecandidateerror = () => { session.localCandidateErrors = incrementIceCounter(session.localCandidateErrors); };
+    pc.onicecandidateerror = (event) => {
+      session.localCandidateErrors = incrementIceCounter(session.localCandidateErrors);
+      if (event.errorCode === 701) {
+        session.iceServerUnreachableErrors = incrementIceCounter(session.iceServerUnreachableErrors ?? 0);
+      }
+    };
     pc.oniceconnectionstatechange = () => this.handleIceConnectionState(session);
     this.sessions.set(identity, session);
     return session;

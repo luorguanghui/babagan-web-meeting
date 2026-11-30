@@ -99,6 +99,17 @@ const icePolicy = textEnum('all', 'relay');
 const iceCandidate = textEnum('host', 'srflx', 'prflx', 'relay');
 const iceRetryReason = textEnum('manual', 'settings', 'direct-probe', 'media-stalled', 'media-quality',
   'negotiation-timeout', 'description-error', 'ice-disconnected', 'ice-failed');
+const iceAdapter = textEnum('wifi', 'ethernet', 'cellular', 'vpn', 'bluetooth');
+const IceEvidenceSchema = Type.Object({
+  directChecksReceived: iceCounter(),
+  directUdpPairs: iceCounter(),
+  directTcpPairs: iceCounter(),
+  directSucceededPairs: iceCounter(),
+  selectedRelayProtocol: Type.Optional(textEnum('udp', 'tcp', 'tls')),
+  selectedLocalAdapter: Type.Optional(iceAdapter),
+  directLocalAdapters: Type.Optional(Type.Array(iceAdapter, { minItems: 1, maxItems: 5, uniqueItems: true })),
+  iceServerUnreachableErrors: iceCounter()
+}, { additionalProperties: false });
 const IceQualitySchema = Type.Object({
   requestedPolicy: icePolicy,
   appliedPolicy: icePolicy,
@@ -117,7 +128,8 @@ const IceQualitySchema = Type.Object({
   directChecksSent: iceCounter(),
   directResponsesReceived: iceCounter(),
   localCandidateErrors: iceCounter(),
-  remoteCandidateErrors: iceCounter()
+  remoteCandidateErrors: iceCounter(),
+  evidence: Type.Optional(IceEvidenceSchema)
 }, { additionalProperties: false });
 
 const LinkSchema = Type.Object({

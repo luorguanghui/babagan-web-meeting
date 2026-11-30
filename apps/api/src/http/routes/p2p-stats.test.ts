@@ -256,9 +256,16 @@ describe('screen-share quality uploads', () => {
       payload: { ...payload, samples: [{ ...payload.samples[0], mode: 'turn',
         links: [{ ...payload.samples[0].links[0], transport: 'turn', ice: details }] }] } });
 
+    const evidence = { directChecksReceived: 2, directUdpPairs: 1, directTcpPairs: 0,
+      directSucceededPairs: 0, selectedRelayProtocol: 'tls', selectedLocalAdapter: 'ethernet',
+      directLocalAdapters: ['wifi', 'vpn'], iceServerUnreachableErrors: 1 };
     expect((await post(ice)).statusCode).toBe(204);
+    expect((await post({ ...ice, evidence })).statusCode).toBe(204);
     expect((await post({ ...ice, remoteAddress: '192.0.2.1' })).statusCode).toBe(400);
     expect((await post({ ...ice, directChecksSent: 65536 })).statusCode).toBe(400);
+    expect((await post({ ...ice, evidence: { ...evidence, address: '192.0.2.1' } })).statusCode).toBe(400);
+    expect((await post({ ...ice, evidence: { ...evidence, directLocalAdapters: ['private-adapter-name'] } })).statusCode).toBe(400);
+    expect((await post({ ...ice, evidence: { ...evidence, directChecksReceived: 65536 } })).statusCode).toBe(400);
   });
 });
 

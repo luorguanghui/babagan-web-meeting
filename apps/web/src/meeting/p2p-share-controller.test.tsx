@@ -1842,6 +1842,17 @@ describe('p2p share controller', () => {
     ]);
   });
 
+  it('reports gathering error 701 on only the affected viewer connection', async () => {
+    const { controller } = makeHarness();
+    await controller.start(makeStream(), shareOptions, viewers.slice(0, 2));
+    const pc = FakeRTCPeerConnection.instances[0] as unknown as RTCPeerConnection;
+
+    pc.onicecandidateerror?.({ errorCode: 701 } as RTCPeerConnectionIceErrorEvent);
+    const sources = await controller.getQualitySources?.();
+    expect(sources?.[0].ice).toMatchObject({ localCandidateErrors: 1, iceServerUnreachableErrors: 1 });
+    expect(sources?.[1].ice?.iceServerUnreachableErrors).toBeUndefined();
+  });
+
   it('emits state snapshots on subscribe and on every transition', async () => {
     const { controller } = makeHarness();
     const seen: Array<ReadonlyMap<string, ViewerSessionState>> = [];

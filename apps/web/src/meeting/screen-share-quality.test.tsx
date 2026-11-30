@@ -261,26 +261,52 @@ describe('screen sharing quality uploads', () => {
     const report = new Map([
       ['transport', { id: 'transport', type: 'transport', selectedCandidatePairId: 'relay-pair' }],
       ['relay-pair', { id: 'relay-pair', type: 'candidate-pair', state: 'succeeded',
-        localCandidateId: 'local', remoteCandidateId: 'remote-relay', requestsSent: 40, responsesReceived: 39 }],
-      ['direct-pair', { id: 'direct-pair', type: 'candidate-pair', state: 'failed',
-        localCandidateId: 'local', remoteCandidateId: 'remote-direct', requestsSent: 7, responsesReceived: 0 }],
-      ['local', { id: 'local', type: 'local-candidate', candidateType: 'srflx', address: '192.0.2.1', port: 12345 }],
-      ['remote-relay', { id: 'remote-relay', type: 'remote-candidate', candidateType: 'relay', url: 'turn:private' }],
-      ['remote-direct', { id: 'remote-direct', type: 'remote-candidate', candidateType: 'host', usernameFragment: 'private-ufrag' }]
+        localCandidateId: 'local-relay', remoteCandidateId: 'remote-direct', requestsSent: 40, responsesReceived: 39, requestsReceived: 20 }],
+      ['direct-pair', { id: 'direct-pair', type: 'candidate-pair', state: 'in-progress',
+        localCandidateId: 'local-direct', remoteCandidateId: 'remote-direct', requestsSent: 7, responsesReceived: 0, requestsReceived: 3 }],
+      ['local-direct', { id: 'local-direct', type: 'local-candidate', candidateType: 'srflx', protocol: 'udp',
+        networkType: 'wifi', address: '192.0.2.1', port: 12345 }],
+      ['local-relay', { id: 'local-relay', type: 'local-candidate', candidateType: 'relay', protocol: 'udp',
+        relayProtocol: 'tls', networkType: 'ethernet', url: 'turn:private' }],
+      ['local-unknown', { id: 'local-unknown', type: 'local-candidate', candidateType: 'host', networkType: 'private-adapter-name' }],
+      ['remote-direct', { id: 'remote-direct', type: 'remote-candidate', candidateType: 'host', protocol: 'udp', usernameFragment: 'private-ufrag' }]
     ]) as unknown as RTCStatsReport;
     const ice = { requestedPolicy: 'all', appliedPolicy: 'all', policyReason: 'default', state: 'connected',
       gatheringState: 'complete', ageMs: 750, attemptReason: 'initial',
-      localCandidateErrors: 2, remoteCandidateErrors: 1 } as const;
+      localCandidateErrors: 2, remoteCandidateErrors: 1, iceServerUnreachableErrors: 1 } as const;
     recorder.sample({ at: 1000, mode: 'turn', links: [{ key: {}, transport: 'turn', report, ice }] });
 
     await recorder.finish();
     const body = upload.mock.calls[0]?.[0];
     expect(body?.samples[0].links[0].ice).toEqual({
-      ...ice, selectedReason: 'relay-pair', localCandidateType: 'srflx', remoteCandidateType: 'relay',
-      localDirectCandidates: 1, remoteDirectCandidates: 1, directChecksSent: 7, directResponsesReceived: 0
+      requestedPolicy: 'all', appliedPolicy: 'all', policyReason: 'default', state: 'connected',
+      gatheringState: 'complete', ageMs: 750, attemptReason: 'initial',
+      localCandidateErrors: 2, remoteCandidateErrors: 1,
+      selectedReason: 'relay-pair', localCandidateType: 'relay', remoteCandidateType: 'host',
+      localDirectCandidates: 2, remoteDirectCandidates: 1, directChecksSent: 7, directResponsesReceived: 0,
+      evidence: { directChecksReceived: 3, directUdpPairs: 1, directTcpPairs: 0, directSucceededPairs: 0,
+        selectedRelayProtocol: 'tls', selectedLocalAdapter: 'ethernet', directLocalAdapters: ['wifi'], iceServerUnreachableErrors: 1 }
     });
     expect(Value.Check(ScreenShareQualityReportSchema, JSON.parse(JSON.stringify(body)))).toBe(true);
-    expect(JSON.stringify(body)).not.toMatch(/192\.0\.2\.1|12345|turn:private|private-ufrag|candidateId/i);
+    expect(JSON.stringify(body)).not.toMatch(/192\.0\.2\.1|12345|turn:private|private-ufrag|private-adapter-name|candidateId/i);
+  });
+
+  it('retries without extended ICE evidence when an older API rejects the new fields', async () => {
+    const upload = vi.fn<(body: ScreenShareQualityReport) => Promise<void>>()
+      .mockRejectedValueOnce(new ApiRequestError('unsupported ICE fields', 400)).mockResolvedValue(undefined);
+    const recorder = new ScreenShareQualityRecorder('room', 'viewer', Promise.resolve('a'.repeat(32)), upload);
+    const ice = { requestedPolicy: 'all', appliedPolicy: 'all', policyReason: 'default', state: 'connected',
+      ageMs: 100, attemptReason: 'initial', localCandidateErrors: 1, iceServerUnreachableErrors: 1 } as const;
+    recorder.sample({ at: 1000, mode: 'turn', links: [
+      { key: {}, viewerLinkKey: 'a'.repeat(32), transport: 'turn', ice }
+    ] });
+
+    await recorder.finish();
+    const [first, retry] = upload.mock.calls.map(([body]) => body.samples[0].links[0]);
+    expect(first.ice?.evidence).toEqual({ iceServerUnreachableErrors: 1 });
+    expect(retry.ice?.evidence).toBeUndefined();
+    expect(retry.ice?.localCandidateErrors).toBe(1);
+    expect(retry.viewerLinkKey).toBe(first.viewerLinkKey);
   });
 
   it('keeps a very large diagnostic batch within the upload limit and retains the latest ICE sample', async () => {
