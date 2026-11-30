@@ -6,6 +6,8 @@
 
 2026-11-30 发布了 **Windows 0.1.20（发布序号 21）**、对应网页和日志 API，构建提交为 `68f65918ee6d83c28b805853756dd628a053b15a`。本版修复原生 NVENC 的分片入队和编码器交接，H.265 VBV 设为 90 ms。 [Windows 0.1.20 安装包](https://meet.babagan.cloud/downloads/clients/windows/0.1.20/BabaganClientSetup-0.1.20.exe) · [验收记录](../acceptance/nvenc-keyframe-repair.md)
 
+同日网页单独更新至 `fa4c7de53a5adb8ba23a281a135106f506fe19fe`，修复原生共享声音在视频分片之间的发送调度和音视频播放时钟。使用 Windows 0.1.20 或 Android 客户端时，重开客户端即可加载新版网页。 [生产发布记录](../acceptance/nvenc-keyframe-repair.md#共享声音修复的生产发布)
+
 ### Windows 0.1.19 发布记录
 
 2026-11-30 发布了 **Windows 0.1.19（发布序号 20）**、对应网页及日志 API，构建提交为 `134adfa0865ed5476166f7999b70fcd65affe6f9`。原生 NVENC 新增 200 ms 关键帧时限、按链路压力补发缺片和分阶段卡顿记录。 [Windows 0.1.19 安装包](https://meet.babagan.cloud/downloads/clients/windows/0.1.19/BabaganClientSetup-0.1.19.exe) · [验收记录](../acceptance/nvenc-keyframe-repair.md)
