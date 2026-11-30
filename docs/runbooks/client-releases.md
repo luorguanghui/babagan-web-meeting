@@ -61,6 +61,8 @@ Android 0.1.6 用户可退出会议并重新打开客户端，载入支持 NVENC
 
 ## 文件和信任边界
 
+当前版与最近回滚版的本地签名归档、离线验签命令和生产构建记录集中在交接页。 [当前发布交接](babagan-handoff.md#签名材料与本地留存)
+
 以 `/downloads/clients/` 为公共根目录。Windows 0.1.7 起使用 `windows-current/stable.json`。旧 Windows 读取 `windows/stable.json`，Android 读取 `android/stable.json`。主页分别从 `windows-current/catalog.json` 与 `catalog.json` 读取 Windows 和 Android 下载信息。
 
 `node scripts/prepare-client-release.mjs --windows-only` 生成以下目录。每次上传完整目录。

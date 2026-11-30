@@ -2,7 +2,7 @@
 
 ## 媒体链路
 
-候选版使用 Windows 选源窗口授权的单显示器。GStreamer 通过 `d3d11screencapturesrc` 采集 DXGI 纹理，`d3d11convert` 在 GPU 上转成目标尺寸的 NV12，同一 NVIDIA 适配器上的 D3D11 NVENC 编码器直接接收显存帧。采集、转换输出和编码器输入都核对实际分配器。每名观看者使用独立码率和 WebRTC 会话。
+从 Windows 0.1.23 起，原生整屏共享使用选源窗口授权的单显示器。GStreamer 通过 `d3d11screencapturesrc` 采集 DXGI 纹理，`d3d11convert` 在 GPU 上转成目标尺寸的 NV12，同一 NVIDIA 适配器上的 D3D11 NVENC 编码器直接接收显存帧。采集、转换输出和编码器输入都核对实际分配器。每名观看者使用独立码率和 WebRTC 会话。
 
 GStreamer 通过对应的 RTP payloader 和 `webrtcbin` 发送标准媒体轨。共享端网页复用会议信令转发 SDP 和 ICE。本地预览和浏览器 RTP 兜底使用选源窗口已有的视频轨。纯原生发送时预览限为 15 fps，浏览器 RTP 或 SFU 有需求时恢复原始采集约束。
 
@@ -56,12 +56,14 @@ pwsh -NoProfile -File scripts/build-desktop-client.ps1 -GStreamerRuntime output/
 
 ## 生产发布
 
+接手时通过交接页核对签名归档、生产构建和下一步实测。 [当前发布交接](babagan-handoff.md)
+
 2026-12-01 02:21（UTC+8），D3D11 网页、日志 API 和 Windows 0.1.23（序号 24）在同一次发布上线。三者构建提交为 `40de64285c3c4a9765f897f2ed5ad0b4380129e6`，相对 `e93c8c2` 仅更新 Windows 版本元数据。发布记录为 `var/releases/update-20261130T182002Z-2632145/release.json`。已核验生产容器、实际运行的日志契约、网页资源、签名清单及两份 Windows 下载的 SHA-256。
 
 上线后清理了 40 个未受现行签名清单引用的历史 Windows 安装与更新文件、23 份已核验的旧上传归档及 3 个旧暂存目录。保留 Windows 0.1.23、0.1.22 和旧签名渠道引用的 0.1.6。三个安装地址和生产回滚资料均通过清理后检查。通用 Git bundle 继续保留。
 
 2026-12-01 01:20（UTC+8）发布配套网页和 Windows 0.1.22，稳定更新序号为 23。网页和客户端构建提交均为 `64188c329c509ae1355fb6d5a8212050c5dcbd16`，生产 API 为 `8704ddce812b41cdb9184b19cca1a5b36b87fcf5`。发布前确认没有活动会议。生产发布记录位于 `var/releases/update-20261130T171950Z-2615470/release.json`。发布后五个生产容器均通过健康检查。
 
-共享者升级至 Windows 0.1.22，所有参会端重新打开会议页后，可在 P2P 整屏共享中实测 GStreamer RTP。生产 coturn 和目标设备的 H.265 RTP 兼容性留待现场验证。 [Windows 0.1.22 安装包](https://meet.babagan.cloud/downloads/clients/windows/0.1.22/BabaganClientSetup-0.1.22.exe)
+Windows 0.1.22 保留用于 FFmpeg/NVENC 与 GStreamer RTP 的对照和最近一次回滚。现场实测使用当前 Windows 0.1.23。生产 coturn 和目标设备的 H.265 RTP 兼容性留待现场验证。 [Windows 0.1.22 安装包](https://meet.babagan.cloud/downloads/clients/windows/0.1.22/BabaganClientSetup-0.1.22.exe)
 
 0.1.23 已移除项目软件视频编码及对应的 OpenH264 下载资产。本次发布从已复核的独立检出运行更新器，按新清单校验现行媒体资产。 [独立检出更新器](../04-deployment-and-operations.md#41-旧服务器首次获取更新器)
