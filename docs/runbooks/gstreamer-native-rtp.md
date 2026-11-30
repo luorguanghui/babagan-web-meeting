@@ -43,3 +43,9 @@ pwsh -NoProfile -File scripts/build-desktop-client.ps1 -GStreamerRuntime output/
 - GStreamer 的关键帧反馈接到既有编码池。正在运动时由原编码器的周期关键帧提供恢复，静止时可重放仍对应当前桌面的独立帧。码率切换仍以现有 NVENC 进程的就绪关键帧交接，编码池满时保留原流。需要现场测量持续公网拥塞时的恢复和清晰度。
 - 会话选择的是总发送上限。GStreamer 按总上限和估算带宽调度，FFmpeg/NVENC 的目标为扣除分包开销和已选 Opus 音轨之后的预算。调小总上限会尝试一次就绪关键帧交接，即使降幅小于自动调速阈值。
 - 中继验证使用了授权的本机 TURN 夹具。旧 `node-turn` 在回环地址下无法与 libnice 完成分配。绑定本机私有接口后 ICE 能完成，旧夹具仍缺少正确的 ChannelBind 完整性校验和入站 ChannelData 转发，网页按计划回退到浏览器 RTP。在单独更正夹具后，原 GStreamer 发送器与 Edge 的 relay 对 relay 流完成 DTLS，实际呈现 109 张 AV1 画面，收到全部 191 个 Opus 包，远控不可用。生产 coturn 和公网仍待复测。记录 `output/gstreamer-runtime/private-turn-media-av1-relay-ingress.json`。
+
+## 生产发布
+
+2026-12-01 01:20（UTC+8）发布配套网页和 Windows 0.1.22，稳定更新序号为 23。网页和客户端构建提交均为 `64188c329c509ae1355fb6d5a8212050c5dcbd16`，生产 API 为 `8704ddce812b41cdb9184b19cca1a5b36b87fcf5`。发布前确认没有活动会议。生产发布记录位于 `var/releases/update-20261130T171950Z-2615470/release.json`。发布后五个生产容器均通过健康检查。
+
+共享者升级至 Windows 0.1.22，所有参会端重新打开会议页后，可在 P2P 整屏共享中实测 GStreamer RTP。生产 coturn 和目标设备的 H.265 RTP 兼容性留待现场验证。 [Windows 0.1.22 安装包](https://meet.babagan.cloud/downloads/clients/windows/0.1.22/BabaganClientSetup-0.1.22.exe)
