@@ -4,6 +4,10 @@
 
 ## 当前版本与安装
 
+2026-12-01 发布了 **Windows 0.1.23（发布序号 24）**、网页和日志 API，构建提交均为 `40de64285c3c4a9765f897f2ed5ad0b4380129e6`，基于 D3D11 候选 `e93c8c2`。原生整屏共享在显存内完成采集、缩放、转色和 NVENC 输入，GStreamer 负责 WebRTC RTP。日志 API 接收实际编码器、编码格式和媒体协议字段。 [Windows 0.1.23 安装包](https://meet.babagan.cloud/downloads/clients/windows/0.1.23/BabaganClientSetup-0.1.23.exe) · [生产发布记录](gstreamer-native-rtp.md#生产发布)
+
+同日清理了 20 个已退出下载清单的历史 Windows 客户端版本。服务器保留 0.1.23、回滚所需的 0.1.22 和旧签名渠道仍引用的 0.1.6。
+
 2026-12-01 发布了 **Windows 0.1.22（发布序号 23）**和配套网页，两者的构建提交均为 `64188c329c509ae1355fb6d5a8212050c5dcbd16`。Windows 原生屏幕共享保留 NVENC 编码，由 GStreamer 发送 WebRTC RTP。 [Windows 0.1.22 安装包](https://meet.babagan.cloud/downloads/clients/windows/0.1.22/BabaganClientSetup-0.1.22.exe) · [生产发布记录](gstreamer-native-rtp.md#生产发布)
 
 2026-11-30 发布了 **Windows 0.1.21（发布序号 22）**、对应网页和信令 API，同一构建提交为 `8704ddce812b41cdb9184b19cca1a5b36b87fcf5`。纯 NVENC 时减少共享端本地预览的裸帧传输。有 RTP 或 SFU 观看时恢复完整供帧。自动模式下健康的 TURN 连接可原地发起一次直接路径重探。 [Windows 0.1.21 安装包](https://meet.babagan.cloud/downloads/clients/windows/0.1.21/BabaganClientSetup-0.1.21.exe) · [实测及生产发布记录](../superpowers/specs/2026-11-30-native-sharing-p2p-next-design.md#生产发布)
@@ -130,7 +134,7 @@ sudo docker compose --env-file infra/.env.production "${compose_files[@]}" \
 ## 构建和签名 Windows 下一版本
 
 1. 更新 `apps/desktop/windows/Package.cs` 的 `Version`，同步 `AssemblyInfo.cs` 的三个程序集版本字段。
-2. 提交源码并在干净检出中构建。读取 `windows-current/stable.json`，选择比线上更大的 `sequence`。当前 Windows 序号为 23，下次可用 24。
+2. 提交源码并在干净检出中构建。读取 `windows-current/stable.json`，选择比线上更大的 `sequence`。当前 Windows 序号为 24，下次可用 25。
 3. 在配置了现有 Windows 签名私钥的发布机运行。构建和签名使用同一个序号。Windows 单独发布所需的两份软件包由 Windows 安装器构建脚本生成。
 
 ```powershell

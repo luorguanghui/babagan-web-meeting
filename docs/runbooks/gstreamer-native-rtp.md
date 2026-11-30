@@ -56,8 +56,12 @@ pwsh -NoProfile -File scripts/build-desktop-client.ps1 -GStreamerRuntime output/
 
 ## 生产发布
 
+2026-12-01 02:21（UTC+8），D3D11 网页、日志 API 和 Windows 0.1.23（序号 24）在同一次发布上线。三者构建提交为 `40de64285c3c4a9765f897f2ed5ad0b4380129e6`，相对 `e93c8c2` 仅更新 Windows 版本元数据。发布记录为 `var/releases/update-20261130T182002Z-2632145/release.json`。已核验生产容器、实际运行的日志契约、网页资源、签名清单及两份 Windows 下载的 SHA-256。
+
+上线后清理了 40 个未受现行签名清单引用的历史 Windows 安装与更新文件、23 份已核验的旧上传归档及 3 个旧暂存目录。保留 Windows 0.1.23、0.1.22 和旧签名渠道引用的 0.1.6。三个安装地址和生产回滚资料均通过清理后检查。通用 Git bundle 继续保留。
+
 2026-12-01 01:20（UTC+8）发布配套网页和 Windows 0.1.22，稳定更新序号为 23。网页和客户端构建提交均为 `64188c329c509ae1355fb6d5a8212050c5dcbd16`，生产 API 为 `8704ddce812b41cdb9184b19cca1a5b36b87fcf5`。发布前确认没有活动会议。生产发布记录位于 `var/releases/update-20261130T171950Z-2615470/release.json`。发布后五个生产容器均通过健康检查。
 
 共享者升级至 Windows 0.1.22，所有参会端重新打开会议页后，可在 P2P 整屏共享中实测 GStreamer RTP。生产 coturn 和目标设备的 H.265 RTP 兼容性留待现场验证。 [Windows 0.1.22 安装包](https://meet.babagan.cloud/downloads/clients/windows/0.1.22/BabaganClientSetup-0.1.22.exe)
 
-D3D11 候选版需要配套的网页和 Windows 客户端。日志 API 同步更新后会保留 RTC 的实际编码器及媒体协议字段。候选版移除了项目软件视频编码和对应的 OpenH264 下载资产，发布时从已复核的候选检出运行更新器，以使用对应的媒体资产校验。 [独立检出更新器](../04-deployment-and-operations.md#41-旧服务器首次获取更新器)
+0.1.23 已移除项目软件视频编码及对应的 OpenH264 下载资产。本次发布从已复核的独立检出运行更新器，按新清单校验现行媒体资产。 [独立检出更新器](../04-deployment-and-operations.md#41-旧服务器首次获取更新器)
