@@ -9,12 +9,17 @@ async function setup(modelDecoderBackpressure = false, codec: 'h264' | 'h265' = 
   const decoded: number[] = [];
   let decoderCreations = 0;
   let drainDecoder = () => {};
+  let outputFrame: (timestamp: number) => void = () => {};
   vi.stubGlobal('EncodedVideoChunk', class { timestamp: number; constructor(init: EncodedVideoChunkInit) { this.timestamp = init.timestamp; } });
   vi.stubGlobal('VideoDecoder', class {
     static async isConfigSupported() { return { supported: true }; }
     state = 'configured'; decodeQueueSize = 0;
     ondequeue?: () => void;
-    constructor() { decoderCreations++; drainDecoder = () => { this.decodeQueueSize = 0; this.ondequeue?.(); }; }
+    constructor(init: VideoDecoderInit) {
+      decoderCreations++;
+      drainDecoder = () => { this.decodeQueueSize = 0; this.ondequeue?.(); };
+      outputFrame = timestamp => init.output({ timestamp, displayWidth: 1920, displayHeight: 1080, close() {} } as VideoFrame);
+    }
     configure() {} close() { this.state = 'closed'; }
     decode(chunk: EncodedVideoChunk) { decoded.push(chunk.timestamp); if (modelDecoderBackpressure) this.decodeQueueSize++; }
   });
@@ -30,7 +35,14 @@ async function setup(modelDecoderBackpressure = false, codec: 'h264' | 'h265' = 
     timestampUs: id * 16667, data: new Uint8Array(size) }, 2, 12288, keyframeRecovery);
   const send = (id: number, key: boolean) => chunks(id, key).forEach(data => media.onmessage({ data }));
   const keys = () => control.send.mock.calls.filter(([raw]) => JSON.parse(raw).type === 'keyframe');
-  return { decoded, send, chunks, media, keys, receiver, decoderCreations: () => decoderCreations, drainDecoder: () => drainDecoder() };
+  const errors = () => control.send.mock.calls.map(([raw]) => JSON.parse(raw)).filter(message => message.type === 'error');
+  const track = { requestFrame() {}, stop() {} };
+  const stream = { getVideoTracks: () => [track], getTracks: () => [track] };
+  const emitOutput = (id: number) => {
+    Object.assign(receiver, { canvas: { width: 1920, height: 1080, getContext: () => ({ drawImage() {} }), captureStream: () => stream } });
+    outputFrame(id * 16667);
+  };
+  return { decoded, send, chunks, media, keys, errors, receiver, emitOutput, decoderCreations: () => decoderCreations, drainDecoder: () => drainDecoder() };
 }
 
 it('keeps later deltas when the final fragment of a periodic IDR follows them, and ignores delayed old IDRs', async () => {
@@ -168,6 +180,66 @@ it('makes room for the expected native frame without growing the queue of a bloc
     h.drainDecoder();
     expect(h.decoded).toEqual(Array.from({ length: 16 }, (_, id) => id * 16667));
     expect(h.keys()).toHaveLength(1);
+  } finally { await h.receiver.close(); }
+});
+
+it('rebuilds a saturated native decoder only at a fully assembled key after 500ms without progress', async () => {
+  const h = await setup(true, 'h265', true);
+  try {
+    h.send(0, true);
+    for (let id = 1; id <= 6; id++) h.send(id, false);
+    await vi.advanceTimersByTimeAsync(500);
+    h.send(7, true);
+    expect(h.decoderCreations()).toBe(1);
+
+    await vi.advanceTimersByTimeAsync(1);
+    const [head, tail] = h.chunks(8, true, 15_000);
+    h.media.onmessage({ data: head });
+    expect(h.decoderCreations()).toBe(1);
+    h.media.onmessage({ data: tail });
+    h.send(9, false);
+    expect(h.decoderCreations()).toBe(2);
+    expect(h.decoded.slice(-2)).toEqual([8, 9].map(id => id * 16667));
+    h.emitOutput(8);
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(h.receiver.getStats().decodedFrames).toBe(1);
+    expect(h.errors()).toEqual([]);
+  } finally { await h.receiver.close(); }
+});
+
+it.each(['output', 'dequeue'] as const)('does not rebuild an active native decoder after recent %s progress', async progress => {
+  const h = await setup(true, 'h265', true);
+  try {
+    h.send(0, true);
+    for (let id = 1; id <= 6; id++) h.send(id, false);
+    await vi.advanceTimersByTimeAsync(400);
+    if (progress === 'output') h.emitOutput(0);
+    else {
+      h.drainDecoder();
+      for (let id = 7; id <= 13; id++) h.send(id, false);
+    }
+    await vi.advanceTimersByTimeAsync(101);
+    h.send(14, true);
+    expect(h.decoderCreations()).toBe(1);
+  } finally { await h.receiver.close(); }
+});
+
+it('still reports a native decoder that cannot produce output by its original deadline after a rebuild', async () => {
+  const h = await setup(true, 'h265', true);
+  try {
+    h.send(0, true);
+    for (let id = 1; id <= 6; id++) h.send(id, false);
+    await vi.advanceTimersByTimeAsync(501);
+    h.send(7, true);
+    expect(h.decoderCreations()).toBe(2);
+    for (let id = 8; id <= 13; id++) h.send(id, false);
+    await vi.advanceTimersByTimeAsync(501);
+    h.send(14, true);
+    expect(h.decoderCreations()).toBe(2);
+    await vi.advanceTimersByTimeAsync(2997);
+    expect(h.errors()).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(h.errors()).toEqual([{ type: 'error', message: 'Native video decoder produced no output' }]);
   } finally { await h.receiver.close(); }
 });
 

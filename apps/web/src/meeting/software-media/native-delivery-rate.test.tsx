@@ -149,6 +149,63 @@ function measuredDeliveryHarness(startup = false) {
   };
   return { rate, advance };
 }
+
+it.each([0, 128_000])('reduces repeated local video starvation without raising wire pacing (%i bps submitted)', submittedBps => {
+  const { rate, advance } = measuredDeliveryHarness(true);
+  const initial = rate.budget;
+  expect(initial.wireBps).toBe(8_000_000);
+  advance(8_000_000, submittedBps, 0, 27);
+  expect(rate.budget).toEqual(initial);
+  advance(8_000_000, submittedBps, 0, 27);
+  const reduced = rate.budget;
+  expect(reduced.wireBps).toBe(initial.wireBps);
+  expect(reduced.videoBps).toBe(Math.floor(initial.videoBps * 0.8));
+  for (let i = 0; i < 4; i++) advance(8_000_000, submittedBps, 0, 27, initial.videoBps);
+  expect(rate.budget).toEqual(reduced);
+  for (let i = 0; i < 4; i++) advance(reduced.videoBps, reduced.videoBps, 60);
+  expect(rate.budget.videoBps).toBeGreaterThan(reduced.videoBps);
+  expect(rate.budget.wireBps).toBeLessThanOrEqual(10_000_000);
+});
+
+it('does not reduce encoder load after one isolated, delayed feedback sample', () => {
+  const rate = new NativeDeliveryRate(softwareBudget(10_000_000, 1));
+  rate.startProbe();
+  const initial = rate.budget;
+  const sample: DeliverySample = { at: 0, encodedFrames: 0, decodedFrames: 0,
+    sentBytes: 0, receivedBytes: 0, droppedFrames: 0, bufferedBytes: 0 };
+  rate.observe(sample);
+  rate.observe({ ...sample, at: 2000, encodedFrames: 118, droppedFrames: 27 });
+  expect(rate.budget).toEqual(initial);
+  rate.observe({ ...sample, at: 3000, encodedFrames: 177, decodedFrames: 59,
+    sentBytes: 720_000, receivedBytes: 720_000, droppedFrames: 27 });
+  expect(rate.budget).toEqual(initial);
+});
+
+it.each([16_000, 200_000])('reduces encoder load without changing a learned queue cap (%i bytes submitted)', bytes => {
+  const rate = new NativeDeliveryRate(softwareBudget(10_000_000, 1));
+  rate.startProbe();
+  const initial = rate.budget;
+  const sample: DeliverySample = { at: 0, encodedFrames: 0, decodedFrames: 0, sentBytes: 0, receivedBytes: 0,
+    droppedFrames: 0, bufferedBytes: 96_000, pressure: 'unknown' };
+  const advance = (bytes: number, decoded: number, dropped: number, buffered: number) => {
+    sample.at += 1000; sample.encodedFrames += 59; sample.decodedFrames += decoded;
+    sample.sentBytes += bytes; sample.receivedBytes += bytes; sample.droppedFrames += dropped; sample.bufferedBytes = buffered;
+    rate.observe({ ...sample });
+  };
+  rate.observe({ ...sample });
+  advance(500_000, 0, 0, 75_000);
+  expect(rate.queueWireBps).toBe(4_000_000);
+  const backlog = bytes === 16_000 ? 32_000 : 0;
+  advance(bytes, 0, 27, backlog);
+  expect(rate.queueWireBps).toBe(4_000_000);
+  expect(rate.budget).toEqual(initial);
+  advance(bytes, 0, 27, backlog);
+  expect(rate.budget).toEqual({ wireBps: initial.wireBps, videoBps: Math.floor(initial.videoBps * 0.8) });
+  expect(rate.queueWireBps).toBe(4_000_000);
+  for (let i = 0; i < 4; i++) advance(650_000, 59, 0, 0);
+  expect(rate.queueWireBps).toBe(5_200_000);
+});
+
 function replayCeilingPressure() {
   const { rate, advance } = measuredDeliveryHarness();
   // The path delivered every submitted byte, but the AV1 encoder exceeded the local pacing budget.

@@ -168,6 +168,33 @@ it.each([3, 18])('sends a complete short native startup GOP or requests recovery
   expect(key).toHaveBeenCalledTimes(frames === 3 ? 0 : 1);
   await sender.close();
 });
+it.each([false, true])('keeps a moving startup GOP within the negotiated send window (native recovery: %s)', async keyframeRecovery => {
+  vi.useFakeTimers({ toFake: ['performance', 'setTimeout'] });
+  const ids = new Set<number>();
+  const control = { readyState: 'open', send: vi.fn(), close() {}, onmessage: vi.fn() };
+  const media = { readyState: 'open', bufferedAmount: 0, send(data: ArrayBuffer) { ids.add(parseFragment(data).id); }, close() {} };
+  const sender = new ProjectPeerSender({ nativeNvenc: true, nativeCodec: 'av1',
+    pc: { createDataChannel: (label: string) => label.includes('control') ? control : media } as unknown as RTCPeerConnection,
+    stream: { getAudioTracks: () => [] } as unknown as MediaStream,
+    options: { codec: 'auto', frameRate: 60, maxBitrate: 8_000_000 }, onError(message) { throw new Error(message); } });
+  try {
+    const internal = sender as unknown as { packet(packet: VideoPacket): void; encoder: { requestKeyframe(): void } };
+    const request = vi.spyOn(internal.encoder, 'requestKeyframe');
+    const packet = (id: number, bytes: number) => internal.packet({
+      type: 'video', data: new ArrayBuffer(bytes), timestampUs: id * 16_667, keyframe: id === 0,
+      codec: 'av01.0.09M.08', width: 1920, height: 1080, revision: 1
+    } as VideoPacket);
+    packet(0, 123_416);
+    await vi.advanceTimersByTimeAsync(17);
+    packet(1, 25_314);
+    control.onmessage({ data: JSON.stringify({ type: 'ready', generation: 2, ...(keyframeRecovery ? { keyframeRecovery } : {}) }) });
+    await vi.advanceTimersByTimeAsync(17);
+    packet(2, 1_000);
+    await vi.advanceTimersByTimeAsync(200);
+    expect([...ids]).toEqual(keyframeRecovery ? [0, 1, 2] : [0]);
+    expect(request).toHaveBeenCalledTimes(keyframeRecovery ? 0 : 1);
+  } finally { await sender.close(); }
+});
 it('reports capture and transport losses to the viewer using the existing stats message', async () => {
   vi.useFakeTimers();
   const messages: string[] = [];

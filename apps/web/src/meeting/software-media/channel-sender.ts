@@ -40,7 +40,7 @@ export class ChannelSender {
   private running = false;
   private closed = false;
   private nextSendAt = 0;
-  private active?: { batch: FragmentBatch; keyframe: boolean; extended: boolean };
+  private active?: { batch: FragmentBatch; keyframe: boolean; extended: boolean; nativeDelta: boolean; superseded: boolean };
   private keyframeRecovery = false;
   private sharedAudio = false;
   private queueWireBps = Infinity;
@@ -123,13 +123,21 @@ export class ChannelSender {
     if (original !== undefined) return original;
     const keyIndex = frame.keyframe ? this.queue.length
       : this.queue.findLastIndex(pending => pending.frame.kind === 'video' && pending.frame.keyframe);
-    if (keyIndex <= 0) return undefined;
+    if (keyIndex < 0) return undefined;
     // Only discard unsent deltas from before the new reference chain, and only
     // when doing so is needed for the incoming frame to meet its deadline.
     const keep = (pending: Pending, index: number) => index >= keyIndex || pending.frame.kind !== 'video' || pending.frame.keyframe;
     const retained = this.queue.filter(keep);
-    if (retained.length === this.queue.length) return undefined;
-    const trimmed = this.nativeQueueDeadline(frame, batch, now, deadline, retained);
+    let trimmed = retained.length < this.queue.length ? this.nativeQueueDeadline(frame, batch, now, deadline, retained) : undefined;
+    const active = this.active;
+    if (trimmed === undefined && active?.nativeDelta && !active.superseded && active.batch.remainingBytes) {
+      // If the old delta still in progress would cost an independently
+      // decodable newer chain, stop submitting its tail. Pacing debt from
+      // the fragments already handed to SCTP remains in the schedule.
+      const referenceId = frame.keyframe ? frame.id : this.queue[keyIndex].frame.id;
+      trimmed = this.nativeQueueDeadline(frame, batch, now, deadline, retained, referenceId);
+      if (trimmed !== undefined) active.superseded = true;
+    }
     if (trimmed === undefined) return undefined;
     for (const [index, pending] of this.queue.entries()) {
       if (!keep(pending, index)) { this.droppedFrames++; pending.finish(false); }
@@ -138,14 +146,15 @@ export class ChannelSender {
     return trimmed;
   }
   private nativeQueueDeadline(frame: EncodedFrame, batch: FragmentBatch, now: number, deadline: number,
-    queue: readonly Pending[]): number | undefined {
+    queue: readonly Pending[], replacesActiveAt?: number): number | undefined {
     const queuedVideos = queue.filter(pending => pending.frame.kind === 'video').length;
     if (queuedVideos >= maxNativeRecoveryFrames) return undefined;
     let availableAt = now, pacedUntil = this.pacedAfterAudio(now), keyMs = 0;
-    if (this.active?.batch.remainingBytes) {
-      const active = this.schedule(this.active.batch, now, pacedUntil);
-      availableAt = active.lastAt; pacedUntil = active.pacedUntil;
-      if (this.active.keyframe) keyMs = this.plannedVideoSendTime(this.active.batch.remainingBytes);
+    const active = replacesActiveAt === undefined && !this.active?.superseded ? this.active : undefined;
+    if (active?.batch.remainingBytes) {
+      const plan = this.schedule(active.batch, now, pacedUntil);
+      availableAt = plan.lastAt; pacedUntil = plan.pacedUntil;
+      if (active.keyframe) keyMs = this.plannedVideoSendTime(active.batch.remainingBytes);
     }
     if (this.pendingRepair) {
       const repair = this.schedule(this.pendingRepair.batch, availableAt, pacedUntil);
@@ -153,16 +162,22 @@ export class ChannelSender {
         availableAt = repair.lastAt; pacedUntil = repair.pacedUntil;
       }
     }
+    let nextReferenceId = replacesActiveAt;
     for (const pending of queue) {
       const video = pending.frame.kind === 'video', keyframe = video && pending.frame.keyframe;
       const plan = this.schedule(pending.batch, availableAt, pacedUntil);
       const fits = pending.timed ? this.fitsNativeWindow(plan, pending.deadline, keyframe)
         : plan.firstAt + this.sendTime(pending.batch.remainingBytes) <= pending.deadline;
+      if (video && replacesActiveAt !== undefined && pending.frame.id >= replacesActiveAt) {
+        if (!fits || pending.frame.id !== nextReferenceId) return undefined;
+        nextReferenceId = pending.frame.id + 1;
+      }
       if (keyframe) keyMs = fits ? this.plannedVideoSendTime(pending.batch.remainingBytes) : 0;
       if (fits) { availableAt = plan.lastAt; pacedUntil = plan.pacedUntil; }
     }
+    if (nextReferenceId !== undefined && frame.id !== nextReferenceId) return undefined;
     if (queuedVideos >= MAX_QUEUED_VIDEO_FRAMES && (frame.keyframe ||
-      !keyMs && !this.active?.extended && !queue.some(pending => pending.extended))) return undefined;
+      !keyMs && !active?.extended && !queue.some(pending => pending.extended))) return undefined;
     const plan = this.schedule(batch, availableAt, pacedUntil);
     // Reserve the native media window when a pending key can delay a delta beyond
     // the predicted finish. The delta still has 150 ms from its first fragment.
@@ -266,12 +281,13 @@ export class ChannelSender {
     const pacedUntil = this.pacedAfterAudio(now);
     if (timed ? !this.fitsNativeWindow(this.schedule(batch, now, pacedUntil), deadline, Boolean(keyframe))
       : Math.max(now, pacedUntil) + this.plannedVideoSendTime(batch.remainingBytes) > deadline) return false;
-    this.active = { batch, keyframe: Boolean(keyframe), extended };
+    const active = { batch, keyframe: Boolean(keyframe), extended, nativeDelta: Boolean(timed && !keyframe), superseded: false };
+    this.active = active;
     try {
       for (const fragment of batch.fragments) {
         while (!this.closed && this.channel.readyState === 'open') {
           const now = this.clock.now();
-          if (now >= deadline || (repairAllowed && !repairAllowed())) return false;
+          if (active.superseded || now >= deadline || (repairAllowed && !repairAllowed())) return false;
           this.expireAudio(now);
           const audio = this.audioQueue[0];
           if (audio) {

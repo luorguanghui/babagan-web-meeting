@@ -1,5 +1,5 @@
 import { CONTROL_LABEL, MEDIA_LABEL, MEDIA_DEADLINE_MS, MAX_QUEUED_VIDEO_FRAMES,
-  NATIVE_KEYFRAME_RECOVERY_PROTOCOL, softwareBudget } from './protocol.js';
+  NATIVE_KEYFRAME_DEADLINE_MS, NATIVE_KEYFRAME_RECOVERY_PROTOCOL, framedMediaBytes, softwareBudget } from './protocol.js';
 import { parseControl } from './control.js';
 import { ChannelSender, fitsMediaDeadline } from './channel-sender.js';
 import { ProjectCaptureEncoder, type VideoPacket, type ProjectStats } from './encoder.js';
@@ -102,7 +102,12 @@ export class ProjectPeerSender {
     this.ready = true;
     const startup = this.startupFrames.splice(0);
     if (startup.length) {
-      this.waitingKey = startup.at(-1)!.id !== this.frameId - 1;
+      const window = this.keyframeRecovery ? NATIVE_KEYFRAME_DEADLINE_MS : MEDIA_DEADLINE_MS;
+      const maxMessageSize = this.mediaMessageSize();
+      const bytes = startup.reduce((total, { packet }) => total + (this.keyframeRecovery
+        ? framedMediaBytes(packet.data.byteLength, maxMessageSize, true) : packet.data.byteLength), 0);
+      this.waitingKey = startup.at(-1)!.id !== this.frameId - 1
+        || (startup.length > 1 && !fitsMediaDeadline(bytes, this.encoder.stats.wireBps, window));
       for (const item of this.waitingKey ? startup.slice(0, 1) : startup) this.sendVideo(item.packet, item.id);
     }
     if (this.waitingKey) this.requestKey();
@@ -174,7 +179,8 @@ export class ProjectPeerSender {
     if (!first || !last || last.id !== id - 1 || this.startupFrames.length >= MAX_QUEUED_VIDEO_FRAMES
       || packet.timestampUs - first.packet.timestampUs > MEDIA_DEADLINE_MS * 1000) return;
     const bytes = this.startupFrames.reduce((sum, item) => sum + item.packet.data.byteLength, packet.data.byteLength);
-    if (fitsMediaDeadline(bytes, this.encoder.stats.wireBps)) this.startupFrames.push({ packet, id });
+    // Keep a bounded candidate until ready confirms which media window the viewer can use.
+    if (fitsMediaDeadline(bytes, this.encoder.stats.wireBps, NATIVE_KEYFRAME_DEADLINE_MS)) this.startupFrames.push({ packet, id });
   }
   private mediaMessageSize(): number {
     const sctp = this.deps.pc.sctp;

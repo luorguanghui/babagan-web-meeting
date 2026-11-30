@@ -11,6 +11,7 @@ import { NativeLinkPressure } from './native-link-pressure.js';
 import { FrameCadence, markNativePlaybackStream } from './frame-cadence.js';
 const nativeStatsFreshMs = 2500;
 const decodeQueueThreshold = 6;
+const stalledDecodeQueueMs = 500;
 const maxNativeVideoPlayoutMs = 150;
 const interactiveVideoLeadMs = 30;
 const maxDisplayFrames = 12;
@@ -39,6 +40,8 @@ export class ProjectPeerReceiver {
   private waitingKey = true;
   private decodeErrors = 0;
   private decodeTimer?: ReturnType<typeof setTimeout>;
+  private decodeSaturatedAt?: number;
+  private rebuiltStalledDecoder = false;
   private fallbackTimer?: ReturnType<typeof setTimeout>;
   private expectedId?: number;
   private discardedFrom?: number;
@@ -191,6 +194,7 @@ export class ProjectPeerReceiver {
     }
   }
   private makeDecoder(): void {
+    this.decodeSaturatedAt = undefined;
     if (this.decoder && this.decoder.state !== 'closed') this.decoder.close();
     const generation = this.generation;
     const decoder = new VideoDecoder({ output: frame => {
@@ -201,6 +205,8 @@ export class ProjectPeerReceiver {
       this.stats.decodedFrames++;
       if (this.stats.implementation) this.cadence.decoded.note(now);
       this.decodeErrors = 0;
+      this.decodeSaturatedAt = undefined;
+      this.rebuiltStalledDecoder = false;
       clearTimeout(this.decodeTimer); this.decodeTimer = undefined;
       if (!this.syncAudio) { this.present(frame); return; }
       this.clock.anchor(frame.timestamp, now);
@@ -212,18 +218,28 @@ export class ProjectPeerReceiver {
       this.scheduleDisplay();
     }, error: () => { if (!this.closed && this.decoder === decoder && generation === this.generation) this.decodeFailed(); } });
     this.decoder = decoder; decoder.configure(this.config!);
-    decoder.ondequeue = () => { if (!this.closed && this.decoder === decoder) this.drainVideo(); };
+    decoder.ondequeue = () => {
+      if (this.closed || this.decoder !== decoder) return;
+      this.decodeSaturatedAt = undefined;
+      this.drainVideo();
+    };
   }
   private video(frame: EncodedFrame): void {
     if (!this.decoder || !this.config || this.fallbackTimer !== undefined) return;
     if (this.expectedId !== undefined && frame.id < this.expectedId) return;
+    const now = performance.now();
+    this.observeDecodeSaturation(now);
     if (frame.keyframe) {
       this.firstKeyDue = Infinity;
       // A valid IDR starts its own reference chain. Keep the configured
       // hardware decoder when only transport dependencies were lost.
+      const stalled = !this.rebuiltStalledDecoder && this.decodeSaturatedAt !== undefined
+        && now - this.decodeSaturatedAt > stalledDecodeQueueMs;
       const needsDecoder = this.decoder.state === 'closed'
-        || (this.waitingKey && (!this.stats.implementation || this.decodeErrors > 0));
+        || stalled || (this.waitingKey && (!this.stats.implementation || this.decodeErrors > 0));
       if (needsDecoder) {
+        // Only actual decoder output clears the existing no-output deadline.
+        if (stalled) this.rebuiltStalledDecoder = true;
         try { this.makeDecoder(); } catch { this.decodeFailed(); return; }
       }
       this.assembler?.discardVideoBefore(frame.id);
@@ -232,7 +248,6 @@ export class ProjectPeerReceiver {
       this.waitingKey = false; this.expectedId = frame.id;
     }
     if (this.discardedFrom !== undefined && frame.id >= this.discardedFrom) return;
-    const now = performance.now();
     const expected = frame.id === this.expectedId;
     const nativeDecoderBusy = this.keyframeRecovery && this.decoder.decodeQueueSize > decodeQueueThreshold;
     if (this.pending.size >= MAX_QUEUED_VIDEO_FRAMES && (!expected || nativeDecoderBusy)) {
@@ -254,9 +269,17 @@ export class ProjectPeerReceiver {
       try { this.decoder.decode(new EncodedVideoChunk({ type: current.keyframe ? 'key' : 'delta', timestamp: current.timestampUs, data: current.data })); }
       catch { this.decodeFailed(); break; }
     }
+    this.observeDecodeSaturation(performance.now());
     if (this.keyframeRecovery && !this.waitingKey && this.expectedId !== undefined
       && (this.expectedId === this.discardedFrom || this.assembler?.wasVideoDropped(this.expectedId))) {
       this.requestKey();
+    }
+  }
+  private observeDecodeSaturation(now: number): void {
+    if (this.stats.implementation && (this.decoder?.decodeQueueSize ?? 0) > decodeQueueThreshold) {
+      this.decodeSaturatedAt ??= now;
+    } else {
+      this.decodeSaturatedAt = undefined;
     }
   }
   private hasLiveExpectedFrame(now: number): boolean {
@@ -388,6 +411,7 @@ export class ProjectPeerReceiver {
     clearTimeout(this.displayTimer); this.displayTimer = undefined;
     for (const { frame } of this.display.splice(0)) frame.close();
     clearTimeout(this.decodeTimer); this.decodeTimer = undefined; this.decodeErrors = 0;
+    this.decodeSaturatedAt = undefined; this.rebuiltStalledDecoder = false;
     this.pending.clear(); this.waitingKey = true; this.expectedId = undefined; this.discardedFrom = undefined;
     if (this.decoder && this.decoder.state !== 'closed') this.decoder.close();
     this.decoder = undefined;

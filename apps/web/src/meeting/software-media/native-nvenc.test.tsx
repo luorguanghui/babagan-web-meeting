@@ -152,6 +152,31 @@ it('recovers a lost keyframe even on a completely static desktop and keeps its s
   expect(h.open).toHaveBeenCalledTimes(2); await h.encoder.close();
 });
 
+it('reseeds the final changed picture if a single keyframe request outlives the last delta', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  const h = setup();
+  try {
+    h.first.push(packet(epoch)); await h.start;
+    h.encoder.requestKeyframe();
+    await vi.advanceTimersByTimeAsync(100);
+    h.first.push(packet(epoch + 100_000, 0, delta));
+    await vi.advanceTimersByTimeAsync(550);
+    expect(h.open).toHaveBeenCalledOnce();
+    expect(h.first.cancel).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(650);
+    expect(h.open).toHaveBeenCalledTimes(2);
+    expect(h.first.cancel).toHaveBeenCalledOnce();
+    h.second.push(packet(epoch + 100_000));
+    await vi.advanceTimersByTimeAsync(1300);
+    expect(h.output.mock.calls.map(([frame]) => [frame.timestampUs - epoch, frame.keyframe])).toEqual([
+      [0, true], [100_000, false], [100_001, true]
+    ]);
+    expect(h.open).toHaveBeenCalledTimes(2);
+    expect(h.error).not.toHaveBeenCalled();
+  } finally { await h.encoder.close(); vi.useRealTimers(); }
+});
+
 it('cancels during initialization even if the helper has only sent half a prefix', async () => {
   const h = setup();
   h.first.push(new Uint8Array([0, 0]));
@@ -161,14 +186,46 @@ it('cancels during initialization even if the helper has only sent half a prefix
   expect(h.first.cancel).toHaveBeenCalledOnce();
 });
 it('does not abort an already-opening bitrate replacement when viewer recovery requests arrive before its first IDR', async () => {
-  const h = setup(); h.first.push(packet(epoch)); await h.start;
-  h.encoder.setBitrate(800_000);
-  await vi.waitFor(() => expect(h.open).toHaveBeenCalledTimes(2));
-  h.encoder.requestKeyframe();
-  await new Promise(resolve => setTimeout(resolve, 700));
-  expect(h.open.mock.calls[1][1].aborted).toBe(false);
-  h.second.push(packet(epoch + 20000)); await vi.waitFor(() => expect(h.output).toHaveBeenCalledTimes(2));
-  await h.encoder.close();
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  const h = setup();
+  try {
+    h.first.push(packet(epoch)); await h.start;
+    h.encoder.setBitrate(800_000);
+    h.encoder.requestKeyframe();
+    await vi.advanceTimersByTimeAsync(1300);
+    expect(h.first.cancel).not.toHaveBeenCalled();
+    expect(h.open).toHaveBeenCalledTimes(2);
+    expect(h.open.mock.calls[1][1].aborted).toBe(false);
+    h.second.push(packet(epoch + 20_000));
+    await vi.advanceTimersByTimeAsync(1300);
+    expect(h.output).toHaveBeenCalledTimes(2);
+    expect(h.open).toHaveBeenCalledTimes(2);
+    expect(h.error).not.toHaveBeenCalled();
+  } finally { await h.encoder.close(); vi.useRealTimers(); }
+});
+
+it('can still reseed after both overlapping upgrade attempts expire without a key', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  const h = setup(), retry = http(), reseed = http();
+  try {
+    h.first.push(packet(epoch)); await h.start;
+    h.open.mockResolvedValueOnce(retry.response).mockResolvedValueOnce(reseed.response);
+    h.encoder.setBitrate(8_000_000);
+    h.encoder.requestKeyframe();
+    await vi.advanceTimersByTimeAsync(6000);
+    expect(h.open).toHaveBeenCalledTimes(3);
+    expect(h.first.cancel).not.toHaveBeenCalled();
+    expect(h.second.cancel).toHaveBeenCalledOnce();
+    expect(retry.cancel).toHaveBeenCalledOnce();
+
+    await vi.advanceTimersByTimeAsync(500);
+    expect(h.open).toHaveBeenCalledTimes(4);
+    expect(h.first.cancel).toHaveBeenCalledOnce();
+    reseed.push(packet(epoch));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.output).toHaveBeenCalledTimes(2);
+    expect(h.error).not.toHaveBeenCalled();
+  } finally { await h.encoder.close(); vi.useRealTimers(); }
 });
 
 it('retries an overlapping downshift when the helper briefly has no free slot', async () => {
@@ -342,11 +399,11 @@ it('keeps sending when keyframe feedback arrives during a slow but live GOP', as
   try {
     h.first.push(packet(epoch)); await h.start;
     h.encoder.requestKeyframe();
-    for (let id = 1; id <= 4; id++) {
+    for (let id = 1; id <= 12; id++) {
       h.first.push(packet(epoch + id * 200_000, 0, delta));
       await vi.advanceTimersByTimeAsync(200);
     }
-    expect(h.output).toHaveBeenCalledTimes(5);
+    expect(h.output).toHaveBeenCalledTimes(13);
     expect(h.open).toHaveBeenCalledOnce(); expect(h.encoder.effectiveBitrate).toBe(4_000_000);
   } finally { await h.encoder.close(); vi.useRealTimers(); }
 });

@@ -3,6 +3,9 @@ import { minimumMediaWireBps, nativeQueueHighWater as queueHighWater } from './c
 import type { LinkPressureKind } from './native-link-pressure.js';
 
 type Budget = ReturnType<typeof softwareBudget>;
+// Shared Opus is 128 kbps before framing. Small samples can contain audio alone.
+const minVideoDrainEvidenceBps = 250_000;
+
 export interface DeliverySample {
   at: number; encodedFrames: number; decodedFrames: number; sentBytes: number; receivedBytes: number; droppedFrames: number;
   effectiveVideoBps?: number; bufferedBytes?: number; encodedBytes?: number;
@@ -82,6 +85,7 @@ export class NativeDeliveryRate {
     this.previous = current;
     const encoded = current.encodedFrames - previous.encodedFrames, decoded = current.decodedFrames - previous.decodedFrames;
     const sent = current.sentBytes - previous.sentBytes, received = current.receivedBytes - previous.receivedBytes;
+    const sentVideoTraffic = sent * 8000 / elapsed >= minVideoDrainEvidenceBps;
     const deliveredBps = received * 8000 / elapsed;
     const highWater = queueHighWater(this.budget.wireBps);
     const buffered = current.bufferedBytes ?? 0;
@@ -97,7 +101,8 @@ export class NativeDeliveryRate {
     // A reference can expire in SCTP even when send() accepted every frame.
     // Bound persistently queued bytes by observed drain, including when
     // an encoder change is still in progress.
-    if (hasMotion && stalledDecode && observedDrain > 0 && observedDrain < this.queueWireBps
+    if (hasMotion && stalledDecode && sentVideoTraffic
+      && observedDrain >= minVideoDrainEvidenceBps && observedDrain < this.queueWireBps
       && Math.min(buffered, previousBuffered) >= queueHighWater(observedDrain)) {
       this.observedQueueDrainBps = observedDrain;
     }
@@ -169,12 +174,19 @@ export class NativeDeliveryRate {
     const localDeadlineLoss = senderDrops && decoded < encoded * 0.85;
     const encoderOverrun = this.budget.wireBps === this.ceiling.wireBps
       && (encodedBps ?? 0) > this.ceiling.videoBps && decoded < encoded * 0.95;
-    if ((localDeadlineLoss || encoderOverrun) && sent > 0 && received >= sent * 0.9 && buffered < highWater / 2) {
+    const deliveredSubmissions = sentVideoTraffic && received >= sent * 0.9;
+    const localVideoStarved = !sentVideoTraffic && stalledDecode && current.pressure !== 'congested'
+      && dropped >= Math.max(4, encoded * 0.08);
+    if ((localDeadlineLoss || encoderOverrun) && (deliveredSubmissions || localVideoStarved) && buffered < highWater / 2) {
+      const repeatedPressure = this.localPressureMs > 0;
       this.localPressureMs += elapsed;
-      if (current.at - this.lastChange >= 1000 && this.budget.wireBps < this.ceiling.wireBps) {
+      // Raising nominal pacing neither repairs a local stall with almost no
+      // video submitted nor opens an independently limited SCTP queue.
+      const canRaisePacing = deliveredSubmissions && this.queueWireBps === this.budget.wireBps
+        && this.budget.wireBps < this.ceiling.wireBps;
+      if (canRaisePacing && current.at - this.lastChange >= 1000) {
         this.raisePacing(this.budget.wireBps * 1.5, current.at);
-      } else if (this.localPressureMs >= 1600 && this.budget.wireBps === this.ceiling.wireBps
-        && current.at - this.lastChange >= 2000) {
+      } else if (!canRaisePacing && repeatedPressure && this.localPressureMs >= 1600 && current.at - this.lastChange >= 2000) {
         this.reduceVideo(this.budget.videoBps * 0.8, current.at);
         this.localPressureMs = 0;
       }

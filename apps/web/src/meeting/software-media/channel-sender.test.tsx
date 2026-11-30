@@ -242,6 +242,40 @@ it('rejects a delta that cannot follow a native keyframe inside the maximum medi
   expect(link.sent.length).toBe(15);
 });
 
+it.each([[40_873, true], [85_000, false]] as const)('only replaces a large old delta when the new key and %i-byte successor can fit', async (size, replace) => {
+  vi.useFakeTimers({ toFake: ['performance', 'setTimeout'] });
+  try {
+    const fragments: Array<{ id: number; kind: string; count: number; at: number }> = [];
+    const sender = new ChannelSender({ bufferedAmount: 0, readyState: 'open', send(data) {
+      const frame = parseFragment(data);
+      fragments.push({ id: frame.id, kind: frame.kind, count: frame.count, at: performance.now() });
+    } }, 7, () => 12288, 10_000_000);
+    sender.enableKeyframeRecovery(true);
+    await vi.advanceTimersByTimeAsync(1000);
+    const delta = { ...video, keyframe: false };
+    // The large old delta, new keyframe and successor from the AV1 recovery trace.
+    const old = sender.send({ ...delta, data: new Uint8Array(132_137) });
+    await vi.advanceTimersByTimeAsync(49);
+    const oldQueued = sender.send({ ...delta, id: 2, data: new Uint8Array(1_686) });
+    await vi.advanceTimersByTimeAsync(2);
+    const key = sender.send({ ...video, id: 3, data: new Uint8Array(167_464) });
+    await vi.advanceTimersByTimeAsync(1);
+    const next = sender.send({ ...delta, id: 4, data: new Uint8Array(size) });
+    const audio = sender.send({ kind: 'audio', id: 1, timestampUs: 20_000, keyframe: true, data: new Uint8Array(320) });
+    await vi.runAllTimersAsync();
+    expect(await Promise.all([old, oldQueued, key, next, audio])).toEqual([!replace, !replace, true, replace, true]);
+    const submittedOld = fragments.filter(frame => frame.kind === 'video' && frame.id === 1);
+    expect(submittedOld.length).toBeGreaterThan(0);
+    expect(submittedOld.length === submittedOld[0].count).toBe(!replace);
+    for (const id of replace ? [3, 4] : [3]) {
+      const sent = fragments.filter(frame => frame.kind === 'video' && frame.id === id);
+      expect(sent).toHaveLength(sent[0].count);
+      expect(sent.at(-1)!.at).toBeLessThan(1251 + (id === 4 ? 1 : 0));
+    }
+    expect(fragments.filter(frame => frame.kind === 'audio')).toHaveLength(1);
+  } finally { vi.useRealTimers(); }
+});
+
 it('preserves a native delta when a pending keyframe takes longer to drain than predicted', async () => {
   vi.useFakeTimers({ toFake: ['performance', 'setTimeout'] });
   try {

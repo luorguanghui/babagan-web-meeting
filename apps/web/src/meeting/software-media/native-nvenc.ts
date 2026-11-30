@@ -313,11 +313,14 @@ export class NativeNvencEncoder {
     const encodedFrames = this.stats.encodedFrames;
     this.keyTimer ??= setTimeout(() => {
       this.keyTimer = undefined;
-      // Motion supplies its own GOP. Reopen only to reseed an idle stream that
-      // supplied no frame since the request and has no replacement underway.
-      if (this.active === active && !this.probe && this.stats.encodedFrames === encodedFrames) {
-        active.controller.abort(restartStream);
+      if (this.active !== active || active.controller.signal.aborted) return;
+      // A delta is progress but cannot satisfy a keyframe request. Keep waiting
+      // for a periodic key or replacement, and reseed after a full quiet interval.
+      if (this.probe || this.retryTimer !== undefined || this.stats.encodedFrames !== encodedFrames) {
+        this.requestKeyframe();
+        return;
       }
+      active.controller.abort(restartStream);
     }, 650);
   }
   private clearKeyTimer(): void { clearTimeout(this.keyTimer); this.keyTimer = undefined; }
