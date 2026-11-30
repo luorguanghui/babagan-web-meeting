@@ -47,3 +47,9 @@
 主要记录为 output/native-regression/h265-rate-recovery-results.json、h265-wan-frame-comparison.json、h265-product-relay-comparison.json 和 h265-relay-1200-comparison.json。
 
 另试了 SCTP 200 ms 消息时限，应用层 150/200 ms 的重组期限沿用现有值。两轮仍有一路回退，连续有声轨的最长断口由约 77–80 ms 增至 117–139 ms，原生成功轮次末段从 51.8 降至 35.8 fps。最终候选保留原 SCTP 时限。记录为 output/native-regression/h265-sctp-lifetime-comparison.json。
+
+## 生产发布
+
+2026-11-30 17:21（香港时间）从 `8704ddce812b41cdb9184b19cca1a5b36b87fcf5` 将生产网页更新至 `90fa23d68717243c8b1650f6b434c345cec769c4`。发布记录为 `var/releases/update-20261130T092134Z-2487769/release.json`。部署前确认没有开放会议，并回收闲置 Docker 构建缓存。
+
+五个生产服务均健康，公网 `/health/live` 和 `/health/ready` 正常。首页、客户端入口、`index-Cg2Jq0G8.js` 和 `index-D9bQa3Vq.css` 均与发布包逐字节一致。官网的 Windows 更新渠道为 0.1.21（序号 22）。真实 Android 观看及 TURN 限速恢复仍需复测。
