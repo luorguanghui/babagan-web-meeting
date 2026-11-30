@@ -10,6 +10,7 @@ import { ProjectPeerReceiver } from './software-media/peer-receiver.js';
 import type { ProjectStats } from './software-media/encoder.js';
 
 import { inspectP2pMediaHealth, type P2pMediaHealth } from './p2p-media-health.js';
+import { readRtpVideoEncoder } from './native-screen-sdp.js';
 import { belongsToIceGather, hasIceRestartSdp, iceRestartGeneration, iceUsernameFragments } from './p2p-ice.js';
 import { viewerLinkKey, type ScreenQualitySource } from './screen-share-quality.js';
 import { iceElapsedMs, incrementIceCounter, type ScreenIceAttemptReason,
@@ -65,6 +66,7 @@ interface ViewerPcSession {
   deliveryConfirmation?: ReturnType<typeof setTimeout>;
   project?: ProjectPeerReceiver;
   pc: RTCPeerConnection;
+  rtpVideoEncoder?: ScreenQualitySource['rtpVideoEncoder'];
   iceTransportPolicy: RTCIceTransportPolicy;
   startedAt: number;
   attemptReason: ScreenIceAttemptReason;
@@ -203,6 +205,7 @@ export class P2pViewerController {
     this.teardownSession();
     this.stream = previousStream;
     const session = this.createSession(attemptReason, generation);
+    session.rtpVideoEncoder = readRtpVideoEncoder(sdp);
     session.supportsIceRestart = hasIceRestartSdp(sdp, '1');
     session.recoveringPeer = recoveringPeer;
     session.recoveryReason = recoveryReason;
@@ -394,7 +397,7 @@ export class P2pViewerController {
         iceServerUnreachableErrors: session.iceServerUnreachableErrors,
         remoteCandidateErrors: session.remoteCandidateErrors
       },
-      report, project: session.project?.getStats()
+      report, project: session.project?.getStats(), rtpVideoEncoder: session.rtpVideoEncoder
     };
   }
 

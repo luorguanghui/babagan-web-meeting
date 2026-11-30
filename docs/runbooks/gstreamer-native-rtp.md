@@ -2,11 +2,15 @@
 
 ## 媒体链路
 
-Windows 整屏共享继续使用既有的授权、DXGI 采集和 FFmpeg/NVENC。采集助手将已编码的访问单元直接交给本机 GStreamer 进程。GStreamer 用对应的 RTP payloader、`webrtcbin` 和浏览器标准媒体轨完成传输。共享者的网页复用已经认证的会议信令，转发双方的 SDP 和 ICE。
+候选版使用 Windows 选源窗口授权的单显示器。GStreamer 通过 `d3d11screencapturesrc` 采集 DXGI 纹理，`d3d11convert` 在 GPU 上转成目标尺寸的 NV12，同一 NVIDIA 适配器上的 D3D11 NVENC 编码器直接接收显存帧。采集、转换输出和编码器输入都核对实际分配器。每名观看者使用独立码率和 WebRTC 会话。
+
+GStreamer 通过对应的 RTP payloader 和 `webrtcbin` 发送标准媒体轨。共享端网页复用会议信令转发 SDP 和 ICE。本地预览和浏览器 RTP 兜底使用选源窗口已有的视频轨。纯原生发送时预览限为 15 fps，浏览器 RTP 或 SFU 有需求时恢复原始采集约束。
 
 系统声音来自用户在现有选源窗口授权的音轨。网页复用现有 Opus 编码，把带时间戳的音频块交给同一个 GStreamer 媒体会话。键鼠继续使用独立的远控 DataChannel 和原有授权。只有核实 ICE 选中的两端都是直连候选时，才可发起或继续远控。
 
-原生自动模式按已探测的能力尝试 AV1、H.265、H.264。HEVC 优先模式先试 H.265。能力由 FFmpeg/NVENC 实际探测与 GStreamer RTP payloader 可用性的交集决定。没有可用原生发送器时走现有浏览器 RTP。显式选择的项目内 WASM、浏览器编码、SFU 和 MoQ 各走原有路线。
+原生自动模式按已探测的 D3D11 NVENC 编码器和 RTP payloader 尝试 AV1、H.265、H.264。HEVC 优先模式先试 H.265。观看端拒绝某种 RTP 格式时尝试下一种，原生管线运行失败时使用浏览器 RTP。D3D11 路径要求显示器连接在选中的 NVIDIA 适配器上，多适配器设备需实测。旧版助手仍可使用 FFmpeg/NVENC 加 GStreamer RTP。RTC 面板分别列出实际视频编码格式、编码器和媒体传输协议。
+
+当前 GStreamer 码率估计扣除 Opus 和分包开销后，更新运行中的 NVENC `bitrate` 属性。是否原地重配置由驱动能力决定。初始 VBV 按 100 ms 配置，调码率时沿用初始缓冲字节数。关键帧请求沿 RTP 会话传到编码器的 `GstForceKeyUnit` 事件。 [GStreamer D3D11 NVENC](https://gstreamer.freedesktop.org/documentation/nvcodec/nvd3d11av1enc.html) · [NVIDIA 码率重配置](https://docs.nvidia.com/video-technologies/video-codec-sdk/13.1/nvenc-video-encoder-api-prog-guide/index.html#reconfigure-api)
 
 ## 本机验证
 
@@ -19,7 +23,9 @@ $env:BABAGAN_GSTREAMER_PYTHON = (Resolve-Path 'output/gstreamer-portable/python.
 & $env:BABAGAN_GSTREAMER_PYTHON -I -B apps/native-capture/gstreamer/sender.py --probe
 ```
 
-使用本机已有 FFmpeg 的实际路径，构建助手后跑合成屏幕。验证要求 GStreamer 会话保持建立、助手有实际 NVENC 输出、浏览器通过 RTP 解出所选编码。加 `--audio` 时也检查共享音频有输出。原始结果保存在 `output/native-validation`。
+D3D11 的复现使用受保护的 Windows 合成窗口，记录静止转拖动、进程资源和短时限速。 [D3D11 实测与复现](../acceptance/windows-d3d11-native-rtp-2026-12-01.md)
+
+以下命令覆盖旧版助手的 FFmpeg/NVENC 兼容路径。验证要求 GStreamer 会话保持建立、助手有实际 NVENC 输出、浏览器通过 RTP 解出所选编码。加 `--audio` 时也检查共享音频有输出。原始结果保存在 `output/native-validation`。
 
 ```powershell
 $env:BABAGAN_TEST_FFMPEG = Join-Path $env:LOCALAPPDATA 'Babagan/NativeShare/runtime/ffmpeg-9.0.2-essentials_build/bin/ffmpeg.exe'
@@ -35,7 +41,11 @@ node apps/native-capture/diagnostics/cold-nvenc.mjs --gstreamer-rtp --routes=dir
 pwsh -NoProfile -File scripts/build-desktop-client.ps1 -GStreamerRuntime output/gstreamer-portable
 ```
 
-## 已测条件
+## 编码器验证
+
+同一 RTX 4070 Ti 的独立 D3D11 合成纹理验证覆盖 AV1、H.265 和 H.264。设定 8→4 Mbps 时，NVML 观察到三个编码各自的硬件会话 ID 保持不变。RTP payloader 发出的上行关键帧请求之后，下一次进入 NVENC 的图像对应带完整头部的独立帧，三种编码均通过。驱动声明支持动态码率。原始记录位于 `output/gstreamer-gpu/synthetic-rtp-qpc-av1-h265-h264.json` 与 `output/gstreamer-gpu/nvenc-session-ids.txt`。
+
+## Windows 0.1.22 的已测条件
 
 - 真实 FFmpeg/NVENC、RTX、Edge 158、双观看端、1080p60、AV1 直连和 Opus。最终码率预算下两路经 GStreamer 发送标准媒体轨，实际呈现了 629 和 626 帧，首画后的最大间隔约 50 和 53 ms。远控授权后交付了一条输入。记录 `output/native-validation/cold-1796058556699`。
 - HEVC 优先在同一 Edge 上被拒绝，随后改用 GStreamer AV1 继续输出视频和 Opus。记录 `output/native-validation/cold-1796057983629`。支持整条 HEVC RTP 路径的目标设备仍待实测。
@@ -49,3 +59,5 @@ pwsh -NoProfile -File scripts/build-desktop-client.ps1 -GStreamerRuntime output/
 2026-12-01 01:20（UTC+8）发布配套网页和 Windows 0.1.22，稳定更新序号为 23。网页和客户端构建提交均为 `64188c329c509ae1355fb6d5a8212050c5dcbd16`，生产 API 为 `8704ddce812b41cdb9184b19cca1a5b36b87fcf5`。发布前确认没有活动会议。生产发布记录位于 `var/releases/update-20261130T171950Z-2615470/release.json`。发布后五个生产容器均通过健康检查。
 
 共享者升级至 Windows 0.1.22，所有参会端重新打开会议页后，可在 P2P 整屏共享中实测 GStreamer RTP。生产 coturn 和目标设备的 H.265 RTP 兼容性留待现场验证。 [Windows 0.1.22 安装包](https://meet.babagan.cloud/downloads/clients/windows/0.1.22/BabaganClientSetup-0.1.22.exe)
+
+D3D11 候选版需要配套的网页和 Windows 客户端。日志 API 同步更新后会保留 RTC 的实际编码器及媒体协议字段。候选版移除了项目软件视频编码和对应的 OpenH264 下载资产，发布时从已复核的候选检出运行更新器，以使用对应的媒体资产校验。 [独立检出更新器](../04-deployment-and-operations.md#41-旧服务器首次获取更新器)

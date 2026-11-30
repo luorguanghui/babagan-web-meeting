@@ -54,7 +54,7 @@ class UpdateTests(unittest.TestCase):
                             'content-type': 'application/wasm'}
         with self.assertRaises(RuntimeError):
             updater.verify_codec_http(base, fetch, lambda url: {})
-        updater.verify_codec_http(base, fetch, good)
+        self.assertEqual(list(updater.verify_codec_http(base, fetch, good)), ['libav-6.10.9'])
         with self.assertRaises(RuntimeError):
             updater.verify_codec_http(base, lambda url: fetch(url) if url.endswith('manifest.json') else b'changed', good)
 

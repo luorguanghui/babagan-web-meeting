@@ -5,6 +5,7 @@ import {
   type JoinMeetingResponse,
   type ParticipantSummary,
   type RefreshParticipantTokenResponse,
+  type ScreenShareActualVideo,
   type ScreenShareCodec,
   type ScreenShareQuality
 } from '@meeting/contracts';
@@ -92,7 +93,7 @@ import { useMeetingExitGuard } from '../meeting/use-meeting-exit-guard.js';
 import { useMeetingMediaSession } from '../meeting/use-meeting-media-session.js';
 import { hasScreenVideoStats, summarizeWebRtcStats, type WebRtcStatsSnapshot } from '../meeting/webrtc-stats.js';
 import type { ProjectStats } from '../meeting/software-media/encoder.js';
-import { ScreenShareQualityRecorder, type ScreenQualitySource } from '../meeting/screen-share-quality.js';
+import { readActualScreenVideo, ScreenShareQualityRecorder, type ScreenQualitySource } from '../meeting/screen-share-quality.js';
 import {
   readViewerTransportPreference,
   saveViewerTransportPreference,
@@ -365,6 +366,7 @@ export function MeetingRoomPage({
   const hybridShareRef = useRef<HybridScreenSharePublisher | undefined>(undefined);
   const sfuStreamRef = useRef<MediaStream | undefined>(undefined);
   const [screenStats, setScreenStats] = useState<WebRtcStatsSnapshot>();
+  const [actualScreenVideo, setActualScreenVideo] = useState<ScreenShareActualVideo>();
   const [moqStats, setMoqStats] = useState<MoqStatsSnapshot>();
   const [projectReceiverStats, setProjectReceiverStats] = useState<ProjectStats>();
   const [encodingDiagnostics, setEncodingDiagnostics] = useState<ReadonlyMap<string, P2pEncodingDiagnostics>>(() => new Map());
@@ -434,7 +436,6 @@ export function MeetingRoomPage({
       if (!signaling) throw new Error('P2P signaling is not connected.');
       const { host, info } = getClientSnapshot();
       share = createP2pShareController({
-        onProjectMediaError: setProjectMediaError,
         slug,
         signaling,
         fetchIceServers: async () => {
@@ -1225,6 +1226,7 @@ export function MeetingRoomPage({
   useEffect(() => {
     if (!hasActiveScreenShare && !qualityOwner) {
       setScreenStats(undefined);
+      setActualScreenVideo(undefined);
       setProjectReceiverStats(undefined);
       setEncodingDiagnostics(new Map());
       return;
@@ -1279,6 +1281,10 @@ export function MeetingRoomPage({
         const reports = links.flatMap(source => source.report ? [source.report] : []);
         previous = summarizeWebRtcStats(reports, previous, at);
         setScreenStats(previous);
+        const primary = links.find(source => source.report
+          && hasScreenVideoStats(source.report, qualitySender ? 'outbound-rtp' : 'inbound-rtp'))
+          ?? links.find(source => source.actualVideo || source.project);
+        setActualScreenVideo(primary && readActualScreenVideo(primary, qualitySender ? 'sender' : 'viewer', previous));
         setProjectReceiverStats(qualitySender ? undefined
           : links.find(source => source.project)?.project ?? viewerP2pRef.current?.getProjectStats());
         setEncodingDiagnostics(new Map(
@@ -1567,6 +1573,7 @@ export function MeetingRoomPage({
       embedded
       active={hasActiveScreenShare || moqSharing}
       snapshot={screenStats}
+      actualVideo={actualScreenVideo}
       moqStats={moqStats}
       encodingDiagnostics={screenState.status === 'sharing' ? encodingDiagnostics : undefined}
       requestedCodec={screenCodec}

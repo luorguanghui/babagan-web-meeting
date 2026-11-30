@@ -46,6 +46,42 @@ function nativePlaybackStream(): MediaStream {
 }
 
 describe('screen sharing quality uploads', () => {
+  it('logs actual NVENC RTP and browser RTP fallback separately from the requested engine and ICE route', async () => {
+    const upload = vi.fn<(body: ScreenShareQualityReport) => Promise<void>>().mockResolvedValue(undefined);
+    const recorder = new ScreenShareQualityRecorder('room', 'sender', Promise.resolve('a'.repeat(32)), upload);
+    const browserReport = new Map([
+      ['video', { type: 'outbound-rtp', kind: 'video', codecId: 'av1', framesEncoded: 50, framesSent: 50 }],
+      ['av1', { id: 'av1', type: 'codec', mimeType: 'video/AV1' }]
+    ]) as unknown as RTCStatsReport;
+    recorder.sample({ at: 1000, mode: 'mixed', links: [
+      { key: {}, transport: 'turn', requestedEngine: 'native-hevc-first',
+        actualVideo: { codec: 'H265', encoder: 'nvenc', mediaTransport: 'webrtc-rtp' } },
+      { key: {}, transport: 'p2p', requestedEngine: 'native-hevc-first', report: browserReport }
+    ] });
+    await recorder.finish();
+    const payload = upload.mock.calls[0][0];
+    expect(Value.Check(ScreenShareQualityReportSchema, payload)).toBe(true);
+    expect(payload.samples[0].links.map(link => ({ transport: link.transport, actualVideo: link.actualVideo }))).toEqual([
+      { transport: 'turn', actualVideo: { codec: 'H265', encoder: 'nvenc', mediaTransport: 'webrtc-rtp' } },
+      { transport: 'p2p', actualVideo: { codec: 'AV1', encoder: 'browser', mediaTransport: 'webrtc-rtp' } }
+    ]);
+    expect(payload.samples[0].links.every(link => link.requestedEngine === 'native-hevc-first')).toBe(true);
+  });
+  it('keeps supported observations when a legacy API rejects actual video attribution', async () => {
+    const upload = vi.fn<(body: ScreenShareQualityReport) => Promise<void>>()
+      .mockRejectedValueOnce(new ApiRequestError('unexpected actualVideo', 400)).mockResolvedValue(undefined);
+    const recorder = new ScreenShareQualityRecorder('room', 'sender', Promise.resolve('a'.repeat(32)), upload);
+    const viewerLinkKey = 'b'.repeat(32);
+    recorder.sample({ at: 1000, mode: 'turn', links: [{
+      key: {}, viewerLinkKey, transport: 'turn', requestedEngine: 'native-hevc-first', turnProvider: 'coturn',
+      actualVideo: { codec: 'H265', encoder: 'nvenc', mediaTransport: 'webrtc-rtp' }
+    }] });
+    await recorder.finish();
+    expect(upload).toHaveBeenCalledTimes(2);
+    const [original, retry] = upload.mock.calls.map(([payload]) => payload.samples[0].links[0]);
+    expect(original.actualVideo?.encoder).toBe('nvenc');
+    expect(retry).toEqual({ ...original, actualVideo: undefined });
+  });
   it('retains compatible telemetry when an older API rejects a new native codec', async () => {
     const upload = vi.fn<(body: ScreenShareQualityReport) => Promise<void>>()
       .mockRejectedValueOnce(new ApiRequestError('unsupported project codec', 400)).mockResolvedValue(undefined);

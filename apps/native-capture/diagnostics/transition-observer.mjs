@@ -24,7 +24,7 @@ export function i420Coverage(bytes, width, height) {
   }
   return Math.round(amount * 10000 / (cols * rows));
 }
-export function observeTransitionVideo(video, rtp) {
+export function observeTransitionVideo(video, rtp, observePosition = false) {
   const samples = { decoded: [], presented: [] };
   const canvas = globalThis.document.createElement('canvas');
   canvas.width = cols; canvas.height = rows;
@@ -35,7 +35,18 @@ export function observeTransitionVideo(video, rtp) {
   const sample = (lane, image, at) => {
     if (image === video && !video.videoWidth) return;
     draw(image, 0, 0, cols, rows);
-    samples[lane].push([Math.round(at * 10) / 10, greenCoverage(ctx.getImageData(0, 0, cols, rows).data)]);
+    const pixels = ctx.getImageData(0, 0, cols, rows).data;
+    const values = [Math.round(at * 10) / 10, greenCoverage(pixels)];
+    if (observePosition) {
+      let weight = 0, total = 0;
+      for (let i = 0; i < pixels.length; i += 4) {
+        const intensity = Math.max(0, Math.min(1, (pixels[i + 1] - Math.max(pixels[i], pixels[i + 2]) - 16) / 115));
+        weight += intensity;
+        total += intensity * ((i / 4) % cols);
+      }
+      values.push(weight ? Math.round(total * 10000 / (weight * cols)) : null);
+    }
+    samples[lane].push(values);
   };
   return { samples,
     decoded(frame) { if (!rtp) sample('decoded', frame, globalThis.performance.timeOrigin + globalThis.performance.now()); },

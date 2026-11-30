@@ -1,6 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { ProjectPeerReceiver } from './peer-receiver.js';
-import { ProjectPeerSender } from './peer-sender.js';
 import { CONTROL_LABEL, MEDIA_LABEL, NATIVE_KEYFRAME_RECOVERY_PROTOCOL, fragmentFrame, stampMediaFragment } from './protocol.js';
 import { parseControl } from './control.js';
 
@@ -40,18 +39,6 @@ it('reports actual unsupported configuration to the publisher before closing the
   await vi.waitFor(() => expect(control.send.mock.calls.some(([s]) => parseControl(s).type === 'error')).toBe(true));
   expect(error).not.toHaveBeenCalled(); expect(control.close).not.toHaveBeenCalled();
   await receiver.close();
-});
-
-it.each(['av1', 'h265'] as const)('refuses to open a native %s encoder when a legacy viewer only advertises H264/VP8', codec => {
-  const control = channel(CONTROL_LABEL), media = channel(MEDIA_LABEL), onError = vi.fn();
-  const createDataChannel = vi.fn((label: string) => label === CONTROL_LABEL ? control : media);
-  const sender = new ProjectPeerSender({ nativeNvenc: true, nativeCodec: codec, options: { codec: 'auto', frameRate: 60, maxBitrate: 8000000 },
-    pc: { createDataChannel } as unknown as RTCPeerConnection, stream: {} as MediaStream, onError });
-  expect(createDataChannel).toHaveBeenCalledWith(CONTROL_LABEL, { ordered: true, protocol: codec === 'av1' ? 'av1_nvenc' : 'hevc_nvenc' });
-  expect(createDataChannel).toHaveBeenCalledWith(MEDIA_LABEL, { ordered: false, maxPacketLifeTime: 150, protocol: NATIVE_KEYFRAME_RECOVERY_PROTOCOL });
-  control.onmessage({ data: JSON.stringify({ type: 'hello', version: 1, codecs: ['h264', 'vp8'], audio: true }) });
-  expect(onError).toHaveBeenCalledWith(expect.stringContaining('cannot decode'));
-  return sender.close();
 });
 
 it.each(['', NATIVE_KEYFRAME_RECOVERY_PROTOCOL])('acknowledges native recovery only when the publisher advertises media protocol %s', async protocol => {

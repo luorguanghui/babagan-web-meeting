@@ -37,3 +37,19 @@ export function withNativeScreenBitrateHints(sdp: string, maxBitrate: number): s
   }
   return result.join(ending);
 }
+
+const videoEncoderAttribute = 'a=x-babagan-rtp-video-encoder:';
+type RtpVideoEncoder = 'nvenc' | 'browser';
+
+export function advertiseRtpVideoEncoder(sdp: string, encoder: RtpVideoEncoder): string {
+  if (!/^m=video /m.test(sdp)) return sdp;
+  return sdp.replace(/(\r?\n)(?=m=)/, `$1${videoEncoderAttribute}${encoder}$1`);
+}
+
+export function readRtpVideoEncoder(sdp: string): RtpVideoEncoder | undefined {
+  const session = sdp.split(/\r?\nm=/, 1)[0].split(/\r?\n/);
+  const values = session.filter(line => line.startsWith(videoEncoderAttribute));
+  if (values.length !== 1) return;
+  const encoder = values[0].slice(videoEncoderAttribute.length);
+  return encoder === 'nvenc' || encoder === 'browser' ? encoder : undefined;
+}

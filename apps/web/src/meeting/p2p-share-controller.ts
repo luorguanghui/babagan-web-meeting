@@ -7,13 +7,14 @@ import {
   P2P_ICE_NEGOTIATION_TIMEOUT_MS,
   P2P_TOTAL_UPLINK_BUDGET_BPS,
   type P2pTurnProvider,
+  type ScreenShareActualVideo,
   type ScreenShareCodec
 } from '@meeting/contracts';
 import { Type } from '@sinclair/typebox';
 
 import { apiRequest } from '../api/client.js';
 import { applyBrowserVideoCodecPreference, setScreenVideoEncoding, type NativeAutoCodecSelection } from './browser-video-encoding.js';
-import { withNativeScreenBitrateHints } from './native-screen-sdp.js';
+import { advertiseRtpVideoEncoder, withNativeScreenBitrateHints } from './native-screen-sdp.js';
 import { computeResolutionScale } from './screen-resolution.js';
 export { computeResolutionScale } from './screen-resolution.js';
 import {
@@ -32,14 +33,13 @@ import {
 } from './p2p-media-health.js';
 import type { Peer } from './p2p-signaling.js';
 import { advertiseRemoteControl, hasRemoteControl, REMOTE_CONTROL_CHANNEL, REMOTE_CONTROL_CHANNEL_OPTIONS } from './remote-control-protocol.js';
-import type { ScreenEncodingEngine } from './screen-share.js';
+import { normalizeScreenEncodingEngine, type ScreenEncodingEngine } from './screen-share.js';
 import { getNativeNvencSource, getNativeRtpSource } from './native-capture.js';
 import { NativeRtpPeer, type NativeRtpSource, type NativeRtpState } from './native-rtp-peer.js';
 import type { RemoteControlTransport } from './remote-control-host.js';
-import { ProjectPeerSender } from './software-media/peer-sender.js';
 import { ProjectAudioCapture } from './software-media/audio.js';
-import type { ProjectStats } from './software-media/encoder.js';
-import { readScreenSenderEncoding, viewerLinkKey, type ScreenQualitySource } from './screen-share-quality.js';
+import { readActualScreenVideo, readScreenSenderEncoding, viewerLinkKey, type ScreenQualitySource } from './screen-share-quality.js';
+import { summarizeWebRtcStats } from './webrtc-stats.js';
 import { iceElapsedMs, incrementIceCounter, type ScreenIceAttemptReason,
   type ScreenIcePolicyReason, type ScreenIceRetryReason } from './screen-ice-diagnostics.js';
 
@@ -79,7 +79,6 @@ export interface P2pShareOptions {
  * decides whether to publish a LiveKit screen track for those viewers.
  */
 export interface P2pShareController {
-  getProjectMediaErrors?(): ReadonlyMap<string, string>;
   start(stream: MediaStream, options: P2pShareOptions, viewers: Peer[], recoverNegotiating?: boolean): Promise<void>;
   handleAnswer(from: string, sdp: string, generation?: string): Promise<void>;
   handleIce(from: string, candidate: string | null, generation?: string): Promise<void>;
@@ -102,9 +101,7 @@ export interface P2pShareController {
 }
 
 export interface P2pEncodingDiagnostics {
-  recoveredDelivery?: boolean;
-  deliveryBottleneck?: 'sender' | 'viewer';
-  project?: ProjectStats;
+  actualVideo?: ScreenShareActualVideo;
   profileTargetBitrateBps: number;
   transportBitrateCapBps: number;
   scaleResolutionDownBy: number;
@@ -126,8 +123,6 @@ export interface P2pShareControllerDependencies {
   attachRemoteControl?: (identity: string, channel: RTCDataChannel, pc: RTCPeerConnection, track: MediaStreamTrack) => () => void;
   attachNativeRemoteControl?: (identity: string, control: RemoteControlTransport, track: MediaStreamTrack) => () => void;
   isRemoteControlEngaged?: (peer: RTCPeerConnection) => boolean;
-  createProjectSender?: (options: ConstructorParameters<typeof ProjectPeerSender>[0]) => Pick<ProjectPeerSender, 'setBudget' | 'getStats' | 'close'>;
-  onProjectMediaError?: (message: string) => void;
   slug: string;
   signaling: P2pShareSignaling;
   /** PC factory; defaults to `window.RTCPeerConnection` with the fetched ICE servers. */
@@ -204,6 +199,7 @@ interface NativeRtpSession {
   source: NativeRtpSource;
   configuration: P2pIceServerConfiguration;
   peer: NativeRtpPeer;
+  codec: NativeVideoCodec;
   remainingCodecs: readonly NativeVideoCodec[];
   startedAt: number;
   maxBitrate: number;
@@ -225,9 +221,6 @@ interface ViewerSession {
   localIceEnded?: boolean;
   restartLocalIceFragments?: Set<string>;
   ignoreLateIceCandidates?: boolean;
-  project?: Pick<ProjectPeerSender, 'setBudget' | 'getStats' | 'close'>;
-  projectClose?: Promise<void>;
-  projectError?: string;
   identity: string;
   generation: string;
   pc: RTCPeerConnection;
@@ -315,6 +308,9 @@ class P2pShareControllerImpl implements P2pShareController {
     viewers: Peer[],
     recoverNegotiating = false
   ): Promise<void> {
+    if (options.encodingEngine !== undefined) {
+      options = { ...options, encodingEngine: normalizeScreenEncodingEngine(options.encodingEngine) };
+    }
     this.activeStream = stream;
     this.activeOptions = options;
     const roster = this.pendingRoster = new Set(viewers.map(viewer => viewer.identity));
@@ -654,10 +650,9 @@ class P2pShareControllerImpl implements P2pShareController {
       session.state = 'closed';
       this.closeSession(session);
     }
-    const projectClosures = [...this.sessions.values()].map(session => session.projectClose);
     this.sessions.clear();
     this.emit();
-    await Promise.all([restoreRawRate, closeAudio, ...projectClosures]);
+    await Promise.all([restoreRawRate, closeAudio]);
   }
 
   getViewerStates(): ReadonlyMap<string, ViewerSessionState> {
@@ -666,10 +661,6 @@ class P2pShareControllerImpl implements P2pShareController {
     for (const [identity, session] of this.sessions) snapshot.set(identity, session.state);
     return snapshot;
   }
-  getProjectMediaErrors(): ReadonlyMap<string, string> {
-    return new Map([...this.sessions].filter(([, session]) => session.projectError).map(([identity, session]) => [identity, session.projectError!]));
-  }
-
   getViewerTurnProviders(): ReadonlyMap<string, P2pTurnProvider> {
     const snapshot = new Map<string, P2pTurnProvider>();
     for (const [identity, session] of this.nativeSessions) {
@@ -686,6 +677,7 @@ class P2pShareControllerImpl implements P2pShareController {
     for (const [identity, session] of this.nativeSessions) {
       if (session.state === 'closed') continue;
       snapshot.set(identity, {
+        actualVideo: this.activeNativeVideo(session),
         profileTargetBitrateBps: this.activeOptions?.maxBitrate ?? session.maxBitrate,
         transportBitrateCapBps: session.maxBitrate,
         scaleResolutionDownBy: 1,
@@ -695,9 +687,10 @@ class P2pShareControllerImpl implements P2pShareController {
     for (const [identity, session] of this.sessions) {
       if (session.pcClosed || session.state === 'closed' || session.state === 'livekit-fallback') continue;
       const sourceScale = computeResolutionScale(session.videoSender?.track?.getSettings?.() ?? {}) ?? 1;
-      const project = sampled?.find(source => source.key === session.pc)?.project ?? session.project?.getStats();
+      const source = sampled?.find(item => item.key === session.pc);
+      const report = source?.report;
       snapshot.set(identity, {
-        ...(project ? { project } : {}),
+        actualVideo: source && report ? readActualScreenVideo(source, 'sender', summarizeWebRtcStats([report])) : undefined,
         profileTargetBitrateBps: this.activeOptions?.maxBitrate
           ?? session.options.maxBitrate,
         transportBitrateCapBps: session.options.maxBitrate,
@@ -739,6 +732,7 @@ class P2pShareControllerImpl implements P2pShareController {
         viewerLinkKey: viewerLinkKey(session.generation),
         requestedEngine: this.activeOptions?.encodingEngine, requestedCodec: this.activeOptions?.codec,
         userCapBps: this.activeOptions?.maxBitrate, key: session.peer, transport: session.state,
+        actualVideo: this.activeNativeVideo(session),
         turnProvider: session.state === 'turn' ? session.configuration.turnProvider : undefined,
         ice: { requestedPolicy, appliedPolicy: requestedPolicy, policyReason,
           state: session.connected?.iceConnectionState ?? 'new', gatheringState: session.connected?.iceGatheringState ?? 'new',
@@ -773,8 +767,7 @@ class P2pShareControllerImpl implements P2pShareController {
           remoteCandidateErrors: session.remoteCandidateErrors
         },
         report,
-        encoding: readScreenSenderEncoding(session.videoSender),
-        project: session.project?.getStats()
+        encoding: readScreenSenderEncoding(session.videoSender)
       };
     }));
     return [...native, ...browser];
@@ -854,7 +847,7 @@ class P2pShareControllerImpl implements P2pShareController {
             return;
           }
           session.offerSent = true;
-          const offer = remoteControl && /^m=application /m.test(sdp) ? advertiseRemoteControl(sdp) : sdp;
+          const offer = advertiseRtpVideoEncoder(remoteControl && /^m=application /m.test(sdp) ? advertiseRemoteControl(sdp) : sdp, 'nvenc');
           this.deps.signaling.sendOffer(identity, offer, generation, configuration.turnProvider);
           for (const candidate of session.localCandidates.splice(0)) this.deps.signaling.sendIce(identity, candidate, generation);
         },
@@ -871,7 +864,7 @@ class P2pShareControllerImpl implements P2pShareController {
         },
         error: () => { if (ownsSession()) this.fallbackNative(session); }
       });
-      session = { identity, generation, track, source, configuration, peer, state: 'negotiating', ready: false,
+      session = { identity, generation, track, source, configuration, peer, codec, state: 'negotiating', ready: false,
         remainingCodecs: alternatives, startedAt: this.nowMs(), maxBitrate: options.maxBitrate,
         offerSent: false, answerSent: false, localCandidates: [], remoteCandidates: [] };
       this.nativeSessions.set(identity, session);
@@ -903,6 +896,12 @@ class P2pShareControllerImpl implements P2pShareController {
     const relay = state.localCandidateType === 'relay' || state.remoteCandidateType === 'relay';
     session.state = relay ? 'turn' : state.direct ? 'p2p' : 'negotiating';
     this.emit();
+  }
+
+  private activeNativeVideo(session: NativeRtpSession): ScreenShareActualVideo | undefined {
+    if (!session.ready || session.connected?.connectionState !== 'connected') return;
+    const codec = session.codec === 'h265' ? 'H265' : session.codec === 'h264' ? 'H264' : 'AV1';
+    return { codec, encoder: 'nvenc', mediaTransport: 'webrtc-rtp' };
   }
 
   private closeNativeSession(session: NativeRtpSession): void {
@@ -1007,14 +1006,7 @@ class P2pShareControllerImpl implements P2pShareController {
       directEncoderRecoveryAttempted: false,
       directEncoderRecoveryPending: false
     };
-    if (options.encodingEngine === 'project') {
-      const factory = this.deps.createProjectSender ?? (settings => new ProjectPeerSender(settings));
-      session.project = factory({ pc, stream, options, onError: message => {
-        if (session.pcClosed || this.sessions.get(identity) !== session) return;
-        session.projectError = message; this.clearTimers(session); this.closePc(session); session.state = 'closed';
-        this.deps.signaling.sendBye(identity, message.slice(0, 512)); this.emit(); this.deps.onProjectMediaError?.(message);
-      } });
-    } else for (const track of stream.getVideoTracks().slice(0, 1)) {
+    for (const track of stream.getVideoTracks().slice(0, 1)) {
       // A transceiver (not `addTrack`) so we can set codec preferences before
       // the offer is created; the bitrate/frame-rate cap is applied later via
       // `setParameters` so a failure there stays best-effort.
@@ -1022,7 +1014,7 @@ class P2pShareControllerImpl implements P2pShareController {
       session.videoTransceiver = transceiver;
       session.videoSender = transceiver.sender;
     }
-    for (const track of session.project ? [] : stream.getAudioTracks().slice(0, 1)) {
+    for (const track of stream.getAudioTracks().slice(0, 1)) {
       track.contentHint = 'music';
       pc.addTrack(track, stream);
     }
@@ -1075,6 +1067,7 @@ class P2pShareControllerImpl implements P2pShareController {
       if (session.pcClosed || this.sessions.get(session.identity) !== session) return;
       if (offerWithSdp.sdp === undefined) throw new Error('createOffer returned no SDP');
       let signaledSdp = session.remoteControl ? advertiseRemoteControl(offerWithSdp.sdp) : offerWithSdp.sdp;
+      if (session.videoSender) signaledSdp = advertiseRtpVideoEncoder(signaledSdp, 'browser');
       if (typeof session.pc.restartIce === 'function' && this.deps.signaling.supportsIceRestart?.()) {
         signaledSdp = markIceRestartSdp(signaledSdp, '1');
       }
@@ -1217,7 +1210,7 @@ class P2pShareControllerImpl implements P2pShareController {
       }
       const sender = inspectSenderVideoStats(report);
       this.syncSessionProviderFromStats(session, sender);
-      if (!session.project) await this.adaptEncodingPressure(session, sender);
+      await this.adaptEncodingPressure(session, sender);
     } catch {
       // Candidate-pair stats may be briefly unavailable after media-ready.
       // The usable session remains active and later UI stats can classify it.
@@ -1348,10 +1341,6 @@ class P2pShareControllerImpl implements P2pShareController {
   /** Applies this active viewer's fair share without disturbing other sessions. */
   private async applySenderParameters(session: ViewerSession): Promise<void> {
     session.senderParameterTail = session.senderParameterTail.then(async () => {
-      if (session.project && !session.pcClosed) {
-        const viewers = [...this.sessions.values()].filter(item => !item.pcClosed && item.state !== 'closed' && item.state !== 'livekit-fallback').length;
-        session.project.setBudget(session.options.maxBitrate, Math.max(1, viewers)); return;
-      }
       if (session.videoSender === undefined || session.pcClosed) return;
       try {
         const { options } = session;
@@ -1481,7 +1470,6 @@ class P2pShareControllerImpl implements P2pShareController {
     session.pcClosed = true;
     clearTimeout(session.iceRestartAttempt?.timer);
     session.remoteControl?.detach?.();
-    session.projectClose = session.project?.close();
     try {
       session.pc.close();
     } catch {

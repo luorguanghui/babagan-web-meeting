@@ -1,5 +1,5 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import type { NativeCaptureFormat, NativeCaptureStart } from '@meeting/contracts';
+import type { NativeCaptureFormat, NativeCaptureGpuFormat, NativeCaptureStart } from '@meeting/contracts';
 import type { FrameTransport } from './frame-sender.js';
 
 export class HttpCaptureError extends Error {
@@ -33,10 +33,14 @@ export async function readHttpStart(request: IncomingMessage): Promise<NativeCap
     throw new HttpCaptureError(400, 'invalid_control', 'Expected a JSON frameRate of 30 or 60.');
   }
   const hasPolicy = 'sourcePolicy' in control;
-  if (Object.keys(control).length !== (hasPolicy ? 2 : 1) || ('sourcePolicy' in control && control.sourcePolicy !== 'single-active-monitor')) {
+  const gpuRtp = 'gpuRtp' in control;
+  if (Object.keys(control).length !== 1 + Number(hasPolicy) + Number(gpuRtp)
+    || ('sourcePolicy' in control && control.sourcePolicy !== 'single-active-monitor')
+    || ('gpuRtp' in control && (control.gpuRtp !== true || !hasPolicy))) {
     throw new HttpCaptureError(400, 'invalid_control', 'Unsupported native source policy.');
   }
-  return { frameRate: control.frameRate, ...(hasPolicy ? { sourcePolicy: 'single-active-monitor' } : {}) };
+  return { frameRate: control.frameRate, ...(hasPolicy ? { sourcePolicy: 'single-active-monitor' } : {}),
+    ...(gpuRtp ? { gpuRtp: true } : {}) };
 }
 
 export function writeHttpError(response: ServerResponse, status: number, code: string, message: string): void {
@@ -46,7 +50,7 @@ export function writeHttpError(response: ServerResponse, status: number, code: s
   response.end(JSON.stringify({ type: 'error', code, message }));
 }
 
-export function writeHttpFormat(response: ServerResponse, format: NativeCaptureFormat): void {
+export function writeHttpFormat(response: ServerResponse, format: NativeCaptureFormat | NativeCaptureGpuFormat): void {
   const json = Buffer.from(JSON.stringify(format));
   if (json.length > 4096) throw new Error('Native format metadata exceeds limit');
   const length = Buffer.allocUnsafe(4); length.writeUInt32BE(json.length);

@@ -347,6 +347,19 @@ describe('p2p viewer controller', () => {
     });
   });
 
+  it('attributes the RTP sender encoder only to the current offer generation', async () => {
+    const { controller } = makeHarness();
+    const sdp = 'v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\n';
+    const marked = (encoder: string) => sdp.replace('v=0\r\n', `v=0\r\na=x-babagan-rtp-video-encoder:${encoder}\r\n`);
+    await controller.acceptOffer('sharer-1', marked('nvenc'), 'native-generation');
+    expect((await controller.getQualitySource())?.rtpVideoEncoder).toBe('nvenc');
+    await controller.acceptOffer('sharer-1', marked('browser'), 'fallback-generation');
+    expect((await controller.getQualitySource())?.rtpVideoEncoder).toBe('browser');
+    await controller.acceptOffer('sharer-1', sdp, 'old-generation');
+    expect((await controller.getQualitySource())?.rtpVideoEncoder).toBeUndefined();
+    controller.close();
+  });
+
   it('retries unanswered peer recovery once per negotiation window and stops on close', async () => {
     const { controller, signaling } = makeHarness();
     await controller.acceptOffer('sharer-1', 'offer');

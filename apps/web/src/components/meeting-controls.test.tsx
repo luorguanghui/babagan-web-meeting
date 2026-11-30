@@ -28,6 +28,7 @@ it('offers a HEVC-first native engine for Windows automatic codec selection', ()
     screenCodec="auto" screenEncodingEngine="native-auto" onScreenEncodingEngineChange={onChange} />);
   fireEvent.click(screen.getByText('Advanced settings'));
   const option = screen.getByRole('option', { name: /H.265 → AV1/ });
+  expect(screen.queryByRole('option', { name: 'Project software encoding' })).not.toBeInTheDocument();
   fireEvent.change(option.closest('select')!, { target: { value: 'native-hevc-first' } });
   expect(onChange).toHaveBeenCalledWith('native-hevc-first');
   rerender(<MeetingSettings {...baseProps} section="share" nativeEncodingAvailable screenCodec="h264" />);

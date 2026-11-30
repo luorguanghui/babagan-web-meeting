@@ -12,7 +12,7 @@ import { PlaybackClock } from '/apps/web/src/meeting/software-media/playback-clo
 import { RemoteControlHost } from '/apps/web/src/meeting/remote-control-host.ts';
 import { RemoteControlViewer } from '/apps/web/src/meeting/remote-control-viewer.ts';
 
-const { role, session, sound, denyAv1, transition, control } = Object.fromEntries(new URLSearchParams(location.search));
+const { role, session, sound, denyAv1, transition, control, gpuCapture } = Object.fromEntries(new URLSearchParams(location.search));
 const cold = new URLSearchParams(location.search).has('cold') ? coldTrace() : undefined;
 window.coldEvents = () => cold?.events;
 const identity = role === 'viewer' ? new URLSearchParams(location.search).get('id') ?? 'viewer' : 'sender';
@@ -21,7 +21,8 @@ const bus = globalThis.coldPublish ? { postMessage: m => { void globalThis.coldP
   : new BroadcastChannel('nvenc-p2p-' + session);
 if (globalThis.coldPublish) globalThis.coldDeliver = m => bus.onmessage?.({ data: m });
 const video = document.querySelector('video');
-const motion = role === 'viewer' && transition ? observeTransitionVideo(video, transition === 'browser') : undefined;
+const motion = role === 'viewer' && transition
+  ? observeTransitionVideo(video, transition === 'browser' || transition === 'drag', transition === 'drag') : undefined;
 const iceServersForTest = globalThis.testTurn ? [globalThis.testTurn] : [];
 const relayPolicy = globalThis.testTurn ? 'relay' : 'all';
 const errors = [], offers = [], channels = [];
@@ -228,8 +229,8 @@ if (role === 'viewer') {
   };
   video.requestVideoFrameCallback(presented);
 } else {
-  share = createP2pShareController({ ...(cold ? { createProjectSender: options => cold.sender(options) } : {}), slug: 'synthetic', iceTransportPolicy: relayPolicy, fetchIceServers: async () => iceServersForTest, createPeerConnection: peer,
-    onViewerFallback: () => report('Sender switched to SFU'), onProjectMediaError: report,
+  share = createP2pShareController({ slug: 'synthetic', iceTransportPolicy: relayPolicy, fetchIceServers: async () => iceServersForTest, createPeerConnection: peer,
+    onViewerFallback: () => report('Sender switched to SFU'),
     ...(remoteHost ? { attachNativeRemoteControl: (id, transport, track) => remoteHost.attachTransport(id, transport, track) } : {}),
     signaling: { sendOffer: (_to, sdp, generation) => {
       cold?.mark('offer', /^m=video /m.test(sdp) ? 'rtp' : 'sctp', generation, _to);
@@ -254,7 +255,20 @@ bus.onmessage = async ({ data: { type, value, generation, to, from } }) => {
 };
 
 window.prepare = async ({ port, token }) => {
-  track = await openNativeVideoTrack({ port, token }, 60, { sourcePolicy: 'single-active-monitor' });
+  if (gpuCapture === '1') {
+    const { captureWindowsPickerScreen } = await import('/apps/web/src/meeting/native-capture.ts');
+    const cover = document.createElement('canvas');
+    cover.width = 1920; cover.height = 1080;
+    const placeholder = cover.captureStream(1);
+    cover.getContext('2d').fillRect(0, 0, cover.width, cover.height);
+    const original = placeholder.getVideoTracks()[0];
+    const settings = original.getSettings.bind(original);
+    original.getSettings = () => ({ ...settings(), displaySurface: 'monitor' });
+    const host = { subscribe: () => () => {}, request: async (method, { sessionId }) => method === 'capture.start'
+      ? { sessionId, mode: 'native', port, token } : { ok: true } };
+    const captured = await captureWindowsPickerScreen(host, { video: { frameRate: 60 } }, { pick: () => Promise.resolve(placeholder) });
+    track = captured.getVideoTracks()[0];
+  } else track = await openNativeVideoTrack({ port, token }, 60, { sourcePolicy: 'single-active-monitor' });
   if (remoteHost) {
     const settings = track.getSettings.bind(track);
     track.getSettings = () => ({ ...settings(), displaySurface: 'monitor' });
@@ -275,6 +289,12 @@ window.start = async ({ port, token, bitrate, codec = 'auto', viewerIds = ['view
     codec, frameRate: 60, maxBitrate: bitrate, degradationPreference: 'maintain-framerate' }, viewerIds.map(id => ({ identity: id, nickname: id })));
 };
 window.transitionSamples = () => motion?.samples;
+window.diagnosticSetBitrate = maxBitrate => {
+  if (transition !== 'drag') throw new Error('Bitrate step is only for the local capture benchmark');
+  const peer = share?.nativeSessions?.get('viewer')?.peer;
+  if (!peer) throw new Error('Expected a live native RTP diagnostic peer');
+  peer.bitrate(maxBitrate);
+};
 window.measure = () => { measurementStart = performance.now(); };
 window.completeSeconds = () => Array.from({ length: Math.floor((performance.now() - measurementStart) / 1000) },
   (_, i) => seconds[i] ?? { received: 0, presented: 0 });

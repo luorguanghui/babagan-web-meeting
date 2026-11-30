@@ -1,4 +1,4 @@
-import type { P2pTurnProvider, ScreenShareCodec } from '@meeting/contracts';
+import type { P2pTurnProvider, ScreenShareActualVideo, ScreenShareCodec } from '@meeting/contracts';
 
 import { type MessageKey, useI18n } from '../i18n/i18n.js';
 import type { P2pEncodingDiagnostics } from '../meeting/p2p-share-controller.js';
@@ -26,6 +26,7 @@ const turnProviderKeys: Record<ScreenTurnProvider, MessageKey> = {
 
 export function WebRtcStatsPanel({
   snapshot,
+  actualVideo,
   moqStats,
   requestedCodec,
   mode = 'sfu',
@@ -37,6 +38,7 @@ export function WebRtcStatsPanel({
   active = true
 }: {
   snapshot?: WebRtcStatsSnapshot;
+  actualVideo?: ScreenShareActualVideo;
   moqStats?: MoqStatsSnapshot;
   requestedCodec: ScreenShareCodec;
   mode?: ScreenTransportMode;
@@ -60,11 +62,13 @@ export function WebRtcStatsPanel({
     </>;
   const content = isMoq ? <MoqStatsContent stats={moqStats} active={active} /> : <>
     <p className="webrtc-stats-note">{t('stats.requestedCodec')}: {requestedCodec === 'auto' ? t('controls.codecAuto') : requestedCodec.toUpperCase()}</p>
-    {!hasMediaStats && !hasEncodingDiagnostics
+    {!hasMediaStats && !hasEncodingDiagnostics && !actualVideo
       ? <p>{t(active ? 'stats.collecting' : 'stats.noData')}</p>
       : <div className="webrtc-stats-grid">
-        {snapshot?.sender && <StatsSection title={t('stats.sender')} stats={snapshot.sender} sender />}
-        {snapshot?.receiver && <StatsSection title={t('stats.receiver')} stats={snapshot.receiver} />}
+        {snapshot?.sender && <StatsSection title={t('stats.sender')} stats={snapshot.sender} actualVideo={actualVideo} sender />}
+        {snapshot?.receiver && <StatsSection title={t('stats.receiver')} stats={snapshot.receiver} actualVideo={actualVideo} />}
+        {!snapshot?.sender && !snapshot?.receiver && actualVideo && (!hasEncodingDiagnostics || !actualVideo.encoder)
+          && <section><dl><ActualVideoRows video={actualVideo} /></dl></section>}
         {projectReceiver && <ProjectMediaSection viewer stats={projectReceiver} onResumeAudio={onProjectAudioResume} />}
         {encodingDiagnostics && encodingDiagnostics.size > 0 && <EncodingDiagnosticsSection diagnostics={encodingDiagnostics} />}
       </div>}
@@ -116,13 +120,15 @@ function moqValue(value?: number, suffix?: string): string | undefined {
   return suffix ? `${formatted} ${suffix}` : formatted;
 }
 
-function StatsSection({ title, stats, sender = false }: { title: string; stats: WebRtcMediaStats; sender?: boolean }) {
+function StatsSection({ title, stats, actualVideo, sender = false }: {
+  title: string; stats: WebRtcMediaStats; actualVideo?: ScreenShareActualVideo; sender?: boolean;
+}) {
   const { t } = useI18n();
   const profile = stats.codecProfile ? describeH264Profile(stats.codecProfile) : undefined;
   const profileText = profile ? `${t(`stats.h264.${profile.profile}`)} · ${t('stats.h264.level', { level: profile.level })}`
     : stats.codecProfile ? t('stats.h264.other') : undefined;
   const rows: Array<[string, string | undefined]> = [
-    [t('stats.codec'), stats.codec],
+    [t('stats.codec'), actualVideo ? undefined : stats.codec],
     [t('stats.codecProfile'), profileText],
     [t('stats.resolution'), stats.width && stats.height ? `${stats.width}×${stats.height}` : undefined],
     [t('stats.captureFps'), sender ? format(stats.sourceFramesPerSecond) : undefined],
@@ -156,10 +162,24 @@ function StatsSection({ title, stats, sender = false }: { title: string; stats: 
   ];
   return <section>
     <h3>{title}</h3>
-    <dl>{rows.filter(([, value]) => value !== undefined).map(([label, value]) => <div key={label}>
+    <dl>{actualVideo && <ActualVideoRows video={actualVideo} />}{rows.filter(([, value]) => value !== undefined).map(([label, value]) => <div key={label}>
       <dt>{label}</dt><dd>{value}</dd>
     </div>)}</dl>
   </section>;
+}
+
+function ActualVideoRows({ video }: { video: ScreenShareActualVideo }) {
+  const { t } = useI18n();
+  const codec = video.codec === 'H264' ? 'H.264' : video.codec === 'H265' ? 'H.265' : video.codec;
+  const encoder = video.encoder === 'nvenc' ? 'NVENC'
+    : video.encoder === 'browser' ? t('controls.browserEncoding')
+    : video.encoder === 'legacy-project' ? t('stats.legacySoftwareEncoder') : undefined;
+  return <>
+    <div><dt>{t('stats.actualVideoCodec')}</dt><dd>{codec}</dd></div>
+    {encoder && <div><dt>{t('stats.videoEncoder')}</dt><dd>{encoder}</dd></div>}
+    <div><dt>{t('stats.videoMediaTransport')}</dt>
+      <dd>{t(video.mediaTransport === 'webrtc-rtp' ? 'stats.webrtcRtp' : 'stats.webrtcDataChannel')}</dd></div>
+  </>;
 }
 
 function EncodingDiagnosticsSection({ diagnostics }: { diagnostics: ReadonlyMap<string, P2pEncodingDiagnostics> }) {
@@ -168,9 +188,8 @@ function EncodingDiagnosticsSection({ diagnostics }: { diagnostics: ReadonlyMap<
     <h3>{t('stats.encodingDiagnostics')}</h3>
     {[...diagnostics.entries()].map(([identity, state]) => <section key={identity}>
       <h4>{identity}</h4>
-      {state.recoveredDelivery && <p>{t(state.deliveryBottleneck === 'viewer' ? 'stats.viewerDeliveryRecovery' : 'stats.deliveryRecovery')}</p>}
-      {state.project && <ProjectMediaSection stats={state.project} />}
       <dl>
+        {state.actualVideo && <ActualVideoRows video={state.actualVideo} />}
         <div><dt>{t('stats.selectedProvider')}</dt><dd>{state.provider ?? '—'}</dd></div>
         <div><dt>{t('stats.profileTarget')}</dt><dd>{bitrate(state.profileTargetBitrateBps)}</dd></div>
         <div><dt>{t('stats.transportCap')}</dt><dd>{bitrate(state.transportBitrateCapBps)}</dd></div>

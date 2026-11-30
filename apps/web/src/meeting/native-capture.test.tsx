@@ -147,6 +147,44 @@ describe('standalone Windows screen consent', () => {
     expect(h.requests).toHaveBeenLastCalledWith('capture.stop', { sessionId: h.id() }, expect.any(Object));
   });
 
+  it('binds a metadata-only D3D11 lease to the original browser track and restores fallback cadence', async () => {
+    const h = start('native');
+    const selected = selectedScreen(true);
+    const stop = selected.video.stop;
+    const statsId = 'c'.repeat(32);
+    const metadata = new TextEncoder().encode(JSON.stringify({ type: 'format', format: 'D3D11', width: 1920, height: 1080,
+      frameRate: 60, source: sourceProof, statsId, nativeRtpCodecs: ['av1'] }));
+    const bytes = new Uint8Array(4 + metadata.length);
+    new DataView(bytes.buffer).setUint32(0, metadata.length);
+    bytes.set(metadata, 4);
+    const source = httpStream([bytes]);
+    const request = vi.fn<typeof fetch>().mockResolvedValueOnce(source.response);
+    vi.stubGlobal('fetch', request);
+    const pending = captureWindowsPickerScreen(h.host, { video: { frameRate: 60 }, audio: true },
+      { pick: async () => selected.stream });
+    await vi.waitFor(() => expect(h.id()).toBeDefined());
+    h.approve();
+    const stream = await pending;
+    const track = stream.getVideoTracks()[0]!;
+    const binding = getNativeRtpSource(track)!;
+    expect(track).toBe(selected.video);
+    expect(stream.getAudioTracks()).toEqual([selected.audio]);
+    expect(binding.codecs).toEqual(['av1']);
+    expect(canUseNativeNvenc(track)).toBe(false);
+    expect(request).toHaveBeenCalledExactlyOnceWith(`http://127.0.0.1:${connection.port}/frames-http`, expect.objectContaining({
+      body: '{"frameRate":60,"sourcePolicy":"single-active-monitor","gpuRtp":true}'
+    }));
+    await binding.setRawFrameRate?.(15);
+    expect(selected.video.applyConstraints).toHaveBeenLastCalledWith({ frameRate: { ideal: 15, max: 15 } });
+    await binding.setRawFrameRate?.('full');
+    expect(selected.video.applyConstraints).toHaveBeenLastCalledWith({});
+    h.stopFromHost();
+    expect(binding.signal.aborted).toBe(true);
+    expect(source.cancel).toHaveBeenCalledOnce();
+    expect(getNativeRtpSource(track)).toBeUndefined();
+    expect(stop).toHaveBeenCalledOnce();
+  });
+
   it('shares the selected window and audio without starting native monitor capture', async () => {
     const h = start('native');
     const selected = selectedScreen(true);

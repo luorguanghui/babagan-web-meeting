@@ -1,0 +1,54 @@
+import { execFile } from 'node:child_process';
+import { NATIVE_CAPTURE_MAX_PIXELS } from '@meeting/contracts';
+
+export interface GpuMonitor { handle: string; width: number; height: number }
+
+/** Resolve the authorized sole active monitor to an actual DXGI output handle. */
+export async function getWindowsGpuMonitor(): Promise<GpuMonitor | undefined> {
+  if (process.platform !== 'win32') return undefined;
+  const script = `Add-Type -TypeDefinition @'
+using System;
+using System.Globalization;
+using System.Runtime.InteropServices;
+public static class BabaganCaptureMonitor {
+  [StructLayout(LayoutKind.Sequential)]
+  struct Rect { public int Left, Top, Right, Bottom; }
+  [StructLayout(LayoutKind.Sequential)]
+  struct Info { public int Size; public Rect Monitor, Work; public uint Flags; }
+  delegate bool MonitorCallback(IntPtr monitor, IntPtr dc, IntPtr rect, IntPtr data);
+  [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
+  [DllImport("user32.dll")] static extern bool EnumDisplayMonitors(IntPtr dc, IntPtr clip, MonitorCallback callback, IntPtr data);
+  [DllImport("user32.dll", EntryPoint = "GetMonitorInfoW")] static extern bool GetMonitorInfo(IntPtr monitor, ref Info info);
+  public static string SoleActive() {
+    SetProcessDPIAware();
+    int count = 0;
+    IntPtr handle = IntPtr.Zero;
+    bool listed = EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, (monitor, dc, rect, data) => {
+      handle = monitor;
+      count++;
+      return true;
+    }, IntPtr.Zero);
+    if (!listed || count != 1) return "";
+    var info = new Info { Size = Marshal.SizeOf(typeof(Info)) };
+    if (!GetMonitorInfo(handle, ref info) || (info.Flags & 1) == 0) return "";
+    return String.Format(CultureInfo.InvariantCulture, "{0} {1} {2}", unchecked((ulong)handle.ToInt64()),
+      info.Monitor.Right - info.Monitor.Left, info.Monitor.Bottom - info.Monitor.Top);
+  }
+}
+'@
+[BabaganCaptureMonitor]::SoleActive()`;
+  return new Promise(resolve => {
+    execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script],
+      { windowsHide: true, shell: false, timeout: 5000, maxBuffer: 4096 }, (error, stdout) => {
+        const match = !error && /^([1-9]\d{0,19}) ([1-9]\d{0,4}) ([1-9]\d{0,4})$/.exec(stdout.trim());
+        resolve(match ? { handle: match[1]!, width: Number(match[2]), height: Number(match[3]) } : undefined);
+      });
+  });
+}
+
+export function gpuOutputSize({ width, height }: GpuMonitor): { width: number; height: number } | undefined {
+  const ratio = Math.min(1, 1080 / Math.min(width, height), 4096 / Math.max(width, height),
+    Math.sqrt(NATIVE_CAPTURE_MAX_PIXELS / (width * height)));
+  const output = { width: Math.floor(width * ratio / 2) * 2, height: Math.floor(height * ratio / 2) * 2 };
+  return output.width >= 192 && output.height >= 128 ? output : undefined;
+}

@@ -689,17 +689,13 @@ Cloudflare MoQ 是发起共享时可选的传输方式。发送端和观看端�
 
 当时发布的提交 `26ad762` 后续已合入 GitHub `main`。`scripts/update.sh` 仍会检查目标版本是否包含服务器当前运行的发布提交。
 
-## 9. 项目 WASM 屏幕编码资源
+## 9. 屏幕共享编码与 Opus 资源
 
-屏幕共享默认使用浏览器编码，H.264 默认、VP8 可选；项目 WASM 软件编码保留为手动选项。每次进入会议默认选中浏览器编码，无需清除本地存储。浏览器 P2P 使用原生媒体轨道，软件 P2P 每位观看者独立编码、数据通道和码率控制，最多四路；SFU 使用浏览器编码，语音麦克风仍走 LiveKit。实际帧率取决于设备、场景和观看者数量，不保证 45／60 fps。
+支持原生共享的 Windows 客户端可优先使用 NVENC 硬件编码，通过 WebRTC RTP 发送视频。浏览器编码和 SFU 继续使用 WebRTC 媒体轨，通话麦克风走 LiveKit。旧版项目软件编码的观看端继续通过浏览器 VideoDecoder 接收，以兼容尚未升级的共享端。
 
-WASM 与逐帧 JS 适配层位于 `apps/web/public/screen-codecs`，SHA-256、源码版本及对应源代码清单位于各包 `manifest.json`。保持该目录原始字节，禁止格式化、压缩重写或换行转换；Git 属性已单独配置。完整对应源代码在各包 `sources` 下提供，运行时不从 CDN 加载编码器。
+Windows 原生共享的 Opus 编码资源位于 `apps/web/public/screen-codecs/libav-6.10.9`。同源 Worker 根据 `manifest.json` 验证模块的 SHA-256，目录下的 `sources` 提供对应源码。发布工具 `node scripts/publish-screen-codecs.mjs` 只发布该包。
 
-重新构建 OpenH264 时使用固定 emsdk 4.0.23 和 OpenH264 v2.6.0 提交，执行 `scripts/build-screen-codecs.py`；随后 `scripts/vendor-codec-sources.py` 包装来源及项目封装源码，再执行 `node scripts/publish-screen-codecs.mjs`。构建命令和版本详见设计文件及 `media/codecs.lock.json`。测试包括 `node --test scripts/test-codec-bitrate.mjs scripts/test-screen-codecs.mjs scripts/test-project-opus.mjs scripts/test-codec-artifacts.mjs`。
+网页容器的 `infra/web/Caddyfile` 为页面和同源 Worker/WASM 提供 COOP `same-origin`、COEP `require-corp`。一键更新器核对公开资源与当前容器的清单，以及模块和源码的 HTTP 状态、大小和 SHA-256，并检查 WASM MIME 为 `application/wasm`。验证失败会沿用原有的不可变镜像回滚流程。
 
-网页容器的 `infra/web/Caddyfile` 为页面和同源 Worker/WASM 提供 COOP `same-origin`、COEP `require-corp`。项目非隔离环境只能显式识别为单线程 WASM，不会暗中切换浏览器视频编码器。现有更新脚本替换 web 镜像即可更新这些头；如果修改的是外层 `infra/caddy/Caddyfile`，仍需按原流程更新 Caddy，不能声称 web-only 已应用外层变更。
-
-一键更新器会额外验证公共隔离头、两个编码包的清单与当前容器一致、编码模块及对应源码的 HTTP 状态／大小／SHA-256、WASM MIME 为 `application/wasm`；缺失或陈旧资源触发原有不可变镜像回滚。发布前需做真实 P2P/TURN、共享声音同步及长期资源稳定验收。开发用 `codec-test.html`、`p2p-codec-test.html` 和 `av-codec-test.html` 位于 Vite 根目录，不包含在生产 dist 中。
-
-更新后共享端和观看端都应刷新页面；进入会议后默认选中浏览器编码，软件编码需在共享前手动选择。成功切换后只运行本次发布镜像，旧镜像作为不可变回滚备份保留，不再另外启动旧web实例。资源测试结果见 `docs/acceptance/wasm-screen-implementation-2026-10-10.md`，软件编码帧率不能以目标值或静态画面结果代替实际测量。
+发布前验证真实 P2P 和 TURN、共享声音同步及长时间运行。旧版软件编码的测量记录仍见 `docs/acceptance/wasm-screen-implementation-2026-10-10.md`。
 

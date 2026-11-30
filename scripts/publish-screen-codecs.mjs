@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { resolve, relative, dirname } from 'node:path';
 import { verifyCodecArtifacts } from '../media/codec-artifacts.mjs';
 const root = fileURLToPath(new URL('..', import.meta.url));
-for (const name of ['openh264-2.6.0', 'libav-6.10.9']) {
+for (const name of ['libav-6.10.9']) {
   const input = resolve(root, 'artifacts/screen-codecs', name);
   const output = resolve(root, 'apps/web/public/screen-codecs', name);
   const verified = await verifyCodecArtifacts(input);

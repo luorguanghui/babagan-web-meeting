@@ -6,6 +6,20 @@ import { WebRtcStatsPanel } from './webrtc-stats-panel.js';
 
 afterEach(cleanup);
 
+it.each([
+  ['NVENC', 'nvenc', 'H265'],
+  ['Browser encoding', 'browser', 'AV1']
+] as const)('separates the actual %s encoder from RTP and the selected route', (label, encoder, codec) => {
+  render(<LanguageProvider initialLocale="en"><WebRtcStatsPanel
+    embedded mode="turn" turnProvider="coturn" requestedCodec="auto"
+    actualVideo={{ codec, encoder, mediaTransport: 'webrtc-rtp' }}
+  /></LanguageProvider>);
+  expect(screen.getByRole('heading', { name: 'WebRTC statistics TURN relay · coturn' })).toBeInTheDocument();
+  expect(rowValue('Actual video codec')).toHaveTextContent(codec === 'H265' ? 'H.265' : codec);
+  expect(rowValue('Video encoder')).toHaveTextContent(label);
+  expect(rowValue('Video media transport')).toHaveTextContent('WebRTC RTP');
+});
+
 describe('MoQ media statistics', () => {
   it('shows measured sender values, including zero, and hides stale WebRTC data', () => {
     render(<LanguageProvider initialLocale="en"><WebRtcStatsPanel

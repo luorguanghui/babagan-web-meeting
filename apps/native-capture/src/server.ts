@@ -1,7 +1,8 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer, type ServerResponse } from 'node:http';
 import { WebSocket, WebSocketServer } from 'ws';
-import { NATIVE_CAPTURE_PROTOCOL, NATIVE_RTP_PROTOCOL, P2P_MESSAGE_MAX_BYTES, type NativeVideoCodec } from '@meeting/contracts';
+import { NATIVE_CAPTURE_PROTOCOL, NATIVE_RTP_PROTOCOL, P2P_MESSAGE_MAX_BYTES,
+  type NativeCaptureGpuFormat, type NativeVideoCodec } from '@meeting/contracts';
 import { type CaptureSession, type CaptureSpawner } from './capture.js';
 import { createRecoveringCaptureSession as createCaptureSession, type CaptureDiagnostic } from './capture-recovery.js';
 import { FrameSender } from './frame-sender.js';
@@ -10,6 +11,7 @@ import { HttpCaptureError, httpFrameTransport, readHttpStart, writeHttpError, wr
 import { CaptureNvencStreams, probeNvencCodecs, type probeNvenc } from './nvenc-http.js';
 import type { createNvencEncoder } from './nvenc.js';
 import { CaptureGstreamerRtpSessions, createGstreamerRtpRuntime, type NativeRtpRuntime } from './gstreamer-rtp.js';
+import { getWindowsGpuMonitor, gpuOutputSize, type GpuMonitor } from './gpu-capture.js';
 
 export const PREFERRED_NATIVE_CAPTURE_PORT = 6851;
 
@@ -25,6 +27,7 @@ export interface NativeCaptureServerOptions {
   startupTimeoutMs?: number;
   statsIntervalMs?: number;
   getActiveDisplayCount?: () => Promise<number>;
+  getGpuMonitor?: () => Promise<GpuMonitor | undefined>;
   getDesktopAvailability?: () => Promise<boolean>;
   onDiagnostic?: (event: CaptureDiagnostic) => void;
   onActivity?: (captureActive: boolean, sessionId?: string) => void;
@@ -121,6 +124,9 @@ export async function createNativeCaptureServer(options: NativeCaptureServerOpti
       if (stats?.id !== captureId || stats.response.destroyed || stats.response.writableEnded) {
         writeHttpError(response, 404, 'capture_inactive', 'Native capture is no longer available.'); return;
       }
+      if (!stats.sender) {
+        writeHttpError(response, 404, 'raw_capture_inactive', 'This capture does not expose raw video.'); return;
+      }
       if (rawRate) {
         if (request.headers['transfer-encoding'] || Number(request.headers['content-length'] ?? 0) !== 0) {
           rejectRequest(400, 'invalid_control', 'Raw frame rate controls do not accept a request body.'); return;
@@ -146,12 +152,16 @@ export async function createNativeCaptureServer(options: NativeCaptureServerOpti
     }
     void (async () => {
       try {
-        const { frameRate, sourcePolicy } = await readHttpStart(request);
+        const { frameRate, sourcePolicy, gpuRtp } = await readHttpStart(request);
         if (response.destroyed || closing) return;
         // Concurrent starts share one bounded synthetic probe. Check the grant
         // again below because revocation and expiry can occur during the probe.
-        nvencCapability ??= probeNvencCodecs(ffmpeg, probeController.signal, options.probeNvenc);
-        const [nativeCodecs, rtpCodecs] = await Promise.all([nvencCapability, rtpCapability]);
+        if (!gpuRtp) nvencCapability ??= probeNvencCodecs(ffmpeg, probeController.signal, options.probeNvenc);
+        const [nativeCodecs, rtpCodecs, monitor] = await Promise.all([
+          gpuRtp ? [] as NativeVideoCodec[] : nvencCapability!,
+          rtpCapability,
+          gpuRtp && grant && gstreamer ? (options.getGpuMonitor ?? getWindowsGpuMonitor)() : undefined
+        ]);
         if (response.destroyed || closing) return;
         if (requireDesktopGrant) {
           // The parent can revoke or expire authorization while the HTTP body arrives.
@@ -161,13 +171,38 @@ export async function createNativeCaptureServer(options: NativeCaptureServerOpti
           if (sourcePolicy !== 'single-active-monitor') {
             rejectRequest(400, 'invalid_control', 'Desktop capture requires verified single-monitor selection.'); return;
           }
-          clearGrant();
         }
         if (owner) { rejectRequest(409, 'capture_busy', 'A capture is already active. Stop it before starting another.'); return; }
-        const sender = new FrameSender(httpFrameTransport(response));
         const id = randomBytes(16).toString('hex');
+        if (gpuRtp) {
+          const nativeRtpCodecs = rtpCodecs?.gpuCodecs.slice();
+          if (!grant || !gstreamer || !nativeRtpCodecs?.length) {
+            rejectRequest(503, 'gpu_rtp_unavailable', 'D3D11 NVENC RTP is unavailable.'); return;
+          }
+          const size = monitor && gpuOutputSize(monitor);
+          if (!monitor || !size) {
+            rejectRequest(422, 'UNSUPPORTED_SOURCE', 'D3D11 capture requires one active primary display.'); return;
+          }
+          clearGrant();
+          const format: NativeCaptureGpuFormat = { type: 'format', format: 'D3D11', ...size, frameRate, statsId: id,
+            source: { kind: 'sole-active-monitor', activeDisplayCount: 1, outputIndex: 0 }, nativeRtpCodecs };
+          const rtp = new CaptureGstreamerRtpSessions(gstreamer, format, nativeRtpCodecs, { monitorHandle: monitor.handle });
+          const { promise: done, resolve } = Promise.withResolvers<void>();
+          const session: CaptureSession = { done, stop: () => { response.destroy(); resolve(); } };
+          response.once('close', session.stop);
+          owner = { connection: response, session, httpStats: { id, response, rtp }, desktopAuthorization: grant };
+          void done.then(async () => {
+            await rtp.stop();
+            if (owner?.session === session) { owner = undefined; options.onActivity?.(false, grant.sessionId); }
+          });
+          options.onActivity?.(true, grant.sessionId);
+          writeHttpFormat(response, format);
+          return;
+        }
+        if (grant) clearGrant();
+        const sender = new FrameSender(httpFrameTransport(response));
         const encoders = nativeCodecs.length ? new CaptureNvencStreams(ffmpeg, nativeCodecs, options.createEncoder) : undefined;
-        const nativeRtpCodecs = nativeCodecs.filter(codec => rtpCodecs?.includes(codec));
+        const nativeRtpCodecs = nativeCodecs.filter(codec => rtpCodecs?.codecs.includes(codec));
         const httpStats = { id, response, sender, encoders, rtp: undefined as CaptureGstreamerRtpSessions | undefined };
         const session = createCaptureSession({ ffmpeg, frameRate, sourcePolicy, spawnProcess: options.spawnProcess,
           startupTimeoutMs: options.startupTimeoutMs, getActiveDisplayCount: options.getActiveDisplayCount,
@@ -176,7 +211,7 @@ export async function createNativeCaptureServer(options: NativeCaptureServerOpti
           onFormat: (format) => {
             if (encoders) encoders.format = format;
             if (grant && format.source && gstreamer && encoders && nativeRtpCodecs.length) {
-              httpStats.rtp = new CaptureGstreamerRtpSessions(gstreamer, format, nativeRtpCodecs, encoders);
+              httpStats.rtp = new CaptureGstreamerRtpSessions(gstreamer, format, nativeRtpCodecs, { encoders });
             }
             writeHttpFormat(response, { ...format, statsId: id, rawFrameRateControl: true, ...(encoders ? { nativeCodecs } : {}),
               ...(httpStats.rtp ? { nativeRtpCodecs } : {}),
@@ -213,7 +248,7 @@ export async function createNativeCaptureServer(options: NativeCaptureServerOpti
   const rtpWss = new WebSocketServer({ noServer: true, maxPayload: P2P_MESSAGE_MAX_BYTES, perMessageDeflate: false,
     handleProtocols: () => NATIVE_RTP_PROTOCOL });
   let owner: { connection: WebSocket | ServerResponse; session: CaptureSession; desktopAuthorization?: DesktopCaptureAuthorization;
-    httpStats?: { id: string; response: ServerResponse; sender: FrameSender; encoders?: CaptureNvencStreams; rtp?: CaptureGstreamerRtpSessions } } | undefined;
+    httpStats?: { id: string; response: ServerResponse; sender?: FrameSender; encoders?: CaptureNvencStreams; rtp?: CaptureGstreamerRtpSessions } } | undefined;
   let closing = false;
   const grantCapture = (sessionId: string): string | undefined => {
     if (!requireDesktopGrant || closing || owner || currentGrant() || !isDesktopCaptureSessionId(sessionId)) return;
@@ -228,7 +263,7 @@ export async function createNativeCaptureServer(options: NativeCaptureServerOpti
     if (pendingDesktopGrant?.sessionId === sessionId) clearGrant();
     if (!owner || owner.desktopAuthorization?.sessionId !== sessionId) return;
     owner.desktopAuthorization = undefined;
-    owner.httpStats?.sender.discardPending();
+    owner.httpStats?.sender?.discardPending();
     void owner.httpStats?.rtp?.stop();
     void owner.httpStats?.encoders?.stop();
     owner.session.stop();

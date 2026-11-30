@@ -3,6 +3,7 @@ import {
   SCREEN_SHARE_QUALITY_BODY_LIMIT,
   SCREEN_SHARE_QUALITY_MAX_LINKS,
   type ClientHostInfo,
+  type ScreenShareActualVideo,
   type ScreenShareEncoding,
   type ScreenShareFrameCadence,
   type ScreenShareQualityLink,
@@ -30,6 +31,8 @@ export function viewerLinkKey(generation?: string): string | undefined {
 }
 
 export interface ScreenQualitySource {
+  actualVideo?: ScreenShareActualVideo;
+  rtpVideoEncoder?: 'nvenc' | 'browser';
   viewerLinkKey?: string;
   requestedEngine?: ScreenShareQualityLink['requestedEngine'];
   requestedCodec?: ScreenShareQualityLink['requestedCodec'];
@@ -45,6 +48,23 @@ export interface ScreenQualitySource {
   turnProvider?: ScreenShareQualityLink['turnProvider'];
   encoding?: ScreenShareEncoding;
   project?: ProjectStats;
+}
+
+export function readActualScreenVideo(source: ScreenQualitySource, role: Role,
+  snapshot?: WebRtcStatsSnapshot): ScreenShareActualVideo | undefined {
+  if (source.actualVideo) return source.actualVideo;
+  const sender = role === 'sender';
+  const rtc = sender ? snapshot?.sender : snapshot?.receiver;
+  const codec = pick(rtc?.codec, 'H264', 'H265', 'AV1', 'VP8', 'VP9');
+  const frames = sender ? rtc?.framesSent ?? rtc?.framesEncoded : rtc?.framesDecoded;
+  if (codec && (frames ?? 0) > 0) {
+    return { codec, encoder: source.rtpVideoEncoder ?? (sender ? 'browser' : undefined), mediaTransport: 'webrtc-rtp' };
+  }
+  const projectCodec = pick(source.project?.codec.toUpperCase(), 'H264', 'H265', 'AV1', 'VP8');
+  if (projectCodec && (source.project?.decodedFrames ?? 0) > 0) {
+    return { codec: projectCodec, encoder: source.project?.implementation ? 'nvenc' : 'legacy-project',
+      mediaTransport: 'webrtc-datachannel' };
+  }
 }
 
 export function readScreenSenderEncoding(sender?: RTCRtpSender): ScreenShareEncoding | undefined {
@@ -80,6 +100,7 @@ export class ScreenShareQualityRecorder {
   private unavailable = false;
   private legacyQualitySchema = false;
   private legacyIceEvidence = false;
+  private legacyActualVideo = false;
   private retry?: Batch;
   private retryAt = 0;
 
@@ -151,6 +172,21 @@ export class ScreenShareQualityRecorder {
   }
 
   private async uploadReport(report: ScreenShareQualityReport): Promise<void> {
+    if (report.samples.some(sample => sample.links.some(link => link.actualVideo !== undefined))) {
+      if (!this.legacyActualVideo && !this.legacyQualitySchema) {
+        try { return await this.upload(report); }
+        catch (error) {
+          if (!(error instanceof ApiRequestError) || error.status !== 400) throw error;
+        }
+      }
+      await this.uploadReport({
+        ...report, samples: report.samples.map(sample => ({
+          ...sample, links: sample.links.map(link => ({ ...link, actualVideo: undefined }))
+        }))
+      });
+      this.legacyActualVideo = true;
+      return;
+    }
     if (report.samples.some(sample => sample.links.some(link => link.ice?.evidence !== undefined))) {
       if (!this.legacyIceEvidence && !this.legacyQualitySchema) {
         try { return await this.upload(report); }
@@ -169,7 +205,8 @@ export class ScreenShareQualityRecorder {
       return;
     }
     if (!report.samples.some(sample => sample.playback?.cadence
-      || sample.links.some(link => link.project || link.viewerLinkKey || link.nativeFallback || link.nativeFailure || link.requestedEngine || link.requestedCodec))) {
+      || sample.links.some(link => link.project || link.viewerLinkKey || link.nativeFallback
+        || link.nativeFailure || link.requestedEngine || link.requestedCodec))) {
       return this.upload(report);
     }
     if (!this.legacyQualitySchema) {
@@ -207,6 +244,7 @@ export class ScreenShareQualityRecorder {
     const { transport, turnProvider, encoding, project } = source;
     const sending = this.role === 'sender';
     return { link: entry.link, transport, turnProvider, encoding, viewerLinkKey: source.viewerLinkKey,
+      actualVideo: readActualScreenVideo(source, this.role, snapshot),
       nativeFallback: source.nativeFallback, nativeFailure: source.nativeFailure,
       previousNativeCodec: source.previousNativeCodec, rejectedNativeCodecs: source.rejectedNativeCodecs,
       requestedEngine: source.requestedEngine, requestedCodec: source.requestedCodec,

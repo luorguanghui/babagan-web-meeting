@@ -5,8 +5,15 @@ const number = () => Type.Number({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER 
 const optionalNumber = () => Type.Optional(number());
 const key = Type.String({ pattern: '^[a-f0-9]{32}$' });
 
+const VideoCodecSchema = textEnum('H264', 'H265', 'AV1', 'VP8', 'VP9');
+const ActualVideoSchema = Type.Object({
+  codec: VideoCodecSchema,
+  encoder: Type.Optional(textEnum('nvenc', 'browser', 'legacy-project')),
+  mediaTransport: textEnum('webrtc-rtp', 'webrtc-datachannel')
+}, { additionalProperties: false });
+
 const RtcQualitySchema = Type.Object({
-  codec: Type.Optional(textEnum('H264', 'H265', 'AV1', 'VP8', 'VP9')),
+  codec: Type.Optional(VideoCodecSchema),
   codecProfile: Type.Optional(Type.String({ pattern: '^[a-fA-F0-9]{6}$' })),
   powerEfficient: Type.Optional(Type.Boolean()),
   width: optionalNumber(),
@@ -134,6 +141,7 @@ const IceQualitySchema = Type.Object({
 
 const LinkSchema = Type.Object({
   viewerLinkKey: Type.Optional(key),
+  actualVideo: Type.Optional(ActualVideoSchema),
   requestedEngine: Type.Optional(textEnum('browser', 'project', 'native-auto', 'native-hevc-first')),
   requestedCodec: Type.Optional(textEnum('auto', 'h264', 'vp8')),
   nativeFallback: Type.Optional(textEnum('sender-delivery', 'viewer-playback', 'codec-options-exhausted')),
@@ -203,6 +211,7 @@ export const ScreenShareQualityReportSchema = Type.Object({
 export type ScreenShareQualityReport = Static<typeof ScreenShareQualityReportSchema>;
 export type ScreenShareQualitySample = Static<typeof SampleSchema>;
 export type ScreenShareQualityLink = Static<typeof LinkSchema>;
+export type ScreenShareActualVideo = Static<typeof ActualVideoSchema>;
 export type ScreenShareEncoding = Static<typeof EncodingSchema>;
 export type ScreenShareRtcQuality = Static<typeof RtcQualitySchema>;
 export type ScreenShareIceQuality = Static<typeof IceQualitySchema>;

@@ -39,6 +39,72 @@ describe('desktop capture authorization', () => {
   const otherSessionId = '39609ffd-3810-4480-874e-f92a2d03a409';
   const source = '{"frameRate":60,"sourcePolicy":"single-active-monitor"}';
 
+  it('authorizes a D3D11 RTP lease without starting a raw capture or FFmpeg encoder', async () => {
+    const spawnProcess = vi.fn(), probeNvenc = vi.fn(), video = vi.fn(), control = vi.fn();
+    const stop = vi.fn();
+    const runtime: NativeRtpRuntime = {
+      probe: async () => ({ codecs: ['av1', 'h264'], gpuCodecs: ['av1'] }),
+      start: vi.fn((_format, _options, onEvent) => {
+        const { promise: done, resolve } = Promise.withResolvers<void>();
+        queueMicrotask(() => onEvent({ type: 'offer', sdp: 'v=0\r\n' }));
+        return { done, stop: () => { stop(); resolve(); }, video, audio: vi.fn(), control };
+      })
+    };
+    const server = await helper({ requireDesktopGrant: true, gstreamerRtp: runtime, spawnProcess, probeNvenc,
+      getGpuMonitor: async () => ({ handle: '65537', width: 2560, height: 1440 }) });
+    const body = '{"frameRate":60,"sourcePolicy":"single-active-monitor","gpuRtp":true}';
+    expect((await call(server, { body })).status).toBe(403);
+    const token = server.grantCapture(sessionId)!;
+    const lease = await startStreaming(server, token, body);
+    const parts: Buffer[] = [];
+    lease.on('error', () => {});
+    lease.on('data', chunk => parts.push(chunk));
+    const format = await vi.waitFor(() => {
+      const data = Buffer.concat(parts);
+      expect(data.length).toBeGreaterThan(4);
+      expect(data.length).toBe(4 + data.readUInt32BE());
+      return JSON.parse(data.subarray(4).toString());
+    });
+    expect(format).toMatchObject({ format: 'D3D11', width: 1920, height: 1080, frameRate: 60, nativeRtpCodecs: ['av1'] });
+    expect(format).not.toHaveProperty('rawFrameRateControl');
+    const socket = new WebSocket(`ws://127.0.0.1:${server.port}/rtp/${format.statsId}`,
+      [NATIVE_RTP_PROTOCOL, `auth.${token}`], { origin: server.origin });
+    clients.push(socket);
+    await once(socket, 'open');
+    const offer = once(socket, 'message');
+    socket.send(JSON.stringify({ type: 'start', codec: 'av1', maxBitrate: 10_000_000, audio: false,
+      remoteControl: false, iceServers: [], iceTransportPolicy: 'all' }));
+    expect(JSON.parse((await offer)[0].toString()).type).toBe('offer');
+    expect(runtime.start).toHaveBeenCalledOnce();
+    expect(runtime.start).toHaveBeenLastCalledWith(format, expect.anything(), expect.any(Function),
+      { monitorHandle: '65537', videoBitrate: 8_928_571 });
+    socket.send(JSON.stringify({ type: 'bitrate', maxBitrate: 4_000_000 }));
+    await vi.waitFor(() => expect(control).toHaveBeenCalledWith({ type: 'video-bitrate', videoBitrate: 3_571_428 }));
+    expect(runtime.start).toHaveBeenCalledOnce();
+    expect(video).not.toHaveBeenCalled();
+    expect(probeNvenc).not.toHaveBeenCalled();
+    expect(spawnProcess).not.toHaveBeenCalled();
+    const closed = once(socket, 'close');
+    server.revokeCapture(sessionId);
+    await closed;
+    expect(stop).toHaveBeenCalledOnce();
+  });
+
+  it('retains the one-use grant when the D3D11 encoder is unavailable', async () => {
+    const runtime: NativeRtpRuntime = { probe: async () => ({ codecs: [], gpuCodecs: [] }), start: vi.fn() };
+    const server = await helper({ requireDesktopGrant: true, gstreamerRtp: runtime, getGpuMonitor: async () => undefined,
+      spawnProcess: () => spawn(process.execPath, ['-e', validStream], { windowsHide: true }) });
+    const token = server.grantCapture(sessionId)!;
+    const rejected = await call(server, { headers: headers(server, token),
+      body: '{"frameRate":60,"sourcePolicy":"single-active-monitor","gpuRtp":true}' });
+    expect(rejected.status).toBe(503);
+    const raw = await startStreaming(server, token, source);
+    expect(raw.statusCode).toBe(200);
+    raw.resume();
+    await once(raw, 'end');
+    expect(runtime.start).not.toHaveBeenCalled();
+  });
+
   it.each([false, true])('gates GStreamer RTP and reserves the selected wire budget (audio: %s)', async sharingAudio => {
     const video = vi.fn(), audio = vi.fn(), control = vi.fn(), stop = vi.fn();
     const initialVideoBps = sharingAudio ? 4_336_285 : 4_464_285;
@@ -46,7 +112,7 @@ describe('desktop capture authorization', () => {
     const reducedCapVideoBps = sharingAudio ? 2_907_714 : 3_035_714;
     let sidecarEvent!: Parameters<NativeRtpRuntime['start']>[2];
     const runtime: NativeRtpRuntime = {
-      probe: async () => ['av1', 'h264'],
+      probe: async () => ({ codecs: ['av1', 'h264'], gpuCodecs: [] }),
       start: vi.fn((format, options, onEvent) => {
         expect(format).toMatchObject({ width: 4, height: 2, frameRate: 60 });
         expect(options).toMatchObject({ codec: 'h264', maxBitrate: 5_000_000, audio: sharingAudio, remoteControl: true });

@@ -42,7 +42,9 @@ const viteRequire = createRequire(require.resolve('vite/package.json'));
 const { build } = await import(pathToFileURL(viteRequire.resolve('esbuild')).href);
 await mkdir(resolve(output, 'apps/native-capture/dist'), { recursive: true });
 await mkdir(resolve(output, 'apps/native-capture/gstreamer'), { recursive: true });
-await copyFile(resolve(root, 'apps/native-capture/gstreamer/sender.py'), resolve(output, 'apps/native-capture/gstreamer/sender.py'));
+for (const name of ['sender.py', 'gpu_video.py']) {
+  await copyFile(resolve(root, 'apps/native-capture/gstreamer', name), resolve(output, 'apps/native-capture/gstreamer', name));
+}
 await build({ entryPoints: [resolve(root, 'apps/native-capture/src/desktop-host.ts')], outfile: resolve(output, 'apps/native-capture/dist/desktop-host.js'), bundle: true, platform: 'node', format: 'esm', target: 'node24', banner: { js: 'import { createRequire } from "node:module"; const require = createRequire(import.meta.url);' }, logLevel: 'warning' });
 await writeFile(resolve(output, 'package.json'), JSON.stringify({ private: true, type: 'module', engines: { node: '>=24 <25' } }));
 await copyFile(resolve(root, 'apps/native-capture/node_modules/ws/LICENSE'), resolve(output, 'LICENSE-ws.txt'));

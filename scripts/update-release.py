@@ -344,7 +344,7 @@ def verify_codec_http(base, fetch, headers):
     if page_headers.get('cross-origin-opener-policy') != 'same-origin' or page_headers.get('cross-origin-embedder-policy') != 'require-corp':
         raise RuntimeError('Public application is missing WASM thread isolation headers')
     manifests = {}
-    for name in ['openh264-2.6.0', 'libav-6.10.9']:
+    for name in ['libav-6.10.9']:
         prefix = base + '/screen-codecs/' + name + '/'
         raw = fetch(prefix + 'manifest.json')
         manifest = json.loads(raw)

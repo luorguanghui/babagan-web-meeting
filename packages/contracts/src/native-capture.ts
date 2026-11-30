@@ -19,7 +19,7 @@ export type NativeCaptureSourcePolicy = 'single-active-monitor';
 export interface NativeCaptureSourceProof {
   kind: 'sole-active-monitor'; activeDisplayCount: 1; outputIndex: 0;
 }
-export interface NativeCaptureStart { frameRate: 30 | 60; sourcePolicy?: NativeCaptureSourcePolicy; }
+export interface NativeCaptureStart { frameRate: 30 | 60; sourcePolicy?: NativeCaptureSourcePolicy; gpuRtp?: true; }
 export interface NativeCaptureFormat {
   type: 'format'; format: 'I420'; width: number; height: number; frameRate: 30 | 60;
   source?: NativeCaptureSourceProof;
@@ -34,6 +34,8 @@ export interface NativeCaptureFormat {
   /** Codecs available on a capture-bound GStreamer WebRTC sender. */
   nativeRtpCodecs?: NativeVideoCodec[];
 }
+/** A capture lease with no raw pixel records. The selected screen is captured by the native RTP sender. */
+export interface NativeCaptureGpuFormat extends Omit<NativeCaptureFormat, 'format'> { format: 'D3D11'; }
 export interface NativeCaptureCounters {
   type: 'stats'; capturedFrames: number; sentFrames: number; droppedFrames: number;
   dxgiFrames?: number;

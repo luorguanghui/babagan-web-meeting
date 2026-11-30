@@ -18,7 +18,6 @@ import {
   deserializeIceCandidate,
   serializeIceCandidate,
   type P2pShareOptions,
-  type P2pShareControllerDependencies,
   type P2pShareSignaling,
   type ViewerSessionState
 } from './p2p-share-controller.js';
@@ -279,7 +278,6 @@ function makeCandidate(raw: string, sdpMid = '0', sdpMLineIndex = 0): RTCPeerCon
 }
 
 function makeHarness(options: {
-  createProjectSender?: P2pShareControllerDependencies['createProjectSender'];
   onPcCreated?: (pc: FakeRTCPeerConnection) => void;
   turnProvider?: 'coturn';
   turnCredentialsExpiresAt?: number;
@@ -301,7 +299,6 @@ function makeHarness(options: {
   const controller = createP2pShareController({
     slug: 'meeting-slug',
     signaling,
-    createProjectSender: options.createProjectSender,
     createPeerConnection: (servers) => {
       const pc = new FakeRTCPeerConnection({ iceServers: servers });
       options.onPcCreated?.(pc);
@@ -435,12 +432,15 @@ describe('p2p share controller', () => {
       for (const socket of sockets) { socket.open(); socket.receive({ type: 'offer', sdp: mediaSdp }); }
 
       const [identity, , generation] = vi.mocked(signaling.sendOffer).mock.calls[0];
+      expect(signaling.sendOffer).toHaveBeenCalledWith(identity, expect.stringContaining('a=x-babagan-rtp-video-encoder:nvenc'), generation, expect.any(String));
+      expect((await controller.getQualitySources!())[0].actualVideo).toBeUndefined();
       await controller.handleAnswer(identity, mediaSdp, generation);
       sockets[0].receive(connectedState);
       controller.handleMediaReady(identity, generation);
       expect(setRawFrameRate).toHaveBeenLastCalledWith(15);
       expect(controller.getViewerStates().get(identity)).toBe('p2p');
-      expect((await controller.getQualitySources!())[0]).toMatchObject({ transport: 'p2p' });
+      expect((await controller.getQualitySources!())[0]).toMatchObject({ transport: 'p2p',
+        actualVideo: { codec: 'AV1', encoder: 'nvenc', mediaTransport: 'webrtc-rtp' } });
 
       holdFull = true;
       sockets[1].receive({ type: 'error', message: 'Sender interrupted' });
@@ -585,15 +585,25 @@ describe('p2p share controller', () => {
     const binding = vi.spyOn(nativeCapture, 'getNativeNvencSource').mockReturnValue({
       width: 1920, height: 1080, codecs: ['av1'], signal: new AbortController().signal, open: legacyOpen
     });
-    const createProjectSender = vi.fn(() => { throw new Error('Unexpected project sender'); });
-    const { controller } = makeHarness({ createProjectSender });
+    const { controller } = makeHarness();
     try {
       await controller.start(makeStream(true, false), nativeShareOptions, [viewers[0]]);
       expect(FakeRTCPeerConnection.instances).toHaveLength(1);
       expect(FakeRTCPeerConnection.instances[0].transceivers).toHaveLength(1);
-      expect(createProjectSender).not.toHaveBeenCalled();
       expect(legacyOpen).not.toHaveBeenCalled();
     } finally { await controller.stop(); binding.mockRestore(); }
+  });
+
+  it('migrates an obsolete Project engine setting to browser RTP before publishing', async () => {
+    const { controller } = makeHarness();
+    try {
+      const oldEngine = 'project' as NonNullable<P2pShareOptions['encodingEngine']>;
+      await controller.start(makeStream(true, true), { ...shareOptions, encodingEngine: oldEngine }, [viewers[0]]);
+      const pc = FakeRTCPeerConnection.instances[0];
+      expect(pc.transceivers).toHaveLength(1);
+      expect(pc.senders.map(sender => sender.track.kind)).toEqual(['video', 'audio']);
+      expect((await controller.getQualitySources!())[0].requestedEngine).toBe('browser');
+    } finally { await controller.stop(); }
   });
 
   it('prefers native RTP when a viewer switches back from SFU to peer delivery', async () => {
@@ -1037,7 +1047,8 @@ describe('p2p share controller', () => {
     if (nativeCapture) { expect(local).toContain('x-google-start-bitrate=10000;x-google-max-bitrate=10000'); }
     else expect(local).toBe(sdp);
     expect(local).not.toContain('x-google-min-bitrate');
-    expect(signaling.sendOffer).toHaveBeenCalledWith(viewers[0].identity, local, expect.any(String), 'coturn');
+    const advertised = local.replace('v=0\r\n', 'v=0\r\na=x-babagan-rtp-video-encoder:browser\r\n');
+    expect(signaling.sendOffer).toHaveBeenCalledWith(viewers[0].identity, advertised, expect.any(String), 'coturn');
     await controller.handleAnswer(viewers[0].identity, sdp);
     const remote = FakeRTCPeerConnection.instances[0].remoteDescriptions[0].sdp!;
     expect(remote).toBe(local);

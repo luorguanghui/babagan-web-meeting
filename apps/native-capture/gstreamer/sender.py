@@ -10,6 +10,12 @@ import threading
 import time
 from urllib.parse import quote, urlsplit
 
+if __name__ == '__main__' and sys.flags.isolated:
+    # Only load the packaged module next to this trusted entry point.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import gpu_video
+
 MAX_RECORD = 2 * 1024 * 1024 + 9
 MAX_COMMAND_BYTES = 256 * 1024
 MAX_EVENTS = 128
@@ -194,6 +200,7 @@ class Sender:
         self.pipeline = None
         self.peer = None
         self.video_source = None
+        self.gpu_video = None
         self.audio_source = None
         self.congestion = None
         self.channel = None
@@ -286,6 +293,8 @@ class Sender:
             if self.congestion is not None:
                 self.congestion.set_property('max-bitrate', self.requested_bitrate)
             self.publish_estimate()
+        elif kind == 'video-bitrate' and self.gpu_video is not None:
+            self.gpu_video.set_bitrate(self.valid_bitrate(command['videoBitrate']))
         elif kind == 'control':
             message = command['message']
             if isinstance(message, str) and len(message) <= 2048 and self.can_send_control():
@@ -334,9 +343,20 @@ class Sender:
         if add_twcc:
             self.peer.connect('request-aux-sender', self.make_congestion)
 
-        self.video_source = self.source(f'{media_caps},width={width},height={height},framerate={fps}/1',
-                                        MAX_VIDEO_INBOX, leaky=False)
-        self.video_source.get_static_pad('src').add_probe(gst.PadProbeType.EVENT_UPSTREAM, self.upstream_video)
+        gpu = options.get('gpu')
+        if gpu is not None:
+            handle = gpu['monitorHandle']
+            if not isinstance(handle, str) or not handle.isascii() or not handle.isdecimal() or not 0 < int(handle) < 2**64:
+                raise ValueError('Invalid authorized DXGI output')
+            self.gpu_video = gpu_video.create(gst, self.pipeline, codec=codec, width=width, height=height, fps=fps,
+                                              bitrate_bps=self.valid_bitrate(gpu['videoBitrate']), monitor_handle=int(handle))
+            video_elements = self.gpu_video.elements
+            self.glib.timeout_add_seconds(1, self.publish_gpu_stats)
+        else:
+            self.video_source = self.source(f'{media_caps},width={width},height={height},framerate={fps}/1',
+                                            MAX_VIDEO_INBOX, leaky=False)
+            self.video_source.get_static_pad('src').add_probe(gst.PadProbeType.EVENT_UPSTREAM, self.upstream_video)
+            video_elements = (self.video_source,)
         parser = self.make(parser_name)
         pay = self.make(pay_name)
         pay.set_property('pt', 96)
@@ -345,7 +365,7 @@ class Sender:
             pay.set_property('config-interval', -1)
             gst.util_set_object_arg(pay, 'aggregate-mode', 'zero-latency')
         profile = ',packetization-mode=(string)1' if codec == 'h264' else ''
-        self.attach_track((self.video_source, parser, pay),
+        self.attach_track((*video_elements, parser, pay),
                           'video', encoding, 96, 90000, profile, add_twcc)
         if options.get('audio') is True:
             self.audio_source = self.source('audio/x-opus,channel-mapping-family=0,rate=48000,channels=2', 10)
@@ -353,6 +373,9 @@ class Sender:
             opus.set_property('pt', 111)
             self.attach_track((self.audio_source, opus), 'audio', 'OPUS', 111, 48000,
                               ',encoding-params=(string)2', add_twcc)
+        bus = self.pipeline.get_bus()
+        bus.add_signal_watch()
+        bus.connect('message::error', self.pipeline_error)
         if self.pipeline.set_state(gst.State.PLAYING) == gst.StateChangeReturn.FAILURE:
             raise ValueError('GStreamer capture pipeline could not start')
         if options.get('remoteControl') is True and policy == 'all':
@@ -365,9 +388,6 @@ class Sender:
             for signal in ('on-open', 'on-close'):
                 self.channel.connect(signal, lambda *_: self.glib.idle_add(self.update_channel))
             self.channel.connect('on-message-string', self.receive_control)
-        bus = self.pipeline.get_bus()
-        bus.add_signal_watch()
-        bus.connect('message::error', self.pipeline_error)
         self.glib.timeout_add(500, self.poll_transport)
         self.create_offer()
 
@@ -430,6 +450,8 @@ class Sender:
             self.video_rtp_sender = transceiver.get_property('sender')
         if capsfilter.get_static_pad('src').link(sink) != gst.PadLinkReturn.OK:
             raise ValueError('GStreamer WebRTC RTP track could not link')
+        if media == 'video' and self.gpu_video is not None:
+            self.gpu_video.observe_rtp(sink)
 
     def make_congestion(self, *_):
         estimator = self.gst.ElementFactory.make('rtpgccbwe')
@@ -451,11 +473,20 @@ class Sender:
         return False
 
     def request_keyframe(self):
+        if self.gpu_video is not None:
+            self.gpu_video.request_keyframe()
+            return False
         now = time.monotonic()
         if now - self.last_key_request >= 0.15:
             self.last_key_request = now
             self.events.emit('keyframe')
         return False
+
+    def publish_gpu_stats(self):
+        if self.failed or self.gpu_video is None:
+            return False
+        self.events.emit('gpu-stats', **self.gpu_video.stats())
+        return True
 
     def upstream_video(self, _pad, info, *_):
         structure = info.get_event().get_structure()
@@ -610,6 +641,9 @@ class Sender:
         self.direct = connected and is_direct_pair(*self.ice_types)
         state = connection, ice, gathering, self.direct, *self.ice_types
         if self.last_state != state:
+            if self.gpu_video is not None and connected and (self.last_state is None
+                    or self.last_state[0] != 'connected' or self.last_state[1] not in ('connected', 'completed')):
+                self.request_keyframe()
             if gathering == 'complete' and (not self.last_state or self.last_state[2] != 'complete'):
                 if self.offer_sent:
                     self.events.emit('candidate', candidate=None)
@@ -658,10 +692,12 @@ class Sender:
 def main():
     if sys.argv[1:] == ['--probe']:
         try:
-            codecs = probe(load_gstreamer()[1])
+            gst = load_gstreamer()[1]
+            codecs = probe(gst)
+            gpu_codecs = [codec for codec in gpu_video.probe(gst) if codec in codecs]
         except (ImportError, ValueError, OSError):
-            codecs = []
-        print(json.dumps({'codecs': codecs}, separators=(',', ':')), flush=True)
+            codecs, gpu_codecs = [], []
+        print(json.dumps({'codecs': codecs, 'gpuCodecs': gpu_codecs}, separators=(',', ':')), flush=True)
         return 0
     events = Events()
     try:

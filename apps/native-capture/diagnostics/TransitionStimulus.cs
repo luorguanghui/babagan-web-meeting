@@ -1,5 +1,6 @@
 // Visible synthetic content for the opt-in Windows DWM transition diagnostic.
 using System;
+using System.Diagnostics;
 using System.Drawing;
 using System.Runtime.InteropServices;
 using System.Threading;
@@ -26,6 +27,10 @@ class TransitionStimulus {
   static Form back, subject;
   static Rectangle screen, normal;
   static bool armed;
+  static Stopwatch drag;
+  static int lastDragStep;
+  static int dragDuration;
+  static string coverageFailure;
   class DocumentWindow : Form {
     readonly Bitmap document = new Bitmap(1440, 960);
     public DocumentWindow() {
@@ -61,11 +66,14 @@ class TransitionStimulus {
     protected override void Dispose(bool disposing) { if(disposing) document.Dispose(); base.Dispose(disposing); }
   }
   static void Say(string eventName) {
-    Console.WriteLine("{\"event\":\"" + eventName + "\",\"at\":" + DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + "}");
+    string reason = eventName == "uncovered" && coverageFailure != null ? ",\"reason\":\"" + coverageFailure + "\"" : "";
+    Console.WriteLine("{\"event\":\"" + eventName + "\",\"at\":" + DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + reason + "}");
     Console.Out.Flush();
   }
+  static bool Uncovered(string reason) { coverageFailure=reason; return false; }
   static bool Covered() {
-    if (!back.Visible || Screen.AllScreens.Length != 1 || Screen.PrimaryScreen.Bounds != screen || back.Bounds != screen) return false;
+    coverageFailure=null;
+    if (!back.Visible || Screen.AllScreens.Length != 1 || Screen.PrimaryScreen.Bounds != screen || back.Bounds != screen) return Uncovered("monitor-or-cover-changed");
     // Walk the actual top-level Z order, including any thin windows a grid of points could miss.
     IntPtr current = GetWindow(back.Handle, 0);
     while (current != IntPtr.Zero && current != back.Handle) {
@@ -73,15 +81,15 @@ class TransitionStimulus {
         int cloaked; Rect rect;
         if (!(DwmGetWindowAttribute(current, 14, out cloaked, 4) == 0 && cloaked != 0) && GetWindowRect(current, out rect) &&
             rect.right > rect.left && rect.bottom > rect.top &&
-            Rectangle.FromLTRB(rect.left, rect.top, rect.right, rect.bottom).IntersectsWith(screen)) return false;
+            Rectangle.FromLTRB(rect.left, rect.top, rect.right, rect.bottom).IntersectsWith(screen)) return Uncovered("another-window-above-cover");
       }
       current = GetWindow(current, 2);
     }
-    if (current == IntPtr.Zero) return false;
+    if (current == IntPtr.Zero) return Uncovered("cover-z-order");
     foreach (int x in new [] {1, screen.Width/2, screen.Width-2})
       foreach (int y in new [] {1, screen.Height/2, screen.Height-2}) {
         IntPtr root = GetAncestor(WindowFromPoint(new Point(screen.X+x, screen.Y+y)), 2);
-        if (root != back.Handle && root != subject.Handle) return false;
+        if (root != back.Handle && root != subject.Handle) return Uncovered("cover-point-obscured");
       }
     return true;
   }
@@ -90,6 +98,7 @@ class TransitionStimulus {
     if (command == "check") { armed=Covered(); Say(armed ? "covered" : "uncovered"); return; }
     if (!armed || !Covered()) { armed=false; Say("uncovered"); return; }
     if (command == "normal") {
+      drag=null;
       ShowWindow(subject.Handle, 9); subject.Bounds=normal;
       SetWindowPos(subject.Handle,new IntPtr(-1),0,0,0,0,0x43); subject.Activate();
       var center=new Point(normal.Left+normal.Width/2,normal.Top+normal.Height/2);
@@ -99,6 +108,10 @@ class TransitionStimulus {
       subject.BackColor = subject.BackColor == marker ? Color.FromArgb(62,190,105) : marker;
       subject.Refresh(); Say("pulse"); return;
     }
+    if (command == "drag" || command == "drag-long") {
+      dragDuration=command=="drag-long" ? 26000 : 8000;
+      lastDragStep=-1; drag=Stopwatch.StartNew(); Say("drag"); Tick(); return;
+    }
     if (command == "maximize" || command == "minimize" || command == "restore") {
       Say(command);
       ShowWindow(subject.Handle, command == "maximize" ? 3 : command == "minimize" ? 6 : 9);
@@ -106,6 +119,23 @@ class TransitionStimulus {
       return;
     }
     Say("invalid");
+  }
+  static void Tick() {
+    if (!armed) return;
+    if (!Covered()) { armed=false; drag=null; Say("uncovered"); return; }
+    if (drag == null) return;
+    if (drag.ElapsedMilliseconds >= dragDuration) { drag=null; Say("dragDone"); return; }
+    int step=(int)(drag.Elapsed.TotalSeconds*60);
+    if (step == lastDragStep) return;
+    lastDragStep=step;
+    int leg=step%120;
+    int position=leg<60 ? leg : 120-leg;
+    int x=normal.X+position*(screen.Width/4)/60;
+    // Move only the synthetic top-level window. The user's cursor, mouse
+    // input and system display settings are untouched.
+    if (!SetWindowPos(subject.Handle,IntPtr.Zero,x,normal.Y,0,0,0x15)) {
+      armed=false; drag=null; Uncovered("synthetic-move-failed"); Say("uncovered");
+    }
   }
   [STAThread] static void Main() {
     try { SetProcessDpiAwarenessContext(new IntPtr(-4)); } catch {}
@@ -120,8 +150,8 @@ class TransitionStimulus {
       ShowInTaskbar=true, Text="Synthetic transition test" };
     back.Shown += delegate {
       subject.Show(); subject.Activate(); Say("shown");
-      var timer = new System.Windows.Forms.Timer { Interval=16 };
-      timer.Tick += delegate { if (armed && !Covered()) {armed=false; Say("uncovered");} }; timer.Start();
+      var timer = new System.Windows.Forms.Timer { Interval=12 };
+      timer.Tick += delegate { Tick(); }; timer.Start();
       var commands = new Thread(delegate() {
         string line;
         while ((line=Console.ReadLine()) != null) {
