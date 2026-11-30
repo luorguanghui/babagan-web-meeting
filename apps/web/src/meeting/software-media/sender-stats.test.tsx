@@ -79,10 +79,15 @@ it('reduces the native encoder and pacer only for a viewer whose cold-path feedb
     data: JSON.stringify({ type: 'feedback', generation: 2, receivedBytes, decodedFrames })
   });
   feedback(0, 0);
-  // Measured 0.1.13 screen-motion cold join: frames are encoded and submitted, but only ~14% of the bytes arrive.
+  // The first receiver snapshot can lag the sender. The next report still
+  // misses most of the bytes submitted before the first report arrived.
   await vi.advanceTimersByTimeAsync(1000);
   Object.assign(internal.encoder.stats, { encodedFrames: 56, encodedBytes: 1_065_625 });
   internal.pacer.sentBytes = 650_370; feedback(82_583, 1);
+  expect(setRate).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(1000);
+  Object.assign(internal.encoder.stats, { encodedFrames: 112, encodedBytes: 2_131_250 });
+  internal.pacer.sentBytes = 1_025_000; feedback(165_166, 2);
   expect(setRate).toHaveBeenCalledOnce();
   const constrained = sender.getStats();
   expect(constrained.wireBps).toBeLessThan(4_000_000);
@@ -195,4 +200,28 @@ it('does not suppress a newer GOP when an earlier paced frame reports failure as
   expect(request).not.toHaveBeenCalled();
   latest.resolve(false); await Promise.resolve(); expect(request).toHaveBeenCalledOnce();
   await sender.close();
+});
+
+it.each(['relay', 'srflx'] as const)('submits H.265 with the selected SCTP path fragment size (%s)', async route => {
+  vi.useFakeTimers();
+  const control = { readyState: 'open', send: vi.fn(), onmessage: vi.fn(), close() {} };
+  const media = { readyState: 'open', bufferedAmount: 0, send: vi.fn<(data: ArrayBuffer) => void>(), close() {} };
+  const pc = { createDataChannel: (label: string) => label.includes('control') ? control : media,
+    sctp: { maxMessageSize: 262_144, transport: { iceTransport: {
+      getSelectedCandidatePair: () => ({ local: { type: 'srflx' }, remote: { type: route } })
+    } } } };
+  const sender = new ProjectPeerSender({ nativeNvenc: true, nativeCodec: 'h265', pc: pc as unknown as RTCPeerConnection,
+    stream: { getAudioTracks: () => [] } as unknown as MediaStream,
+    options: { codec: 'auto', frameRate: 60, maxBitrate: 10_000_000 }, onError: vi.fn() });
+  try {
+    const internal = sender as unknown as { packet(p: VideoPacket): void };
+    internal.packet({ revision: 1, codec: 'hev1.1.6.L123.90', width: 1920, height: 1080,
+      timestampUs: 1, keyframe: true, data: new ArrayBuffer(12_000) } as VideoPacket);
+    control.onmessage({ data: JSON.stringify({ type: 'ready', generation: 2, keyframeRecovery: true }) });
+    await vi.advanceTimersByTimeAsync(200);
+    const fragments = media.send.mock.calls.map(([data]) => ({ length: data.byteLength, frame: parseFragment(data) }));
+    expect(fragments.map(fragment => fragment.frame.index)).toEqual(route === 'relay' ? [0, 1, 2] : [0]);
+    expect(fragments.reduce((sum, fragment) => sum + fragment.frame.data.byteLength, 0)).toBe(12_000);
+    if (route === 'relay') expect(fragments.every(fragment => fragment.length <= 4096)).toBe(true);
+  } finally { await sender.close(); }
 });

@@ -153,7 +153,7 @@ export class ProjectPeerSender {
       if (this.deps.nativeNvenc) this.awaitViewerReady();
       this.startupFrames.length = 0;
       this.retiredResentFragments += this.pacer?.resentFragments ?? 0;
-      this.pacer?.close(); this.pacer = new ChannelSender(this.media, this.generation, () => this.deps.pc.sctp?.maxMessageSize ?? 12288, this.encoder.stats.wireBps);
+      this.pacer?.close(); this.pacer = new ChannelSender(this.media, this.generation, () => this.mediaMessageSize(), this.encoder.stats.wireBps);
       this.control.send(JSON.stringify({ type: 'config', generation: this.generation, codec: packet.codec, width: packet.width, height: packet.height, audio: this.deps.stream.getAudioTracks().length > 0 }));
     }
     const id = this.frameId++;
@@ -175,13 +175,23 @@ export class ProjectPeerSender {
     const bytes = this.startupFrames.reduce((sum, item) => sum + item.packet.data.byteLength, packet.data.byteLength);
     if (fitsMediaDeadline(bytes, this.encoder.stats.wireBps)) this.startupFrames.push({ packet, id });
   }
+  private mediaMessageSize(): number {
+    const sctp = this.deps.pc.sctp;
+    const maximum = sctp?.maxMessageSize || 12_288;
+    if (!this.deps.nativeNvenc || this.deps.nativeCodec !== 'h265') return maximum;
+    const pair = sctp?.transport?.iceTransport?.getSelectedCandidatePair?.();
+    // On the observed TURN path, losing one SCTP chunk could discard an
+    // entire 12 KiB user message and all its otherwise received bytes.
+    return pair?.local.type === 'relay' || pair?.remote.type === 'relay'
+      ? Math.min(maximum, 4 * 1024) : maximum;
+  }
   private sendVideo(packet: VideoPacket, id: number): void {
     const generation = this.generation;
     if (packet.keyframe) {
       this.latestSubmittedKey = id;
       if (this.deliveryRate) {
         this.deliveryRate.oversizedKey(packet.data.byteLength, performance.now(), {
-          maxMessageSize: this.deps.pc.sctp?.maxMessageSize, bufferedBytes: this.media.bufferedAmount, keyframeRecovery: this.keyframeRecovery
+          maxMessageSize: this.mediaMessageSize(), bufferedBytes: this.media.bufferedAmount, keyframeRecovery: this.keyframeRecovery
         });
         this.applyBudget(this.deliveryRate.budget);
       }

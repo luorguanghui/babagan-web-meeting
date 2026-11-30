@@ -202,7 +202,11 @@ export class ProjectPeerReceiver {
     if (this.expectedId !== undefined && frame.id < this.expectedId) return;
     if (frame.keyframe) {
       this.firstKeyDue = Infinity;
-      if (this.waitingKey || this.decoder.state === 'closed') {
+      // A valid IDR starts its own reference chain. Keep the configured
+      // hardware decoder when only transport dependencies were lost.
+      const needsDecoder = this.decoder.state === 'closed'
+        || (this.waitingKey && (!this.stats.implementation || this.decodeErrors > 0));
+      if (needsDecoder) {
         try { this.makeDecoder(); } catch { this.decodeFailed(); return; }
       }
       this.assembler?.discardVideoBefore(frame.id);

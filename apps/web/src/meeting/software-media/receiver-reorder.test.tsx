@@ -4,31 +4,32 @@ import { CONTROL_LABEL, MEDIA_LABEL, fragmentFrame } from './protocol.js';
 
 afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers(); });
 
-async function setup(modelDecoderBackpressure = false) {
+async function setup(modelDecoderBackpressure = false, codec: 'h264' | 'h265' = 'h264') {
   vi.useFakeTimers();
   const decoded: number[] = [];
+  let decoderCreations = 0;
   let drainDecoder = () => {};
   vi.stubGlobal('EncodedVideoChunk', class { timestamp: number; constructor(init: EncodedVideoChunkInit) { this.timestamp = init.timestamp; } });
   vi.stubGlobal('VideoDecoder', class {
     static async isConfigSupported() { return { supported: true }; }
     state = 'configured'; decodeQueueSize = 0;
     ondequeue?: () => void;
-    constructor() { drainDecoder = () => { this.decodeQueueSize = 0; this.ondequeue?.(); }; }
+    constructor() { decoderCreations++; drainDecoder = () => { this.decodeQueueSize = 0; this.ondequeue?.(); }; }
     configure() {} close() { this.state = 'closed'; }
     decode(chunk: EncodedVideoChunk) { decoded.push(chunk.timestamp); if (modelDecoderBackpressure) this.decodeQueueSize++; }
   });
   const receiver = new ProjectPeerReceiver({ pc: {} as RTCPeerConnection, onStream: vi.fn(), onError: vi.fn() });
-  const control = { label: CONTROL_LABEL, protocol: 'h264_nvenc', readyState: 'open', send: vi.fn(), close: vi.fn(), onmessage: vi.fn() };
+  const control = { label: CONTROL_LABEL, protocol: codec === 'h265' ? 'hevc_nvenc' : 'h264_nvenc', readyState: 'open', send: vi.fn(), close: vi.fn(), onmessage: vi.fn() };
   const media = { label: MEDIA_LABEL, send: vi.fn(), close: vi.fn(), onmessage: vi.fn() };
   receiver.acceptChannel(control as unknown as RTCDataChannel);
   receiver.acceptChannel(media as unknown as RTCDataChannel);
-  control.onmessage({ data: JSON.stringify({ type: 'config', generation: 2, codec: 'avc1.42c02a', width: 1920, height: 1080, audio: false }) });
+  control.onmessage({ data: JSON.stringify({ type: 'config', generation: 2, codec: codec === 'h265' ? 'hev1.1.6.L123.90' : 'avc1.42c02a', width: 1920, height: 1080, audio: false }) });
   await vi.advanceTimersByTimeAsync(1);
   const chunks = (id: number, key: boolean, size = 100) => fragmentFrame({ kind: 'video', id, keyframe: key,
     timestampUs: id * 16667, data: new Uint8Array(size) }, 2, 12288);
   const send = (id: number, key: boolean) => chunks(id, key).forEach(data => media.onmessage({ data }));
   const keys = () => control.send.mock.calls.filter(([raw]) => JSON.parse(raw).type === 'keyframe');
-  return { decoded, send, chunks, media, keys, receiver, drainDecoder: () => drainDecoder() };
+  return { decoded, send, chunks, media, keys, receiver, decoderCreations: () => decoderCreations, drainDecoder: () => drainDecoder() };
 }
 
 it('keeps later deltas when the final fragment of a periodic IDR follows them, and ignores delayed old IDRs', async () => {
@@ -89,4 +90,18 @@ it('requests a new picture if the entire initial keyframe was lost and the sourc
   expect(h.keys()).toHaveLength(1);
   expect(h.receiver.getStats().keyframeRequests).toBe(1);
   await h.receiver.close();
+});
+
+it('keeps the configured H.265 decoder through the first IDR and recovery from a truncated delta', async () => {
+  const h = await setup(false, 'h265');
+  try {
+    h.send(0, true);
+    expect(h.decoderCreations()).toBe(1);
+    h.media.onmessage({ data: h.chunks(1, false, 15_000)[0] });
+    await vi.advanceTimersByTimeAsync(160);
+    expect(h.keys()).toHaveLength(1);
+    h.send(2, true); h.send(3, false);
+    expect(h.decoded).toEqual([0, 2, 3].map(id => id * 16667));
+    expect(h.decoderCreations()).toBe(1);
+  } finally { await h.receiver.close(); }
 });

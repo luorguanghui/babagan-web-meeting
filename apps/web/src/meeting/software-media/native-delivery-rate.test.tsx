@@ -6,10 +6,10 @@ function harness() {
   const limit = softwareBudget(10_000_000, 1), rate = new NativeDeliveryRate(limit);
   const sample: DeliverySample = { at: 0, encodedFrames: 0, decodedFrames: 0, sentBytes: 0, receivedBytes: 0, droppedFrames: 0 };
   rate.observe({ ...sample });
-  const advance = (received: number, decoded: number, sent = received, frames = 60) => {
+  const advance = (received: number, decoded: number, sent = received, frames = 60, pressure?: DeliverySample['pressure']) => {
     sample.at += 1000; sample.encodedFrames += frames; sample.decodedFrames += decoded;
     sample.sentBytes += sent; sample.receivedBytes += received;
-    rate.observe({ ...sample });
+    rate.observe({ ...sample, pressure });
   };
   return { rate, advance, limit };
 }
@@ -22,10 +22,10 @@ it('leaves healthy, static and fully delivered but decoder-limited viewers at th
 });
 it('gives one bounded grace period, restores the ceiling in stages after verified recovery, and honors later lower user caps', () => {
   const { rate, advance, limit } = harness();
-  advance(82_583, 1, 650_370); // 0.1.13 cold TURN observed counters.
+  advance(82_583, 1, 650_370, 60, 'congested'); // Cold TURN counters with explicit path pressure.
   expect(rate.budget.wireBps).toBe(2_500_000);
   const grace = rate.recoveryUntil!;
-  advance(90_000, 6, 280_000); advance(90_000, 6, 280_000);
+  advance(90_000, 6, 280_000, 60, 'congested'); advance(90_000, 6, 280_000, 60, 'congested');
   expect(rate.budget.wireBps).toBeLessThan(2_500_000);
   expect(rate.recoveryUntil).toBe(grace); expect(grace).toBe(4000);
   let changes = 0;
@@ -40,10 +40,10 @@ it('gives one bounded grace period, restores the ceiling in stages after verifie
 });
 it('does not immediately retry a growth probe after the same path congests again', () => {
   const { rate, advance } = harness();
-  advance(82_583, 1, 650_370);
+  advance(82_583, 1, 650_370, 60, 'congested');
   for (let i = 0; i < 3; i++) advance(260_000, 60);
   expect(rate.budget.wireBps).toBeGreaterThan(2_500_000);
-  advance(250_000, 14, 480_000);
+  advance(250_000, 14, 480_000, 60, 'congested');
   const backoff = rate.budget;
   for (let i = 0; i < 5; i++) advance(backoff.videoBps / 8, 59);
   expect(rate.budget).toBe(backoff);
@@ -69,7 +69,7 @@ it('keeps the encoder target and gives the pacer room when submitted bytes arriv
 it('recovers a keyframe that fits the user cap after real congestion leaves a smaller pacing budget', () => {
   const { rate, advance } = harness();
   rate.setCeiling(softwareBudget(2_000_000, 1));
-  advance(10_000, 0, 135_000);
+  advance(10_000, 0, 135_000, 60, 'congested');
   expect(rate.budget.wireBps).toBe(500_000);
   const constrainedTarget = rate.budget.videoBps;
   // A 24 KiB key cannot fit 500 Kbps in 150 ms. It can fit a 2 Mbps wire cap.
@@ -92,7 +92,7 @@ it('responds to a newly congested path while a lower encoder survives a failed u
   rate.observe({ at: 0, encodedFrames: 0, decodedFrames: 0, sentBytes: 0, receivedBytes: 0,
     droppedFrames: 0, effectiveVideoBps: oldRate });
   rate.observe({ at: 1000, encodedFrames: 60, decodedFrames: 10, sentBytes: 850_000, receivedBytes: 200_000,
-    droppedFrames: 0, effectiveVideoBps: oldRate });
+    droppedFrames: 0, effectiveVideoBps: oldRate, pressure: 'congested' });
   expect(rate.budget.wireBps).toBe(2_500_000);
 });
 it('keeps pacing at the cap and reduces encoder pressure when local deadline losses persist at the cap', () => {
@@ -220,10 +220,10 @@ it('allows repair only on recent sparse-loss feedback with a drained local queue
 });
 it('never increases the encoder target in response to congestion after a pacing-only probe', () => {
   const { rate, advance } = harness();
-  advance(82_583, 1, 650_370);
+  advance(82_583, 1, 650_370, 60, 'congested');
   const initial = rate.budget.videoBps;
   rate.oversizedKey(70_000, 1200);
-  advance(400_000, 10, 800_000);
+  advance(400_000, 10, 800_000, 60, 'congested');
   expect(rate.budget.wireBps).toBe(3_200_000);
   expect(rate.budget.videoBps).toBeLessThanOrEqual(initial);
   rate.oversizedKey(70_000, 2300);
@@ -287,4 +287,90 @@ it('continues reporting viewer rates during an encoder handoff without schedulin
   }
   expect(rate.budget).toEqual({ wireBps: 10_000_000, videoBps: 8_800_571 });
   expect(rate.viewerRates(8000)).toEqual({ viewerDecodedFps: 59, viewerReceivedBps: 4_800_000 });
+});
+
+it('does not treat an unpaired TURN startup burst as loss when late receiver feedback catches up', () => {
+  const rate = new NativeDeliveryRate(softwareBudget(10_000_000, 1));
+  rate.startProbe();
+  const initial = rate.budget;
+  const sample = (at: number, sentBytes: number, receivedBytes: number, decodedFrames: number) =>
+    rate.observe({ at, sentBytes, receivedBytes, decodedFrames, encodedFrames: at * 60 / 1000,
+      effectiveVideoBps: initial.videoBps, bufferedBytes: 0, droppedFrames: 0 });
+  sample(0, 0, 0, 0);
+  // The sender just submitted a burst that is newer than the receiver snapshot.
+  sample(1000, 475_000, 65_000, 0);
+  expect(rate.budget).toEqual(initial);
+  // The following snapshot catches up. WebCodecs still does not output a frame.
+  sample(2000, 690_000, 620_000, 0);
+  expect(rate.budget).toEqual(initial);
+  expect(rate.recoveryUntil).toBeUndefined();
+});
+
+it('reduces on a verified deficit when earlier submitted bytes still do not arrive', () => {
+  const rate = new NativeDeliveryRate(softwareBudget(10_000_000, 1));
+  rate.startProbe();
+  const initial = rate.budget;
+  const sample = (at: number, sentBytes: number, receivedBytes: number, decodedFrames: number) =>
+    rate.observe({ at, sentBytes, receivedBytes, decodedFrames, encodedFrames: at * 60 / 1000,
+      effectiveVideoBps: initial.videoBps, bufferedBytes: 16_000, droppedFrames: 0 });
+  sample(0, 0, 0, 0);
+  sample(1000, 475_000, 65_000, 0);
+  expect(rate.budget).toEqual(initial);
+  sample(2000, 700_000, 115_000, 3);
+  expect(rate.budget.wireBps).toBe(2_000_000);
+  expect(rate.budget.videoBps).toBeLessThan(initial.videoBps);
+});
+
+it('responds promptly when a delivery deficit coincides with sustained SCTP backlog and sender drops', () => {
+  const rate = new NativeDeliveryRate(softwareBudget(10_000_000, 1));
+  rate.startProbe();
+  const effectiveVideoBps = rate.budget.videoBps;
+  // Captured H.265 cold TURN, with an independently imposed 4 Mbps bottleneck.
+  rate.observe({ at: 4326, encodedFrames: 14, decodedFrames: 0, sentBytes: 24_576,
+    receivedBytes: 0, droppedFrames: 0, bufferedBytes: 24_576, effectiveVideoBps });
+  rate.observe({ at: 5348, encodedFrames: 75, decodedFrames: 0, sentBytes: 375_768,
+    receivedBytes: 168_941, droppedFrames: 6, bufferedBytes: 23_138, effectiveVideoBps });
+  expect(rate.budget).toEqual(softwareBudget(2_000_000, 1));
+});
+
+it('does not reduce the new encoder rate using a feedback window that also contains the old rate', () => {
+  const rate = new NativeDeliveryRate(softwareBudget(10_000_000, 1));
+  rate.startProbe();
+  const old = rate.budget.videoBps;
+  rate.observe({ at: 5207, encodedFrames: 75, decodedFrames: 0, sentBytes: 362_049, receivedBytes: 183_197,
+    droppedFrames: 5, bufferedBytes: 9_470, effectiveVideoBps: old, pressure: 'unknown' });
+  rate.observe({ at: 6250, encodedFrames: 134, decodedFrames: 0, sentBytes: 723_694, receivedBytes: 327_886,
+    droppedFrames: 13, bufferedBytes: 114_039, effectiveVideoBps: old, pressure: 'congested' });
+  const downshift = rate.budget.videoBps;
+  expect(downshift).toBe(1_657_714);
+  rate.oversizedKey(60_194, 6526, { maxMessageSize: 262_144, keyframeRecovery: true });
+  expect(rate.budget.wireBps).toBeGreaterThan(2_000_000);
+
+  rate.observe({ at: 7238, encodedFrames: 195, decodedFrames: 0, sentBytes: 878_868, receivedBytes: 441_819,
+    droppedFrames: 22, bufferedBytes: 17_567, effectiveVideoBps: downshift, pressure: 'congested' });
+  expect(rate.budget.videoBps).toBe(downshift);
+  rate.observe({ at: 8250, encodedFrames: 254, decodedFrames: 0, sentBytes: 1_050_000, receivedBytes: 470_000,
+    droppedFrames: 29, bufferedBytes: 60_000, effectiveVideoBps: downshift, pressure: 'congested' });
+  expect(rate.budget.videoBps).toBeLessThan(downshift);
+});
+
+it('can raise a healthy encoder again without a growth backoff from a keyframe pacing allowance', () => {
+  const { rate, advance } = harness();
+  advance(82_583, 1, 650_370, 60, 'congested');
+  rate.oversizedKey(70_000, 1200);
+  advance(400_000, 10, 800_000, 60, 'congested');
+  const reduced = rate.budget;
+  for (let i = 0; i < 3; i++) advance(reduced.videoBps / 8, 59);
+  expect(rate.budget.videoBps).toBeGreaterThan(reduced.videoBps);
+});
+
+it('reduces offered video load when the local queue is full but most submitted data reaches the viewer', () => {
+  const ceiling = { wireBps: 5_442_965, videoBps: 2_818_114 };
+  const rate = new NativeDeliveryRate(ceiling);
+  // After a shaped TURN path opened up, a backed-up pacer dropped frames locally.
+  rate.observe({ at: 13_130, encodedFrames: 554, decodedFrames: 299, sentBytes: 2_287_878,
+    receivedBytes: 1_868_456, droppedFrames: 27, bufferedBytes: 80_276, effectiveVideoBps: ceiling.videoBps });
+  rate.observe({ at: 14_153, encodedFrames: 612, decodedFrames: 328, sentBytes: 2_547_254,
+    receivedBytes: 2_089_556, droppedFrames: 31, bufferedBytes: 78_099, effectiveVideoBps: ceiling.videoBps });
+  expect(rate.budget).toEqual({ wireBps: ceiling.wireBps, videoBps: 1_415_778 });
 });
