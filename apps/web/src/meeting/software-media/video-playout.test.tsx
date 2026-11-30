@@ -73,6 +73,87 @@ it('presents native shared-audio video against queued PCM deadlines', async () =
   } finally { await receiver.close(); }
 });
 
+it.each(['av1_nvenc', 'hevc_nvenc'] as const)('keeps rendering %s when the audio clock exceeds the display queue', async protocol => {
+  const playback = await nativeAudioPlayback(protocol);
+  const { clock, draw, frames, tick, decode, receiver } = playback;
+  try {
+    const baseUs = 1_000_000;
+    decode(baseUs, 0);
+    clock.anchorAudio(baseUs, 450);
+    for (let index = 1; index < 90; index++) {
+      const elapsedMs = index * 1000 / 60;
+      decode(baseUs + Math.round(elapsedMs * 1000), elapsedMs);
+      tick(elapsedMs);
+    }
+    expect(receiver.getStats().decodedFrames).toBe(90);
+    expect(draw.mock.calls.length).toBeGreaterThanOrEqual(80);
+    expect(draw.mock.calls.at(-1)?.[0].timestamp).toBeGreaterThanOrEqual(2_300_000);
+    expect(receiver.getStats().droppedFrames).toBe(0);
+  } finally { await receiver.close(); }
+  expect(frames.every(frame => frame.close.mock.calls.length === 1)).toBe(true);
+});
+
+it('shows the latest remote-control picture immediately and returns to audio-synced viewing after control', async () => {
+  let controlling = false;
+  const { clock, draw, frames, tick, decode, receiver } = await nativeAudioPlayback('av1_nvenc', () => controlling);
+  try {
+    const older = decode(1_000_000, 0);
+    const newestQueued = decode(1_016_667, 17);
+    clock.anchorAudio(1_000_000, 100);
+    tick(25);
+    expect(draw).not.toHaveBeenCalled();
+
+    controlling = true;
+    tick(26);
+    expect(draw.mock.calls.map(([frame]) => frame)).toEqual([newestQueued]);
+    expect(older.close).toHaveBeenCalledOnce();
+    const live = decode(1_033_333, 33);
+    expect(draw.mock.calls.map(([frame]) => frame)).toEqual([newestQueued, live]);
+
+    controlling = false;
+    const synced = decode(1_050_000, 50);
+    tick(149);
+    expect(draw).toHaveBeenCalledTimes(2);
+    tick(150);
+    expect(draw.mock.calls.map(([frame]) => frame)).toEqual([newestQueued, live, synced]);
+  } finally { await receiver.close(); }
+  expect(frames.every(frame => frame.close.mock.calls.length === 1)).toBe(true);
+});
+
+async function nativeAudioPlayback(protocol: 'av1_nvenc' | 'hevc_nvenc', preferLiveVideo?: () => boolean) {
+  let now = 0, output!: VideoDecoderInit['output'];
+  vi.spyOn(performance, 'now').mockImplementation(() => now);
+  vi.stubGlobal('VideoDecoder', class {
+    static async isConfigSupported() { return { supported: true }; }
+    state = 'configured';
+    constructor(options: VideoDecoderInit) { output = options.output; }
+    configure() {} close() { this.state = 'closed'; }
+  });
+  const track = { requestFrame() {}, stop() {} };
+  const draw = vi.fn<(frame: VideoFrame, x: number, y: number) => void>();
+  const deps = { pc: {} as RTCPeerConnection, onStream: vi.fn(), onError: vi.fn(), preferLiveVideo };
+  const receiver = new ProjectPeerReceiver(deps);
+  const internal = receiver as unknown as {
+    canvas: object; clock: PlaybackClock; controlMessage(raw: string): Promise<void>; tick(): void;
+  };
+  internal.canvas = { width: 1920, height: 1080, getContext: () => ({ drawImage: draw }),
+    captureStream: () => ({ getVideoTracks: () => [track], getTracks: () => [track] }) };
+  receiver.acceptChannel({ label: CONTROL_LABEL, protocol, readyState: 'open',
+    send() {}, close() {} } as unknown as RTCDataChannel);
+  const codec = protocol === 'av1_nvenc' ? 'av01.0.09M.08' : 'hev1.1.6.L123.B0';
+  await internal.controlMessage(JSON.stringify({ type: 'config', generation: 1, codec, width: 1920, height: 1080, audio: true }));
+  const frames: { timestamp: number; displayWidth: number; displayHeight: number; close: ReturnType<typeof vi.fn> }[] = [];
+  return { receiver, clock: internal.clock, draw, frames,
+    tick(at: number) { now = at; internal.tick(); },
+    decode(timestamp: number, at: number) {
+      now = at;
+      const frame = { timestamp, displayWidth: 1920, displayHeight: 1080, close: vi.fn() };
+      frames.push(frame);
+      output(frame as unknown as VideoFrame);
+      return frame;
+    } };
+}
+
 it.each([30, 53, 60])('renders first and sustained %ifps frames when decoding runs before the 100ms display buffer tick', async fps => {
   let now = 0, output!: VideoDecoderInit['output'];
   vi.spyOn(performance, 'now').mockImplementation(() => now);

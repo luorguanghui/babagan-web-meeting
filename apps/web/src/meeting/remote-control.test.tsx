@@ -129,6 +129,47 @@ describe('Windows host remote-control authorization', () => {
     dispose();
   });
 
+  it.each([false, true])('coalesces queued moves across a heartbeat without crossing a keyboard action (key: %s)', async withKey => {
+    const { request, attach, allow } = setup();
+    const { channel, dispose } = attach('attendee-a');
+    try {
+      channel.receive({ type: 'request', id: ID });
+      allow(true);
+      await flushMessages();
+      const dispatched: Array<[string, unknown, number]> = [];
+      const start = Date.now();
+      request.mockImplementation((method, params) => {
+        if (method === 'remoteControl.input' || method === 'remoteControl.pulse') {
+          dispatched.push([method, params?.event, Date.now() - start]);
+        }
+        return new Promise(resolve => setTimeout(() => resolve({ ok: true }), 250));
+      });
+      const input = (event: unknown) => channel.receive({ type: 'input', id: ID, event });
+      const intermediate = { ...move, x: 4000 };
+      const newest = { ...move, x: 6000 };
+      const key = { kind: 'key', code: 'KeyA', down: true };
+      input(move);
+      input(intermediate);
+      if (withKey) input(key);
+      channel.receive({ type: 'pulse', id: ID });
+      input(newest);
+      await vi.advanceTimersByTimeAsync(1250);
+      expect(dispatched).toEqual(withKey ? [
+        ['remoteControl.input', move, 0],
+        ['remoteControl.input', intermediate, 250],
+        ['remoteControl.input', key, 500],
+        ['remoteControl.pulse', undefined, 750],
+        ['remoteControl.input', newest, 1000]
+      ] : [
+        ['remoteControl.input', move, 0],
+        ['remoteControl.pulse', undefined, 250],
+        ['remoteControl.input', newest, 500]
+      ]);
+      expect(channel.sent.filter(message => (message as { type: string }).type === 'ack'))
+        .toEqual([{ type: 'ack', id: ID }]);
+    } finally { dispose(); }
+  });
+
   it('skips a queued hover bridge round trip when a click provides its own position', async () => {
     const { request, attach, allow } = setup();
     const { channel, dispose } = attach('attendee-a');

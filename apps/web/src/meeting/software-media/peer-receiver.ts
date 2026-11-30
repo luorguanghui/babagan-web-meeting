@@ -10,6 +10,12 @@ import { decoderCodecName, nvencProtocols, protocolCodec, type ProjectVideoCodec
 import { NativeLinkPressure } from './native-link-pressure.js';
 import { FrameCadence, markNativePlaybackStream } from './frame-cadence.js';
 const nativeStatsFreshMs = 2500;
+const maxNativeVideoPlayoutMs = 150;
+const maxDisplayFrames = 12;
+interface DisplayFrame {
+  frame: VideoFrame;
+  decodedAt: number;
+}
 export class ProjectPeerReceiver {
   private control?: RTCDataChannel;
   private media?: RTCDataChannel;
@@ -34,7 +40,7 @@ export class ProjectPeerReceiver {
   private fallbackTimer?: ReturnType<typeof setTimeout>;
   private expectedId?: number;
   private readonly pending = new Map<number, { frame: EncodedFrame; arrived: number }>();
-  private readonly display: VideoFrame[] = [];
+  private readonly display: DisplayFrame[] = [];
   private displayTimer?: ReturnType<typeof setTimeout>;
   private readonly clock = new PlaybackClock();
   private syncAudio = false;
@@ -49,7 +55,8 @@ export class ProjectPeerReceiver {
   private readonly sampler = new StatsSampler();
   private readonly cadence = { receiveStart: new FrameCadence(), received: new FrameCadence(),
     decoded: new FrameCadence(), drawn: new FrameCadence() };
-  constructor(private readonly deps: { pc: RTCPeerConnection; onStream: (stream: MediaStream) => void; onError: (message: string) => void }) {
+  constructor(private readonly deps: { pc: RTCPeerConnection; onStream: (stream: MediaStream) => void;
+    onError: (message: string) => void; preferLiveVideo?: () => boolean }) {
     deps.pc.ondatachannel = event => this.acceptChannel(event.channel);
     this.timer = setInterval(() => this.tick(), 10);
   }
@@ -186,22 +193,20 @@ export class ProjectPeerReceiver {
     const decoder = new VideoDecoder({ output: frame => {
       if (this.closed || this.fallbackTimer !== undefined || generation !== this.generation || this.decoder !== decoder) { frame.close(); return; }
       if (frame.displayWidth > 3840 || frame.displayHeight > 2160) { frame.close(); this.requestKey(); return; }
-      this.stats.firstDecodeAfterChannelMs ??= Math.round(performance.now() - this.channelStart);
+      const now = performance.now();
+      this.stats.firstDecodeAfterChannelMs ??= Math.round(now - this.channelStart);
       this.stats.decodedFrames++;
-      if (this.stats.implementation) this.cadence.decoded.note();
+      if (this.stats.implementation) this.cadence.decoded.note(now);
       this.decodeErrors = 0;
       clearTimeout(this.decodeTimer); this.decodeTimer = undefined;
-      // Without shared audio there is no timeline to synchronize to. Render
-      // live decoded video immediately: a fixed initial clock otherwise makes
-      // every later frame permanently "late" after delivery delay increases.
       if (!this.syncAudio) { this.present(frame); return; }
-      this.clock.anchor(frame.timestamp, performance.now());
-      // A 100ms playout buffer already needs more than six frames at 60fps
-      // when decoder output runs before the timer. Six caused the oldest
-      // frame to be evicted just before it became due, including the first
-      // frame of a new viewer. Twelve covers the bounded 200ms video buffer.
-      if (this.display.length >= 12) { this.display.shift()!.close(); this.stats.droppedFrames++; }
-      this.display.push(frame);
+      this.clock.anchor(frame.timestamp, now);
+      if (this.prefersLiveVideo()) { this.presentLive(frame); return; }
+      if (this.display.length >= maxDisplayFrames) {
+        this.display.shift()!.frame.close();
+        this.stats.droppedFrames++;
+      }
+      this.display.push({ frame, decodedAt: now });
       this.scheduleDisplay();
     }, error: () => { if (!this.closed && this.decoder === decoder && generation === this.generation) this.decodeFailed(); } });
     this.decoder = decoder; decoder.configure(this.config!);
@@ -277,27 +282,45 @@ export class ProjectPeerReceiver {
     if ([...this.pending.values()].some(item => now - item.arrived > MEDIA_DEADLINE_MS)) this.requestKey();
     this.presentDue(now);
   }
+  private prefersLiveVideo(): boolean {
+    return Boolean(this.stats.implementation && this.deps.preferLiveVideo?.());
+  }
+  private displayDueAt({ frame, decodedAt }: DisplayFrame): number {
+    const due = this.clock.dueAt(frame.timestamp);
+    // A PCM deadline can exceed the lifetime of the 12 decoded frames held at 60 fps.
+    // Bound the wait so continuity of the audio clock cannot starve video presentation.
+    return this.stats.implementation ? Math.min(due, decodedAt + maxNativeVideoPlayoutMs) : due;
+  }
   private scheduleDisplay(): void {
     if (this.displayTimer !== undefined || !this.display.length) return;
-    const delay = this.clock.dueAt(this.display[0].timestamp) - performance.now();
+    const delay = this.displayDueAt(this.display[0]) - performance.now();
     this.displayTimer = setTimeout(() => {
       this.displayTimer = undefined;
       this.presentDue(performance.now());
     }, Math.max(0, Math.ceil(delay)));
   }
   private presentDue(now: number): void {
+    if (this.display.length && this.prefersLiveVideo()) {
+      this.presentLive(this.display.pop()!.frame);
+      return;
+    }
     while (this.display.length) {
       // Reevaluate queued frames after fresh audio or video evidence adjusts the common clock.
-      const due = this.clock.dueAt(this.display[0].timestamp);
+      const due = this.displayDueAt(this.display[0]);
       if (due > now) break;
-      const frame = this.display.shift()!;
+      const { frame } = this.display.shift()!;
       // When video really arrives far behind audio, discard superseded pictures but keep the latest due update visible.
-      if (now - due > 200 && this.display.length && this.clock.dueAt(this.display[0].timestamp) <= now) {
+      if (now - due > 200 && this.display.length && this.displayDueAt(this.display[0]) <= now) {
         frame.close(); this.stats.droppedFrames++; continue;
       }
       this.present(frame);
     }
     this.scheduleDisplay();
+  }
+  private presentLive(frame: VideoFrame): void {
+    this.stats.droppedFrames += this.display.length;
+    this.clearDisplay();
+    this.present(frame);
   }
   private present(frame: VideoFrame): void {
     try {
@@ -324,11 +347,14 @@ export class ProjectPeerReceiver {
     const message: ControlMessage = { type: 'keyframe', generation: this.generation };
     this.control.send(JSON.stringify(message));
   }
-  private clearVideo(): void {
+  private clearDisplay(): void {
     clearTimeout(this.displayTimer); this.displayTimer = undefined;
+    for (const { frame } of this.display.splice(0)) frame.close();
+  }
+  private clearVideo(): void {
+    this.clearDisplay();
     clearTimeout(this.decodeTimer); this.decodeTimer = undefined; this.decodeErrors = 0;
     this.pending.clear(); this.waitingKey = true; this.expectedId = undefined;
-    for (const frame of this.display.splice(0)) frame.close();
     if (this.decoder && this.decoder.state !== 'closed') this.decoder.close();
     this.decoder = undefined;
   }

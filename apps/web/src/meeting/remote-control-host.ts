@@ -160,9 +160,10 @@ export class RemoteControlHost {
       this.end(session, 'unavailable');
       return;
     }
-    if (event && session.pending.at(-1)?.kind === 'move'
-      && (event.kind === 'move' || (session.pressedButtons.size === 0 && supersedesRemoteHover(event)))) {
-      session.pending.pop();
+    if (event && (event.kind === 'move' || (session.pressedButtons.size === 0 && supersedesRemoteHover(event)))) {
+      // Heartbeats renew the lease without ordering cursor positions.
+      const lastInput = session.pending.findLastIndex(pending => pending !== null);
+      if (session.pending[lastInput]?.kind === 'move') session.pending.splice(lastInput, 1);
     }
     if (event?.kind === 'button') {
       if (event.down) session.pressedButtons.add(event.button);
