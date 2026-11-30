@@ -43,6 +43,7 @@ export class ChannelSender {
   private active?: { batch: FragmentBatch; keyframe: boolean; extended: boolean };
   private keyframeRecovery = false;
   private sharedAudio = false;
+  private queueWireBps = Infinity;
   private cachedKeyframe?: CachedKeyframe;
   private pendingRepair?: PendingRepair;
   private readonly videoDispatchCadence = new FrameCadence();
@@ -59,6 +60,7 @@ export class ChannelSender {
     if (this.nextSendAt > now) this.nextSendAt = now + (this.nextSendAt - now) * this.wireBps / bps;
     this.wireBps = bps;
   }
+  setQueueWireBps(bps: number): void { this.queueWireBps = bps; }
   enableKeyframeRecovery(sharedAudio = false): void { this.keyframeRecovery = true; this.sharedAudio = sharedAudio; }
   dispatchCadence(at: number) { return this.videoDispatchCadence.snapshot(at); }
   canUpgradeAtKeyframe(bytes: number, frameIntervalMs: number): boolean {
@@ -68,7 +70,7 @@ export class ChannelSender {
     const framed = framedMediaBytes(bytes, this.maxMessageSize(), this.keyframeRecovery);
     const now = this.clock.now();
     const pacingDebt = Math.max(0, this.pacedAfterAudio(now) - now,
-      this.keyframeRecovery ? this.sendTime(this.channel.bufferedAmount) : 0);
+      this.keyframeRecovery ? minimumMediaWireBps(this.channel.bufferedAmount, 1) / Math.min(this.wireBps, this.queueWireBps) : 0);
     const windowMs = this.keyframeRecovery ? NATIVE_KEYFRAME_DEADLINE_MS : MEDIA_DEADLINE_MS;
     // Replacing a live encoder needs room for the new keyframe and its first dependent frame.
     return pacingDebt + this.plannedVideoSendTime(queuedBytes + framed) + frameIntervalMs <= windowMs;
@@ -233,8 +235,22 @@ export class ChannelSender {
       try { sent = await this.transmit(pending); } catch { sent = false; }
       if (!sent) this.droppedFrames++;
       pending.finish(sent);
+      if (!sent && pending.timed) this.discardQueuedVideoDependencies();
     }
     this.running = false;
+  }
+  private discardQueuedVideoDependencies(): void {
+    // The receiver needs the next independent picture after a reference is
+    // lost. Spending pacing budget on its queued successors delays recovery.
+    const nextKey = this.queue.findIndex(({ frame }) => frame.kind === 'video' && frame.keyframe);
+    const end = nextKey === -1 ? this.queue.length : nextKey;
+    for (let index = end - 1; index >= 0; index--) {
+      const pending = this.queue[index];
+      if (pending.frame.kind !== 'video') continue;
+      this.queue.splice(index, 1);
+      this.droppedFrames++;
+      pending.finish(false);
+    }
   }
   private transmit({ frame, batch, timed, extended, deadline }: Pending): Promise<boolean> {
     let keyframe: CachedKeyframe | undefined;
@@ -299,7 +315,7 @@ export class ChannelSender {
     // SCTP bytes cannot be retracted. Keep the native video backlog near its
     // rate-based high-water mark and leave room to submit Opus while it drains.
     const limit = this.keyframeRecovery && !priorityAudio
-      ? nativeQueueHighWater(this.wireBps) + maxPacedMessageBytes : maxSctpQueueBytes;
+      ? nativeQueueHighWater(Math.min(this.wireBps, this.queueWireBps)) + maxPacedMessageBytes : maxSctpQueueBytes;
     return now >= this.nextSendAt && this.channel.bufferedAmount + fragment.byteLength <= limit;
   }
   private waitForPace(now: number, deadline: number): Promise<void> {

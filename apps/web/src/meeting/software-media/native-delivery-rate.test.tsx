@@ -86,6 +86,32 @@ it('paces lower after two feedback samples with a full SCTP buffer and no drain'
   }
   expect(rate.budget.wireBps).toBeLessThan(10_000_000);
 });
+it('limits SCTP backlog on slow reference delivery even when every frame was locally submitted', () => {
+  const limit = { wireBps: 10_000_000, videoBps: 3_650_177 };
+  const rate = new NativeDeliveryRate(limit);
+  const sample: DeliverySample = { at: 0, encodedFrames: 0, decodedFrames: 0, sentBytes: 0, receivedBytes: 0,
+    droppedFrames: 189, bufferedBytes: 0, effectiveVideoBps: limit.videoBps, pressure: 'unknown' };
+  rate.observe({ ...sample });
+  const advance = (bufferedBytes: number, decoded: number, receivedBytes = 400_000) => {
+    sample.at += 1000; sample.encodedFrames += 60; sample.decodedFrames += decoded;
+    sample.sentBytes += receivedBytes + 30_000; sample.receivedBytes += receivedBytes; sample.bufferedBytes = bufferedBytes;
+    rate.observe({ ...sample });
+  };
+  advance(105_000, 52);
+  expect(rate.queueWireBps).toBe(limit.wireBps);
+  advance(126_000, 2);
+  expect(rate.queueWireBps).toBe(3_200_000);
+  expect(rate.budget).toEqual(limit);
+  advance(99_000, 14);
+  expect(rate.queueWireBps).toBe(3_200_000);
+  for (let i = 0; i < 4; i++) advance(0, 60);
+  // Smooth decoding at the lower offered load doesn't prove a 10 Mbps drain.
+  expect(rate.queueWireBps).toBe(3_200_000);
+  for (let i = 0; i < 3; i++) advance(0, 60, 800_000);
+  expect(rate.queueWireBps).toBe(6_400_000);
+  for (let i = 0; i < 3; i++) advance(0, 60, 1_250_000);
+  expect(rate.queueWireBps).toBe(limit.wireBps);
+});
 it('responds to a newly congested path while a lower encoder survives a failed upgrade', () => {
   const rate = new NativeDeliveryRate(softwareBudget(10_000_000, 1));
   const oldRate = 7_014_857;

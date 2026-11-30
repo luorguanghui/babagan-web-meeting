@@ -84,6 +84,93 @@ it('keeps decoding a valid native prefix when a later delta expires first', asyn
   } finally { await h.receiver.close(); }
 });
 
+it.each([false, true])('keeps the closest native successors at the reorder cap (earlier arrival: %s)', async earlier => {
+  const h = await setup(false, 'h265', true);
+  try {
+    const { pending } = h.receiver as unknown as { pending: Map<number, unknown> };
+    h.send(0, true);
+    const [first, last] = h.chunks(1, false, 15_000);
+    h.media.onmessage({ data: first });
+    for (let id = earlier ? 3 : 2; id <= (earlier ? 11 : 10); id++) h.send(id, false);
+    h.send(earlier ? 2 : 11, false);
+    expect([...pending.keys()].sort((a, b) => a - b)).toEqual(Array.from({ length: 9 }, (_, i) => i + 2));
+    expect(h.keys()).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(100);
+    h.media.onmessage({ data: last });
+    h.send(12, false);
+    expect(h.decoded).toEqual(Array.from({ length: 11 }, (_, id) => id * 16667));
+    h.send(13, true); h.send(14, false);
+    expect(h.decoded.slice(-2)).toEqual([13, 14].map(id => id * 16667));
+  } finally { await h.receiver.close(); }
+});
+
+it('discards a stale successor without discarding a newer, still-live native prefix', async () => {
+  const h = await setup(false, 'h265', true);
+  try {
+    h.send(0, true); h.send(3, false);
+    const [first, last] = h.chunks(1, false, 15_000);
+    await vi.advanceTimersByTimeAsync(100);
+    h.media.onmessage({ data: first });
+    h.send(2, false);
+    await vi.advanceTimersByTimeAsync(65);
+    expect(h.keys()).toHaveLength(1);
+    h.media.onmessage({ data: last });
+    h.send(4, false);
+    expect(h.decoded).toEqual([0, 1, 2].map(id => id * 16667));
+    h.send(5, true); h.send(6, false);
+    expect(h.decoded).toEqual([0, 1, 2, 5, 6].map(id => id * 16667));
+  } finally { await h.receiver.close(); }
+});
+
+it('abandons the native prefix if its expected assembly expires after overflow', async () => {
+  const h = await setup(false, 'h265', true);
+  try {
+    h.send(0, true);
+    const [first, last] = h.chunks(1, false, 15_000);
+    h.media.onmessage({ data: first });
+    for (let id = 2; id <= 11; id++) h.send(id, false);
+    await vi.advanceTimersByTimeAsync(160);
+    h.media.onmessage({ data: last });
+    h.send(12, false);
+    expect(h.decoded).toEqual([0]);
+    expect(h.keys()).toHaveLength(1);
+    h.send(13, true); h.send(14, false);
+    expect(h.decoded).toEqual([0, 13, 14].map(id => id * 16667));
+  } finally { await h.receiver.close(); }
+});
+
+it('does not submit stale native references when a blocked decoder resumes', async () => {
+  const h = await setup(true, 'h265', true);
+  try {
+    h.send(0, true);
+    for (let id = 1; id <= 16; id++) h.send(id, false);
+    await vi.advanceTimersByTimeAsync(160);
+    h.drainDecoder();
+    expect(h.decoded).toEqual(Array.from({ length: 7 }, (_, id) => id * 16667));
+    h.send(17, true); h.send(18, false);
+    expect(h.decoded.slice(-2)).toEqual([17, 18].map(id => id * 16667));
+  } finally { await h.receiver.close(); }
+});
+
+it('makes room for the expected native frame without growing the queue of a blocked decoder', async () => {
+  const h = await setup(true, 'h265', true);
+  try {
+    const { pending } = h.receiver as unknown as { pending: Map<number, unknown> };
+    h.send(0, true);
+    for (let id = 1; id <= 6; id++) h.send(id, false);
+    const [first, last] = h.chunks(7, false, 15_000);
+    h.media.onmessage({ data: first });
+    for (let id = 8; id <= 16; id++) h.send(id, false);
+    h.media.onmessage({ data: last });
+    expect([...pending.keys()].sort((a, b) => a - b)).toEqual(Array.from({ length: 9 }, (_, i) => i + 7));
+    expect(h.decoded).toHaveLength(7);
+    h.drainDecoder();
+    h.drainDecoder();
+    expect(h.decoded).toEqual(Array.from({ length: 16 }, (_, id) => id * 16667));
+    expect(h.keys()).toHaveLength(1);
+  } finally { await h.receiver.close(); }
+});
+
 it('plays a keyframe repaired after nine overtaking frames on an 80ms RTT link without overrunning WebCodecs', async () => {
   const h = await setup(true);
   for (let id = 1; id <= 9; id++) { h.send(id, false); await vi.advanceTimersByTimeAsync(16); }

@@ -31,13 +31,16 @@ export class NativeDeliveryRate {
   private probeDelay = 3000;
   private healthyMs = 0;
   private healthyPeakEncodedBps = 0;
+  private healthyDrainBps = Infinity;
   private localPressureMs = 0;
   private inRecovery = false;
   private probingStartup = false;
   private repairEligibleAt = -Infinity;
+  private observedQueueDrainBps?: number;
   private measured?: { at: number; viewerDecodedFps: number; viewerReceivedBps: number };
 
   constructor(private ceiling: Budget) { this.budget = ceiling; }
+  get queueWireBps(): number { return Math.min(this.budget.wireBps, this.observedQueueDrainBps ?? Infinity); }
   resetGeneration(): void {
     this.previous = undefined; this.previousLocal = undefined; this.unmatchedDelivery = undefined;
     this.measured = undefined; this.resetHealthyInterval();
@@ -82,14 +85,27 @@ export class NativeDeliveryRate {
     const deliveredBps = received * 8000 / elapsed;
     const highWater = queueHighWater(this.budget.wireBps);
     const buffered = current.bufferedBytes ?? 0;
-    this.repairEligibleAt = current.pressure === 'random-loss' && sent >= 24 * 1024 && received >= sent * 0.9 && buffered < highWater / 2
+    this.repairEligibleAt = current.pressure === 'random-loss' && sent >= 24 * 1024 && received >= sent * 0.9
+      && buffered < queueHighWater(this.queueWireBps) / 2
       ? current.at : -Infinity;
     this.measured = { at: current.at, viewerDecodedFps: decoded * 1000 / elapsed, viewerReceivedBps: deliveredBps };
+    const previousBuffered = previous.bufferedBytes ?? 0;
+    const hasMotion = encoded * 1000 >= 15 * elapsed;
+    const stalledDecode = decoded < encoded * 0.8;
+    const drainedBps = Math.max(0, sent + previousBuffered - buffered) * 8000 / elapsed;
+    const observedDrain = Math.min(deliveredBps, drainedBps);
+    // A reference can expire in SCTP even when send() accepted every frame.
+    // Bound persistently queued bytes by observed drain, including when
+    // an encoder change is still in progress.
+    if (hasMotion && stalledDecode && observedDrain > 0 && observedDrain < this.queueWireBps
+      && Math.min(buffered, previousBuffered) >= queueHighWater(observedDrain)) {
+      this.observedQueueDrainBps = observedDrain;
+    }
     // The first window after a downshift mixes bytes and drops from both
     // encoders. Wait for a window that actually describes the new target.
     const encoderJustDownshifted = current.effectiveVideoBps !== undefined && previous.effectiveVideoBps !== undefined
       && current.effectiveVideoBps < previous.effectiveVideoBps;
-    if (encoderJustDownshifted || (current.effectiveVideoBps ?? 0) > this.budget.videoBps || encoded * 1000 < 15 * elapsed) {
+    if (encoderJustDownshifted || (current.effectiveVideoBps ?? 0) > this.budget.videoBps || !hasMotion) {
       this.unmatchedDelivery = undefined;
       this.resetHealthyInterval(); this.localPressureMs = 0; return;
     }
@@ -101,7 +117,6 @@ export class NativeDeliveryRate {
     const sameEncoderRate = current.effectiveVideoBps === this.budget.videoBps
       && current.effectiveVideoBps === previous.effectiveVideoBps;
     const encodedBps = sameEncoderRate && encodedBytes > 0 ? encodedBytes * 8000 / elapsed : undefined;
-    const previousBuffered = previous.bufferedBytes ?? 0;
     const queueStalled = senderDrops && deliveredBps < this.budget.wireBps * 0.7
       && buffered >= highWater && previousBuffered >= highWater;
     // A queue that remains occupied beyond one pacer tick, together with
@@ -109,7 +124,6 @@ export class NativeDeliveryRate {
     const pacingBacklog = Math.max(12 * 1024, this.budget.wireBps * 0.02 / 8);
     const sustainedBackpressure = buffered >= pacingBacklog && previousBuffered >= pacingBacklog
       && dropped >= Math.max(4, encoded * 0.08);
-    const stalledDecode = decoded < encoded * 0.8;
     const deliveryLagged = stalledDecode && missingBytes;
     if (stalledDecode && queueStalled && sent >= 24 * 1024 && !missingBytes && current.pressure !== 'congested') {
       // SCTP delivered most submitted bytes. Lighten the offered encoder
@@ -173,7 +187,10 @@ export class NativeDeliveryRate {
     if (current.encodedBytes !== undefined && encodedBps === undefined) {
       this.resetHealthyInterval(); return;
     }
-    this.probe(current.at, elapsed, this.probingStartup ? 2000 : this.probeDelay, encodedBps);
+    if (this.observedQueueDrainBps !== undefined && Math.max(buffered, previousBuffered) >= queueHighWater(this.queueWireBps) / 2) {
+      this.resetHealthyInterval(); return;
+    }
+    this.probe(current.at, elapsed, this.probingStartup ? 2000 : this.probeDelay, encodedBps, observedDrain);
   }
 
   observeLocal(current: LocalQueueSample): void {
@@ -195,7 +212,7 @@ export class NativeDeliveryRate {
     if ((current.effectiveVideoBps === undefined || current.effectiveVideoBps === this.budget.videoBps)
       && submitted >= frames * 0.9 && current.droppedFrames === previous.droppedFrames
       && current.bufferedBytes < highWater / 2 && drain >= this.budget.videoBps * 0.6) {
-      this.probe(current.at, elapsed, Math.max(6000, this.probeDelay));
+      this.probe(current.at, elapsed, Math.max(6000, this.probeDelay), Infinity, drain);
     } else this.resetHealthyInterval();
   }
 
@@ -209,11 +226,17 @@ export class NativeDeliveryRate {
     this.budget = { ...budget, videoBps: Math.min(budget.videoBps, this.budget.videoBps) };
     this.correction(at);
   }
-  private probe(at: number, elapsed: number, minimumHealthyMs: number, encodedBps = Infinity): void {
+  private probe(at: number, elapsed: number, minimumHealthyMs: number, encodedBps: number | undefined, drainedBps: number): void {
     this.healthyMs += elapsed;
-    this.healthyPeakEncodedBps = Math.max(this.healthyPeakEncodedBps, encodedBps);
+    this.healthyPeakEncodedBps = Math.max(this.healthyPeakEncodedBps, encodedBps ?? Infinity);
+    this.healthyDrainBps = Math.min(this.healthyDrainBps, drainedBps);
     if (this.healthyMs < minimumHealthyMs) return;
     this.inRecovery = false;
+    // A healthy low-rate stream does not establish that a larger SCTP
+    // backlog can drain on time. Grow only to a sustained delivered rate.
+    if (this.observedQueueDrainBps !== undefined) {
+      this.observedQueueDrainBps = Math.max(this.observedQueueDrainBps, Math.min(this.healthyDrainBps, this.ceiling.wireBps));
+    }
     const peakEncodedBps = this.healthyPeakEncodedBps;
     this.resetHealthyInterval();
     if (this.budget.videoBps >= this.ceiling.videoBps) { this.probingStartup = false; return; }
@@ -246,7 +269,7 @@ export class NativeDeliveryRate {
   }
 
   canRepair(at: number, bufferedBytes: number): boolean {
-    return at - this.repairEligibleAt <= 1500 && bufferedBytes < queueHighWater(this.budget.wireBps) / 2;
+    return at - this.repairEligibleAt <= 1500 && bufferedBytes < queueHighWater(this.queueWireBps) / 2;
   }
 
   oversizedKey(bytes: number, at: number, { maxMessageSize = 0, bufferedBytes = 0, keyframeRecovery = false } = {}): void {
@@ -299,5 +322,6 @@ export class NativeDeliveryRate {
   private resetHealthyInterval(): void {
     this.healthyMs = 0;
     this.healthyPeakEncodedBps = 0;
+    this.healthyDrainBps = Infinity;
   }
 }

@@ -10,6 +10,7 @@ import { decoderCodecName, nvencProtocols, protocolCodec, type ProjectVideoCodec
 import { NativeLinkPressure } from './native-link-pressure.js';
 import { FrameCadence, markNativePlaybackStream } from './frame-cadence.js';
 const nativeStatsFreshMs = 2500;
+const decodeQueueThreshold = 6;
 const maxNativeVideoPlayoutMs = 150;
 const interactiveVideoLeadMs = 30;
 const maxDisplayFrames = 12;
@@ -40,6 +41,7 @@ export class ProjectPeerReceiver {
   private decodeTimer?: ReturnType<typeof setTimeout>;
   private fallbackTimer?: ReturnType<typeof setTimeout>;
   private expectedId?: number;
+  private discardedFrom?: number;
   private readonly pending = new Map<number, { frame: EncodedFrame; arrived: number }>();
   private readonly display: DisplayFrame[] = [];
   private displayTimer?: ReturnType<typeof setTimeout>;
@@ -226,25 +228,49 @@ export class ProjectPeerReceiver {
       }
       this.assembler?.discardVideoBefore(frame.id);
       for (const id of this.pending.keys()) if (id < frame.id) this.pending.delete(id);
+      if (this.discardedFrom !== undefined && frame.id >= this.discardedFrom) this.discardedFrom = undefined;
       this.waitingKey = false; this.expectedId = frame.id;
     }
-    if (this.pending.size >= MAX_QUEUED_VIDEO_FRAMES && frame.id !== this.expectedId) { this.requestKey(); return; }
-    this.pending.set(frame.id, { frame, arrived: performance.now() });
+    if (this.discardedFrom !== undefined && frame.id >= this.discardedFrom) return;
+    const now = performance.now();
+    const expected = frame.id === this.expectedId;
+    const nativeDecoderBusy = this.keyframeRecovery && this.decoder.decodeQueueSize > decodeQueueThreshold;
+    if (this.pending.size >= MAX_QUEUED_VIDEO_FRAMES && (!expected || nativeDecoderBusy)) {
+      if (!expected && !this.hasLiveExpectedFrame(now)) { this.requestKey(); return; }
+      const farthest = Math.max(frame.id, ...this.pending.keys());
+      this.discardPendingFrom(farthest);
+      if (frame.id === farthest) return;
+    }
+    this.pending.set(frame.id, { frame, arrived: now });
     this.drainVideo();
   }
   private drainVideo(): void {
     if (!this.decoder || this.waitingKey || this.fallbackTimer !== undefined) return;
-    while (this.decoder.decodeQueueSize <= 6 && this.expectedId !== undefined && this.pending.has(this.expectedId)) {
-      const current = this.pending.get(this.expectedId)!.frame;
+    while (this.decoder.decodeQueueSize <= decodeQueueThreshold && this.expectedId !== undefined && this.pending.has(this.expectedId)) {
+      const { frame: current, arrived } = this.pending.get(this.expectedId)!;
+      if (this.keyframeRecovery && performance.now() - arrived > MEDIA_DEADLINE_MS) { this.requestKey(); return; }
       this.pending.delete(this.expectedId); this.expectedId++;
       if (this.stats.implementation) this.decodeTimer ??= setTimeout(() => this.fail('Native video decoder produced no output'), 4000);
       try { this.decoder.decode(new EncodedVideoChunk({ type: current.keyframe ? 'key' : 'delta', timestamp: current.timestampUs, data: current.data })); }
       catch { this.decodeFailed(); break; }
     }
-    if (this.keyframeRecovery && !this.waitingKey && this.expectedId !== undefined && this.assembler?.wasVideoDropped(this.expectedId)) {
+    if (this.keyframeRecovery && !this.waitingKey && this.expectedId !== undefined
+      && (this.expectedId === this.discardedFrom || this.assembler?.wasVideoDropped(this.expectedId))) {
       this.requestKey();
     }
   }
+  private hasLiveExpectedFrame(now: number): boolean {
+    if (!this.keyframeRecovery || this.waitingKey || this.expectedId === undefined) return false;
+    const expected = this.pending.get(this.expectedId);
+    return expected ? now - expected.arrived <= MEDIA_DEADLINE_MS : this.assembler?.hasVideoAssembly(this.expectedId) === true;
+  }
+
+  private discardPendingFrom(id: number): void {
+    this.discardedFrom = Math.min(id, this.discardedFrom ?? id);
+    for (const pendingId of this.pending.keys()) if (pendingId >= this.discardedFrom) this.pending.delete(pendingId);
+    this.sendKeyRequest();
+  }
+
   private decodeFailed(): void {
     if (this.stats.implementation && ++this.decodeErrors >= 2) { this.fail('Native video decoder rejected successive keyframes'); return; }
     this.requestKey();
@@ -264,8 +290,7 @@ export class ProjectPeerReceiver {
         const expected = this.expectedId;
         if (this.assembler.highestLostVideoId >= (expected ?? 0)) {
           // Request recovery early while still decoding the intact prefix of this GOP.
-          if (this.keyframeRecovery && !this.waitingKey && expected !== undefined
-              && (this.pending.has(expected) || this.assembler.hasVideoAssembly(expected))) this.sendKeyRequest();
+          if (this.hasLiveExpectedFrame(now)) this.sendKeyRequest();
           else this.requestKey();
         }
       }
@@ -288,7 +313,16 @@ export class ProjectPeerReceiver {
         }
       }
     }
-    if ([...this.pending.values()].some(item => now - item.arrived > MEDIA_DEADLINE_MS)) this.requestKey();
+    let firstExpired = Infinity;
+    for (const [id, { arrived }] of this.pending) {
+      if (now - arrived > MEDIA_DEADLINE_MS) firstExpired = Math.min(firstExpired, id);
+    }
+    if (firstExpired !== Infinity) {
+      if (this.hasLiveExpectedFrame(now)) this.discardPendingFrom(firstExpired);
+      else this.requestKey();
+    } else if (this.discardedFrom !== undefined && !this.pending.size && !this.hasLiveExpectedFrame(now)) {
+      this.requestKey();
+    }
     this.presentDue(now);
   }
   private displayDueAt({ frame, decodedAt }: DisplayFrame): number {
@@ -340,7 +374,7 @@ export class ProjectPeerReceiver {
     } finally { frame.close(); }
   }
   private requestKey(): void {
-    this.pending.clear(); this.waitingKey = true;
+    this.pending.clear(); this.waitingKey = true; this.discardedFrom = undefined;
     this.sendKeyRequest();
   }
   private sendKeyRequest(): void {
@@ -354,7 +388,7 @@ export class ProjectPeerReceiver {
     clearTimeout(this.displayTimer); this.displayTimer = undefined;
     for (const { frame } of this.display.splice(0)) frame.close();
     clearTimeout(this.decodeTimer); this.decodeTimer = undefined; this.decodeErrors = 0;
-    this.pending.clear(); this.waitingKey = true; this.expectedId = undefined;
+    this.pending.clear(); this.waitingKey = true; this.expectedId = undefined; this.discardedFrom = undefined;
     if (this.decoder && this.decoder.state !== 'closed') this.decoder.close();
     this.decoder = undefined;
   }

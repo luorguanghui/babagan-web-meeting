@@ -154,6 +154,7 @@ export class ProjectPeerSender {
       this.startupFrames.length = 0;
       this.retiredResentFragments += this.pacer?.resentFragments ?? 0;
       this.pacer?.close(); this.pacer = new ChannelSender(this.media, this.generation, () => this.mediaMessageSize(), this.encoder.stats.wireBps);
+      this.pacer.setQueueWireBps(this.deliveryRate?.queueWireBps ?? this.encoder.stats.wireBps);
       this.control.send(JSON.stringify({ type: 'config', generation: this.generation, codec: packet.codec, width: packet.width, height: packet.height, audio: this.deps.stream.getAudioTracks().length > 0 }));
     }
     const id = this.frameId++;
@@ -229,6 +230,7 @@ export class ProjectPeerSender {
     this.applyBudget(this.deliveryRate?.budget ?? ceiling);
   }
   private applyBudget(budget: ReturnType<typeof softwareBudget>): void {
+    this.pacer?.setQueueWireBps(this.deliveryRate?.queueWireBps ?? budget.wireBps);
     if (budget.videoBps === this.encoder.stats.videoBps && budget.wireBps === this.encoder.stats.wireBps) return;
     Object.assign(this.encoder.stats, budget);
     this.encoder.stats.nativeRateRecoveryUntil = this.deliveryRate?.recoveryUntil;

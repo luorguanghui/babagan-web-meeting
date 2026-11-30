@@ -38,6 +38,25 @@ it('bounds native SCTP backlog while an open path is temporarily not draining', 
   expect(peakBytes).toBeLessThanOrEqual(125_000 + 12_288);
   expect(now).toBeLessThan(200);
 });
+it('uses observed drain for the SCTP queue without cutting the useful keyframe pace', async () => {
+  let now = 0, peakBytes = 0;
+  const channel = { bufferedAmount: 0, readyState: 'open' as const, send(data: ArrayBuffer) {
+    this.bufferedAmount += data.byteLength;
+    peakBytes = Math.max(peakBytes, this.bufferedAmount);
+  } };
+  const sender = new ChannelSender(channel, 7, () => 12288, 10_000_000, {
+    now: () => now, async sleep(ms: number) {
+      now += ms; channel.bufferedAmount = Math.max(0, channel.bufferedAmount - ms * 450);
+    }
+  });
+  sender.enableKeyframeRecovery();
+  sender.setQueueWireBps(3_200_000);
+  expect(await sender.send({ ...video, data: new Uint8Array(110_000) })).toBe(true);
+  expect(peakBytes).toBeLessThanOrEqual(40_000 + 12_288);
+  expect(now).toBeLessThan(150);
+  channel.bufferedAmount = 48_000;
+  expect(sender.canUpgradeAtKeyframe(110_000, 1000 / 60)).toBe(false);
+});
 function connection(bufferedAmount = 0) {
   let now = 0;
   const sent: Array<{ at: number; bytes: number }> = [];
@@ -247,6 +266,41 @@ it('preserves a native delta when a pending keyframe takes longer to drain than 
     expect(received).toHaveLength(3);
     expect(received[0].at).toBeGreaterThanOrEqual(150);
     expect(received.at(-1)!.at).toBeLessThan(200);
+  } finally { vi.useRealTimers(); }
+});
+
+it('stops sending queued native dependencies after a partial video frame expires', async () => {
+  vi.useFakeTimers({ toFake: ['performance', 'setTimeout'] });
+  try {
+    const dispatched: Array<{ at: number; fragment: ReturnType<typeof parseFragment> }> = [];
+    let videoStarted = false;
+    const sender = new ChannelSender({
+      readyState: 'open',
+      get bufferedAmount() { return videoStarted && performance.now() < 160 ? 137_288 : 0; },
+      send(data) {
+        const fragment = parseFragment(data);
+        if (fragment.kind === 'video') videoStarted = true;
+        dispatched.push({ at: performance.now(), fragment });
+      }
+    }, 7, () => 12288, 10_000_000);
+    sender.enableKeyframeRecovery(true);
+    const lost = sender.send({ ...video, keyframe: false, data: new Uint8Array(70_000) });
+    await vi.advanceTimersByTimeAsync(40);
+    const dependent = sender.send({ ...video, id: 2, keyframe: false, data: new Uint8Array(8_000) });
+    await vi.advanceTimersByTimeAsync(10);
+    const audio = sender.send({ ...video, id: 0, kind: 'audio', data: new Uint8Array(320) });
+    await vi.advanceTimersByTimeAsync(20);
+    const recovery = sender.send({ ...video, id: 3, data: new Uint8Array(60_000) });
+    await vi.advanceTimersByTimeAsync(10);
+    const recovered = sender.send({ ...video, id: 4, keyframe: false, data: new Uint8Array(5_000) });
+    await vi.runAllTimersAsync();
+
+    expect(await Promise.all([lost, dependent, audio, recovery, recovered])).toEqual([false, false, true, true, true]);
+    expect(dispatched.filter(({ fragment }) => fragment.id === 1)).toHaveLength(1);
+    expect(dispatched.some(({ fragment }) => fragment.id === 2)).toBe(false);
+    expect(dispatched.find(({ fragment }) => fragment.kind === 'audio')!.at).toBeLessThan(100);
+    expect(dispatched.filter(({ fragment }) => fragment.id === 3)).toHaveLength(5);
+    expect(dispatched.at(-1)?.fragment.id).toBe(4);
   } finally { vi.useRealTimers(); }
 });
 

@@ -190,9 +190,9 @@ it('does not suppress a newer GOP when an earlier paced frame reports failure as
     stream: { getAudioTracks: () => [] } as unknown as MediaStream,
     options: { codec: 'h264', frameRate: 60, maxBitrate: 8000000 }, onError: vi.fn() });
   const internal = sender as unknown as { sendVideo(packet: VideoPacket, id: number): void;
-    encoder: { requestKeyframe(): void }; pacer: { send(): Promise<boolean>; close(): void } };
+    encoder: { requestKeyframe(): void }; pacer: { send(): Promise<boolean>; setQueueWireBps(): void; close(): void } };
   const first = Promise.withResolvers<boolean>(), latest = Promise.withResolvers<boolean>();
-  internal.pacer = { send: vi.fn().mockReturnValueOnce(first.promise).mockReturnValueOnce(latest.promise), close() {} };
+  internal.pacer = { send: vi.fn().mockReturnValueOnce(first.promise).mockReturnValueOnce(latest.promise), setQueueWireBps() {}, close() {} };
   const request = vi.spyOn(internal.encoder, 'requestKeyframe');
   const packet = { timestampUs: 1000, keyframe: false, data: new ArrayBuffer(1000) } as VideoPacket;
   internal.sendVideo(packet, 5); internal.sendVideo({ ...packet, keyframe: true }, 6);
