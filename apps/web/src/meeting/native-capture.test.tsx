@@ -216,6 +216,63 @@ function httpStream(parts: Uint8Array[]) {
   return { response: new Response(stream), cancel };
 }
 describe('native HTTP frame channel', () => {
+  it('serializes authenticated raw rate changes for this capture and skips repeated requests', async () => {
+    const h = nativeHarness(), statsId = 'c'.repeat(32);
+    const metadata = new TextEncoder().encode(JSON.stringify({ ...JSON.parse(format), width: 16, height: 16,
+      statsId, nativeCodecs: ['av1'], rawFrameRateControl: true }));
+    const bytes = new Uint8Array(4 + metadata.length + 16 + 384);
+    new DataView(bytes.buffer).setUint32(0, metadata.length);
+    bytes.set(metadata, 4);
+    bytes.set(new Uint8Array(packet(1)), metadata.length + 4);
+    const source = httpStream([bytes]);
+    let replyPreview!: (value: Response) => void;
+    const request = vi.fn<typeof fetch>().mockResolvedValueOnce(source.response)
+      .mockResolvedValueOnce(Response.json({}))
+      .mockImplementationOnce(() => new Promise(resolve => { replyPreview = resolve; }))
+      .mockResolvedValueOnce(new Response(null, { status: 503 }))
+      .mockResolvedValue(new Response(null, { status: 204 }));
+    const track = await openNativeVideoTrack(connection, 60, { ...h.deps, createSocket: undefined, fetch: request });
+    const binding = getNativeNvencSource(track)!;
+    try {
+      const preview = binding.setRawFrameRate?.(15);
+      await Promise.resolve();
+      expect(binding.setRawFrameRate?.(15)).toBe(preview);
+      expect(binding.setRawFrameRate?.(15)).toBe(preview);
+      const full = binding.setRawFrameRate?.('full');
+      const endpoint = `http://127.0.0.1:25191/capture-raw-rate/${statsId}?fps=`;
+      expect(request).toHaveBeenLastCalledWith(endpoint + '15', expect.objectContaining({
+        method: 'PUT', credentials: 'omit', redirect: 'error', headers: { Authorization: `Bearer ${token}` }
+      }));
+      replyPreview(new Response(null, { status: 204 }));
+      await Promise.all([preview, full]);
+      expect(request).toHaveBeenCalledTimes(5);
+      await binding.setRawFrameRate?.('full');
+      expect(request).toHaveBeenLastCalledWith(endpoint + 'full', expect.objectContaining({ method: 'PUT' }));
+      expect(request).toHaveBeenCalledTimes(5);
+    } finally { track.stop(); }
+  });
+  it('renews preview mode while it is wanted and cancels renewal on full-rate demand', async () => {
+    const h = nativeHarness(), statsId = 'd'.repeat(32);
+    const metadata = new TextEncoder().encode(JSON.stringify({ ...JSON.parse(format), width: 16, height: 16,
+      statsId, nativeCodecs: ['av1'], rawFrameRateControl: true }));
+    const bytes = new Uint8Array(4 + metadata.length + 16 + 384);
+    new DataView(bytes.buffer).setUint32(0, metadata.length);
+    bytes.set(metadata, 4);
+    bytes.set(new Uint8Array(packet(1)), metadata.length + 4);
+    const request = vi.fn<typeof fetch>().mockResolvedValueOnce(httpStream([bytes]).response)
+      .mockResolvedValueOnce(Response.json({})).mockResolvedValue(new Response(null, { status: 204 }));
+    const track = await openNativeVideoTrack(connection, 60, { ...h.deps, createSocket: undefined, fetch: request });
+    const binding = getNativeNvencSource(track)!;
+    vi.useFakeTimers();
+    try {
+      await binding.setRawFrameRate?.(15);
+      await vi.advanceTimersByTimeAsync(1_500);
+      expect(request.mock.calls.filter(([url]) => String(url).endsWith('?fps=15'))).toHaveLength(2);
+      await binding.setRawFrameRate?.('full');
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(request.mock.calls.filter(([url]) => String(url).endsWith('?fps=15'))).toHaveLength(2);
+    } finally { track.stop(); vi.useRealTimers(); }
+  });
   it.each([
     { metadataFields: { nativeEncoder: 'h264_nvenc' }, expected: ['h264'], codec: 'h264' as const, query: '' },
     { metadataFields: { nativeEncoder: 'h264_nvenc', nativeCodecs: ['h264', 'av1'] },

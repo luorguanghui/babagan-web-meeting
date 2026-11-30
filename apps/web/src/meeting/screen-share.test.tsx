@@ -1677,6 +1677,34 @@ describe('on-demand screen share publisher', () => {
     await hybrid.setViewerScreenTransport('viewer-1', 'peer');
     expect(sfuPublisher.release).toHaveBeenCalledOnce();
   });
+  it('keeps the raw rate full from before SFU publish through the end of SFU release', async () => {
+    const { hybrid, sfuPublisher, fake } = hybridHarness(p2pViewers);
+    const { stream } = displayStream({ audio: true });
+    let resumeFull!: () => void;
+    const full = new Promise<void>(resolve => { resumeFull = resolve; });
+    const demand = vi.fn((required: boolean) => required ? full : Promise.resolve());
+    fake.controller.setExternalRawVideoDemand = demand;
+    await hybrid.publish(stream, p2pPublishOptions(8_000_000));
+    expect(demand).toHaveBeenLastCalledWith(false);
+    const publish = hybrid.setViewerScreenTransport('viewer-1', 'sfu');
+    expect(demand).toHaveBeenLastCalledWith(true);
+    await Promise.resolve();
+    expect(sfuPublisher.publish).not.toHaveBeenCalled();
+    resumeFull();
+    await publish;
+
+    let finishRelease!: () => void;
+    const release = new Promise<void>(resolve => { finishRelease = resolve; });
+    sfuPublisher.release.mockImplementationOnce(() => release.then(() => undefined));
+    const returnToPeer = hybrid.setViewerScreenTransport('viewer-1', 'peer');
+    await Promise.resolve();
+    expect(sfuPublisher.release).toHaveBeenCalledOnce();
+    expect(demand).toHaveBeenLastCalledWith(true);
+    finishRelease();
+    await returnToPeer;
+    expect(demand).toHaveBeenLastCalledWith(false);
+    await hybrid.release(stream);
+  });
   it('does not publish SFU for a fallback bye', async () => {
     const { hybrid, sfuPublisher, fake } = hybridHarness(p2pViewers);
     await hybrid.publish(displayStream({ audio: true }).stream, p2pPublishOptions(8_000_000));

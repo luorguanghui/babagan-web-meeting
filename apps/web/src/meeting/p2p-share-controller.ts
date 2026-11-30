@@ -4,6 +4,7 @@ import {
   P2P_ICE_DISCONNECT_TIMEOUT_MS,
   P2P_ICE_NEGOTIATION_MAX_MS,
   P2P_ICE_NEGOTIATION_PROGRESS_TIMEOUT_MS,
+  P2P_ICE_NEGOTIATION_TIMEOUT_MS,
   P2P_TOTAL_UPLINK_BUDGET_BPS,
   type P2pTurnProvider,
   type ScreenShareCodec
@@ -16,7 +17,11 @@ import { withNativeScreenBitrateHints } from './native-screen-sdp.js';
 import { computeResolutionScale } from './screen-resolution.js';
 export { computeResolutionScale } from './screen-resolution.js';
 import {
+  belongsToIceGather,
   iceConfigurationExpiresSoon,
+  iceRestartGeneration,
+  iceUsernameFragments,
+  markIceRestartSdp,
   normalizeP2pIceServerConfiguration,
   type P2pIceServerConfiguration
 } from './p2p-ice.js';
@@ -79,10 +84,11 @@ export interface P2pShareController {
   handleMediaReady(from: string, generation?: string): void;
   handleViewerLeft(identity: string): void;
   /** A viewer asked (via the retry button) for a fresh offer: rebuild their session. */
-  handleRetry(from: string): void;
+  handleRetry(from: string, restartGeneration?: string): void;
   /** The sharer asked to re-drive every viewer: fresh sessions for the whole roster. */
   retryAll(viewers: Peer[]): Promise<void>;
   stop(): Promise<void>;   // 关闭全部 PC，广播 bye
+  setExternalRawVideoDemand?(required: boolean): Promise<void>;
   getViewerStates(): ReadonlyMap<string, ViewerSessionState>;
   getViewerTurnProviders?(): ReadonlyMap<string, P2pTurnProvider>;
   getEncodingDiagnostics?(sampled?: readonly ScreenQualitySource[]): ReadonlyMap<string, P2pEncodingDiagnostics>;
@@ -108,6 +114,7 @@ export interface P2pEncodingDiagnostics {
  * it structurally, so tests can inject a fake without a WebSocket.
  */
 export interface P2pShareSignaling {
+  supportsIceRestart?(): boolean;
   sendOffer(to: string, sdp: string, generation?: string, turnProvider?: P2pTurnProvider): void;
   sendIce(to: string, candidate: string | null, generation?: string): void;
   sendBye(to: string, reason?: string): void;
@@ -180,7 +187,20 @@ function nativeFailureReason(message: string): NonNullable<ScreenQualitySource['
   return 'other';
 }
 
+const ICE_RESTART_MAX_QUEUED_CANDIDATES = 120;
+
+interface IceRestartAttempt {
+  previousGeneration: string;
+  timer?: ReturnType<typeof setTimeout>;
+  answering?: boolean;
+}
+
 interface ViewerSession {
+  iceRestartAttempt?: IceRestartAttempt;
+  iceRestartAttempted?: boolean;
+  localIceEnded?: boolean;
+  restartLocalIceFragments?: Set<string>;
+  ignoreLateIceCandidates?: boolean;
   delivery?: MotionDeliveryWindow;
   nativeCodec?: NativeVideoCodec;
   deliveryRecoveryPending?: boolean;
@@ -246,6 +266,8 @@ class P2pShareControllerImpl implements P2pShareController {
   private iceRefreshTimer?: ReturnType<typeof setTimeout>;
   /** The captured share the sessions publish; kept for retry re-drives. */
   private activeStream?: MediaStream;
+  // Other publishers can reuse this capture track. Only the hybrid publisher knows its external demand.
+  private externalRawVideoDemand = true;
   /** The selected per-viewer P2P tier; the aggregate of all session caps stays under the uplink budget. */
   private activeOptions?: P2pShareOptions;
   private nextGeneration = 0;
@@ -295,6 +317,12 @@ class P2pShareControllerImpl implements P2pShareController {
 
   async handleAnswer(from: string, sdp: string, generation?: string): Promise<void> {
     const session = this.sessions.get(from);
+    if (session?.iceRestartAttempt) {
+      if (generation === session.generation && session.offerSent) {
+        await this.applyIceRestartAnswer(session, sdp, session.iceRestartAttempt);
+      }
+      return;
+    }
     if (!session || session.state !== 'negotiating') return;
     if (generation !== undefined && generation !== session.generation) return;
     try {
@@ -317,9 +345,10 @@ class P2pShareControllerImpl implements P2pShareController {
   async handleIce(from: string, candidate: string | null, generation?: string): Promise<void> {
     const session = this.sessions.get(from);
     if (!session || (session.state !== 'negotiating' && session.state !== 'p2p' && session.state !== 'turn')) return;
-    if (generation !== undefined && generation !== session.generation) return;
+    if ((session.iceRestartAttempted || generation !== undefined) && generation !== session.generation) return;
     const init = candidate === null ? undefined : deserializeIceCandidate(candidate);
     if (session.queuedCandidates !== undefined) {
+      if (session.iceRestartAttempt && session.queuedCandidates.length >= ICE_RESTART_MAX_QUEUED_CANDIDATES) return;
       session.queuedCandidates.push(init);
     } else {
       await this.applyCandidate(session, init);
@@ -337,6 +366,7 @@ class P2pShareControllerImpl implements P2pShareController {
   private confirmMediaReady(session: ViewerSession): void {
     if (!session.transportConnected || !session.mediaReadyReceived || session.mediaReadyConfirmed) return;
     session.mediaReadyConfirmed = true;
+    void this.updateNativePreviewRate();
     session.recoveringTurn = false;
     this.clearTimers(session);
     this.armTransportMonitor(session);
@@ -358,9 +388,13 @@ class P2pShareControllerImpl implements P2pShareController {
     }
   }
 
-  handleRetry(from: string): void {
+  handleRetry(from: string, restartGeneration?: string): void {
     if (this.activeStream === undefined || this.activeOptions === undefined) return;
     const existing = this.sessions.get(from);
+    if (restartGeneration !== undefined) {
+      if (existing?.generation === restartGeneration) void this.restartActiveIce(existing);
+      return;
+    }
     const recoveringTurn = existing?.state === 'turn' || existing?.recoveringTurn === true;
     // Keep media, candidate checks and transport monitoring alive while the
     // credential API is in flight. A failed refresh must not close the only
@@ -370,6 +404,82 @@ class P2pShareControllerImpl implements P2pShareController {
     // A fresh PC and offer: the viewer rebuilds its session on the new offer,
     // so stale candidates from a failed attempt can never poison the retry.
     void this.retryViewer(from, retryToken, recoveringTurn);
+  }
+
+  private async restartActiveIce(session: ViewerSession): Promise<void> {
+    const { pc } = session;
+    if (session.state !== 'turn' || !session.mediaReadyConfirmed || session.pcClosed || session.iceRestartAttempted
+      || session.recoveryPending || this.pendingRetryTokens.has(session.identity) || pc.signalingState !== 'stable'
+      || (pc.iceConnectionState !== 'connected' && pc.iceConnectionState !== 'completed')
+      || !session.localIceEnded || pc.iceGatheringState !== 'complete' || typeof pc.restartIce !== 'function'
+      || !this.deps.signaling.supportsIceRestart?.()) return;
+    session.iceRestartAttempted = true;
+    const attempt: IceRestartAttempt = { previousGeneration: session.generation };
+    session.iceRestartAttempt = attempt;
+    session.generation = iceRestartGeneration(session.generation);
+    session.lastIceRetry = { reason: 'direct-probe', at: this.nowMs() };
+    session.localIceEnded = false;
+    session.offerSent = false;
+    session.queuedCandidates = [];
+    attempt.timer = setTimeout(() => { void this.cancelIceRestart(session, attempt); }, P2P_ICE_NEGOTIATION_TIMEOUT_MS);
+    try {
+      pc.restartIce();
+      const offer = await pc.createOffer();
+      if (session.pcClosed || session.iceRestartAttempt !== attempt) return;
+      const configuredSdp = offer.sdp === undefined ? undefined : configureOpusSdp(offer.sdp);
+      if (configuredSdp === undefined) throw new Error('ICE restart offer has no SDP');
+      const sdp = session.options.nativeCapture ? withNativeScreenBitrateHints(configuredSdp, session.options.maxBitrate) : configuredSdp;
+      session.restartLocalIceFragments = iceUsernameFragments(sdp);
+      await pc.setLocalDescription({ type: 'offer', sdp });
+      if (session.pcClosed) return;
+      if (session.iceRestartAttempt !== attempt) {
+        await this.rollbackIceOffer(pc);
+        return;
+      }
+      // The viewer may commit its answer as soon as it gets this offer.
+      // Keep the old media and accept a delayed answer on this PC.
+      clearTimeout(attempt.timer);
+      this.deps.signaling.sendOffer(session.identity, markIceRestartSdp(sdp, 'probe'), session.generation, session.turnProvider);
+      session.offerSent = true;
+      this.flushLocalCandidates(session);
+    } catch {
+      if (!session.offerSent) await this.cancelIceRestart(session, attempt);
+    }
+  }
+
+  private async applyIceRestartAnswer(session: ViewerSession, sdp: string, attempt: IceRestartAttempt): Promise<void> {
+    if (attempt.answering) return;
+    attempt.answering = true;
+    clearTimeout(attempt.timer);
+    try {
+      await session.pc.setRemoteDescription({ type: 'answer', sdp: session.options.nativeCapture
+        ? withNativeScreenBitrateHints(sdp, session.options.maxBitrate) : sdp });
+      if (session.pcClosed) return;
+      session.iceRestartAttempt = undefined;
+      await this.flushCandidates(session);
+    } catch {
+      // The viewer can already have committed its local answer. Keep the
+      // offer eligible for a valid answer without tearing down usable media.
+      attempt.answering = false;
+    }
+  }
+
+  private async cancelIceRestart(session: ViewerSession, attempt: IceRestartAttempt): Promise<void> {
+    if (session.pcClosed || session.iceRestartAttempt !== attempt) return;
+    clearTimeout(attempt.timer);
+    session.iceRestartAttempt = undefined;
+    session.generation = attempt.previousGeneration;
+    session.offerSent = true;
+    session.queuedCandidates = undefined;
+    session.queuedLocalCandidates.length = 0;
+    session.ignoreLateIceCandidates = true;
+    await this.rollbackIceOffer(session.pc);
+  }
+
+  private async rollbackIceOffer(pc: RTCPeerConnection): Promise<void> {
+    if (pc.signalingState === 'have-local-offer') {
+      await pc.setLocalDescription({ type: 'rollback' }).catch(() => undefined);
+    }
   }
 
   private async retryViewer(from: string, retryToken: number, recoveringTurn: boolean): Promise<void> {
@@ -416,6 +526,7 @@ class P2pShareControllerImpl implements P2pShareController {
   }
 
   async stop(): Promise<void> {
+    const restoreRawRate = this.setExternalRawVideoDemand(true);
     if (this.iceRefreshTimer !== undefined) clearTimeout(this.iceRefreshTimer);
     this.iceRefreshTimer = undefined;
     this.activeStream = undefined;
@@ -436,7 +547,7 @@ class P2pShareControllerImpl implements P2pShareController {
     const projectClosures = [...this.sessions.values()].map(session => session.projectClose);
     this.sessions.clear();
     this.emit();
-    await Promise.all(projectClosures);
+    await Promise.all([restoreRawRate, ...projectClosures]);
   }
 
   getViewerStates(): ReadonlyMap<string, ViewerSessionState> {
@@ -686,6 +797,10 @@ class P2pShareControllerImpl implements P2pShareController {
     session.pendingOffer = true;
     this.clearNegotiationTimer(session);
     try {
+      if (!session.nativeCodec) {
+        await this.updateNativePreviewRate();
+        if (session.pcClosed || this.sessions.get(session.identity) !== session) return;
+      }
       if (session.videoTransceiver) {
         session.codecSelection = await applyBrowserVideoCodecPreference(session.videoTransceiver, session.options,
           session.options.encodingPreference ?? 'hardware', session.videoSender?.track?.getSettings?.() ?? {}, 'p2p');
@@ -707,7 +822,10 @@ class P2pShareControllerImpl implements P2pShareController {
       if (session.senderParametersPending) await this.applySenderParameters(session);
       if (session.pcClosed || this.sessions.get(session.identity) !== session) return;
       if (offerWithSdp.sdp === undefined) throw new Error('createOffer returned no SDP');
-      const signaledSdp = session.remoteControl ? advertiseRemoteControl(offerWithSdp.sdp) : offerWithSdp.sdp;
+      let signaledSdp = session.remoteControl ? advertiseRemoteControl(offerWithSdp.sdp) : offerWithSdp.sdp;
+      if (typeof session.pc.restartIce === 'function' && this.deps.signaling.supportsIceRestart?.()) {
+        signaledSdp = markIceRestartSdp(signaledSdp, '1');
+      }
       this.deps.signaling.sendOffer(session.identity, signaledSdp, session.generation, session.turnProvider);
       session.offerSent = true;
       this.flushLocalCandidates(session);
@@ -720,7 +838,9 @@ class P2pShareControllerImpl implements P2pShareController {
   }
 
   private handleLocalCandidate(session: ViewerSession, event: RTCPeerConnectionIceEvent): void {
-    if (session.state === 'closed' || session.state === 'livekit-fallback') return;
+    if (session.state === 'closed' || session.state === 'livekit-fallback' || session.ignoreLateIceCandidates) return;
+    if (session.iceRestartAttempted && !belongsToIceGather(session.pc, event, session.restartLocalIceFragments)) return;
+    if (!event.candidate) session.localIceEnded = true;
     const candidate = event.candidate ? serializeIceCandidate(event.candidate) : null;
     if (!session.offerSent) {
       session.queuedLocalCandidates.push(candidate);
@@ -1148,6 +1268,7 @@ class P2pShareControllerImpl implements P2pShareController {
   private closePc(session: ViewerSession): void {
     if (session.pcClosed) return;
     session.pcClosed = true;
+    clearTimeout(session.iceRestartAttempt?.timer);
     session.remoteControl?.detach?.();
     session.projectClose = session.project?.close();
     try {
@@ -1190,7 +1311,25 @@ class P2pShareControllerImpl implements P2pShareController {
     return this.sessions.size > 0 && [...this.sessions.values()].every((session) => session.state === 'closed');
   }
 
+  async setExternalRawVideoDemand(required: boolean): Promise<void> {
+    this.externalRawVideoDemand = required;
+    await this.updateNativePreviewRate();
+  }
+
+  private updateNativePreviewRate(): Promise<void> | undefined {
+    const track = this.activeStream?.getVideoTracks()[0];
+    const source = track && getNativeNvencSource(track);
+    if (!source?.setRawFrameRate) return;
+    const active = [...this.sessions.values()].filter(session => !session.pcClosed
+      && session.state !== 'closed' && session.state !== 'livekit-fallback');
+    const previewOnly = !this.externalRawVideoDemand
+      && active.some(session => session.nativeCodec && session.mediaReadyConfirmed)
+      && active.every(session => session.nativeCodec);
+    return source.setRawFrameRate(previewOnly ? 15 : 'full');
+  }
+
   private emit(): void {
+    void this.updateNativePreviewRate();
     const snapshot = this.getViewerStates();
     for (const listener of this.listeners) listener(snapshot);
   }

@@ -515,6 +515,7 @@ export class HybridScreenSharePublisher implements ScreenSharePublisher {
     this.transportRevisions.set(identity, revision);
     if (transport === 'sfu') {
       this.sfuViewers.add(identity);
+      void this.shareController?.setExternalRawVideoDemand?.(true);
       this.shareController?.handleViewerLeft(identity);
     } else {
       this.sfuViewers.delete(identity);
@@ -548,6 +549,7 @@ export class HybridScreenSharePublisher implements ScreenSharePublisher {
         onAllViewersClosed: () => undefined
       });
       this.shareController = controller;
+      void controller.setExternalRawVideoDemand?.(this.sfuViewers.size > 0 || this.publishedSfuStream !== undefined);
       this.unsubscribeController = controller.subscribe((states) => {
         this.viewerStates = new Map(states);
         this.emitViewerStates();
@@ -561,6 +563,8 @@ export class HybridScreenSharePublisher implements ScreenSharePublisher {
     return this.queueSfu(async () => {
       const stream = this.activeStream;
       if (stream && this.sfuViewers.size > 0 && !this.publishedSfuStream) {
+        await this.shareController?.setExternalRawVideoDemand?.(true);
+        if (this.activeStream !== stream || this.sfuViewers.size === 0) return;
         await this.deps.sfuPublisher.publish(stream, this.sfuOptions());
         this.publishedSfuStream = stream;
       }
@@ -568,6 +572,9 @@ export class HybridScreenSharePublisher implements ScreenSharePublisher {
         const published = this.publishedSfuStream;
         await this.deps.sfuPublisher.release(published);
         this.publishedSfuStream = undefined;
+      }
+      if (!this.publishedSfuStream && this.sfuViewers.size === 0) {
+        void this.shareController?.setExternalRawVideoDemand?.(false);
       }
     });
   }

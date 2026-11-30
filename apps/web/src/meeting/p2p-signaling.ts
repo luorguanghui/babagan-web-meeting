@@ -42,7 +42,7 @@ export interface P2pSignalingEvents {
   onIce(from: string, candidate: string | null, generation?: string): void;
   onMediaReady(from: string, generation?: string): void;
   /** A viewer asked the sharer to re-drive a fresh offer for them. */
-  onRetry(from: string): void;
+  onRetry(from: string, iceRestartGeneration?: string): void;
   /** A viewer requested a transport for the current screen share. */
   onScreenTransport?(from: string, transport: 'peer' | 'sfu'): void;
   onBye(from: string, reason?: string): void;
@@ -104,6 +104,7 @@ export class P2pSignalingClient {
   private socket?: P2pWebSocket;
   private socketOpen = false;
   private ready = false;
+  private iceRestartSupported = false;
   private closed = false;
   private connectPromise?: Promise<void>;
   private resolveConnect?: () => void;
@@ -177,6 +178,16 @@ export class P2pSignalingClient {
 
   sendMediaReady(to: string, generation?: string): void {
     this.sendOrQueue(generation === undefined ? { type: 'media-ready', to } : { type: 'media-ready', to, generation });
+  }
+
+  supportsIceRestart(): boolean {
+    return this.iceRestartSupported;
+  }
+
+  sendIceRestart(to: string, generation: string): boolean {
+    if (!this.iceRestartSupported || this.closed) return false;
+    this.sendOrQueue({ type: 'retry', to, iceRestartGeneration: generation });
+    return true;
   }
 
   sendRetry(to: string): void {
@@ -304,6 +315,7 @@ export class P2pSignalingClient {
         const peers = message.peers;
         this.backoff = 0;
         this.ready = true;
+        this.iceRestartSupported = message.iceRestart === true;
         this.lastPongAt = Date.now();
         this.flushOutboundQueue();
         if (message.screenSfu === null || Value.Check(CloudflareSfuPublicationSchema, message.screenSfu)) this.events.onScreenSfu?.(message.screenSfu as CloudflareSfuPublication | null);
@@ -368,7 +380,10 @@ export class P2pSignalingClient {
         }
         break;
       case 'retry':
-        if (from !== undefined) this.events.onRetry(from);
+        if (from !== undefined) {
+          if (typeof message.iceRestartGeneration === 'string') this.events.onRetry(from, message.iceRestartGeneration);
+          else this.events.onRetry(from);
+        }
         break;
       case 'screen-transport':
         if (from !== undefined && from.length > 0 && from.length <= 256
@@ -420,6 +435,10 @@ export class P2pSignalingClient {
   private flushOutboundQueue(): void {
     while (this.ready && this.socket !== undefined && this.outboundQueue.length > 0) {
       const message = this.outboundQueue[0];
+      if (message.type === 'retry' && message.iceRestartGeneration !== undefined && !this.iceRestartSupported) {
+        this.outboundQueue.shift();
+        continue;
+      }
       try {
         this.socket.send(JSON.stringify(message));
         this.outboundQueue.shift();

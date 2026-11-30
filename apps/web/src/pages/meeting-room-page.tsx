@@ -43,6 +43,7 @@ import {
 } from '../meeting/p2p-share-controller.js';
 import { P2pViewerController, type ViewerP2pState } from '../meeting/p2p-viewer-controller.js';
 import {
+  hasIceRestartSdp,
   iceConfigurationExpiresSoon,
   normalizeP2pIceServerConfiguration,
   type P2pIceServerConfiguration
@@ -761,7 +762,7 @@ export function MeetingRoomPage({
           // gathering with expired credentials silently yields no relay
           // candidates, which strands asymmetric NAT pairs on the SFU even
           // though the sharer's fresh session could relay.
-          if (shouldRefreshIceServers) {
+          if (shouldRefreshIceServers && !hasIceRestartSdp(signal.sdp, 'probe')) {
             try {
               const applied = await fetchAndApplyIceServers(requestedProvider);
               if (!applied && (iceConfiguration === undefined
@@ -852,11 +853,12 @@ export function MeetingRoomPage({
         }
         void hybridShareRef.current?.setViewerScreenTransport(from, transport).catch(() => setNotice(t('room.shareFailed')));
       },
-      onRetry: (from) => {
+      onRetry: (from, restartGeneration) => {
         // While we are the sharer, a retry request belongs to the share
         // session; as a viewer the request would be our own button's echo
         // (which the server forwards only to the sharer anyway).
-        p2pShareRef.current?.handleRetry(from);
+        if (restartGeneration === undefined) p2pShareRef.current?.handleRetry(from);
+        else p2pShareRef.current?.handleRetry(from, restartGeneration);
       },
       onBye: (from, reason) => {
         if (missingSharerIdentity === from) cancelMissingSharer();

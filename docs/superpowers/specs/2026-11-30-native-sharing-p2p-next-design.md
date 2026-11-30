@@ -100,3 +100,29 @@
 | 09 ICE、FEC、节奏、QUIC、WOL | 按路径观测接口及回包、原生路径代价、媒体无中断重试、突发控制、控制/批量数据分流 | 从 P2P 先前失败场景验证选路。多个浏览器 DataChannel 可分业务，依然共享底层 SCTP 拥塞预算。QUIC 和 WOL 需要独立场景 |
 
 14 份协议均已对照。main/defines 定义消息信封与枚举，connect/feature_flag 定义建连与能力，notification/input_event 用于状态和触控，rpc_main/rpc_message/general 定义请求回执及动作，draw 用于标注，clipboard/rpc_file_transfer 用于按需数据，port_mapping/mumu 对应各自独立业务。参考 02 的热点、opaque bbox、cursor_blend 未出现在相应 CursorShape 和 CursorSettingReqeust schema，07 的 ClipboardFormatDataConfirm 实际字段是 block_count。协议扩展要以测试后的 schema 为准。 [Windows 应用回采](https://learn.microsoft.com/en-us/windows/win32/api/audioclientactivationparams/ns-audioclientactivationparams-audioclient_process_loopback_params) · [IddCx 示例](https://learn.microsoft.com/en-us/samples/microsoft/windows-driver-samples/indirect-display-driver-sample/)
+
+## 第一轮实现与验证
+
+### 本地预览按观看需求供帧
+
+Windows 助手维持完整采集和 NVENC 输入。支持该能力的新助手收到已授权的 15 fps 预览请求后，只在本机裸帧 HTTP 出口合并待发送帧。Hybrid P2P 至少有一路原生视频播放就绪、全部活跃观看者都使用 NVENC，且没有 SFU 原始帧消费者时才降低预览频率。旧助手仍使用原供帧方式。
+
+有 RTP 观看者时在发出其协商前请求完整供帧。显式 LiveKit SFU 从开始发布前到实际发布结束都占用完整供帧。如果本机恢复请求暂时失败，网页重试一次并停止续租，预览限速在三秒内到期。依然只使用现有授权采集区域和本机 token。客户端不依赖新画面才能恢复，原始序号和时间戳贯穿前后。
+
+在真实 RTX 4070 Ti、单个持久 H.265 NVENC 会话、7.01 Mbps、1080p60 合成源上，带租期续期的控制接口使裸帧输出 59.77 → 14.21 → 59.22 fps，编码输出 59.88 → 58.28 → 59.40 fps，编码帧序号连续。上述数据测的是助手控制接口，前文的 Edge 对照衡量发送端 CPU。需要现场对照 1440p 原始桌面、系统声音和混合观看。原始助手测量为 output/resource-profile/helper-endpoint-rtx-lease.json。
+
+另用一名隔离 Edge 观看者、真实 H.265 NVENC、合成画面和持续 Opus 音调，端到端走同一 P2P 控制器。十二秒窗口末段实际呈现 58.4 fps，原生路径持续，未记录 20 ms 及以上的音频播放断口。首帧约 1.56 秒，首帧后的最长观测间隔为 363 ms。助手累计采集 706 帧、主动合并 443 帧本地预览、发送端仍提交了 575 个编码帧。保留的记录为 output/native-validation/cold-1796020414785/h265-direct-1.json。
+
+现有 LiveKit 和 Cloudflare SFU 发布浏览器的 RTP 轨道。它们可以与 NVENC 共用采集、源尺寸、帧率目标与授权。复用同一份 NVENC 压缩码流还需要原生 RTP 发布端完成编码格式协商、时间戳、重传和拥塞反馈，并通过 SFU 单独验收。
+
+### 对照 09 中的 ICE 迁移和接口选择
+
+隔离 Edge 的同一连接在混合候选实验中先选 TURN。当直连 UDP 在第 4 秒恢复时，浏览器自己切到可用的直连。另一组在第 38 秒才恢复直连，原候选对早已退役，已有 PeerConnection 留在 TURN。复用该 PC 做标准 ICE restart 后，双端约 0.5 秒内选择了直连。100 ms 间隔的 SCTP 回显试验中，最大间隔 111 ms。另一个持续阻断直连的对照中，原 TURN 可以继续传输。数字来自本机合成对照。
+
+候选实现只在双方和信令服务均支持时，对已有媒体的自动模式 TURN 链路做一次同 PC 的直接路径重探。原轨道和 DataChannel 保持，新的 ICE 代次单独检查，原 viewerLinkKey 可联查。复用当前配置的 ICE 服务，定期凭据刷新继续生效。标记 offer 发出后保留该代次以接收迟到应答，发送前的超时可以回滚。真正的线路或播放失败仍由原恢复流程处理。手动重试与显式 TURN 保留各自的流程。按候选实际的约 30 秒触发点复测后，直连在第 38 秒恢复，双方于第 40.32 秒选中直连，473 次 SCTP 回显的最大间隔为 111 ms。持续阻断的对照连续跑满 48 秒，原 TURN 仍能传输，470 次回显的最大间隔为 112 ms。现场如果一直没有直连回包，还要依据原生接口原型做真实两端验证。
+
+实际 Babagan 发送、观看控制器也用隔离 Edge 及本机 TURN 完成了同类测试。首次出画时使用 TURN，约第 31.46 秒通过一次同 PC 的标记 offer 重探。第 38 秒放开直连后，双端约第 41.70 秒显示 P2P。原有 PeerConnection 各保留一个，实际视频呈现 1125 帧，在 24 fps 测试源上最大连续呈现间隔为 78 ms。该试验使用本地信令直连控制器，WebSocket 代次转发另由回归测试验证。
+
+增加信令晚到对照后，观看端在第 31.50 秒已生成应答，信令保留该应答 11 秒。双方在等待时继续使用 TURN，约第 43.63 秒转为直连。同一 PC 各保留一个，1163 个实际呈现回调中的最大间隔为 82 ms。持续阻断直连的最终代码在 48 秒测试中保留原 TURN，1105 个实际呈现回调中的最大间隔为 81 ms。
+
+接口选择另做了原生原型。使用 libdatachannel 的 libjuice 后端将媒体 socket 绑定到物理 WLAN 的 IPv4 地址，并与隔离 Edge 交换标准 ICE/DTLS/SCTP。原生端确认选中的本地地址属于该物理接口，实际收到了 Edge 的 DataChannel 回显，候选对为 host/prflx。原型验证了实际通信 socket 可以按会话选接口，仍需用两台设备的真实 NAT 条件验证，生产客户端尚未接入这个依赖。 [libdatachannel 接口绑定](https://libdatachannel.org/pages/reference.html) · [ICE restart 标准](https://www.w3.org/TR/webrtc/#dom-rtcpeerconnection-restartice)

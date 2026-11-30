@@ -1,6 +1,6 @@
 import { NATIVE_CAPTURE_HEADER_BYTES, NATIVE_CAPTURE_MAX_PIXELS, NATIVE_CAPTURE_PACKET_MAGIC,
-  NATIVE_CAPTURE_PROTOCOL, NATIVE_VIDEO_CODECS, type NativeVideoCodec, type NativeCaptureCounters, type NativeCaptureFormat, type NativeCaptureSourceProof,
-  type NativeCaptureSourcePolicy, type NativeCaptureStart } from '@meeting/contracts';
+  NATIVE_CAPTURE_PROTOCOL, NATIVE_CAPTURE_RAW_PREVIEW_LEASE_MS, NATIVE_VIDEO_CODECS, type NativeVideoCodec, type NativeCaptureCounters, type NativeCaptureFormat, type NativeCaptureSourceProof,
+  type NativeCaptureRawFrameRate, type NativeCaptureSourcePolicy, type NativeCaptureStart } from '@meeting/contracts';
 import { ClientHostError, type ClientHost } from '../client/host-bridge.js';
 import { abortableCapture, captureAborted, stopCaptureStream } from './capture-abort.js';
 import { NativeWorkerPacer, localNativePacer, type NativePacer } from './worker-pacer.js';
@@ -17,6 +17,7 @@ export interface NativeNvencSource {
   width: number; height: number; signal: AbortSignal;
   codecs: readonly NativeVideoCodec[];
   captureCadence?(): NativeCaptureCounters['captureCadence'];
+  setRawFrameRate?(rate: NativeCaptureRawFrameRate): Promise<void>;
   open(bitrate: number, signal: AbortSignal, codec?: NativeVideoCodec): Promise<Response>;
 }
 const nativeEncoders = new WeakMap<MediaStreamTrack, NativeNvencSource>();
@@ -106,6 +107,7 @@ function parseFormat(message: Record<string, unknown>, frameRate: number): Nativ
   const nativeCodecs = statsId && Array.isArray(advertised) ? NATIVE_VIDEO_CODECS.filter(codec => advertised.includes(codec)) : undefined;
   return { type: 'format', format: 'I420', width, height, frameRate: frameRate as 30 | 60,
     ...(source ? { source } : {}), ...(statsId ? { statsId } : {}),
+    ...(statsId && message.rawFrameRateControl === true ? { rawFrameRateControl: true as const } : {}),
     ...(nativeCodecs ? { nativeCodecs } : {}),
     ...(statsId && message.nativeEncoder === 'h264_nvenc' ? { nativeEncoder: 'h264_nvenc' as const } : {}) };
 }
@@ -127,6 +129,7 @@ function readCaptureDiagnostics(value: unknown): { at: number; counters: NativeC
     typeof gapsOver50Ms === 'number' && Number.isSafeInteger(gapsOver50Ms) && gapsOver50Ms >= 0 ? { maxGapMs, gapsOver50Ms } : undefined;
   return { at, counters: { type: 'stats', capturedFrames, sentFrames, droppedFrames,
     dxgiFrames: count('dxgiFrames'), filteredFrames: count('filteredFrames'), contentChangedFrames: count('contentChangedFrames'),
+    throttledFrames: count('throttledFrames'),
     ...(captureCadence ? { captureCadence } : {}) } };
 }
 
@@ -138,6 +141,10 @@ class NativeHttpChannel extends EventTarget implements NativeFrameChannel {
   private readonly abort = new AbortController();
   private reader?: ReadableStreamBYOBReader;
   private statsId?: string;
+  private rawFrameRate: NativeCaptureRawFrameRate | undefined = 'full';
+  private requestedRawFrameRate: NativeCaptureRawFrameRate = 'full';
+  private rawRatePending?: Promise<void>;
+  private rawRateRenewal?: ReturnType<typeof setTimeout>;
   private statsPending?: Promise<ReturnType<typeof readCaptureDiagnostics>>;
   private statsRequestedAt = -Infinity;
   private freshAt = -Infinity;
@@ -160,8 +167,55 @@ class NativeHttpChannel extends EventTarget implements NativeFrameChannel {
   close(): void {
     if (this.readyState === 3) return;
     this.readyState = 3; this.abort.abort();
+    clearTimeout(this.rawRateRenewal);
     void this.reader?.cancel().catch(() => undefined);
     this.dispatchEvent(new Event('close'));
+  }
+  setRawFrameRate(rate: NativeCaptureRawFrameRate): Promise<void> {
+    this.requestedRawFrameRate = rate;
+    if (rate === 'full') clearTimeout(this.rawRateRenewal);
+    if (this.rawRatePending) return this.rawRatePending;
+    if (this.rawFrameRate === rate) return Promise.resolve();
+    const run = Promise.resolve().then(async () => {
+      try {
+        while (this.statsId && this.readyState === 1 && this.rawFrameRate !== this.requestedRawFrameRate) {
+          const target = this.requestedRawFrameRate;
+          // A failed acknowledgement can mean the helper applied the command anyway.
+          this.rawFrameRate = undefined;
+          let applied = await this.writeRawFrameRate(this.statsId, target);
+          if (!applied && target === 'full' && this.requestedRawFrameRate === 'full' && this.readyState === 1) {
+            applied = await this.writeRawFrameRate(this.statsId, target);
+          }
+          if (applied) this.rawFrameRate = target;
+          if (this.requestedRawFrameRate !== target) continue;
+          if (applied && target === 15 && this.readyState === 1) {
+            clearTimeout(this.rawRateRenewal);
+            this.rawRateRenewal = setTimeout(() => {
+              if (this.requestedRawFrameRate !== 15 || this.readyState !== 1) return;
+              this.rawFrameRate = undefined;
+              void this.setRawFrameRate(15);
+            }, NATIVE_CAPTURE_RAW_PREVIEW_LEASE_MS / 2);
+          }
+          break;
+        }
+      } finally {
+        this.rawRatePending = undefined;
+      }
+    });
+    this.rawRatePending = run;
+    return run;
+  }
+  private async writeRawFrameRate(id: string, rate: NativeCaptureRawFrameRate): Promise<boolean> {
+    try {
+      const response = await this.request(`http://127.0.0.1:${this.connection.port}/capture-raw-rate/${id}?fps=${rate}`, {
+        method: 'PUT', mode: 'cors', cache: 'no-store', credentials: 'omit', redirect: 'error',
+        signal: AbortSignal.any([this.abort.signal, AbortSignal.timeout(750)]),
+        headers: { Authorization: `Bearer ${this.connection.token}` }
+      });
+      if (response.status === 204) return true;
+      void response.body?.cancel().catch(() => undefined);
+    } catch { /* A local preview adjustment must not interrupt the capture. */ }
+    return false;
   }
   getDiagnostics() {
     const now = performance.now();
@@ -306,8 +360,10 @@ export function openNativeVideoTrack(connection: NativeCaptureConnection, frameR
                   const { statsId, width, height, nativeCodecs } = format;
                   const request = deps.fetch ?? globalThis.fetch.bind(globalThis);
                   const supported: readonly NativeVideoCodec[] = Object.freeze(codecs);
+                  const rawRateChannel = format.rawFrameRateControl && socket instanceof NativeHttpChannel ? socket : undefined;
                   nativeEncoders.set(track, { width, height, signal: lifetime.signal, codecs: supported,
                     captureCadence: () => socket instanceof NativeHttpChannel ? socket.getCaptureCadence() : undefined,
+                    ...(rawRateChannel ? { setRawFrameRate: (rate: NativeCaptureRawFrameRate) => rawRateChannel.setRawFrameRate(rate) } : {}),
                     async open(bitrate, signal, codec = 'h264') {
                       if (!supported.includes(codec)) throw new Error('The capture does not advertise the requested native encoder.');
                       if (!Number.isSafeInteger(bitrate) || bitrate < 100_000 || bitrate > 40_000_000) throw new Error('Invalid native encoder bitrate.');

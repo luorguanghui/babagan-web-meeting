@@ -338,6 +338,46 @@ afterEach(() => {
 });
 
 describe('p2p share controller', () => {
+  it('keeps native preview cheap and restores full raw delivery before a mixed RTP fallback offer', async () => {
+    let releaseFull!: () => void;
+    const fullReady = new Promise<void>(resolve => { releaseFull = resolve; });
+    let holdFull = false;
+    const setRawFrameRate = vi.fn((rate: 15 | 'full') =>
+      holdFull && rate === 'full' ? fullReady : Promise.resolve());
+    const binding = vi.spyOn(nativeCapture, 'getNativeNvencSource').mockReturnValue({
+      width: 1920, height: 1080, codecs: ['av1'], signal: new AbortController().signal, open: vi.fn(), setRawFrameRate
+    });
+    const failures: Array<(message: string) => void> = [];
+    const { controller, signaling } = makeHarness({ createProjectSender: settings => {
+      failures.push(settings.onError);
+      return { setBudget() {}, getStats: () => emptyStats('av1'), async close() {} };
+    } });
+    try {
+      await controller.setExternalRawVideoDemand?.(false);
+      await controller.start(makeStream(), { ...shareOptions, codec: 'auto', nativeCapture: true, encodingEngine: 'native-auto' }, viewers.slice(0, 2));
+      expect(setRawFrameRate).not.toHaveBeenCalledWith(15);
+      FakeRTCPeerConnection.instances[0].setIceConnectionState('connected');
+      controller.handleMediaReady(viewers[0].identity);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(setRawFrameRate).toHaveBeenLastCalledWith(15);
+
+      holdFull = true;
+      failures[1]('Viewer rejected native decoder');
+      await vi.advanceTimersByTimeAsync(0);
+      expect(setRawFrameRate).toHaveBeenLastCalledWith('full');
+      expect(signaling.sendOffer).toHaveBeenCalledTimes(2);
+      releaseFull();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(signaling.sendOffer).toHaveBeenCalledTimes(3);
+      expect(FakeRTCPeerConnection.instances[0].closed).toBe(false);
+
+      holdFull = false;
+      controller.handleViewerLeft(viewers[1].identity);
+      expect(setRawFrameRate).toHaveBeenLastCalledWith(15);
+      await controller.setExternalRawVideoDemand?.(true);
+      expect(setRawFrameRate).toHaveBeenLastCalledWith('full');
+    } finally { releaseFull(); await controller.stop(); binding.mockRestore(); }
+  });
   it.each([['host', false], ['relay', false], ['host', true]] as const)('checks fresh native submissions before replacing a %s viewer (recovery %s)', async (path, recovers) => {
     const startedAt = performance.now();
     const binding = vi.spyOn(nativeCapture, 'getNativeNvencSource').mockReturnValue({
@@ -1851,6 +1891,80 @@ describe('p2p share controller', () => {
     const sources = await controller.getQualitySources?.();
     expect(sources?.[0].ice).toMatchObject({ localCandidateErrors: 1, iceServerUnreachableErrors: 1 });
     expect(sources?.[1].ice?.iceServerUnreachableErrors).toBeUndefined();
+  });
+
+  it.each(['answer', 'delayed answer', 'rejected answer', 'unsent timeout'] as const)('keeps the current relay peer through a generation-bound ICE restart with %s', async outcome => {
+    const restartIce = vi.fn();
+    const { controller, runTransportChecks, signaling } = makeHarness({ onPcCreated: pc => {
+      Object.assign(pc, { restartIce, iceGatheringState: 'complete', signalingState: 'stable' });
+      pc.createOffer.mockResolvedValue({ type: 'offer', sdp: 'v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\n' });
+    } });
+    Object.assign(signaling, { supportsIceRestart: () => true });
+    await controller.start(makeStream(), shareOptions, [viewers[0]]);
+    const pc = FakeRTCPeerConnection.instances[0];
+    const [viewer, firstOffer, firstGeneration] = vi.mocked(signaling.sendOffer).mock.calls[0];
+    await controller.handleAnswer(viewer, 'first-answer', firstGeneration);
+    pc.statsCandidateType = 'relay';
+    pc.setIceConnectionState('connected');
+    controller.handleMediaReady(viewer, firstGeneration);
+    await runTransportChecks();
+    expect(firstOffer).toContain('a=x-babagan-ice-restart:1');
+    pc.onicecandidate?.({ candidate: null } as RTCPeerConnectionIceEvent);
+
+    if (outcome === 'unsent timeout') {
+      let releaseOffer!: () => void;
+      pc.setLocalDescription.mockImplementationOnce(async () => {
+        Object.assign(pc, { signalingState: 'have-local-offer' });
+        await new Promise<void>(resolve => { releaseOffer = resolve; });
+      });
+      controller.handleRetry(viewer, firstGeneration);
+      await vi.waitFor(() => expect(pc.setLocalDescription).toHaveBeenCalledTimes(2));
+      await vi.advanceTimersByTimeAsync(P2P_ICE_NEGOTIATION_TIMEOUT_MS);
+      expect(pc.setLocalDescription).toHaveBeenLastCalledWith({ type: 'rollback' });
+      Object.assign(pc, { signalingState: 'stable' });
+      releaseOffer();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(signaling.sendOffer).toHaveBeenCalledTimes(1);
+      expect(pc.closed).toBe(false);
+      expect(controller.getViewerStates().get(viewer)).toBe('turn');
+      await controller.stop();
+      return;
+    }
+
+    controller.handleRetry(viewer, firstGeneration);
+    await vi.waitFor(() => expect(signaling.sendOffer).toHaveBeenCalledTimes(2));
+    const [, offer, generation] = vi.mocked(signaling.sendOffer).mock.calls[1];
+    expect(offer).toContain('a=x-babagan-ice-restart:probe');
+    expect(restartIce).toHaveBeenCalledOnce();
+    expect(generation).toBe(firstGeneration + '-restart');
+    expect(FakeRTCPeerConnection.instances).toEqual([pc]);
+
+    const direct = { candidate: 'candidate:direct', sdpMid: '0' };
+    await controller.handleIce(viewer, JSON.stringify(direct), generation);
+    await controller.handleAnswer(viewer, 'stale-answer', firstGeneration);
+    expect(pc.addIceCandidate).not.toHaveBeenCalled();
+    if (outcome === 'delayed answer') {
+      Object.assign(pc, { signalingState: 'have-local-offer' });
+      await vi.advanceTimersByTimeAsync(2 * P2P_ICE_NEGOTIATION_TIMEOUT_MS);
+      expect(pc.setLocalDescription).not.toHaveBeenCalledWith({ type: 'rollback' });
+      expect(pc.closed).toBe(false);
+    }
+    if (outcome === 'rejected answer') {
+      Object.assign(pc, { signalingState: 'have-local-offer' });
+      pc.failRemoteDescription = true;
+      await controller.handleAnswer(viewer, 'invalid-restart-answer', generation);
+      expect(pc.setLocalDescription).not.toHaveBeenCalledWith({ type: 'rollback' });
+      expect(pc.addIceCandidate).not.toHaveBeenCalled();
+      pc.failRemoteDescription = false;
+    }
+    await controller.handleAnswer(viewer, 'restart-answer', generation);
+    expect(pc.addIceCandidate).toHaveBeenCalledExactlyOnceWith(direct);
+    controller.handleRetry(viewer, generation);
+    await vi.advanceTimersByTimeAsync(P2P_ICE_NEGOTIATION_TIMEOUT_MS);
+    expect(restartIce).toHaveBeenCalledOnce();
+    expect(pc.closed).toBe(false);
+    expect(controller.getViewerStates().get(viewer)).toBe('turn');
+    await controller.stop();
   });
 
   it('emits state snapshots on subscribe and on every transition', async () => {

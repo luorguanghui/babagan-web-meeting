@@ -38,6 +38,81 @@ describe('desktop capture authorization', () => {
   const otherSessionId = '39609ffd-3810-4480-874e-f92a2d03a409';
   const source = '{"frameRate":60,"sourcePolicy":"single-active-monitor"}';
 
+  it('authenticates raw preview cadence control and preserves all NVENC inputs across rate changes', async () => {
+    const fixture = validStream + `
+      let index = 1;
+      process.stdin.setEncoding('utf8');
+      process.stdin.on('data', (frames) => {
+        for (const pixel of frames) {
+          const pts = (index / 60).toFixed(6);
+          process.stderr.write('[Parsed_showinfo_1 @ 1] n:' + index + ' pts:' + index++ + ' pts_time:' + pts + '\\n');
+          process.stdout.write('FRAME\\n' + pixel.repeat(12));
+        }
+      });
+      setInterval(() => {}, 1000);`;
+    let capture!: ChildProcessWithoutNullStreams;
+    const encoded: Array<{ index: number; captureUs: number }> = [];
+    const createEncoder: typeof createNvencEncoder = opts => {
+      let complete!: () => void;
+      const done = new Promise<void>(resolve => { complete = resolve; });
+      return { done, stop: complete, clearWaitingFrame() {}, push(frame) {
+        encoded.push({ index: frame.index, captureUs: frame.captureUs });
+        opts.onFrame({ index: frame.index, captureUs: frame.captureUs, keyframe: true, data: Buffer.from([0, 0, 1, 0x65]) });
+        return true;
+      } };
+    };
+    const server = await helper({ requireDesktopGrant: true, probeNvenc: async () => true, createEncoder,
+      spawnProcess: () => capture = spawn(process.execPath, ['-e', fixture], { windowsHide: true }) });
+    const token = server.grantCapture(sessionId)!;
+    const raw = await startStreaming(server, token, source);
+    const chunks: Buffer[] = [];
+    raw.on('error', () => {}); raw.on('data', chunk => chunks.push(chunk));
+    const getRaw = () => {
+      const buffer = Buffer.concat(chunks);
+      expect(buffer.length).toBeGreaterThan(4);
+      const end = 4 + buffer.readUInt32BE(0);
+      expect(buffer.length).toBeGreaterThanOrEqual(end + 28);
+      const format = JSON.parse(buffer.subarray(4, end).toString());
+      const frames: typeof encoded = [];
+      for (let offset = end; offset + 28 <= buffer.length; offset += 28) {
+        frames.push({ index: buffer.readUInt32BE(offset + 4), captureUs: buffer.readDoubleBE(offset + 8) });
+      }
+      return { format, frames };
+    };
+    const { format } = await vi.waitFor(getRaw);
+    expect(format).toMatchObject({ frameRate: 60, rawFrameRateControl: true });
+    const authorized = headers(server, token);
+    const rate = { method: 'PUT', path: `/capture-raw-rate/${format.statsId}?fps=15`, headers: authorized, body: '' };
+    const preflight = await call(server, { ...rate, method: 'OPTIONS', headers: {
+      Origin: server.origin, 'Access-Control-Request-Method': 'PUT', 'Access-Control-Request-Headers': 'authorization'
+    } });
+    expect(preflight.status).toBe(204);
+    expect(preflight.headers['access-control-allow-headers']).toBe('authorization');
+    expect((await call(server, { ...rate, headers: headers(server, 'incorrect') })).status).toBe(403);
+    expect((await call(server, { ...rate, path: rate.path.replace(format.statsId, 'a'.repeat(32)) })).status).toBe(404);
+    expect((await call(server, { ...rate, path: rate.path + '&fps=full' })).status).toBe(403);
+
+    const nvenc = await new Promise<IncomingMessage>((resolve, reject) => {
+      const req = request({ hostname: '127.0.0.1', port: server.port, path: `/nvenc/${format.statsId}?bitrate=5000000`,
+        method: 'GET', headers: authorized }, resolve);
+      req.on('error', reject); req.end();
+    });
+    nvenc.on('error', () => {}); nvenc.resume();
+    expect(nvenc.statusCode).toBe(200);
+    expect((await call(server, rate)).status).toBe(204);
+    capture.stdin.write('xyz');
+    await vi.waitFor(() => expect(getRaw().frames.map(frame => frame.index)).toEqual([0, 1, 3]));
+    expect(encoded.map(frame => frame.index)).toEqual([0, 1, 2, 3]);
+
+    expect((await call(server, { ...rate, path: rate.path.replace('fps=15', 'fps=full') })).status).toBe(204);
+    capture.stdin.write('uv');
+    await vi.waitFor(() => expect(getRaw().frames.map(frame => frame.index)).toEqual([0, 1, 3, 4, 5]));
+    expect(encoded.map(frame => frame.index)).toEqual([0, 1, 2, 3, 4, 5]);
+    expect(getRaw().frames).toEqual([encoded[0], encoded[1], encoded[3], encoded[4], encoded[5]]);
+    server.revokeCapture(sessionId);
+    expect((await call(server, rate)).status).toBe(403);
+  });
+
   it('encodes only the current authorized frames and closes all delegated streams on revocation', async () => {
     const ffmpeg = 'custom-ffmpeg';
     const probe = vi.fn(async (executable: string, _signal: AbortSignal, codec?: NativeVideoCodec) => {

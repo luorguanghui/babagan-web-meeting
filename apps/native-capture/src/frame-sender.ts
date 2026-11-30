@@ -1,4 +1,5 @@
-import { NATIVE_CAPTURE_HEADER_BYTES, NATIVE_CAPTURE_PACKET_MAGIC, type NativeCaptureCounters } from '@meeting/contracts';
+import { NATIVE_CAPTURE_HEADER_BYTES, NATIVE_CAPTURE_PACKET_MAGIC, NATIVE_CAPTURE_RAW_PREVIEW_LEASE_MS,
+  type NativeCaptureCounters, type NativeCaptureRawFrameRate } from '@meeting/contracts';
 import type { CaptureFrameStage, TimedFrame } from './timestamps.js';
 export interface FrameTransport {
   readonly readyState: number;
@@ -13,17 +14,71 @@ export class FrameSender {
   private pendingFrames = 0;
   private readonly captureCounts: Partial<Record<CaptureFrameStage, number>> = {};
   private previousFrame: Buffer | undefined;
+  private previewUntil = 0;
+  private throttledFrames = 0;
+  private nextRawFrameAt = 0;
+  private deferredFrame?: TimedFrame;
+  private rawFrameTimer?: ReturnType<typeof setTimeout>;
   constructor(private readonly transport: FrameTransport) {}
 
   observeCaptureFrame(stage: CaptureFrameStage): void {
     this.captureCounts[stage] = (this.captureCounts[stage] ?? 0) + 1;
   }
 
-  send({ frame, index, captureUs }: TimedFrame): void {
+  send(sample: TimedFrame): void {
     this.capturedFrames++;
     // Count content transitions separately from actual capture samples, including candidates dropped by transport.
-    if (!this.previousFrame?.equals(frame)) this.contentChangedFrames++;
-    this.previousFrame = frame;
+    if (!this.previousFrame?.equals(sample.frame)) this.contentChangedFrames++;
+    this.previousFrame = sample.frame;
+    const now = this.previewUntil ? performance.now() : 0;
+    if (now >= this.previewUntil) {
+      if (this.previewUntil) {
+        // When capture resumes after a stall, send the newer sample and cancel the old timer.
+        this.previewUntil = 0;
+        if (this.deferredFrame) this.throttledFrames++;
+        this.discardPending();
+      }
+      this.write(sample);
+      return;
+    }
+    // Deliver the last desktop change even if DXGI supplies no further frames.
+    if (this.deferredFrame) this.throttledFrames++;
+    this.deferredFrame = sample;
+    if (this.rawFrameTimer !== undefined) return;
+    const delay = Math.ceil(this.nextRawFrameAt - now);
+    if (delay <= 0) this.flushDeferredFrame();
+    else this.rawFrameTimer = setTimeout(() => this.flushDeferredFrame(), delay).unref();
+  }
+
+  setRawFrameRate(rate: NativeCaptureRawFrameRate): void {
+    if (rate === 15) {
+      this.previewUntil = performance.now() + NATIVE_CAPTURE_RAW_PREVIEW_LEASE_MS;
+    } else {
+      this.previewUntil = 0;
+      this.flushDeferredFrame();
+    }
+  }
+
+  discardPending(): void {
+    clearTimeout(this.rawFrameTimer);
+    this.rawFrameTimer = undefined;
+    this.deferredFrame = undefined;
+    this.nextRawFrameAt = 0;
+  }
+
+  private flushDeferredFrame(): void {
+    const frame = this.deferredFrame;
+    this.discardPending();
+    if (!frame) return;
+    if (this.previewUntil) {
+      const now = performance.now();
+      if (now < this.previewUntil) this.nextRawFrameAt = now + 1000 / 15;
+      else this.previewUntil = 0;
+    }
+    this.write(frame);
+  }
+
+  private write({ frame, index, captureUs }: TimedFrame): void {
     const packetBytes = NATIVE_CAPTURE_HEADER_BYTES + frame.length;
     if (this.transport.readyState !== 1 || this.pendingFrames >= 2 || this.transport.bufferedAmount > packetBytes * 2) {
       this.droppedFrames++;
@@ -54,6 +109,7 @@ export class FrameSender {
   stats(): NativeCaptureCounters {
     return { type: 'stats', capturedFrames: this.capturedFrames, sentFrames: this.sentFrames,
       droppedFrames: this.droppedFrames, contentChangedFrames: this.contentChangedFrames,
+      ...(this.throttledFrames ? { throttledFrames: this.throttledFrames } : {}),
       ...(this.captureCounts.dxgi !== undefined ? { dxgiFrames: this.captureCounts.dxgi } : {}),
       ...(this.captureCounts.filtered !== undefined ? { filteredFrames: this.captureCounts.filtered } : {}) };
   }

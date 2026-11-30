@@ -26,7 +26,7 @@ type Transport = ScreenShareQualityLink['transport'];
 
 /** This per-share random label follows renegotiations of one peer, including the switch to RTP. */
 export function viewerLinkKey(generation?: string): string | undefined {
-  return /^share-([a-f0-9]{32})-\d+$/.exec(generation ?? '')?.[1];
+  return /^share-([a-f0-9]{32})-\d+(?:-restart)?$/.exec(generation ?? '')?.[1];
 }
 
 export interface ScreenQualitySource {

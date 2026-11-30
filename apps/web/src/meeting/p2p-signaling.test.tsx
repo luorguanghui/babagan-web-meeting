@@ -174,6 +174,31 @@ describe('p2p signaling client', () => {
     expect(FakeWebSocket.instances).toHaveLength(2);
   });
 
+  it('sends a generation-bound ICE restart only to a compatible server', async () => {
+    const events = eventHandlers();
+    const client = createClient(events);
+    const connecting = client.connect();
+    const first = lastSocket();
+    first.open();
+    expect(client.sendIceRestart('sharer', 'gen-1')).toBe(false);
+    first.message({ type: 'welcome', peers: [], iceRestart: true });
+    await connecting;
+    expect(client.sendIceRestart('sharer', 'gen-1')).toBe(true);
+    expect(first.sent).toContainEqual({ type: 'retry', to: 'sharer', iceRestartGeneration: 'gen-1' });
+    first.message({ type: 'retry', from: 'viewer', iceRestartGeneration: 'gen-1' });
+    expect(events.onRetry).toHaveBeenCalledExactlyOnceWith('viewer', 'gen-1');
+
+    first.fail();
+    expect(client.sendIceRestart('sharer', 'gen-2')).toBe(true);
+    const reconnected = client.connect();
+    const second = lastSocket();
+    second.open();
+    second.message({ type: 'welcome', peers: [] });
+    await reconnected;
+    expect(client.sendIceRestart('sharer', 'gen-2')).toBe(false);
+    expect(second.sent).not.toContainEqual({ type: 'retry', to: 'sharer', iceRestartGeneration: 'gen-2' });
+  });
+
   it('allows an explicit viewer retry after automatic reconnect attempts are exhausted', async () => {
     const client = createClient();
     await connectClient(client);

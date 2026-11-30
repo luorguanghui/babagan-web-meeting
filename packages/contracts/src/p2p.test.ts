@@ -32,7 +32,7 @@ describe('P2P signaling contract types', () => {
       | { type: 'answer'; to: string; sdp: string; generation?: string }
       | { type: 'ice'; to: string; candidate: string | null; generation?: string } // null = end-of-candidates
       | { type: 'media-ready'; to: string; generation?: string }
-      | { type: 'retry'; to: string }
+      | { type: 'retry'; to: string; iceRestartGeneration?: string }
       | { type: 'screen-transport'; transport: 'peer' | 'sfu' }
       | { type: 'bye'; to: string; reason?: string }
       | { type: 'ping' }
@@ -41,7 +41,7 @@ describe('P2P signaling contract types', () => {
 
   it('exports the exact server-message discriminated union', () => {
     expectTypeOf<P2pServerMessage>().toEqualTypeOf<
-      | { type: 'welcome'; peers: Array<{ identity: string; nickname: string }>; screenSfu?: import('./cloudflare-sfu.js').CloudflareSfuPublication | null }
+      | { type: 'welcome'; iceRestart?: true; peers: Array<{ identity: string; nickname: string }>; screenSfu?: import('./cloudflare-sfu.js').CloudflareSfuPublication | null }
       | { type: 'screen-sfu'; publication: import('./cloudflare-sfu.js').CloudflareSfuPublication | null }
       | { type: 'peer-joined'; peer: { identity: string; nickname: string } }
       | { type: 'peer-left'; peer: { identity: string } }

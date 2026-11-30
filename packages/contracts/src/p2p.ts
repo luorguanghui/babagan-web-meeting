@@ -68,7 +68,8 @@ export const P2pClientMessageSchema = Type.Union([
   }, { additionalProperties: false }),
   Type.Object({
     type: Type.Literal('retry'),
-    to: IdentitySchema
+    to: IdentitySchema,
+    iceRestartGeneration: Type.Optional(GenerationSchema)
   }, { additionalProperties: false }),
   Type.Object({
     type: Type.Literal('bye'),
@@ -93,6 +94,7 @@ export const P2pServerMessageSchema = Type.Union([
   }, { additionalProperties: false }),
   Type.Object({
     type: Type.Literal('welcome'),
+    iceRestart: Type.Optional(Type.Literal(true)),
     screenSfu: Type.Optional(Type.Union([CloudflareSfuPublicationSchema, Type.Null()])),
     peers: Type.Array(Type.Object({
       identity: IdentitySchema,

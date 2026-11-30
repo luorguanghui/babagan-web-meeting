@@ -648,6 +648,7 @@ sudo docker logs --since 30m babagan-meeting-api-1 2>&1 | grep -F '"event":"scre
 - 查协商时，从 `links[].ice` 比较 `requestedPolicy`、`appliedPolicy`、`policyReason` 和两端选中的候选类型。用 `attemptReason`、`lastRetryReason` 和候选检查计数核对连接何时重建、程序当时检测到了什么。浏览器缺失的协商统计会省略。
 - 先比较 `requestedFps`、`configuredFps` 和实测 `sourceFps`。静止画面可能自然降帧。Windows 原生采集还提供浏览器收到、提交、保活帧率和队列丢帧。
 - Windows 采集组件 0.2.5 增加 `capture.native.pipeline`。按 `dxgiFps`（进入 FFmpeg 滤镜链）、`filteredFps`（筛帧后）、`helperFps`（组件从 FFmpeg 读取）、`loopbackSentFps`（本机写出完成）的顺序比较各段。用 `contentChangedFps` 看筛帧后实际变化的画面数，用 `loopbackDroppedFrames` 查本机传输丢帧。帧率和丢帧量对应 `intervalMs` 所示的采样时长。
+- 使用按需预览的 Windows 助手时，原生共享者的本地链路可降至约 15 fps。对照采集的 helperFps、编码输出与观看端 playback.renderedFps 判断观看帧率。本机采集统计的 throttledFrames 计主动合并的预览帧，loopbackDroppedFrames 仍计传输丢帧。存在 RTP 或 SFU 原始帧消费者时请求恢复完整供帧。
 - 再比较编码、发送、接收、解码和播放帧率。发送端的播放帧率来自本地预览。编码下降时可对照实际发送参数、目标码率、量化参数和单帧编码耗时。
 - 发送正常时对照接收丢包、抖动、冻结时长及播放丢帧，并检查当时是否处于后台或线路恢复中。网络字段在浏览器提供对应计数时才出现。
 

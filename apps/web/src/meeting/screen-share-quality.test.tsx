@@ -64,6 +64,7 @@ describe('screen sharing quality uploads', () => {
     const peerKey = 'c'.repeat(32);
     expect(viewerLinkKey('share-' + peerKey + '-2')).toBe(peerKey);
     expect(viewerLinkKey('share-' + peerKey + '-3')).toBe(peerKey);
+    expect(viewerLinkKey('share-' + peerKey + '-3-restart')).toBe(peerKey);
     expect(viewerLinkKey('private peer name')).toBeUndefined();
     for (const role of ['viewer', 'sender'] as const) {
       const upload = vi.fn<(body: ScreenShareQualityReport) => Promise<void>>().mockResolvedValue(undefined);

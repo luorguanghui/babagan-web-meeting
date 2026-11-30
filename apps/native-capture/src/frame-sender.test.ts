@@ -1,5 +1,7 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { FrameSender, type FrameTransport } from './frame-sender.js';
+
+afterEach(() => vi.useRealTimers());
 
 describe('bounded native packet transport', () => {
   it('drops stale frames under backpressure and resumes with the original sequence and timestamp', () => {
@@ -78,4 +80,86 @@ describe('bounded native packet transport', () => {
     for (const complete of completions) complete();
     expect(sender.stats()).toEqual({ type: 'stats', capturedFrames: 4, sentFrames: 3, droppedFrames: 1, contentChangedFrames: 4 });
   });
+});
+
+function rawSender() {
+  if (!vi.isFakeTimers()) vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+  const packets: Array<{ index: number; captureUs: number }> = [];
+  const sender = new FrameSender({ readyState: 1, bufferedAmount: 0, send(data, options, callback) {
+    if (!options.fin) packets.push({ index: data.readUInt32BE(4), captureUs: data.readDoubleBE(8) });
+    callback?.();
+  } });
+  const capture = (index: number) => sender.send({ frame: Buffer.alloc(12, index), index, captureUs: 1_000_000 + index * 16_667 });
+  return { sender, packets, capture, indices: () => packets.map(packet => packet.index) };
+}
+
+it('keeps the latest throttled desktop change visible even when the source becomes static', () => {
+  const { sender, packets, capture, indices } = rawSender();
+  sender.setRawFrameRate(15);
+  capture(0);
+  vi.advanceTimersByTime(17); capture(1);
+  vi.advanceTimersByTime(17); capture(2);
+  expect(indices()).toEqual([0]);
+  vi.advanceTimersByTime(34);
+  expect(packets).toEqual([{ index: 0, captureUs: 1_000_000 }, { index: 2, captureUs: 1_033_334 }]);
+  expect(sender.stats()).toMatchObject({ capturedFrames: 3, sentFrames: 2, droppedFrames: 0, throttledFrames: 1 });
+});
+
+it('restores full raw delivery immediately and sends the newest waiting frame once', () => {
+  const { sender, capture, indices } = rawSender();
+  sender.setRawFrameRate(15);
+  capture(0);
+  vi.advanceTimersByTime(17); capture(1);
+  sender.setRawFrameRate('full');
+  expect(indices()).toEqual([0, 1]);
+  capture(2); capture(3);
+  vi.advanceTimersByTime(100);
+  expect(indices()).toEqual([0, 1, 2, 3]);
+});
+
+it('discards deferred raw pixels across a desktop interruption', () => {
+  const { sender, capture, indices } = rawSender();
+  sender.setRawFrameRate(15);
+  capture(0);
+  vi.advanceTimersByTime(17); capture(1);
+  sender.discardPending();
+  sender.setRawFrameRate('full');
+  capture(2);
+  vi.advanceTimersByTime(100);
+  expect(indices()).toEqual([0, 2]);
+});
+
+it('returns to full raw delivery on the first capture after the preview lease expires', () => {
+  const { sender, capture, indices } = rawSender();
+  sender.setRawFrameRate(15);
+  capture(0);
+  vi.advanceTimersByTime(3_000);
+  capture(1); capture(2);
+  expect(indices()).toEqual([0, 1, 2]);
+});
+
+it('renews the preview lease on a repeated rate request without restarting delivery cadence', () => {
+  const { sender, capture, indices } = rawSender();
+  sender.setRawFrameRate(15);
+  vi.advanceTimersByTime(2_990); capture(0);
+  sender.setRawFrameRate(15);
+  vi.advanceTimersByTime(17); capture(1);
+  expect(indices()).toEqual([0]);
+  vi.advanceTimersByTime(51);
+  expect(indices()).toEqual([0, 1]);
+  vi.advanceTimersByTime(2_932);
+  capture(2); capture(3);
+  expect(indices()).toEqual([0, 1, 2, 3]);
+});
+
+it('scopes a preview lease to the current raw frame sender', () => {
+  const first = rawSender();
+  const other = rawSender();
+  first.sender.setRawFrameRate(15);
+  first.capture(0); other.capture(0);
+  vi.advanceTimersByTime(17);
+  first.capture(1); other.capture(1);
+  expect(first.indices()).toEqual([0]);
+  expect(other.indices()).toEqual([0, 1]);
+  first.sender.discardPending();
 });

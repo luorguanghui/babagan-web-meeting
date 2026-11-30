@@ -478,6 +478,52 @@ describe('p2p viewer controller', () => {
     controller.close();
   });
 
+  it('probes a compatible healthy TURN session once and answers the ICE restart on its current peer', async () => {
+    const { controller, signaling, runHealthCheck } = makeHarness();
+    const sendIceRestart = vi.fn(() => true);
+    Object.assign(signaling, { sendIceRestart });
+    const offer = 'v=0\r\na=x-babagan-ice-restart:1\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\n';
+    await controller.acceptOffer('sharer-1', offer, 'gen1');
+    const pc = FakeRTCPeerConnection.instances[0];
+    Object.assign(pc, { iceGatheringState: 'complete' });
+    pc.statsCandidateType = 'relay';
+    const track = new FakeTrack('video');
+    track.muted = false;
+    const stream = makeStream();
+    pc.ontrack?.({ track, streams: [stream] } as unknown as RTCTrackEvent);
+    await runHealthCheck();
+
+    await vi.advanceTimersByTimeAsync(P2P_ICE_NEGOTIATION_MAX_MS);
+    expect(sendIceRestart).not.toHaveBeenCalled();
+    pc.onicecandidate?.({ candidate: null } as RTCPeerConnectionIceEvent);
+    vi.mocked(signaling.sendIce).mockClear();
+    await vi.advanceTimersByTimeAsync(P2P_ICE_NEGOTIATION_MAX_MS);
+    expect(sendIceRestart).toHaveBeenCalledExactlyOnceWith('sharer-1', 'gen1');
+    expect(signaling.sendRetry).not.toHaveBeenCalled();
+    pc.createAnswer.mockResolvedValue({ type: 'answer', sdp: 'v=0\r\na=ice-ufrag:fresh\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\n' });
+    await controller.acceptOffer('sharer-1', offer.replace('restart:1', 'restart:probe'), 'gen1-restart');
+    const trickle = (usernameFragment: string) => {
+      const init = { candidate: 'candidate:local', sdpMid: '0', usernameFragment };
+      pc.onicecandidate?.({ candidate: { ...init, toJSON: () => init } } as unknown as RTCPeerConnectionIceEvent);
+    };
+    trickle('stale');
+    trickle('fresh');
+    expect(signaling.sendIce).toHaveBeenCalledExactlyOnceWith('sharer-1', expect.stringContaining('fresh'), 'gen1-restart');
+    await controller.handleIce('sharer-1', 'candidate:stale', 'gen1');
+    await controller.handleIce('sharer-1', JSON.stringify({ candidate: 'candidate:direct', sdpMid: '0' }), 'gen1-restart');
+    expect(FakeRTCPeerConnection.instances).toEqual([pc]);
+    expect(pc.closed).toBe(false);
+    expect(controller.getStream()).toBe(stream);
+    expect(pc.addIceCandidate).toHaveBeenCalledExactlyOnceWith({ candidate: 'candidate:direct', sdpMid: '0' });
+    expect(signaling.sendAnswer).toHaveBeenLastCalledWith('sharer-1', expect.any(String), 'gen1-restart');
+
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(sendIceRestart).toHaveBeenCalledTimes(1);
+    controller.requestRetry();
+    expect(signaling.sendRetry).toHaveBeenCalledExactlyOnceWith('sharer-1');
+    controller.close();
+  });
+
   it('lets a late direct candidate replace early TURN without restarting the ICE generation', async () => {
     const { controller, signaling, runHealthCheck } = makeHarness();
     await controller.acceptOffer('sharer-1', 'offer');

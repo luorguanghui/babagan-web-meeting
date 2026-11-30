@@ -5,8 +5,10 @@ export const NATIVE_CAPTURE_PROTOCOL = 'babagan-native-v1';
 export const NATIVE_CAPTURE_PACKET_MAGIC = 0x424e4331;
 export const NATIVE_CAPTURE_HEADER_BYTES = 16;
 export const NATIVE_CAPTURE_MAX_PIXELS = 8_294_400;
+export const NATIVE_CAPTURE_RAW_PREVIEW_LEASE_MS = 3_000;
 export const NATIVE_VIDEO_CODECS = ['av1', 'h265', 'h264'] as const;
 export type NativeVideoCodec = typeof NATIVE_VIDEO_CODECS[number];
+export type NativeCaptureRawFrameRate = 15 | 'full';
 export type NativeCaptureSourcePolicy = 'single-active-monitor';
 export interface NativeCaptureSourceProof {
   kind: 'sole-active-monitor'; activeDisplayCount: 1; outputIndex: 0;
@@ -17,6 +19,8 @@ export interface NativeCaptureFormat {
   source?: NativeCaptureSourceProof;
   /** Present only when the helper serves per-capture HTTP diagnostics. */
   statsId?: string;
+  /** Allows an authenticated PUT to /capture-raw-rate/{statsId}?fps=15 or ?fps=full. The preview limit requires renewal. */
+  rawFrameRateControl?: true;
   /** Older clients use /nvenc/{statsId}?bitrate={bps} for H.264 Annex B units. */
   nativeEncoder?: 'h264_nvenc';
   /** Independently verified encoders selectable with an additional &codec= query. */
@@ -29,6 +33,8 @@ export interface NativeCaptureCounters {
   captureCadence?: ScreenShareFrameCadence;
   /** Actual pixel changes, distinct from periodically sampled unchanged desktop frames. */
   contentChangedFrames?: number;
+  /** Preview frames coalesced by the raw delivery limit, separate from transport drops. */
+  throttledFrames?: number;
 }
 export type NativeCaptureMessage = NativeCaptureFormat | NativeCaptureCounters
   | { type: 'error'; code: string; message: string } | { type: 'stopped' };

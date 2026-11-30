@@ -102,7 +102,7 @@ describe('P2pSignalingSession', () => {
     const harness = createHarness();
     const { session, socket } = createSession(harness, 'bob', 'Bob');
     session.handleMessage(JSON.stringify({ type: 'screen-transport', transport: 'sfu' }));
-    expect(socket.messages()).toEqual([{ type: 'welcome', screenSfu: null, peers: [] }]);
+    expect(socket.messages()).toEqual([{ type: 'welcome', iceRestart: true, screenSfu: null, peers: [] }]);
     expect(socket.closed).toBe(false);
   });
 
@@ -159,6 +159,7 @@ describe('P2pSignalingSession', () => {
 
     expect(adaSocket.messages()).toContainEqual({
       type: 'welcome',
+      iceRestart: true,
       screenSfu: null,
       peers: [{ identity: 'bob', nickname: 'Bob' }]
     });
@@ -172,7 +173,7 @@ describe('P2pSignalingSession', () => {
     const harness = createHarness();
     const { socket } = createSession(harness, 'ada', 'Ada');
 
-    expect(socket.messages()).toContainEqual({ type: 'welcome', screenSfu: null, peers: [] });
+    expect(socket.messages()).toContainEqual({ type: 'welcome', iceRestart: true, screenSfu: null, peers: [] });
     expect(socket.messages().filter((message) => message.type === 'peer-joined')).toEqual([]);
   });
 
@@ -304,6 +305,11 @@ describe('P2pSignalingSession', () => {
 
     bobSession.handleMessage(JSON.stringify({ type: 'retry', to: 'ada' }));
     expect(adaSocket.messages()).toContainEqual({ type: 'retry', to: 'ada', from: 'bob' });
+
+    bobSession.handleMessage(JSON.stringify({ type: 'retry', to: 'ada', iceRestartGeneration: 'generation-1' }));
+    expect(adaSocket.messages()).toContainEqual({
+      type: 'retry', to: 'ada', from: 'bob', iceRestartGeneration: 'generation-1'
+    });
 
     adaSession.handleMessage(JSON.stringify({ type: 'retry', to: 'bob' }));
     expect(adaSocket.messages().at(-1)).toEqual(errorMessage('P2P_FORBIDDEN'));

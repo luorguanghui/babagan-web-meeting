@@ -10,6 +10,7 @@ import { ProjectPeerReceiver } from './software-media/peer-receiver.js';
 import type { ProjectStats } from './software-media/encoder.js';
 
 import { inspectP2pMediaHealth, type P2pMediaHealth } from './p2p-media-health.js';
+import { belongsToIceGather, hasIceRestartSdp, iceRestartGeneration, iceUsernameFragments } from './p2p-ice.js';
 import { viewerLinkKey, type ScreenQualitySource } from './screen-share-quality.js';
 import { iceElapsedMs, incrementIceCounter, type ScreenIceAttemptReason,
   type ScreenIcePolicyReason, type ScreenIceRetryReason } from './screen-ice-diagnostics.js';
@@ -34,6 +35,7 @@ export interface P2pViewerSignaling {
   sendIce(to: string, candidate: string | null, generation?: string): void;
   sendMediaReady(to: string, generation?: string): void;
   sendRetry(to: string): void;
+  sendIceRestart?(to: string, generation: string): boolean;
   resumeConnection?(): void;
   sendBye(to: string, reason?: string): void;
 }
@@ -72,6 +74,11 @@ interface ViewerPcSession {
   recoveryReason?: ScreenIceRetryReason;
   turnProvider: P2pTurnProvider;
   generation?: string;
+  supportsIceRestart?: boolean;
+  iceRestartRequested?: boolean;
+  iceRestartApplying?: boolean;
+  localIceEnded?: boolean;
+  restartLocalIceFragments?: Set<string>;
   pcClosed: boolean;
   detachRemoteControl?: () => void;
   queuedCandidates: Array<RTCIceCandidateInit | undefined>;
@@ -180,6 +187,14 @@ export class P2pViewerController {
     if (this.sharerIdentity === undefined) this.sharerIdentity = from;
     if (from !== this.sharerIdentity) return;
     if (this.explicitSfu) return;
+    if (hasIceRestartSdp(sdp, 'probe')) {
+      const session = this.session;
+      if (session?.iceRestartRequested && this.state === 'turn' && this.iceTransportPolicy === 'all' && session.iceTransportPolicy === 'all'
+        && session.generation !== undefined && generation === iceRestartGeneration(session.generation)) {
+        await this.applyIceRestartOffer(session, sdp, generation);
+      }
+      return;
+    }
     this.clearAutoRetry();
     const attemptReason = this.session === undefined ? 'initial' : 'remote-offer';
     const recoveryReason = this.session?.recoveringPeer ? this.session.recoveryReason : undefined;
@@ -188,6 +203,7 @@ export class P2pViewerController {
     this.teardownSession();
     this.stream = previousStream;
     const session = this.createSession(attemptReason, generation);
+    session.supportsIceRestart = hasIceRestartSdp(sdp, '1');
     session.recoveringPeer = recoveringPeer;
     session.recoveryReason = recoveryReason;
     if (this.earlyIce?.from === from
@@ -227,6 +243,39 @@ export class P2pViewerController {
     }
   }
 
+  private async applyIceRestartOffer(session: ViewerPcSession, sdp: string, generation: string): Promise<void> {
+    if (!this.ownsSession(session) || session.iceRestartApplying) return;
+    const { pc } = session;
+    const previousGeneration = session.generation;
+    session.generation = generation;
+    session.localIceEnded = false;
+    session.iceRestartApplying = true;
+    try {
+      await pc.setRemoteDescription({ type: 'offer', sdp });
+      if (!this.ownsSession(session)) return;
+      const answer = await pc.createAnswer();
+      if (!this.ownsSession(session)) return;
+      if (answer.sdp === undefined) throw new Error('ICE restart answer has no SDP');
+      const answerSdp = configureOpusSdp(answer.sdp);
+      session.restartLocalIceFragments = iceUsernameFragments(answerSdp);
+      await pc.setLocalDescription({ type: 'answer', sdp: answerSdp });
+      if (!this.ownsSession(session) || this.sharerIdentity === undefined) return;
+      this.signaling.sendAnswer(this.sharerIdentity, answerSdp, generation);
+      session.iceRestartApplying = false;
+      await this.flushCandidates(session);
+    } catch {
+      if (!this.ownsSession(session)) return;
+      session.generation = previousGeneration;
+      session.restartLocalIceFragments = undefined;
+      session.queuedCandidates.length = 0;
+      if (pc.signalingState === 'have-remote-offer') {
+        await pc.setRemoteDescription({ type: 'rollback' }).catch(() => undefined);
+      }
+    } finally {
+      session.iceRestartApplying = false;
+    }
+  }
+
   async handleIce(from: string, candidate: string | null, generation?: string): Promise<void> {
     if (this.closed) return;
     if (this.sharerIdentity === undefined) {
@@ -242,8 +291,9 @@ export class P2pViewerController {
     if (from !== this.sharerIdentity) return;
     const session = this.session;
     if (session === undefined || session.pcClosed) return;
-    if (generation !== undefined && session.generation !== undefined && generation !== session.generation) return;
-    if (session.pc.remoteDescription === null) {
+    if ((session.iceRestartRequested || (generation !== undefined && session.generation !== undefined))
+      && generation !== session.generation) return;
+    if (session.iceRestartApplying || session.pc.remoteDescription === null) {
       session.queuedCandidates.push(candidate === null ? undefined : deserializeIceCandidate(candidate));
       return;
     }
@@ -366,6 +416,14 @@ export class P2pViewerController {
     if (this.closed || this.sharerIdentity === undefined) return;
     this.lastIceRetry = { reason, at: this.now() };
     if (this.iceTransportPolicy === 'all' && !this.explicitSfu) this.signaling.resumeConnection?.();
+    const session = this.session;
+    if (reason === 'direct-probe' && this.state === 'turn' && session?.supportsIceRestart && session.generation) {
+      if (session.iceRestartRequested || !session.localIceEnded || session.pc.iceGatheringState !== 'complete') return;
+      if (this.signaling.sendIceRestart?.(this.sharerIdentity, session.generation)) {
+        session.iceRestartRequested = true;
+        return;
+      }
+    }
     this.signaling.sendRetry(this.sharerIdentity);
   }
 
@@ -641,6 +699,8 @@ export class P2pViewerController {
 
   private handleLocalCandidate(session: ViewerPcSession, event: RTCPeerConnectionIceEvent): void {
     if (!this.ownsSession(session) || this.sharerIdentity === undefined) return;
+    if (session.iceRestartRequested && !belongsToIceGather(session.pc, event, session.restartLocalIceFragments)) return;
+    if (!event.candidate) session.localIceEnded = true;
     if (event.candidate) {
       const candidate = serializeIceCandidate(event.candidate);
       if (session.generation === undefined) this.signaling.sendIce(this.sharerIdentity, candidate);
@@ -654,9 +714,7 @@ export class P2pViewerController {
   private async flushCandidates(session: ViewerPcSession): Promise<void> {
     const queued = session.queuedCandidates;
     session.queuedCandidates = [];
-    for (const init of queued) {
-      await this.applyCandidate(session, init);
-    }
+    await Promise.all(queued.map(init => this.applyCandidate(session, init)));
   }
 
   private async applyCandidate(session: ViewerPcSession, init: RTCIceCandidateInit | undefined): Promise<void> {
@@ -831,7 +889,8 @@ export class P2pViewerController {
   private armAutoRetry(): void {
     if (this.closed || this.explicitSfu || this.iceTransportPolicy !== 'all'
       || this.sharerIdentity === undefined || this.autoRetryTimer !== undefined
-      || (this.state !== 'livekit' && this.state !== 'turn')) return;
+      || (this.state !== 'livekit' && this.state !== 'turn')
+      || (this.session && (this.session.iceRestartRequested || this.isRemoteControlEngaged?.(this.session.pc)))) return;
     const backoffDelay = P2P_AUTO_RETRY_DELAYS_MS[Math.min(this.autoRetryAttempt, P2P_AUTO_RETRY_DELAYS_MS.length - 1)];
     // Early relay media can arrive while STUN/direct candidate checks are
     // still converging. Rebuilding after two seconds destroys those checks
@@ -839,6 +898,7 @@ export class P2pViewerController {
     const delay = this.state === 'turn' ? Math.max(P2P_ICE_NEGOTIATION_MAX_MS, backoffDelay) : backoffDelay;
     this.autoRetryTimer = setTimeout(() => {
       this.autoRetryTimer = undefined;
+      if (this.session && this.isRemoteControlEngaged?.(this.session.pc)) return;
       this.autoRetryAttempt = Math.min(this.autoRetryAttempt + 1, P2P_AUTO_RETRY_DELAYS_MS.length - 1);
       this.lastRecoveryRequestAt = this.now();
       this.requestRetry('direct-probe');

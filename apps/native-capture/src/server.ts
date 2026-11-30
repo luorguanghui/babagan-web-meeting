@@ -88,13 +88,14 @@ export async function createNativeCaptureServer(options: NativeCaptureServerOpti
     };
     const statsId = /^\/capture-stats\/([a-f0-9]{32})$/.exec(request.url ?? '')?.[1];
     const nvenc = /^\/nvenc\/([a-f0-9]{32})\?bitrate=([0-9]{1,8})(?:&codec=(av1|h265|h264))?$/.exec(request.url ?? '');
-    const captureId = statsId ?? nvenc?.[1];
+    const rawRate = /^\/capture-raw-rate\/([a-f0-9]{32})\?fps=(15|full)$/.exec(request.url ?? '');
+    const captureId = statsId ?? nvenc?.[1] ?? rawRate?.[1];
     if (closing || (request.url !== '/frames-http' && !captureId) || request.headers.origin !== origin) {
       rejectRequest(403, 'unauthorized', 'Native capture request is not authorized.'); return;
     }
     response.setHeader('Access-Control-Allow-Origin', origin);
     response.setHeader('Vary', 'Origin');
-    const method = captureId ? 'GET' : 'POST';
+    const method = rawRate ? 'PUT' : captureId ? 'GET' : 'POST';
     const allowedHeaders = captureId ? 'authorization' : 'authorization,content-type';
     if (request.method === 'OPTIONS') {
       const headers = (request.headers['access-control-request-headers'] ?? '').toLowerCase().split(',').map((header) => header.trim()).sort();
@@ -115,6 +116,14 @@ export async function createNativeCaptureServer(options: NativeCaptureServerOpti
       const stats = owner?.httpStats;
       if (stats?.id !== captureId || stats.response.destroyed || stats.response.writableEnded) {
         writeHttpError(response, 404, 'capture_inactive', 'Native capture is no longer available.'); return;
+      }
+      if (rawRate) {
+        if (request.headers['transfer-encoding'] || Number(request.headers['content-length'] ?? 0) !== 0) {
+          rejectRequest(400, 'invalid_control', 'Raw frame rate controls do not accept a request body.'); return;
+        }
+        stats.sender.setRawFrameRate(rawRate[2] === '15' ? 15 : 'full');
+        response.writeHead(204, { 'Cache-Control': 'no-store' }); response.end();
+        return;
       }
       if (nvenc) {
         const bitrate = Number(nvenc[2]);
@@ -157,10 +166,10 @@ export async function createNativeCaptureServer(options: NativeCaptureServerOpti
         const session = createCaptureSession({ ffmpeg, frameRate, sourcePolicy, spawnProcess: options.spawnProcess,
           startupTimeoutMs: options.startupTimeoutMs, getActiveDisplayCount: options.getActiveDisplayCount,
           getDesktopAvailability: options.getDesktopAvailability, onDiagnostic: options.onDiagnostic,
-          onInterrupted: () => encoders?.clearLatest(),
+          onInterrupted: () => { sender.discardPending(); encoders?.clearLatest(); },
           onFormat: (format) => {
             if (encoders) encoders.format = format;
-            writeHttpFormat(response, { ...format, statsId: id, ...(encoders ? { nativeCodecs } : {}),
+            writeHttpFormat(response, { ...format, statsId: id, rawFrameRateControl: true, ...(encoders ? { nativeCodecs } : {}),
               ...(nativeCodecs.includes('h264') ? { nativeEncoder: 'h264_nvenc' } : {}) });
           },
           onCaptureFrame: (stage) => sender.observeCaptureFrame(stage),
@@ -171,10 +180,11 @@ export async function createNativeCaptureServer(options: NativeCaptureServerOpti
         owner = { connection: response, session, httpStats: { id, response, sender, encoders },
           desktopAuthorization: grant && { sessionId: grant.sessionId, bearer: grant.bearer } };
         options.onActivity?.(true, sessionId);
-        const stop = () => { session.stop(); void encoders?.stop(); };
+        const stop = () => { sender.discardPending(); session.stop(); void encoders?.stop(); };
         response.once('close', stop);
         response.once('error', stop);
         void session.done.then(async () => {
+          sender.discardPending();
           if (!response.destroyed && !response.writableEnded) response.end();
           if (encoders) await encoders.stop();
           if (owner?.session === session) { owner = undefined; options.onActivity?.(false, sessionId); }
@@ -206,6 +216,7 @@ export async function createNativeCaptureServer(options: NativeCaptureServerOpti
     if (pendingDesktopGrant?.sessionId === sessionId) clearGrant();
     if (!owner || owner.desktopAuthorization?.sessionId !== sessionId) return;
     owner.desktopAuthorization = undefined;
+    owner.httpStats?.sender.discardPending();
     void owner.httpStats?.encoders?.stop();
     owner.session.stop();
     owner.httpStats?.response.destroy();
