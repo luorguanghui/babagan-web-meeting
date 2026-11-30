@@ -21,6 +21,7 @@ const chart = process.env.BABAGAN_TEST_PAN_SOURCE ? resolve(process.env.BABAGAN_
 const quality = process.argv.includes('--quality');
 const audio = process.argv.includes('--audio'), videoPauses = process.argv.includes('--video-pauses');
 const profiles = { direct: null, turn: null,
+  hostpulse: { coldMs: 0, coldMbps: 30, steadyMbps: 30, pulseAtMs: 5000, pulseMs: 1250, pulseMbps: 6, rttMs: 6, queueMs: 60, icePriority: true },
   hostcold: { coldMs: 4200, coldMbps: 3.6, steadyMbps: 30, rttMs: 6, queueMs: 35, icePriority: true },
   hoststall: { coldMs: 2500, coldMbps: 30, steadyMbps: 0.35, rttMs: 6, queueMs: 35, icePriority: true },
   cold: { coldMs: 4200, coldMbps: 3.6, steadyMbps: 30, rttMs: 12, queueMs: 35 },

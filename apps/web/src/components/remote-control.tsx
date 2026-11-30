@@ -132,9 +132,8 @@ export function useRemoteControlInput({ videoRef, viewer, touchMode, fullscreen,
   const lastTap = useRef<{ x: number; y: number; at: number; point: RemotePosition }>(undefined);
   const keys = useRef(new Set<string>());
   const frame = useRef<number>(undefined);
-  const pendingMove = useRef<RemotePosition>(undefined);
+  const pendingMove = useRef<{ point: RemotePosition; updateCursor: boolean }>(undefined);
   const lastMoveAt = useRef(-Infinity);
-  const sendInput = useCallback((input: RemoteInput) => viewer?.sendInput(input) ?? false, [viewer]);
 
   const playableVideo = useCallback(() => {
     const video = videoRef.current;
@@ -164,10 +163,16 @@ export function useRemoteControlInput({ videoRef, viewer, touchMode, fullscreen,
   }, []);
 
   const cursorPosition = () => remotePositionFromFraction(cursor.current.x, cursor.current.y);
-  const placeCursor = (point: RemotePosition) => {
+  const placeCursor = useCallback((point: RemotePosition) => {
     cursor.current = { x: point.x / REMOTE_MAX_COORDINATE, y: point.y / REMOTE_MAX_COORDINATE };
-    paintCursor(videoBounds());
-  };
+    if (surface.current?.dataset.pointer !== 'direct') paintCursor(videoBounds());
+  }, [paintCursor, videoBounds]);
+
+  const sendInput = useCallback((input: RemoteInput, updateCursor = false) => {
+    if (!viewer?.sendInput(input)) return false;
+    if (updateCursor && 'x' in input) placeCursor(input);
+    return true;
+  }, [placeCursor, viewer]);
 
   const cancelMove = useCallback(() => {
     if (frame.current !== undefined) cancelAnimationFrame(frame.current);
@@ -198,7 +203,7 @@ export function useRemoteControlInput({ videoRef, viewer, touchMode, fullscreen,
       event.preventDefault();
       const multiplier = event.deltaMode === 1 ? 40 : event.deltaMode === 2 ? 120 : 1;
       const dx = wheelAmount(event.deltaX * multiplier), dy = wheelAmount(event.deltaY * multiplier);
-      if (dx || dy) { cancelMove(); sendInput({ kind: 'wheel', ...point, dx, dy }); }
+      if (dx || dy) { cancelMove(); sendInput({ kind: 'wheel', ...point, dx, dy }, true); }
     };
     const refreshCursor = () => paintCursor(videoBounds());
     const resizeObserver = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(refreshCursor) : undefined;
@@ -233,23 +238,24 @@ export function useRemoteControlInput({ videoRef, viewer, touchMode, fullscreen,
     };
   }, [cancelMove, paintCursor, position, release, sendInput, videoBounds, videoRef, viewer]);
 
-  const sendButton = (press: RemotePointer, point: RemotePosition, down: boolean) => sendInput({ kind: 'button', ...point, button: press.button, down });
-  const moveTo = (point: RemotePosition) => {
+  const sendButton = (press: RemotePointer, point: RemotePosition, down: boolean) =>
+    sendInput({ kind: 'button', ...point, button: press.button, down }, press.kind === 'pointer');
+  const moveTo = (point: RemotePosition, updateCursor = false) => {
     const now = performance.now();
     if (now - lastMoveAt.current >= 15) {
       cancelMove();
       lastMoveAt.current = now;
-      sendInput({ kind: 'move', ...point });
+      sendInput({ kind: 'move', ...point }, updateCursor);
       return;
     }
-    pendingMove.current = point;
+    pendingMove.current = { point, updateCursor };
     if (frame.current !== undefined) return;
     const send = (now: number) => {
       if (now - lastMoveAt.current < 15) { frame.current = requestAnimationFrame(send); return; }
       frame.current = undefined;
       const latest = pendingMove.current;
       pendingMove.current = undefined;
-      if (latest) { lastMoveAt.current = now; sendInput({ kind: 'move', ...latest }); }
+      if (latest) { lastMoveAt.current = now; sendInput({ kind: 'move', ...latest.point }, latest.updateCursor); }
     };
     frame.current = requestAnimationFrame(send);
   };
@@ -289,7 +295,13 @@ export function useRemoteControlInput({ videoRef, viewer, touchMode, fullscreen,
     if (!origin || event.button < 0 || event.button > 2) return;
     event.preventDefault();
     event.currentTarget.focus({ preventScroll: true });
-    if (surface.current) surface.current.dataset.pointer = touch ? 'touch' : 'direct';
+    if (surface.current) {
+      const pointerType = touch ? 'touch' : 'direct';
+      if (surface.current.dataset.pointer !== pointerType) {
+        surface.current.dataset.pointer = pointerType;
+        if (touch) paintCursor(videoBounds());
+      }
+    }
     cancelMove();
     const mode = touch ? touchMode : 'pointer';
     const base: PointerPress = {
@@ -337,7 +349,7 @@ export function useRemoteControlInput({ videoRef, viewer, touchMode, fullscreen,
       if (Math.hypot(event.clientX - press.x, event.clientY - press.y) < TOUCH_SLOP) return;
       press.pressed = sendButton(press, press.origin, true);
     }
-    moveTo(point);
+    moveTo(point, true);
   };
 
   const pointerUp = (event: PointerEvent<HTMLDivElement>) => {
@@ -351,7 +363,7 @@ export function useRemoteControlInput({ videoRef, viewer, touchMode, fullscreen,
       cancelMove();
       if (latest) {
         lastMoveAt.current = performance.now();
-        sendInput({ kind: 'move', ...latest });
+        sendInput({ kind: 'move', ...latest.point }, latest.updateCursor);
       }
       const point = cursorPosition();
       if (press.pressed) sendButton(press, point, false);

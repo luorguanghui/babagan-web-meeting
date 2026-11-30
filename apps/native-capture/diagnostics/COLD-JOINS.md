@@ -54,6 +54,7 @@ For a release comparison run `--routes=cold,direct,turn,hostcold,lowrtt,weak --r
 | `weak` | 3.6 Mbps throughout a 12-second observation, with the same delay and queue |
 | `lowrtt` | Same capacity schedule as `cold`; short ICE checks have priority over the shaped media queue. Actual ICE RTT is in each peer's stats |
 | `hostcold` | Same capacity schedule without TURN. ICE advertises a host-side UDP proxy bound to the test machine; the harness verifies both remote candidate ports against the proxy. The local candidate can be peer-reflexive because the proxy rewrites ports. |
+| `hostpulse` | The same direct UDP proxy starts at 30 Mbps. Five seconds after the first media packets it drops to 6 Mbps for 1.25 seconds, then returns to 30 Mbps. ICE checks retain priority. |
 | `hoststall` | The same direct UDP proxy starts at 30 Mbps for 2.5 seconds and then drops to 0.35 Mbps for the rest of the trial. ICE checks retain priority. |
 | `wan` | Shared 4 Mbps for 4.2 seconds, then 14 Mbps, with added base RTT 80 ms and maximum queue 45 ms |
 

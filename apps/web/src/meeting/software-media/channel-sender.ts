@@ -11,6 +11,8 @@ interface PendingRepair {
 }
 const wireOverhead = 1.12;
 const nativeTimerCreditMs = 20;
+const maxPacedMessageBytes = 12 * 1024;
+const maxSctpQueueBytes = 256 * 1024;
 const maxNativeRecoveryFrames = Math.ceil(NATIVE_KEYFRAME_DEADLINE_MS * 60 / 1000);
 // Project Opus emits one 320-byte packet every 20 ms (128 kbps CBR).
 const opusPacketBytes = 320;
@@ -20,6 +22,9 @@ export function minimumMediaWireBps(bytes: number, deadlineMs = MEDIA_DEADLINE_M
 }
 export function fitsMediaDeadline(bytes: number, wireBps: number, deadlineMs = MEDIA_DEADLINE_MS): boolean {
   return minimumMediaWireBps(bytes, deadlineMs) <= wireBps;
+}
+export function nativeQueueHighWater(wireBps: number): number {
+  return Math.min(maxSctpQueueBytes - maxPacedMessageBytes, Math.max(2 * maxPacedMessageBytes, wireBps * 0.1 / 8));
 }
 function fragmentBatch(fragments: ArrayBuffer[]): FragmentBatch {
   return {
@@ -62,7 +67,8 @@ export class ChannelSender {
       (this.active?.batch.remainingBytes ?? 0) + (this.pendingRepair?.batch.remainingBytes ?? 0));
     const framed = framedMediaBytes(bytes, this.maxMessageSize(), this.keyframeRecovery);
     const now = this.clock.now();
-    const pacingDebt = Math.max(0, this.pacedAfterAudio(now) - now);
+    const pacingDebt = Math.max(0, this.pacedAfterAudio(now) - now,
+      this.keyframeRecovery ? this.sendTime(this.channel.bufferedAmount) : 0);
     const windowMs = this.keyframeRecovery ? NATIVE_KEYFRAME_DEADLINE_MS : MEDIA_DEADLINE_MS;
     // Replacing a live encoder needs room for the new keyframe and its first dependent frame.
     return pacingDebt + this.plannedVideoSendTime(queuedBytes + framed) + frameIntervalMs <= windowMs;
@@ -175,7 +181,7 @@ export class ChannelSender {
     return queued ? Math.max(now, this.nextSendAt) + this.sendTime(queued) : this.nextSendAt;
   }
   private pacingCredit(): number {
-    const oneMessageMs = this.sendTime(Math.min(12 * 1024, this.maxMessageSize() || 12 * 1024));
+    const oneMessageMs = this.sendTime(Math.min(maxPacedMessageBytes, this.maxMessageSize() || maxPacedMessageBytes));
     return this.keyframeRecovery ? Math.max(nativeTimerCreditMs, oneMessageMs) : oneMessageMs;
   }
   private schedule(batch: FragmentBatch, availableAt: number, pacedUntil = this.nextSendAt) {
@@ -283,15 +289,19 @@ export class ChannelSender {
   private sendAudioFragment(now: number): boolean {
     const { batch } = this.audioQueue[0];
     const fragment = batch.fragments[batch.nextIndex];
-    if (!this.canSendFragment(fragment, now)) return false;
+    if (!this.canSendFragment(fragment, now, true)) return false;
     try {
       this.submitFragment(batch, fragment);
       if (!batch.remainingBytes) this.completeAudio(true);
     } catch { this.completeAudio(false); }
     return true;
   }
-  private canSendFragment(fragment: ArrayBuffer, now: number): boolean {
-    return now >= this.nextSendAt && this.channel.bufferedAmount + fragment.byteLength <= 256 * 1024;
+  private canSendFragment(fragment: ArrayBuffer, now: number, priorityAudio = false): boolean {
+    // SCTP bytes cannot be retracted. Keep the native video backlog near its
+    // rate-based high-water mark and leave room to submit Opus while it drains.
+    const limit = this.keyframeRecovery && !priorityAudio
+      ? nativeQueueHighWater(this.wireBps) + maxPacedMessageBytes : maxSctpQueueBytes;
+    return now >= this.nextSendAt && this.channel.bufferedAmount + fragment.byteLength <= limit;
   }
   private waitForPace(now: number, deadline: number): Promise<void> {
     return this.clock.sleep(Math.min(5, deadline - now, Math.max(1, this.nextSendAt - now)));

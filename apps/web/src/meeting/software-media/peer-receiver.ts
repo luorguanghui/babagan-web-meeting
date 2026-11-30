@@ -96,7 +96,7 @@ export class ProjectPeerReceiver {
           if (frame?.kind === 'video') {
             if (this.stats.implementation) this.cadence.received.note(now);
             this.video(frame);
-          } else if (frame?.kind === 'audio') this.audio?.packet(frame.data, frame.timestampUs);
+          } else if (frame?.kind === 'audio') this.audio?.packet(frame.data, frame.timestampUs, frame.id);
         } catch { this.requestKey(); }
       };
       this.acknowledgeConfig();

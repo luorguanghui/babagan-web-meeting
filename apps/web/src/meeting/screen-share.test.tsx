@@ -2300,6 +2300,42 @@ describe('P2P-first screen sharing in the room', () => {
 
 
 
+  it('keeps a newer viewer session when a credential retry replays older signaling', async () => {
+    vi.useFakeTimers();
+    const nowSeconds = Math.floor(Date.now() / 1_000);
+    const ice = (expiresAt: number) => Response.json({
+      iceServers: [{ urls: ['stun:stun.example.test:3478'] }],
+      turnProvider: 'coturn', turnCredentialsExpiresAt: expiresAt
+    });
+    const fetchIce = vi.fn()
+      .mockResolvedValueOnce(ice(nowSeconds + 60))
+      .mockResolvedValueOnce(new Response('{}', { status: 503 }))
+      .mockImplementation(async () => ice(nowSeconds + 600));
+    vi.stubGlobal('fetch', (input: RequestInfo | URL) => String(input).includes('/ice-servers') ? fetchIce() : Promise.resolve(Response.json({ available: false, publication: null })));
+    vi.stubGlobal('RTCPeerConnection', PageFakePc);
+    const signaling = fakeSignalingClient();
+    const rendered = renderP2pRoom({ createSignalingClient: signaling.factory, shareControllerFactory: fakeShareControllerFactory });
+    try {
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+      await act(async () => signaling.offer('sharer-1', 'old-offer', 'old', 'coturn'));
+      const early = { candidate: 'candidate:1 1 udp 1694498815 203.0.113.2 5001 typ srflx raddr 192.0.2.1 rport 5000', sdpMid: '0' };
+      await act(async () => {
+        signaling.ice('sharer-1', JSON.stringify({ candidate: 'candidate:stale', sdpMid: '0' }), 'old');
+        signaling.ice('sharer-1', JSON.stringify({ candidate: 'candidate:ambiguous', sdpMid: '0' }));
+        signaling.ice('sharer-1', JSON.stringify(early), 'new');
+      });
+      expect(signaling.client.sendAnswer).not.toHaveBeenCalled();
+
+      await act(async () => signaling.offer('sharer-1', 'new-offer', 'new', 'coturn'));
+      expect(signaling.client.sendAnswer).toHaveBeenCalledExactlyOnceWith('sharer-1', 'answer-sdp', 'new');
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(2_000); });
+      expect(signaling.client.sendAnswer).toHaveBeenCalledExactlyOnceWith('sharer-1', 'answer-sdp', 'new');
+      expect(PageFakePc.instances[0]?.closed).toBe(false);
+      expect(PageFakePc.instances[0]?.addedIceCandidates).toEqual([early]);
+    } finally { rendered.unmount(); vi.useRealTimers(); }
+  });
+
   it('stops expired-session ICE refresh retries but preserves transient recovery', async () => {
     vi.useFakeTimers();
     const configuration = { iceServers: [{ urls: ['stun:stun.example.test:3478'] }],
@@ -3084,7 +3120,7 @@ function fakeSignalingClient() {
     peerLeft: (identity: string) => wiring.events?.onPeerLeft({ identity }),
     offer: (from: string, sdp: string, generation?: string, turnProvider?: 'coturn') =>
       wiring.events?.onOffer(from, sdp, generation, turnProvider),
-    ice: (from: string, candidate: string | null) => wiring.events?.onIce(from, candidate),
+    ice: (from: string, candidate: string | null, generation?: string) => wiring.events?.onIce(from, candidate, generation),
     transport: (from: string, transport: 'peer' | 'sfu') => wiring.events?.onScreenTransport?.(from, transport),
     bye: (from: string, reason?: string) => wiring.events?.onBye(from, reason),
     shareGone: () => wiring.events?.onShareGone()

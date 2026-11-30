@@ -201,7 +201,7 @@ interface ViewerSession {
   codecSelection?: NativeAutoCodecSelection;
   options: P2pShareOptions;
   state: ViewerSessionState;
-  queuedCandidates: Array<RTCIceCandidateInit | undefined>;
+  queuedCandidates?: Array<RTCIceCandidateInit | undefined>;
   queuedLocalCandidates: Array<string | null>;
   pendingOffer: boolean;
   offerSent: boolean;
@@ -318,7 +318,7 @@ class P2pShareControllerImpl implements P2pShareController {
     if (!session || (session.state !== 'negotiating' && session.state !== 'p2p' && session.state !== 'turn')) return;
     if (generation !== undefined && generation !== session.generation) return;
     const init = candidate === null ? undefined : deserializeIceCandidate(candidate);
-    if (session.pc.remoteDescription === null) {
+    if (session.queuedCandidates !== undefined) {
       session.queuedCandidates.push(init);
     } else {
       await this.applyCandidate(session, init);
@@ -819,10 +819,11 @@ class P2pShareControllerImpl implements P2pShareController {
 
   private async flushCandidates(session: ViewerSession): Promise<void> {
     const queued = session.queuedCandidates;
-    session.queuedCandidates = [];
-    for (const init of queued) {
-      await this.applyCandidate(session, init);
-    }
+    session.queuedCandidates = undefined;
+    if (!queued || session.pcClosed) return;
+    // Submit the entire backlog to WebRTC's operations chain in arrival order.
+    // Yielding after one add lets a new candidate or end marker overtake it.
+    await Promise.all(queued.map((init) => this.applyCandidate(session, init)));
   }
 
   private async updateTransportState(session: ViewerSession): Promise<void> {

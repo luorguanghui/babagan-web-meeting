@@ -21,7 +21,9 @@ export function localHostShaper(profile) {
     const now = globalThis.performance.now(), stun = packet.length >= 20 && (packet[0] & 0xc0) === 0 && packet.readUInt32BE(4) === 0x2112a442;
     if (stats.start === null && !stun && packet.length > 600)
       stats.start = Date.now();
-    const mbps = stats.start === null || Date.now() - stats.start < profile.coldMs ? profile.coldMbps : profile.steadyMbps;
+    const elapsed = stats.start === null ? 0 : Date.now() - stats.start;
+    const inPulse = profile.pulseAtMs !== undefined && elapsed >= profile.pulseAtMs && elapsed < profile.pulseAtMs + profile.pulseMs;
+    const mbps = inPulse ? profile.pulseMbps : elapsed < profile.coldMs ? profile.coldMbps : profile.steadyMbps;
     let wait = 0;
     stats.packets++;
     if (!(profile.icePriority && stun)) {

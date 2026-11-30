@@ -5,18 +5,20 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { ProjectAudioCapture, ProjectAudioPlayback } from './audio.js';
 import { PlaybackClock } from './playback-clock.js';
 
-afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); });
+afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); vi.useRealTimers(); });
 type WorkletMessage = { samples: Float32Array; startFrame: number } | { type: string };
 async function setupPlayback(clock = new PlaybackClock(), deliver?: (message: WorkletMessage) => void) {
   const messages: WorkletMessage[] = [];
   const outputs: AudioDecoderInit['output'][] = [];
+  const decodedPackets: number[] = [];
   const contexts: Array<{ currentTime: number; onstatechange?: () => void }> = [];
   vi.spyOn(performance, 'now').mockReturnValue(100);
   vi.stubGlobal('AudioDecoder', class {
     static isConfigSupported = async () => ({ supported: true });
     state = 'configured'; decodeQueueSize = 0;
     constructor(options: AudioDecoderInit) { outputs.push(options.output); }
-    configure() {} decode() {} close() { this.state = 'closed'; }
+    configure() {} decode(chunk: { options: EncodedAudioChunkInit }) { decodedPackets.push(chunk.options.timestamp); }
+    close() { this.state = 'closed'; }
   });
   vi.stubGlobal('EncodedAudioChunk', class { constructor(readonly options: EncodedAudioChunkInit) {} });
   vi.stubGlobal('AudioContext', class {
@@ -38,7 +40,7 @@ async function setupPlayback(clock = new PlaybackClock(), deliver?: (message: Wo
       copyTo: (destination: Float32Array) => destination.fill(sample), close } as unknown as AudioData);
     return close;
   };
-  return { playback, clock, outputs, emit, context: contexts[0], pcm: () => messages.filter(message => 'samples' in message) };
+  return { playback, clock, outputs, emit, context: contexts[0], decodedPackets, pcm: () => messages.filter(message => 'samples' in message) };
 }
 it('keeps missing Opus packet time as silence when the decoder returns continuous timestamps', async () => {
   const { playback, emit, pcm } = await setupPlayback();
@@ -115,6 +117,102 @@ it('schedules decoded Opus inside the worklet queue after a cold video keyframe 
   expect(aheadMs).toBeGreaterThan(0);
   expect(aheadMs).toBeLessThan(200);
   await playback.close();
+});
+async function startNativeAudio() {
+  vi.useFakeTimers();
+  const clock = new PlaybackClock(); clock.reset(true);
+  const player = await setupPlayback(clock);
+  const packet = (id: number) => player.playback.packet(Uint8Array.of(id), id * 20_000, id);
+  for (const id of [0, 1, 2]) {
+    packet(id);
+    player.emit(id * 20_000);
+  }
+  player.context.currentTime = .125;
+  vi.mocked(performance.now).mockReturnValue(222.333);
+  return { ...player, packet };
+}
+it('decodes a promptly reordered native Opus packet before the newer packet and schedules continuous PCM', async () => {
+  const { playback, packet, decodedPackets, emit, pcm } = await startNativeAudio();
+  packet(4);
+  expect(decodedPackets).toEqual([0, 20_000, 40_000]);
+  await vi.advanceTimersByTimeAsync(1);
+  packet(3);
+  expect(decodedPackets).toEqual([0, 20_000, 40_000, 60_000, 80_000]);
+  emit(60_000); emit(80_000);
+  expect(pcm().map(x => x.startFrame - pcm()[0].startFrame)).toEqual([0, 960, 1920, 2880, 3840]);
+  await playback.close();
+});
+it('releases a successor within one short timer when the expected native Opus packet is lost', async () => {
+  const { playback, packet, decodedPackets, emit, pcm } = await startNativeAudio();
+  packet(4);
+  expect(decodedPackets).toEqual([0, 20_000, 40_000]);
+  await vi.advanceTimersByTimeAsync(8);
+  expect(decodedPackets).toEqual([0, 20_000, 40_000, 80_000]);
+  emit(80_000);
+  expect(pcm()[3].startFrame - pcm()[2].startFrame).toBe(1920);
+  packet(3);
+  expect(decodedPackets).toEqual([0, 20_000, 40_000, 80_000]);
+  await playback.close();
+});
+it('drops an Opus packet held for reorder when the media generation is cleared', async () => {
+  const { playback, clock, packet, decodedPackets } = await startNativeAudio();
+  packet(4);
+  clock.reset(true); playback.clear();
+  packet(0);
+  await vi.advanceTimersByTimeAsync(8);
+  expect(decodedPackets).toEqual([0, 20_000, 40_000, 0]);
+  await playback.close();
+});
+it.each([.05, .159])('decodes native Opus immediately during startup or when PCM is almost due at %s seconds', async currentTime => {
+  const { playback, packet, decodedPackets, context } = await startNativeAudio();
+  context.currentTime = currentTime;
+  packet(4);
+  expect(decodedPackets).toEqual([0, 20_000, 40_000, 80_000]);
+  await playback.close();
+});
+it('flushes a held Opus packet as the viewer goes into the background', async () => {
+  const { playback, packet, decodedPackets } = await startNativeAudio();
+  const visibility = vi.spyOn(document, 'visibilityState', 'get');
+  packet(4);
+  expect(decodedPackets).toEqual([0, 20_000, 40_000]);
+  visibility.mockReturnValue('hidden');
+  document.dispatchEvent(new Event('visibilitychange'));
+  packet(6);
+  expect(decodedPackets).toEqual([0, 20_000, 40_000, 80_000, 120_000]);
+  await playback.close();
+});
+it('continues to decode immediately in the legacy software audio timeline', async () => {
+  const { playback, clock, decodedPackets } = await startNativeAudio();
+  clock.reset();
+  playback.packet(Uint8Array.of(4), 80_000, 4);
+  expect(decodedPackets).toEqual([0, 20_000, 40_000, 80_000]);
+  await playback.close();
+});
+it('plays the remainder of the current Opus block when ten more start within the next 200ms', () => {
+  let worklet!: { port: { onmessage(event: { data: WorkletMessage }): void };
+    process(inputs: [], outputs: Float32Array[][]): boolean };
+  const workletGlobals = {
+    currentFrame: 128, sampleRate: 48_000, AudioWorkletProcessor: class { port = {}; },
+    registerProcessor(_: string, Processor: new () => typeof worklet) { worklet = new Processor(); }
+  };
+  runInNewContext(readFileSync(new NodeURL('./audio-playback.worklet.js', import.meta.url), 'utf8'), workletGlobals);
+  for (let index = 0; index <= 10; index++) {
+    const samples = new Float32Array(1920).fill((index + 1) / 16);
+    worklet.port.onmessage({ data: { samples, startFrame: index * 960 } });
+  }
+  const tally = new Uint16Array(11);
+  let silentFrames = 0;
+  for (let frame = 128; frame < 10_560; frame += 128) {
+    workletGlobals.currentFrame = frame;
+    const stereo = [new Float32Array(128), new Float32Array(128)];
+    worklet.process([], [stereo]);
+    for (const sample of stereo[0].subarray(0, Math.min(128, 10_560 - frame))) {
+      if (sample) tally[sample * 16 - 1]++;
+      else silentFrames++;
+    }
+  }
+  expect(silentFrames).toBe(0);
+  expect(Array.from(tally)).toEqual([832, 960, 960, 960, 960, 960, 960, 960, 960, 960, 960]);
 });
 it.each([false, true])('plays steady Opus through delayed video recovery with missing audio %s', async missing => {
   let worklet!: { port: { onmessage(event: { data: WorkletMessage }): void };

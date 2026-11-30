@@ -5,7 +5,9 @@ class Playback extends AudioWorkletProcessor {
     this.port.onmessage = ({ data }) => {
       if (data.type === 'clear') { this.queue = []; return; }
       if (!data.samples || data.startFrame > currentFrame + sampleRate * .2) return;
-      if (this.queue.length >= 10) this.queue.shift();
+      while (this.queue.length && this.queue[0].startFrame + this.queue[0].samples.length / 2 <= currentFrame) this.queue.shift();
+      // Ten 20 ms blocks can start in the next 200 ms while the current block is still playing.
+      if (this.queue.length >= 11) this.queue.shift();
       this.queue.push(data); this.queue.sort((a, b) => a.startFrame - b.startFrame);
     };
   }

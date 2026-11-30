@@ -25,15 +25,18 @@ function setup(fullscreen = false) {
   vi.spyOn(surface, 'getBoundingClientRect').mockReturnValue(new DOMRect(50, 10, 420, 320));
   fireEvent(window, new Event('resize'));
 
-  const touch = (phase: 'down' | 'move' | 'up' | 'cancel', clientX: number, clientY: number,
-    target = screen.queryByRole('application', { name: 'Touchpad' }) ?? surface) => {
+  type PointerPhase = 'down' | 'move' | 'up' | 'cancel';
+  const pointer = (phase: PointerPhase, clientX: number, clientY: number, target: HTMLElement, pointerType: 'touch' | 'mouse') => {
     const event = new MouseEvent(`pointer${phase}`, { bubbles: true, clientX, clientY });
-    fireEvent(target, Object.assign(event, { isPrimary: true, pointerId: 1, pointerType: 'touch' }));
+    fireEvent(target, Object.assign(event, { isPrimary: true, pointerId: 1, pointerType }));
   };
   return {
     bounds,
     surface,
-    touch,
+    touch: (phase: PointerPhase, x: number, y: number, target = screen.queryByRole('application', { name: 'Touchpad' }) ?? surface) =>
+      pointer(phase, x, y, target, 'touch'),
+    mouse: (phase: PointerPhase, x: number, y: number) => pointer(phase, x, y, surface, 'mouse'),
+    rejectNextInput: () => { send.mockReturnValueOnce(false); },
     inputs: () => send.mock.calls.map(([input]) => input),
     setMode: (touchMode: RemoteTouchMode) => view.rerender(<Input touchMode={touchMode} fullscreen={fullscreen} />),
     setFullscreen: (enabled: boolean) => view.rerender(<Input touchMode="pointer" fullscreen={enabled} />)
@@ -62,6 +65,47 @@ describe('remote touchpad', () => {
     touch('down', 40, 500);
     touch('up', 40, 500);
     expect(inputs()).toEqual(click(0));
+  });
+
+  it('starts the touchpad at the last mouse click', () => {
+    const { mouse, touch, inputs, surface } = setup();
+    mouse('down', 160, 170);
+    mouse('up', 160, 170);
+    touch('down', 40, 500);
+    const marker = surface.querySelector<HTMLElement>('.remote-control-cursor');
+    expect(Number.parseFloat(marker?.style.transform.slice('translate('.length) ?? '')).toBeCloseTo(110);
+    touch('up', 40, 500);
+    const point = { x: 16_384, y: 32_768 };
+    expect(inputs()).toEqual([...click(0, point), ...click(0, point)]);
+  });
+
+  it('starts the touchpad at the last successfully queued mouse move', () => {
+    const { mouse, touch, inputs, rejectNextInput } = setup();
+    mouse('move', 160, 170);
+    mouse('move', 360, 170);
+    advance(35);
+    rejectNextInput();
+    mouse('move', 420, 170);
+    advance(35);
+    touch('down', 40, 500);
+    touch('up', 40, 500);
+    const point = { x: 49_151, y: 32_768 };
+    expect(inputs()).toEqual([
+      { kind: 'move', x: 16_384, y: 32_768 },
+      { kind: 'move', ...point },
+      { kind: 'move', x: 58_982, y: 32_768 },
+      ...click(0, point)
+    ]);
+  });
+
+  it('starts the touchpad at the last wheel position inside the shared image', () => {
+    const { surface, touch, inputs } = setup();
+    fireEvent.wheel(surface, { clientX: 310, clientY: 170, deltaY: 120 });
+    fireEvent.wheel(surface, { clientX: 160, clientY: 50, deltaY: 120 });
+    touch('down', 40, 500);
+    touch('up', 40, 500);
+    const point = { x: 40_959, y: 32_768 };
+    expect(inputs()).toEqual([{ kind: 'wheel', ...point, dx: 0, dy: 120 }, ...click(0, point)]);
   });
 
   it('moves by the swipe delta and keeps it after lifting before the next frame', () => {

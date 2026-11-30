@@ -13,6 +13,31 @@ it('defers a bigger encoder keyframe while the old reference chain occupies its 
   expect(await Promise.all(pending)).toEqual([true, true, true]);
   expect(sender.canUpgradeAtKeyframe(143_534, 1000 / 60)).toBe(true);
 });
+it('defers an encoder upgrade while already submitted SCTP bytes still occupy its window', () => {
+  const link = connection(120_000);
+  const sender = new ChannelSender(link.channel, 7, () => 12288, 10_000_000, link.clock);
+  sender.enableKeyframeRecovery();
+  expect(sender.canUpgradeAtKeyframe(143_534, 1000 / 60)).toBe(false);
+  link.channel.bufferedAmount = 0;
+  expect(sender.canUpgradeAtKeyframe(143_534, 1000 / 60)).toBe(true);
+});
+
+it('bounds native SCTP backlog while an open path is temporarily not draining', async () => {
+  let now = 0, peakBytes = 0;
+  const channel = { bufferedAmount: 0, readyState: 'open' as const, send(data: ArrayBuffer) {
+    this.bufferedAmount += data.byteLength;
+    peakBytes = Math.max(peakBytes, this.bufferedAmount);
+  } };
+  const clock = { now: () => now, async sleep(ms: number) {
+    now += ms;
+    if (now >= 160) channel.bufferedAmount = 0;
+  } };
+  const sender = new ChannelSender(channel, 7, () => 12288, 10_000_000, clock);
+  sender.enableKeyframeRecovery();
+  expect(await sender.send({ ...video, data: new Uint8Array(192_000) })).toBe(true);
+  expect(peakBytes).toBeLessThanOrEqual(125_000 + 12_288);
+  expect(now).toBeLessThan(200);
+});
 function connection(bufferedAmount = 0) {
   let now = 0;
   const sent: Array<{ at: number; bytes: number }> = [];

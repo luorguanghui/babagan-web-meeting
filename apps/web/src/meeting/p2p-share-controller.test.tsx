@@ -1002,6 +1002,26 @@ describe('p2p share controller', () => {
     expect(pc.addIceCandidate).toHaveBeenCalledTimes(3);
   });
 
+  it('delivers buffered direct candidates before an end marker received while applying the answer', async () => {
+    const { controller } = makeHarness();
+    await controller.start(makeStream(), shareOptions, [viewers[0]]);
+    const pc = FakeRTCPeerConnection.instances[0];
+    const host = { candidate: 'candidate:1 1 udp 2130706431 192.0.2.1 5000 typ host', sdpMid: '0' };
+    const srflx = { candidate: 'candidate:2 1 udp 1694498815 203.0.113.2 5001 typ srflx raddr 192.0.2.1 rport 5000', sdpMid: '0' };
+    let releaseFirstCandidate!: () => void;
+    pc.addIceCandidate.mockImplementationOnce(() => new Promise<void>((resolve) => { releaseFirstCandidate = resolve; }));
+
+    await controller.handleIce('viewer-1', JSON.stringify(host));
+    await controller.handleIce('viewer-1', JSON.stringify(srflx));
+    const answer = controller.handleAnswer('viewer-1', 'answer-sdp');
+    await vi.waitFor(() => expect(pc.addIceCandidate).toHaveBeenCalledWith(host));
+    const end = controller.handleIce('viewer-1', null);
+    releaseFirstCandidate();
+    await Promise.all([answer, end]);
+
+    expect(pc.addIceCandidate.mock.calls.map(([candidate]) => candidate)).toEqual([host, srflx, undefined]);
+  });
+
   it('applies end-of-candidates and bare-string candidates after the answer', async () => {
     const { controller } = makeHarness();
     await controller.start(makeStream(), shareOptions, [viewers[0]]);

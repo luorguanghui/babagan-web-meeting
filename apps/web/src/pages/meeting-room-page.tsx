@@ -613,12 +613,15 @@ export function MeetingRoomPage({
     // A revoked/expired session cannot recover by polling. Keep this scoped
     // to the join effect so a fresh join can fetch credentials again.
     let terminalIceError: ApiRequestError | undefined;
-    type ViewerSignal =
+    type ViewerSignal = { sequence: number } & (
       | { type: 'offer'; from: string; sdp: string; generation?: string; turnProvider?: P2pTurnProvider }
-      | { type: 'ice'; from: string; candidate: string | null; generation?: string };
+      | { type: 'ice'; from: string; candidate: string | null; generation?: string }
+    );
     /** Viewer signaling received while ICE credentials are in flight. */
     const pendingViewerSignals: ViewerSignal[] = [];
     let viewerSignalTail = Promise.resolve();
+    let viewerSignalSequence = 0;
+    let acceptedViewerOffer: Pick<ViewerSignal, 'from' | 'generation' | 'sequence'> | undefined;
     const iceServersFetches = new Map<RequestedIceTurnProvider, Promise<P2pIceServerConfiguration>>();
     let latestViewerIceRequestToken = 0;
     let blockedViewerSignalProvider: RequestedIceTurnProvider | undefined;
@@ -729,6 +732,12 @@ export function MeetingRoomPage({
       if ((cfRef.current.sourceIdentityRef.current && !cfRelayRequestedRef.current) || cancelled || terminalIceError) return;
       viewerSignalTail = viewerSignalTail.then(async () => {
         if ((cfRef.current.sourceIdentityRef.current && (!cfRelayRequestedRef.current || signal.from !== cfRef.current.sourceIdentityRef.current)) || cancelled || terminalIceError) return;
+        if (acceptedViewerOffer && signal.sequence < acceptedViewerOffer.sequence) {
+          // A credential retry can replay signaling after a newer offer. Only
+          // explicitly matched ICE can be attributed to the current offer.
+          if (signal.type !== 'ice' || signal.generation === undefined
+            || signal.from !== acceptedViewerOffer.from || signal.generation !== acceptedViewerOffer.generation) return;
+        }
         if (blockedViewerSignalProvider !== undefined && signal.type === 'ice') {
           pendingViewerSignals.push(signal);
           return;
@@ -786,6 +795,7 @@ export function MeetingRoomPage({
         const viewerController = ensureController();
         if (viewerController === undefined) return;
         if (signal.type === 'offer') {
+          acceptedViewerOffer = { from: signal.from, generation: signal.generation, sequence: signal.sequence };
           await viewerController.acceptOffer(signal.from, signal.sdp, signal.generation);
         } else {
           await viewerController.handleIce(signal.from, signal.candidate, signal.generation);
@@ -819,7 +829,7 @@ export function MeetingRoomPage({
     const signaling = (createSignalingClient ?? createP2pSignalingClient)(slug, join.participantIdentity, {
       onOffer: (from, sdp, generation, turnProvider) => {
         if (missingSharerIdentity === from) cancelMissingSharer();
-        dispatchViewerSignal({ type: 'offer', from, sdp, generation, turnProvider });
+        dispatchViewerSignal({ type: 'offer', from, sdp, generation, turnProvider, sequence: ++viewerSignalSequence });
       },
       // While we are the sharer, answers/ice/bye belong to the share session.
       onAnswer: (from, sdp, generation) => { void p2pShareRef.current?.handleAnswer(from, sdp, generation); },
@@ -829,7 +839,7 @@ export function MeetingRoomPage({
           void share.handleIce(from, candidate, generation);
           return;
         }
-        dispatchViewerSignal({ type: 'ice', from, candidate, generation });
+        dispatchViewerSignal({ type: 'ice', from, candidate, generation, sequence: ++viewerSignalSequence });
       },
       onMediaReady: (from, generation) => {
         p2pShareRef.current?.handleMediaReady(from, generation);

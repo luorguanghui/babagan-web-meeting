@@ -58,6 +58,15 @@ export class ProjectAudioCapture {
 }
 const framesPerMs = 48;
 const playbackWindowMs = 200;
+const opusPacketMs = 20;
+const opusReorderWaitMs = 4;
+interface HeldOpusPacket {
+  id: number;
+  timestampUs: number;
+  data: Uint8Array;
+  expiresAt: number;
+  timer: ReturnType<typeof setTimeout>;
+}
 export class ProjectAudioPlayback {
   private context?: AudioContext;
   private node?: AudioWorkletNode;
@@ -66,6 +75,9 @@ export class ProjectAudioPlayback {
   private lastTimestampUs = -Infinity;
   private anchor?: number;
   private scheduled?: { endTimestampUs: number; endFrame: number };
+  private firstScheduledFrame?: number;
+  private nextAudioId?: number;
+  private heldOpus?: HeldOpusPacket;
   private closed = false;
   track?: MediaStreamTrack;
   constructor(private readonly clock: PlaybackClock, private readonly onError: (message: string) => void) {}
@@ -115,6 +127,7 @@ export class ProjectAudioPlayback {
               const segment = samples.slice(offset * 2, (offset + frames) * 2);
               this.node.port.postMessage({ samples: segment, startFrame }, [segment.buffer]);
               if (nativeTimeline) {
+                this.firstScheduledFrame ??= startFrame;
                 this.scheduled = { endTimestampUs: timestampUs + frames * 1000 / framesPerMs, endFrame: startFrame + frames };
                 this.clock.anchorAudio(timestampUs, this.anchor + startFrame / framesPerMs);
               }
@@ -146,25 +159,73 @@ export class ProjectAudioPlayback {
     this.anchor = undefined;
     await this.context.resume();
   }
-  packet(data: Uint8Array, timestampUs: number): void {
+  packet(data: Uint8Array, timestampUs: number, id?: number): void {
+    if (this.closed) return;
+    if (id === undefined || !this.clock.usesAudioTimeline) { this.decodePacket(data, timestampUs); return; }
+    if (id < (this.nextAudioId ?? 0)) return;
+    const held = this.heldOpus;
+    if (held) {
+      if (id === held.id) return;
+      if (id === this.nextAudioId && performance.now() < held.expiresAt) this.decodePacket(data, timestampUs, id);
+      this.releaseHeldOpus();
+      if (id <= held.id) return;
+    }
+    if (this.nextAudioId !== undefined && id === this.nextAudioId + 1 && this.canHoldOpus()) {
+      this.heldOpus = { id, timestampUs, data, expiresAt: performance.now() + opusReorderWaitMs,
+        timer: setTimeout(this.releaseHeldOpus, opusReorderWaitMs) };
+      globalThis.document?.addEventListener('visibilitychange', this.releaseHeldOpus);
+      return;
+    }
+    this.decodePacket(data, timestampUs, id);
+  }
+  private canHoldOpus(): boolean {
+    if (this.context?.state !== 'running' || this.track?.muted || this.track?.enabled === false ||
+      globalThis.document?.visibilityState === 'hidden' || !this.scheduled || this.firstScheduledFrame === undefined ||
+      this.timestamps.length > 6) return false;
+    const cursor = Math.round(this.context.currentTime * 48_000);
+    const leadMs = (this.scheduled.endFrame - cursor) / framesPerMs;
+    // A missing packet can follow its successor on the unordered channel. Wait
+    // briefly only after playback starts and when both packets fit in the PCM queue.
+    return cursor >= this.firstScheduledFrame && leadMs >= opusPacketMs + opusReorderWaitMs &&
+      leadMs <= playbackWindowMs - 2 * opusPacketMs;
+  }
+  private readonly releaseHeldOpus = (): void => {
+    const held = this.cancelHeldOpus();
+    if (held) this.decodePacket(held.data, held.timestampUs, held.id);
+  };
+  private cancelHeldOpus(): HeldOpusPacket | undefined {
+    const held = this.heldOpus;
+    if (held) {
+      this.heldOpus = undefined;
+      clearTimeout(held.timer);
+      globalThis.document?.removeEventListener('visibilitychange', this.releaseHeldOpus);
+    }
+    return held;
+  }
+  private decodePacket(data: Uint8Array, timestampUs: number, id?: number): void {
+    if (id !== undefined) this.nextAudioId = id + 1;
     if (this.closed || !this.decoder || this.decoder.state !== 'configured' || this.decoder.decodeQueueSize >= 8 || this.timestamps.length >= 8 || timestampUs <= this.lastTimestampUs) return;
     this.timestamps.push({ timestampUs, used: 0 });
     try {
-      this.decoder.decode(new EncodedAudioChunk({ type: 'key', data, timestamp: timestampUs, duration: 20000 }));
+      this.decoder.decode(new EncodedAudioChunk({ type: 'key', data, timestamp: timestampUs, duration: opusPacketMs * 1000 }));
       this.lastTimestampUs = timestampUs;
     } catch (error) { this.timestamps.pop(); this.onError(String(error)); }
   }
   private clearScheduledAudio(): void {
+    this.cancelHeldOpus();
+    this.firstScheduledFrame = undefined;
     this.scheduled = undefined;
     this.node?.port.postMessage({ type: 'clear' });
   }
   clear(): void {
     this.clearScheduledAudio(); this.timestamps.length = 0; this.lastTimestampUs = -Infinity;
+    this.nextAudioId = undefined;
     if (this.decoder && this.decoder.state !== 'closed') this.decoder.close();
     if (!this.closed && this.context && this.node) this.makeDecoder();
   }
   get blocked(): boolean { return this.context?.state === 'suspended'; }
   async close(): Promise<void> {
+    this.cancelHeldOpus();
     this.closed = true; this.timestamps.length = 0; this.track?.stop(); this.node?.disconnect();
     if (this.decoder && this.decoder.state !== 'closed') this.decoder.close();
     if (this.context && this.context.state !== 'closed') await this.context.close();

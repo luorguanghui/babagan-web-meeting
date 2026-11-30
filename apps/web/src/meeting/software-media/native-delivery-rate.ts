@@ -1,5 +1,5 @@
 import { framedMediaBytes, MEDIA_DEADLINE_MS, NATIVE_KEYFRAME_DEADLINE_MS, softwareBudget } from './protocol.js';
-import { minimumMediaWireBps } from './channel-sender.js';
+import { minimumMediaWireBps, nativeQueueHighWater as queueHighWater } from './channel-sender.js';
 import type { LinkPressureKind } from './native-link-pressure.js';
 
 type Budget = ReturnType<typeof softwareBudget>;
@@ -12,7 +12,6 @@ interface LocalQueueSample {
   at: number; encodedFrames: number; sentFrames: number; sentBytes: number; bufferedBytes: number; droppedFrames: number;
   effectiveVideoBps?: number;
 }
-const queueHighWater = (wireBps: number) => Math.max(24 * 1024, wireBps * 0.1 / 8);
 
 /** Per-viewer feedback. SCTP can accept megabytes that have not reached the receiver. */
 export class NativeDeliveryRate {
