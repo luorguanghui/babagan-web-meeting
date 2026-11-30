@@ -126,3 +126,9 @@ Windows 助手维持完整采集和 NVENC 输入。支持该能力的新助手�
 增加信令晚到对照后，观看端在第 31.50 秒已生成应答，信令保留该应答 11 秒。双方在等待时继续使用 TURN，约第 43.63 秒转为直连。同一 PC 各保留一个，1163 个实际呈现回调中的最大间隔为 82 ms。持续阻断直连的最终代码在 48 秒测试中保留原 TURN，1105 个实际呈现回调中的最大间隔为 81 ms。
 
 接口选择另做了原生原型。使用 libdatachannel 的 libjuice 后端将媒体 socket 绑定到物理 WLAN 的 IPv4 地址，并与隔离 Edge 交换标准 ICE/DTLS/SCTP。原生端确认选中的本地地址属于该物理接口，实际收到了 Edge 的 DataChannel 回显，候选对为 host/prflx。原型验证了实际通信 socket 可以按会话选接口，仍需用两台设备的真实 NAT 条件验证，生产客户端尚未接入这个依赖。 [libdatachannel 接口绑定](https://libdatachannel.org/pages/reference.html) · [ICE restart 标准](https://www.w3.org/TR/webrtc/#dom-rtcpeerconnection-restartice)
+
+## 生产发布
+
+2026-11-30 15:02（香港时间）通过生产更新器将网页及 API 部署到 `8704ddce812b41cdb9184b19cca1a5b36b87fcf5`，同时发布 Windows 0.1.21，签名更新序号为 22。发布记录为 `var/releases/update-20261130T070203Z-2450061/release.json`。部署前回收了闲置的 Docker 构建缓存并确认当时没有开放会议。
+
+线上五个服务均健康，`/health/live`、`/health/ready`、首页和 `/client` 返回正确。线上前端 JS/CSS、Windows 更新 ZIP、安装 EXE、更新清单及发布证明均与本地已验签发布包逐字节一致。运行中的信令模块与发布包哈希一致，并包含 ICE restart 能力声明。真实 Windows 与 Android 的跨网直连和现场 CPU 峰值仍由设备实测验收。

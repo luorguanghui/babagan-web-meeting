@@ -4,6 +4,10 @@
 
 ## 当前版本与安装
 
+2026-11-30 发布了 **Windows 0.1.21（发布序号 22）**、对应网页和信令 API，同一构建提交为 `8704ddce812b41cdb9184b19cca1a5b36b87fcf5`。纯 NVENC 时减少共享端本地预览的裸帧传输。有 RTP 或 SFU 观看时恢复完整供帧。自动模式下健康的 TURN 连接可原地发起一次直接路径重探。 [Windows 0.1.21 安装包](https://meet.babagan.cloud/downloads/clients/windows/0.1.21/BabaganClientSetup-0.1.21.exe) · [实测及生产发布记录](../superpowers/specs/2026-11-30-native-sharing-p2p-next-design.md#生产发布)
+
+### Windows 0.1.20 发布记录
+
 2026-11-30 发布了 **Windows 0.1.20（发布序号 21）**、对应网页和日志 API，构建提交为 `68f65918ee6d83c28b805853756dd628a053b15a`。本版修复原生 NVENC 的分片入队和编码器交接，H.265 VBV 设为 90 ms。 [Windows 0.1.20 安装包](https://meet.babagan.cloud/downloads/clients/windows/0.1.20/BabaganClientSetup-0.1.20.exe) · [验收记录](../acceptance/nvenc-keyframe-repair.md)
 
 同日网页单独更新至 `fa4c7de53a5adb8ba23a281a135106f506fe19fe`，修复原生共享声音在视频分片之间的发送调度和音视频播放时钟。使用 Windows 0.1.20 或 Android 客户端时，重开客户端即可加载新版网页。 [生产发布记录](../acceptance/nvenc-keyframe-repair.md#共享声音修复的生产发布)
@@ -120,7 +124,7 @@ sudo docker compose --env-file infra/.env.production "${compose_files[@]}" \
 ## 构建和签名 Windows 下一版本
 
 1. 更新 `apps/desktop/windows/Package.cs` 的 `Version`，同步 `AssemblyInfo.cs` 的三个程序集版本字段。
-2. 提交源码并在干净检出中构建。读取 `windows-current/stable.json`，选择比线上更大的 `sequence`。当前 Windows 序号为 21，下次可用 22。
+2. 提交源码并在干净检出中构建。读取 `windows-current/stable.json`，选择比线上更大的 `sequence`。当前 Windows 序号为 22，下次可用 23。
 3. 在配置了现有 Windows 签名私钥的发布机运行。构建和签名使用同一个序号。Windows 单独发布所需的两份软件包由 Windows 安装器构建脚本生成。
 
 ```powershell
