@@ -1,9 +1,13 @@
 """GStreamer sender for an already-authorized native-capture session."""
+import ctypes
+import hashlib
+from ipaddress import IPv4Address
 import json
 import os
 from pathlib import Path
 import queue
 import secrets
+import socket
 import struct
 import sys
 import threading
@@ -25,6 +29,8 @@ VIDEO_TAGS = (b'K', b'V')
 VIDEO_LIMIT_BYTES = 4 * 1024 * 1024
 MAX_BITRATE = 40_000_000
 DIRECT_CANDIDATES = frozenset(('host', 'srflx', 'prflx'))
+# Windows x64 gstwebrtc.dll built from 1.28.9 with upstream fbd5edbd6d63 backported.
+FIXED_ICE_AGENT_DLL_SHA256 = '26ff8583b50432179821ab2a33b78ca7148c27fbf85e70f066c8cb0da44a6981'
 CONTROL_LABEL = 'babagan-remote-control-v1'
 TWCC_URI = 'http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01'
 CODECS = {
@@ -110,6 +116,88 @@ def selected_candidate_types(pair):
 
 def is_direct_pair(local, remote):
     return local in DIRECT_CANDIDATES and remote in DIRECT_CANDIDATES
+
+
+class LocalIceBindingError(ValueError):
+    pass
+
+
+def has_fixed_ice_agent(peer):
+    plugin = peer.get_factory().get_plugin()
+    filename = plugin.get_filename() if plugin is not None else None
+    if not filename:
+        return False
+    try:
+        with Path(filename).open('rb') as dll:
+            return hashlib.file_digest(dll, 'sha256').hexdigest() == FIXED_ICE_AGENT_DLL_SHA256
+    except OSError:
+        return False
+
+
+def is_physical_ipv4(address):
+    if os.name != 'nt':
+        return False
+
+    # Windows SDK SOCKADDR_INET, MIB_UNICASTIPADDRESS_ROW/TABLE and MIB_IF_ROW2.
+    u8, u16, u32, u64 = ctypes.c_uint8, ctypes.c_uint16, ctypes.c_uint32, ctypes.c_uint64
+
+    class IpAddress(ctypes.Structure):
+        _fields_ = [('family', u16), ('port', u16), ('ipv4', u8 * 4), ('remaining', u32 * 5)]
+
+    class IpAddressRow(ctypes.Structure):
+        _fields_ = [('address', IpAddress), ('luid', u64), ('index', u32),
+                    ('prefix_origin', u32), ('suffix_origin', u32), ('valid_lifetime', u32),
+                    ('preferred_lifetime', u32), ('prefix_length', u8), ('skip_as_source', u8),
+                    ('dad_state', u32), ('scope_id', u32), ('created', ctypes.c_int64)]
+
+    class IpAddressTable(ctypes.Structure):
+        _fields_ = [('count', u32), ('entries', IpAddressRow * 1)]
+
+    class InterfaceRow(ctypes.Structure):
+        _fields_ = [('luid', u64), ('index', u32), ('guid', u32 * 4),
+                    ('alias', u16 * 257), ('description', u16 * 257),
+                    ('physical_address_length', u32), ('physical_address', u8 * 32),
+                    ('permanent_physical_address', u8 * 32), ('mtu', u32), ('type', u32),
+                    ('tunnel_type', u32), ('media_type', u32), ('physical_medium_type', u32),
+                    ('access_type', u32), ('direction_type', u32), ('flags', u8),
+                    ('oper_status', u32), ('admin_status', u32), ('media_connect_state', u32),
+                    ('network_guid', u32 * 4), ('connection_type', u32), ('statistics', u64 * 20)]
+
+    ip_helper = ctypes.WinDLL('iphlpapi.dll', winmode=0x800)  # LOAD_LIBRARY_SEARCH_SYSTEM32
+    table = ctypes.POINTER(IpAddressTable)()
+    if ip_helper.GetUnicastIpAddressTable(u16(socket.AF_INET), ctypes.byref(table)) != 0 or not table:
+        return False
+    try:
+        packed = address.packed
+        entries = (IpAddressRow * table.contents.count).from_address(
+            ctypes.addressof(table.contents) + IpAddressTable.entries.offset)
+        for entry in entries:
+            if entry.address.family != socket.AF_INET or bytes(entry.address.ipv4) != packed or entry.dad_state != 4:
+                continue  # IpDadStatePreferred
+            interface = InterfaceRow(luid=entry.luid)
+            if (ip_helper.GetIfEntry2(ctypes.byref(interface)) == 0
+                    and interface.flags & 1 and interface.oper_status == 1 and interface.tunnel_type == 0):
+                return True  # HardwareInterface, IfOperStatusUp, TUNNEL_TYPE_NONE
+        return False
+    finally:
+        ip_helper.FreeMibTable(table)
+
+
+def configure_local_ice_address(peer, policy):
+    requested = os.environ.get('BABAGAN_GSTREAMER_ICE_LOCAL_IPV4')
+    if requested is None or policy != 'all':
+        return
+    try:
+        address = IPv4Address(requested)
+    except ValueError:
+        raise LocalIceBindingError('The configured native ICE address is not a valid IPv4 address') from None
+    if not has_fixed_ice_agent(peer):
+        raise LocalIceBindingError('Explicit native ICE binding requires the verified GStreamer WebRTC build')
+    if not is_physical_ipv4(address):
+        raise LocalIceBindingError('The configured native ICE address must belong to an active physical adapter')
+    ice = peer.get_property('ice-agent')
+    if ice is None or not ice.emit('add-local-ip-address', str(address)):
+        raise LocalIceBindingError('GStreamer could not bind the configured native ICE address')
 
 
 def load_gstreamer():
@@ -264,6 +352,8 @@ class Sender:
                     self.command(json.loads(payload))
                 elif self.pipeline is not None:
                     self.push(tag, payload)
+        except LocalIceBindingError as exc:
+            return self.fail(str(exc))
         except (ValueError, TypeError, KeyError, queue.Full, self.glib.Error):
             return self.fail('Invalid or unsupported GStreamer sender input')
         return False
@@ -327,6 +417,7 @@ class Sender:
             raise ValueError('Unsupported ICE transport policy')
         if policy == 'relay':
             self.peer.set_property('ice-transport-policy', self.webrtc.WebRTCICETransportPolicy.RELAY)
+        configure_local_ice_address(self.peer, policy)
         stun = False
         for scheme, uri in ice_uris(options.get('iceServers', [])):
             if scheme == 'stun':

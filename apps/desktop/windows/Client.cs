@@ -197,11 +197,12 @@ namespace Babagan {
           Guid parsed;
           if (!Guid.TryParseExact(sessionId, "D", out parsed)) throw new InvalidDataException();
           if (method == "remoteControl.request" && parameters.Count == 2 && parameters.ContainsKey("nickname")) {
-            result = new { allowed = await remoteControl.Request(sessionId, parameters["nickname"] as string) };
+            result = new { allowed = await remoteControl.Request(sessionId, parameters["nickname"] as string), relativePointer = true };
           } else if (method == "remoteControl.input" && parameters.Count == 2 && parameters.ContainsKey("event")) {
             result = new { ok = remoteControl.Apply(sessionId, parameters["event"] as Dictionary<string, object>) };
           } else if (method == "remoteControl.pulse" && parameters.Count == 1) {
-            result = new { ok = remoteControl.Pulse(sessionId) };
+            var ok = remoteControl.Pulse(sessionId);
+            result = new { ok, pointerMode = ok ? (remoteControl.RelativePointer ? "relative" : "absolute") : null };
           } else if (method == "remoteControl.stop" && parameters.Count == 1) {
             remoteControl.Stop(sessionId); result = new { ok = true };
           } else throw new InvalidDataException();

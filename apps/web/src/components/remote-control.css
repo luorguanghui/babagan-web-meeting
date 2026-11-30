@@ -15,6 +15,8 @@
 .remote-control-host { border: 1px solid var(--border); border-radius: 8px; }
 .remote-control-bar p { margin: 0; }
 .remote-control-actions { display: flex; align-items: center; flex-wrap: wrap; width: 100%; gap: 8px; }
+.remote-control-mouse-mode { display: inline-flex; align-items: center; gap: 6px; }
+.remote-control-mouse-mode select { min-height: 36px; font: inherit; }
 .remote-control-bar button,
 .remote-control-host button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 36px; padding: 6px 11px; font-size: inherit; touch-action: manipulation; }
 .remote-control-bar button[aria-pressed="true"] { outline: 2px solid var(--accent); outline-offset: -2px; }
@@ -28,6 +30,8 @@
 .remote-control-surface[data-direct-touch],
 .remote-control-touchpad { touch-action: none; -webkit-touch-callout: none; user-select: none; }
 .remote-control-surface[data-touch-mode="scroll"] { cursor: ns-resize; }
+.remote-control-surface[data-native-cursor] { cursor: none; }
+.remote-control-surface[data-relative-pointer] { touch-action: none; }
 .remote-control-surface:focus-visible,
 .remote-control-touchpad:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .remote-control-touchpad {
@@ -60,5 +64,5 @@
 }
 @media (any-pointer: coarse) {
   .remote-control-bar .remote-control-touch, .remote-control-touchpad { display: inline-flex; }
-  .remote-control-bar button { min-height: 44px; }
+  .remote-control-bar button, .remote-control-mouse-mode select { min-height: 44px; }
 }

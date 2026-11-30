@@ -1,6 +1,6 @@
 import type { ClientHost } from '../client/host-bridge.js';
-import { parseRemoteControlMessage, sendRemoteControlMessage, supersedesRemoteHover, REMOTE_REQUEST_TIMEOUT_MS,
-  type RemoteControlMessage, type RemoteEndReason, type RemoteInput } from './remote-control-protocol.js';
+import { isRelativeInput, isRemotePointerMode, parseRemoteControlMessage, sendRemoteControlMessage, supersedesRemoteHover, REMOTE_MAX_RELATIVE_DELTA, REMOTE_REQUEST_TIMEOUT_MS,
+  type RemoteControlMessage, type RemoteEndReason, type RemoteInput, type RemotePointerMode } from './remote-control-protocol.js';
 
 export interface RemoteControlTransport {
   readonly key: object;
@@ -24,6 +24,8 @@ interface HostSession {
   nativeHost: ClientHost;
   unsubscribe: () => void;
   active: boolean;
+  relativePointer: boolean;
+  pointerMode?: RemotePointerMode;
   pending: Array<RemoteInput | null>;
   pressedButtons: Set<number>;
   draining: boolean;
@@ -121,6 +123,7 @@ export class RemoteControlHost {
       if (!session || session.link !== link || session.id !== message.id) return;
       if (message.type === 'cancel') this.end(session, 'ended');
       else if (session.active && (message.type === 'input' || message.type === 'pulse')) {
+        if (message.type === 'input' && isRelativeInput(message.event) && !session.relativePointer) return;
         this.enqueue(session, message.type === 'input' ? message.event : null);
       }
     };
@@ -152,7 +155,7 @@ export class RemoteControlHost {
     this.nextPromptAt = Date.now() + 5_000;
     const nativeId = crypto.randomUUID();
     const session: HostSession = {
-      id, nativeId, link, nickname, nativeHost, active: false, pending: [], pressedButtons: new Set(), draining: false,
+      id, nativeId, link, nickname, nativeHost, active: false, relativePointer: false, pending: [], pressedButtons: new Set(), draining: false,
       rateWindow: Date.now(), messageCount: 0,
       unsubscribe: nativeHost.subscribe(event => {
         if (event.event === 'remoteControl.stopped' && event.sessionId === nativeId) this.end(session, 'ended', false);
@@ -162,8 +165,9 @@ export class RemoteControlHost {
     this.updateStatus();
     let allowed = false;
     try {
-      const result = await nativeHost.request<{ allowed: boolean }>('remoteControl.request', { sessionId: nativeId, nickname }, { timeoutMs: REMOTE_REQUEST_TIMEOUT_MS - 1_000 });
+      const result = await nativeHost.request<{ allowed: boolean; relativePointer?: boolean }>('remoteControl.request', { sessionId: nativeId, nickname }, { timeoutMs: REMOTE_REQUEST_TIMEOUT_MS - 1_000 });
       allowed = result?.allowed === true;
+      session.relativePointer = result?.relativePointer === true;
     } catch {
       if (this.current === session) this.end(session, 'unavailable');
       return;
@@ -176,6 +180,7 @@ export class RemoteControlHost {
     }
     session.active = true;
     session.rateWindow = Date.now();
+    if (session.relativePointer) session.relativePointer = link.transport.send({ type: 'relative-pointer', id });
     this.updateStatus();
   }
 
@@ -186,12 +191,20 @@ export class RemoteControlHost {
       this.end(session, 'unavailable');
       return;
     }
+    const last = session.pending.at(-1);
+    if (event?.kind === 'move-relative' && last?.kind === 'move-relative' && event.dx * last.dx >= 0 && event.dy * last.dy >= 0) {
+      const dx = last.dx + event.dx, dy = last.dy + event.dy;
+      if (Math.abs(dx) <= REMOTE_MAX_RELATIVE_DELTA && Math.abs(dy) <= REMOTE_MAX_RELATIVE_DELTA) {
+        session.pending[session.pending.length - 1] = { kind: 'move-relative', dx, dy };
+        return;
+      }
+    }
     if (event && (event.kind === 'move' || (session.pressedButtons.size === 0 && supersedesRemoteHover(event)))) {
       // Heartbeats renew the lease without ordering cursor positions.
       const lastInput = session.pending.findLastIndex(pending => pending !== null);
       if (session.pending[lastInput]?.kind === 'move') session.pending.splice(lastInput, 1);
     }
-    if (event?.kind === 'button') {
+    if (event?.kind === 'button' || event?.kind === 'button-relative') {
       if (event.down) session.pressedButtons.add(event.button);
       else session.pressedButtons.delete(event.button);
     } else if (event?.kind === 'release') session.pressedButtons.clear();
@@ -207,12 +220,14 @@ export class RemoteControlHost {
         if (!link.isAvailable()) { this.end(session, 'unavailable'); return; }
         const event = session.pending.shift();
         const params = { sessionId: nativeId, ...(event ? { event } : {}) };
-        const result = await nativeHost.request<{ ok: boolean }>(event ? 'remoteControl.input' : 'remoteControl.pulse', params, { timeoutMs: 1_500 });
+        const result = await nativeHost.request<{ ok: boolean; pointerMode?: RemotePointerMode }>(event ? 'remoteControl.input' : 'remoteControl.pulse', params, { timeoutMs: 1_500 });
         if (this.current !== session) return;
         if (result?.ok !== true || (!event && !link.transport.send({ type: 'ack', id }))) {
           this.end(session, 'unavailable');
           return;
         }
+        if (!event && session.relativePointer && isRemotePointerMode(result.pointerMode) && result.pointerMode !== session.pointerMode
+          && link.transport.send({ type: 'pointer-mode', id, mode: result.pointerMode })) session.pointerMode = result.pointerMode;
       }
     } catch { if (this.current === session) this.end(session, 'unavailable'); }
     finally { session.draining = false; }
