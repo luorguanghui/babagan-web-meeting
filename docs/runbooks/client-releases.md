@@ -8,6 +8,8 @@
 
 同日生产网页更新至 `90fa23d68717243c8b1650f6b434c345cec769c4`，修复 NVENC 码控反馈和解码器重建，并减小 H.265 在 TURN 上使用的 SCTP 分片。Windows 0.1.21 用户可重开客户端加载新版网页。 [实测及生产发布记录](../acceptance/nvenc-0.1.21-turn-startup.md#生产发布)
 
+同日生产网页更新至 `5acd9e36f25aa9da40e27acec1106abdee17dc0e`，修复 Windows 小窗、P2P 协商与静止画面误重连、远控输入积压。Windows 0.1.21 客户端重开即可加载新版。 [实测及生产发布记录](../acceptance/screen-share-interaction-recovery-2026-11-30.md#生产发布)
+
 ### Windows 0.1.20 发布记录
 
 2026-11-30 发布了 **Windows 0.1.20（发布序号 21）**、对应网页和日志 API，构建提交为 `68f65918ee6d83c28b805853756dd628a053b15a`。本版修复原生 NVENC 的分片入队和编码器交接，H.265 VBV 设为 90 ms。 [Windows 0.1.20 安装包](https://meet.babagan.cloud/downloads/clients/windows/0.1.20/BabaganClientSetup-0.1.20.exe) · [验收记录](../acceptance/nvenc-keyframe-repair.md)

@@ -26,3 +26,9 @@
 ## 受控静止画面复测
 
 同一生成画面、RTX NVENC H.265、Edge 直连和 10 Mbps 上限，令输入停止更新约 6.93 秒，再恢复正常运动。两版在整个静止段都继续发送同代编码统计。90fa23d 在桌面恢复运动前 666 ms 发出重连请求，双方随后各创建第二个 PeerConnection。候选全程只使用原来的 PeerConnection，恢复后第一张新画面从采集到观看端呈现为 24 ms，末段实际呈现 57.4 fps。这个延迟来自本机合成测试，另一个网络和硬件组合需要独立测量。原始目录为 output/native-validation/cold-1796035860550、cold-1796035887302，汇总为 output/native-static/static-ab-results.json。
+
+## 生产发布
+
+2026-11-30 19:01（香港时间）将生产网页从 `90fa23d68717243c8b1650f6b434c345cec769c4` 更新至 `5acd9e36f25aa9da40e27acec1106abdee17dc0e`。生产发布及回滚记录为 `var/releases/update-20261130T110150Z-2514875/release.json`。发布前确认当时无开放会议，并回收了闲置 Docker 构建缓存。
+
+生产五个服务均健康，公网 `/health/live` 和 `/health/ready` 正常。首页、`/client`、`index-42R5GrQ4.js` 与 `index-D9bQa3Vq.css` 均与已验收的发布包逐字节一致。Windows 稳定渠道为 0.1.21（序号 22）。现场 DXGI 停供的触发条件和真实远控输入到画面延迟仍需复测。
