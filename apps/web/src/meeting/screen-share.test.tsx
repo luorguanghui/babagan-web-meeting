@@ -2364,6 +2364,56 @@ describe('P2P-first screen sharing in the room', () => {
     } finally { rendered.unmount(); vi.useRealTimers(); }
   });
 
+  it.each([false, true])('answers the new sharer after release during an ICE configuration wait (refresh %s)', async (refresh) => {
+    const request = deferred<Response>();
+    const fetchIce = vi.fn(() => request.promise);
+    if (refresh) {
+      fetchIce.mockResolvedValueOnce(Response.json({ iceServers: [{ urls: ['stun:stun.example.test:3478'] }],
+        turnProvider: 'coturn', turnCredentialsExpiresAt: Math.floor(Date.now() / 1_000) + 60 }));
+    }
+    vi.stubGlobal('fetch', (input: RequestInfo | URL) => String(input).includes('/ice-servers')
+      ? fetchIce() : Promise.resolve(Response.json({ available: false, publication: null })));
+    vi.stubGlobal('RTCPeerConnection', PageFakePc);
+    const signaling = fakeSignalingClient();
+    renderP2pRoom({ createSignalingClient: signaling.factory, shareControllerFactory: fakeShareControllerFactory });
+    await act(async () => {});
+
+    await act(async () => {
+      signaling.offer('old-sharer', 'old-offer', 'old', refresh ? 'coturn' : undefined);
+      signaling.ice('old-sharer', JSON.stringify({ candidate: 'candidate:old', sdpMid: '0' }), 'old');
+    });
+    expect(fetchIce).toHaveBeenCalledTimes(refresh ? 2 : 1);
+    await act(async () => {
+      signaling.shareGone();
+      signaling.offer('new-sharer', 'new-offer', 'new', refresh ? 'coturn' : undefined);
+      signaling.ice('new-sharer', JSON.stringify({ candidate: 'candidate:new', sdpMid: '0' }), 'new');
+      request.resolve(Response.json({ iceServers: [{ urls: ['stun:stun.example.test:3478'] }], turnProvider: 'coturn' }));
+    });
+
+    await waitFor(() => expect(signaling.client.sendAnswer).toHaveBeenCalledExactlyOnceWith('new-sharer', 'answer-sdp', 'new'));
+    expect(PageFakePc.instances[0]?.remoteDescriptions).toEqual([{ type: 'offer', sdp: 'new-offer' }]);
+    expect(PageFakePc.instances[0]?.addedIceCandidates).toEqual([{ candidate: 'candidate:new', sdpMid: '0' }]);
+  });
+
+  it('joins the pending ICE request when the first offer names the room TURN provider', async () => {
+    const request = deferred<Response>();
+    const fetchIce = vi.fn().mockImplementationOnce(() => request.promise)
+      .mockResolvedValue(new Response('{}', { status: 503 }));
+    vi.stubGlobal('fetch', (input: RequestInfo | URL) => String(input).includes('/ice-servers')
+      ? fetchIce() : Promise.resolve(Response.json({ available: false, publication: null })));
+    vi.stubGlobal('RTCPeerConnection', PageFakePc);
+    const signaling = fakeSignalingClient();
+    renderP2pRoom({ createSignalingClient: signaling.factory, shareControllerFactory: fakeShareControllerFactory });
+
+    await act(async () => { signaling.offer('sharer-1', 'offer-sdp', 'current', 'coturn'); });
+    expect(fetchIce).toHaveBeenCalledOnce();
+    await act(async () => {
+      request.resolve(Response.json({ iceServers: [{ urls: ['stun:stun.example.test:3478'] }], turnProvider: 'coturn' }));
+    });
+
+    await waitFor(() => expect(signaling.client.sendAnswer).toHaveBeenCalledExactlyOnceWith('sharer-1', 'answer-sdp', 'current'));
+  });
+
   it('stops expired-session ICE refresh retries but preserves transient recovery', async () => {
     vi.useFakeTimers();
     const configuration = { iceServers: [{ urls: ['stun:stun.example.test:3478'] }],

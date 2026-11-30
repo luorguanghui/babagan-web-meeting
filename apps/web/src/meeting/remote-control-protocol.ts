@@ -26,6 +26,11 @@ export type RemoteInput =
   | { kind: 'text'; text: string }
   | { kind: 'release' };
 
+/** Windows moves to these events' absolute coordinates before acting. */
+export function supersedesRemoteHover(input: RemoteInput): boolean {
+  return input.kind === 'wheel' || (input.kind === 'button' && input.down);
+}
+
 const endReasons = ['declined', 'busy', 'unavailable', 'timeout', 'ended'] as const;
 export type RemoteEndReason = typeof endReasons[number];
 export type RemoteControlMessage =

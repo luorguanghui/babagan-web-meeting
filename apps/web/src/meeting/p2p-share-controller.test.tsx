@@ -338,6 +338,55 @@ afterEach(() => {
 });
 
 describe('p2p share controller', () => {
+  it('does not create offers for a share that stopped before its initial ICE credentials arrived', async () => {
+    const { controller, fetchIceServers, signaling } = makeHarness();
+    const waiting = Promise.withResolvers<RTCIceServer[]>();
+    fetchIceServers.mockReturnValueOnce(waiting.promise);
+    const starting = controller.start(makeStream(), shareOptions, [viewers[0]]);
+    expect(fetchIceServers).toHaveBeenCalledOnce();
+
+    await controller.stop();
+    waiting.resolve(iceServers);
+    await starting;
+
+    expect(FakeRTCPeerConnection.instances).toHaveLength(0);
+    expect(signaling.sendOffer).not.toHaveBeenCalled();
+  });
+
+  it('does not create a connection for a viewer who left while ICE credentials were pending', async () => {
+    const { controller, fetchIceServers, signaling } = makeHarness();
+    const waiting = Promise.withResolvers<RTCIceServer[]>();
+    fetchIceServers.mockReturnValueOnce(waiting.promise);
+    const starting = controller.start(makeStream(), shareOptions, viewers.slice(0, 2));
+    expect(fetchIceServers).toHaveBeenCalledOnce();
+
+    controller.handleViewerLeft(viewers[0].identity);
+    waiting.resolve(iceServers);
+    await starting;
+
+    expect(FakeRTCPeerConnection.instances).toHaveLength(1);
+    expect(vi.mocked(signaling.sendOffer).mock.calls.map(([identity]) => identity)).toEqual([viewers[1].identity]);
+  });
+
+  it('does not replace a newer roster when a delayed manual retry receives ICE credentials', async () => {
+    const { controller, fetchIceServers, signaling } = makeHarness();
+    const stream = makeStream();
+    await controller.start(stream, shareOptions, [viewers[0]]);
+    const waiting = Promise.withResolvers<RTCIceServer[]>();
+    fetchIceServers.mockReturnValueOnce(waiting.promise);
+    const retrying = controller.retryAll([viewers[0]]);
+
+    controller.handleViewerLeft(viewers[0].identity);
+    await controller.start(stream, shareOptions, [viewers[1]]);
+    const latestPeer = FakeRTCPeerConnection.instances[1];
+    waiting.resolve(iceServers);
+    await retrying;
+
+    expect(latestPeer.closed).toBe(false);
+    expect(FakeRTCPeerConnection.instances).toHaveLength(2);
+    expect(vi.mocked(signaling.sendOffer).mock.calls.map(([identity]) => identity)).toEqual([viewers[0].identity, viewers[1].identity]);
+  });
+
   it('keeps native preview cheap and restores full raw delivery before a mixed RTP fallback offer', async () => {
     let releaseFull!: () => void;
     const fullReady = new Promise<void>(resolve => { releaseFull = resolve; });
@@ -1151,6 +1200,28 @@ describe('p2p share controller', () => {
     expect(controller.getViewerStates().size).toBe(0);
     expect(onViewerFallback).not.toHaveBeenCalled();
     expect(FakeRTCPeerConnection.instances).toHaveLength(1);
+  });
+
+  it('keeps a confirmed connection even if its route stats are still pending when the timeout refresh returns', async () => {
+    const { controller, fetchIceServers, signaling } = makeHarness();
+    await controller.start(makeStream(), shareOptions, [viewers[0]]);
+    const peer = FakeRTCPeerConnection.instances[0];
+    const refresh = Promise.withResolvers<RTCIceServer[]>();
+    const stats = Promise.withResolvers<RTCStatsReport>();
+    fetchIceServers.mockReturnValueOnce(refresh.promise);
+    peer.getStats.mockReturnValueOnce(stats.promise);
+    await vi.advanceTimersByTimeAsync(P2P_ICE_NEGOTIATION_TIMEOUT_MS);
+    expect(fetchIceServers).toHaveBeenCalledTimes(2);
+
+    peer.setIceConnectionState('connected');
+    controller.handleMediaReady(viewers[0].identity);
+    refresh.resolve(iceServers);
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(peer.closed).toBe(false);
+    expect(signaling.sendOffer).toHaveBeenCalledOnce();
+    stats.resolve(new Map() as unknown as RTCStatsReport);
+    await controller.stop();
   });
 
   it('marks a viewer p2p only after connected transport and media-ready', async () => {

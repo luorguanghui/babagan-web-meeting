@@ -1,6 +1,7 @@
 import '@testing-library/jest-dom/vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import * as client from '../client/client-host.js';
 import { ScreenStage } from './screen-stage.js';
 
 function stream() { return {} as MediaStream; }
@@ -75,6 +76,32 @@ describe('screen stage header and native display modes', () => {
     expect(within(pipDocument.body).getByText('Now sharing: Lin Yue')).toBeInTheDocument();
     expect(within(pipDocument.body).getByRole('button', { name: 'Return to meeting' })).toBeInTheDocument();
     expect(within(pipDocument.body).getByRole('button', { name: 'Close picture in picture' })).toBeInTheDocument();
+  });
+
+  it('opens video PiP directly from the click in the Windows WebView2 host', async () => {
+    vi.spyOn(client, 'getClientSnapshot').mockReturnValue({
+      host: { platform: 'windows', request: vi.fn(), subscribe: () => () => undefined },
+      joined: true, update: 'current'
+    });
+    const { requestWindow } = installDocumentPip();
+    requestWindow.mockRejectedValue(new DOMException('Internal error: no window', 'InvalidStateError'));
+    const media = stream();
+    const { container } = render(<ScreenStage stream={media} muted={false} pipAllowed />);
+    const video = container.querySelector('video')!;
+    const native = installNativePip(video);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Picture in picture' }));
+    expect(native.request).toHaveBeenCalledOnce();
+    expect(requestWindow).not.toHaveBeenCalled();
+    const restore = await screen.findByRole('button', { name: 'Return to meeting' });
+    expect(restore).toHaveAttribute('aria-pressed', 'true');
+    expect(container.querySelector('video')).toBe(video);
+    expect(video.srcObject).toBe(media);
+
+    fireEvent.click(restore);
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Picture in picture' })).toHaveAttribute('aria-pressed', 'false'));
+    expect(native.exit).toHaveBeenCalledOnce();
+    expect(video.srcObject).toBe(media);
   });
 
   it('restores the same media on system PiP close without ending the share', async () => {

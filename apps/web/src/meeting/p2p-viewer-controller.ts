@@ -544,8 +544,10 @@ export class P2pViewerController {
       const project = session.project?.getStats();
       if (project) { health.bytesReceived = project.receivedBytes; health.framesDecoded = project.decodedFrames; }
       if (!this.ownsSession(session) || session.fallbackPending) return;
+      const nativeIdle = this.hasHealthyIdleNativeSource(session);
+      if (nativeIdle) session.lastProgressAt = this.now();
       if (project?.implementation && session.mediaReadySent && this.getPlaybackElement) {
-        const stage = this.stagePresentation(session);
+        const stage = nativeIdle ? undefined : this.stagePresentation(session);
         if (stage) {
           session.delivery ??= new MotionDeliveryWindow();
           const now = this.now();
@@ -620,10 +622,17 @@ export class P2pViewerController {
     } catch {
       // Once negotiation has completed there is no media timer left. Repeated
       // stats errors must still be covered by the last decoded-frame deadline.
+      if (this.hasHealthyIdleNativeSource(session)) session.lastProgressAt = this.now();
       if (session.mediaReadySent && this.now() - session.lastProgressAt >= P2P_RTP_STALL_TIMEOUT_MS) {
         this.recoverPeer(session, 'media-stalled');
       }
     }
+  }
+
+  private hasHealthyIdleNativeSource(session: ViewerPcSession): boolean {
+    const state = session.pc.iceConnectionState;
+    return session.mediaReadySent && (state === 'connected' || state === 'completed')
+      && session.project?.isNativeVideoIdle() === true;
   }
 
   private stagePresentation(session: ViewerPcSession): { video: HTMLVideoElement; presented: number } | undefined {
@@ -640,7 +649,7 @@ export class P2pViewerController {
     if (session.deliveryConfirmation !== undefined) return;
     session.deliveryConfirmation = setTimeout(() => {
       session.deliveryConfirmation = undefined;
-      if (!this.ownsSession(session) || session.fallbackPending) return;
+      if (!this.ownsSession(session) || session.fallbackPending || this.hasHealthyIdleNativeSource(session)) return;
       const elapsed = this.now() - at, latest = this.stagePresentation(session);
       if (!latest || latest.video !== start.video || elapsed <= 0 || elapsed > 500 || latest.presented < start.presented) return;
       // The two preceding poor windows may cover a path which has just recovered. Confirm at the actual player.

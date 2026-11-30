@@ -9,6 +9,7 @@ import { StatsSampler } from './stats-sampler.js';
 import { decoderCodecName, nvencProtocols, protocolCodec, type ProjectVideoCodecName } from './video-codecs.js';
 import { NativeLinkPressure } from './native-link-pressure.js';
 import { FrameCadence, markNativePlaybackStream } from './frame-cadence.js';
+const nativeStatsFreshMs = 2500;
 export class ProjectPeerReceiver {
   private control?: RTCDataChannel;
   private media?: RTCDataChannel;
@@ -22,6 +23,7 @@ export class ProjectPeerReceiver {
   private observedVideoLoss = 0;
   private nextFeedbackAt = Infinity;
   private firstKeyDue = Infinity;
+  private nativeEncoderReport?: { at: number; decoded: number; quiet: boolean; awaitingOutput: boolean };
   private generation = -1;
   private decoder?: VideoDecoder;
   private config?: VideoDecoderConfig;
@@ -117,6 +119,13 @@ export class ProjectPeerReceiver {
     const message = parseControl(raw);
     if (message.type === 'error') throw new Error(message.message);
     if (message.type === 'stats' && message.generation === this.generation) {
+      if (this.stats.implementation) {
+        const previous = this.nativeEncoderReport;
+        const quiet = message.encodedFrames === this.stats.encodedFrames;
+        const decoded = this.stats.decodedFrames;
+        this.nativeEncoderReport = { at: performance.now(), decoded, quiet: !!previous && quiet,
+          awaitingOutput: !!previous && (!quiet || previous.awaitingOutput) && decoded === previous.decoded };
+      }
       Object.assign(this.stats, { rawFrames: message.rawFrames, encodedFrames: message.encodedFrames, encodedBytes: message.encodedBytes,
         queueDrops: message.queueDrops, expiredDrops: message.expiredDrops, encodeMs: message.encodeMs, filter: message.filter });
     }
@@ -125,6 +134,7 @@ export class ProjectPeerReceiver {
     const native = protocolCodec(this.control?.protocol ?? '');
     if (native ? name !== native : name !== 'vp8' && name !== 'h264') throw new Error('Video codec differs from negotiated channel');
     this.generation = message.generation;
+    this.nativeEncoderReport = undefined;
     this.nextFeedbackAt = Infinity;
     this.firstKeyDue = Infinity;
     this.clearVideo(); this.clock.reset(Boolean(native && message.audio));
@@ -321,6 +331,16 @@ export class ProjectPeerReceiver {
     for (const frame of this.display.splice(0)) frame.close();
     if (this.decoder && this.decoder.state !== 'closed') this.decoder.close();
     this.decoder = undefined;
+  }
+  isNativeVideoIdle(): boolean {
+    const report = this.nativeEncoderReport;
+    // DXGI emits no duplicate pictures on a still desktop. A recurring
+    // encoder report can distinguish that from a dead media/control path.
+    return !!report?.quiet && (!report.awaitingOutput || this.stats.decodedFrames > report.decoded)
+      && performance.now() - report.at < nativeStatsFreshMs && this.control?.readyState === 'open'
+      && this.media?.readyState === 'open' && this.decoder?.state === 'configured' && !this.waitingKey
+      && this.stats.decodedFrames > 0 && this.decodeTimer === undefined && this.fallbackTimer === undefined
+      && !this.pending.size && !this.assembler?.pendingFrames && !this.display.length;
   }
   requestVideoTrack(): void {
     if (!this.closed && this.control?.readyState === 'open') {

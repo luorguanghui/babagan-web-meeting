@@ -56,6 +56,10 @@ export async function openScreenPictureInPicture(options: {
   const ownerDocument = home.ownerDocument;
   const ownerWindow = ownerDocument.defaultView ?? window;
   const client = getClientSnapshot();
+  if (client.host?.platform === 'windows') {
+    // WebView2 routes the Document PiP window through the host's popup policy.
+    return openNativePictureInPicture(video, ownerDocument, onClose);
+  }
   if (client.host?.platform === 'android') {
     if (client.info?.pictureInPicture === undefined) throw new ScreenPictureInPictureError('client-update');
     if (!client.info.pictureInPicture) throw new ScreenPictureInPictureError('unsupported');

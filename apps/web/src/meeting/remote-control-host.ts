@@ -1,5 +1,5 @@
 import type { ClientHost } from '../client/host-bridge.js';
-import { parseRemoteControlMessage, sendRemoteControlMessage, REMOTE_REQUEST_TIMEOUT_MS,
+import { parseRemoteControlMessage, sendRemoteControlMessage, supersedesRemoteHover, REMOTE_REQUEST_TIMEOUT_MS,
   type RemoteEndReason, type RemoteInput } from './remote-control-protocol.js';
 
 interface HostLink {
@@ -18,6 +18,7 @@ interface HostSession {
   unsubscribe: () => void;
   active: boolean;
   pending: Array<RemoteInput | null>;
+  pressedButtons: Set<number>;
   draining: boolean;
   rateWindow: number;
   messageCount: number;
@@ -125,7 +126,7 @@ export class RemoteControlHost {
     this.nextPromptAt = Date.now() + 5_000;
     const nativeId = crypto.randomUUID();
     const session: HostSession = {
-      id, nativeId, link, nickname, nativeHost, active: false, pending: [], draining: false,
+      id, nativeId, link, nickname, nativeHost, active: false, pending: [], pressedButtons: new Set(), draining: false,
       rateWindow: Date.now(), messageCount: 0,
       unsubscribe: nativeHost.subscribe(event => {
         if (event.event === 'remoteControl.stopped' && event.sessionId === nativeId) this.end(session, 'ended', false);
@@ -159,8 +160,15 @@ export class RemoteControlHost {
       this.end(session, 'unavailable');
       return;
     }
-    if (event?.kind === 'move' && session.pending.at(-1)?.kind === 'move') session.pending[session.pending.length - 1] = event;
-    else session.pending.push(event);
+    if (event && session.pending.at(-1)?.kind === 'move'
+      && (event.kind === 'move' || (session.pressedButtons.size === 0 && supersedesRemoteHover(event)))) {
+      session.pending.pop();
+    }
+    if (event?.kind === 'button') {
+      if (event.down) session.pressedButtons.add(event.button);
+      else session.pressedButtons.delete(event.button);
+    } else if (event?.kind === 'release') session.pressedButtons.clear();
+    session.pending.push(event);
     if (!session.draining) void this.drain(session);
   }
 

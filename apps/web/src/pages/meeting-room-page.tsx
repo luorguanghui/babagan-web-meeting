@@ -622,29 +622,19 @@ export function MeetingRoomPage({
     const pendingViewerSignals: ViewerSignal[] = [];
     let viewerSignalTail = Promise.resolve();
     let viewerSignalSequence = 0;
+    let retiredViewerSignalsThrough = 0;
     let acceptedViewerOffer: Pick<ViewerSignal, 'from' | 'generation' | 'sequence'> | undefined;
-    const iceServersFetches = new Map<RequestedIceTurnProvider, Promise<P2pIceServerConfiguration>>();
+    const iceServersFetches = new Map<P2pTurnProvider, Promise<boolean>>();
     let latestViewerIceRequestToken = 0;
     let blockedViewerSignalProvider: RequestedIceTurnProvider | undefined;
-    const fetchIceServersOnce = (requestedProvider: RequestedIceTurnProvider = 'auto'): Promise<P2pIceServerConfiguration> => {
-      if (terminalIceError) return Promise.reject(terminalIceError);
-      const inFlight = iceServersFetches.get(requestedProvider);
-      if (inFlight) return inFlight;
-      const fetchPromise = requestMeetingIceServers(requestedProvider).catch((error: unknown) => {
-        if (error instanceof ApiRequestError && [401, 403, 404, 410].includes(error.status)) {
-          terminalIceError = error;
-          if (retryTimer !== undefined) clearTimeout(retryTimer);
-          if (iceRefreshTimer !== undefined) clearTimeout(iceRefreshTimer);
-          retryTimer = undefined;
-          iceRefreshTimer = undefined;
-          pendingViewerSignals.length = 0;
-        }
-        throw error;
-      }).finally(() => {
-        iceServersFetches.delete(requestedProvider);
-      });
-      iceServersFetches.set(requestedProvider, fetchPromise);
-      return fetchPromise;
+    const isCurrentViewerSignal = (signal: ViewerSignal) => !cancelled && !terminalIceError && signal.sequence > retiredViewerSignalsThrough;
+    const retireViewerSignals = () => {
+      // A released share cannot be revived by an offer waiting for credentials.
+      retiredViewerSignalsThrough = viewerSignalSequence;
+      pendingViewerSignals.length = 0;
+      acceptedViewerOffer = undefined;
+      blockedViewerSignalProvider = undefined;
+      viewerSignalTail = Promise.resolve();
     };
     const configurationMatchesRequest = (
       configuration: P2pIceServerConfiguration,
@@ -655,17 +645,36 @@ export function MeetingRoomPage({
       viewerP2pRef.current?.updateIceServers(configuration.iceServers, configuration.turnProvider);
       scheduleIceRefresh(configuration);
     };
-    const fetchAndApplyIceServers = async (
-      requestedProvider: RequestedIceTurnProvider = 'auto'
-    ): Promise<boolean> => {
+    const fetchAndApplyIceServers = (requestedProvider: RequestedIceTurnProvider = 'auto'): Promise<boolean> => {
+      if (terminalIceError) return Promise.reject(terminalIceError);
+      // Auto and an offer naming coturn resolve to the same provider. Share
+      // the apply operation as well as the HTTP request across those callers.
+      const provider = requestedProvider === 'auto' ? 'coturn' : requestedProvider;
+      const inFlight = iceServersFetches.get(provider);
+      if (inFlight) return inFlight;
       const requestToken = ++latestViewerIceRequestToken;
-      const fresh = await fetchIceServersOnce(requestedProvider);
-      if (!configurationMatchesRequest(fresh, requestedProvider)) {
-        throw new Error(`Requested ${requestedProvider} ICE configuration but received ${fresh.turnProvider}.`);
-      }
-      if (cancelled || terminalIceError || requestToken !== latestViewerIceRequestToken) return false;
-      applyIceConfiguration(fresh);
-      return true;
+      const fetchPromise = requestMeetingIceServers(requestedProvider).then(fresh => {
+        if (!configurationMatchesRequest(fresh, provider)) {
+          throw new Error(`Requested ${provider} ICE configuration but received ${fresh.turnProvider}.`);
+        }
+        if (cancelled || terminalIceError || requestToken !== latestViewerIceRequestToken) return false;
+        applyIceConfiguration(fresh);
+        return true;
+      }).catch((error: unknown) => {
+        if (error instanceof ApiRequestError && [401, 403, 404, 410].includes(error.status)) {
+          terminalIceError = error;
+          if (retryTimer !== undefined) clearTimeout(retryTimer);
+          if (iceRefreshTimer !== undefined) clearTimeout(iceRefreshTimer);
+          retryTimer = undefined;
+          iceRefreshTimer = undefined;
+          pendingViewerSignals.length = 0;
+        }
+        throw error;
+      }).finally(() => {
+        iceServersFetches.delete(provider);
+      });
+      iceServersFetches.set(provider, fetchPromise);
+      return fetchPromise;
     };
     const queuePendingViewerSignals = (): void => {
       const queued = pendingViewerSignals.splice(0);
@@ -730,9 +739,10 @@ export function MeetingRoomPage({
       return viewerP2pRef.current;
     };
     const dispatchViewerSignal = (signal: ViewerSignal): void => {
-      if ((cfRef.current.sourceIdentityRef.current && !cfRelayRequestedRef.current) || cancelled || terminalIceError) return;
+      if ((cfRef.current.sourceIdentityRef.current && !cfRelayRequestedRef.current) || !isCurrentViewerSignal(signal)) return;
       viewerSignalTail = viewerSignalTail.then(async () => {
-        if ((cfRef.current.sourceIdentityRef.current && (!cfRelayRequestedRef.current || signal.from !== cfRef.current.sourceIdentityRef.current)) || cancelled || terminalIceError) return;
+        if ((cfRef.current.sourceIdentityRef.current && (!cfRelayRequestedRef.current || signal.from !== cfRef.current.sourceIdentityRef.current))
+          || !isCurrentViewerSignal(signal)) return;
         if (acceptedViewerOffer && signal.sequence < acceptedViewerOffer.sequence) {
           // A credential retry can replay signaling after a newer offer. Only
           // explicitly matched ICE can be attributed to the current offer.
@@ -765,6 +775,7 @@ export function MeetingRoomPage({
           if (shouldRefreshIceServers && !hasIceRestartSdp(signal.sdp, 'probe')) {
             try {
               const applied = await fetchAndApplyIceServers(requestedProvider);
+              if (!isCurrentViewerSignal(signal)) return;
               if (!applied && (iceConfiguration === undefined
                 || !configurationMatchesRequest(iceConfiguration, requestedProvider))) {
                 blockedViewerSignalProvider = requestedProvider;
@@ -773,7 +784,7 @@ export function MeetingRoomPage({
                 return;
               }
             } catch {
-              if (cancelled || terminalIceError) return;
+              if (!isCurrentViewerSignal(signal)) return;
               blockedViewerSignalProvider = requestedProvider;
               pendingViewerSignals.push(signal);
               scheduleIceServersRetry(requestedProvider);
@@ -880,8 +891,7 @@ export function MeetingRoomPage({
         cfRef.current.announce(publication);
         if (publication) {
           cancelMissingSharer();
-          pendingViewerSignals.length = 0;
-          blockedViewerSignalProvider = undefined;
+          retireViewerSignals();
           pendingFallbackCompletionRef.current = undefined;
           if (previousSharer !== publication.sharerIdentity) {
             cfRelayRequestedRef.current = false;
@@ -895,6 +905,7 @@ export function MeetingRoomPage({
       },
       onShareGone: () => {
         cancelMissingSharer();
+        retireViewerSignals();
         cfRelayRequestedRef.current = false;
         cfRef.current.reset();
         viewerSharerIdentityRef.current = undefined;

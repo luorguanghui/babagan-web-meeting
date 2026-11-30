@@ -1,4 +1,4 @@
-import { parseRemoteControlMessage, sendRemoteControlMessage, REMOTE_LEASE_TIMEOUT_MS, REMOTE_PULSE_INTERVAL_MS,
+import { parseRemoteControlMessage, sendRemoteControlMessage, supersedesRemoteHover, REMOTE_LEASE_TIMEOUT_MS, REMOTE_PULSE_INTERVAL_MS,
   REMOTE_REQUEST_TIMEOUT_MS, type RemoteEndReason, type RemoteInput } from './remote-control-protocol.js';
 
 interface ViewerLink {
@@ -23,6 +23,8 @@ export class RemoteControlViewer {
   private timeout?: ReturnType<typeof setTimeout>;
   private pulse?: ReturnType<typeof setInterval>;
   private lastAck = 0;
+  private pendingMove?: Extract<RemoteInput, { kind: 'move' }>;
+  private readonly pressedButtons = new Set<number>();
 
   getSnapshot = () => this.status;
   subscribe = (listener: () => void) => { this.listeners.add(listener); return () => this.listeners.delete(listener); };
@@ -42,6 +44,7 @@ export class RemoteControlViewer {
       this.finish();
       this.link = undefined;
       channel.removeEventListener('message', receive);
+      channel.removeEventListener('bufferedamountlow', flushMove);
       channel.removeEventListener('close', dispose);
       channel.removeEventListener('error', dispose);
       pc.removeEventListener('connectionstatechange', refresh);
@@ -52,6 +55,9 @@ export class RemoteControlViewer {
       if (this.link !== link) return;
       if (!this.available() && this.id) this.finish('unavailable');
       else if (!this.id) this.updateIdle(this.status?.reason);
+    };
+    const flushMove = () => {
+      if (this.link === link && this.pendingMove && channel.bufferedAmount === 0) this.sendInput(this.pendingMove);
     };
     const receive = (event: MessageEvent) => {
       if (this.link !== link) return;
@@ -72,7 +78,9 @@ export class RemoteControlViewer {
     };
     const link: ViewerLink = { channel, pc, getStream, advertised: false, dispose };
     this.link = link;
+    channel.bufferedAmountLowThreshold = 0;
     channel.addEventListener('message', receive);
+    channel.addEventListener('bufferedamountlow', flushMove);
     channel.addEventListener('close', dispose);
     channel.addEventListener('error', dispose);
     pc.addEventListener('connectionstatechange', refresh);
@@ -91,9 +99,25 @@ export class RemoteControlViewer {
   };
 
   sendInput = (event: RemoteInput): boolean => {
-    if (this.status?.phase !== 'active' || !this.id || !this.link) return false;
-    if (this.available() && sendRemoteControlMessage(this.link.channel, { type: 'input', id: this.id, event })) return true;
-    if (event.kind !== 'move' || !this.available()) this.finish('unavailable');
+    const { id, link } = this;
+    if (this.status?.phase !== 'active' || !id || !link) return false;
+    if (!this.available()) { this.finish('unavailable'); return false; }
+    const pending = this.pendingMove;
+    this.pendingMove = undefined;
+    // Accept the latest position locally without queuing old coordinates ahead of clicks and keys.
+    if (event.kind === 'move' && link.channel.bufferedAmount > 0) { this.pendingMove = event; return true; }
+    if (event.kind !== 'move' && pending && (this.pressedButtons.size > 0 || !supersedesRemoteHover(event))
+      && !sendRemoteControlMessage(link.channel, { type: 'input', id, event: pending })) {
+      this.finish('unavailable'); return false;
+    }
+    if (sendRemoteControlMessage(link.channel, { type: 'input', id, event })) {
+      if (event.kind === 'button') {
+        if (event.down) this.pressedButtons.add(event.button);
+        else this.pressedButtons.delete(event.button);
+      } else if (event.kind === 'release') this.pressedButtons.clear();
+      return true;
+    }
+    if (event.kind !== 'move') this.finish('unavailable');
     return false;
   };
 
@@ -112,6 +136,8 @@ export class RemoteControlViewer {
   private finish(reason?: RemoteEndReason, notify = true): void {
     const id = this.id;
     this.id = undefined;
+    this.pendingMove = undefined;
+    this.pressedButtons.clear();
     clearTimeout(this.timeout);
     clearInterval(this.pulse);
     if (notify && id && this.link) sendRemoteControlMessage(this.link.channel, { type: 'cancel', id });

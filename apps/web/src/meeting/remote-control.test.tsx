@@ -7,8 +7,18 @@ import { parseRemoteControlMessage, remoteScreenPosition } from './remote-contro
 class Channel extends EventTarget {
   readyState: RTCDataChannelState = 'open';
   bufferedAmount = 0;
+  bufferedAmountLowThreshold = 0;
+  bufferWrites = false;
   readonly sent: unknown[] = [];
-  send(message: string) { this.sent.push(JSON.parse(message)); }
+  send(message: string) {
+    this.sent.push(JSON.parse(message));
+    if (this.bufferWrites) this.bufferedAmount += message.length;
+  }
+  drain() {
+    const wasBuffered = this.bufferedAmount > this.bufferedAmountLowThreshold;
+    this.bufferedAmount = 0;
+    if (wasBuffered) this.dispatchEvent(new Event('bufferedamountlow'));
+  }
   receive(message: unknown) { this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(message) })); }
   close() { this.readyState = 'closed'; this.dispatchEvent(new Event('close')); }
 }
@@ -56,7 +66,7 @@ describe('Windows host remote-control authorization', () => {
 
   function setup() {
     let allow!: (result: { allowed: boolean }) => void;
-    const request = vi.fn((method: string) => method === 'remoteControl.request'
+    const request = vi.fn<(method: string, params?: Record<string, unknown>) => Promise<unknown>>(method => method === 'remoteControl.request'
       ? new Promise(resolve => { allow = resolve; }) : Promise.resolve({ ok: true }));
     const native = { platform: 'windows', request, subscribe: () => () => undefined } as unknown as ClientHost;
     const host = new RemoteControlHost(() => native, identity => identity === 'attendee-a' ? 'Alex' : 'Jo');
@@ -118,11 +128,117 @@ describe('Windows host remote-control authorization', () => {
     expect(request.mock.calls.map(([method]) => method)).toEqual(['remoteControl.request', 'remoteControl.stop']);
     dispose();
   });
+
+  it('skips a queued hover bridge round trip when a click provides its own position', async () => {
+    const { request, attach, allow } = setup();
+    const { channel, dispose } = attach('attendee-a');
+    channel.receive({ type: 'request', id: ID });
+    allow(true);
+    await flushMessages();
+    request.mockImplementation(() => new Promise(resolve => setTimeout(() => resolve({ ok: true }), 250)));
+    const input = (event: unknown) => channel.receive({ type: 'input', id: ID, event });
+    const click = { kind: 'button', button: 0, down: true, x: 6000, y: 2048 };
+    input(move);
+    input({ ...move, x: 4000 });
+    input(click);
+    await vi.advanceTimersByTimeAsync(250);
+    expect(request.mock.calls.filter(([method]) => method === 'remoteControl.input').map(([, params]) => params?.event))
+      .toEqual([move, click]);
+    dispose();
+  });
+
+  it('keeps the queued drag move before the button is released', async () => {
+    const { request, attach, allow } = setup();
+    const { channel, dispose } = attach('attendee-a');
+    channel.receive({ type: 'request', id: ID });
+    allow(true);
+    await flushMessages();
+    request.mockImplementation(() => new Promise(resolve => setTimeout(() => resolve({ ok: true }), 250)));
+    const input = (event: unknown) => channel.receive({ type: 'input', id: ID, event });
+    const down = { kind: 'button', button: 0, down: true, x: 500, y: 2048 };
+    const up = { ...down, down: false, x: 6000 };
+    input(down);
+    input(move);
+    input(up);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(request.mock.calls.filter(([method]) => method === 'remoteControl.input').map(([, params]) => params?.event))
+      .toEqual([down, move, up]);
+    dispose();
+  });
 });
 
 describe('remote-control viewer lease', () => {
   beforeEach(() => vi.useFakeTimers());
   afterEach(() => vi.useRealTimers());
+
+  function activeViewer() {
+    const channel = new Channel(), { pc } = connection(), viewer = new RemoteControlViewer();
+    const dispose = viewer.attach(channel as unknown as RTCDataChannel, pc, () => ({} as MediaStream));
+    viewer.setSignalingAvailable(true);
+    channel.receive({ type: 'availability', available: true });
+    viewer.request();
+    const { id } = channel.sent.at(-1) as { id: string };
+    channel.receive({ type: 'granted', id });
+    channel.sent.length = 0;
+    channel.bufferWrites = true;
+    const inputs = () => channel.sent.filter((message): message is { type: 'input'; event: unknown } =>
+      (message as { type: string }).type === 'input').map(message => message.event);
+    return { channel, viewer, dispose, inputs };
+  }
+
+  it('keeps only the newest unsent position while the control channel is buffered', () => {
+    const { channel, viewer, dispose, inputs } = activeViewer();
+    expect(viewer.sendInput({ kind: 'move', x: 100, y: 200 })).toBe(true);
+    for (let x = 101; x <= 160; x++) expect(viewer.sendInput({ kind: 'move', x, y: 200 })).toBe(true);
+    expect(inputs()).toEqual([{ kind: 'move', x: 100, y: 200 }]);
+    channel.drain();
+    expect(inputs()).toEqual([{ kind: 'move', x: 100, y: 200 }, { kind: 'move', x: 160, y: 200 }]);
+    dispose();
+  });
+
+  it('lets an absolute click replace unsent movement and never replays the move after it', () => {
+    const { channel, viewer, dispose, inputs } = activeViewer();
+    const first = { kind: 'move', x: 100, y: 200 } as const;
+    const click = { kind: 'button', button: 0, down: true, x: 300, y: 400 } as const;
+    viewer.sendInput(first);
+    viewer.sendInput({ ...first, x: 200 });
+    expect(viewer.sendInput(click)).toBe(true);
+    expect(viewer.sendInput({ ...click, down: false })).toBe(true);
+    channel.drain();
+    expect(inputs()).toEqual([first, click, { ...click, down: false }]);
+    dispose();
+  });
+
+  it('keeps pending drag movement before scrolling and releasing the held button', () => {
+    const { channel, viewer, dispose, inputs } = activeViewer();
+    const down = { kind: 'button', button: 0, down: true, x: 100, y: 200 } as const;
+    const drag = { kind: 'move', x: 200, y: 200 } as const;
+    const wheel = { kind: 'wheel', x: 300, y: 400, dx: 0, dy: 120 } as const;
+    const up = { ...down, down: false, x: 300, y: 400 };
+    viewer.sendInput(down);
+    viewer.sendInput(drag);
+    viewer.sendInput(wheel);
+    viewer.sendInput(up);
+    channel.drain();
+    expect(inputs()).toEqual([down, drag, wheel, up]);
+    dispose();
+  });
+
+  it('preserves queued movement before a keyboard action and discards it on revoke', () => {
+    const { channel, viewer, dispose, inputs } = activeViewer();
+    const first = { kind: 'move', x: 100, y: 200 } as const;
+    const latest = { ...first, x: 200 };
+    const key = { kind: 'key', code: 'KeyA', down: true } as const;
+    viewer.sendInput(first);
+    viewer.sendInput(latest);
+    expect(viewer.sendInput(key)).toBe(true);
+    expect(inputs()).toEqual([first, latest, key]);
+    viewer.sendInput({ ...latest, x: 300 });
+    viewer.stop();
+    channel.drain();
+    expect(inputs()).toEqual([first, latest, key]);
+    dispose();
+  });
 
   it('rejects a stale grant and stops forwarding input after the heartbeat expires', async () => {
     const channel = new Channel(), { pc } = connection();

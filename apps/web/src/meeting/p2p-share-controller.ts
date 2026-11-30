@@ -274,6 +274,7 @@ class P2pShareControllerImpl implements P2pShareController {
   private readonly diagnosticKeys = new Map<string, string>();
   private nextRetryToken = 0;
   private readonly pendingRetryTokens = new Map<string, number>();
+  private pendingRoster?: Set<string>;
 
   constructor(private readonly deps: P2pShareControllerDependencies) {
     this.createPeerConnection = deps.createPeerConnection
@@ -294,9 +295,13 @@ class P2pShareControllerImpl implements P2pShareController {
   ): Promise<void> {
     this.activeStream = stream;
     this.activeOptions = options;
+    const roster = this.pendingRoster = new Set(viewers.map(viewer => viewer.identity));
     const iceConfiguration = await this.resolveIceServers(recoverNegotiating);
+    if (this.pendingRoster !== roster) return;
+    this.pendingRoster = undefined;
     const sessionsToEstablish: ViewerSession[] = [];
     for (const viewer of viewers) {
+      if (!roster.has(viewer.identity)) continue;
       const existing = this.sessions.get(viewer.identity);
       // A viewer that left and rejoined starts a fresh session; p2p/fallback sessions keep running.
       if (existing && existing.state !== 'closed'
@@ -374,6 +379,7 @@ class P2pShareControllerImpl implements P2pShareController {
   }
 
   handleViewerLeft(identity: string): void {
+    this.pendingRoster?.delete(identity);
     this.rtpRecoveryViewers.delete(identity);
     this.diagnosticKeys.delete(identity);
     this.failedNativeCodecs.delete(identity);
@@ -503,9 +509,14 @@ class P2pShareControllerImpl implements P2pShareController {
   }
 
   async retryAll(viewers: Peer[]): Promise<void> {
-    if (this.activeStream === undefined || this.activeOptions === undefined) return;
+    const stream = this.activeStream;
+    const options = this.activeOptions;
+    if (stream === undefined || options === undefined) return;
     this.pendingRetryTokens.clear();
+    const roster = this.pendingRoster = new Set(viewers.map(viewer => viewer.identity));
     const iceConfiguration = await this.resolveIceServers(true);
+    if (this.pendingRoster !== roster) return;
+    this.pendingRoster = undefined;
     for (const session of this.sessions.values()) {
       if (session.state !== 'closed') {
         this.clearTimers(session);
@@ -515,7 +526,8 @@ class P2pShareControllerImpl implements P2pShareController {
     this.sessions.clear();
     const sessionsToEstablish: ViewerSession[] = [];
     for (const viewer of viewers) {
-      const session = this.createSession(viewer.identity, this.activeStream, this.activeOptions, iceConfiguration, 'manual');
+      if (!roster.has(viewer.identity)) continue;
+      const session = this.createSession(viewer.identity, stream, options, iceConfiguration, 'manual');
       sessionsToEstablish.push(session);
     }
 
@@ -531,6 +543,7 @@ class P2pShareControllerImpl implements P2pShareController {
     this.iceRefreshTimer = undefined;
     this.activeStream = undefined;
     this.activeOptions = undefined;
+    this.pendingRoster = undefined;
     this.rtpRecoveryViewers.clear();
     this.diagnosticKeys.clear();
     this.failedNativeCodecs.clear();
@@ -661,7 +674,10 @@ class P2pShareControllerImpl implements P2pShareController {
       || iceConfigurationExpiresSoon(this.iceConfiguration, this.nowMs() / 1_000)) {
       // Refresh before creating a PC, but retain the current configuration
       // until the request succeeds so an outage cannot erase active ICE state.
-      this.refreshIceServers(normalizeP2pIceServerConfiguration(await this.fetchIceServers()));
+      const stream = this.activeStream;
+      const configuration = normalizeP2pIceServerConfiguration(await this.fetchIceServers());
+      if (this.activeStream === stream) this.refreshIceServers(configuration);
+      return configuration;
     }
     return this.iceConfiguration!;
   }
@@ -913,7 +929,7 @@ class P2pShareControllerImpl implements P2pShareController {
    * B→A does not) on the SFU forever.
    */
   private async handleNegotiationTimeout(session: ViewerSession): Promise<void> {
-    if (session.state !== 'negotiating') return;
+    if (session.state !== 'negotiating' || session.mediaReadyConfirmed) return;
     session.lastIceRetry = { reason: 'negotiation-timeout', at: this.nowMs() };
     if (session.autoRetried) {
       this.fallback(session, 'negotiation-timeout');
@@ -927,7 +943,7 @@ class P2pShareControllerImpl implements P2pShareController {
     const iceConfiguration = await this.resolveIceServers(true).catch(() => undefined);
     // The viewer left, the share stopped, or a retry already replaced this
     // session while the credential refresh was in flight.
-    if (this.sessions.get(session.identity) !== session || session.state !== 'negotiating') return;
+    if (this.sessions.get(session.identity) !== session || session.state !== 'negotiating' || session.mediaReadyConfirmed) return;
     if (iceConfiguration === undefined) {
       this.fallback(session, 'negotiation-timeout');
       return;

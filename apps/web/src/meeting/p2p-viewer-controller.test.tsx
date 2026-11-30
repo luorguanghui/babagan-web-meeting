@@ -15,7 +15,7 @@ import {
 } from './p2p-viewer-controller.js';
 import { advertiseRemoteControl, hasRemoteControl, REMOTE_CONTROL_CHANNEL, REMOTE_CONTROL_CHANNEL_OPTIONS } from './remote-control-protocol.js';
 import { NATIVE_DELIVERY_FALLBACK } from './motion-delivery.js';
-import { CONTROL_LABEL } from './software-media/protocol.js';
+import { CONTROL_LABEL, MEDIA_LABEL, fragmentFrame } from './software-media/protocol.js';
 
 const iceServers: RTCIceServer[] = [{ urls: ['stun:stun.example.test:3478'] }];
 
@@ -1189,6 +1189,62 @@ describe('p2p viewer controller', () => {
     controller.close();
     expect(await controller.getStatsReport()).toBeUndefined();
   });
+
+  it.each(['encoder-resumes-without-delivery', 'last-update-was-lost', 'stats-stop'] as const)(
+    'keeps a still native desktop connected, then recovers when %s', async failure => {
+      const canvas = document.createElement('canvas');
+      const track = { kind: 'video', muted: false, requestFrame() {}, stop() {} };
+      Object.assign(canvas, { captureStream: () => ({ getVideoTracks: () => [track], getTracks: () => [track] }),
+        getContext: () => ({ drawImage() {} }) });
+      const create = document.createElement.bind(document);
+      const elements = vi.spyOn(document, 'createElement').mockImplementation((tag, options) =>
+        tag === 'canvas' ? canvas : create(tag, options));
+      vi.stubGlobal('EncodedVideoChunk', class {});
+      vi.stubGlobal('VideoDecoder', class {
+        static async isConfigSupported() { return { supported: true }; }
+        state = 'configured'; decodeQueueSize = 0;
+        constructor(private readonly init: VideoDecoderInit) {}
+        configure() {}
+        close() { this.state = 'closed'; }
+        decode() { this.init.output({ displayWidth: 1920, displayHeight: 1080, close() {} } as VideoFrame); }
+      });
+      const { controller, signaling, runHealthCheck } = makeHarness();
+      try {
+        await controller.acceptOffer('sharer-1', 'offer');
+        const pc = FakeRTCPeerConnection.instances[0];
+        pc.setIceConnectionState('connected');
+        const control = { label: CONTROL_LABEL, protocol: 'hevc_nvenc', readyState: 'open',
+          close() {}, send: vi.fn(), onmessage: vi.fn() };
+        const media = { label: MEDIA_LABEL, readyState: 'open', close() {}, onmessage: vi.fn() };
+        pc.ondatachannel!({ channel: control } as unknown as RTCDataChannelEvent);
+        pc.ondatachannel!({ channel: media } as unknown as RTCDataChannelEvent);
+        const report = (message: Record<string, unknown>) => control.onmessage({ data: JSON.stringify({ generation: 2, ...message }) });
+        report({ type: 'config', codec: 'hev1.1.6.L123.90', width: 1920, height: 1080, audio: false });
+        await vi.advanceTimersByTimeAsync(0);
+        const [picture] = fragmentFrame({ kind: 'video', id: 0, keyframe: true, timestampUs: 1000, data: new Uint8Array(64) }, 2, 12_288);
+        media.onmessage({ data: picture });
+        await runHealthCheck();
+        expect(controller.getState()).toBe('p2p');
+        const encodeReport = (encodedFrames: number) => report({ type: 'stats', encodedFrames, rawFrames: encodedFrames,
+          encodedBytes: encodedFrames * 64, queueDrops: 0, expiredDrops: 0, encodeMs: 0, filter: 1, width: 1920, height: 1080 });
+        for (let i = 0; i < 8; i++) {
+          await vi.advanceTimersByTimeAsync(1000);
+          encodeReport(1);
+          await runHealthCheck();
+        }
+        expect(signaling.sendRetry).not.toHaveBeenCalled();
+        for (let i = 0; i < 8; i++) {
+          await vi.advanceTimersByTimeAsync(1000);
+          if (failure === 'encoder-resumes-without-delivery') encodeReport(i + 2);
+          else if (failure === 'last-update-was-lost') encodeReport(2);
+          await runHealthCheck();
+        }
+        expect(signaling.sendRetry).toHaveBeenCalledExactlyOnceWith('sharer-1');
+      } finally {
+        controller.close(); elements.mockRestore(); vi.unstubAllGlobals();
+      }
+    }
+  );
 
   it('requests peer recovery after inbound video RTP stops growing for five seconds', async () => {
     let now = 0;
