@@ -40,3 +40,9 @@ Windows 的第一段异常先出现在发送提交，第二段主要发生在重
 健康直连另跑一轮，候选两路有效编码约 8.73 和 8.76 Mbps，末段实际呈现约 53.2 和 55.2 fps，均保持原生。两种条件每个版本仅跑了一次，实验涵盖合成 AV1 画面和音频，H.265 的乱序与重组覆盖自动化回归。生产 Windows、Android 和公网链路仍需现场复测。
 
 对照原始记录为 `output/native-validation/cold-1796048279541`、`cold-1796048415907` 和 `cold-1796048597469`。汇总在 `output/native-queue-recovery/queue-recovery-comparison.json` 与 `full-candidate-details.json`。
+
+## 生产发布
+
+2026-11-30 23:36（香港时间），生产网页由 `c0364f1a64b215b59ef4d4be8fc5bb8c5f673323` 更新为 `683e402b609081203dc944c041e0e1265fae7e8f`。首次磁盘预检在容器切换前停止。回收约 1.19 GB 闲置 Docker 构建缓存后重新核验，确认开放会议为零再发布。归档 SHA-256 为 `878ad37159ab61937fbae0cfd4d65c09ec7e1b382a63b5c4cb7c9e12d16444d7`。
+
+发布和回滚记录在 `var/releases/update-20261130T153604Z-2587811/`。五项服务均健康，公网 `/health/live` 和 `/health/ready` 正常。首页、`/client`、`index-DvYQ_Ton.js` 和 `index-D9bQa3Vq.css` 匹配发布包 SHA-256。线上 API 提交为 `8704ddce812b41cdb9184b19cca1a5b36b87fcf5`，Windows 稳定渠道为 0.1.21（序号 22）。
