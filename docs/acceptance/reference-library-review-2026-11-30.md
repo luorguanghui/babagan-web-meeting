@@ -40,3 +40,7 @@
 两轮候选保持原生，基线有一路 AV1 转到 RTP。H.265 后一轮的最坏单路停顿仍超过基线，AV1 限速后的部分观看链路末段仍只有 52–55 fps。健康直连里候选的末段实际呈现为 AV1 57.8–58.4 fps、H.265 两路 59.6 fps。实验说明浏览器积压下降，实际失效网络和不同网卡组合仍需单独验收。
 
 本机原始记录在 `output/native-validation`，基线 `cold-1796015658168`，首轮候选 `cold-1796015739604`，完整候选复测 `cold-1796015885577`。 [直连和限速复现](../../apps/native-capture/diagnostics/COLD-JOINS.md)
+
+## 生产发布
+
+2026-11-30 13:26（香港时间）从 `fa4c7de53a5adb8ba23a281a135106f506fe19fe` 更新生产网页至 `ecf0aa788bdb7aa57b95f01dc5e84017934180b1`。发布记录为 `var/releases/update-20261130T052618Z-2424226/release.json`。线上首页、`/client`、`index-CREKfWXk.js` 和 `index-D9bQa3Vq.css` 与发布包逐字节一致，`/health/live` 和 `/health/ready` 正常，五个生产服务均健康。当前原生安装包为 Windows 0.1.20（发布序号 21）及 Android 0.1.6。真实失效网络的直连率和手机端的剩余卡顿仍待现场复测。
