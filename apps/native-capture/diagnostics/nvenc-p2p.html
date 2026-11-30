@@ -9,8 +9,10 @@ import { observeTransitionVideo } from './transition-observer.mjs';
 import { coldTrace } from './cold-trace.mjs';
 import { qualityPanel } from './quality-panel.mjs';
 import { PlaybackClock } from '/apps/web/src/meeting/software-media/playback-clock.ts';
+import { RemoteControlHost } from '/apps/web/src/meeting/remote-control-host.ts';
+import { RemoteControlViewer } from '/apps/web/src/meeting/remote-control-viewer.ts';
 
-const { role, session, sound, denyAv1, transition } = Object.fromEntries(new URLSearchParams(location.search));
+const { role, session, sound, denyAv1, transition, control } = Object.fromEntries(new URLSearchParams(location.search));
 const cold = new URLSearchParams(location.search).has('cold') ? coldTrace() : undefined;
 window.coldEvents = () => cold?.events;
 const identity = role === 'viewer' ? new URLSearchParams(location.search).get('id') ?? 'viewer' : 'sender';
@@ -23,10 +25,11 @@ const motion = role === 'viewer' && transition ? observeTransitionVideo(video, t
 const iceServersForTest = globalThis.testTurn ? [globalThis.testTurn] : [];
 const relayPolicy = globalThis.testTurn ? 'relay' : 'all';
 const errors = [], offers = [], channels = [];
+const receiveTracks = [];
 const decoderSupport = {}, physicalDecoderSupport = {};
 const drawAges = [];
 const decodedAt = new WeakMap(), holdTimes = [];
-let audioContext, oscillator, toneTrack, meter, audioPackets = 0, alreadyDrawn = false, sameTaskDraws = 0;
+let audioContext, oscillator, toneTrack, meter, meteredStream, audioPackets = 0, alreadyDrawn = false, sameTaskDraws = 0;
 let audioProbe, audioWorkletProbe;
 const measureTone = async (context, input, onReport, event) => {
   await context.audioWorklet.addModule(new URL('./audio-gap-meter.worklet.js', import.meta.url));
@@ -54,6 +57,23 @@ function count(field, increment = 1) {
   seconds[second][field] += increment;
 }
 let share, viewer, pc, track, presentedFrames = 0, presentationPath;
+let controlledInputs = 0;
+const remoteViewer = control === '1' && role === 'viewer' ? new RemoteControlViewer() : undefined;
+const remoteHost = control === '1' && role !== 'viewer' ? new RemoteControlHost(() => ({
+  subscribe: () => () => {},
+  request: async method => {
+    if (method === 'remoteControl.request') return { allowed: true };
+    if (method === 'remoteControl.input') controlledInputs++;
+    return { ok: true };
+  }
+}), id => id) : undefined;
+remoteViewer?.setSignalingAvailable(true);
+remoteHost?.setSignalingAvailable(true);
+window.nativeRtpControlInputs = () => controlledInputs;
+window.tryNativeRtpControl = () => {
+  if (remoteViewer?.getSnapshot()?.phase === 'ready') remoteViewer.request();
+  return remoteViewer?.getSnapshot()?.phase === 'active' && remoteViewer.sendInput({ kind: 'move', x: 12000, y: 8000 });
+};
 let sampleQuality;
 window.setQualityReference = encoded => {
   const { x, y, w, h } = qualityPanel;
@@ -82,6 +102,7 @@ const report = reason => errors.push(String(reason));
 const send = type => (to, value, generation) => bus.postMessage({ type, value, generation, from: identity, to });
 const peer = (iceServers, iceTransportPolicy) => {
   pc = new RTCPeerConnection({ iceServers, iceTransportPolicy: iceTransportPolicy ?? relayPolicy });
+  pc.addEventListener('track', event => receiveTracks.push({ kind: event.track.kind, streams: event.streams.map(stream => stream.id) }));
   if (cold) {
     const create = pc.createDataChannel.bind(pc);
     pc.createDataChannel = (...args) => {const ch=create(...args);cold.channel(ch);return ch;};
@@ -175,7 +196,8 @@ if (role === 'viewer') {
   };
   viewer = new P2pViewerController({ sendAnswer: send('answer'), sendIce: send('ice'), sendMediaReady: send('mediaReady'),
     sendRetry: send('retry'), sendBye: send('bye') }, iceServersForTest, { iceTransportPolicy: relayPolicy,
-    createPeerConnection: peer, getPlaybackElement: () => video, onFallback: () => report('Viewer switched to SFU'), onProjectMediaError: report
+    createPeerConnection: peer, getPlaybackElement: () => video, onFallback: () => report('Viewer switched to SFU'), onProjectMediaError: report,
+    ...(remoteViewer ? { attachRemoteControl: (channel, pc, getStream) => remoteViewer.attach(channel, pc, getStream) } : {})
   });
   viewer.subscribe(() => {
     const stream = viewer.getStream();
@@ -184,13 +206,18 @@ if (role === 'viewer') {
       video.srcObject = stream;
       void video.play().catch(report); void motion?.attach(stream).catch(report);
     }
-    if (withAudio && stream?.getAudioTracks().length && !meter) {
-      audioContext = new AudioContext({ sampleRate: 48000 }); meter = audioContext.createAnalyser();
-      const silent = audioContext.createGain(); silent.gain.value = 0;
-      const source = audioContext.createMediaStreamSource(stream);
-      source.connect(meter).connect(silent).connect(audioContext.destination);
-      if (cold) void measureTone(audioContext, source, state => { audioProbe = state; }, 'audioGap').catch(report);
-      void audioContext.resume().catch(report);
+    if (withAudio && stream?.getAudioTracks().length && meteredStream !== stream) {
+      void audioContext?.close().catch(report);
+      meteredStream = stream;
+      audioProbe = undefined;
+      const context = audioContext = new AudioContext({ sampleRate: 48000 });
+      meter = context.createAnalyser();
+      const silent = context.createGain(); silent.gain.value = 0;
+      const source = context.createMediaStreamSource(stream);
+      source.connect(meter).connect(silent).connect(context.destination);
+      if (cold) void measureTone(context, source, state => { if (meteredStream === stream) audioProbe = state; }, 'audioGap')
+        .catch(error => { if (meteredStream === stream) report(error); });
+      void context.resume().catch(error => { if (meteredStream === stream) report(error); });
     }
   });
   const presented = (_time, metadata) => {
@@ -203,6 +230,7 @@ if (role === 'viewer') {
 } else {
   share = createP2pShareController({ ...(cold ? { createProjectSender: options => cold.sender(options) } : {}), slug: 'synthetic', iceTransportPolicy: relayPolicy, fetchIceServers: async () => iceServersForTest, createPeerConnection: peer,
     onViewerFallback: () => report('Sender switched to SFU'), onProjectMediaError: report,
+    ...(remoteHost ? { attachNativeRemoteControl: (id, transport, track) => remoteHost.attachTransport(id, transport, track) } : {}),
     signaling: { sendOffer: (_to, sdp, generation) => {
       cold?.mark('offer', /^m=video /m.test(sdp) ? 'rtp' : 'sctp', generation, _to);
       offers.push({ videoRtp: /^m=video /m.test(sdp), application: /^m=application /m.test(sdp) });
@@ -227,6 +255,10 @@ bus.onmessage = async ({ data: { type, value, generation, to, from } }) => {
 
 window.prepare = async ({ port, token }) => {
   track = await openNativeVideoTrack({ port, token }, 60, { sourcePolicy: 'single-active-monitor' });
+  if (remoteHost) {
+    const settings = track.getSettings.bind(track);
+    track.getSettings = () => ({ ...settings(), displaySurface: 'monitor' });
+  }
 };
 window.start = async ({ port, token, bitrate, codec = 'auto', viewerIds = ['viewer'], engine = 'native-auto' }) => {
   if (!track) await window.prepare({ port, token });
@@ -270,11 +302,13 @@ window.snapshot = async () => {
     project: share?.getEncodingDiagnostics().get('viewer')?.project ?? viewer?.getProjectStats(),
     advertisedCodecs: track ? getNativeNvencSource(track)?.codecs : undefined, decoderSupport, physicalDecoderSupport,
     capture: track ? getNativePacingStats(track) : undefined,
-    channels, offers, transport, errors, presentedFrames, sameTaskDraws,
+    channels, offers, transport, errors, presentedFrames, sameTaskDraws, receiveTracks,
+    displayedTracks: video.srcObject?.getTracks().map(({ kind, readyState, muted }) => ({ kind, readyState, muted })),
     elementDropped: video.getVideoPlaybackQuality().droppedVideoFrames, drawAges: drawAges.splice(0),
     audioPackets, audioRms, audioProbe, audioWorkletProbe, timeline, holdTimes: holdTimes.splice(0), videoWidth: video.videoWidth, videoHeight: video.videoHeight };
 };
 window.shutdown = async () => {
+  remoteViewer?.stop(); remoteHost?.stop();
   motion?.stop(); await share?.stop(); viewer?.close(); track?.stop(); oscillator?.stop(); toneTrack?.stop(); await audioContext?.close(); bus.close();
 };
 </script>

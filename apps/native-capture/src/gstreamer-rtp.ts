@@ -1,0 +1,415 @@
+import { execFile, spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { NATIVE_VIDEO_CODECS, P2P_MESSAGE_MAX_BYTES, screenVideoBitrateBudget, type NativeCaptureFormat, type NativeVideoCodec } from '@meeting/contracts';
+import { WebSocket, type RawData } from 'ws';
+import type { CaptureNvencStreams, NativeNvencSubscription } from './nvenc-http.js';
+import type { NvencFrame } from './nvenc.js';
+
+const maxPeers = 4;
+const maxAudioBytes = 4096;
+const maxControlBytes = P2P_MESSAGE_MAX_BYTES;
+const maxQueuedControlBytes = 128 * 1024;
+const maxEncodedFrameBytes = 2 * 1024 * 1024;
+const minimumVideoBitrate = 100_000;
+const startTimeoutMs = 8000;
+const replacementTimeoutMs = 2000;
+
+type Json = Record<string, unknown>;
+interface NativeIceServer { urls: string | string[]; username?: string; credential?: string }
+interface NativeCandidate { candidate: string; sdpMLineIndex: number; sdpMid?: string | null }
+export interface NativeRtpStart {
+  type: 'start';
+  codec: NativeVideoCodec;
+  maxBitrate: number;
+  audio: boolean;
+  remoteControl: boolean;
+  iceServers: NativeIceServer[];
+  iceTransportPolicy: 'all' | 'relay';
+}
+export type NativeRtpCommand = NativeRtpStart | { type: 'answer'; sdp: string }
+  | { type: 'candidate'; candidate: NativeCandidate | null } | { type: 'control'; message: string }
+  | { type: 'bitrate'; maxBitrate: number };
+export interface NativeRtpPeer {
+  readonly done: Promise<void>;
+  control(command: Exclude<NativeRtpCommand, NativeRtpStart>): void;
+  video(frame: NvencFrame): void;
+  audio(data: Buffer, timestampUs: number): void;
+  stop(): void;
+}
+export interface NativeRtpRuntime {
+  probe(signal: AbortSignal): Promise<readonly NativeVideoCodec[]>;
+  start(format: NativeCaptureFormat, command: NativeRtpStart, onEvent: (event: Json) => void): NativeRtpPeer;
+}
+
+function record(value: unknown): value is Json {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+function boundedText(value: unknown, bytes: number): value is string {
+  return typeof value === 'string' && Buffer.byteLength(value) > 0 && Buffer.byteLength(value) <= bytes;
+}
+function candidate(value: unknown): value is NativeCandidate | null {
+  return value === null || record(value)
+    && (value.candidate === '' || boundedText(value.candidate, 2048) && value.candidate.startsWith('candidate:'))
+    && typeof value.sdpMLineIndex === 'number'
+    && Number.isInteger(value.sdpMLineIndex) && value.sdpMLineIndex >= 0 && value.sdpMLineIndex <= 31
+    && (value.sdpMid == null || boundedText(value.sdpMid, 64));
+}
+function iceServer(value: unknown): value is NativeIceServer {
+  if (!record(value) || Object.keys(value).some(key => !['urls', 'username', 'credential'].includes(key))) return false;
+  const urls = Array.isArray(value.urls) ? value.urls : [value.urls];
+  return urls.length > 0 && urls.length <= 8 && urls.every(url => boundedText(url, 1024) && /^(?:stuns?|turns?):[^\s]+$/i.test(url))
+    && (value.username === undefined || boundedText(value.username, 1024))
+    && (value.credential === undefined || boundedText(value.credential, 1024));
+}
+function bitrate(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 100_000 && value <= 40_000_000;
+}
+function videoBudget(settings: NativeRtpStart, wireBps = settings.maxBitrate): number {
+  return screenVideoBitrateBudget(wireBps, settings.audio ? undefined : 0);
+}
+function command(value: unknown): NativeRtpCommand | undefined {
+  if (!record(value)) return undefined;
+  const fields = Object.keys(value).length;
+  switch (value.type) {
+    case 'start':
+      if (fields === 7 && NATIVE_VIDEO_CODECS.some(codec => codec === value.codec) && bitrate(value.maxBitrate)
+        && typeof value.audio === 'boolean' && typeof value.remoteControl === 'boolean'
+        && (value.iceTransportPolicy === 'all' || value.iceTransportPolicy === 'relay')
+        && Array.isArray(value.iceServers) && value.iceServers.length <= 8 && value.iceServers.every(iceServer)) {
+        return { type: 'start', codec: value.codec as NativeVideoCodec, maxBitrate: value.maxBitrate, audio: value.audio,
+          remoteControl: value.remoteControl, iceServers: value.iceServers, iceTransportPolicy: value.iceTransportPolicy };
+      }
+      break;
+    case 'answer':
+      if (fields === 2 && boundedText(value.sdp, maxControlBytes) && /^v=0\r?\n/.test(value.sdp)) return { type: 'answer', sdp: value.sdp };
+      break;
+    case 'candidate':
+      if (fields === 2 && candidate(value.candidate)) return { type: 'candidate', candidate: value.candidate };
+      break;
+    case 'control':
+      if (fields === 2 && boundedText(value.message, 8192)) return { type: 'control', message: value.message };
+      break;
+    case 'bitrate':
+      if (fields === 2 && bitrate(value.maxBitrate)) return { type: 'bitrate', maxBitrate: value.maxBitrate };
+      break;
+  }
+}
+function received(data: RawData): Buffer {
+  return Buffer.isBuffer(data) ? data : Array.isArray(data) ? Buffer.concat(data) : Buffer.from(data);
+}
+function writeEvent(socket: WebSocket, event: Json): void {
+  if (socket.readyState !== WebSocket.OPEN) return;
+  const json = JSON.stringify(event);
+  if (Buffer.byteLength(json) <= maxControlBytes && socket.bufferedAmount <= maxQueuedControlBytes) socket.send(json);
+  else socket.close(1011, 'Native RTP signaling did not drain');
+}
+
+interface EncoderLane { bitrate: number; subscription?: NativeNvencSubscription; timeout?: ReturnType<typeof setTimeout> }
+interface RtpClient {
+  socket: WebSocket;
+  peer?: NativeRtpPeer;
+  timer: ReturnType<typeof setTimeout>;
+  settings?: NativeRtpStart;
+  audioTimestamp?: number;
+  active?: EncoderLane;
+  replacement?: EncoderLane;
+  bitrateTimer?: ReturnType<typeof setTimeout>;
+  estimate?: number;
+  lastKeyframeRequest?: number;
+  lastVideoCaptureUs?: number;
+}
+export class CaptureGstreamerRtpSessions {
+  private readonly clients = new Set<RtpClient>();
+  private readonly peers = new Set<NativeRtpPeer>();
+  private closed = false;
+  constructor(private readonly runtime: NativeRtpRuntime, private readonly format: NativeCaptureFormat,
+    private readonly codecs: readonly NativeVideoCodec[], private readonly encoders: CaptureNvencStreams) {}
+
+  get hasRoom(): boolean { return !this.closed && this.clients.size < maxPeers && this.peers.size < maxPeers; }
+  accept(socket: WebSocket): void {
+    if (!this.hasRoom) { socket.close(1013, 'Native RTP is busy'); return; }
+    const client: RtpClient = { socket, timer: setTimeout(() => this.fail(client, 'Native RTP offer timed out.'), startTimeoutMs) };
+    this.clients.add(client);
+    socket.once('close', () => this.remove(client));
+    socket.on('error', () => this.fail(client, 'Native RTP signaling interrupted.'));
+    socket.on('message', (raw, binary) => {
+      if (!this.clients.has(client)) return;
+      try { this.message(client, received(raw), binary); }
+      catch { this.fail(client, 'Invalid native RTP message.'); }
+    });
+  }
+  async stop(): Promise<void> {
+    this.closed = true;
+    const closing = Array.from(this.peers, ({ done }) => done);
+    for (const client of this.clients) {
+      this.remove(client);
+      client.socket.terminate();
+    }
+    await Promise.allSettled(closing);
+  }
+  private message(client: RtpClient, data: Buffer, binary: boolean): void {
+    if (binary) {
+      if (!client.settings?.audio || !client.peer || data.length <= 8 || data.length > maxAudioBytes + 8) throw new Error('Invalid audio');
+      const timestampUs = Number(data.readBigUInt64BE(0));
+      if (!Number.isSafeInteger(timestampUs) || timestampUs <= 0) throw new Error('Invalid audio timestamp');
+      if (timestampUs <= (client.audioTimestamp ?? 0)) return;
+      client.audioTimestamp = timestampUs;
+      client.peer.audio(data.subarray(8), timestampUs);
+      return;
+    }
+    const next = command(JSON.parse(data.toString('utf8')) as unknown);
+    if (!next) throw new Error('Invalid control');
+    if (next.type === 'start') {
+      if (client.peer || this.peers.size >= maxPeers || !this.codecs.includes(next.codec)) throw new Error('Unavailable encoder');
+      const videoBps = videoBudget(next);
+      if (videoBps < minimumVideoBitrate) {
+        this.fail(client, 'The selected wire bitrate is too low for native RTP.'); return;
+      }
+      client.settings = next;
+      const peer = this.runtime.start(this.format, next, event => {
+        if (!this.clients.has(client)) return;
+        if (event.type === 'offer') clearTimeout(client.timer);
+        if (event.type === 'error') {
+          this.fail(client, boundedText(event.message, 512) ? event.message : 'Native RTP stopped.');
+        } else if (event.type === 'keyframe') {
+          this.replayStillKeyframe(client);
+        } else if (event.type === 'estimated-bitrate' && typeof event.bitsPerSecond === 'number') {
+          client.estimate = Math.max(100_000, Math.floor(event.bitsPerSecond / 100_000) * 100_000);
+          this.scheduleBitrate(client);
+        } else {
+          writeEvent(client.socket, event);
+        }
+      });
+      this.peers.add(peer);
+      void peer.done.finally(() => {
+        this.peers.delete(peer);
+        if (this.clients.has(client)) this.fail(client, 'Native RTP sender exited.');
+      }).catch(() => undefined);
+      if (!this.clients.has(client)) { peer.stop(); return; }
+      client.peer = peer;
+      this.subscribe(client, next, videoBps, false);
+      return;
+    }
+    if (!client.peer || (next.type === 'control' && !client.settings?.remoteControl)) throw new Error('Native RTP has not started');
+    if (next.type === 'bitrate' && client.settings) {
+      if (videoBudget(client.settings, next.maxBitrate) < minimumVideoBitrate) {
+        this.fail(client, 'The selected wire bitrate is too low for native RTP.'); return;
+      }
+      client.settings.maxBitrate = next.maxBitrate;
+      client.peer.control(next);
+      this.scheduleBitrate(client);
+      return;
+    }
+    client.peer.control(next);
+  }
+  private bitrateTarget(client: RtpClient): number {
+    const settings = client.settings!;
+    const wireBps = Math.min(settings.maxBitrate, client.estimate ?? Infinity);
+    return Math.max(minimumVideoBitrate, videoBudget(settings, wireBps));
+  }
+  private scheduleBitrate(client: RtpClient): void {
+    client.bitrateTimer ??= setTimeout(() => {
+      client.bitrateTimer = undefined;
+      if (!this.clients.has(client) || !client.settings || !client.active || client.replacement) return;
+      const target = this.bitrateTarget(client);
+      const current = client.active.bitrate;
+      if (current <= videoBudget(client.settings) && Math.abs(target - current) < current * 0.2) return;
+      this.subscribe(client, client.settings, target, true);
+    }, 500);
+  }
+  private subscribe(client: RtpClient, settings: NativeRtpStart, bitRate: number, replacing: boolean): void {
+    const lane: EncoderLane = { bitrate: bitRate };
+    if (replacing) {
+      client.replacement = lane;
+      lane.timeout = setTimeout(() => this.dropEncoder(client, lane), replacementTimeoutMs);
+    } else client.active = lane;
+    const onFailure = () => {
+      if (client.replacement === lane) this.dropEncoder(client, lane);
+      else if (client.active === lane) this.fail(client, 'The native NVENC input stopped.');
+    };
+    try {
+      lane.subscription = this.encoders.subscribe(bitRate, settings.codec, {
+        isOpen: () => this.clients.has(client) && (client.active === lane || client.replacement === lane),
+        onFrame: frame => {
+          if (client.replacement === lane) {
+            if (!frame.keyframe || frame.captureUs < (client.lastVideoCaptureUs ?? 0)) return;
+            const target = this.bitrateTarget(client);
+            if (bitRate > videoBudget(settings) || Math.abs(target - bitRate) >= bitRate * 0.2) {
+              this.dropEncoder(client, lane);
+              this.scheduleBitrate(client);
+              return;
+            }
+            const old = client.active;
+            clearTimeout(lane.timeout);
+            client.replacement = undefined; client.active = lane;
+            old?.subscription?.stop();
+          }
+          if (client.active === lane) {
+            client.lastVideoCaptureUs = frame.captureUs;
+            client.peer?.video(frame);
+          }
+        },
+        onError: onFailure,
+        onClose: onFailure
+      });
+      if (!this.clients.has(client) || (client.active !== lane && client.replacement !== lane)) lane.subscription.stop();
+    } catch { onFailure(); }
+  }
+  private dropEncoder(client: RtpClient, lane: EncoderLane): void {
+    if (client.replacement === lane) client.replacement = undefined;
+    clearTimeout(lane.timeout);
+    lane.subscription?.stop();
+  }
+  private replayStillKeyframe(client: RtpClient): void {
+    const now = performance.now();
+    if (now - (client.lastKeyframeRequest ?? -Infinity) < 500) return;
+    client.lastKeyframeRequest = now;
+    const still = client.active?.subscription?.currentKey();
+    // Motion gets the existing encoder's next periodic IDR. An idle
+    // screen can replay only the independently decodable current picture.
+    if (still) client.peer?.video({ ...still, captureUs: Date.now() * 1000 });
+  }
+  private remove(client: RtpClient): void {
+    if (!this.clients.delete(client)) return;
+    clearTimeout(client.timer);
+    clearTimeout(client.bitrateTimer);
+    if (client.replacement) this.dropEncoder(client, client.replacement);
+    client.active?.subscription?.stop();
+    client.peer?.stop();
+  }
+  private fail(client: RtpClient, message: string): void {
+    if (!this.clients.has(client)) return;
+    writeEvent(client.socket, { type: 'error', message });
+    this.remove(client);
+    client.socket.close(1011, 'Native RTP session ended');
+  }
+}
+
+function sidecarEvent(raw: Buffer): Json | undefined {
+  const value: unknown = JSON.parse(raw.toString('utf8'));
+  if (!record(value)) return;
+  switch (value.type) {
+    case 'offer':
+      if (boundedText(value.sdp, maxControlBytes) && /^v=0\r?\n/.test(value.sdp)) return { type: 'offer', sdp: value.sdp };
+      break;
+    case 'candidate':
+      if (candidate(value.candidate)) return { type: 'candidate', candidate: value.candidate };
+      break;
+    case 'control':
+      if (boundedText(value.message, 8192)) return { type: 'control', message: value.message };
+      break;
+    case 'keyframe':
+      return { type: 'keyframe' };
+    case 'estimated-bitrate':
+      if (typeof value.bitsPerSecond === 'number' && Number.isSafeInteger(value.bitsPerSecond)
+        && value.bitsPerSecond > 0 && value.bitsPerSecond <= 1_000_000_000) return value;
+      break;
+    case 'control-state':
+      if (value.state === 'connecting' || value.state === 'open' || value.state === 'closing' || value.state === 'closed') return value;
+      break;
+    case 'state':
+      if (boundedText(value.connectionState, 32) && boundedText(value.iceConnectionState, 32)
+        && boundedText(value.iceGatheringState, 32) && typeof value.direct === 'boolean') return value;
+      break;
+    case 'error':
+      if (boundedText(value.message, 512)) return { type: 'error', message: value.message };
+      break;
+  }
+}
+
+export function createGstreamerRtpRuntime(env: NodeJS.ProcessEnv = process.env): NativeRtpRuntime | undefined {
+  const python = env.BABAGAN_GSTREAMER_PYTHON;
+  if (!python) return undefined;
+  const script = env.BABAGAN_GSTREAMER_SCRIPT ?? fileURLToPath(new URL('../gstreamer/sender.py', import.meta.url));
+  const args = ['-I', '-B', script];
+  return {
+    probe: signal => new Promise(resolve => {
+      if (signal.aborted) { resolve([]); return; }
+      execFile(python, [...args, '--probe'], { env, windowsHide: true, timeout: 12_000, killSignal: 'SIGKILL',
+        maxBuffer: 16 * 1024, signal }, (error, stdout) => {
+        if (error) { resolve([]); return; }
+        try {
+          const value: unknown = JSON.parse(stdout);
+          const codecs = record(value) && Array.isArray(value.codecs) ? value.codecs : [];
+          resolve(NATIVE_VIDEO_CODECS.filter(codec => codecs.includes(codec)));
+        } catch { resolve([]); }
+      });
+    }),
+    start(format, options, onEvent) {
+      const process = spawn(python, args, { env, windowsHide: true });
+      const { stdin, stdout, stderr } = process;
+      let pendingLine: Buffer = Buffer.alloc(0);
+      let stopped = false, waitingKeyframe = true, lastVideoTimestamp = 0;
+      let killTimer: ReturnType<typeof setTimeout> | undefined;
+      const stop = () => {
+        if (stopped) return;
+        stopped = true;
+        stdin.destroy();
+        process.kill();
+        killTimer = setTimeout(() => process.kill('SIGKILL'), 1000);
+        killTimer.unref();
+      };
+      const fail = () => {
+        if (!stopped) onEvent({ type: 'error', message: 'The native GStreamer RTP sender stopped.' });
+        stop();
+      };
+      const done = new Promise<void>(resolve => process.once('close', () => {
+        if (!stopped) onEvent({ type: 'error', message: 'The native GStreamer RTP sender exited.' });
+        stopped = true; clearTimeout(killTimer); resolve();
+      }));
+      process.on('error', fail);
+      stdin.on('error', fail);
+      stdout.on('error', fail);
+      stderr.resume();
+
+      const write = (tag: string, data: Buffer, timestampUs?: number) => {
+        if (stopped) return;
+        const header = Buffer.allocUnsafe(timestampUs === undefined ? 5 : 13);
+        header.writeUInt32BE(header.length - 4 + data.length, 0);
+        header.write(tag, 4, 1, 'ascii');
+        if (timestampUs !== undefined) header.writeBigUInt64BE(BigInt(timestampUs), 5);
+        stdin.cork();
+        try { stdin.write(header); stdin.write(data); }
+        finally { stdin.uncork(); }
+      };
+      stdout.on('data', (chunk: Buffer) => {
+        for (let offset = 0; offset < chunk.length && !stopped;) {
+          const newline = chunk.indexOf(10, offset);
+          const end = newline < 0 ? chunk.length : newline;
+          if (pendingLine.length + end - offset > maxControlBytes) { fail(); return; }
+          const piece = chunk.subarray(offset, end);
+          pendingLine = pendingLine.length ? Buffer.concat([pendingLine, piece]) : piece;
+          if (newline < 0) break;
+          try {
+            const event = sidecarEvent(pendingLine);
+            if (!event) { fail(); return; }
+            onEvent(event);
+          } catch { fail(); return; }
+          pendingLine = Buffer.alloc(0);
+          offset = end + 1;
+        }
+      });
+      write('J', Buffer.from(JSON.stringify({ ...options, width: format.width, height: format.height, frameRate: format.frameRate })));
+      return {
+        done, stop,
+        control(next) {
+          if (stdin.writableLength > maxEncodedFrameBytes + maxQueuedControlBytes - maxControlBytes) { fail(); return; }
+          write('J', Buffer.from(JSON.stringify(next)));
+        },
+        video(frame) {
+          if (stopped || (waitingKeyframe && !frame.keyframe)) return;
+          if (frame.data.length > maxEncodedFrameBytes || stdin.writableLength > maxQueuedControlBytes) {
+            waitingKeyframe = true;
+            return;
+          }
+          waitingKeyframe = false;
+          lastVideoTimestamp = Math.max(lastVideoTimestamp + 1, frame.captureUs);
+          write(frame.keyframe ? 'K' : 'V', frame.data, lastVideoTimestamp);
+        },
+        audio(data, timestampUs) {
+          if (stdin.writableLength <= maxEncodedFrameBytes + maxQueuedControlBytes - maxAudioBytes) write('A', data, timestampUs);
+        }
+      };
+    }
+  };
+}

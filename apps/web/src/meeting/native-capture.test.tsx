@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { NATIVE_CAPTURE_PACKET_MAGIC } from '@meeting/contracts';
+import { NATIVE_CAPTURE_PACKET_MAGIC, NATIVE_RTP_PROTOCOL } from '@meeting/contracts';
 import type { ClientHost } from '../client/host-bridge.js';
-import { initializeNativeCaptureConnection, readNativeCaptureConnection, openNativeVideoTrack, captureNativeScreen, captureWindowsScreen, captureWindowsPickerScreen, getNativePacingStats, readNativeDeliveryCounters, NativeCaptureError, canUseNativeNvenc, getNativeNvencSource, registerNativeCaptureTrack } from './native-capture.js';
+import { initializeNativeCaptureConnection, readNativeCaptureConnection, openNativeVideoTrack, captureNativeScreen, captureWindowsScreen, captureWindowsPickerScreen, getNativePacingStats, readNativeDeliveryCounters, NativeCaptureError, canUseNativeNvenc, getNativeNvencSource, getNativeRtpSource, registerNativeCaptureTrack } from './native-capture.js';
 import { createScreenShareController } from './screen-share.js';
 
 const token = 'a'.repeat(43);
@@ -216,6 +216,26 @@ function httpStream(parts: Uint8Array[]) {
   return { response: new Response(stream), cancel };
 }
 describe('native HTTP frame channel', () => {
+  it('binds native RTP to the authenticated live capture capability', async () => {
+    const h = nativeHarness(), statsId = '8'.repeat(32);
+    const createRtpSocket = vi.fn(() => Object.assign(new EventTarget(), {
+      readyState: 0, protocol: '', bufferedAmount: 0, send: vi.fn(), close: vi.fn()
+    }));
+    const pending = openNativeVideoTrack(connection, 60, { ...h.deps, createRtpSocket });
+    h.socket.open();
+    h.socket.message(JSON.stringify({ ...JSON.parse(format),
+      statsId, nativeRtpCodecs: ['h264', 'av1', 'unsupported', 'av1'] }));
+    h.socket.message(packet(1));
+    const track = await pending;
+    const binding = getNativeRtpSource(track)!;
+    expect(binding.codecs).toEqual(['av1', 'h264']);
+    expect(createRtpSocket).not.toHaveBeenCalled();
+    binding.open();
+    expect(createRtpSocket).toHaveBeenCalledWith(`ws://127.0.0.1:25191/rtp/${statsId}`, [NATIVE_RTP_PROTOCOL, `auth.${token}`]);
+    track.stop();
+    expect(binding.signal.aborted).toBe(true);
+    expect(getNativeRtpSource(track)).toBeUndefined();
+  });
   it('serializes authenticated raw rate changes for this capture and skips repeated requests', async () => {
     const h = nativeHarness(), statsId = 'c'.repeat(32);
     const metadata = new TextEncoder().encode(JSON.stringify({ ...JSON.parse(format), width: 16, height: 16,

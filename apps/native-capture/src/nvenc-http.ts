@@ -35,8 +35,18 @@ export async function probeNvencCodecs(ffmpeg: string, shutdown: AbortSignal, pr
 type Encoder = ReturnType<typeof createNvencEncoder>;
 interface Client { bitrate: number; codec: NativeVideoCodec; encoder?: Encoder }
 interface Viewers {
-  bitrate: number; codec: NativeVideoCodec; responses: Set<ServerResponse>;
+  bitrate: number; codec: NativeVideoCodec; outputs: Set<NvencOutput>;
   awaitingFirst: boolean; currentKey?: NvencFrame;
+}
+interface NvencOutput {
+  isOpen(): boolean;
+  onFrame(frame: NvencFrame): void;
+  onError(message: string): void;
+  onClose(): void;
+}
+export interface NativeNvencSubscription { stop(): void; currentKey(): NvencFrame | undefined }
+class NvencSubscriptionError extends Error {
+  constructor(readonly status: number, readonly code: string, message: string) { super(message); }
 }
 
 export class CaptureNvencStreams {
@@ -44,7 +54,7 @@ export class CaptureNvencStreams {
   private latest?: TimedFrame;
   private readonly cadence = new FrameCadence();
   private closed = false;
-  private readonly clients = new Map<ServerResponse, Client>();
+  private readonly clients = new Map<NvencOutput, Client>();
   // Include terminating processes until close, even when a viewer already reconnected.
   private readonly processes = new Map<Encoder, Viewers>();
   constructor(private readonly ffmpeg: string, private readonly codecs: readonly NativeVideoCodec[],
@@ -65,90 +75,111 @@ export class CaptureNvencStreams {
     this.latest = frame;
     for (const [encoder, viewers] of this.processes) {
       viewers.currentKey = undefined;
-      if (viewers.responses.size) encoder.push(frame);
+      if (viewers.outputs.size) encoder.push(frame);
     }
   }
 
   captureCadence() { return this.cadence.snapshot(); }
 
   open(response: ServerResponse, bitrate: number, codec: NativeVideoCodec) {
+    try {
+      const subscription = this.subscribe(bitrate, codec, {
+        isOpen: () => !response.destroyed && !response.writableEnded,
+        onFrame: frame => this.write(response, frame, codec),
+        onError: message => writeHttpError(response, 503, 'encoder_unavailable', message),
+        onClose: () => { if (!response.destroyed && !response.writableEnded) response.destroy(); }
+      });
+      response.once('close', subscription.stop);
+      response.once('error', subscription.stop);
+    } catch (error) {
+      if (error instanceof NvencSubscriptionError) writeHttpError(response, error.status, error.code, error.message);
+      else writeHttpError(response, 503, 'encoder_unavailable', 'Unable to start native video encoding.');
+    }
+  }
+
+  subscribe(bitrate: number, codec: NativeVideoCodec, output: NvencOutput): NativeNvencSubscription {
     if (this.closed || !this.format) {
-      writeHttpError(response, 404, 'capture_inactive', 'Native capture is no longer available.'); return;
+      throw new NvencSubscriptionError(404, 'capture_inactive', 'Native capture is no longer available.');
     }
     if (!this.codecs.includes(codec)) {
-      writeHttpError(response, 503, 'encoder_unavailable', 'The requested native encoder is unavailable.'); return;
+      throw new NvencSubscriptionError(503, 'encoder_unavailable', 'The requested native encoder is unavailable.');
     }
     if (this.clients.size >= 4) {
-      writeHttpError(response, 429, 'encoder_busy', 'All native encoder streams are in use.'); return;
+      throw new NvencSubscriptionError(429, 'encoder_busy', 'All native encoder streams are in use.');
     }
-    this.clients.set(response, { bitrate, codec });
-    const disconnect = () => {
-      const client = this.clients.get(response);
-      this.clients.delete(response);
-      const encoder = client?.encoder;
-      const viewers = encoder && this.processes.get(encoder);
-      if (viewers && encoder) {
-        viewers.responses.delete(response);
-        if (!viewers.responses.size) encoder.stop();
+    const active = { bitrate, codec, encoder: undefined as Encoder | undefined };
+    this.clients.set(output, active);
+    const subscription: NativeNvencSubscription = {
+      stop: () => {
+        if (!this.clients.delete(output)) return;
+        const encoder = active.encoder;
+        const viewers = encoder && this.processes.get(encoder);
+        if (viewers && encoder) {
+          viewers.outputs.delete(output);
+          if (!viewers.outputs.size) encoder.stop();
+        }
+      },
+      currentKey: () => {
+        return active.encoder && this.clients.has(output) ? this.processes.get(active.encoder)?.currentKey : undefined;
       }
     };
-    response.once('close', disconnect);
-    response.once('error', disconnect);
     this.startWaiting();
+    return subscription;
   }
 
   private startWaiting() {
     if (this.closed || !this.format) return;
-    for (const [response, client] of this.clients) {
-      if (client.encoder || response.destroyed || response.writableEnded) continue;
+    for (const [output, client] of this.clients) {
+      if (client.encoder || !output.isOpen()) continue;
       // Each joining HTTP stream must start at an independently decodable picture
       // of the current screen. A previous GOP's IDR cannot seed the latest delta.
       const shared = Array.from(this.processes).find(([, viewers]) =>
-        viewers.responses.size && viewers.bitrate === client.bitrate && viewers.codec === client.codec
+        viewers.outputs.size && viewers.bitrate === client.bitrate && viewers.codec === client.codec
         && (viewers.awaitingFirst || viewers.currentKey));
       if (shared) {
         const [encoder, viewers] = shared;
         client.encoder = encoder;
-        viewers.responses.add(response);
-        if (viewers.currentKey) this.write(response, viewers.currentKey);
+        viewers.outputs.add(output);
+        if (viewers.currentKey) output.onFrame(viewers.currentKey);
         continue;
       }
       if (this.processes.size >= 4) continue;
       const { width, height, frameRate } = this.format;
-      const viewers: Viewers = { codec: client.codec, bitrate: client.bitrate, awaitingFirst: true, responses: new Set([response]) };
+      const viewers: Viewers = { codec: client.codec, bitrate: client.bitrate, awaitingFirst: true, outputs: new Set([output]) };
       try {
         const encoder = this.createEncoder({ ffmpeg: this.ffmpeg, width, height, frameRate, bitrate: client.bitrate, codec: client.codec,
           onFrame: frame => {
             viewers.awaitingFirst = false;
             viewers.currentKey = frame.keyframe && frame.index === this.latest?.index ? frame : undefined;
-            for (const subscriber of viewers.responses) this.write(subscriber, frame);
+            for (const subscriber of viewers.outputs) subscriber.onFrame(frame);
           },
           onError: () => {
             viewers.awaitingFirst = false;
             viewers.currentKey = undefined;
-            for (const subscriber of viewers.responses) writeHttpError(subscriber, 503, 'encoder_unavailable', 'Native video encoding stopped.');
+            for (const subscriber of viewers.outputs) subscriber.onError('Native video encoding stopped.');
           }
         });
         client.encoder = encoder;
         this.processes.set(encoder, viewers);
         void encoder.done.then(() => {
           this.processes.delete(encoder);
-          for (const subscriber of viewers.responses) {
+          for (const subscriber of viewers.outputs) {
             this.clients.delete(subscriber);
-            if (!subscriber.destroyed && !subscriber.writableEnded) subscriber.destroy();
+            subscriber.onClose();
           }
           this.startWaiting();
         });
         // A static desktop might never generate another DXGI frame after the viewer joins.
         if (this.latest) encoder.push(this.latest);
       } catch {
-        writeHttpError(response, 503, 'encoder_unavailable', 'Unable to start native video encoding.');
+        this.clients.delete(output);
+        output.onError('Unable to start native video encoding.');
         client.encoder?.stop();
       }
     }
   }
 
-  private write(response: ServerResponse, frame: NvencFrame) {
+  private write(response: ServerResponse, frame: NvencFrame, codec: NativeVideoCodec) {
     if (this.closed || response.destroyed || response.writableEnded) return;
     // A stalled viewer cannot queue an unbounded GOP or delay other viewers.
     if (response.writableLength > 512 * 1024) { response.destroy(); return; }
@@ -156,7 +187,7 @@ export class CaptureNvencStreams {
       if (frame.codecString) {
         response.setHeader('X-Native-Video-Codec', frame.codecString);
         response.setHeader('Access-Control-Expose-Headers', 'X-Native-Video-Codec');
-      } else if (this.clients.get(response)?.codec !== 'h264') {
+      } else if (codec !== 'h264') {
         writeHttpError(response, 503, 'encoder_unavailable', 'Native video encoder configuration is unavailable.'); return;
       }
       response.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
@@ -177,7 +208,7 @@ export class CaptureNvencStreams {
     if (this.closed) { await done; return; }
     this.closed = true;
     this.clearLatest();
-    for (const response of this.clients.keys()) response.destroy();
+    for (const output of this.clients.keys()) output.onClose();
     this.clients.clear();
     for (const encoder of this.processes.keys()) encoder.stop();
     await done;

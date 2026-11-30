@@ -3,9 +3,10 @@ import { once } from 'node:events';
 import { request, type IncomingMessage } from 'node:http';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { WebSocket } from 'ws';
-import type { NativeVideoCodec } from '@meeting/contracts';
+import { NATIVE_RTP_PROTOCOL, type NativeVideoCodec } from '@meeting/contracts';
 import { createNativeCaptureServer, type NativeCaptureServer, type NativeCaptureServerOptions } from './server.js';
 import type { createNvencEncoder } from './nvenc.js';
+import type { NativeRtpRuntime } from './gstreamer-rtp.js';
 
 const servers: NativeCaptureServer[] = [];
 const clients: WebSocket[] = [];
@@ -37,6 +38,126 @@ describe('desktop capture authorization', () => {
   const sessionId = '210b2be3-8836-4e1a-bdac-3cfc19937220';
   const otherSessionId = '39609ffd-3810-4480-874e-f92a2d03a409';
   const source = '{"frameRate":60,"sourcePolicy":"single-active-monitor"}';
+
+  it.each([false, true])('gates GStreamer RTP and reserves the selected wire budget (audio: %s)', async sharingAudio => {
+    const video = vi.fn(), audio = vi.fn(), control = vi.fn(), stop = vi.fn();
+    const initialVideoBps = sharingAudio ? 4_336_285 : 4_464_285;
+    const congestedVideoBps = sharingAudio ? 2_996_999 : 3_124_999;
+    const reducedCapVideoBps = sharingAudio ? 2_907_714 : 3_035_714;
+    let sidecarEvent!: Parameters<NativeRtpRuntime['start']>[2];
+    const runtime: NativeRtpRuntime = {
+      probe: async () => ['av1', 'h264'],
+      start: vi.fn((format, options, onEvent) => {
+        expect(format).toMatchObject({ width: 4, height: 2, frameRate: 60 });
+        expect(options).toMatchObject({ codec: 'h264', maxBitrate: 5_000_000, audio: sharingAudio, remoteControl: true });
+        const { promise: done, resolve } = Promise.withResolvers<void>();
+        sidecarEvent = onEvent;
+        queueMicrotask(() => onEvent({ type: 'offer', sdp: 'v=0\r\n' }));
+        return { done, stop: () => { stop(); resolve(); }, video, audio, control };
+      })
+    };
+    const data = Buffer.from([0, 0, 0, 1, 0x65, 0xa5]);
+    let replacementCapture: { index: number; captureUs: number } | undefined;
+    const encoder = vi.fn<typeof createNvencEncoder>(options => {
+      const { promise: done, resolve } = Promise.withResolvers<void>();
+      return { done, stop: resolve, clearWaitingFrame() {}, push(frame) {
+        expect(frame.frame.toString()).toBe('abcdefghijkl');
+        if (options.bitrate === initialVideoBps) options.onFrame({ index: frame.index, captureUs: frame.captureUs, keyframe: true, data });
+        else replacementCapture = { index: frame.index, captureUs: frame.captureUs };
+        return true;
+      } };
+    });
+    const server = await helper({ requireDesktopGrant: true, gstreamerRtp: runtime, createEncoder: encoder,
+      probeNvenc: async (_ffmpeg, _signal, codec) => codec === 'h264',
+      spawnProcess: () => spawn(process.execPath, ['-e', validStream + 'setInterval(()=>{},1000);'], { windowsHide: true }) });
+    const token = server.grantCapture(sessionId)!;
+    const raw = await startStreaming(server, token, source);
+    const rawParts: Buffer[] = [];
+    raw.on('error', () => {}); raw.on('data', chunk => rawParts.push(chunk));
+    const format = await vi.waitFor(() => {
+      const buffer = Buffer.concat(rawParts);
+      expect(buffer.length).toBeGreaterThan(4);
+      const end = 4 + buffer.readUInt32BE(0);
+      expect(buffer.length).toBeGreaterThanOrEqual(end + 28);
+      return JSON.parse(buffer.subarray(4, end).toString());
+    });
+    expect(format.nativeRtpCodecs).toEqual(['h264']);
+    const uri = `ws://127.0.0.1:${server.port}/rtp/${format.statsId}`;
+    const openRtp = (url = uri, origin = server.origin, key = token) => {
+      const socket = new WebSocket(url, [NATIVE_RTP_PROTOCOL, `auth.${key}`], { origin });
+      clients.push(socket); return socket;
+    };
+    for (const [url, origin, key] of [[uri, 'https://other.example', token], [uri, server.origin, 'x'.repeat(43)],
+      [uri.replace(format.statsId, 'a'.repeat(32)), server.origin, token]]) {
+      const socket = openRtp(url, origin, key);
+      expect((await once(socket, 'error'))[0]).toMatchObject({ message: 'Unexpected server response: 403' });
+    }
+    expect(runtime.start).not.toHaveBeenCalled();
+    const options = { type: 'start', codec: 'h264', maxBitrate: 5_000_000, audio: sharingAudio,
+      remoteControl: true, iceServers: [], iceTransportPolicy: 'all' };
+    const tooLow = openRtp(); await once(tooLow, 'open');
+    const invalid = once(tooLow, 'message');
+    tooLow.send(JSON.stringify({ ...options, maxBitrate: 110_000 }));
+    expect(JSON.parse((await invalid)[0].toString())).toMatchObject({ type: 'error' });
+    expect(runtime.start).not.toHaveBeenCalled();
+
+    const old = await new Promise<IncomingMessage>((resolve, reject) => {
+      const req = request({ hostname: '127.0.0.1', port: server.port, path: `/nvenc/${format.statsId}?bitrate=${initialVideoBps}`,
+        method: 'GET', headers: headers(server, token) }, resolve);
+      req.on('error', reject); req.end();
+    });
+    old.on('error', () => {}); old.resume();
+    expect(old.statusCode).toBe(200);
+    const socket = openRtp(); await once(socket, 'open');
+    expect(socket.protocol).toBe(NATIVE_RTP_PROTOCOL);
+    const offered = once(socket, 'message');
+    socket.send(JSON.stringify(options));
+    expect(JSON.parse((await offered)[0].toString())).toEqual({ type: 'offer', sdp: 'v=0\r\n' });
+    expect(video).toHaveBeenCalledWith(expect.objectContaining({ index: 0, keyframe: true, data }));
+    expect(encoder).toHaveBeenCalledOnce();
+    sidecarEvent({ type: 'keyframe' });
+    expect(video).toHaveBeenCalledTimes(2);
+    expect(encoder).toHaveBeenCalledOnce();
+    socket.send(JSON.stringify({ type: 'answer', sdp: 'v=0\r\n' }));
+    socket.send(JSON.stringify({ type: 'candidate', candidate: { candidate: '', sdpMLineIndex: 0, sdpMid: 'video0' } }));
+    socket.send(JSON.stringify({ type: 'candidate', candidate: null }));
+    socket.send(JSON.stringify({ type: 'control', message: '{"type":"hello"}' }));
+    if (sharingAudio) {
+      const opus = Buffer.alloc(12); opus.writeBigUInt64BE(1234n); opus.set([1, 2, 3, 4], 8);
+      socket.send(opus);
+      await vi.waitFor(() => expect(audio).toHaveBeenCalledWith(Buffer.from([1, 2, 3, 4]), 1234));
+    }
+    await vi.waitFor(() => expect(control.mock.calls.map(([message]) => message.type)).toEqual(['answer', 'candidate', 'candidate', 'control']));
+    expect(control).toHaveBeenCalledWith({ type: 'candidate', candidate: { candidate: '', sdpMLineIndex: 0, sdpMid: 'video0' } });
+    expect(control).toHaveBeenCalledWith({ type: 'candidate', candidate: null });
+
+    socket.send(JSON.stringify({ type: 'bitrate', maxBitrate: 4_000_000 }));
+    sidecarEvent({ type: 'estimated-bitrate', bitsPerSecond: 3_500_000 });
+    await vi.waitFor(() => expect(encoder.mock.calls.map(([options]) => options.bitrate)).toEqual([initialVideoBps, congestedVideoBps]));
+    const delta = Buffer.from([0, 0, 0, 1, 0x41, 0xb7]);
+    const firstEncoder = encoder.mock.calls[0][0], secondEncoder = encoder.mock.calls[1][0];
+    expect(replacementCapture).toBeDefined();
+    const currentCapture = { index: replacementCapture!.index + 1, captureUs: replacementCapture!.captureUs + 16_667 };
+    firstEncoder.onFrame({ ...currentCapture, keyframe: false, data: delta });
+    expect(video).toHaveBeenLastCalledWith(expect.objectContaining({ keyframe: false, data: delta }));
+    secondEncoder.onFrame({ ...replacementCapture!, keyframe: true, data });
+    expect(video).toHaveBeenCalledTimes(3);
+    secondEncoder.onFrame({ ...currentCapture, keyframe: true, data });
+    expect(video).toHaveBeenLastCalledWith(expect.objectContaining({ keyframe: true, data }));
+    firstEncoder.onFrame({ ...currentCapture, keyframe: false, data: delta });
+    expect(video).toHaveBeenCalledTimes(4);
+
+    // Even a small cap reduction applies when it is below the current video target.
+    socket.send(JSON.stringify({ type: 'bitrate', maxBitrate: 3_400_000 }));
+    await vi.waitFor(() => expect(encoder.mock.calls.map(([options]) => options.bitrate)).toEqual([
+      initialVideoBps, congestedVideoBps, reducedCapVideoBps
+    ]));
+
+    const closed = once(socket, 'close');
+    server.revokeCapture(sessionId);
+    await closed;
+    expect(stop).toHaveBeenCalledOnce();
+  });
 
   it('authenticates raw preview cadence control and preserves all NVENC inputs across rate changes', async () => {
     const fixture = validStream + `

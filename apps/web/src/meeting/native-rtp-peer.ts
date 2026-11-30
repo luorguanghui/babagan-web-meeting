@@ -1,0 +1,202 @@
+import { NATIVE_RTP_PROTOCOL, type NativeCaptureRawFrameRate, type NativeVideoCodec } from '@meeting/contracts';
+import type { RemoteControlTransport } from './remote-control-host.js';
+
+const maxAudioBufferedBytes = 4096;
+const maxControlBufferedBytes = 16_384;
+const maxSignalBufferedBytes = 65_536;
+
+export interface NativeRtpSocket extends EventTarget {
+  readonly readyState: number;
+  readonly protocol: string;
+  readonly bufferedAmount: number;
+  send(message: string | ArrayBuffer): void;
+  close(): void;
+}
+
+export interface NativeRtpSource {
+  readonly codecs: readonly NativeVideoCodec[];
+  readonly signal: AbortSignal;
+  setRawFrameRate?(rate: NativeCaptureRawFrameRate): Promise<void>;
+  open(): NativeRtpSocket;
+}
+
+export interface NativeRtpSettings {
+  codec: NativeVideoCodec;
+  maxBitrate: number;
+  audio: boolean;
+  remoteControl: boolean;
+  iceServers: RTCIceServer[];
+  iceTransportPolicy: RTCIceTransportPolicy;
+}
+
+export interface NativeRtpState {
+  connectionState: RTCPeerConnectionState;
+  iceConnectionState: RTCIceConnectionState;
+  iceGatheringState: RTCIceGatheringState;
+  direct: boolean;
+  localCandidateType?: RTCIceCandidateType;
+  remoteCandidateType?: RTCIceCandidateType;
+}
+
+type NativeRtpCandidate = Pick<RTCIceCandidateInit, 'candidate' | 'sdpMLineIndex' | 'sdpMid'>;
+
+export interface NativeRtpEvents {
+  offer(sdp: string): void;
+  candidate(candidate: NativeRtpCandidate | null): void;
+  state(state: NativeRtpState): void;
+  error(message: string): void;
+}
+
+const connectionStates = ['new', 'connecting', 'connected', 'disconnected', 'failed', 'closed'] as const;
+const iceStates = ['new', 'checking', 'connected', 'completed', 'disconnected', 'failed', 'closed'] as const;
+const gatheringStates = ['new', 'gathering', 'complete'] as const;
+const candidateTypes = ['host', 'srflx', 'prflx', 'relay'] as const;
+const record = (input: unknown): input is Record<string, unknown> => !!input && typeof input === 'object' && !Array.isArray(input);
+const member = <T extends string>(input: unknown, values: readonly T[]): T | undefined =>
+  values.find(value => value === input);
+
+function readCandidate(value: unknown): NativeRtpCandidate | null | undefined {
+  if (value === null) return null;
+  if (!record(value) || typeof value.candidate !== 'string' || value.candidate.length > 4096
+    || typeof value.sdpMLineIndex !== 'number' || !Number.isInteger(value.sdpMLineIndex)
+    || value.sdpMLineIndex < 0 || value.sdpMLineIndex > 65_535) return;
+  return { candidate: value.candidate, sdpMLineIndex: value.sdpMLineIndex,
+    ...(typeof value.sdpMid === 'string' && value.sdpMid.length <= 256 ? { sdpMid: value.sdpMid } : {}) };
+}
+
+export class NativeRtpPeer {
+  private readonly socket: NativeRtpSocket;
+  private state?: NativeRtpState;
+  private controlOpen = false;
+  private closed = false;
+  private started = false;
+  private readonly controlListeners = new Set<{ message(data: unknown): void; refresh(): void }>();
+
+  constructor(private readonly source: NativeRtpSource, private readonly settings: NativeRtpSettings,
+    private readonly events: NativeRtpEvents) {
+    if (source.signal.aborted) throw new Error('Native capture ended');
+    this.socket = source.open();
+    this.socket.addEventListener('open', this.open);
+    this.socket.addEventListener('message', this.receive);
+    this.socket.addEventListener('error', this.interrupted);
+    this.socket.addEventListener('close', this.interrupted);
+    source.signal.addEventListener('abort', this.interrupted, { once: true });
+  }
+
+  readonly control: RemoteControlTransport = {
+    key: this,
+    available: () => this.controlOpen && !this.closed && this.state?.connectionState === 'connected'
+      && (this.state.iceConnectionState === 'connected' || this.state.iceConnectionState === 'completed')
+      && this.state.direct && this.state.localCandidateType !== 'relay' && this.state.remoteCandidateType !== 'relay',
+    send: message => this.controlOpen && this.send({ type: 'control', message: JSON.stringify(message) }, maxControlBufferedBytes),
+    subscribe: (message, refresh) => {
+      const listener = { message, refresh };
+      this.controlListeners.add(listener);
+      return () => { this.controlListeners.delete(listener); };
+    }
+  };
+
+  answer(sdp: string): boolean { return this.send({ type: 'answer', sdp }); }
+  candidate(candidate: RTCIceCandidateInit | null): boolean {
+    // The browser sends the final null after any per-media empty candidate
+    // markers. Full candidates need a media-line index for webrtcbin.
+    if (candidate && (!candidate.candidate || candidate.sdpMLineIndex == null)) return true;
+    return this.send({ type: 'candidate', candidate });
+  }
+  bitrate(maxBitrate: number): void {
+    if (this.settings.maxBitrate === maxBitrate) return;
+    this.settings.maxBitrate = maxBitrate;
+    if (this.started && !this.send({ type: 'bitrate', maxBitrate })) this.interrupted();
+  }
+
+  audio(packet: ArrayBuffer, timestampUs: number): void {
+    if (!this.settings.audio || !this.started || this.closed || this.socket.readyState !== 1
+      || this.socket.bufferedAmount > maxAudioBufferedBytes || !Number.isSafeInteger(timestampUs) || timestampUs <= 0
+      || packet.byteLength === 0 || packet.byteLength > 4096) return;
+    const bytes = new ArrayBuffer(8 + packet.byteLength);
+    new DataView(bytes).setBigUint64(0, BigInt(timestampUs));
+    new Uint8Array(bytes, 8).set(new Uint8Array(packet));
+    try { this.socket.send(bytes); } catch { this.interrupted(); }
+  }
+
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.source.signal.removeEventListener('abort', this.interrupted);
+    this.socket.removeEventListener('open', this.open);
+    this.socket.removeEventListener('message', this.receive);
+    this.socket.removeEventListener('error', this.interrupted);
+    this.socket.removeEventListener('close', this.interrupted);
+    this.refreshControl();
+    this.controlListeners.clear();
+    if (this.socket.readyState < 2) this.socket.close();
+  }
+
+  private open = (): void => {
+    if (this.socket.protocol !== NATIVE_RTP_PROTOCOL || !this.send({ type: 'start', ...this.settings })) {
+      this.interrupted();
+      return;
+    }
+    this.started = true;
+  };
+
+  private interrupted = (): void => { this.fail('Native RTP peer disconnected'); };
+
+  private fail(message: string): void {
+    if (this.closed) return;
+    this.close();
+    this.events.error(message);
+  }
+
+  private send(message: Record<string, unknown>, bufferLimit = maxSignalBufferedBytes): boolean {
+    if (this.closed || this.socket.readyState !== 1 || this.socket.bufferedAmount > bufferLimit) return false;
+    try { this.socket.send(JSON.stringify(message)); return true; }
+    catch { return false; }
+  }
+
+  private refreshControl(): void {
+    for (const { refresh } of this.controlListeners) refresh();
+  }
+
+  private receive = (event: Event): void => {
+    const raw = (event as MessageEvent).data;
+    if (typeof raw !== 'string' || raw.length > 131_072 || this.closed) return;
+    let message: unknown;
+    try { message = JSON.parse(raw); } catch { return; }
+    if (!record(message)) return;
+    switch (message.type) {
+      case 'offer':
+        if (typeof message.sdp === 'string' && message.sdp.length > 0 && message.sdp.length <= 65_536) this.events.offer(message.sdp);
+        break;
+      case 'candidate': {
+        const candidate = readCandidate(message.candidate);
+        if (candidate !== undefined) this.events.candidate(candidate);
+        break;
+      }
+      case 'state': {
+        const connectionState = member(message.connectionState, connectionStates);
+        const iceConnectionState = member(message.iceConnectionState, iceStates);
+        const iceGatheringState = member(message.iceGatheringState, gatheringStates);
+        if (!connectionState || !iceConnectionState || !iceGatheringState) return;
+        this.state = { connectionState, iceConnectionState, iceGatheringState, direct: message.direct === true,
+          localCandidateType: member(message.localCandidateType, candidateTypes),
+          remoteCandidateType: member(message.remoteCandidateType, candidateTypes) };
+        this.refreshControl();
+        this.events.state(this.state);
+        break;
+      }
+      case 'control-state':
+        this.controlOpen = this.settings.remoteControl && message.state === 'open';
+        this.refreshControl();
+        break;
+      case 'control':
+        if (this.control.available() && typeof message.message === 'string' && message.message.length <= 2048) {
+          for (const { message: listener } of this.controlListeners) listener(message.message);
+        }
+        break;
+      case 'error':
+        this.fail(typeof message.message === 'string' ? message.message.slice(0, 512) : 'Native RTP peer failed');
+        break;
+    }
+  };
+}

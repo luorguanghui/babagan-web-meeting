@@ -1,5 +1,5 @@
 #Requires -Version 7.0
-param([string] $Destination = 'output/desktop-client', [long] $Sequence = 1, [switch] $SkipTests)
+param([string] $Destination = 'output/desktop-client', [long] $Sequence = 1, [switch] $SkipTests, [string] $GStreamerRuntime)
 $ErrorActionPreference = 'Stop'
 $projectRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $buildRoot = [IO.Path]::GetFullPath((Join-Path $projectRoot $Destination))
@@ -41,6 +41,8 @@ const require = createRequire(resolve(root, 'apps/web/package.json'));
 const viteRequire = createRequire(require.resolve('vite/package.json'));
 const { build } = await import(pathToFileURL(viteRequire.resolve('esbuild')).href);
 await mkdir(resolve(output, 'apps/native-capture/dist'), { recursive: true });
+await mkdir(resolve(output, 'apps/native-capture/gstreamer'), { recursive: true });
+await copyFile(resolve(root, 'apps/native-capture/gstreamer/sender.py'), resolve(output, 'apps/native-capture/gstreamer/sender.py'));
 await build({ entryPoints: [resolve(root, 'apps/native-capture/src/desktop-host.ts')], outfile: resolve(output, 'apps/native-capture/dist/desktop-host.js'), bundle: true, platform: 'node', format: 'esm', target: 'node24', banner: { js: 'import { createRequire } from "node:module"; const require = createRequire(import.meta.url);' }, logLevel: 'warning' });
 await writeFile(resolve(output, 'package.json'), JSON.stringify({ private: true, type: 'module', engines: { node: '>=24 <25' } }));
 await copyFile(resolve(root, 'apps/native-capture/node_modules/ws/LICENSE'), resolve(output, 'LICENSE-ws.txt'));
@@ -49,6 +51,17 @@ await writeFile(resolve(output, 'THIRD-PARTY-NOTICES.txt'), 'Microsoft WebView2 
 '@ | Set-Content -LiteralPath $bundler -Encoding utf8
 & node $bundler $projectRoot $payload
 if ($LASTEXITCODE -ne 0) { throw 'Desktop helper build failed.' }
+if ($GStreamerRuntime) {
+  $gst = (Resolve-Path -LiteralPath $GStreamerRuntime).Path
+  $python = Join-Path $gst 'python.exe'
+  if (-not (Test-Path -LiteralPath (Join-Path $gst 'python312._pth') -PathType Leaf)) { throw 'Use the prepared portable GStreamer runtime.' }
+  $probe = & $python -I -B (Join-Path $payload 'apps/native-capture/gstreamer/sender.py') --probe | ConvertFrom-Json
+  if ($LASTEXITCODE -ne 0 -or -not $probe.codecs) { throw 'The bundled GStreamer runtime failed its RTP probe.' }
+  $runtime = Join-Path $payload 'runtime'
+  New-Item -ItemType Directory -Path $runtime | Out-Null
+  Copy-Item -Recurse -LiteralPath $gst -Destination (Join-Path $runtime 'gstreamer')
+  Add-Content -LiteralPath (Join-Path $payload 'THIRD-PARTY-NOTICES.txt') -Value 'Python embeddable distribution: https://www.python.org/downloads/release/python-31210/. GStreamer Python wheels: https://gstreamer.freedesktop.org/download/. License files are in the bundled runtime and its installed wheel metadata.'
+}
 $versionMatch = [regex]::Match((Get-Content -LiteralPath (Join-Path $source 'Package.cs') -Raw), 'Version = "([0-9.]+)"')
 $version = $versionMatch.Groups[1].Value
 if (-not $version) { throw 'Missing desktop version.' }

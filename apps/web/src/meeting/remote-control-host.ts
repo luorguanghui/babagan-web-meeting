@@ -1,10 +1,17 @@
 import type { ClientHost } from '../client/host-bridge.js';
 import { parseRemoteControlMessage, sendRemoteControlMessage, supersedesRemoteHover, REMOTE_REQUEST_TIMEOUT_MS,
-  type RemoteEndReason, type RemoteInput } from './remote-control-protocol.js';
+  type RemoteControlMessage, type RemoteEndReason, type RemoteInput } from './remote-control-protocol.js';
+
+export interface RemoteControlTransport {
+  readonly key: object;
+  available(): boolean;
+  send(message: RemoteControlMessage): boolean;
+  subscribe(message: (data: unknown) => void, refresh: () => void): () => void;
+  close?(): void;
+}
 
 interface HostLink {
-  channel: RTCDataChannel;
-  pc: RTCPeerConnection;
+  transport: RemoteControlTransport;
   isAvailable: () => boolean;
   refresh: () => void;
 }
@@ -45,7 +52,7 @@ export class RemoteControlHost {
     private readonly getNickname: (identity: string) => string | undefined) {}
 
   getSnapshot = () => this.status;
-  isEngagedOn = (peer: RTCPeerConnection): boolean => this.current?.link.pc === peer;
+  isEngagedOn = (peer: object): boolean => this.current?.link.transport.key === peer;
   subscribe = (listener: () => void) => { this.listeners.add(listener); return () => this.listeners.delete(listener); };
 
   setSignalingAvailable(available: boolean): void {
@@ -54,29 +61,59 @@ export class RemoteControlHost {
   }
 
   attach(identity: string, channel: RTCDataChannel, pc: RTCPeerConnection, track: MediaStreamTrack): () => void {
+    let usable = true;
+    return this.attachTransport(identity, {
+      key: pc,
+      available: () => usable && channel.readyState === 'open' && directConnection(pc),
+      send: message => sendRemoteControlMessage(channel, message),
+      subscribe: (message, refresh) => {
+        let iceTransport: RTCIceTransport | undefined;
+        const receive = (event: MessageEvent) => message(event.data);
+        const changed = () => {
+          const ice = pc.sctp?.transport.iceTransport;
+          if (iceTransport !== ice) {
+            iceTransport?.removeEventListener('selectedcandidatepairchange', changed);
+            iceTransport = ice;
+            iceTransport?.addEventListener('selectedcandidatepairchange', changed);
+          }
+          refresh();
+        };
+        const ended = () => { usable = false; refresh(); };
+        channel.addEventListener('message', receive);
+        channel.addEventListener('open', changed);
+        channel.addEventListener('close', ended);
+        channel.addEventListener('error', ended);
+        pc.addEventListener('connectionstatechange', changed);
+        pc.addEventListener('iceconnectionstatechange', changed);
+        changed();
+        return () => {
+          channel.removeEventListener('message', receive);
+          channel.removeEventListener('open', changed);
+          channel.removeEventListener('close', ended);
+          channel.removeEventListener('error', ended);
+          pc.removeEventListener('connectionstatechange', changed);
+          pc.removeEventListener('iceconnectionstatechange', changed);
+          iceTransport?.removeEventListener('selectedcandidatepairchange', changed);
+        };
+      },
+      close: () => { if (channel.readyState !== 'closed') channel.close(); }
+    }, track);
+  }
+
+  attachTransport(identity: string, transport: RemoteControlTransport, track: MediaStreamTrack): () => void {
     let advertised: boolean | undefined;
-    let iceTransport: RTCIceTransport | undefined;
     let disposed = false;
     const link: HostLink = {
-      channel,
-      pc,
-      isAvailable: () => !disposed && this.signalingAvailable && channel.readyState === 'open'
-        && track.readyState === 'live' && directConnection(pc),
+      transport,
+      isAvailable: () => !disposed && this.signalingAvailable && track.readyState === 'live' && transport.available(),
       refresh: () => {
-        const ice = pc.sctp?.transport.iceTransport;
-        if (iceTransport !== ice) {
-          iceTransport?.removeEventListener('selectedcandidatepairchange', link.refresh);
-          iceTransport = ice;
-          iceTransport?.addEventListener('selectedcandidatepairchange', link.refresh);
-        }
         const available = link.isAvailable();
         if (!available && this.current?.link === link) this.end(this.current, 'unavailable');
-        if (channel.readyState !== 'open' || advertised === available) return;
-        if (sendRemoteControlMessage(channel, { type: 'availability', available })) advertised = available;
+        if (advertised !== available && transport.send({ type: 'availability', available })) advertised = available;
       }
     };
-    const receive = (event: MessageEvent) => {
-      const message = parseRemoteControlMessage(event.data);
+    const receive = (data: unknown) => {
+      const message = parseRemoteControlMessage(data);
       if (!message || !('id' in message)) return;
       if (!link.isAvailable()) { link.refresh(); return; }
       if (message.type === 'request') { void this.request(link, identity, message.id); return; }
@@ -87,37 +124,26 @@ export class RemoteControlHost {
         this.enqueue(session, message.type === 'input' ? message.event : null);
       }
     };
+    this.links.add(link);
+    const unsubscribe = transport.subscribe(receive, link.refresh);
+    track.addEventListener('ended', link.refresh);
+    link.refresh();
     const dispose = () => {
       if (disposed) return;
       disposed = true;
       this.links.delete(link);
       if (this.current?.link === link) this.end(this.current, 'unavailable');
-      channel.removeEventListener('message', receive);
-      channel.removeEventListener('open', link.refresh);
-      channel.removeEventListener('close', dispose);
-      channel.removeEventListener('error', dispose);
-      pc.removeEventListener('connectionstatechange', link.refresh);
-      pc.removeEventListener('iceconnectionstatechange', link.refresh);
+      unsubscribe();
       track.removeEventListener('ended', link.refresh);
-      iceTransport?.removeEventListener('selectedcandidatepairchange', link.refresh);
-      if (channel.readyState !== 'closed') channel.close();
+      transport.close?.();
     };
-    this.links.add(link);
-    channel.addEventListener('message', receive);
-    channel.addEventListener('open', link.refresh);
-    channel.addEventListener('close', dispose);
-    channel.addEventListener('error', dispose);
-    pc.addEventListener('connectionstatechange', link.refresh);
-    pc.addEventListener('iceconnectionstatechange', link.refresh);
-    track.addEventListener('ended', link.refresh);
-    link.refresh();
     return dispose;
   }
 
   stop = (): void => { if (this.current) this.end(this.current, 'ended'); };
 
   private async request(link: HostLink, identity: string, id: string): Promise<void> {
-    const reject = (reason: RemoteEndReason) => sendRemoteControlMessage(link.channel, { type: 'ended', id, reason });
+    const reject = (reason: RemoteEndReason) => link.transport.send({ type: 'ended', id, reason });
     if (this.current) { reject('busy'); return; }
     const nativeHost = this.getNativeHost();
     const nickname = this.getNickname(identity);
@@ -144,7 +170,7 @@ export class RemoteControlHost {
     }
     if (this.current !== session) return;
     if (!allowed) { this.end(session, 'declined', false); return; }
-    if (!link.isAvailable() || !sendRemoteControlMessage(link.channel, { type: 'granted', id })) {
+    if (!link.isAvailable() || !link.transport.send({ type: 'granted', id })) {
       this.end(session, 'unavailable');
       return;
     }
@@ -183,7 +209,7 @@ export class RemoteControlHost {
         const params = { sessionId: nativeId, ...(event ? { event } : {}) };
         const result = await nativeHost.request<{ ok: boolean }>(event ? 'remoteControl.input' : 'remoteControl.pulse', params, { timeoutMs: 1_500 });
         if (this.current !== session) return;
-        if (result?.ok !== true || (!event && !sendRemoteControlMessage(link.channel, { type: 'ack', id }))) {
+        if (result?.ok !== true || (!event && !link.transport.send({ type: 'ack', id }))) {
           this.end(session, 'unavailable');
           return;
         }
@@ -198,7 +224,7 @@ export class RemoteControlHost {
     session.pending.length = 0;
     session.unsubscribe();
     if (stopNative) void session.nativeHost.request('remoteControl.stop', { sessionId: session.nativeId }, { timeoutMs: 1_500 }).catch(() => undefined);
-    sendRemoteControlMessage(session.link.channel, { type: 'ended', id: session.id, reason });
+    session.link.transport.send({ type: 'ended', id: session.id, reason });
     this.updateStatus();
   }
 

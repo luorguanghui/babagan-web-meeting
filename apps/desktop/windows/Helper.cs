@@ -25,6 +25,14 @@ namespace Babagan {
       var info = new ProcessStartInfo(runtime.node) { UseShellExecute = false, CreateNoWindow = true, WindowStyle = ProcessWindowStyle.Hidden, WorkingDirectory = directory, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,
         Arguments = Package.Quote(Path.Combine(directory, "apps/native-capture/dist/desktop-host.js")) + " --origin " + Package.Quote(Package.Origin) + " --ffmpeg " + Package.Quote(runtime.ffmpeg) };
       info.EnvironmentVariables.Remove("NODE_OPTIONS"); info.EnvironmentVariables.Remove("NODE_PATH");
+      info.EnvironmentVariables.Remove("BABAGAN_GSTREAMER_PYTHON"); info.EnvironmentVariables.Remove("BABAGAN_GSTREAMER_SCRIPT");
+      var gstreamer = Package.Child(directory, "runtime/gstreamer/python.exe");
+      if (File.Exists(gstreamer)) {
+        foreach (var key in new[] { "GI_TYPELIB_PATH", "PYGI_DLL_DIRS", "GST_PYTHONPATH_1_0", "GST_PLUGIN_PATH", "GST_PLUGIN_PATH_1_0",
+            "GST_PLUGIN_SYSTEM_PATH", "GST_PLUGIN_SYSTEM_PATH_1_0", "GST_PLUGIN_SCANNER", "GST_PLUGIN_SCANNER_1_0" })
+          info.EnvironmentVariables.Remove(key);
+        info.EnvironmentVariables["BABAGAN_GSTREAMER_PYTHON"] = gstreamer;
+      }
       process = new Process { StartInfo = info, EnableRaisingEvents = true };
       process.OutputDataReceived += OnMessage;
       // Never put the capability-bearing stdout pipe in a file or diagnostic log.

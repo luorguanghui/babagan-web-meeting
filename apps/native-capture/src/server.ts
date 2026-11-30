@@ -1,7 +1,7 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer, type ServerResponse } from 'node:http';
 import { WebSocket, WebSocketServer } from 'ws';
-import { NATIVE_CAPTURE_PROTOCOL, type NativeVideoCodec } from '@meeting/contracts';
+import { NATIVE_CAPTURE_PROTOCOL, NATIVE_RTP_PROTOCOL, P2P_MESSAGE_MAX_BYTES, type NativeVideoCodec } from '@meeting/contracts';
 import { type CaptureSession, type CaptureSpawner } from './capture.js';
 import { createRecoveringCaptureSession as createCaptureSession, type CaptureDiagnostic } from './capture-recovery.js';
 import { FrameSender } from './frame-sender.js';
@@ -9,6 +9,7 @@ import { sendControl as send } from './control-sender.js';
 import { HttpCaptureError, httpFrameTransport, readHttpStart, writeHttpError, writeHttpFormat } from './http-stream.js';
 import { CaptureNvencStreams, probeNvencCodecs, type probeNvenc } from './nvenc-http.js';
 import type { createNvencEncoder } from './nvenc.js';
+import { CaptureGstreamerRtpSessions, createGstreamerRtpRuntime, type NativeRtpRuntime } from './gstreamer-rtp.js';
 
 export const PREFERRED_NATIVE_CAPTURE_PORT = 6851;
 
@@ -20,6 +21,7 @@ export interface NativeCaptureServerOptions {
   spawnProcess?: CaptureSpawner;
   probeNvenc?: typeof probeNvenc;
   createEncoder?: typeof createNvencEncoder;
+  gstreamerRtp?: NativeRtpRuntime;
   startupTimeoutMs?: number;
   statsIntervalMs?: number;
   getActiveDisplayCount?: () => Promise<number>;
@@ -71,6 +73,8 @@ export async function createNativeCaptureServer(options: NativeCaptureServerOpti
   const capability = token ? Buffer.from(`auth.${token}`) : undefined;
   const legacyBearer = token ? Buffer.from(`Bearer ${token}`) : undefined;
   const probeController = new AbortController();
+  const gstreamer = requireDesktopGrant ? options.gstreamerRtp ?? createGstreamerRtpRuntime() : undefined;
+  const rtpCapability = Promise.resolve().then(() => gstreamer?.probe(probeController.signal)).catch(() => undefined);
   let nvencCapability: Promise<NativeVideoCodec[]> | undefined;
   let pendingDesktopGrant: PendingDesktopGrant | undefined;
   const clearGrant = () => {
@@ -147,7 +151,7 @@ export async function createNativeCaptureServer(options: NativeCaptureServerOpti
         // Concurrent starts share one bounded synthetic probe. Check the grant
         // again below because revocation and expiry can occur during the probe.
         nvencCapability ??= probeNvencCodecs(ffmpeg, probeController.signal, options.probeNvenc);
-        const nativeCodecs = await nvencCapability;
+        const [nativeCodecs, rtpCodecs] = await Promise.all([nvencCapability, rtpCapability]);
         if (response.destroyed || closing) return;
         if (requireDesktopGrant) {
           // The parent can revoke or expire authorization while the HTTP body arrives.
@@ -163,13 +167,19 @@ export async function createNativeCaptureServer(options: NativeCaptureServerOpti
         const sender = new FrameSender(httpFrameTransport(response));
         const id = randomBytes(16).toString('hex');
         const encoders = nativeCodecs.length ? new CaptureNvencStreams(ffmpeg, nativeCodecs, options.createEncoder) : undefined;
+        const nativeRtpCodecs = nativeCodecs.filter(codec => rtpCodecs?.includes(codec));
+        const httpStats = { id, response, sender, encoders, rtp: undefined as CaptureGstreamerRtpSessions | undefined };
         const session = createCaptureSession({ ffmpeg, frameRate, sourcePolicy, spawnProcess: options.spawnProcess,
           startupTimeoutMs: options.startupTimeoutMs, getActiveDisplayCount: options.getActiveDisplayCount,
           getDesktopAvailability: options.getDesktopAvailability, onDiagnostic: options.onDiagnostic,
           onInterrupted: () => { sender.discardPending(); encoders?.clearLatest(); },
           onFormat: (format) => {
             if (encoders) encoders.format = format;
+            if (grant && format.source && gstreamer && encoders && nativeRtpCodecs.length) {
+              httpStats.rtp = new CaptureGstreamerRtpSessions(gstreamer, format, nativeRtpCodecs, encoders);
+            }
             writeHttpFormat(response, { ...format, statsId: id, rawFrameRateControl: true, ...(encoders ? { nativeCodecs } : {}),
+              ...(httpStats.rtp ? { nativeRtpCodecs } : {}),
               ...(nativeCodecs.includes('h264') ? { nativeEncoder: 'h264_nvenc' } : {}) });
           },
           onCaptureFrame: (stage) => sender.observeCaptureFrame(stage),
@@ -177,16 +187,16 @@ export async function createNativeCaptureServer(options: NativeCaptureServerOpti
           onError: (code, message) => writeHttpError(response, code === 'UNSUPPORTED_SOURCE' ? 422 : 502, code, message)
         });
         const sessionId = grant?.sessionId;
-        owner = { connection: response, session, httpStats: { id, response, sender, encoders },
+        owner = { connection: response, session, httpStats,
           desktopAuthorization: grant && { sessionId: grant.sessionId, bearer: grant.bearer } };
         options.onActivity?.(true, sessionId);
-        const stop = () => { sender.discardPending(); session.stop(); void encoders?.stop(); };
+        const stop = () => { sender.discardPending(); session.stop(); void httpStats.rtp?.stop(); void encoders?.stop(); };
         response.once('close', stop);
         response.once('error', stop);
         void session.done.then(async () => {
           sender.discardPending();
           if (!response.destroyed && !response.writableEnded) response.end();
-          if (encoders) await encoders.stop();
+          await Promise.all([httpStats.rtp?.stop(), encoders?.stop()]);
           if (owner?.session === session) { owner = undefined; options.onActivity?.(false, sessionId); }
         });
       } catch (error) {
@@ -200,8 +210,10 @@ export async function createNativeCaptureServer(options: NativeCaptureServerOpti
   http.keepAliveTimeout = 1000;
   const wss = new WebSocketServer({ noServer: true, maxPayload: 1024, perMessageDeflate: false,
     handleProtocols: () => NATIVE_CAPTURE_PROTOCOL });
+  const rtpWss = new WebSocketServer({ noServer: true, maxPayload: P2P_MESSAGE_MAX_BYTES, perMessageDeflate: false,
+    handleProtocols: () => NATIVE_RTP_PROTOCOL });
   let owner: { connection: WebSocket | ServerResponse; session: CaptureSession; desktopAuthorization?: DesktopCaptureAuthorization;
-    httpStats?: { id: string; response: ServerResponse; sender: FrameSender; encoders?: CaptureNvencStreams } } | undefined;
+    httpStats?: { id: string; response: ServerResponse; sender: FrameSender; encoders?: CaptureNvencStreams; rtp?: CaptureGstreamerRtpSessions } } | undefined;
   let closing = false;
   const grantCapture = (sessionId: string): string | undefined => {
     if (!requireDesktopGrant || closing || owner || currentGrant() || !isDesktopCaptureSessionId(sessionId)) return;
@@ -217,6 +229,7 @@ export async function createNativeCaptureServer(options: NativeCaptureServerOpti
     if (!owner || owner.desktopAuthorization?.sessionId !== sessionId) return;
     owner.desktopAuthorization = undefined;
     owner.httpStats?.sender.discardPending();
+    void owner.httpStats?.rtp?.stop();
     void owner.httpStats?.encoders?.stop();
     owner.session.stop();
     owner.httpStats?.response.destroy();
@@ -232,16 +245,35 @@ export async function createNativeCaptureServer(options: NativeCaptureServerOpti
     pendingCapture?.stop();
     http.closeAllConnections();
     for (const client of wss.clients) client.terminate();
+    for (const client of rtpWss.clients) client.terminate();
     await Promise.all([
+      owner?.httpStats?.rtp?.stop(),
       owner?.httpStats?.encoders?.stop(),
       pendingCapture?.done,
       new Promise<void>((resolve) => wss.close(() => resolve())),
+      new Promise<void>((resolve) => rtpWss.close(() => resolve())),
       new Promise<void>((resolve) => http.close(() => resolve()))
     ]);
     resolveClosed();
   };
   http.on('upgrade', (request, socket, head) => {
     const protocols = (request.headers['sec-websocket-protocol'] ?? '').split(',').map((part) => part.trim());
+    const rtpId = /^\/rtp\/([a-f0-9]{32})$/.exec(request.url ?? '')?.[1];
+    if (rtpId) {
+      const capture = owner?.httpStats;
+      const token = /^auth\.([A-Za-z0-9_-]{43})$/.exec(protocols.find(protocol => protocol.startsWith('auth.')) ?? '')?.[1];
+      const bearer = owner?.desktopAuthorization?.bearer;
+      if (closing || request.headers.origin !== origin || protocols.length !== 2 || !protocols.includes(NATIVE_RTP_PROTOCOL)
+        || !token || !matchesCapability(Buffer.from(`Bearer ${token}`), bearer) || capture?.id !== rtpId
+        || capture.response.destroyed || capture.response.writableEnded || !capture.rtp) {
+        socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
+        return;
+      }
+      const rtp = capture.rtp;
+      if (!rtp.hasRoom) { socket.end('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n'); return; }
+      rtpWss.handleUpgrade(request, socket, head, client => rtp.accept(client));
+      return;
+    }
     const auth = Buffer.from(protocols.find((protocol) => protocol.startsWith('auth.')) ?? '');
     if (closing || request.url !== '/frames' || request.headers.origin !== origin || protocols.length !== 2
       || !protocols.includes(NATIVE_CAPTURE_PROTOCOL) || !matchesCapability(auth, capability)) {

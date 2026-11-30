@@ -1,7 +1,7 @@
-import { NATIVE_DELIVERY_FALLBACK } from './motion-delivery.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
+  NATIVE_RTP_PROTOCOL,
   P2P_ICE_DISCONNECT_TIMEOUT_MS,
   P2P_ICE_NEGOTIATION_TIMEOUT_MS,
   type P2pScreenBitrate
@@ -9,7 +9,8 @@ import {
 
 import type { Peer } from './p2p-signaling.js';
 import * as nativeCapture from './native-capture.js';
-import { emptyStats } from './software-media/encoder.js';
+import { NativeRtpPeer } from './native-rtp-peer.js';
+import { ProjectAudioCapture } from './software-media/audio.js';
 import {
   computeResolutionScale,
   configureOpusSdp,
@@ -251,9 +252,11 @@ function makeTrack(kind: 'video' | 'audio', settings?: { width?: number; height?
 }
 
 function makeStream(video = true, audio = true, videoSettings?: { width?: number; height?: number }): MediaStream {
+  const videoTracks = video ? [makeTrack('video', videoSettings)] : [];
+  const audioTracks = audio ? [makeTrack('audio')] : [];
   return {
-    getVideoTracks: () => (video ? [makeTrack('video', videoSettings)] : []),
-    getAudioTracks: () => (audio ? [makeTrack('audio')] : [])
+    getVideoTracks: () => [...videoTracks],
+    getAudioTracks: () => [...audioTracks]
   } as unknown as MediaStream;
 }
 
@@ -317,6 +320,34 @@ function makeHarness(options: {
     await Promise.all([...transportChecks].map((check) => check()));
   };
   return { controller, signaling, onViewerFallback, onAllViewersClosed, fetchIceServers, runTransportChecks };
+}
+
+
+const nativeShareOptions: P2pShareOptions = { ...shareOptions, codec: 'auto', nativeCapture: true, encodingEngine: 'native-auto' };
+const mediaSdp = 'v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=sendonly\r\n';
+const rtpCandidate = { candidate: 'candidate:1 1 udp 123 192.0.2.1 9000 typ host', sdpMLineIndex: 0 };
+const connectedState = { type: 'state', connectionState: 'connected', iceConnectionState: 'completed',
+  iceGatheringState: 'complete', direct: true, localCandidateType: 'host', remoteCandidateType: 'srflx' };
+
+class FakeNativeRtpSocket extends EventTarget {
+  readyState = 0;
+  protocol = NATIVE_RTP_PROTOCOL;
+  bufferedAmount = 0;
+  readonly commands: unknown[] = [];
+
+  open(): void { this.readyState = 1; this.dispatchEvent(new Event('open')); }
+  receive(message: object): void { this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(message) })); }
+  send(message: string | ArrayBuffer): void { this.commands.push(typeof message === 'string' ? JSON.parse(message) : message); }
+  close(): void { this.readyState = 3; this.dispatchEvent(new Event('close')); }
+}
+
+function mockNativeRtp(setRawFrameRate?: (rate: 15 | 'full') => Promise<void>) {
+  const sockets: FakeNativeRtpSocket[] = [];
+  const binding = vi.spyOn(nativeCapture, 'getNativeRtpSource').mockReturnValue({
+    codecs: ['h264', 'h265', 'av1'], signal: new AbortController().signal, setRawFrameRate,
+    open: () => { const socket = new FakeNativeRtpSocket(); sockets.push(socket); return socket; }
+  });
+  return { sockets, binding };
 }
 
 const viewers: Peer[] = [
@@ -387,38 +418,41 @@ describe('p2p share controller', () => {
     expect(vi.mocked(signaling.sendOffer).mock.calls.map(([identity]) => identity)).toEqual([viewers[0].identity, viewers[1].identity]);
   });
 
-  it('keeps native preview cheap and restores full raw delivery before a mixed RTP fallback offer', async () => {
+
+  it('keeps raw preview leased only for native RTP and restores browser delivery before a fallback offer', async () => {
     let releaseFull!: () => void;
     const fullReady = new Promise<void>(resolve => { releaseFull = resolve; });
     let holdFull = false;
     const setRawFrameRate = vi.fn((rate: 15 | 'full') =>
       holdFull && rate === 'full' ? fullReady : Promise.resolve());
-    const binding = vi.spyOn(nativeCapture, 'getNativeNvencSource').mockReturnValue({
-      width: 1920, height: 1080, codecs: ['av1'], signal: new AbortController().signal, open: vi.fn(), setRawFrameRate
-    });
-    const failures: Array<(message: string) => void> = [];
-    const { controller, signaling } = makeHarness({ createProjectSender: settings => {
-      failures.push(settings.onError);
-      return { setBudget() {}, getStats: () => emptyStats('av1'), async close() {} };
-    } });
+    const { binding, sockets } = mockNativeRtp(setRawFrameRate);
+    const { controller, signaling } = makeHarness();
     try {
       await controller.setExternalRawVideoDemand?.(false);
-      await controller.start(makeStream(), { ...shareOptions, codec: 'auto', nativeCapture: true, encodingEngine: 'native-auto' }, viewers.slice(0, 2));
+      await controller.start(makeStream(true, false), nativeShareOptions, viewers.slice(0, 2));
+      expect(FakeRTCPeerConnection.instances).toHaveLength(0);
       expect(setRawFrameRate).not.toHaveBeenCalledWith(15);
-      FakeRTCPeerConnection.instances[0].setIceConnectionState('connected');
-      controller.handleMediaReady(viewers[0].identity);
-      await vi.advanceTimersByTimeAsync(0);
+      for (const socket of sockets) { socket.open(); socket.receive({ type: 'offer', sdp: mediaSdp }); }
+
+      const [identity, , generation] = vi.mocked(signaling.sendOffer).mock.calls[0];
+      await controller.handleAnswer(identity, mediaSdp, generation);
+      sockets[0].receive(connectedState);
+      controller.handleMediaReady(identity, generation);
       expect(setRawFrameRate).toHaveBeenLastCalledWith(15);
+      expect(controller.getViewerStates().get(identity)).toBe('p2p');
+      expect((await controller.getQualitySources!())[0]).toMatchObject({ transport: 'p2p' });
 
       holdFull = true;
-      failures[1]('Viewer rejected native decoder');
+      sockets[1].receive({ type: 'error', message: 'Sender interrupted' });
       await vi.advanceTimersByTimeAsync(0);
       expect(setRawFrameRate).toHaveBeenLastCalledWith('full');
       expect(signaling.sendOffer).toHaveBeenCalledTimes(2);
+      expect(sockets[0].readyState).toBe(1);
+      expect(sockets[1].readyState).toBe(3);
       releaseFull();
       await vi.advanceTimersByTimeAsync(0);
       expect(signaling.sendOffer).toHaveBeenCalledTimes(3);
-      expect(FakeRTCPeerConnection.instances[0].closed).toBe(false);
+      expect(FakeRTCPeerConnection.instances[0].transceivers).toHaveLength(1);
 
       holdFull = false;
       controller.handleViewerLeft(viewers[1].identity);
@@ -427,125 +461,160 @@ describe('p2p share controller', () => {
       expect(setRawFrameRate).toHaveBeenLastCalledWith('full');
     } finally { releaseFull(); await controller.stop(); binding.mockRestore(); }
   });
-  it.each([['host', false], ['relay', false], ['host', true]] as const)('checks fresh native submissions before replacing a %s viewer (recovery %s)', async (path, recovers) => {
-    const startedAt = performance.now();
-    const binding = vi.spyOn(nativeCapture, 'getNativeNvencSource').mockReturnValue({
-      width: 1920, height: 1080, codecs: ['av1','h264'], signal: new AbortController().signal, open: vi.fn()
-    });
-    let seconds = 0, peers = 0;
-    const pipeline = vi.spyOn(nativeCapture, 'readNativeDeliveryCounters').mockImplementation(async () => ({
-      at: seconds * 1000, counters: { type: 'stats', capturedFrames: seconds * 60, sentFrames: seconds * 60, droppedFrames: 0 }
-    }));
-    const { controller, runTransportChecks } = makeHarness({ createProjectSender: () => {
-      const deliveredFps = peers++ === 0 ? 35 : 60;
-      return { setBudget() {}, getStats: () => ({ ...emptyStats('av1'), sentFrames: Math.floor((performance.now() - startedAt) / 1000 * deliveredFps + (recovers && deliveredFps === 35 ? Math.max(0, (performance.now() - startedAt) / 1000 - 4) * 19 : 0)) }), async close() {} };
-    } });
-    try {
-      await controller.start(makeStream(), { ...shareOptions, codec: 'auto', frameRate: 60, nativeCapture: true, encodingEngine: 'native-auto' }, viewers.slice(0, 2));
-      const before = await controller.getQualitySources!();
-      expect(before[0].viewerLinkKey).toMatch(/^[a-f0-9]{32}$/);
-      expect(before[1].viewerLinkKey).not.toBe(before[0].viewerLinkKey);
-      for (let i = 0; i < 2; i++) {
-        const pc = FakeRTCPeerConnection.instances[i];
-        pc.statsCandidateType = path as RTCIceCandidateType;
-        pc.setIceConnectionState('connected');
-        controller.handleMediaReady(viewers[i].identity);
-      }
-      await vi.advanceTimersByTimeAsync(0);
-      for (seconds = 1; seconds <= 5; seconds++) { await vi.advanceTimersByTimeAsync(1000); await runTransportChecks(); await vi.advanceTimersByTimeAsync(0); }
-      await vi.advanceTimersByTimeAsync(451);
-      expect(peers).toBe(2);
-      if (recovers) {
-        expect(FakeRTCPeerConnection.instances).toHaveLength(2);
-        return;
-      }
-      expect(FakeRTCPeerConnection.instances).toHaveLength(3);
-      expect(FakeRTCPeerConnection.instances[1].closed).toBe(false);
-      expect(FakeRTCPeerConnection.instances[2].transceivers).toHaveLength(1);
-      expect(controller.getEncodingDiagnostics?.().get(viewers[0].identity)?.recoveredDelivery).toBe(true);
-      const after = await controller.getQualitySources!();
-      expect(after.find(link => link.nativeFallback)).toMatchObject({ viewerLinkKey: before[0].viewerLinkKey,
-        previousNativeCodec: 'av1', nativeFallback: 'sender-delivery', requestedEngine: 'native-auto' });
-    } finally { binding.mockRestore(); pipeline.mockRestore(); await controller.stop(); }
-  });
-  it('lets a corrective NVENC rate change take effect and still honors sustained viewer stalls', async () => {
-    const source = vi.spyOn(nativeCapture, 'getNativeNvencSource').mockReturnValue({
-      width: 1920, height: 1080, codecs: ['av1'], signal: new AbortController().signal, open: vi.fn()
-    });
-    const deadline = performance.now() + 3000;
-    let fail!: (message: string) => void;
-    const { controller } = makeHarness({ createProjectSender: settings => {
-      fail = settings.onError;
-      return { setBudget() {}, getStats: () => ({ ...emptyStats('av1'), nativeRateRecoveryUntil: deadline }), async close() {} };
-    } });
-    try {
-      await controller.start(makeStream(), { ...shareOptions, codec: 'auto', nativeCapture: true, encodingEngine: 'native-auto' }, [viewers[0]]);
-      fail(NATIVE_DELIVERY_FALLBACK);
-      await vi.advanceTimersByTimeAsync(20);
-      expect(FakeRTCPeerConnection.instances).toHaveLength(1);
-      await vi.advanceTimersByTimeAsync(3001);
-      fail(NATIVE_DELIVERY_FALLBACK);
-      await vi.advanceTimersByTimeAsync(0);
-      expect(FakeRTCPeerConnection.instances).toHaveLength(2);
-      expect(controller.getEncodingDiagnostics?.().get(viewers[0].identity)?.deliveryBottleneck).toBe('viewer');
-    } finally { source.mockRestore(); await controller.stop(); }
-  });
-  it.each(['native-auto', 'native-hevc-first'] as const)('exhausts per-viewer hardware candidates before browser RTP in %s mode', async engine => {
+
+  it.each(['native-auto', 'native-hevc-first'] as const)('tries the next native codec only when the browser rejects SDP video in %s mode', async engine => {
     const expected = engine === 'native-auto' ? ['av1', 'h265', 'h264'] : ['h265', 'av1', 'h264'];
-    const source = vi.spyOn(nativeCapture, 'getNativeNvencSource').mockReturnValue({
-      width: 1920, height: 1080, codecs: ['h264', 'h265', 'av1'], signal: new AbortController().signal, open: vi.fn()
-    });
-    const tries: string[] = [];
-    let fail!: (message: string) => void;
-    const { controller } = makeHarness({ createProjectSender: settings => {
-      tries.push(settings.nativeCodec!);
-      fail = settings.onError;
-      return { setBudget() {}, getStats: () => emptyStats(), async close() {} };
-    } });
+    const { binding, sockets } = mockNativeRtp();
+    const { controller, signaling } = makeHarness();
+    const identity = viewers[0].identity;
     try {
-      await controller.start(makeStream(), { ...shareOptions, codec: 'auto', encodingEngine: engine, nativeCapture: true }, viewers.slice(0, 1));
-      for (const codec of expected) {
-        expect(tries.at(-1)).toBe(codec);
-        fail('Decoder cannot use ' + codec);
-        await vi.advanceTimersByTimeAsync(0);
+      await controller.start(makeStream(true, false), { ...nativeShareOptions, encodingEngine: engine }, [viewers[0]]);
+      for (const [index, codec] of expected.entries()) {
+        const socket = sockets[index];
+        socket.open();
+        expect(socket.commands[0]).toMatchObject({ type: 'start', codec, maxBitrate: bitrate, audio: false,
+          remoteControl: false, iceServers, iceTransportPolicy: 'all' });
+        socket.receive({ type: 'candidate', candidate: rtpCandidate });
+        socket.receive({ type: 'offer', sdp: mediaSdp });
+        const [, , generation] = vi.mocked(signaling.sendOffer).mock.calls[index];
+        expect(signaling.sendIce).toHaveBeenLastCalledWith(identity, JSON.stringify(rtpCandidate), generation);
+        await controller.handleIce(identity, JSON.stringify(rtpCandidate), generation);
+        await controller.handleAnswer(identity, mediaSdp, 'stale-generation');
+        expect(socket.commands).toHaveLength(1);
+        const rejected = index === 1 ? mediaSdp.replace('a=sendonly', 'a=inactive') : mediaSdp.replace('video 9', 'video 0');
+        await controller.handleAnswer(identity, rejected, generation);
+        expect(socket.readyState).toBe(3);
+        expect(socket.commands).toHaveLength(1);
       }
-      expect(tries).toEqual(expected);
-      expect(FakeRTCPeerConnection.instances.at(-1)?.transceivers).toHaveLength(1);
-    } finally { source.mockRestore(); await controller.stop(); }
+      await vi.advanceTimersByTimeAsync(0);
+      expect(sockets).toHaveLength(3);
+      expect(FakeRTCPeerConnection.instances).toHaveLength(1);
+      expect(FakeRTCPeerConnection.instances[0].transceivers).toHaveLength(1);
+      const keys = vi.mocked(signaling.sendOffer).mock.calls.map(([, , generation]) => generation);
+      expect(new Set(keys).size).toBe(4);
+      expect(new Set(keys.map(key => key?.split('-')[1])).size).toBe(1);
+    } finally { await controller.stop(); binding.mockRestore(); }
   });
-  it('uses NVENC only on capable native shares and renegotiates one incompatible viewer using RTP', async () => {
-    const capable = vi.spyOn(nativeCapture, 'getNativeNvencSource').mockReturnValue({
-      width: 1920, height: 1080, codecs: ['h264'], signal: new AbortController().signal, open: vi.fn() });
-    const callbacks: Array<(message: string) => void> = [];
-    const createProjectSender: NonNullable<P2pShareControllerDependencies['createProjectSender']> = settings => {
-      expect(settings.nativeNvenc).toBe(true);
-      callbacks.push(settings.onError);
-      return { setBudget() {}, getStats: () => emptyStats(), async close() {} };
-    };
-    const { controller, signaling } = makeHarness({ createProjectSender });
+
+  it('sends the browser answer before its matching queued trickle candidates', async () => {
+    const { binding, sockets } = mockNativeRtp();
+    const { controller, signaling } = makeHarness();
+    const identity = viewers[0].identity;
     try {
-      const stream = makeStream(true, true, { width: 1920, height: 1080 });
-      const options = { ...shareOptions, encodingEngine: 'native-auto' as const, nativeCapture: true };
-      await controller.start(stream, options, viewers.slice(0, 2));
-      expect(callbacks).toHaveLength(2);
-      expect(FakeRTCPeerConnection.instances[0].transceivers).toHaveLength(0);
-      callbacks[0]('Viewer has no H.264 WebCodecs decoder');
+      await controller.start(makeStream(true, false), nativeShareOptions, [viewers[0]]);
+      const socket = sockets[0];
+      socket.open();
+      socket.receive({ type: 'offer', sdp: mediaSdp });
+      const [, , generation] = vi.mocked(signaling.sendOffer).mock.calls[0];
+      await controller.handleIce(identity, JSON.stringify(rtpCandidate), 'stale-generation');
+      await controller.handleIce(identity, JSON.stringify(rtpCandidate), generation);
+      await controller.handleIce(identity, JSON.stringify({ candidate: '', sdpMLineIndex: 0 }), generation);
+      await controller.handleIce(identity, null, generation);
+      expect(socket.commands).toHaveLength(1);
+      await controller.handleAnswer(identity, mediaSdp, generation);
+      expect(socket.commands.slice(1)).toEqual([
+        { type: 'answer', sdp: mediaSdp },
+        { type: 'candidate', candidate: rtpCandidate },
+        { type: 'candidate', candidate: null }
+      ]);
+    } finally { await controller.stop(); binding.mockRestore(); }
+  });
+
+  it('retains selected audio with one encoder for bundled native RTP offers', async () => {
+    const { binding, sockets } = mockNativeRtp();
+    const startAudio = vi.spyOn(ProjectAudioCapture.prototype, 'start').mockResolvedValue(undefined);
+    const { controller, signaling } = makeHarness();
+    const stream = makeStream();
+    try {
+      await controller.start(stream, nativeShareOptions, viewers.slice(0, 2));
+      expect(startAudio).toHaveBeenCalledExactlyOnceWith(stream.getAudioTracks()[0]);
+      const offer = mediaSdp + 'm=audio 0 UDP/TLS/RTP/SAVPF 111\r\na=bundle-only\r\na=sendonly\r\n';
+      for (const socket of sockets) {
+        socket.open();
+        expect(socket.commands[0]).toMatchObject({ audio: true });
+        socket.receive({ type: 'offer', sdp: offer });
+      }
+      expect(signaling.sendOffer).toHaveBeenCalledTimes(2);
+      const [identity, , generation] = vi.mocked(signaling.sendOffer).mock.calls[0];
+      const answer = offer.replace('audio 0', 'audio 9').replace('a=bundle-only\r\n', '').replaceAll('a=sendonly', 'a=recvonly');
+      await controller.handleAnswer(identity, answer, generation);
+      expect(sockets[0].commands[1]).toEqual({ type: 'answer', sdp: answer });
+      expect(FakeRTCPeerConnection.instances).toHaveLength(0);
+    } finally { await controller.stop(); binding.mockRestore(); startAudio.mockRestore(); }
+  });
+
+  it('requires a verified direct pair and connected ICE before forwarding native control payloads', () => {
+    const socket = new FakeNativeRtpSocket();
+    const peer = new NativeRtpPeer({ codecs: ['av1'], signal: new AbortController().signal, open: () => socket },
+      { codec: 'av1', maxBitrate: bitrate, audio: true, remoteControl: true, iceServers, iceTransportPolicy: 'all' },
+      { offer: vi.fn(), candidate: vi.fn(), state: vi.fn(), error: vi.fn() });
+    const message = vi.fn();
+    const refresh = vi.fn();
+    peer.control.subscribe(message, refresh);
+    socket.open();
+    socket.receive({ type: 'control-state', state: 'open' });
+    const request = { type: 'control', message: '{"type":"request"}' };
+    socket.receive(request);
+    expect(message).not.toHaveBeenCalled();
+    socket.receive(connectedState);
+    socket.receive(request);
+    expect(message).toHaveBeenCalledOnce();
+    expect(peer.control.available()).toBe(true);
+
+    socket.receive({ ...connectedState, localCandidateType: 'relay' });
+    socket.receive(request);
+    expect(peer.control.available()).toBe(false);
+    socket.receive({ ...connectedState, iceConnectionState: 'disconnected' });
+    socket.receive(request);
+    expect(message).toHaveBeenCalledOnce();
+    expect(refresh).toHaveBeenCalledTimes(4);
+
+    const timestamp = 1_796_000_000_000_000;
+    peer.audio(new Uint8Array([0xf8, 0xff, 0xfe]).buffer, timestamp);
+    const frame = socket.commands[1] as ArrayBuffer;
+    expect(new DataView(frame).getBigUint64(0)).toBe(BigInt(timestamp));
+    expect([...new Uint8Array(frame, 8)]).toEqual([0xf8, 0xff, 0xfe]);
+    socket.bufferedAmount = 4097;
+    peer.audio(new Uint8Array([0xf8, 0xff, 0xfe]).buffer, timestamp + 20_000);
+    expect(socket.commands).toHaveLength(2);
+    peer.close();
+  });
+
+  it('uses browser RTP when a legacy helper only advertises NVENC DataChannel support', async () => {
+    const legacyOpen = vi.fn();
+    const binding = vi.spyOn(nativeCapture, 'getNativeNvencSource').mockReturnValue({
+      width: 1920, height: 1080, codecs: ['av1'], signal: new AbortController().signal, open: legacyOpen
+    });
+    const createProjectSender = vi.fn(() => { throw new Error('Unexpected project sender'); });
+    const { controller } = makeHarness({ createProjectSender });
+    try {
+      await controller.start(makeStream(true, false), nativeShareOptions, [viewers[0]]);
+      expect(FakeRTCPeerConnection.instances).toHaveLength(1);
+      expect(FakeRTCPeerConnection.instances[0].transceivers).toHaveLength(1);
+      expect(createProjectSender).not.toHaveBeenCalled();
+      expect(legacyOpen).not.toHaveBeenCalled();
+    } finally { await controller.stop(); binding.mockRestore(); }
+  });
+
+  it('prefers native RTP when a viewer switches back from SFU to peer delivery', async () => {
+    const { binding, sockets } = mockNativeRtp();
+    const { controller, signaling } = makeHarness();
+    const identity = viewers[0].identity;
+    try {
+      await controller.start(makeStream(true, false), nativeShareOptions, [viewers[0]]);
+      sockets[0].open();
+      sockets[0].receive({ type: 'offer', sdp: mediaSdp });
+      controller.handleViewerLeft(identity);
+      expect(sockets[0].readyState).toBe(3);
+
+      controller.handleRetry(identity);
       await vi.advanceTimersByTimeAsync(0);
-      expect(signaling.sendOffer).toHaveBeenCalledTimes(3);
-      expect(FakeRTCPeerConnection.instances[1].closed).toBe(false);
-      expect(FakeRTCPeerConnection.instances[2].transceivers).toHaveLength(1);
-      controller.handleRetry(viewers[0].identity);
-      await vi.advanceTimersByTimeAsync(0);
-      expect(callbacks).toHaveLength(2);
-      expect(FakeRTCPeerConnection.instances[3].transceivers).toHaveLength(1);
-      await controller.stop();
-      capable.mockReturnValue(undefined);
-      await controller.start(stream, options, viewers.slice(0, 1));
-      expect(FakeRTCPeerConnection.instances[4].transceivers).toHaveLength(1);
-    } finally {
-      capable.mockRestore();
-      await controller.stop();
-    }
+      expect(sockets).toHaveLength(2);
+      expect(FakeRTCPeerConnection.instances).toHaveLength(0);
+      sockets[1].open();
+      sockets[1].receive({ type: 'offer', sdp: mediaSdp });
+      expect(signaling.sendOffer).toHaveBeenCalledTimes(2);
+    } finally { await controller.stop(); binding.mockRestore(); }
   });
   it.each([30, 60])('keeps TURN at the SFU resolution-first policy through %i fps bandwidth pressure and path migration', async frameRate => {
     const { controller, runTransportChecks } = makeHarness({ turnProvider: 'coturn' });

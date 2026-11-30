@@ -1,3 +1,4 @@
+import { screenVideoBitrateBudget } from '@meeting/contracts';
 import type { FragmentBurst } from './native-link-pressure.js';
 
 export const CONTROL_LABEL = 'meeting-screen-control-v1';
@@ -213,7 +214,7 @@ export function softwareBudget(selected: number, viewers: number): { videoBps: n
     throw new Error('Invalid software uplink budget');
   }
   const wireBps = Math.min(selected, Math.floor(40000000 / viewers));
-  const videoBps = Math.floor(wireBps / 1.12 - 128000);
+  const videoBps = screenVideoBitrateBudget(wireBps);
   if (videoBps < 100000) throw new Error('Insufficient wire budget for video and shared audio');
   return { wireBps, videoBps };
 }

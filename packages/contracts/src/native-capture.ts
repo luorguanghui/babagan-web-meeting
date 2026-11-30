@@ -2,12 +2,18 @@ import type { ScreenShareFrameCadence } from './screen-share-quality.js';
 
 /** Loopback-only helper protocol. The capability travels in a URL fragment, never a server query. */
 export const NATIVE_CAPTURE_PROTOCOL = 'babagan-native-v1';
+export const NATIVE_RTP_PROTOCOL = 'meeting-native-rtp-v1';
 export const NATIVE_CAPTURE_PACKET_MAGIC = 0x424e4331;
 export const NATIVE_CAPTURE_HEADER_BYTES = 16;
 export const NATIVE_CAPTURE_MAX_PIXELS = 8_294_400;
 export const NATIVE_CAPTURE_RAW_PREVIEW_LEASE_MS = 3_000;
 export const NATIVE_VIDEO_CODECS = ['av1', 'h265', 'h264'] as const;
 export type NativeVideoCodec = typeof NATIVE_VIDEO_CODECS[number];
+
+/** Leave room for packet overhead and the selected system-audio stream. */
+export function screenVideoBitrateBudget(wireBps: number, audioBps = 128_000): number {
+  return Math.floor(wireBps / 1.12 - audioBps);
+}
 export type NativeCaptureRawFrameRate = 15 | 'full';
 export type NativeCaptureSourcePolicy = 'single-active-monitor';
 export interface NativeCaptureSourceProof {
@@ -25,6 +31,8 @@ export interface NativeCaptureFormat {
   nativeEncoder?: 'h264_nvenc';
   /** Independently verified encoders selectable with an additional &codec= query. */
   nativeCodecs?: NativeVideoCodec[];
+  /** Codecs available on a capture-bound GStreamer WebRTC sender. */
+  nativeRtpCodecs?: NativeVideoCodec[];
 }
 export interface NativeCaptureCounters {
   type: 'stats'; capturedFrames: number; sentFrames: number; droppedFrames: number;

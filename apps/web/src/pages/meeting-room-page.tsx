@@ -445,6 +445,7 @@ export function MeetingRoomPage({
         ...(relayOnly ? { iceTransportPolicy: 'relay', icePolicyReason: 'cloudflare-recovery' } : {}),
         ...(!relayOnly && host?.platform === 'windows' && info?.remoteControl
           ? { attachRemoteControl: (identity, channel, pc, track) => remoteHost.attach(identity, channel, pc, track),
+              attachNativeRemoteControl: (identity, control, track) => remoteHost.attachTransport(identity, control, track),
               isRemoteControlEngaged: remoteHost.isEngagedOn }
           : {}),
         ...deps

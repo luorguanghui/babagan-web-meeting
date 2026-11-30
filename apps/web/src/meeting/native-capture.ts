@@ -1,9 +1,10 @@
 import { NATIVE_CAPTURE_HEADER_BYTES, NATIVE_CAPTURE_MAX_PIXELS, NATIVE_CAPTURE_PACKET_MAGIC,
-  NATIVE_CAPTURE_PROTOCOL, NATIVE_CAPTURE_RAW_PREVIEW_LEASE_MS, NATIVE_VIDEO_CODECS, type NativeVideoCodec, type NativeCaptureCounters, type NativeCaptureFormat, type NativeCaptureSourceProof,
+  NATIVE_CAPTURE_PROTOCOL, NATIVE_CAPTURE_RAW_PREVIEW_LEASE_MS, NATIVE_RTP_PROTOCOL, NATIVE_VIDEO_CODECS, type NativeVideoCodec, type NativeCaptureCounters, type NativeCaptureFormat, type NativeCaptureSourceProof,
   type NativeCaptureRawFrameRate, type NativeCaptureSourcePolicy, type NativeCaptureStart } from '@meeting/contracts';
 import { ClientHostError, type ClientHost } from '../client/host-bridge.js';
 import { abortableCapture, captureAborted, stopCaptureStream } from './capture-abort.js';
 import { NativeWorkerPacer, localNativePacer, type NativePacer } from './worker-pacer.js';
+import type { NativeRtpSocket, NativeRtpSource } from './native-rtp-peer.js';
 
 const storageKey = 'babagan.native-capture';
 const arrayBufferLength = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'byteLength')!.get!;
@@ -13,6 +14,10 @@ function packetLength(value: unknown): number {
 const nativeTracks = new WeakSet<MediaStreamTrack>();
 const nativePacing = new WeakMap<MediaStreamTrack, { pacer: NativePacer; channel?: NativeHttpChannel }>();
 const nativeSources = new WeakMap<MediaStreamTrack, NativeCaptureSourceProof>();
+const nativeRtpSources = new WeakMap<MediaStreamTrack, NativeRtpSource>();
+export function getNativeRtpSource(track: MediaStreamTrack): NativeRtpSource | undefined {
+  return track.readyState === 'ended' ? undefined : nativeRtpSources.get(track);
+}
 export interface NativeNvencSource {
   width: number; height: number; signal: AbortSignal;
   codecs: readonly NativeVideoCodec[];
@@ -73,6 +78,7 @@ interface FrameWriter { write(frame: VideoFrame): Promise<unknown>; close(): Pro
 interface NativeFrameChannel extends EventTarget { binaryType: string; readyState: number; send(message: string): void; close(): void; }
 interface NativeVideoDependencies {
   createSocket?: (url: string, protocols: string[]) => NativeFrameChannel;
+  createRtpSocket?: (url: string, protocols: string[]) => NativeRtpSocket;
   fetch?: typeof fetch;
   createFrame?: (bytes: Uint8Array<ArrayBuffer>, init: VideoFrameBufferInit) => VideoFrame;
   createTrackWriter?: () => { track: MediaStreamTrack; writer: FrameWriter };
@@ -105,10 +111,13 @@ function parseFormat(message: Record<string, unknown>, frameRate: number): Nativ
   const statsId = typeof message.statsId === 'string' && /^[a-f0-9]{32}$/.test(message.statsId) ? message.statsId : undefined;
   const advertised = message.nativeCodecs;
   const nativeCodecs = statsId && Array.isArray(advertised) ? NATIVE_VIDEO_CODECS.filter(codec => advertised.includes(codec)) : undefined;
+  const advertisedRtp = message.nativeRtpCodecs;
+  const nativeRtpCodecs = statsId && Array.isArray(advertisedRtp) ? NATIVE_VIDEO_CODECS.filter(codec => advertisedRtp.includes(codec)) : undefined;
   return { type: 'format', format: 'I420', width, height, frameRate: frameRate as 30 | 60,
     ...(source ? { source } : {}), ...(statsId ? { statsId } : {}),
     ...(statsId && message.rawFrameRateControl === true ? { rawFrameRateControl: true as const } : {}),
     ...(nativeCodecs ? { nativeCodecs } : {}),
+    ...(nativeRtpCodecs?.length ? { nativeRtpCodecs } : {}),
     ...(statsId && message.nativeEncoder === 'h264_nvenc' ? { nativeEncoder: 'h264_nvenc' as const } : {}) };
 }
 
@@ -305,7 +314,7 @@ export function openNativeVideoTrack(connection: NativeCaptureConnection, frameR
     const cleanup = (error?: Error, signalEnded = false) => {
       if (closed) return;
       closed = true; clearTimeout(timer); void pacer?.close(); deps.signal?.removeEventListener('abort', abort);
-      if (track) { nativeSources.delete(track); nativeEncoders.delete(track); }
+      if (track) { nativeSources.delete(track); nativeEncoders.delete(track); nativeRtpSources.delete(track); }
       lifetime.abort();
       if (socket?.readyState === 1) { try { socket.send(JSON.stringify({ type: 'stop' })); } catch { /* Already closed. */ } }
       socket?.close(); originalStop?.();
@@ -354,6 +363,14 @@ export function openNativeVideoTrack(connection: NativeCaptureConnection, frameR
                 format = parseFormat(message, frameRate);
                 if (deps.sourcePolicy && !format.source) throw new NativeCaptureError('unsupported-source', 'Native capture did not verify the selected monitor.');
                 if (format.source) nativeSources.set(track, format.source);
+                if (format.nativeRtpCodecs?.length && format.statsId) {
+                  const rtpChannel = format.rawFrameRateControl && socket instanceof NativeHttpChannel ? socket : undefined;
+                  const endpoint = `ws://127.0.0.1:${connection.port}/rtp/${format.statsId}`;
+                  nativeRtpSources.set(track, { codecs: format.nativeRtpCodecs, signal: lifetime.signal,
+                    ...(rtpChannel ? { setRawFrameRate: (rate: NativeCaptureRawFrameRate) => rtpChannel.setRawFrameRate(rate) } : {}),
+                    open: () => (deps.createRtpSocket ?? ((url, protocols) => new WebSocket(url, protocols)))(
+                      endpoint, [NATIVE_RTP_PROTOCOL, `auth.${connection.token}`]) });
+                }
                 const codecs = format.nativeCodecs ?? (format.nativeEncoder === 'h264_nvenc' ? ['h264'] as const : []);
                 if (codecs.length && format.statsId
                   && format.width >= 16 && format.width <= 3840 && format.height >= 16 && format.height <= 2160) {
