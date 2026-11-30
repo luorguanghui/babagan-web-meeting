@@ -82,7 +82,9 @@ it.each(['av1_nvenc', 'hevc_nvenc'] as const)('keeps rendering %s when the audio
     clock.anchorAudio(baseUs, 450);
     for (let index = 1; index < 90; index++) {
       const elapsedMs = index * 1000 / 60;
-      decode(baseUs + Math.round(elapsedMs * 1000), elapsedMs);
+      const timestamp = baseUs + Math.round(elapsedMs * 1000);
+      clock.anchorAudio(timestamp, elapsedMs + 450);
+      decode(timestamp, elapsedMs);
       tick(elapsedMs);
     }
     expect(receiver.getStats().decodedFrames).toBe(90);
@@ -93,34 +95,46 @@ it.each(['av1_nvenc', 'hevc_nvenc'] as const)('keeps rendering %s when the audio
   expect(frames.every(frame => frame.close.mock.calls.length === 1)).toBe(true);
 });
 
-it('shows the latest remote-control picture immediately and returns to audio-synced viewing after control', async () => {
+it('uses the arrival timeline when the estimated PCM deadline is beyond the worklet horizon', async () => {
+  const { clock, draw, tick, decode, receiver } = await nativeAudioPlayback('av1_nvenc');
+  try {
+    const frame = decode(1_000_000, 0);
+    clock.anchorAudio(600_000, 100);
+    tick(99);
+    expect(draw).not.toHaveBeenCalled();
+    tick(100);
+    expect(draw).toHaveBeenCalledWith(frame, 0, 0);
+  } finally { await receiver.close(); }
+});
+
+it('keeps remote-control video within 30ms of the PCM deadline and restores ordinary sync after control', async () => {
   let controlling = false;
   const { clock, draw, frames, tick, decode, receiver } = await nativeAudioPlayback('av1_nvenc', () => controlling);
   try {
-    const older = decode(1_000_000, 0);
-    const newestQueued = decode(1_016_667, 17);
+    const first = decode(1_000_000, 0);
+    const second = decode(1_016_667, 17);
     clock.anchorAudio(1_000_000, 100);
     tick(25);
     expect(draw).not.toHaveBeenCalled();
 
     controlling = true;
-    tick(26);
-    expect(draw.mock.calls.map(([frame]) => frame)).toEqual([newestQueued]);
-    expect(older.close).toHaveBeenCalledOnce();
-    const live = decode(1_033_333, 33);
-    expect(draw.mock.calls.map(([frame]) => frame)).toEqual([newestQueued, live]);
+    const third = decode(1_033_333, 33);
+    tick(69);
+    expect(draw).not.toHaveBeenCalled();
+    tick(70);
+    tick(87);
+    expect(draw.mock.calls.map(([frame]) => frame)).toEqual([first, second]);
 
     controlling = false;
-    const synced = decode(1_050_000, 50);
-    tick(149);
+    tick(133);
     expect(draw).toHaveBeenCalledTimes(2);
-    tick(150);
-    expect(draw.mock.calls.map(([frame]) => frame)).toEqual([newestQueued, live, synced]);
+    tick(134);
+    expect(draw.mock.calls.map(([frame]) => frame)).toEqual([first, second, third]);
   } finally { await receiver.close(); }
   expect(frames.every(frame => frame.close.mock.calls.length === 1)).toBe(true);
 });
 
-async function nativeAudioPlayback(protocol: 'av1_nvenc' | 'hevc_nvenc', preferLiveVideo?: () => boolean) {
+async function nativeAudioPlayback(protocol: 'av1_nvenc' | 'hevc_nvenc', isRemoteControlEngaged?: () => boolean) {
   let now = 0, output!: VideoDecoderInit['output'];
   vi.spyOn(performance, 'now').mockImplementation(() => now);
   vi.stubGlobal('VideoDecoder', class {
@@ -131,7 +145,7 @@ async function nativeAudioPlayback(protocol: 'av1_nvenc' | 'hevc_nvenc', preferL
   });
   const track = { requestFrame() {}, stop() {} };
   const draw = vi.fn<(frame: VideoFrame, x: number, y: number) => void>();
-  const deps = { pc: {} as RTCPeerConnection, onStream: vi.fn(), onError: vi.fn(), preferLiveVideo };
+  const deps = { pc: {} as RTCPeerConnection, onStream: vi.fn(), onError: vi.fn(), isRemoteControlEngaged };
   const receiver = new ProjectPeerReceiver(deps);
   const internal = receiver as unknown as {
     canvas: object; clock: PlaybackClock; controlMessage(raw: string): Promise<void>; tick(): void;

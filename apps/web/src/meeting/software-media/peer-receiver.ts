@@ -3,7 +3,7 @@ import { CONTROL_LABEL, MEDIA_LABEL, MEDIA_DEADLINE_MS, MAX_QUEUED_VIDEO_FRAMES,
 import { parseControl, type ControlMessage } from './control.js';
 import { emptyStats, type ProjectStats } from './encoder.js';
 import { NATIVE_DELIVERY_FALLBACK } from '../motion-delivery.js';
-import { PlaybackClock } from './playback-clock.js';
+import { PCM_PLAYBACK_WINDOW_MS, PlaybackClock } from './playback-clock.js';
 import { ProjectAudioPlayback } from './audio.js';
 import { StatsSampler } from './stats-sampler.js';
 import { decoderCodecName, nvencProtocols, protocolCodec, type ProjectVideoCodecName } from './video-codecs.js';
@@ -11,6 +11,7 @@ import { NativeLinkPressure } from './native-link-pressure.js';
 import { FrameCadence, markNativePlaybackStream } from './frame-cadence.js';
 const nativeStatsFreshMs = 2500;
 const maxNativeVideoPlayoutMs = 150;
+const interactiveVideoLeadMs = 30;
 const maxDisplayFrames = 12;
 interface DisplayFrame {
   frame: VideoFrame;
@@ -56,7 +57,7 @@ export class ProjectPeerReceiver {
   private readonly cadence = { receiveStart: new FrameCadence(), received: new FrameCadence(),
     decoded: new FrameCadence(), drawn: new FrameCadence() };
   constructor(private readonly deps: { pc: RTCPeerConnection; onStream: (stream: MediaStream) => void;
-    onError: (message: string) => void; preferLiveVideo?: () => boolean }) {
+    onError: (message: string) => void; isRemoteControlEngaged?: () => boolean }) {
     deps.pc.ondatachannel = event => this.acceptChannel(event.channel);
     this.timer = setInterval(() => this.tick(), 10);
   }
@@ -201,7 +202,6 @@ export class ProjectPeerReceiver {
       clearTimeout(this.decodeTimer); this.decodeTimer = undefined;
       if (!this.syncAudio) { this.present(frame); return; }
       this.clock.anchor(frame.timestamp, now);
-      if (this.prefersLiveVideo()) { this.presentLive(frame); return; }
       if (this.display.length >= maxDisplayFrames) {
         this.display.shift()!.frame.close();
         this.stats.droppedFrames++;
@@ -241,6 +241,9 @@ export class ProjectPeerReceiver {
       try { this.decoder.decode(new EncodedVideoChunk({ type: current.keyframe ? 'key' : 'delta', timestamp: current.timestampUs, data: current.data })); }
       catch { this.decodeFailed(); break; }
     }
+    if (this.keyframeRecovery && !this.waitingKey && this.expectedId !== undefined && this.assembler?.wasVideoDropped(this.expectedId)) {
+      this.requestKey();
+    }
   }
   private decodeFailed(): void {
     if (this.stats.implementation && ++this.decodeErrors >= 2) { this.fail('Native video decoder rejected successive keyframes'); return; }
@@ -258,7 +261,13 @@ export class ProjectPeerReceiver {
       this.assembler.expire(now);
       if (this.assembler.lostVideoFrames !== this.observedVideoLoss) {
         this.observedVideoLoss = this.assembler.lostVideoFrames;
-        if (this.assembler.highestLostVideoId >= (this.expectedId ?? 0)) this.requestKey();
+        const expected = this.expectedId;
+        if (this.assembler.highestLostVideoId >= (expected ?? 0)) {
+          // Request recovery early while still decoding the intact prefix of this GOP.
+          if (this.keyframeRecovery && !this.waitingKey && expected !== undefined
+              && (this.pending.has(expected) || this.assembler.hasVideoAssembly(expected))) this.sendKeyRequest();
+          else this.requestKey();
+        }
       }
     }
     if (this.control?.readyState === 'open') {
@@ -282,14 +291,13 @@ export class ProjectPeerReceiver {
     if ([...this.pending.values()].some(item => now - item.arrived > MEDIA_DEADLINE_MS)) this.requestKey();
     this.presentDue(now);
   }
-  private prefersLiveVideo(): boolean {
-    return Boolean(this.stats.implementation && this.deps.preferLiveVideo?.());
-  }
   private displayDueAt({ frame, decodedAt }: DisplayFrame): number {
-    const due = this.clock.dueAt(frame.timestamp);
-    // A PCM deadline can exceed the lifetime of the 12 decoded frames held at 60 fps.
-    // Bound the wait so continuity of the audio clock cannot starve video presentation.
-    return this.stats.implementation ? Math.min(due, decodedAt + maxNativeVideoPlayoutMs) : due;
+    if (!this.stats.implementation) return this.clock.dueAt(frame.timestamp);
+    // Beyond the worklet horizon the PCM phase is only a far-future projection.
+    // Fall back to observed arrivals and keep the display queue within its lifetime.
+    const due = this.clock.dueAt(frame.timestamp, decodedAt + PCM_PLAYBACK_WINDOW_MS);
+    const advance = this.deps.isRemoteControlEngaged?.() ? interactiveVideoLeadMs : 0;
+    return Math.min(due - advance, decodedAt + maxNativeVideoPlayoutMs);
   }
   private scheduleDisplay(): void {
     if (this.displayTimer !== undefined || !this.display.length) return;
@@ -300,10 +308,7 @@ export class ProjectPeerReceiver {
     }, Math.max(0, Math.ceil(delay)));
   }
   private presentDue(now: number): void {
-    if (this.display.length && this.prefersLiveVideo()) {
-      this.presentLive(this.display.pop()!.frame);
-      return;
-    }
+    this.clock.expireAudioAnchor(now);
     while (this.display.length) {
       // Reevaluate queued frames after fresh audio or video evidence adjusts the common clock.
       const due = this.displayDueAt(this.display[0]);
@@ -316,11 +321,6 @@ export class ProjectPeerReceiver {
       this.present(frame);
     }
     this.scheduleDisplay();
-  }
-  private presentLive(frame: VideoFrame): void {
-    this.stats.droppedFrames += this.display.length;
-    this.clearDisplay();
-    this.present(frame);
   }
   private present(frame: VideoFrame): void {
     try {
@@ -341,18 +341,18 @@ export class ProjectPeerReceiver {
   }
   private requestKey(): void {
     this.pending.clear(); this.waitingKey = true;
+    this.sendKeyRequest();
+  }
+  private sendKeyRequest(): void {
     if (performance.now() - this.lastRequest < 500 || this.control?.readyState !== 'open') return;
     this.lastRequest = performance.now();
     this.stats.keyframeRequests = (this.stats.keyframeRequests ?? 0) + 1;
     const message: ControlMessage = { type: 'keyframe', generation: this.generation };
     this.control.send(JSON.stringify(message));
   }
-  private clearDisplay(): void {
+  private clearVideo(): void {
     clearTimeout(this.displayTimer); this.displayTimer = undefined;
     for (const { frame } of this.display.splice(0)) frame.close();
-  }
-  private clearVideo(): void {
-    this.clearDisplay();
     clearTimeout(this.decodeTimer); this.decodeTimer = undefined; this.decodeErrors = 0;
     this.pending.clear(); this.waitingKey = true; this.expectedId = undefined;
     if (this.decoder && this.decoder.state !== 'closed') this.decoder.close();

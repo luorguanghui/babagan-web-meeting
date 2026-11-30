@@ -1,10 +1,10 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { ProjectPeerReceiver } from './peer-receiver.js';
-import { CONTROL_LABEL, MEDIA_LABEL, fragmentFrame } from './protocol.js';
+import { CONTROL_LABEL, MEDIA_LABEL, NATIVE_KEYFRAME_RECOVERY_PROTOCOL, fragmentFrame } from './protocol.js';
 
 afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers(); });
 
-async function setup(modelDecoderBackpressure = false, codec: 'h264' | 'h265' = 'h264') {
+async function setup(modelDecoderBackpressure = false, codec: 'h264' | 'h265' = 'h264', keyframeRecovery = false) {
   vi.useFakeTimers();
   const decoded: number[] = [];
   let decoderCreations = 0;
@@ -20,13 +20,14 @@ async function setup(modelDecoderBackpressure = false, codec: 'h264' | 'h265' = 
   });
   const receiver = new ProjectPeerReceiver({ pc: {} as RTCPeerConnection, onStream: vi.fn(), onError: vi.fn() });
   const control = { label: CONTROL_LABEL, protocol: codec === 'h265' ? 'hevc_nvenc' : 'h264_nvenc', readyState: 'open', send: vi.fn(), close: vi.fn(), onmessage: vi.fn() };
-  const media = { label: MEDIA_LABEL, send: vi.fn(), close: vi.fn(), onmessage: vi.fn() };
+  const media = { label: MEDIA_LABEL, protocol: keyframeRecovery ? NATIVE_KEYFRAME_RECOVERY_PROTOCOL : '',
+    send: vi.fn(), close: vi.fn(), onmessage: vi.fn() };
   receiver.acceptChannel(control as unknown as RTCDataChannel);
   receiver.acceptChannel(media as unknown as RTCDataChannel);
   control.onmessage({ data: JSON.stringify({ type: 'config', generation: 2, codec: codec === 'h265' ? 'hev1.1.6.L123.90' : 'avc1.42c02a', width: 1920, height: 1080, audio: false }) });
   await vi.advanceTimersByTimeAsync(1);
   const chunks = (id: number, key: boolean, size = 100) => fragmentFrame({ kind: 'video', id, keyframe: key,
-    timestampUs: id * 16667, data: new Uint8Array(size) }, 2, 12288);
+    timestampUs: id * 16667, data: new Uint8Array(size) }, 2, 12288, keyframeRecovery);
   const send = (id: number, key: boolean) => chunks(id, key).forEach(data => media.onmessage({ data }));
   const keys = () => control.send.mock.calls.filter(([raw]) => JSON.parse(raw).type === 'keyframe');
   return { decoded, send, chunks, media, keys, receiver, decoderCreations: () => decoderCreations, drainDecoder: () => drainDecoder() };
@@ -59,6 +60,28 @@ it('does not invalidate a recovered GOP when a superseded partial frame expires'
   await vi.advanceTimersByTimeAsync(160); h.send(4, false);
   expect(h.decoded).toEqual([0, 2, 3, 4].map(id => id * 16667));
   expect(h.keys()).toHaveLength(0); await h.receiver.close();
+});
+
+it('keeps decoding a valid native prefix when a later delta expires first', async () => {
+  const h = await setup(false, 'h265', true);
+  try {
+    h.send(0, true);
+    h.media.onmessage({ data: h.chunks(3, false, 15_000)[0] });
+    await vi.advanceTimersByTimeAsync(100);
+    const [first1, last1] = h.chunks(1, false, 15_000);
+    const [first2, last2] = h.chunks(2, false, 15_000);
+    h.media.onmessage({ data: first1 });
+    h.media.onmessage({ data: first2 });
+    await vi.advanceTimersByTimeAsync(60);
+    h.media.onmessage({ data: last2 });
+    h.media.onmessage({ data: last1 });
+    h.send(4, false);
+    expect(h.decoded).toEqual([0, 1, 2].map(id => id * 16667));
+    expect(h.keys()).toHaveLength(1);
+    h.send(5, true);
+    h.send(6, false);
+    expect(h.decoded).toEqual([0, 1, 2, 5, 6].map(id => id * 16667));
+  } finally { await h.receiver.close(); }
 });
 
 it('plays a keyframe repaired after nine overtaking frames on an 80ms RTT link without overrunning WebCodecs', async () => {

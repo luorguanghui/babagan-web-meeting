@@ -11,7 +11,7 @@ async function setupPlayback(clock = new PlaybackClock(), deliver?: (message: Wo
   const messages: WorkletMessage[] = [];
   const outputs: AudioDecoderInit['output'][] = [];
   const decodedPackets: number[] = [];
-  const contexts: Array<{ currentTime: number; onstatechange?: () => void }> = [];
+  const contexts: Array<{ currentTime: number; state: string; onstatechange?: () => void }> = [];
   vi.spyOn(performance, 'now').mockReturnValue(100);
   vi.stubGlobal('AudioDecoder', class {
     static isConfigSupported = async () => ({ supported: true });
@@ -95,6 +95,18 @@ it('waits for the native audio graph to render before moving the video timeline 
   clock.anchor(1_300_000, 160); // Fresh video after an old first keyframe must not rebase playing audio.
   expect(clock.dueAt(1_020_000)).toBeCloseTo(130 + pcm()[0].startFrame / 48, 8);
   await playback.close();
+});
+it('clears the PCM phase when the audio context is suspended', async () => {
+  const clock = new PlaybackClock(); clock.reset(true);
+  const { playback, context } = await setupPlayback(clock);
+  try {
+    clock.anchor(0, 100);
+    clock.anchorAudio(0, 150);
+    expect(clock.dueAt(0)).toBe(150);
+    context.state = 'suspended';
+    context.onstatechange?.();
+    expect(clock.dueAt(0)).toBe(200);
+  } finally { await playback.close(); }
 });
 it('schedules decoded Opus inside the worklet queue after a cold video keyframe and late first audio packet', async () => {
   const { playback, clock, context, emit, pcm } = await setupPlayback();

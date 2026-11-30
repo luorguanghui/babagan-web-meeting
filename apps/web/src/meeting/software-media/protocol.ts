@@ -91,7 +91,7 @@ interface Assembly {
 }
 export class FrameAssembler {
   private readonly frames = new Map<string, Assembly>();
-  private readonly finished = new Set<string>();
+  private readonly finished = new Map<string, boolean>();
   private minimumVideoId = 0;
   pendingBytes = 0;
   droppedFrames = 0;
@@ -101,6 +101,8 @@ export class FrameAssembler {
   constructor(private readonly generation: number, private readonly keyframeRecovery = false,
     private readonly events?: { onBurst?: (burst: FragmentBurst) => void; onVideoStart?: (at: number) => void }) {}
   get pendingFrames(): number { return this.frames.size; }
+  hasVideoAssembly(id: number): boolean { return this.frames.has(`video:${id}`); }
+  wasVideoDropped(id: number): boolean { return this.finished.get(`video:${id}`) === true; }
   expire(now: number): void {
     for (const [key, frame] of this.frames) {
       if (now - frame.started <= mediaDeadlineMs(frame.first, this.keyframeRecovery)) continue;
@@ -140,8 +142,8 @@ export class FrameAssembler {
     if (!frame) return;
     this.pendingBytes -= frame.first.total;
     this.frames.delete(key);
-    this.finished.add(key);
-    if (this.finished.size > 64) this.finished.delete(this.finished.values().next().value!);
+    this.finished.set(key, dropped);
+    if (this.finished.size > 64) this.finished.delete(this.finished.keys().next().value!);
     if (dropped) {
       this.droppedFrames++;
       if (frame.first.kind === 'video') {

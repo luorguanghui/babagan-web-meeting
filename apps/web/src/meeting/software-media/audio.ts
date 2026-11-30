@@ -1,4 +1,4 @@
-import { PlaybackClock } from './playback-clock.js';
+import { PCM_PLAYBACK_WINDOW_MS, PlaybackClock } from './playback-clock.js';
 export class ProjectAudioCapture {
   private worker?: Worker;
   private context?: AudioContext;
@@ -57,7 +57,6 @@ export class ProjectAudioCapture {
   }
 }
 const framesPerMs = 48;
-const playbackWindowMs = 200;
 const opusPacketMs = 20;
 const opusReorderWaitMs = 4;
 interface HeldOpusPacket {
@@ -120,16 +119,16 @@ export class ProjectAudioPlayback {
             const due = this.clock.audioDueAt(timestampUs);
             const clockFrame = Math.round((due - this.anchor) * framesPerMs);
             const currentFrame = Math.round(currentTime * 48_000);
-            const latestStart = currentFrame + playbackWindowMs * framesPerMs;
+            const latestStart = currentFrame + PCM_PLAYBACK_WINDOW_MS * framesPerMs;
             const nativeTimeline = this.clock.usesAudioTimeline;
             const startFrame = nativeTimeline ? this.nativeStartFrame(timestampUs, clockFrame, currentFrame, latestStart) : clockFrame;
-            if (now - due <= playbackWindowMs && (!nativeTimeline || startFrame <= latestStart)) {
+            if (now - due <= PCM_PLAYBACK_WINDOW_MS && (!nativeTimeline || startFrame <= latestStart)) {
               const segment = samples.slice(offset * 2, (offset + frames) * 2);
               this.node.port.postMessage({ samples: segment, startFrame }, [segment.buffer]);
               if (nativeTimeline) {
                 this.firstScheduledFrame ??= startFrame;
                 this.scheduled = { endTimestampUs: timestampUs + frames * 1000 / framesPerMs, endFrame: startFrame + frames };
-                this.clock.anchorAudio(timestampUs, this.anchor + startFrame / framesPerMs);
+                this.clock.anchorAudio(timestampUs, this.anchor + startFrame / framesPerMs, frames / framesPerMs);
               }
             }
           }
@@ -187,7 +186,7 @@ export class ProjectAudioPlayback {
     // A missing packet can follow its successor on the unordered channel. Wait
     // briefly only after playback starts and when both packets fit in the PCM queue.
     return cursor >= this.firstScheduledFrame && leadMs >= opusPacketMs + opusReorderWaitMs &&
-      leadMs <= playbackWindowMs - 2 * opusPacketMs;
+      leadMs <= PCM_PLAYBACK_WINDOW_MS - 2 * opusPacketMs;
   }
   private readonly releaseHeldOpus = (): void => {
     const held = this.cancelHeldOpus();
@@ -215,6 +214,7 @@ export class ProjectAudioPlayback {
     this.cancelHeldOpus();
     this.firstScheduledFrame = undefined;
     this.scheduled = undefined;
+    this.clock.clearAudioAnchor();
     this.node?.port.postMessage({ type: 'clear' });
   }
   clear(): void {

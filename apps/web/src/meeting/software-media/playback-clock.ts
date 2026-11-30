@@ -1,3 +1,6 @@
+export const PCM_PLAYBACK_WINDOW_MS = 200;
+const pcmAnchorGraceMs = 20;
+
 export class PlaybackClock {
   private sourceUs?: number;
   private receiverMs = 0;
@@ -5,28 +8,35 @@ export class PlaybackClock {
   private readonly arrivals: number[] = [];
   private calibrated = false;
   private preferAudio = false;
-  private audioReceiverMs?: number;
+  private pcm?: { receiverMs: number; expiresAt: number };
   reset(preferAudio = false): void {
     this.sourceUs = undefined; this.arrivals.length = 0; this.calibrated = false;
-    this.preferAudio = preferAudio; this.audioReceiverMs = undefined;
+    this.preferAudio = preferAudio; this.clearAudioAnchor();
   }
   get isAnchored(): boolean { return this.sourceUs !== undefined; }
   get usesAudioTimeline(): boolean { return this.preferAudio; }
   anchor(sourceUs: number, receiverMs: number): void {
-    if (this.audioReceiverMs === undefined) this.observe(sourceUs, receiverMs);
+    this.expireAudioAnchor(receiverMs);
+    if (!this.pcm) this.observe(sourceUs, receiverMs);
   }
   observeAudio(sourceUs: number, receiverMs: number, canPlay: boolean): void {
     if (!this.preferAudio || canPlay) this.observe(sourceUs, receiverMs);
   }
-  anchorAudio(sourceUs: number, playbackMs: number): void {
+  anchorAudio(sourceUs: number, playbackMs: number, durationMs = 20): void {
     if (!this.preferAudio || this.sourceUs === undefined) return;
-    if (this.audioReceiverMs === undefined) {
+    if (!this.pcm) {
       // Start estimating new audio deadlines from audio arrivals alone.
       this.arrivals.length = 0; this.windowStartMs = playbackMs;
     }
     // Video follows the PCM actually queued in the worklet, including any
     // difference between the arrival estimate and the continuous audio phase.
-    this.audioReceiverMs = playbackMs - this.elapsedMs(sourceUs);
+    this.pcm = { receiverMs: playbackMs - this.elapsedMs(sourceUs), expiresAt: playbackMs + durationMs + pcmAnchorGraceMs };
+  }
+  clearAudioAnchor(): void {
+    this.pcm = undefined;
+  }
+  expireAudioAnchor(nowMs: number): void {
+    if (this.pcm && nowMs >= this.pcm.expiresAt) this.clearAudioAnchor();
   }
   private observe(sourceUs: number, receiverMs: number): void {
     if (this.sourceUs === undefined) {
@@ -51,8 +61,13 @@ export class PlaybackClock {
     else if (Math.abs(shift) > 8) this.receiverMs += Math.max(-3, Math.min(10, shift));
     this.arrivals.length = 0; this.windowStartMs = receiverMs; this.calibrated = true;
   }
-  dueAt(sourceUs: number): number {
-    return (this.audioReceiverMs ?? this.receiverMs) + this.elapsedMs(sourceUs);
+  dueAt(sourceUs: number, maxPcmDueAt = Infinity): number {
+    const elapsed = this.elapsedMs(sourceUs);
+    if (this.pcm) {
+      const due = this.pcm.receiverMs + elapsed;
+      if (due <= maxPcmDueAt) return due;
+    }
+    return this.receiverMs + elapsed;
   }
   audioDueAt(sourceUs: number): number {
     return this.receiverMs + this.elapsedMs(sourceUs);

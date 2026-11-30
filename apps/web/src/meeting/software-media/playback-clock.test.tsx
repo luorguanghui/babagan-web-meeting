@@ -104,3 +104,16 @@ it('keeps non-native project playback on the existing shared arrival clock', () 
   expect(clock.dueAt(20_000)).toBe(220);
   expect(clock.audioDueAt(20_000)).toBe(220);
 });
+
+it('returns to fresh video timing when all scheduled PCM has drained', () => {
+  const clock = new PlaybackClock();
+  clock.reset(true);
+  clock.anchor(0, 100);
+  clock.anchorAudio(0, 140);
+  clock.anchor(40_000, 175);
+  expect(clock.dueAt(40_000)).toBe(180);
+  clock.anchor(100_000, 200);
+  expect(clock.dueAt(100_000)).toBe(300);
+  clock.anchorAudio(100_000, 250);
+  expect(clock.dueAt(100_000)).toBe(250);
+});

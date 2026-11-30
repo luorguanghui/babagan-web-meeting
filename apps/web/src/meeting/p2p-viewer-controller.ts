@@ -473,7 +473,7 @@ export class P2pViewerController {
         event.channel.close(); return;
       }
       session.project ??= new ProjectPeerReceiver({ pc,
-        preferLiveVideo: () => this.isRemoteControlEngaged?.(pc) === true,
+        isRemoteControlEngaged: () => this.isRemoteControlEngaged?.(pc) === true,
         onStream: stream => {
           if (!this.ownsSession(session)) return;
           session.stream = stream; session.videoTrack = stream.getVideoTracks()[0]; this.stream = stream;

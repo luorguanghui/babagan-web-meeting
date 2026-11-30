@@ -162,13 +162,12 @@ export class ChannelSender {
     if (queuedVideos >= MAX_QUEUED_VIDEO_FRAMES && (frame.keyframe ||
       !keyMs && !this.active?.extended && !queue.some(pending => pending.extended))) return undefined;
     const plan = this.schedule(batch, availableAt, pacedUntil);
-    if (this.fitsNativeWindow(plan, deadline, frame.keyframe)) return deadline;
-    // A delta delayed by a still-pending key can use the native media window.
-    // Its own fragment burst must still fit the receiver's 150 ms delta window.
+    // Reserve the native media window when a pending key can delay a delta beyond
+    // the predicted finish. The delta still has 150 ms from its first fragment.
     const recoveryDeadline = now + NATIVE_KEYFRAME_DEADLINE_MS;
     if (!frame.keyframe && keyMs > 0 && plan.lastAt - keyMs < deadline &&
       this.fitsNativeWindow(plan, recoveryDeadline, false)) return recoveryDeadline;
-    return undefined;
+    return this.fitsNativeWindow(plan, deadline, frame.keyframe) ? deadline : undefined;
   }
   private sendTime(bytes: number): number { return minimumMediaWireBps(bytes, 1) / this.wireBps; }
   private plannedVideoSendTime(bytes: number): number {

@@ -223,6 +223,33 @@ it('rejects a delta that cannot follow a native keyframe inside the maximum medi
   expect(link.sent.length).toBe(15);
 });
 
+it('preserves a native delta when a pending keyframe takes longer to drain than predicted', async () => {
+  vi.useFakeTimers({ toFake: ['performance', 'setTimeout'] });
+  try {
+    const dispatched: Array<{ id: number; at: number }> = [];
+    let drainingKey = false;
+    const channel = {
+      readyState: 'open' as const,
+      get bufferedAmount() { return drainingKey && performance.now() < 155 ? 256 * 1024 : 0; },
+      send(data: ArrayBuffer) {
+        const fragment = parseFragment(data);
+        dispatched.push({ id: fragment.id, at: performance.now() });
+        if (fragment.keyframe && fragment.index === fragment.count - 2) drainingKey = true;
+      }
+    };
+    const sender = new ChannelSender(channel, 7, () => 12288, 10_000_000);
+    sender.enableKeyframeRecovery();
+    const key = sender.send({ ...video, data: new Uint8Array(123_416) });
+    const successor = sender.send({ ...video, id: 2, keyframe: false, data: new Uint8Array(25_314) });
+    await vi.runAllTimersAsync();
+    expect(await Promise.all([key, successor])).toEqual([true, true]);
+    const received = dispatched.filter(fragment => fragment.id === 2);
+    expect(received).toHaveLength(3);
+    expect(received[0].at).toBeGreaterThanOrEqual(150);
+    expect(received.at(-1)!.at).toBeLessThan(200);
+  } finally { vi.useRealTimers(); }
+});
+
 it('uses already available pacing credit to submit the last fragment of a large native delta by 150 ms', async () => {
   const link = connection();
   const sender = new ChannelSender(link.channel, 7, () => 12288, 10_000_000, link.clock);
