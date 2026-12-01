@@ -463,6 +463,74 @@ sudo bash scripts/update.sh --app-dir /opt/babagan-web-meeting --ref '<发布分
 
 本地构建后可使用 `--commit <完整 SHA> --prebuilt-dir <已验收的产物目录>`。目录含 `web/` 静态文件、`api/` 编译输出及原始 SQL 迁移、`contracts/` 编译输出，以及记录完整提交和各文件 SHA-256 的 `manifest.json`。仅更新网页时目录只需要 `web/` 和清单。上传后应先比对归档的 SHA-256。更新器核对清单、迁移和运行镜像的依赖输入，以现有镜像离线封装候选版本，继续执行备份、发布和验收。预构建模式要求 512 MiB 可用内存。运行依赖或镜像配置变更时，使用完整镜像构建。
 
+#### 预构建 API 包中的 SQL 迁移
+
+服务器核对的是目标提交中 SQL 文件的精确字节。Windows 检出可能受 `core.autocrlf` 等设置影响，把工作树的 LF 转成 CRLF。即使压缩包和清单的哈希彼此匹配，服务器也会因迁移与目标提交不同而拒绝部署。制作 API 预构建包时，从发布提交的 Git 对象提取 `apps/api/src/db/migrations/*.sql`，以二进制方式写入预构建目录。完成提取后再计算 `manifest.json` 并压缩。
+
+在仓库根目录执行。两个变量使用本次部署固定的完整提交 SHA 和已准备好的预构建目录。
+
+~~~powershell
+$releaseCommit = '<本次发布的完整 Git SHA>'
+$prebuiltDir = (Resolve-Path '<本次发布的预构建目录>').Path
+@'
+import subprocess
+import sys
+from pathlib import Path, PurePosixPath
+
+commit, stage = sys.argv[1:]
+source = 'apps/api/src/db/migrations'
+paths = subprocess.check_output([
+    'git', 'ls-tree', '-r', '--name-only', commit, '--', source
+], text=True).splitlines()
+sql = [path for path in paths if path.endswith('.sql')]
+if not sql:
+    raise SystemExit('No SQL migrations in the release commit')
+destination = Path(stage) / 'api/db/migrations'
+destination.mkdir(parents=True, exist_ok=True)
+for path in sql:
+    original = subprocess.check_output(['git', 'show', f'{commit}:{path}'])
+    (destination / PurePosixPath(path).name).write_bytes(original)
+'@ | python - $releaseCommit $prebuiltDir
+if ($LASTEXITCODE -ne 0) { throw '提取 Git 原始 SQL 迁移失败' }
+~~~
+
+上传前直接打开最终 ZIP 校验。以下检查核对迁移文件清单、目标 Git 字节以及 `manifest.json` 中的 SHA-256。
+
+~~~powershell
+$prebuiltZip = (Resolve-Path '<最终预构建 ZIP>').Path
+@'
+import hashlib
+import json
+import subprocess
+import sys
+from pathlib import PurePosixPath
+from zipfile import ZipFile
+
+commit, archive = sys.argv[1:]
+source = 'apps/api/src/db/migrations'
+paths = subprocess.check_output([
+    'git', 'ls-tree', '-r', '--name-only', commit, '--', source
+], text=True).splitlines()
+expected = {f'api/db/migrations/{PurePosixPath(path).name}': path
+            for path in paths if path.endswith('.sql')}
+with ZipFile(archive) as package:
+    manifest = json.loads(package.read('manifest.json'))
+    packed = {path for path in package.namelist()
+              if path.startswith('api/db/migrations/') and path.endswith('.sql')}
+    if not expected or packed != expected.keys() or manifest['commit'] != commit:
+        raise SystemExit('Prebuilt migration list or release commit mismatch')
+    for path, git_path in expected.items():
+        data = package.read(path)
+        original = subprocess.check_output(['git', 'show', f'{commit}:{git_path}'])
+        if data != original or manifest['files'].get(path) != hashlib.sha256(data).hexdigest():
+            raise SystemExit(f'Prebuilt migration fails Git byte verification: {path}')
+    print(f'Verified {len(expected)} SQL migrations against {commit}')
+'@ | python - $releaseCommit $prebuiltZip
+if ($LASTEXITCODE -ne 0) { throw '最终归档的 SQL 迁移校验失败' }
+~~~
+
+若服务器报 `Prebuilt SQL migrations do not match the reviewed source`，用同一个发布 SHA 重新提取迁移、生成清单和归档，验证最终 ZIP 后再上传。仅网页发布不包含 API 迁移。
+
 Windows 客户端的安装器与更新 ZIP 通过持久下载卷发布。自 0.1.7 起，Windows 发布使用 `publish-client-release.py --windows-only` 和独立的 `windows-current` 签名清单及主页下载索引。签名材料生成于发布机，服务器从可信源码获取 `scripts/windows-update-public-key.json` 做预检和正式发布。页面代码变更走上述网页更新流程。 [客户端发布步骤](runbooks/client-releases.md)
 
 默认检测已配置的Cloudflare SFU并要求鉴权检查通过。旧Cloudflare TURN的`--skip-cloudflare-smoke`参数已移除，不适用于SFU。API更新override向当前Compose链注入服务端SFU密钥引用并取消旧TURN配置，web-only不重配API。配置Cloudflare SFU或移除旧TURN时必须更新API和web。

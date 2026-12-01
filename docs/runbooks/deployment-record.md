@@ -14,6 +14,8 @@ This file is a target-host evidence template. It is not evidence that production
 
 `sudo bash scripts/update.sh --app-dir /opt/babagan-web-meeting` fetches a clean candidate from GitHub main and preserves the running Compose chain. It records actual predecessor container/image IDs in `var/releases/update-<UTC>-<PID>/`, rather than assuming an old `current-release.env` still describes a hotfixed installation. Success requires healthy services, authenticated smoke and public/container asset checksum equality; the latest verified record is `var/releases/current-update.json`.
 
+For a prebuilt API update, package SQL migrations from the reviewed Git commit and verify the final ZIP against those Git bytes before upload. Windows worktrees may use CRLF. [Migration packaging and verification](../04-deployment-and-operations.md#预构建-api-包中的-sql-迁移)
+
 If `update-pending.json` remains, retain its referenced source, backup and logs and investigate before retrying. The release-local rollback script restores application images only; database recovery is a separate, deliberate operation. `--skip-cloudflare-smoke` is explicit and recorded; it must never be reported as Cloudflare acceptance.
 
 The guarded `.env` record procedure below belongs to `scripts/deploy.sh`, for first/full deployments. Full updates reject running images that differ from the recorded baseline and refuse an unresolved `update-pending.json`. Activation and rollback output is retained in protected logs; if both fail, `failure.json` retains both causes.
