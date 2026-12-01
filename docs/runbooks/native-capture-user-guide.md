@@ -1,10 +1,20 @@
 # Babagan 高质量共享发送端
 
-观看者直接使用普通会议网页，无需安装。只有发送屏幕画面的电脑需要本机组件。
+观看者可使用普通会议网页或 Android 0.1.6 客户端。使用原生屏幕采集或接受远控的电脑可安装 Babagan Windows 客户端。
 
-本手册适用于配合专用 Edge 窗口使用的高质量共享组件。Babagan Windows 客户端 0.1.9 自带原生采集助手。点击 **共享屏幕** 可在原来的选源窗口选择显示器、窗口和电脑声音。在单显示器上选择整屏并建立 P2P 直连可接受远控。 [Babagan 客户端下载](https://meet.babagan.cloud/#downloads)
+## Windows 0.1.33 客户端
+
+Windows 客户端自带原生采集助手。打开 Babagan 会议窗口并点击 **共享屏幕**，在选源窗口选择显示器、窗口和电脑声音。在单显示器上选择整屏并建立 P2P 直连后，可由本机确认接受远控。 [Babagan 客户端下载](https://meet.babagan.cloud/#downloads)
+
+自动更新会在下次启动时使用新版客户端。仍使用旧版高权限远控服务的电脑需要在空闲时运行 0.1.33 安装器，保留高权限服务选项，确认 Windows UAC，再完全退出并重新打开 Babagan。这一步会同时更新系统中的高权限服务和 Agent。
+
+新版网页在接收端显示 **实际接收视频码率** 和 **平均抖动缓冲时长**。前者按相邻采样间收到的视频 RTP 载荷计算，后者是已从抖动缓冲区输出的帧在缓冲区停留的平均时间。旧版面板的接收设备上行估值已移除。
+
+一次用户提供的 IPv6 P2P 直连接收截图显示 1080p、60 帧/秒和 8.9 Mbps，丢包数与卡顿次数的读数均为 0。此前出现异常的具体远控点击场景仍待在同一设备复测。 [手机验收步骤](android-client-testing.md)
 
 ## 安装与启动
+
+下文的专用 Edge 窗口、托盘和 `NativeShare` 路径适用于旧版独立高质量共享组件。
 
 1. 打开 `https://meet.babagan.cloud/native`，下载 Windows 安装器。
 2. 点击“安装并创建快捷方式”。安装器先检查 Babagan 已安装版本和系统 PATH。兼容的 Node.js 24、支持 ddagrab dup_frames 的 FFmpeg 直接复用；仅缺失或不兼容的依赖从 Babagan 服务器下载固定版本 Node.js 24.15.0、FFmpeg 9.0.2，并验证 SHA-256。无需安装 pnpm、PowerShell 7，也不修改全局 PATH 或系统 FFmpeg。

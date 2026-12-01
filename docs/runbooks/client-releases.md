@@ -4,6 +4,16 @@
 
 ## 当前版本与安装
 
+2026-12-02（香港时间）发布了 **Windows 0.1.33（发布序号 34）** 和对应 Web，构建提交为 `5d4a58a91cd62cc3a69ca4ee2e2057c4e4293116`。Windows 远控输入移出客户端 WebView2 界面线程，高权限 Agent 在独立线程执行输入。Web 走 `--web-only` 更新，日志 API 构建为 `f4505c4b0d98da77d6b17345f51c59edcee9bc03`。Android 稳定版为 0.1.6（发布序号 7）。 [Windows 0.1.33 安装包](https://meet.babagan.cloud/downloads/clients/windows/0.1.33/BabaganClientSetup-0.1.33.exe) · [发布交接](babagan-handoff.md#接手基线)
+
+已安装高权限远控服务的受控端，退出客户端后运行完整安装器，勾选“同时安装高权限远控服务”并确认 UAC，以更新系统服务和 Agent。重开受控端客户端后重新进会、共享并授予远控。生产已验证签名清单和发布证明，安装器与更新 ZIP 的 HTTP HEAD 状态、长度与发布清单一致。真实 Windows 设备上的高权限远控复测仍待完成，重点检查点击会议内容及空白区域后授权是否保持。
+
+### Windows 0.1.32 发布记录
+
+Windows 0.1.32（发布序号 33）的构建提交为 `f4505c4b0d98da77d6b17345f51c59edcee9bc03`，涉及原生 AV1 码率恢复和诊断。其签名发布材料与 0.1.33 并存，供交接时验签和追溯。 [离线验证方法](babagan-handoff.md#签名材料与本地留存)
+
+### 较早的发布记录
+
 2026-12-01 发布了 **Windows 0.1.23（发布序号 24）**、网页和日志 API，构建提交均为 `40de64285c3c4a9765f897f2ed5ad0b4380129e6`，基于 D3D11 候选 `e93c8c2`。原生整屏共享在显存内完成采集、缩放、转色和 NVENC 输入，GStreamer 负责 WebRTC RTP。日志 API 接收实际编码器、编码格式和媒体协议字段。 [Windows 0.1.23 安装包](https://meet.babagan.cloud/downloads/clients/windows/0.1.23/BabaganClientSetup-0.1.23.exe) · [生产发布记录](gstreamer-native-rtp.md#生产发布)
 
 同日清理了 20 个已退出下载清单的历史 Windows 客户端版本。服务器保留 0.1.23、回滚所需的 0.1.22 和旧签名渠道仍引用的 0.1.6。
@@ -136,12 +146,13 @@ sudo docker compose --env-file infra/.env.production "${compose_files[@]}" \
 ## 构建和签名 Windows 下一版本
 
 1. 更新 `apps/desktop/windows/Package.cs` 的 `Version`，同步 `AssemblyInfo.cs` 的三个程序集版本字段。
-2. 提交源码并在干净检出中构建。读取 `windows-current/stable.json`，选择比线上更大的 `sequence`。当前 Windows 序号为 24，下次可用 25。
+2. 提交源码并在干净检出中构建。读取 `windows-current/stable.json`，选择比线上更大的 `sequence`。当前 Windows 序号为 34。再次发布前以线上清单为准。
 3. 在配置了现有 Windows 签名私钥的发布机运行。构建和签名使用同一个序号。Windows 单独发布所需的两份软件包由 Windows 安装器构建脚本生成。
 
 ```powershell
-$releaseSequence = 22
-./scripts/build-desktop-client.ps1 -Sequence $releaseSequence
+$releaseSequence = 35
+./scripts/prepare-gstreamer-runtime.ps1
+./scripts/build-desktop-client.ps1 -Sequence $releaseSequence -GStreamerRuntime output/gstreamer-portable
 node scripts/prepare-client-release.mjs --windows-only --sequence $releaseSequence `
   --destination "output/client-releases/windows-$releaseSequence"
 ```

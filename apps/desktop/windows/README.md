@@ -1,18 +1,19 @@
 # Babagan Windows desktop client
 
-The client uses a native WinForms window with Microsoft WebView2. The meeting UI loads from `https://meet.babagan.cloud`, while the existing authenticated loopback HTTP capture transport continues to use Node.js and FFmpeg DXGI. The ordinary website and the separate Edge dependency installer remain available.
+The client uses a native WinForms window with Microsoft WebView2. The meeting UI loads from `https://meet.babagan.cloud`. It uses an authenticated local capture helper and supports NVENC screen sharing over GStreamer WebRTC RTP. The public website also provides a separate native capture component for Edge.
 
-Build from the repository root with PowerShell 7:
+Build from the repository root with PowerShell 7. This example reproduces the Windows 0.1.33 package. For a new release, choose a sequence above the current signed feed.
 
 ```powershell
-./scripts/build-desktop-client.ps1 -Sequence 10
+./scripts/prepare-gstreamer-runtime.ps1
+./scripts/build-desktop-client.ps1 -Sequence 34 -GStreamerRuntime output/gstreamer-portable
 ```
 
 The build pins and verifies the WebView2 SDK NuGet archive and embeds the repository's **public** update key. It requires the existing workspace Node dependencies and the Windows .NET Framework compiler; it does not require a .NET SDK or install a global runtime. The private release key is never packaged.
 
 Outputs under `output/desktop-client/`:
 
-- `BabaganClientSetup-0.1.9.exe` installs the embedded client payload for the current Windows user.
+- `BabaganClientSetup-0.1.33.exe` installs the embedded client payload for the current Windows user and can install or upgrade the optional privileged remote assistance service.
 - `client.zip`: immutable update payload, without Node/FFmpeg or mutable WebView profile data.
 - `release.json`: artifact hashes, sizes, source commit, dirty flag, and release sequence.
 
@@ -20,20 +21,24 @@ The installer reuses compatible Node 24, FFmpeg with `ddagrab dup_frames`, and a
 
 Installation uses `%LOCALAPPDATA%/Babagan/DesktopClient`. The root `Babagan.exe` is a stable bootstrap; versioned application files live beneath `versions/`, and `current.json` is replaced atomically. The profile and runtime files live outside version directories. The preceding version is retained. An owned child must initialize WebView2 and the helper within 35 seconds before the bootstrap accepts a pending version; otherwise it restores the preceding version while retaining the highest sequence, preventing retries of the failed release.
 
-The homepage installers since version 0.1.7 embed `scripts/windows-update-public-key.json` and use `/downloads/clients/windows-current/stable.json`. Install the current 0.1.9 package once over any build that uses the original signing key. The verifier checks RSASSA-PKCS1-v1_5/SHA-256 over the exact decoded payload bytes, the pinned key ID, product, platform, channel, protocol, versioned artifact URL, size, and SHA-256. A signature or network error leaves the installed application usable. Windows applies its own publisher checks to the installer. [Download Windows 0.1.9](https://meet.babagan.cloud/#downloads) · [Release workflow](../../../docs/runbooks/client-releases.md)
+The homepage installers since version 0.1.7 embed `scripts/windows-update-public-key.json` and use `/downloads/clients/windows-current/stable.json`. Use the current installer to migrate from a build using the original signing key. The verifier checks RSASSA-PKCS1-v1_5/SHA-256 over the exact decoded payload bytes, the pinned key ID, product, platform, channel, protocol, versioned artifact URL, size, and SHA-256. A signature or network error leaves the installed application usable. Windows applies its own publisher checks to the installer. [Download Windows 0.1.33](https://meet.babagan.cloud/downloads/clients/windows/0.1.33/BabaganClientSetup-0.1.33.exe) · [Release workflow](../../../docs/runbooks/client-releases.md)
 
 Only a small manifest check is allowed during a meeting. Large downloads and version activation wait until both `meeting.state.joined` and the helper's authoritative `captureActive` are false. Entering a meeting cancels an in-progress payload download. Activation takes effect at next launch, without a forced restart or webpage reload.
 
-`DesktopHelper` uses private parent-owned JSONL pipes. In 0.1.9 the Share screen button opens WebView2's picker for screens, windows and computer audio. On a single display, an approved monitor track can authorize one helper token for that share. Its browser audio and Stop sharing action stay with the chosen source. The WebView2 sharing bar uses the client's taskbar grouping identity. The helper stops the matching capture when screen permission ends. External HTTPS navigation opens in the system browser. Camera and microphone requests use an explicit native permission prompt.
+`DesktopHelper` uses private parent-owned JSONL pipes. The Share screen button opens WebView2's picker for screens, windows and computer audio. On a single display, an approved monitor track can authorize one helper token for that share. Its browser audio and Stop sharing action stay with the chosen source. The WebView2 sharing bar uses the client's taskbar grouping identity. The helper stops the matching capture when screen permission ends. External HTTPS navigation opens in the system browser. Camera and microphone requests use an explicit native permission prompt.
 
-Version 0.1.7 adds remote assistance while sharing a single, unrotated display over a direct P2P connection. A modeless Windows prompt grants a single per-request input lease. A visible stop button and the `Ctrl+Alt+F11` hotkey, when registered, end the lease locally. The watchdog expires the lease after five seconds without a heartbeat. Capture loss, display changes, and Windows session changes also revoke it and release remotely held inputs. The client uses ordinary Windows privileges. [Remote assistance steps](../../../README.md#p2p-远程协助)
+Remote assistance requires a single, unrotated shared display and a direct P2P connection. A modeless Windows prompt grants one per-request input lease. The native Stop button and the `Ctrl+Alt+F11` hotkey, when registered, end it locally. The watchdog expires the lease after five seconds without a heartbeat. Capture loss, display changes, and Windows session changes also revoke it.
+
+Windows 0.1.33 runs backend input checks and submission serially off the WebView2 UI thread. Local revocation invalidates the current grant immediately, discards queued input and schedules held-button and key release after the current operation. This addresses the reproduced timeout when the elevated input response depended on the meeting window processing messages. The packaged client passed simulated input regressions and isolated startup. The reported click scenario on the affected computer still needs a device retest.
+
+The optional privileged service enables remote input to administrator windows and the Windows session's UAC secure desktop after local approval. The ZIP updater switches the user-mode client at next launch. To upgrade an existing system service and Agent, run the current installer on the controlled computer, keep the privileged service option selected, approve the Windows UAC prompt and reopen the client. [Remote assistance steps](../../../README.md#p2p-远程协助)
 
 The dedicated `/client` meeting workspace carries the app version in its URL to separate cached document versions. Since 0.1.8, the workspace URL carries no capture token. Ordinary browser visitors see the public homepage.
 
 The build tests update verification and rollback, remote control authorization, and the input events passed to Win32. To verify the installer in an isolated directory:
 
 ```powershell
-./output/desktop-client/BabaganClientSetup-0.1.9.exe --verify-package <isolated-test-root> <download-cache>
+./output/desktop-client/BabaganClientSetup-0.1.33.exe --verify-package <isolated-test-root> <download-cache>
 ```
 
 This checks dependency reuse and starts/stops the actual helper without requesting frames. Performance acceptance must additionally run the existing synthetic 1080p60 pipeline in WebView2, including background/minimized windows and DXGI recovery; a successful build or smoke test does not establish a framerate claim.

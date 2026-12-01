@@ -7,6 +7,8 @@
 
 默认域名是 meet.babagan.cloud、rtc.babagan.cloud、turn.babagan.cloud。命令中的 APP_DIR、TARGET_IP、TURN_RELAY_IP 和仓库地址必须替换成目标环境值。真实密码、Token、API secret 和公网 IP 只放在服务器受保护文件中，不进入 Git、命令历史或本文档。
 
+当前 Windows 稳定版为 **0.1.33**（发布序号 **34**）。网页与 Windows 安装包使用提交 `5d4a58a91cd62cc3a69ca4ee2e2057c4e4293116`，API 使用提交 `f4505c4b0d98da77d6b17345f51c59edcee9bc03`。按目标服务核对实际运行版本。[当前发布与排障交接](runbooks/babagan-handoff.md)
+
 ## 1. 拓扑和固定约束
 
 | 项目 | 当前约定 |
@@ -716,7 +718,7 @@ sudo bash scripts/restore.sh "$APP_DIR/var/backups/meetings-<UTC>.sqlite" "$APP_
 
 ### 屏幕共享掉帧日志
 
-共享期间，发送端和观看端约每秒采样，积累 8 条样本后上传。停止共享或离开时会尝试上传尚未发送的样本，房间会话失效后停止接收。API 写入 `screen_share_quality` 结构化日志，随 API 容器日志按大小轮转（每文件 10 MiB，最多 3 个文件）。前后端应一起更新。
+共享期间，发送端和观看端约每秒采样，积累 8 条样本后上传。停止共享或离开时会尝试上传尚未发送的样本，房间会话失效后停止接收。API 写入 `screen_share_quality` 结构化日志，随 API 容器日志按大小轮转（每文件 10 MiB，最多 3 个文件）。修改日志契约时同时更新网页和 API。
 
 ```bash
 sudo docker logs --since 30m babagan-meeting-api-1 2>&1 | grep -F '"event":"screen_share_quality"'
@@ -740,6 +742,14 @@ sudo docker logs --since 30m babagan-meeting-api-1 2>&1 | grep -F '"event":"scre
 - 使用按需预览的 Windows 助手时，原生共享者的本地链路可降至约 15 fps。对照采集的 helperFps、编码输出与观看端 playback.renderedFps 判断观看帧率。本机采集统计的 throttledFrames 计主动合并的预览帧，loopbackDroppedFrames 仍计传输丢帧。存在 RTP 或 SFU 原始帧消费者时请求恢复完整供帧。
 - 再比较编码、发送、接收、解码和播放帧率。发送端的播放帧率来自本地预览。编码下降时可对照实际发送参数、目标码率、量化参数和单帧编码耗时。
 - 发送正常时对照接收丢包、抖动、冻结时长及播放丢帧，并检查当时是否处于后台或线路恢复中。网络字段在浏览器提供对应计数时才出现。
+
+接收端 WebRTC 面板的「实际接收视频码率」对应观看者的 `rtc.bitrateMbps`。ICE `availableOutgoingBitrate` 估计当前端朝对端的发送方向，接收端面板已隐藏该值。平均抖动缓冲时长按已出缓冲的视频帧计算，从该帧首包进入缓冲区到完整帧离开缓冲区。[WebRTC 统计定义](https://www.w3.org/TR/webrtc-stats/)
+
+### Windows 高权限远控排障
+
+复测点击会议页面后远控断开的情况时，先核对被控端客户端与系统级高权限服务的版本。自动更新会切换客户端。已有服务通过新版安装器的高权限服务选项和本机 UAC 确认升级。0.1.33 把输入检查和提交移到后台串行处理。本机撤销立即使授权失效，排队输入会丢弃，已经提交的输入随后清理。
+
+受控回归覆盖需要窗口继续处理消息才能完成输入的情形。用直连会话复测时，授权后分别点击会议页空白处和普通内容，再检查本机停止和远控按键释放。原报告设备还没有完成这组实测。[Windows 客户端与安装模式](../apps/desktop/windows/README.md)
 
 ### Cloudflare MoQ 屏幕共享
 
