@@ -32,31 +32,36 @@ namespace Babagan {
 
   internal sealed class PrivilegedHost : IRemoteInputBackend, IDisposable {
     readonly object ioLock = new object();
-    NamedPipeClientStream controlPipe;
-    string capturePipeName;
-    string captureToken;
+    volatile NamedPipeClientStream controlPipe;
+    volatile string capturePipeName;
+    volatile string captureToken;
     int nextId;
-    bool hasHeldInput;
-    bool disposed;
+    volatile bool hasHeldInput;
+    int disposed;
     readonly Stopwatch desktopClock = Stopwatch.StartNew();
     long lastDesktopVerifiedMs = -1000;
     bool lastDesktopAvailable;
 
     internal event Action StateChanged;
 
+    bool Disposed { get { return Volatile.Read(ref disposed) != 0; } }
+
     internal bool Connected {
-      get { lock (ioLock) return !disposed && controlPipe != null && controlPipe.IsConnected; }
+      get {
+        var pipe = controlPipe;
+        return !Disposed && pipe != null && pipe.IsConnected;
+      }
     }
 
-    internal string CapturePipeName { get { lock (ioLock) return capturePipeName; } }
-    internal string CaptureToken { get { lock (ioLock) return captureToken; } }
+    internal string CapturePipeName { get { return Disposed ? null : capturePipeName; } }
+    internal string CaptureToken { get { return Disposed ? null : captureToken; } }
 
     public bool SupportsSecureDesktop { get { return Connected; } }
-    public bool HasHeldInput { get { lock (ioLock) return hasHeldInput; } }
+    public bool HasHeldInput { get { return hasHeldInput; } }
 
     internal bool TryConnect(int timeoutMs = 2000) {
       lock (ioLock) {
-        if (disposed) return false;
+        if (Disposed) return false;
         if (controlPipe != null && controlPipe.IsConnected) return true;
       }
 
@@ -112,14 +117,14 @@ namespace Babagan {
         }
 
         lock (ioLock) {
-          if (disposed) { pipe.Dispose(); return false; }
+          if (Disposed) { pipe.Dispose(); return false; }
           ClosePipeLocked();
-          controlPipe = pipe;
           capturePipeName = agentCapturePipe;
           captureToken = agentCaptureToken;
           hasHeldInput = false;
           lastDesktopVerifiedMs = -1000;
           lastDesktopAvailable = true;
+          controlPipe = pipe;
         }
         NotifyChanged();
         return true;
@@ -131,7 +136,7 @@ namespace Babagan {
 
     public bool IsDesktopEligible() {
       lock (ioLock) {
-        if (disposed || controlPipe == null || !controlPipe.IsConnected) return false;
+        if (Disposed || controlPipe == null || !controlPipe.IsConnected) return false;
         if (desktopClock.ElapsedMilliseconds - lastDesktopVerifiedMs < 250) return lastDesktopAvailable;
       }
       var reply = SendCommand(new Dictionary<string, object> { { "cmd", "desktop_state" } });
@@ -154,6 +159,7 @@ namespace Babagan {
       }
       bool ok = reply.ContainsKey("ok") && reply["ok"] is bool && (bool)reply["ok"];
       bool invalid = reply.ContainsKey("invalid") && reply["invalid"] is bool && (bool)reply["invalid"];
+      bool timedOut = reply.ContainsKey("timedOut") && reply["timedOut"] is bool && (bool)reply["timedOut"];
       bool secure = reply.ContainsKey("secureDesktop") && reply["secureDesktop"] is bool && (bool)reply["secureDesktop"];
       bool held = reply.ContainsKey("hasHeldInput") && reply["hasHeldInput"] is bool && (bool)reply["hasHeldInput"];
       lock (ioLock) {
@@ -166,7 +172,7 @@ namespace Babagan {
       return new RemoteInputResult {
         Accepted = ok,
         // Valid command whose SendInput temporarily dropped during a Default <-> Winlogon transition.
-        TransientFailure = !ok && !invalid,
+        TransientFailure = !ok && !invalid && !timedOut,
         HasHeldInput = held,
         IsSecureDesktop = secure
       };
@@ -183,7 +189,7 @@ namespace Babagan {
 
     Dictionary<string, object> SendCommand(Dictionary<string, object> payload) {
       lock (ioLock) {
-        if (disposed || controlPipe == null || !controlPipe.IsConnected) return null;
+        if (Disposed || controlPipe == null || !controlPipe.IsConnected) return null;
         try {
           int id = ++nextId;
           payload["v"] = PrivilegedProtocol.ServiceProtocolVersion;
@@ -211,13 +217,14 @@ namespace Babagan {
     }
 
     void ClosePipeLocked() {
-      if (controlPipe != null) {
-        try { controlPipe.Dispose(); } catch {}
-        controlPipe = null;
-      }
+      var pipe = controlPipe;
+      controlPipe = null;
       capturePipeName = null;
       captureToken = null;
       hasHeldInput = false;
+      if (pipe != null) {
+        try { pipe.Dispose(); } catch {}
+      }
     }
 
     void NotifyChanged() {
@@ -231,9 +238,13 @@ namespace Babagan {
     }
 
     public void Dispose() {
+      if (Interlocked.Exchange(ref disposed, 1) != 0) return;
+      // Closing the window must not wait behind an input transaction.
+      ThreadPool.QueueUserWorkItem(_ => ShutdownPipe());
+    }
+
+    void ShutdownPipe() {
       lock (ioLock) {
-        if (disposed) return;
-        disposed = true;
         if (controlPipe != null && controlPipe.IsConnected) {
           try {
             PrivilegedProtocol.WriteLine(controlPipe, Package.Json().Serialize(new {

@@ -52,7 +52,7 @@ namespace Babagan {
     ulong navigationId;
     bool captureDocumentReady;
     Screen pickerMonitor;
-    bool joined, closing, initialized, resourcesDisposed, enablingService; string updateState = "current";
+    bool joined, closing, closeReady, initialized, resourcesDisposed, enablingService; string updateState = "current";
     internal MeetingWindow(string healthFile) {
       health = healthFile; Text = "Babagan · 会议"; Width = 1240; Height = 840; MinimumSize = new Size(860, 620); StartPosition = FormStartPosition.CenterScreen;
       Icon = System.Drawing.Icon.ExtractAssociatedIcon(Application.ExecutablePath); BackColor = ColorTranslator.FromHtml("#fff7ed");
@@ -97,12 +97,22 @@ namespace Babagan {
         if (initialized && DateTime.UtcNow >= nextCheck) { nextCheck = DateTime.UtcNow.AddMinutes(30); await updater.Check(cancel.Token); }
       };
       poll.Start(); Shown += async (_, e) => await Initialize();
-      FormClosing += (_, e) => {
-        if (closing) return;
+      FormClosing += async (_, e) => {
+        if (closeReady) return;
+        if (closing) { e.Cancel = true; return; }
         if ((joined || helper.CaptureActive) && MessageBox.Show("关闭客户端会离开会议并停止本机共享。是否继续？", "Babagan", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) { e.Cancel = true; return; }
         displayPicker.RotateEpoch(false); remoteControl.Stop(); closing = true; cancel.Cancel(); poll.Stop();
-        // Stop our own helper and privileged agent before permitting a pending update to activate.
+        var release = remoteControl.PendingLocalRelease();
+        if (!release.IsCompleted) {
+          e.Cancel = true;
+          // Keep pumping messages until buttons and keys from the local backend are released.
+          await release;
+          if (IsDisposed) return;
+        }
+        // Stop capture and close the privileged connection before permitting an update.
         helper.Dispose(); privilegedHost.Dispose(); joined = false; helper.CaptureActive = false; updater.TryActivate();
+        closeReady = true;
+        if (e.Cancel) Close();
       };
     }
     void Ui(Action action) { if (closing || IsDisposed || !IsHandleCreated) return; try { BeginInvoke(action); } catch (InvalidOperationException) {} }
@@ -252,7 +262,7 @@ namespace Babagan {
           if (method == "remoteControl.request" && parameters.Count == 2 && parameters.ContainsKey("nickname")) {
             result = new { allowed = await remoteControl.Request(sessionId, parameters["nickname"] as string) };
           } else if (method == "remoteControl.input" && parameters.Count == 2 && parameters.ContainsKey("event")) {
-            result = new { ok = remoteControl.Apply(sessionId, parameters["event"] as Dictionary<string, object>) };
+            result = new { ok = await remoteControl.Apply(sessionId, parameters["event"] as Dictionary<string, object>) };
           } else if (method == "remoteControl.pulse" && parameters.Count == 1) {
             result = new { ok = remoteControl.Pulse(sessionId) };
           } else if (method == "remoteControl.stop" && parameters.Count == 1) {

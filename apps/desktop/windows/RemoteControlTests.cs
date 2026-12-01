@@ -1,8 +1,10 @@
 using System;
 using System.Collections.Generic;
+using System.Collections.Concurrent;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Threading;
+using System.Threading.Tasks;
 
 namespace Babagan {
   internal static class RemoteControlTests {
@@ -133,7 +135,104 @@ namespace Babagan {
       Check(packets.Length == 12 && packets[4] == 1 && packets[5] == 0 && packets[10] == 2 && packets[11] == 54,
         "A stalled capture subscriber sends the current desktop state ahead of its latest frame");
 
+      TestRemoteDispatch();
+      TestTimedOutAgentInput();
       Console.WriteLine("Remote control tests passed (" + assertions + " assertions).");
+    }
+
+    static void TestRemoteDispatch() {
+      var owner = Thread.CurrentThread.ManagedThreadId;
+      using (var backend = new PumpInputBackend(owner)) {
+        var dispatch = new RemoteControlDispatch(backend);
+        var click = dispatch.Apply(new Dictionary<string, object>(), true);
+        Action reply;
+        Check(backend.Replies.TryTake(out reply, 1000), "Input reached backend without waiting on the owner");
+        Check(!click.IsCompleted, "Reply can wait for the owner's message pump");
+        reply();
+        Check(click.Wait(1000) && click.Result, "Owner can answer while native input is in flight");
+        Check(backend.ApplyCount == 1 && backend.ProtectedHotkey, "Worker preserves the stop hotkey protection");
+      }
+      using (var backend = new PumpInputBackend(owner)) {
+        var dispatch = new RemoteControlDispatch(backend);
+        var active = dispatch.Apply(new Dictionary<string, object>(), true);
+        Action reply;
+        Check(backend.Replies.TryTake(out reply, 1000), "First remote click is in flight");
+        var queued = dispatch.Apply(new Dictionary<string, object>(), true);
+        bool revoked = false;
+        var lease = new RemoteControlLease(() => true, () => 0, _ => { dispatch.Revoke(); revoked = true; });
+        Check(lease.Request(First) && lease.Approve(First), "Current lease authorizes remote input");
+        lease.Stop(First);
+        Check(revoked && !lease.AcceptsInput(First), "The local stop invalidates consent while backend still waits");
+        var cleanup = dispatch.Release();
+        Check(!cleanup.IsCompleted && backend.ReleaseCount == 0, "Release waits behind the submitted input");
+        reply();
+        Check(cleanup.Wait(1000) && cleanup.Result, "Release follows completion of in-flight input");
+        Check(!active.Result && !queued.Result && backend.ApplyCount == 1 && backend.ReleaseCount == 1,
+          "Revocation discards queued input and ignores the old acknowledgement");
+      }
+      using (var backend = new PumpInputBackend(owner)) {
+        backend.Eligible = false;
+        var dispatch = new RemoteControlDispatch(backend);
+        var staleClick = dispatch.Apply(new Dictionary<string, object>(), true);
+        Check(staleClick.Wait(1000) && !staleClick.Result && backend.ApplyCount == 0,
+          "Eligibility is rechecked on the worker before dispatch to a changed desktop");
+      }
+    }
+
+    static void TestTimedOutAgentInput() {
+      var sent = new List<RemoteInput.NativeInput>();
+      using (var injected = new ManualResetEventSlim())
+      using (var unblock = new ManualResetEventSlim()) {
+        var input = new RemoteInput(events => {
+          sent.AddRange(events);
+          if (sent.Count == 1) {
+            injected.Set();
+            if (!unblock.Wait(2000)) throw new Exception("The test did not unblock the fake OS input");
+          }
+          return (uint)events.Length;
+        });
+        using (var worker = new PureMtaInputWorker(input, inputTimeoutMs: 80)) {
+          try {
+            var started = Task.Run(() => worker.Apply(Key("KeyA", true), true));
+            Check(injected.Wait(1000), "The agent started the first key down");
+            var queued = worker.Apply(Key("KeyB", true), true);
+            Check(started.Wait(1000) && started.Result.TimedOut && queued.TimedOut, "Both callers time out while the fake OS is blocked");
+          } finally { unblock.Set(); }
+          Check(worker.Release().Ok, "Agent still releases inputs after the expired caller returns");
+        }
+      }
+      Check(sent.Count == 2 && sent[0].Data.Keyboard.Scan == 0x1E && sent[1].Data.Keyboard.Scan == 0x1E
+        && sent[0].Data.Keyboard.Flags == 8 && sent[1].Data.Keyboard.Flags == 10,
+        "Only the already-started key down and matching release reached the fake OS");
+    }
+
+    sealed class PumpInputBackend : IRemoteInputBackend, IDisposable {
+      readonly int owner;
+      internal readonly BlockingCollection<Action> Replies = new BlockingCollection<Action>();
+      internal bool Eligible = true, ProtectedHotkey;
+      internal int ApplyCount, ReleaseCount;
+      internal PumpInputBackend(int owner) { this.owner = owner; }
+      public bool SupportsSecureDesktop { get { return true; } }
+      public bool HasHeldInput { get { return false; } }
+      public bool IsDesktopEligible() {
+        if (Thread.CurrentThread.ManagedThreadId == owner) throw new Exception("Desktop IPC ran on the owner");
+        return Eligible;
+      }
+      public RemoteInputResult Apply(Dictionary<string, object> command, bool protectStopHotkey) {
+        if (Thread.CurrentThread.ManagedThreadId == owner) throw new Exception("Input IPC ran on the owner");
+        ApplyCount++;
+        ProtectedHotkey = protectStopHotkey;
+        using (var reply = new ManualResetEventSlim()) {
+          Replies.Add(reply.Set);
+          return new RemoteInputResult { Accepted = reply.Wait(2000) };
+        }
+      }
+      public bool Release() {
+        if (Thread.CurrentThread.ManagedThreadId == owner) throw new Exception("Release IPC ran on the owner");
+        ReleaseCount++;
+        return true;
+      }
+      public void Dispose() { Replies.Dispose(); }
     }
 
     sealed class CaptureTestStream : MemoryStream {

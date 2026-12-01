@@ -7,6 +7,7 @@ using System.IO.Pipes;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 using Microsoft.Win32.SafeHandles;
 
 namespace Babagan {
@@ -145,10 +146,12 @@ namespace Babagan {
             continue;
           }
           using (var stream = new NamedPipeServerStream(PipeDirection.InOut, false, true, handle)) {
-            HandleControlSession(stream);
+            try { HandleControlSession(stream); }
+            finally {
+              // A broken reply pipe during input still needs to release any held keys/buttons.
+              inputWorker.ReleaseBlocking();
+            }
           }
-          // Release any held keys/buttons when control channel closes unexpectedly.
-          inputWorker.ReleaseBlocking();
         } catch {
           if (handle != null && !handle.IsClosed) handle.Dispose();
           if (!stopping) Thread.Sleep(100);
@@ -192,7 +195,7 @@ namespace Babagan {
           bool protect = req.ContainsKey("protectStopHotkey") && req["protectStopHotkey"] is bool && (bool)req["protectStopHotkey"];
           var result = inputWorker.Apply(ev, protect);
           PrivilegedProtocol.WriteLine(stream, Package.Json().Serialize(new {
-            v = 1, id = id, ok = result.Ok, invalid = result.Invalid,
+            v = 1, id = id, ok = result.Ok, invalid = result.Invalid, timedOut = result.TimedOut,
             desktop = result.DesktopName, secureDesktop = result.IsSecureDesktop,
             hasHeldInput = result.HasHeldInput
           }));
@@ -294,6 +297,7 @@ namespace Babagan {
     internal struct InputOutcome {
       internal bool Ok;
       internal bool Invalid;
+      internal bool TimedOut;
       internal string DesktopName;
       internal bool IsSecureDesktop;
       internal bool HasHeldInput;
@@ -308,12 +312,14 @@ namespace Babagan {
     readonly BlockingCollection<Action> queue = new BlockingCollection<Action>(256);
     readonly Thread workerThread;
     readonly RemoteInput input;
-    string lastDesktop = "Default";
+    readonly int inputTimeoutMs;
+    volatile string lastDesktop = "Default";
     bool lastInjectFailed;
     volatile bool disposed;
 
-    internal PureMtaInputWorker() {
-      input = new RemoteInput(InjectWithDesktopSync);
+    internal PureMtaInputWorker(RemoteInput input = null, int inputTimeoutMs = 1200) {
+      this.input = input ?? new RemoteInput(InjectWithDesktopSync);
+      this.inputTimeoutMs = inputTimeoutMs;
       workerThread = new Thread(RunLoop) { IsBackground = true, Name = "PureMtaInputWorker" };
       workerThread.SetApartmentState(ApartmentState.MTA);
       workerThread.Start();
@@ -347,45 +353,28 @@ namespace Babagan {
     }
 
     internal InputOutcome Apply(Dictionary<string, object> command, bool protectStopHotkey) {
-      var result = new InputOutcome { DesktopName = lastDesktop };
-      if (disposed) return result;
-      using (var done = new ManualResetEventSlim(false)) {
-        try {
-          queue.Add(() => {
-            try {
-              lastInjectFailed = false;
-              bool ok = input.Apply(command, protectStopHotkey);
-              result.Ok = ok;
-              // Distinguish validation error (never reached SendInput) from transient desktop-switch drop.
-              result.Invalid = !ok && !lastInjectFailed;
-              result.DesktopName = lastDesktop;
-              result.IsSecureDesktop = !PrivilegedProtocol.IsDefaultDesktopName(lastDesktop);
-              result.HasHeldInput = input.HasHeldInput;
-            } finally { done.Set(); }
-          });
-          done.Wait(2000);
-        } catch {}
-      }
-      return result;
+      return RunOnWorker(() => {
+        lastInjectFailed = false;
+        bool ok = input.Apply(command, protectStopHotkey);
+        return new InputOutcome {
+          Ok = ok,
+          // Distinguish an invalid command from a transient desktop-switch drop.
+          Invalid = !ok && !lastInjectFailed,
+          DesktopName = lastDesktop,
+          IsSecureDesktop = !PrivilegedProtocol.IsDefaultDesktopName(lastDesktop),
+          HasHeldInput = input.HasHeldInput
+        };
+      }, inputTimeoutMs, new InputOutcome { DesktopName = lastDesktop, TimedOut = true, HasHeldInput = true });
     }
 
     internal InputOutcome Release() {
-      var result = new InputOutcome { DesktopName = lastDesktop };
-      if (disposed) return result;
-      using (var done = new ManualResetEventSlim(false)) {
-        try {
-          queue.Add(() => {
-            try {
-              result.Ok = input.Release();
-              result.DesktopName = lastDesktop;
-              result.IsSecureDesktop = !PrivilegedProtocol.IsDefaultDesktopName(lastDesktop);
-              result.HasHeldInput = input.HasHeldInput;
-            } finally { done.Set(); }
-          });
-          done.Wait(1500);
-        } catch {}
-      }
-      return result;
+      return RunOnWorker(() => new InputOutcome {
+        Ok = input.Release(),
+        DesktopName = lastDesktop,
+        IsSecureDesktop = !PrivilegedProtocol.IsDefaultDesktopName(lastDesktop),
+        HasHeldInput = input.HasHeldInput
+      }, 1500, new InputOutcome { DesktopName = lastDesktop, TimedOut = true, HasHeldInput = true },
+        discardIfLate: false); // A queued cleanup must still run if its caller times out.
     }
 
     internal void ReleaseBlocking() {
@@ -393,24 +382,32 @@ namespace Babagan {
     }
 
     internal DesktopOutcome QueryDesktop() {
-      var result = new DesktopOutcome();
-      if (disposed) return result;
-      using (var done = new ManualResetEventSlim(false)) {
-        try {
-          queue.Add(() => {
-            try {
-              string desk;
-              bool ok = PrivilegedProtocol.QueryInputDesktopName(out desk);
-              if (ok && !String.IsNullOrEmpty(desk)) lastDesktop = desk;
-              result.Available = ok;
-              result.DesktopName = ok ? desk : lastDesktop;
-              result.IsSecureDesktop = ok && !PrivilegedProtocol.IsDefaultDesktopName(desk);
-            } finally { done.Set(); }
-          });
-          done.Wait(1000);
-        } catch {}
-      }
-      return result;
+      return RunOnWorker(() => {
+        string desk;
+        bool ok = PrivilegedProtocol.QueryInputDesktopName(out desk);
+        if (ok && !String.IsNullOrEmpty(desk)) lastDesktop = desk;
+        return new DesktopOutcome {
+          Available = ok, DesktopName = ok ? desk : lastDesktop,
+          IsSecureDesktop = ok && !PrivilegedProtocol.IsDefaultDesktopName(desk)
+        };
+      }, 1000, new DesktopOutcome());
+    }
+
+    T RunOnWorker<T>(Func<T> work, int timeoutMs, T unavailable, bool discardIfLate = true) {
+      if (disposed) return unavailable;
+      var result = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
+      int claimed = 0;
+      try {
+        if (!queue.TryAdd(() => {
+          if (discardIfLate && Interlocked.CompareExchange(ref claimed, 1, 0) != 0) return;
+          try { result.TrySetResult(work()); }
+          catch { result.TrySetResult(unavailable); }
+        })) return unavailable;
+      } catch (InvalidOperationException) { return unavailable; }
+      if (result.Task.Wait(timeoutMs)) return result.Task.Result;
+      // Do not inject an input command that was still queued when its request expired.
+      if (discardIfLate) Interlocked.CompareExchange(ref claimed, 2, 0);
+      return unavailable;
     }
 
     public void Dispose() {
@@ -418,8 +415,7 @@ namespace Babagan {
       ReleaseBlocking();
       disposed = true;
       queue.CompleteAdding();
-      try { workerThread.Join(1000); } catch {}
-      queue.Dispose();
+      if (workerThread.Join(1000)) queue.Dispose();
     }
 
     [DllImport("user32.dll")] static extern uint SendInput(uint count, RemoteInput.NativeInput[] input, int size);

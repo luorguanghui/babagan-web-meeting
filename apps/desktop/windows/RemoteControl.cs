@@ -8,6 +8,8 @@ using System.Runtime.InteropServices;
 using System.Security.Principal;
 using System.Text;
 using System.Threading.Tasks;
+using Interlocked = System.Threading.Interlocked;
+using Volatile = System.Threading.Volatile;
 using System.Windows.Forms;
 
 namespace Babagan {
@@ -39,6 +41,11 @@ namespace Babagan {
       deadline = now() + 5000;
       return true;
     }
+    internal bool IsCurrent(string id) {
+      Check();
+      return session != null && session == id;
+    }
+
     internal bool AcceptsInput(string id) {
       Check();
       return Active && session == id;
@@ -84,6 +91,54 @@ namespace Babagan {
     public bool Release() { return input.Release(); }
   }
 
+  // The owner thread controls the lease. Only this serialized worker touches the
+  // input backend, whose reply may depend on the owner's window pumping messages.
+  internal sealed class RemoteControlDispatch {
+    const int Ready = 0, Submitting = 1, Revoked = 2;
+    readonly IRemoteInputBackend backend;
+    Task<bool> tail = Task.FromResult(true);
+    int authority;
+
+    internal RemoteControlDispatch(IRemoteInputBackend backend) {
+      this.backend = backend;
+      Privileged = backend.SupportsSecureDesktop;
+    }
+    internal bool Privileged { get; private set; }
+    internal bool Busy { get { return !tail.IsCompleted; } }
+
+    internal Task<bool> CheckReady() { return Enqueue(() => !backend.HasHeldInput && backend.IsDesktopEligible()); }
+    internal Task<bool> CheckDesktop() { return Enqueue(backend.IsDesktopEligible); }
+
+    internal Task<bool> Apply(Dictionary<string, object> command, bool protectStopHotkey) {
+      return Enqueue(() => {
+        if (!backend.IsDesktopEligible() || Interlocked.CompareExchange(ref authority, Submitting, Ready) != Ready) return false;
+        try {
+          var result = backend.Apply(command, protectStopHotkey);
+          // Only a privileged backend may report a transient Default/Winlogon transition.
+          return (result.Accepted || Privileged && result.TransientFailure) && Volatile.Read(ref authority) != Revoked;
+        } finally {
+          Interlocked.CompareExchange(ref authority, Ready, Submitting);
+        }
+      });
+    }
+
+    internal void Revoke() { Interlocked.Exchange(ref authority, Revoked); }
+    internal Task<bool> Release(bool retry = false) {
+      return Enqueue(() => {
+        if (retry && !backend.HasHeldInput) return true;
+        return (!retry || backend.IsDesktopEligible()) && (backend.Release() || !backend.HasHeldInput);
+      }, true);
+    }
+
+    Task<bool> Enqueue(Func<bool> work, bool cleanup = false) {
+      tail = tail.ContinueWith(_ => {
+        if (!cleanup && Volatile.Read(ref authority) == Revoked) return false;
+        try { return work(); } catch { return false; }
+      }, TaskScheduler.Default);
+      return tail;
+    }
+  }
+
   internal sealed class RemoteControl : IDisposable {
     readonly Form meeting;
     readonly RemoteControlLease lease;
@@ -91,89 +146,92 @@ namespace Babagan {
     readonly Func<IRemoteInputBackend> getPrivilegedBackend;
     readonly Timer watchdog = new Timer { Interval = 250 };
     readonly Action<string> stopped;
-    IRemoteInputBackend activeBackend;
+    readonly bool normalUser;
+    RemoteControlDispatch current, releasing;
+    Task<bool> releaseTask;
     DesktopConsentNotice consent;
     DesktopActivityNotice activity;
     TaskCompletionSource<bool> approval;
+    bool approving, disposed;
 
     internal RemoteControl(Form meeting, Func<bool> sharing, Action<string> stopped, Func<IRemoteInputBackend> privilegedBackend = null) {
       this.meeting = meeting;
       this.stopped = stopped;
       getPrivilegedBackend = privilegedBackend;
-      var normalUser = IsStandardUser();
+      normalUser = IsStandardUser();
       var clock = Stopwatch.StartNew();
-      lease = new RemoteControlLease(() => {
-        var backend = CurrentBackend();
-        return Environment.UserInteractive && (backend.SupportsSecureDesktop || normalUser)
-          && sharing() && Screen.AllScreens.Length == 1
-          && SystemInformation.ScreenOrientation == ScreenOrientation.Angle0
-          && backend.IsDesktopEligible();
-      }, () => clock.ElapsedMilliseconds, OnStopped);
-      watchdog.Tick += (_, e) => {
+      lease = new RemoteControlLease(() => !disposed && Environment.UserInteractive && sharing()
+        && Screen.AllScreens.Length == 1 && SystemInformation.ScreenOrientation == ScreenOrientation.Angle0,
+        () => clock.ElapsedMilliseconds, OnStopped);
+      watchdog.Tick += async (_, e) => {
         lease.Check();
-        if (!lease.Active) {
-          var backend = CurrentBackend();
-          if (localBackend.HasHeldInput && RemoteInput.IsOrdinaryDesktop()) localBackend.Release();
-          if (backend != localBackend && backend.HasHeldInput && backend.IsDesktopEligible()) backend.Release();
+        var session = current;
+        if (session != null && !session.Busy) {
+          var available = await session.CheckDesktop();
+          if (session == current && !available) lease.Stop();
         }
-        if (consent == null && !lease.Active && !HasAnyHeldInput()) watchdog.Stop();
+        if (releasing != null && releaseTask == null) StartRelease(releasing, true);
+        if (!disposed && current == null && releasing == null) watchdog.Stop();
       };
     }
 
-    IRemoteInputBackend CurrentBackend() {
-      var privileged = getPrivilegedBackend != null ? getPrivilegedBackend() : null;
-      return privileged != null && privileged.SupportsSecureDesktop ? privileged : (IRemoteInputBackend)localBackend;
-    }
-
-    bool HasAnyHeldInput() {
-      var backend = CurrentBackend();
-      return localBackend.HasHeldInput || (backend != localBackend && backend.HasHeldInput);
-    }
-
-    internal Task<bool> Request(string id, string nickname) {
-      if (nickname == null || nickname.Length == 0 || nickname.Length > 80 || HasAnyHeldInput() && !lease.Active || !lease.Request(id)) return Task.FromResult(false);
+    internal async Task<bool> Request(string id, string nickname) {
+      if (disposed || current != null || releasing != null || nickname == null || nickname.Length == 0 || nickname.Length > 80)
+        return false;
+      var backend = getPrivilegedBackend != null ? getPrivilegedBackend() : null;
+      var session = new RemoteControlDispatch(backend ?? localBackend);
+      if ((!session.Privileged && !normalUser) || !lease.Request(id)) return false;
+      current = session;
       var decision = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
       approval = decision;
+      watchdog.Start();
       try {
+        var ready = session.CheckReady();
+        if (await Task.WhenAny(ready, decision.Task) == decision.Task) return await decision.Task;
+        if (session != current || !lease.IsCurrent(id)) return false;
+        if (!await ready) { lease.Stop(id); return false; }
         var name = DisplayName(nickname);
-        var privileged = CurrentBackend().SupportsSecureDesktop;
-        var detail = privileged
+        var detail = session.Privileged
           ? "请确认请求人身份。允许后，对方可用键盘和鼠标操作这台电脑（含管理员窗口与 UAC 弹窗），你可以随时停止控制。"
           : "请确认请求人身份。允许后，对方可用键盘和鼠标操作这台电脑，你可以随时停止控制。";
         consent = new DesktopConsentNotice(meeting, "允许远程控制？", detail,
           "允许远程控制", "拒绝", () => Approve(id, name, decision), () => lease.Stop(id), "请求人  " + name, "Babagan · 远程协助");
         consent.Show();
-        watchdog.Start();
-      } catch { lease.Stop(id); }
-      return decision.Task;
+      } catch { if (session == current) lease.Stop(id); }
+      return await decision.Task;
     }
 
-    void Approve(string id, string name, TaskCompletionSource<bool> decision) {
-      if (!lease.Approve(id)) return;
+    async void Approve(string id, string name, TaskCompletionSource<bool> decision) {
+      var session = current;
+      if (session == null || approving || !lease.IsCurrent(id)) return;
+      approving = true;
       try {
-        activeBackend = CurrentBackend();
+        var available = await session.CheckDesktop();
+        if (session != current) return;
+        if (!available) { lease.Stop(id); return; }
+        if (!lease.Approve(id)) return;
         DismissConsent();
         ActivityNotice().Present(name, () => lease.Stop(id));
         approval = null;
         decision.TrySetResult(true);
-      } catch { lease.Stop(id); }
+      } catch { if (session == current) lease.Stop(id); }
+      finally { if (session == current) approving = false; }
     }
 
-    internal bool Apply(string id, Dictionary<string, object> command) {
+    internal async Task<bool> Apply(string id, Dictionary<string, object> command) {
       if (!lease.AcceptsInput(id)) return false;
-      var backend = activeBackend ?? CurrentBackend();
-      if (backend != CurrentBackend() && CurrentBackend().SupportsSecureDesktop) {
-        backend = activeBackend = CurrentBackend();
-      }
-      var result = backend.Apply(command, activity != null && activity.HasStopHotkey);
-      if (result.Accepted) return true;
-      // Tolerate brief Default <-> Winlogon transition drops on the privileged backend.
-      if (backend.SupportsSecureDesktop && result.TransientFailure) return true;
-      lease.Stop(id);
-      return false;
+      var session = current;
+      var accepted = await session.Apply(command, activity != null && activity.HasStopHotkey);
+      if (session != current || !lease.AcceptsInput(id)) return false;
+      if (!accepted) lease.Stop(id);
+      return accepted;
     }
+
     internal bool Pulse(string id) { return lease.Pulse(id); }
     internal void Stop(string id = null) { lease.Stop(id); }
+    internal Task PendingLocalRelease() {
+      return releasing != null && !releasing.Privileged && releaseTask != null ? releaseTask : Task.FromResult(true);
+    }
 
     DesktopActivityNotice ActivityNotice() {
       if (activity == null) activity = new DesktopActivityNotice(meeting);
@@ -186,11 +244,22 @@ namespace Babagan {
       if (dialog != null) dialog.Dismiss();
     }
 
+    async void StartRelease(RemoteControlDispatch session, bool retry = false) {
+      releaseTask = session.Release(retry);
+      var released = await releaseTask;
+      releaseTask = null;
+      if (released) releasing = null;
+    }
+
     void OnStopped(string id) {
-      var backend = activeBackend ?? CurrentBackend();
-      activeBackend = null;
-      backend.Release();
-      if (backend != localBackend && localBackend.HasHeldInput) localBackend.Release();
+      var session = current;
+      current = null;
+      approving = false;
+      if (session != null) {
+        session.Revoke();
+        releasing = session;
+        StartRelease(session);
+      }
       DismissConsent();
       var notice = activity;
       activity = null;
@@ -221,6 +290,8 @@ namespace Babagan {
     }
 
     public void Dispose() {
+      if (disposed) return;
+      disposed = true;
       lease.Stop();
       watchdog.Dispose();
     }
