@@ -70,6 +70,7 @@ services:
       # A numeric UDP STUN entry also works when client DNS returns fake IPs.
       P2P_STUN_URLS: "stun:${TURN_EXTERNAL_IP:?TURN_EXTERNAL_IP is required}:3478,${P2P_STUN_URLS:?P2P_STUN_URLS is required}"
       P2P_TURN_URLS: ${P2P_TURN_URLS:?P2P_TURN_URLS is required}
+      TURN_EXTERNAL_IPV6: ${TURN_EXTERNAL_IPV6:-}
       P2P_TURN_SECRET: ${P2P_TURN_SECRET:?P2P_TURN_SECRET is required}
       P2P_TURN_TTL_SECONDS: ${P2P_TURN_TTL_SECONDS:-600}
       P2P_TURN_PROVIDER: ${P2P_TURN_PROVIDER:-coturn}
@@ -129,6 +130,8 @@ services:
       TURN_SHARED_SECRET: ${TURN_SHARED_SECRET:?TURN_SHARED_SECRET is required}
       TURN_EXTERNAL_IP: ${TURN_EXTERNAL_IP:?TURN_EXTERNAL_IP is required}
       TURN_RELAY_IP: ${TURN_RELAY_IP:?TURN_RELAY_IP is required}
+      TURN_EXTERNAL_IPV6: ${TURN_EXTERNAL_IPV6:-}
+      TURN_RELAY_IPV6: ${TURN_RELAY_IPV6:-}
     network_mode: host
     volumes:
       - ./coturn/turnserver.conf:/etc/coturn/turnserver.conf:ro

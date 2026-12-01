@@ -3,6 +3,110 @@ import type { P2pTurnProvider } from '@meeting/contracts';
 import { iceCredentialsExpireSoon } from './ice-credentials.js';
 
 const ICE_RESTART_ATTRIBUTE = 'a=x-babagan-ice-restart:';
+const IPV6_FIRST_ATTRIBUTE = 'a=x-babagan-ipv6-first:1';
+const IPV6_FIRST_GRACE_MS = 750;
+const IPV6_FIRST_MAX_PENDING = 120;
+
+/** Preserve the media ID and index across the string-only signaling envelope. */
+export function serializeIceCandidate(candidate: RTCIceCandidate): string {
+  return JSON.stringify(candidate.toJSON());
+}
+
+export function deserializeIceCandidate(raw: string): RTCIceCandidateInit {
+  if (raw.startsWith('candidate:')) return { candidate: raw };
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (typeof parsed === 'object' && parsed !== null && typeof (parsed as { candidate?: unknown }).candidate === 'string') {
+      return parsed as RTCIceCandidateInit;
+    }
+  } catch {
+    // Older peers may send the candidate attribute without a JSON envelope.
+  }
+  return { candidate: raw };
+}
+
+export function hasIpv6FirstSdp(sdp: string): boolean {
+  return sdp.split(/\r?\nm=/, 1)[0].split(/\r?\n/).includes(IPV6_FIRST_ATTRIBUTE);
+}
+
+export function markIpv6FirstSdp(sdp: string): string {
+  if (hasIpv6FirstSdp(sdp)) return sdp;
+  return sdp.replace(/(\r?\n)(?=m=)/, `$1${IPV6_FIRST_ATTRIBUTE}$1`);
+}
+
+function preferredIpv6Candidate(candidate: string): boolean {
+  const parts = deserializeIceCandidate(candidate).candidate?.trim().split(/\s+/);
+  if (!parts || parts.length < 8 || !parts[0].startsWith('candidate:') || parts[2].toLowerCase() !== 'udp'
+    || parts[6] !== 'typ' || (parts[7] !== 'host' && parts[7] !== 'srflx' && parts[7] !== 'prflx')) return false;
+  // Global and unique-local addresses can make direct IPv6 pairs.
+  return /^(?:[23][a-f0-9]{3}|f[cd][a-f0-9]{2}):[a-f0-9:]+$/i.test(parts[4]);
+}
+
+/** Gives direct IPv6 checks a bounded head start within a single ICE generation. */
+export class Ipv6FirstTrickle {
+  private readonly pending: Array<string | null> = [];
+  private timer?: ReturnType<typeof setTimeout>;
+  private prefersIpv6 = false;
+  private released = false;
+  private closed = false;
+
+  constructor(private readonly send: (candidate: string | null) => void) {}
+
+  push(candidate: string | null): void {
+    if (this.closed) return;
+    if (this.released) {
+      this.send(candidate);
+      return;
+    }
+    if (candidate !== null && preferredIpv6Candidate(candidate)) {
+      this.prefersIpv6 = true;
+      this.timer ??= setTimeout(() => this.release(), IPV6_FIRST_GRACE_MS);
+      this.send(candidate);
+      return;
+    }
+    this.pending.push(candidate);
+    if ((candidate === null && !this.prefersIpv6) || this.pending.length >= IPV6_FIRST_MAX_PENDING) this.release();
+    else this.timer ??= setTimeout(() => this.release(), IPV6_FIRST_GRACE_MS);
+  }
+
+  close(): void {
+    this.closed = true;
+    clearTimeout(this.timer);
+    this.pending.length = 0;
+  }
+
+  private release(): void {
+    clearTimeout(this.timer);
+    this.released = true;
+    for (const candidate of this.pending.splice(0)) {
+      if (this.closed) break;
+      this.send(candidate);
+    }
+  }
+}
+
+export function iceCandidateMediaIndex(init: RTCIceCandidateInit, sdp?: string): number | undefined {
+  if (init.sdpMLineIndex != null) return init.sdpMLineIndex;
+  if (!sdp) return;
+  const [session, ...sections] = sdp.split(/\r?\nm=/);
+  const mids = sections.map(section => /^a=mid:(\S+)\r?$/m.exec(section)?.[1]);
+  if (init.sdpMid != null) {
+    const index = mids.indexOf(init.sdpMid);
+    return index < 0 ? undefined : index;
+  }
+  if (sections.length === 1) return 0;
+  const bundle = /^a=group:BUNDLE[ \t]+([^\r\n]+)/m.exec(session)?.[1].trim().split(/[ \t]+/);
+  // A legacy bare candidate can identify the only negotiated ICE transport.
+  if (bundle && mids.includes(bundle[0]) && mids.every(mid => mid !== undefined && bundle.includes(mid))) {
+    return mids.indexOf(bundle[0]);
+  }
+}
+
+export function withDefaultIceMediaLine(init: RTCIceCandidateInit, sdp?: string): RTCIceCandidateInit {
+  if (!init.candidate || init.sdpMid != null || init.sdpMLineIndex != null) return init;
+  const sdpMLineIndex = iceCandidateMediaIndex(init, sdp);
+  return sdpMLineIndex === undefined ? init : { ...init, sdpMLineIndex };
+}
 
 export function markIceRestartSdp(sdp: string, value: '1' | 'probe'): string {
   return sdp.replace(/(\r?\n)(?=m=)/, `$1${ICE_RESTART_ATTRIBUTE}${value}$1`);

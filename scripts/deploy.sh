@@ -78,6 +78,11 @@ turn_external_ip="$(sed -n 's/^TURN_EXTERNAL_IP=//p' "$env_file")"
 turn_relay_ip="$(sed -n 's/^TURN_RELAY_IP=//p' "$env_file")"
 [[ "$turn_external_ip" == "$target_ip" ]] || fail 'TURN_EXTERNAL_IP must equal the confirmed target IP'
 [[ "$turn_relay_ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || fail 'TURN_RELAY_IP must be IPv4'
+for key in TURN_EXTERNAL_IPV6 TURN_RELAY_IPV6; do
+  [[ "$(grep -c "^$key=" "$env_file")" -le 1 ]] || fail "$key must appear at most once"
+done
+turn_external_ipv6="$(sed -n 's/^TURN_EXTERNAL_IPV6=//p' "$env_file")"
+turn_relay_ipv6="$(sed -n 's/^TURN_RELAY_IPV6=//p' "$env_file")"
 p2p_turn_secret="$(sed -n 's/^P2P_TURN_SECRET=//p' "$env_file")"
 turn_shared_secret="$(sed -n 's/^TURN_SHARED_SECRET=//p' "$env_file")"
 [[ ${#p2p_turn_secret} -ge 32 && "$p2p_turn_secret" == "$turn_shared_secret" ]] \
@@ -94,6 +99,12 @@ for host in meet.babagan.cloud rtc.babagan.cloud turn.babagan.cloud; do getent a
 need_file "$network_file"; need_file "$cloudflare_file"
 ssh_policy="$(resolve_firewall_attestation "$network_file")" || fail 'firewall attestation is incomplete or inconsistent'
 verify_dns_attestation "$cloudflare_file" || fail 'missing DNS-only Cloudflare attestation'
+if [[ -n "$turn_external_ipv6" || -n "$turn_relay_ipv6" ]]; then
+  need ip
+  verify_turn_ipv6_network "$turn_external_ipv6" "$turn_relay_ipv6" ||
+    fail 'IPv6 TURN requires a configured host relay address and a matching turn.babagan.cloud AAAA record'
+  verify_turn_ipv6_firewall_attestation "$network_file" || fail 'missing TURN IPv6 cloud or host firewall evidence'
+fi
 need_file "$token_file"; [[ "$(stat -c '%a' "$token_file")" == 600 ]] || fail 'smoke token file must have mode 600'
 compose config -q || fail 'invalid Docker Compose configuration'
 for spec in '80 t' '443 t' '3478 t' '5349 t' '7881 t' '443 u' '3478 u' '49160 u' '49200 u' '50000 u' '60000 u'; do

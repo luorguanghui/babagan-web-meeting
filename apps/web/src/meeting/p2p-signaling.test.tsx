@@ -578,6 +578,32 @@ describe('p2p signaling client', () => {
     expect(second.sent).toContainEqual({ type: 'ice', to: 'viewer-1', candidate: null });
   });
 
+  it('retains the only IPv6 direct and TURN candidates during an IPv4 trickle burst', async () => {
+    const client = createClient();
+    const first = await connectClient(client);
+    first.fail();
+    const viewer = 'viewer-1';
+    const generation = 'share-1';
+    client.sendOffer(viewer, 'offer-sdp', generation);
+    const ipv6 = JSON.stringify({ candidate: 'candidate:1 1 udp 2130706431 2001:db8::1 51000 typ host', sdpMid: '0' });
+    const relay = 'candidate:2 1 udp 16777215 192.0.2.20 51001 typ relay';
+    client.sendIce(viewer, ipv6, generation);
+    client.sendIce(viewer, relay, generation);
+    for (let index = 0; index < 130; index++) {
+      client.sendIce(viewer, `candidate:${index + 3} 1 udp 2130706431 192.0.2.1 ${51002 + index} typ host`, generation);
+    }
+    client.sendIce(viewer, null, generation);
+    vi.advanceTimersByTime(1_000);
+    const second = lastSocket();
+    second.open();
+    second.message({ type: 'welcome', peers: [] });
+
+    expect(second.sent).toHaveLength(97);
+    expect(second.sent).toContainEqual({ type: 'ice', to: viewer, candidate: ipv6, generation });
+    expect(second.sent).toContainEqual({ type: 'ice', to: viewer, candidate: relay, generation });
+    expect(second.sent.at(-1)).toEqual({ type: 'ice', to: viewer, candidate: null, generation });
+  });
+
   it('discards queued signaling when the client closes before welcome', async () => {
     const client = createClient();
     const connected = client.connect();

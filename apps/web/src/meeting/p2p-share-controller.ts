@@ -19,11 +19,16 @@ import { computeResolutionScale } from './screen-resolution.js';
 export { computeResolutionScale } from './screen-resolution.js';
 import {
   belongsToIceGather,
+  deserializeIceCandidate,
   iceConfigurationExpiresSoon,
   iceRestartGeneration,
   iceUsernameFragments,
+  Ipv6FirstTrickle,
   markIceRestartSdp,
+  markIpv6FirstSdp,
   normalizeP2pIceServerConfiguration,
+  serializeIceCandidate,
+  withDefaultIceMediaLine,
   type P2pIceServerConfiguration
 } from './p2p-ice.js';
 import {
@@ -153,29 +158,6 @@ export const IceServersResponseSchema = Type.Object({
   turnCredentialsExpiresAt: Type.Optional(Type.Integer())
 });
 
-/**
- * Serializes an ICE candidate for the signaling wire. The contracts schema only
- * allows `string | null`, so candidates travel as JSON-encoded `RTCIceCandidateInit`
- * (preserves `sdpMid`/`sdpMLineIndex`, which matters with two m-lines on one PC).
- * Task 6 should reuse this helper so both sides agree on the wire format.
- */
-export function serializeIceCandidate(candidate: RTCIceCandidate): string {
-  return JSON.stringify(candidate.toJSON());
-}
-
-/** Inverse of {@link serializeIceCandidate}; tolerates bare candidate strings too. */
-export function deserializeIceCandidate(raw: string): RTCIceCandidateInit {
-  try {
-    const parsed = JSON.parse(raw) as unknown;
-    if (typeof parsed === 'object' && parsed !== null && typeof (parsed as { candidate?: unknown }).candidate === 'string') {
-      return parsed as RTCIceCandidateInit;
-    }
-  } catch {
-    // Not JSON; fall through to the bare-candidate form.
-  }
-  return { candidate: raw };
-}
-
 const ICE_RESTART_MAX_QUEUED_CANDIDATES = 120;
 
 interface IceRestartAttempt {
@@ -204,6 +186,7 @@ interface NativeRtpSession {
   offerSent: boolean;
   answerSent: boolean;
   localCandidates: Array<string | null>;
+  localIceTrickle?: Ipv6FirstTrickle;
   remoteCandidates: Array<RTCIceCandidateInit | null>;
   timeout?: ReturnType<typeof setTimeout>;
   disconnectTimer?: ReturnType<typeof setTimeout>;
@@ -233,6 +216,7 @@ interface ViewerSession {
   state: ViewerSessionState;
   queuedCandidates?: Array<RTCIceCandidateInit | undefined>;
   queuedLocalCandidates: Array<string | null>;
+  localIceTrickle?: Ipv6FirstTrickle;
   pendingOffer: boolean;
   offerSent: boolean;
   pcClosed: boolean;
@@ -497,6 +481,8 @@ class P2pShareControllerImpl implements P2pShareController {
     session.iceRestartAttempted = true;
     const attempt: IceRestartAttempt = { previousGeneration: session.generation };
     session.iceRestartAttempt = attempt;
+    session.localIceTrickle?.close();
+    session.localIceTrickle = undefined;
     session.generation = iceRestartGeneration(session.generation);
     session.lastIceRetry = { reason: 'direct-probe', at: this.nowMs() };
     session.localIceEnded = false;
@@ -848,13 +834,14 @@ class P2pShareControllerImpl implements P2pShareController {
           session.offerSent = true;
           if (codec === 'h265') session.hevcLevel = readHevcLevel(sdp);
           const offer = advertiseRtpVideoEncoder(remoteControl && /^m=application /m.test(sdp) ? advertiseRemoteControl(sdp) : sdp, 'nvenc');
-          this.deps.signaling.sendOffer(identity, advertiseNativeRtpRetry(offer), generation, configuration.turnProvider);
-          for (const candidate of session.localCandidates.splice(0)) this.deps.signaling.sendIce(identity, candidate, generation);
+          const annotated = this.markIpv6FirstOffer(session, advertiseNativeRtpRetry(offer));
+          this.deps.signaling.sendOffer(identity, annotated, generation, configuration.turnProvider);
+          for (const candidate of session.localCandidates.splice(0)) this.sendLocalCandidate(session, candidate);
         },
         candidate: candidate => {
           if (!ownsSession()) return;
           const serialized = candidate === null ? null : JSON.stringify(candidate);
-          if (session.offerSent) this.deps.signaling.sendIce(identity, serialized, generation);
+          if (session.offerSent) this.sendLocalCandidate(session, serialized);
           else if (session.localCandidates.length < ICE_RESTART_MAX_QUEUED_CANDIDATES) session.localCandidates.push(serialized);
         },
         state: state => {
@@ -912,6 +899,7 @@ class P2pShareControllerImpl implements P2pShareController {
   private closeNativeSession(session: NativeRtpSession): void {
     session.state = 'closed';
     session.replacing = false;
+    session.localIceTrickle?.close();
     clearTimeout(session.timeout);
     clearTimeout(session.disconnectTimer);
     session.detachControl?.();
@@ -937,6 +925,7 @@ class P2pShareControllerImpl implements P2pShareController {
       return;
     }
     session.replacing = true;
+    session.localIceTrickle?.close();
     clearTimeout(session.timeout);
     clearTimeout(session.disconnectTimer);
     session.peer.close();
@@ -1099,6 +1088,7 @@ class P2pShareControllerImpl implements P2pShareController {
       if (typeof session.pc.restartIce === 'function' && this.deps.signaling.supportsIceRestart?.()) {
         signaledSdp = markIceRestartSdp(signaledSdp, '1');
       }
+      signaledSdp = this.markIpv6FirstOffer(session, signaledSdp);
       this.deps.signaling.sendOffer(session.identity, signaledSdp, session.generation, session.turnProvider);
       session.offerSent = true;
       this.flushLocalCandidates(session);
@@ -1111,20 +1101,41 @@ class P2pShareControllerImpl implements P2pShareController {
   }
 
   private handleLocalCandidate(session: ViewerSession, event: RTCPeerConnectionIceEvent): void {
-    if (session.state === 'closed' || session.state === 'livekit-fallback' || session.ignoreLateIceCandidates) return;
+    if (session.pcClosed || session.state === 'closed' || session.state === 'livekit-fallback' || session.ignoreLateIceCandidates) return;
     if (session.iceRestartAttempted && !belongsToIceGather(session.pc, event, session.restartLocalIceFragments)) return;
-    if (!event.candidate) session.localIceEnded = true;
     const candidate = event.candidate ? serializeIceCandidate(event.candidate) : null;
     if (!session.offerSent) {
       session.queuedLocalCandidates.push(candidate);
       return;
     }
-    this.deps.signaling.sendIce(session.identity, candidate, session.generation);
+    this.sendLocalCandidate(session, candidate);
   }
 
   private flushLocalCandidates(session: ViewerSession): void {
     const queued = session.queuedLocalCandidates.splice(0);
-    for (const candidate of queued) this.deps.signaling.sendIce(session.identity, candidate, session.generation);
+    for (const candidate of queued) this.sendLocalCandidate(session, candidate);
+  }
+
+  private markIpv6FirstOffer(session: ViewerSession | NativeRtpSession, sdp: string): string {
+    if (this.deps.iceTransportPolicy === 'relay') return sdp;
+    const preferred = markIpv6FirstSdp(sdp);
+    if (preferred !== sdp) {
+      const generation = session.generation;
+      session.localIceTrickle = new Ipv6FirstTrickle(candidate => {
+        if (session.generation === generation) this.signalLocalCandidate(session, candidate);
+      });
+    }
+    return preferred;
+  }
+
+  private sendLocalCandidate(session: ViewerSession | NativeRtpSession, candidate: string | null): void {
+    if (session.localIceTrickle) session.localIceTrickle.push(candidate);
+    else this.signalLocalCandidate(session, candidate);
+  }
+
+  private signalLocalCandidate(session: ViewerSession | NativeRtpSession, candidate: string | null): void {
+    this.deps.signaling.sendIce(session.identity, candidate, session.generation);
+    if (candidate === null && 'pc' in session) session.localIceEnded = true;
   }
 
   private handleIceConnectionState(session: ViewerSession): void {
@@ -1153,6 +1164,7 @@ class P2pShareControllerImpl implements P2pShareController {
       // instead of being killed by the fixed first-offer deadline.
       if (session.state === 'negotiating') this.armNegotiationTimer(session);
     } else if (state === 'closed') {
+      session.localIceTrickle?.close();
       this.clearTimers(session);
     }
   }
@@ -1430,7 +1442,7 @@ class P2pShareControllerImpl implements P2pShareController {
       if (init === undefined) {
         await session.pc.addIceCandidate(undefined); // end-of-candidates (candidate: null on the wire)
       } else {
-        await session.pc.addIceCandidate(init);
+        await session.pc.addIceCandidate(withDefaultIceMediaLine(init, session.pc.remoteDescription?.sdp));
       }
     } catch {
       // Stale or un-matchable candidates are common with trickle ICE; ignore per candidate.
@@ -1496,6 +1508,7 @@ class P2pShareControllerImpl implements P2pShareController {
   private closePc(session: ViewerSession): void {
     if (session.pcClosed) return;
     session.pcClosed = true;
+    session.localIceTrickle?.close();
     clearTimeout(session.iceRestartAttempt?.timer);
     session.remoteControl?.detach?.();
     try {

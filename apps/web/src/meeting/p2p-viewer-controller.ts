@@ -11,11 +11,14 @@ import type { ProjectStats } from './software-media/encoder.js';
 
 import { inspectP2pMediaHealth, type P2pMediaHealth } from './p2p-media-health.js';
 import { hasActiveMedia, readRtpVideoEncoder, supportsNativeRtpRetry } from './native-screen-sdp.js';
-import { belongsToIceGather, hasIceRestartSdp, iceRestartGeneration, iceUsernameFragments } from './p2p-ice.js';
+import {
+  belongsToIceGather, deserializeIceCandidate, hasIceRestartSdp, hasIpv6FirstSdp, iceRestartGeneration,
+  iceUsernameFragments, Ipv6FirstTrickle, markIpv6FirstSdp, serializeIceCandidate, withDefaultIceMediaLine
+} from './p2p-ice.js';
 import { viewerLinkKey, type ScreenQualitySource } from './screen-share-quality.js';
 import { iceElapsedMs, incrementIceCounter, type ScreenIceAttemptReason,
   type ScreenIcePolicyReason, type ScreenIceRetryReason } from './screen-ice-diagnostics.js';
-import { configureOpusSdp, deserializeIceCandidate, serializeIceCandidate } from './p2p-share-controller.js';
+import { configureOpusSdp } from './p2p-share-controller.js';
 import { advertiseRemoteControl, hasRemoteControl, REMOTE_CONTROL_CHANNEL, REMOTE_CONTROL_CHANNEL_OPTIONS } from './remote-control-protocol.js';
 import { CONTROL_LABEL, MEDIA_LABEL } from './software-media/protocol.js';
 
@@ -83,6 +86,7 @@ interface ViewerPcSession {
   iceRestartApplying?: boolean;
   localIceEnded?: boolean;
   restartLocalIceFragments?: Set<string>;
+  localIpv6First?: { trickle: Ipv6FirstTrickle; beforeAnswer?: Array<string | null> };
   pcClosed: boolean;
   detachRemoteControl?: () => void;
   queuedCandidates: Array<RTCIceCandidateInit | undefined>;
@@ -210,6 +214,7 @@ export class P2pViewerController {
     session.rtpVideoEncoder = readRtpVideoEncoder(sdp);
     session.supportsNativeRtpRetry = session.rtpVideoEncoder === 'nvenc' && supportsNativeRtpRetry(sdp);
     session.supportsIceRestart = hasIceRestartSdp(sdp, '1');
+    this.prepareLocalIpv6First(session, sdp);
     session.recoveringPeer = recoveringPeer;
     session.recoveryReason = recoveryReason;
     if (this.earlyIce?.from === from
@@ -241,15 +246,17 @@ export class P2pViewerController {
       if (!this.ownsSession(session)) return;
       if (answerWithSdp.sdp === undefined) throw new Error('createAnswer returned no SDP');
       const signaledSdp = session.detachRemoteControl ? advertiseRemoteControl(answerWithSdp.sdp) : answerWithSdp.sdp;
-      if (session.generation === undefined) this.signaling.sendAnswer(this.sharerIdentity, signaledSdp);
-      else this.signaling.sendAnswer(this.sharerIdentity, signaledSdp, session.generation);
+      this.publishAnswer(session, signaledSdp);
       if (session.nativeVideoRejected) { this.closePc(session); return; }
       await this.flushCandidates(session);
       if (!this.ownsSession(session)) return;
       this.armMediaTimer(session);
       this.armHealthMonitor(session);
     } catch {
-      if (this.ownsSession(session)) this.recoverPeer(session, 'description-error');
+      if (this.ownsSession(session)) {
+        this.clearLocalIpv6First(session);
+        this.recoverPeer(session, 'description-error');
+      }
     }
   }
 
@@ -257,9 +264,11 @@ export class P2pViewerController {
     if (!this.ownsSession(session) || session.iceRestartApplying) return;
     const { pc } = session;
     const previousGeneration = session.generation;
+    const previousLocalIceEnded = session.localIceEnded;
     session.generation = generation;
     session.localIceEnded = false;
     session.iceRestartApplying = true;
+    this.prepareLocalIpv6First(session, sdp);
     try {
       await pc.setRemoteDescription({ type: 'offer', sdp });
       if (!this.ownsSession(session)) return;
@@ -270,12 +279,14 @@ export class P2pViewerController {
       session.restartLocalIceFragments = iceUsernameFragments(answerSdp);
       await pc.setLocalDescription({ type: 'answer', sdp: answerSdp });
       if (!this.ownsSession(session) || this.sharerIdentity === undefined) return;
-      this.signaling.sendAnswer(this.sharerIdentity, answerSdp, generation);
+      this.publishAnswer(session, answerSdp);
       session.iceRestartApplying = false;
       await this.flushCandidates(session);
     } catch {
       if (!this.ownsSession(session)) return;
+      this.clearLocalIpv6First(session);
       session.generation = previousGeneration;
+      session.localIceEnded = previousLocalIceEnded;
       session.restartLocalIceFragments = undefined;
       session.queuedCandidates.length = 0;
       if (pc.signalingState === 'have-remote-offer') {
@@ -724,15 +735,45 @@ export class P2pViewerController {
   private handleLocalCandidate(session: ViewerPcSession, event: RTCPeerConnectionIceEvent): void {
     if (!this.ownsSession(session) || this.sharerIdentity === undefined || session.nativeVideoRejected) return;
     if (session.iceRestartRequested && !belongsToIceGather(session.pc, event, session.restartLocalIceFragments)) return;
-    if (!event.candidate) session.localIceEnded = true;
-    if (event.candidate) {
-      const candidate = serializeIceCandidate(event.candidate);
-      if (session.generation === undefined) this.signaling.sendIce(this.sharerIdentity, candidate);
-      else this.signaling.sendIce(this.sharerIdentity, candidate, session.generation);
-    } else {
-      if (session.generation === undefined) this.signaling.sendIce(this.sharerIdentity, null);
-      else this.signaling.sendIce(this.sharerIdentity, null, session.generation);
+    const candidate = event.candidate ? serializeIceCandidate(event.candidate) : null;
+    const preferred = session.localIpv6First;
+    if (preferred?.beforeAnswer) preferred.beforeAnswer.push(candidate);
+    else if (preferred) preferred.trickle.push(candidate);
+    else this.publishLocalCandidate(session, candidate);
+  }
+
+  private prepareLocalIpv6First(session: ViewerPcSession, offer: string): void {
+    this.clearLocalIpv6First(session);
+    if (session.iceTransportPolicy !== 'all' || !hasIpv6FirstSdp(offer)) return;
+    const generation = session.generation;
+    session.localIpv6First = { beforeAnswer: [], trickle: new Ipv6FirstTrickle(candidate => {
+      if (session.generation === generation) this.publishLocalCandidate(session, candidate);
+    }) };
+  }
+
+  private clearLocalIpv6First(session: ViewerPcSession): void {
+    session.localIpv6First?.trickle.close();
+    session.localIpv6First = undefined;
+  }
+
+  private publishAnswer(session: ViewerPcSession, sdp: string): void {
+    if (this.sharerIdentity === undefined) return;
+    const preferred = session.nativeVideoRejected ? undefined : session.localIpv6First;
+    const answer = preferred ? markIpv6FirstSdp(sdp) : sdp;
+    if (session.generation === undefined) this.signaling.sendAnswer(this.sharerIdentity, answer);
+    else this.signaling.sendAnswer(this.sharerIdentity, answer, session.generation);
+    if (preferred?.beforeAnswer) {
+      const queued = preferred.beforeAnswer;
+      preferred.beforeAnswer = undefined;
+      for (const candidate of queued) preferred.trickle.push(candidate);
     }
+  }
+
+  private publishLocalCandidate(session: ViewerPcSession, candidate: string | null): void {
+    if (!this.ownsSession(session) || this.sharerIdentity === undefined || session.fallbackPending || session.nativeVideoRejected) return;
+    if (candidate === null) session.localIceEnded = true;
+    if (session.generation === undefined) this.signaling.sendIce(this.sharerIdentity, candidate);
+    else this.signaling.sendIce(this.sharerIdentity, candidate, session.generation);
   }
 
   private async flushCandidates(session: ViewerPcSession): Promise<void> {
@@ -747,7 +788,7 @@ export class P2pViewerController {
       if (init === undefined) {
         await session.pc.addIceCandidate(undefined); // end-of-candidates (candidate: null on the wire)
       } else {
-        await session.pc.addIceCandidate(init);
+        await session.pc.addIceCandidate(withDefaultIceMediaLine(init, session.pc.remoteDescription?.sdp));
       }
     } catch {
       // Stale or un-matchable candidates are common with trickle ICE; ignore per candidate.
@@ -892,6 +933,7 @@ export class P2pViewerController {
     void session.project?.close();
     if (session.pcClosed) return;
     session.pcClosed = true;
+    this.clearLocalIpv6First(session);
     session.detachRemoteControl?.();
     try {
       session.pc.close();

@@ -26,6 +26,7 @@ for key in P2P_TURN_URLS P2P_TURN_SECRET P2P_TURN_TTL_SECONDS TURN_SHARED_SECRET
     || { echo "production environment must contain exactly one $key entry" >&2; exit 1; }
 done
 p2p_turn_urls="$(sed -n 's/^P2P_TURN_URLS=//p' "$env_file")"
+turn_external_ipv6="$(sed -n 's/^TURN_EXTERNAL_IPV6=//p' "$env_file")"
 p2p_turn_secret="$(sed -n 's/^P2P_TURN_SECRET=//p' "$env_file")"
 turn_shared_secret="$(sed -n 's/^TURN_SHARED_SECRET=//p' "$env_file")"
 turn_ttl="$(sed -n 's/^P2P_TURN_TTL_SECONDS=//p' "$env_file")"
@@ -81,6 +82,7 @@ SMOKE_PARTICIPANT_COOKIE="$smoke_cookie" \
 SMOKE_LIVEKIT_TOKEN="$smoke_livekit_token" \
 P2P_STUN_URLS="$p2p_stun_urls" \
 P2P_TURN_URLS="$p2p_turn_urls" \
+TURN_EXTERNAL_IPV6="$turn_external_ipv6" \
 P2P_TURN_PROVIDER="$turn_provider" \
 SMOKE_NODE_IMAGE="$api_image" \
   "$script_dir/smoke-test.sh" "$public_base" "$rtc_url"

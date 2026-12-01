@@ -81,6 +81,32 @@ describe('loadConfig', () => {
     expect(config.p2pTurnTtlSeconds).toBe(600);
   });
 
+  it('adds the configured IPv6 coturn UDP endpoint while preserving IPv4 and TLS addresses', () => {
+    const config = loadConfig(validEnv({
+      TURN_EXTERNAL_IPV6: '2001:db8::20',
+      P2P_STUN_URLS: 'stun:[2001:db8::10]:3478,stun:stun1.example.test:3478'
+    }));
+    expect(config.p2pTurnUrls).toEqual([
+      'turn:turn.example.test:3478?transport=udp',
+      'turns:turn.example.test:5349?transport=tcp',
+      'turn:[2001:db8::20]:3478?transport=udp'
+    ]);
+    expect(config.p2pStunUrls).toEqual(['stun:[2001:db8::10]:3478', 'stun:stun1.example.test:3478']);
+  });
+
+  it.each(['2001:db8::1:3478', '[2001:db8::1::2]:3478', '[fe80::1%25eth0]:3478', '[2001:db8::1]:65536'])(
+    'rejects invalid IPv6 ICE authorities %s before serving credentials', authority => {
+      expect(() => loadConfig(validEnv({ P2P_STUN_URLS: `stun:${authority}` }))).toThrow(/P2P_STUN_URLS/);
+      expect(() => loadConfig(validEnv({ P2P_TURN_URLS: `turn:${authority}?transport=udp` }))).toThrow(/P2P_TURN_URLS/);
+    }
+  );
+
+  it.each(['[2001:db8::1]', 'fe80::1', '::ffff:192.0.2.5', '2001:2::10'])(
+    'rejects a malformed or non-public IPv6 coturn endpoint %s', address => {
+      expect(() => loadConfig(validEnv({ TURN_EXTERNAL_IPV6: address }))).toThrow(/TURN_EXTERNAL_IPV6/);
+    }
+  );
+
   it('loads paired server SFU credentials', () => {
     expect(loadConfig(validEnv({ CLOUDFLARE_SFU_APP_ID: 'app', CLOUDFLARE_SFU_APP_SECRET: 'secret' }))).toMatchObject({ cloudflareSfuAppId: 'app', cloudflareSfuAppSecret: 'secret', p2pTurnProvider: 'coturn' });
   });

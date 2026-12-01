@@ -1,3 +1,4 @@
+import { isIP } from 'node:net';
 import type { P2pTurnProvider } from '@meeting/contracts';
 import { validateCloudflareSfuGateway } from './services/cloudflare-sfu-gateway.js';
 
@@ -62,7 +63,17 @@ function parseStunUrls(env: Environment): string[] {
   if (urls.length === 0 || urls.some((value) => !/^stuns?:/i.test(value))) {
     throw new Error('P2P_STUN_URLS must contain only stun: or stuns: URLs');
   }
+  if (urls.some(url => !validIceUrl(url, false))) throw new Error('P2P_STUN_URLS contains an invalid ICE server address');
   return urls;
+}
+
+function validIceUrl(url: string, allowTransport: boolean): boolean {
+  const match = /^[a-z]+:(\[[a-f0-9:.]+\]|[a-z0-9_.-]+)(?::([0-9]{1,5}))?(\?transport=(?:tcp|udp))?$/i.exec(url);
+  if (!match) return false;
+  const [, host = '', port, transport] = match;
+  return (!host.startsWith('[') || isIP(host.slice(1, -1)) === 6)
+    && (!port || (Number(port) > 0 && Number(port) <= 65535))
+    && (!transport || allowTransport);
 }
 
 function parseTurnUrls(env: Environment): string[] {
@@ -73,7 +84,17 @@ function parseTurnUrls(env: Environment): string[] {
   if (urls.length === 0 || urls.some((value) => !/^turns?:/i.test(value))) {
     throw new Error('P2P_TURN_URLS must contain only turn: or turns: URLs');
   }
-  return urls;
+  if (urls.some(url => !validIceUrl(url, true))) throw new Error('P2P_TURN_URLS contains an invalid ICE server address');
+  const externalIpv6 = env.TURN_EXTERNAL_IPV6?.trim();
+  if (!externalIpv6) return urls;
+  if (!/^[23][a-f0-9]{3}:[a-f0-9:]+$/i.test(externalIpv6) || isIP(externalIpv6) !== 6) {
+    throw new Error('TURN_EXTERNAL_IPV6 must be a bare global IPv6 address');
+  }
+  const ipv6Host = new URL(`http://[${externalIpv6}]`).hostname;
+  if (/^\[2001:2:(?:0:|:)/.test(ipv6Host)) {
+    throw new Error('TURN_EXTERNAL_IPV6 must be a bare global IPv6 address');
+  }
+  return [...new Set([...urls, `turn:[${externalIpv6}]:3478?transport=udp`])];
 }
 
 function parseTurnTtlSeconds(env: Environment): number {

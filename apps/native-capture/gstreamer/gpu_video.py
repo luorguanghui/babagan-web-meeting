@@ -226,7 +226,9 @@ def _build(gst, pipeline, source, codec, width, height, fps, bitrate_bps, adapte
         if capture_device is None or not capture_device.get_property('hardware'):
             raise ValueError('The display Direct3D11 adapter could not be initialized')
     rate, vbv = _video_rate(bitrate_bps)
-    for name, value in {'gop-size': fps * 2, 'bframes': 0, 'rc-lookahead': 0, 'zerolatency': True,
+    # A live viewer has its own encoder and can request a recovery keyframe.
+    # Clock-driven intra frames discard useful prediction and briefly blur moving detail.
+    for name, value in {'gop-size': -1, 'bframes': 0, 'rc-lookahead': 0, 'zerolatency': True,
                         'bitrate': rate, 'vbv-buffer-size': vbv}.items():
         encoder.set_property(name, value)
     for name, nick in (('preset', 'p3'), ('tune', 'ultra-low-latency'), ('rc-mode', 'cbr')):

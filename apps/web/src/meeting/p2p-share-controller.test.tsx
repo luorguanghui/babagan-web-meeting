@@ -8,6 +8,7 @@ import {
 } from '@meeting/contracts';
 
 import type { Peer } from './p2p-signaling.js';
+import { deserializeIceCandidate, serializeIceCandidate } from './p2p-ice.js';
 import * as nativeCapture from './native-capture.js';
 import { NativeRtpPeer } from './native-rtp-peer.js';
 import { ProjectAudioCapture } from './software-media/audio.js';
@@ -15,8 +16,6 @@ import {
   computeResolutionScale,
   configureOpusSdp,
   createP2pShareController,
-  deserializeIceCandidate,
-  serializeIceCandidate,
   type P2pShareOptions,
   type P2pShareSignaling,
   type ViewerSessionState
@@ -279,6 +278,7 @@ function makeCandidate(raw: string, sdpMid = '0', sdpMLineIndex = 0): RTCPeerCon
 
 function makeHarness(options: {
   onPcCreated?: (pc: FakeRTCPeerConnection) => void;
+  iceTransportPolicy?: RTCIceTransportPolicy;
   turnProvider?: 'coturn';
   turnCredentialsExpiresAt?: number;
   isRemoteControlEngaged?: (peer: RTCPeerConnection) => boolean;
@@ -299,6 +299,7 @@ function makeHarness(options: {
   const controller = createP2pShareController({
     slug: 'meeting-slug',
     signaling,
+    iceTransportPolicy: options.iceTransportPolicy,
     createPeerConnection: (servers) => {
       const pc = new FakeRTCPeerConnection({ iceServers: servers });
       options.onPcCreated?.(pc);
@@ -323,6 +324,7 @@ function makeHarness(options: {
 const nativeShareOptions: P2pShareOptions = { ...shareOptions, codec: 'auto', nativeCapture: true, encodingEngine: 'native-auto' };
 const mediaSdp = 'v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=sendonly\r\n';
 const rtpCandidate = { candidate: 'candidate:1 1 udp 123 192.0.2.1 9000 typ host', sdpMLineIndex: 0 };
+const ipv6RtpCandidate = { candidate: 'candidate:2 1 udp 456 2606:4700:1::1 9000 typ host', sdpMLineIndex: 0 };
 const connectedState = { type: 'state', connectionState: 'connected', iceConnectionState: 'completed',
   iceGatheringState: 'complete', direct: true, localCandidateType: 'host', remoteCandidateType: 'srflx' };
 
@@ -464,6 +466,51 @@ describe('p2p share controller', () => {
     } finally { releaseFull(); await controller.stop(); binding.mockRestore(); }
   });
 
+  it('gives IPv6 native RTP trickle candidates a head start after the offer', async () => {
+    const { binding, sockets } = mockNativeRtp();
+    const { controller, signaling } = makeHarness();
+    try {
+      await controller.start(makeStream(true, false), nativeShareOptions, [viewers[0]]);
+      const [socket] = sockets;
+      socket.open();
+      socket.receive({ type: 'candidate', candidate: rtpCandidate });
+      socket.receive({ type: 'candidate', candidate: ipv6RtpCandidate });
+      expect(signaling.sendIce).not.toHaveBeenCalled();
+
+      socket.receive({ type: 'offer', sdp: mediaSdp });
+      const [identity, , generation] = vi.mocked(signaling.sendOffer).mock.calls[0];
+      expect(signaling.sendIce).toHaveBeenCalledExactlyOnceWith(identity, JSON.stringify(ipv6RtpCandidate), generation);
+      socket.receive({ type: 'candidate', candidate: null });
+      expect(signaling.sendIce).toHaveBeenCalledOnce();
+
+      await vi.advanceTimersByTimeAsync(750);
+      expect(vi.mocked(signaling.sendIce).mock.calls).toEqual([
+        [identity, JSON.stringify(ipv6RtpCandidate), generation], [identity, JSON.stringify(rtpCandidate), generation],
+        [identity, null, generation]
+      ]);
+    } finally { await controller.stop(); binding.mockRestore(); }
+  });
+
+  it('drops held native trickle candidates when replacing the old codec offer', async () => {
+    const { binding, sockets } = mockNativeRtp();
+    const { controller, signaling } = makeHarness();
+    const identity = viewers[0].identity;
+    try {
+      await controller.start(makeStream(true, false), nativeShareOptions, [viewers[0]]);
+      const [socket] = sockets;
+      socket.open();
+      socket.receive({ type: 'offer', sdp: mediaSdp });
+      const [, , generation] = vi.mocked(signaling.sendOffer).mock.calls[0];
+      socket.receive({ type: 'candidate', candidate: rtpCandidate });
+      expect(signaling.sendIce).not.toHaveBeenCalled();
+      await controller.handleAnswer(identity, mediaSdp.replace('video 9', 'video 0'), generation);
+      await vi.advanceTimersByTimeAsync(750);
+
+      expect(sockets).toHaveLength(2);
+      expect(signaling.sendIce).not.toHaveBeenCalled();
+    } finally { await controller.stop(); binding.mockRestore(); }
+  });
+
   it.each(['native-auto', 'native-hevc-first'] as const)('tries the next native codec only when the browser rejects SDP video in %s mode', async engine => {
     const expected = engine === 'native-auto' ? ['av1', 'h265', 'h264'] : ['h265', 'av1', 'h264'];
     const { binding, sockets } = mockNativeRtp();
@@ -479,6 +526,7 @@ describe('p2p share controller', () => {
         socket.receive({ type: 'candidate', candidate: rtpCandidate });
         socket.receive({ type: 'offer', sdp: mediaSdp });
         const [, , generation] = vi.mocked(signaling.sendOffer).mock.calls[index];
+        await vi.advanceTimersByTimeAsync(750);
         expect(signaling.sendIce).toHaveBeenLastCalledWith(identity, JSON.stringify(rtpCandidate), generation);
         await controller.handleIce(identity, JSON.stringify(rtpCandidate), generation);
         await controller.handleAnswer(identity, mediaSdp, 'stale-generation');
@@ -518,6 +566,28 @@ describe('p2p share controller', () => {
         { type: 'answer', sdp: mediaSdp },
         { type: 'candidate', candidate: rtpCandidate },
         { type: 'candidate', candidate: null }
+      ]);
+    } finally { await controller.stop(); binding.mockRestore(); }
+  });
+
+  it('delivers an IPv6 trickle candidate identified only by the answer MID to native ICE', async () => {
+    const { binding, sockets } = mockNativeRtp();
+    const { controller, signaling } = makeHarness();
+    const identity = viewers[0].identity;
+    try {
+      await controller.start(makeStream(true, false), nativeShareOptions, [viewers[0]]);
+      const socket = sockets[0];
+      socket.open();
+      const offer = mediaSdp + 'a=mid:video0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=mid:data1\r\n';
+      socket.receive({ type: 'offer', sdp: offer });
+      const generation = vi.mocked(signaling.sendOffer).mock.calls[0][2];
+      const answer = offer.replace('sendonly', 'recvonly');
+      const ipv6 = { candidate: 'candidate:1 1 udp 2130706431 2001:db8::1 49160 typ host', sdpMid: 'data1' };
+      await controller.handleIce(identity, JSON.stringify(ipv6), generation);
+      await controller.handleAnswer(identity, answer, generation);
+      expect(socket.commands.slice(1)).toEqual([
+        { type: 'answer', sdp: answer },
+        { type: 'candidate', candidate: { ...ipv6, sdpMLineIndex: 1 } }
       ]);
     } finally { await controller.stop(); binding.mockRestore(); }
   });
@@ -1158,7 +1228,8 @@ describe('p2p share controller', () => {
     else expect(local).toBe(sdp);
     expect(local).not.toContain('x-google-min-bitrate');
     const advertised = local.replace('v=0\r\n', 'v=0\r\na=x-babagan-rtp-video-encoder:browser\r\n');
-    expect(signaling.sendOffer).toHaveBeenCalledWith(viewers[0].identity, advertised, expect.any(String), 'coturn');
+    expect(signaling.sendOffer).toHaveBeenCalledWith(viewers[0].identity,
+      advertised.replace('m=video', 'a=x-babagan-ipv6-first:1\r\nm=video'), expect.any(String), 'coturn');
     await controller.handleAnswer(viewers[0].identity, sdp);
     const remote = FakeRTCPeerConnection.instances[0].remoteDescriptions[0].sdp!;
     expect(remote).toBe(local);
@@ -1259,6 +1330,46 @@ describe('p2p share controller', () => {
 
     pc.onicecandidate?.({ candidate: null } as unknown as RTCPeerConnectionIceEvent);
     expect(signaling.sendIce).toHaveBeenLastCalledWith('viewer-1', null, expect.any(String));
+  });
+
+  it('sends browser IPv6 candidates first and holds the end marker behind IPv4', async () => {
+    const { controller, signaling } = makeHarness({ onPcCreated: pc => {
+      pc.createOffer.mockResolvedValue({ type: 'offer', sdp: mediaSdp });
+    } });
+    try {
+      await controller.start(makeStream(true, false), shareOptions, [viewers[0]]);
+      const pc = FakeRTCPeerConnection.instances[0];
+      const [identity, offer, generation] = vi.mocked(signaling.sendOffer).mock.calls[0];
+      expect(offer).toContain('a=x-babagan-ipv6-first:1');
+      const ipv4 = makeCandidate(rtpCandidate.candidate);
+      const ipv6 = makeCandidate(ipv6RtpCandidate.candidate);
+      pc.onicecandidate?.(ipv4);
+      expect(signaling.sendIce).not.toHaveBeenCalled();
+      pc.onicecandidate?.(ipv6);
+      expect(signaling.sendIce).toHaveBeenCalledExactlyOnceWith(identity, JSON.stringify(ipv6.candidate!.toJSON()), generation);
+      pc.onicecandidate?.({ candidate: null } as RTCPeerConnectionIceEvent);
+      expect(signaling.sendIce).toHaveBeenCalledOnce();
+
+      await vi.advanceTimersByTimeAsync(750);
+      expect(vi.mocked(signaling.sendIce).mock.calls).toEqual([
+        [identity, JSON.stringify(ipv6.candidate!.toJSON()), generation],
+        [identity, JSON.stringify(ipv4.candidate!.toJSON()), generation], [identity, null, generation]
+      ]);
+    } finally { await controller.stop(); }
+  });
+
+  it('signals browser ICE immediately on a relay-only connection', async () => {
+    const { controller, signaling } = makeHarness({ iceTransportPolicy: 'relay', onPcCreated: pc => {
+      pc.createOffer.mockResolvedValue({ type: 'offer', sdp: mediaSdp });
+    } });
+    try {
+      await controller.start(makeStream(true, false), shareOptions, [viewers[0]]);
+      const [identity, offer, generation] = vi.mocked(signaling.sendOffer).mock.calls[0];
+      expect(offer).not.toContain('a=x-babagan-ipv6-first:1');
+      const relay = makeCandidate('candidate:relay 1 udp 1 192.0.2.42 9000 typ relay');
+      FakeRTCPeerConnection.instances[0].onicecandidate?.(relay);
+      expect(signaling.sendIce).toHaveBeenCalledExactlyOnceWith(identity, JSON.stringify(relay.candidate!.toJSON()), generation);
+    } finally { await controller.stop(); }
   });
 
   it('queues remote candidates until the answer is applied, then flushes them in order', async () => {
@@ -2196,6 +2307,7 @@ describe('p2p share controller', () => {
     await vi.waitFor(() => expect(signaling.sendOffer).toHaveBeenCalledTimes(2));
     const [, offer, generation] = vi.mocked(signaling.sendOffer).mock.calls[1];
     expect(offer).toContain('a=x-babagan-ice-restart:probe');
+    expect(offer).not.toContain('a=x-babagan-ipv6-first:1');
     expect(restartIce).toHaveBeenCalledOnce();
     expect(generation).toBe(firstGeneration + '-restart');
     expect(FakeRTCPeerConnection.instances).toEqual([pc]);

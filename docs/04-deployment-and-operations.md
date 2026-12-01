@@ -371,6 +371,25 @@ Host firewall: TCP 80,443,3478,5349,7881; UDP 443,3478,49160-49200,50000-60000; 
 
 证据应对应实际规则，两行的 SSH 策略必须一致。
 
+#### coturn 双栈
+
+服务器已有公网 IPv6 时，可为 `turn.babagan.cloud` 增加 DNS-only AAAA 记录。将公网地址填入 `TURN_EXTERNAL_IPV6`，宿主机用于中继的地址填入 `TURN_RELAY_IPV6`，两项都使用不带方括号或接口后缀的 IPv6 地址。公网地址直接配置在宿主机时，两项使用同一地址。有独立地址映射时，IPv6 端口必须逐一对应。保留现有 IPv4 配置。
+
+在云安全组和宿主机防火墙开放 IPv6 TCP 80、443、3478、5349 和 IPv6 UDP 3478、49160–49200。TCP 80、443 供 Caddy 验证和续期 TURN 域名证书。核实实际规则后，在 `network.txt` 追加以下两行。
+
+~~~text
+Alibaba TURN IPv6 inbound: TCP 80,443,3478,5349; UDP 3478,49160-49200
+Host TURN IPv6 firewall: TCP 80,443,3478,5349; UDP 3478,49160-49200; default deny inbound
+~~~
+
+完整部署会核对宿主机中继地址、AAAA 和防火墙证据，并启动新的 coturn 容器。常规 `update.sh` 保留正在运行的 coturn，变更监听或中继地址需要安排完整基础设施部署。启用后通过独立的 IPv6 网络验证 TURN 域名的 TLS 证书，并在两端的 WebRTC 统计中检查选中的候选地址族。部署冒烟确认已认证的 ICE 接口同时发放 IPv6 STUN 和 UDP TURN 地址。
+
+#### 独立双栈 STUN 节点
+
+生产会议主机与 STUN 节点分开部署时，在独立 VPS 启用 coturn 的 `stun-only` 模式，用该 VPS 的 IPv4 和 IPv6 创建同一 STUN 主机名的 DNS-only A 和 AAAA 记录。将该地址追加到 `P2P_STUN_URLS`，例如 `stun:stun-dual.example.com:3478`。现有 coturn 继续提供经认证的 TURN 兜底。Windows 原生 ICE 的单 STUN 配置可通过这个主机名获得两种地址族。
+
+用 IPv4 和 IPv6 网络分别验证 VPS 的 STUN Binding 响应；入会后确认已认证 ICE 响应包含新增地址，再从不同网络验证共享实际选中的地址族与候选类型。独立 VPS 的地址填在 STUN/TURN URL 中。同机 coturn 的 `TURN_EXTERNAL_IPV6` 和 `TURN_RELAY_IPV6` 指本部署主机的地址。
+
 deploy.sh 仍要求非空的 mode-600 smoke-token-file，主要兼容 rollback；正常 deployment smoke 会现场创建临时会议并签发新 Token，验证服务器coturn。配置了Cloudflare SFU时还会直连验证其App Secret及项目SFU能力接口。准备一个24小时Token：
 
 ~~~bash

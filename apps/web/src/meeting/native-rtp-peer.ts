@@ -1,4 +1,5 @@
 import { NATIVE_RTP_PROTOCOL, type NativeCaptureRawFrameRate, type NativeVideoCodec } from '@meeting/contracts';
+import { iceCandidateMediaIndex } from './p2p-ice.js';
 import type { RemoteControlTransport } from './remote-control-host.js';
 
 const maxAudioBufferedBytes = 4096;
@@ -70,6 +71,7 @@ export class NativeRtpPeer {
   private controlOpen = false;
   private closed = false;
   private started = false;
+  private remoteSdp?: string;
   private readonly controlListeners = new Set<{ message(data: unknown): void; refresh(): void }>();
 
   constructor(private readonly source: NativeRtpSource, private readonly settings: NativeRtpSettings,
@@ -96,12 +98,20 @@ export class NativeRtpPeer {
     }
   };
 
-  answer(sdp: string): boolean { return this.send({ type: 'answer', sdp }); }
+  answer(sdp: string): boolean {
+    if (!this.send({ type: 'answer', sdp })) return false;
+    this.remoteSdp = sdp;
+    return true;
+  }
+
   candidate(candidate: RTCIceCandidateInit | null): boolean {
     // The browser sends the final null after any per-media empty candidate
-    // markers. Full candidates need a media-line index for webrtcbin.
-    if (candidate && (!candidate.candidate || candidate.sdpMLineIndex == null)) return true;
-    return this.send({ type: 'candidate', candidate });
+    // markers. Browser candidates can identify a media line by MID alone.
+    if (candidate === null) return this.send({ type: 'candidate', candidate: null });
+    if (!candidate.candidate) return true;
+    const sdpMLineIndex = iceCandidateMediaIndex(candidate, this.remoteSdp);
+    if (sdpMLineIndex === undefined) return true;
+    return this.send({ type: 'candidate', candidate: { ...candidate, sdpMLineIndex } });
   }
   bitrate(maxBitrate: number): void {
     if (this.settings.maxBitrate === maxBitrate) return;

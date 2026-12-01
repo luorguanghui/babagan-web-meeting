@@ -114,6 +114,57 @@ class GpuVideoSettingsTest(unittest.TestCase):
 
 
 @unittest.skipUnless(os.name == 'nt', 'Direct3D11 needs Windows')
+class GpuVideoRecoveryTest(unittest.TestCase):
+    def test_keeps_inter_frames_until_a_keyframe_is_requested(self):
+        from sender import load_gstreamer
+        try:
+            _glib, gst, *_ = load_gstreamer()
+        except ImportError:
+            self.skipTest('Run with the packaged GStreamer Python runtime')
+        codecs = gpu_video.probe(gst)
+        if not codecs or not gst.ElementFactory.find('d3d11testsrc'):
+            self.skipTest('The Direct3D11 NVENC test requirements are unavailable')
+
+        for codec in codecs:
+            with self.subTest(codec=codec):
+                source = gst.ElementFactory.make('d3d11testsrc')
+                gst.util_set_object_arg(source, 'pattern', 'ball')
+                source.set_property('is-live', True)
+                source.set_property('num-buffers', 120)
+                pipeline = gst.Pipeline.new()
+                capture = gpu_video._build(gst, pipeline, source, codec, 320, 180, 30, 2_500_000, None)
+                sink = gst.ElementFactory.make('fakesink')
+                sink.set_property('sync', True)
+                pipeline.add(sink)
+                for src, dst in zip(capture.elements, (*capture.elements[1:], sink)):
+                    self.assertTrue(src.link(dst))
+                got_initial_key = Event()
+
+                def observe(_pad, info):
+                    frame = info.get_buffer()
+                    if frame is not None and not frame.has_flags(gst.BufferFlags.DELTA_UNIT):
+                        got_initial_key.set()
+                    return gst.PadProbeReturn.OK
+
+                capture.encoder_pad.add_probe(gst.PadProbeType.BUFFER, observe)
+                try:
+                    self.assertNotEqual(pipeline.set_state(gst.State.PLAYING), gst.StateChangeReturn.FAILURE)
+                    self.assertTrue(got_initial_key.wait(5), 'The encoder never emitted its initial keyframe')
+                    self.assertTrue(capture.request_keyframe())
+                    message = pipeline.get_bus().timed_pop_filtered(8 * gst.SECOND,
+                                                                   gst.MessageType.EOS | gst.MessageType.ERROR)
+                    self.assertIsNotNone(message, 'The synthetic input did not finish')
+                    self.assertEqual(message.type, gst.MessageType.EOS)
+                    stats = capture.stats()
+                    self.assertGreater(stats['encodedFrames'], 90)
+                    self.assertEqual(stats['encoderKeyEvents'], 1)
+                    self.assertEqual(stats['keyframes'], 2)
+                finally:
+                    capture.stop()
+                    pipeline.set_state(gst.State.NULL)
+
+
+@unittest.skipUnless(os.name == 'nt', 'Direct3D11 needs Windows')
 class SecureDesktopHandoffTest(unittest.TestCase):
     def test_decodes_a_single_secure_frame_without_running_the_signaling_loop(self):
         try:

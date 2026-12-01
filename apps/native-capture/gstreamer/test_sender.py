@@ -66,6 +66,7 @@ class SenderProtocolTest(unittest.TestCase):
             'candidate:4 1 UDP 2015363583 fdfe:dcba:9876::1 60662 typ host',
             'candidate:7 1 UDP 2015363839 fe80::1333:1c49:c4f0:a734 60663 typ host',
             'candidate:10 1 UDP 2015364095 169.254.201.213 60664 typ host',
+            'candidate:12 1 UDP 2015364095 ::ffff:192.168.1.2 60664 typ host',
         ]
         for line in dropped:
             self.assertFalse(sender.should_publish_local_candidate(line), line)
@@ -80,12 +81,73 @@ class SenderProtocolTest(unittest.TestCase):
         for line in kept:
             self.assertTrue(sender.should_publish_local_candidate(line), line)
 
+    def test_publishes_private_ipv6_only_from_a_selected_physical_interface(self):
+        candidate = 'candidate:13 1 UDP 2015364351 fd00:12:0:0::4 60666 typ host'
+        self.assertTrue(sender.should_publish_local_candidate(candidate, {'fd00:12::4'}))
+        self.assertFalse(sender.should_publish_local_candidate(candidate, {'fd00:12::5'}))
+
+    def test_windows_keeps_ipv6_lan_and_prefers_temporary_addresses_per_prefix(self):
+        candidates = [
+            ('192.168.1.2', 4, 0, 24),  # Preferred address
+            ('2606:4700:41:a::1', 4, 4, 64),  # Link-derived identifier
+            ('2606:4700:41:a:54d2:3eab:9:10', 4, 5, 128),  # Temporary address
+            ('2606:4700:41:b::2', 4, 4, 64),
+            ('2606:4700:41:c::2', 1, 5, 64),  # DAD still tentative
+            ('fd00:89::4', 4, 1, 64),
+            ('fe80::4', 4, 0, 64),
+            ('2001:2::4', 4, 0, 64),
+        ]
+        self.assertEqual([str(ip) for ip in sender._select_windows_unicast(candidates)], [
+            '192.168.1.2', '2606:4700:41:a:54d2:3eab:9:10', '2606:4700:41:b::2', 'fd00:89::4',
+        ])
+
+    def test_healthy_aaaa_never_invokes_an_ipv4_dns_fallback(self):
+        udp_query, doh_query = Mock(), Mock()
+        result = sender.resolve_ice_hostname(
+            'ice.example.com', local_families={6},
+            getaddrinfo_fn=lambda *args: [(sender.socket.AF_INET6, 2, 17, '', ('2606:4700:41::1', 0, 0, 0))],
+            udp_query_fn=udp_query, doh_query_fn=doh_query,
+        )
+        self.assertEqual(result, sender.IceHostResolution((), frozenset({6})))
+        udp_query.assert_not_called()
+        doh_query.assert_not_called()
+
+    def test_prefers_dual_stack_stun_or_a_compatible_literal_for_ipv6_only(self):
+        servers = [{'urls': [
+            'stun:1.2.3.4:3478', 'stun:[2606:4700:41::1]:3478', 'stun:both.example.com:3478',
+        ]}]
+        def resolve(_host):
+            return sender.IceHostResolution((), frozenset({4, 6}))
+        uris = list(sender.ice_uris(servers, resolve_host=resolve))
+        self.assertEqual(sender.preferred_stun_uri(uris, {4, 6}), 'stun://both.example.com:3478')
+        self.assertEqual(sender.preferred_stun_uri(uris[:2], {6}), 'stun://[2606:4700:41::1]:3478')
+        self.assertEqual(sender.preferred_stun_uri(uris[:2], {4, 6}, {6}), 'stun://[2606:4700:41::1]:3478')
+        self.assertIsNone(sender.preferred_stun_uri(uris[:1], {6}))
+
+    def test_mixed_fake_and_real_dns_keeps_real_ipv6_available_to_turn(self):
+        ipv6 = '2606:4700:41::1'
+        ipv4 = '47.110.43.33'
+        result = sender.resolve_ice_hostname(
+            'ice.example.com', local_families={4, 6},
+            getaddrinfo_fn=lambda *args: [
+                (sender.socket.AF_INET, 2, 17, '', ('198.18.0.1', 0)),
+                (sender.socket.AF_INET6, 2, 17, '', (ipv6, 0, 0, 0)),
+            ],
+            udp_query_fn=lambda *args, **kwargs: [ipv4], doh_query_fn=Mock(),
+        )
+        uris = list(sender.ice_uris([{'urls': ['turn:ice.example.com:3478?transport=udp'],
+                                    'username': 'u', 'credential': 'p'}], resolve_host=lambda _: result))
+        self.assertEqual({uri for _, uri, _ in uris}, {
+            'turn://u:p@47.110.43.33:3478?transport=udp',
+            'turn://u:p@[2606:4700:41::1]:3478?transport=udp',
+        })
+
     def test_ice_uris_rewrites_stun_and_turn_but_preserves_turns_hostname(self):
         calls = []
 
         def resolver(host):
             calls.append(host)
-            return '47.110.43.33' if host == 'turn.babagan.cloud' else None
+            return sender.IceHostResolution(('47.110.43.33',), frozenset({4}))
 
         servers = [
             {'urls': ['stun:turn.babagan.cloud:3478']},
@@ -99,7 +161,7 @@ class SenderProtocolTest(unittest.TestCase):
                 'credential': 'p/2',
             },
         ]
-        result = list(sender.ice_uris(servers, resolve_host=resolver))
+        result = [(scheme, uri) for scheme, uri, _ in sender.ice_uris(servers, resolve_host=resolver)]
         self.assertEqual(calls, ['turn.babagan.cloud'])
         self.assertEqual(result, [
             ('stun', 'stun://47.110.43.33:3478'),
@@ -111,13 +173,13 @@ class SenderProtocolTest(unittest.TestCase):
     def test_resolve_ice_hostname_bypasses_fake_ip_and_falls_back_to_doh(self):
         # Real OS DNS result: no bypass needed.
         udp_called = []
-        self.assertIsNone(sender.resolve_ice_hostname(
+        self.assertEqual(sender.resolve_ice_hostname(
             'turn.babagan.cloud',
             uplink_ipv4s=('10.110.107.153',),
             getaddrinfo_fn=lambda host, port: [(2, 2, 17, '', ('47.110.43.33', 0))],
             udp_query_fn=lambda *a, **kw: udp_called.append(a) or [],
             doh_query_fn=lambda host: '1.2.3.4',
-        ))
+        ), sender.IceHostResolution((), frozenset({4})))
         self.assertEqual(udp_called, [])
 
         # Fake-IP OS DNS result: uses direct physical UDP DNS first.
@@ -128,7 +190,7 @@ class SenderProtocolTest(unittest.TestCase):
             udp_query_fn=lambda host, servers, bind_ip=None: ['198.18.1.204', '47.110.43.33'],
             doh_query_fn=lambda host: None,
         )
-        self.assertEqual(resolved, '47.110.43.33')
+        self.assertEqual(resolved, sender.IceHostResolution(('47.110.43.33',), frozenset({4})))
 
         # UDP blocked: falls back to DoH.
         resolved_doh = sender.resolve_ice_hostname(
@@ -138,7 +200,7 @@ class SenderProtocolTest(unittest.TestCase):
             udp_query_fn=lambda host, servers, bind_ip=None: [],
             doh_query_fn=lambda host: '47.110.43.33',
         )
-        self.assertEqual(resolved_doh, '47.110.43.33')
+        self.assertEqual(resolved_doh, sender.IceHostResolution(('47.110.43.33',), frozenset({4})))
 
     def test_dns_a_query_and_response_parser(self):
         txid, query = sender._build_dns_a_query('turn.babagan.cloud')
@@ -235,6 +297,43 @@ class SenderCongestionTest(unittest.TestCase):
         transport['connection-state'] = 'connected'
         self.sender.transport_changed()
         self.sender.congestion.set_property.assert_not_called()
+
+
+class SenderVideoRecoveryTest(unittest.TestCase):
+    def remote_answer(self, feedback):
+        sdp = Mock()
+        active = sender.Sender((Mock(), None, None, sdp, Mock()), Mock())
+        active.gpu_video = Mock()
+        active.peer = Mock()
+        message = Mock()
+        sdp.SDPMessage.new_from_text.return_value = (sdp.SDPResult.OK, message)
+        media = message.get_media.return_value
+        media.get_media.return_value = 'video'
+        media.get_port.return_value = 9
+        media.attributes_len.return_value = len(feedback)
+        media.get_attribute_val_n.side_effect = lambda _, index: feedback[index]
+        active.promise = lambda callback: callback
+        active.description_succeeded = Mock(return_value=True)
+        active.recalculate_latency = Mock()
+        active.set_answer('v=0\r\n')
+        _, _, finish_answer = active.peer.emit.call_args.args
+        finish_answer(Mock())
+        return active
+
+    def test_no_periodic_keyframes_when_the_video_payload_negotiates_recovery_feedback(self):
+        for feedback in (['96 nack pli'], ['96 ccm fir'], ['* nack pli']):
+            with self.subTest(feedback=feedback):
+                self.remote_answer(feedback).glib.timeout_add_seconds.assert_not_called()
+
+    def test_preserves_periodic_recovery_when_the_answer_has_no_keyframe_feedback(self):
+        active = self.remote_answer(['96 transport-cc', '97 nack pli'])
+        active.glib.timeout_add_seconds.assert_called_once()
+        _, refresh = active.glib.timeout_add_seconds.call_args.args
+        self.assertTrue(refresh())
+        active.gpu_video.request_keyframe.assert_not_called()
+        active.last_state = ('connected', 'completed')
+        self.assertTrue(refresh())
+        active.gpu_video.request_keyframe.assert_called_once()
 
 
 if __name__ == '__main__':

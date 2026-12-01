@@ -1,6 +1,7 @@
 import { P2P_CLOSE_PARTICIPANT_SESSION, P2P_TURN_PROVIDERS, CloudflareSfuPublicationSchema, type CloudflareSfuPublication, type P2pTurnProvider } from '@meeting/contracts';
 import { Value } from '@sinclair/typebox/value';
 import type { P2pClientMessage } from '@meeting/contracts';
+import { deserializeIceCandidate } from './p2p-ice.js';
 
 /** Interval at which the client pings the server to keep the connection alive. */
 export const P2P_HEARTBEAT_INTERVAL_MS = 25_000;
@@ -25,6 +26,17 @@ export const P2P_MAX_CONSECUTIVE_RECONNECTS = 5;
 const P2P_OUTBOUND_QUEUE_MAX_MESSAGES = 96;
 
 type QueuedP2pMessage = Extract<P2pClientMessage, { to: string } | { type: 'screen-transport' }>;
+
+function iceRouteKey(message: QueuedP2pMessage): string | undefined {
+  if (message.type !== 'ice' || message.candidate === null) return;
+  const init = deserializeIceCandidate(message.candidate);
+  const parts = init.candidate?.trim().split(/\s+/);
+  if (!parts?.[0].startsWith('candidate:') || parts.length < 8 || parts[6] !== 'typ') return;
+  const [, component, transport, , address, , , type] = parts;
+  const family = address.includes(':') ? 'ipv6' : /^(?:\d+\.){3}\d+$/.test(address) ? 'ipv4' : 'name';
+  return JSON.stringify([message.to, message.generation, init.sdpMid ?? init.sdpMLineIndex,
+    component, transport.toLowerCase(), family, type]);
+}
 
 export interface Peer {
   identity: string;
@@ -413,13 +425,30 @@ export class P2pSignalingClient {
       }
     }
     if (this.outboundQueue.length >= P2P_OUTBOUND_QUEUE_MAX_MESSAGES) {
-      const removableIce = this.outboundQueue.findIndex((queued) =>
-        queued.type === 'ice' && queued.candidate !== null
-      );
+      const removableIce = this.removableIceIndex(message);
       if (removableIce >= 0) this.outboundQueue.splice(removableIce, 1);
       else this.outboundQueue.shift();
     }
     this.outboundQueue.push(message);
+  }
+
+  private removableIceIndex(incoming: QueuedP2pMessage): number {
+    const routes = new Set<string>();
+    const incomingRoute = iceRouteKey(incoming);
+    if (incomingRoute !== undefined) routes.add(incomingRoute);
+    let oldestIce = -1;
+    let oldestRedundantIce = -1;
+    // Keep a candidate for each address family, protocol and type if space
+    // allows. Preserve the original signaling order for the retained messages.
+    for (let index = this.outboundQueue.length - 1; index >= 0; index--) {
+      const queued = this.outboundQueue[index];
+      if (queued.type !== 'ice' || queued.candidate === null) continue;
+      oldestIce = index;
+      const route = iceRouteKey(queued);
+      if (route === undefined || routes.has(route)) oldestRedundantIce = index;
+      else routes.add(route);
+    }
+    return oldestRedundantIce >= 0 ? oldestRedundantIce : oldestIce;
   }
 
   private sendEphemeral(message: P2pClientMessage): void {

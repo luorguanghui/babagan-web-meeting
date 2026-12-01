@@ -58,18 +58,21 @@ if [[ "$core_only" == 0 ]]; then
     "$ice_request_url") \
     || fail 'authenticated ICE configuration request failed'
   ice_response="$(normalize_http_response "$ice_response")"
-  active_turn_provider=$turn_provider
-  [[ "$requested_turn_provider" == auto ]] || active_turn_provider=$requested_turn_provider
-    grep -Eq '"turnProvider"[[:space:]]*:[[:space:]]*"coturn"' <<<"$ice_response" \
-      || fail 'authenticated ICE response does not report coturn as the active TURN provider'
-    expected_stun=${P2P_STUN_URLS%%,*}
-    expected_turn=${P2P_TURN_URLS%%,*}
-    grep -Fq "\"$expected_stun\"" <<<"$ice_response" \
-      || fail 'authenticated ICE response does not contain the configured STUN URL'
-    grep -Fq "\"$expected_turn\"" <<<"$ice_response" \
-      || fail 'authenticated ICE response does not contain the configured TURN URL'
-    grep -Eq '"username":"[0-9]+:[^"]+"' <<<"$ice_response" \
-      || fail 'authenticated ICE response does not contain an expiring TURN username'
+  grep -Eq '"turnProvider"[[:space:]]*:[[:space:]]*"coturn"' <<<"$ice_response" \
+    || fail 'authenticated ICE response does not report coturn as the active TURN provider'
+  configured_urls="$P2P_STUN_URLS,$P2P_TURN_URLS"
+  if [[ -n ${TURN_EXTERNAL_IPV6:-} ]]; then
+    configured_urls+=",stun:[$TURN_EXTERNAL_IPV6]:3478,turn:[$TURN_EXTERNAL_IPV6]:3478?transport=udp"
+  fi
+  IFS=, read -r -a expected_urls <<<"$configured_urls"
+  for url in "${expected_urls[@]}"; do
+    url="${url#"${url%%[![:space:]]*}"}"
+    url="${url%"${url##*[![:space:]]}"}"
+    [[ -z "$url" ]] || grep -Fq -- "\"$url\"" <<<"$ice_response" \
+      || fail 'authenticated ICE response is missing a configured ICE server URL'
+  done
+  grep -Eq '"username":"[0-9]+:[^"]+"' <<<"$ice_response" \
+    || fail 'authenticated ICE response does not contain an expiring TURN username'
   grep -Eq '"credential":"[A-Za-z0-9+/]+=*"' <<<"$ice_response" \
     || fail 'authenticated ICE response does not contain a TURN credential'
   grep -Eiq '^cache-control:[[:space:]]*no-store[[:space:]]*$' <<<"$ice_response" \

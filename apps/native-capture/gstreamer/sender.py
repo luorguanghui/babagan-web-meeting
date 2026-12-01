@@ -12,6 +12,7 @@ import struct
 import sys
 import threading
 import time
+from typing import NamedTuple
 from urllib.parse import quote, urlsplit
 from urllib.request import Request, urlopen
 
@@ -31,6 +32,7 @@ VIDEO_LIMIT_BYTES = 4 * 1024 * 1024
 MAX_BITRATE = 40_000_000
 INITIAL_PROBE_BITRATE = 2_500_000
 RELAY_START_BITRATE = 2_000_000
+VIDEO_PAYLOAD = 96
 DIRECT_CANDIDATES = frozenset(('host', 'srflx', 'prflx'))
 CONTROL_LABEL = 'babagan-remote-control-v1'
 TWCC_URI = 'http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01'
@@ -165,7 +167,7 @@ def is_fake_ip(text):
     return addr in _FAKE_IPV6_NET
 
 
-def is_usable_local_ip(text):
+def is_usable_local_ip(text, *, allow_ula=False):
     addr = _parse_ip(text)
     if addr is None:
         return False
@@ -173,10 +175,11 @@ def is_usable_local_ip(text):
         return False
     if isinstance(addr, ipaddress.IPv4Address):
         return addr not in _FAKE_IPV4_NET
-    return addr not in _FAKE_IPV6_NET and addr not in _ULA_IPV6_NET
+    return (addr.ipv4_mapped is None and addr.scope_id is None and addr not in _FAKE_IPV6_NET
+            and (allow_ula or addr not in _ULA_IPV6_NET))
 
 
-def should_publish_local_candidate(candidate_text):
+def should_publish_local_candidate(candidate_text, trusted_local_ips=()):
     if not isinstance(candidate_text, str) or not candidate_text.startswith('candidate:'):
         return True
     parts = candidate_text.split()
@@ -185,13 +188,32 @@ def should_publish_local_candidate(candidate_text):
     if parts[7] != 'host':
         return True
     addr = _parse_ip(parts[4])
-    return addr is None or is_usable_local_ip(parts[4])
+    return addr is None or is_usable_local_ip(parts[4], allow_ula=str(addr) in trusted_local_ips)
+
+
+def _select_windows_unicast(addresses):
+    preferred = []
+    for text, dad_state, suffix_origin, prefix_length in addresses:
+        # IpDadStatePreferred: tentative, duplicate and deprecated addresses
+        # can be listed even though they should not start an ICE connection.
+        if dad_state == 4 and is_usable_local_ip(text, allow_ula=True):
+            preferred.append((_parse_ip(text), suffix_origin, prefix_length))
+    temporary = [ip for ip, origin, _ in preferred if ip.version == 6 and origin == 5]
+    for ip, origin, length in preferred:
+        # RFC 8445 excludes same-prefix stable addresses when a temporary
+        # IPv6 address is available on this interface. Windows reports the
+        # temporary address as /128, so use the stable address's prefix.
+        if ip.version == 6 and origin != 5 and 0 < length < 128:
+            prefix = ipaddress.IPv6Network((ip, length), strict=False)
+            if any(item in prefix for item in temporary):
+                continue
+        yield ip
 
 
 def _discover_windows_physical_ips():
-    """Return (uplink_ipv4s, nice_local_ips) from active non-virtual Windows adapters."""
+    """Return IPv4 uplinks, host addresses, and families with an off-link route."""
     if os.name != 'nt':
-        return [], []
+        return [], [], frozenset()
 
     AF_UNSPEC = 0
     GAA_FLAGS = 0x0002 | 0x0004 | 0x0008 | 0x0080  # SKIP_ANYCAST|MULTICAST|DNS|INCLUDE_GATEWAYS
@@ -273,13 +295,14 @@ def _discover_windows_physical_ips():
             buf = ctypes.create_string_buffer(size.value)
             ret = iphlpapi.GetAdaptersAddresses(AF_UNSPEC, GAA_FLAGS, None, buf, ctypes.byref(size))
         if ret != 0:
-            return [], []
+            return [], [], frozenset()
     except OSError:
-        return [], []
+        return [], [], frozenset()
 
     gw_v4 = []
     lan_v4 = []
     gw_v6 = []
+    lan_v6 = []
     node = ctypes.cast(buf, ctypes.POINTER(IP_ADAPTER_ADDRESSES_LH))
     while node:
         adapter = node.contents
@@ -296,32 +319,35 @@ def _discover_windows_physical_ips():
             elif isinstance(ip, ipaddress.IPv6Address) and not ip.is_unspecified:
                 has_v6_gw = True
             gw = gw.contents.Next
-        adapter_v6 = None
+        addresses = []
         uni = adapter.FirstUnicastAddress
         while uni:
-            ip = parse_sa(uni.contents.Address)
-            if ip is not None and is_usable_local_ip(str(ip)):
-                if isinstance(ip, ipaddress.IPv4Address):
-                    if has_v4_gw:
-                        gw_v4.append((adapter.Ipv4Metric, str(ip)))
-                    else:
-                        lan_v4.append((adapter.Ipv4Metric, str(ip)))
-                elif isinstance(ip, ipaddress.IPv6Address) and has_v6_gw and adapter_v6 is None:
-                    adapter_v6 = (adapter.Ipv6Metric, str(ip))
-            uni = uni.contents.Next
-        if adapter_v6 is not None:
-            gw_v6.append(adapter_v6)
+            unicast = uni.contents
+            ip = parse_sa(unicast.Address)
+            if ip is not None:
+                addresses.append((str(ip), unicast.DadState, unicast.SuffixOrigin, unicast.OnLinkPrefixLength))
+            uni = unicast.Next
+        for ip in _select_windows_unicast(addresses):
+            if ip.version == 4:
+                (gw_v4 if has_v4_gw else lan_v4).append((adapter.Ipv4Metric, str(ip)))
+            else:
+                # A gateway is only needed for off-link routes. A physical
+                # IPv6 LAN still has usable on-link candidates without one.
+                (gw_v6 if has_v6_gw else lan_v6).append((adapter.Ipv6Metric, str(ip)))
 
     gw_v4.sort()
     lan_v4.sort()
     gw_v6.sort()
+    lan_v6.sort()
     uplink_v4 = list(dict.fromkeys(ip for _, ip in gw_v4))
     nice_ips = list(dict.fromkeys([
         *(ip for _, ip in gw_v4),
-        *(ip for _, ip in lan_v4),
         *(ip for _, ip in gw_v6),
+        *(ip for _, ip in lan_v4),
+        *(ip for _, ip in lan_v6),
     ]))
-    return uplink_v4, nice_ips
+    uplink_families = frozenset(version for version, uplinks in ((4, gw_v4), (6, gw_v6)) if uplinks)
+    return uplink_v4, nice_ips, uplink_families
 
 
 def _build_dns_a_query(hostname):
@@ -439,30 +465,46 @@ def _query_doh_a(hostname, timeout=1.2):
     return None
 
 
+class IceHostResolution(NamedTuple):
+    addresses: tuple[str, ...]
+    families: frozenset[int]
+
+
 def resolve_ice_hostname(hostname, uplink_ipv4s=(), getaddrinfo_fn=socket.getaddrinfo,
-                         udp_query_fn=_query_udp_dns_a_race, doh_query_fn=_query_doh_a):
-    """Bypass Fake-IP DNS (e.g. Mihomo/Clash TUN 198.18.0.0/15) for non-TLS STUN/TURN hosts."""
-    if not hostname or _parse_ip(hostname) is not None:
-        return None
-    saw_fake = False
-    has_real_v4 = False
+                         udp_query_fn=_query_udp_dns_a_race, doh_query_fn=_query_doh_a,
+                         local_families=()):
+    """Keep healthy DNS names for libnice's native dual-stack lookup."""
+    addresses = {}
+    synthetic_families = set()
+    dns_failed = False
     try:
-        for family, _, _, _, sockaddr in getaddrinfo_fn(hostname, None):
+        for _, _, _, _, sockaddr in getaddrinfo_fn(hostname, None):
             ip = sockaddr[0]
             if is_fake_ip(ip):
-                saw_fake = True
-            elif family == socket.AF_INET and is_usable_local_ip(ip):
-                has_real_v4 = True
+                synthetic_families.add(_parse_ip(ip).version)
+            elif is_usable_local_ip(ip):
+                address = _parse_ip(ip)
+                addresses.setdefault(address.version, str(address))
     except OSError:
-        saw_fake = True
-    if has_real_v4 and not saw_fake:
-        return None
-    for bind_ip in (uplink_ipv4s or (None,)):
-        for ip in udp_query_fn(hostname, _PUBLIC_DNS_SERVERS, bind_ip=bind_ip):
-            addr = _parse_ip(ip)
-            if isinstance(addr, ipaddress.IPv4Address) and is_usable_local_ip(ip):
-                return ip
-    return doh_query_fn(hostname)
+        dns_failed = True
+    if not synthetic_families and not dns_failed:
+        return IceHostResolution((), frozenset(addresses))
+
+    # The existing IPv4 fallback is only useful when the client can use IPv4.
+    # Healthy AAAA data survives even when the A lookup returned a fake address.
+    if 4 not in addresses and (not local_families or 4 in local_families) and (dns_failed or 4 in synthetic_families):
+        for bind_ip in (uplink_ipv4s or (None,)):
+            for ip in udp_query_fn(hostname, _PUBLIC_DNS_SERVERS, bind_ip=bind_ip):
+                if isinstance(_parse_ip(ip), ipaddress.IPv4Address) and is_usable_local_ip(ip):
+                    addresses[4] = ip
+                    break
+            if 4 in addresses:
+                break
+        if 4 not in addresses:
+            ip = doh_query_fn(hostname)
+            if isinstance(_parse_ip(ip), ipaddress.IPv4Address) and is_usable_local_ip(ip):
+                addresses[4] = ip
+    return IceHostResolution(tuple(addresses.values()), frozenset(addresses))
 
 
 def _find_loaded_dll(prefix):
@@ -556,23 +598,50 @@ def ice_uris(servers, resolve_host=None):
                 continue
             address = address.removeprefix('//')
             parsed = urlsplit(f'{scheme}://{address}')
-            if not parsed.hostname or parsed.username or parsed.path or parsed.fragment:
+            if not parsed.hostname or parsed.username is not None or parsed.path or parsed.fragment:
                 raise ValueError('Invalid ICE server address')
+            ip = _parse_ip(parsed.hostname)
             # Never replace the hostname on turns: so TLS SNI and certificate verification stay valid.
-            if resolve_host is not None and scheme in ('stun', 'turn'):
+            if ip is not None:
+                alternatives = [(address, frozenset({ip.version}))]
+            elif resolve_host is not None and scheme in ('stun', 'turn'):
                 if parsed.hostname not in cache:
                     cache[parsed.hostname] = resolve_host(parsed.hostname)
                 resolved = cache[parsed.hostname]
-                if resolved:
-                    address = _rewrite_ice_address(parsed, resolved)
+                alternatives = [(_rewrite_ice_address(parsed, ip), frozenset({_parse_ip(ip).version}))
+                                for ip in resolved.addresses] if resolved.addresses else [(address, resolved.families)]
+            else:
+                alternatives = [(address, frozenset())]
             if scheme == 'stun':
-                yield scheme, f'{scheme}://{address}'
+                auth = ''
             else:
                 username = quote(server.get('username', ''), safe='')
                 password = quote(server.get('credential', ''), safe='')
-                yield scheme, f'{scheme}://{username}:{password}@{address}'
+                auth = f'{username}:{password}@'
+            for endpoint, families in alternatives:
+                yield scheme, f'{scheme}://{auth}{endpoint}', families
 
 
+def preferred_stun_uri(uris, local_families, uplink_families=()):
+    """webrtcbin exposes one STUN server and libnice uses all DNS answers."""
+    best_uri = None
+    best_score = (0, 0, False)
+    unknown_uri = None
+    for scheme, uri, families in uris:
+        if scheme != 'stun':
+            continue
+        if not local_families:
+            return uri
+        if not families and unknown_uri is None:
+            unknown_uri = uri
+        compatible = families & local_families
+        # On a tie, keep IPv4 server-reflexive gathering. A globally scoped
+        # IPv6 host candidate can already participate in direct ICE checks.
+        score = (len(families & uplink_families) if uplink_families else 0, len(compatible), 4 in compatible)
+        if score > best_score:
+            best_uri = uri
+            best_score = score
+    return best_uri or unknown_uri
 
 
 class Events:
@@ -629,6 +698,7 @@ class Sender:
         self.offer_sent = False
         self.early_ice = []
         self.early_local_ice = []
+        self.trusted_local_ips = frozenset()
         self.last_state = None
         self.direct = False
         self.ice_types = (None, None)
@@ -752,16 +822,18 @@ class Sender:
                                         RELAY_START_BITRATE if policy == 'relay' else INITIAL_PROBE_BITRATE)
         if policy == 'relay':
             self.peer.set_property('ice-transport-policy', self.webrtc.WebRTCICETransportPolicy.RELAY)
-        uplink_ipv4s, nice_local_ips = _discover_windows_physical_ips()
+        uplink_ipv4s, nice_local_ips, uplink_families = _discover_windows_physical_ips()
         configure_nice_local_addresses(self.peer, nice_local_ips)
-        stun = False
-        resolve_host = lambda host: resolve_ice_hostname(host, uplink_ipv4s=uplink_ipv4s)
-        for scheme, uri in ice_uris(options.get('iceServers', []), resolve_host=resolve_host):
-            if scheme == 'stun':
-                if not stun:
-                    self.peer.set_property('stun-server', uri)
-                    stun = True
-            elif not self.peer.emit('add-turn-server', uri):
+        self.trusted_local_ips = frozenset(nice_local_ips)
+        local_families = {_parse_ip(ip).version for ip in nice_local_ips}
+        resolve_host = lambda host: resolve_ice_hostname(
+            host, uplink_ipv4s=uplink_ipv4s, local_families=uplink_families or local_families)
+        servers = list(ice_uris(options.get('iceServers', []), resolve_host=resolve_host))
+        stun_uri = preferred_stun_uri(servers, local_families, uplink_families)
+        if stun_uri:
+            self.peer.set_property('stun-server', stun_uri)
+        for scheme, uri, _ in servers:
+            if scheme != 'stun' and not self.peer.emit('add-turn-server', uri):
                 raise ValueError('Unable to configure TURN server')
         self.peer.connect('on-ice-candidate', self.local_ice)
         self.peer.connect('on-negotiation-needed', lambda *_: self.glib.idle_add(self.create_offer))
@@ -789,14 +861,14 @@ class Sender:
             video_elements = (self.video_source,)
         parser = self.make(parser_name)
         pay = self.make(pay_name)
-        pay.set_property('pt', 96)
+        pay.set_property('pt', VIDEO_PAYLOAD)
         pay.set_property('mtu', 1200)
         if codec in ('h264', 'h265'):
             pay.set_property('config-interval', -1)
             gst.util_set_object_arg(pay, 'aggregate-mode', 'zero-latency')
         profile = ',packetization-mode=(string)1' if codec == 'h264' else ''
         track = self.attach_track((*video_elements, parser, pay),
-                                  'video', encoding, 96, 90000, profile, add_twcc)
+                                  'video', encoding, VIDEO_PAYLOAD, 90000, profile, add_twcc)
         if codec == 'h265':
             self.hevc_track = track
         if self.audio_enabled:
@@ -1077,24 +1149,47 @@ class Sender:
         if video is None or video.get_media() != 'video' or video.get_port() == 0:
             self.fail('The viewer declined the native RTP video codec.')
             return
+        needs_periodic_keyframe = self.gpu_video is not None and not self.has_keyframe_feedback(video)
         answer = self.webrtc.WebRTCSessionDescription.new(self.webrtc.WebRTCSDPType.ANSWER, message)
         self.answer_pending = True
-        self.peer.emit('set-remote-description', answer, self.promise(self.remote_description_set))
+        self.peer.emit('set-remote-description', answer, self.promise(
+            lambda done: self.remote_description_set(done, needs_periodic_keyframe)))
 
     def description_succeeded(self, promise, property_name):
         reply = promise.get_reply()
         return not (reply and reply.has_field('error')) and self.peer.get_property(property_name) is not None
 
-    def remote_description_set(self, promise):
+    def remote_description_set(self, promise, needs_periodic_keyframe):
         if not self.description_succeeded(promise, 'remote-description'):
             return self.fail('GStreamer could not set the RTP answer')
         self.answer_pending = False
         self.answer_received = True
+        if needs_periodic_keyframe:
+            # A peer without PLI or FIR still needs an independent recovery point.
+            self.glib.timeout_add_seconds(2, self.refresh_feedbackless_video)
         self.recalculate_latency()
         for candidate in self.early_ice:
             self.add_ice(candidate)
         self.early_ice.clear()
         return False
+
+    @staticmethod
+    def has_keyframe_feedback(media):
+        for index in range(media.attributes_len()):
+            attribute = media.get_attribute_val_n('rtcp-fb', index)
+            if attribute is None:
+                break
+            fields = attribute.lower().split()
+            if fields and fields[0] in ('*', str(VIDEO_PAYLOAD)) and fields[1:] in (['nack', 'pli'], ['ccm', 'fir']):
+                return True
+        return False
+
+    def refresh_feedbackless_video(self):
+        if self.failed:
+            return False
+        if self.last_state and self.last_state[0] == 'connected' and self.last_state[1] in ('connected', 'completed'):
+            self.request_keyframe()
+        return True
 
     def add_ice(self, candidate):
         if candidate is None or not candidate.get('candidate'):
@@ -1106,7 +1201,7 @@ class Sender:
         self.peer.emit('add-ice-candidate', index, text)
 
     def local_ice(self, _, index, candidate):
-        if candidate and not should_publish_local_candidate(candidate):
+        if candidate and not should_publish_local_candidate(candidate, self.trusted_local_ips):
             return
 
         def publish():

@@ -601,6 +601,49 @@ describe('p2p viewer controller', () => {
     controller.close();
   });
 
+  it.each([true, false])('re-negotiates IPv6-first independently for an ICE restart (%s)', async markedRestart => {
+    const { controller, signaling, runHealthCheck } = makeHarness();
+    signaling.sendIceRestart = vi.fn(() => true);
+    const media = 'm=video 9 UDP/TLS/RTP/SAVPF 96\r\n';
+    const marker = 'a=x-babagan-ipv6-first:1\r\n';
+    await controller.acceptOffer('sharer-1', `v=0\r\na=x-babagan-ice-restart:1\r\n${marker}${media}`, 'initial');
+    const pc = FakeRTCPeerConnection.instances[0];
+    Object.assign(pc, { iceGatheringState: 'complete' });
+    pc.statsCandidateType = 'relay';
+    pc.onicecandidate?.({ candidate: null } as RTCPeerConnectionIceEvent);
+    const track = new FakeTrack('video');
+    track.muted = false;
+    pc.fireTrack('video', makeStream(), track);
+    await runHealthCheck();
+    await vi.advanceTimersByTimeAsync(P2P_ICE_NEGOTIATION_MAX_MS);
+    expect(signaling.sendIceRestart).toHaveBeenCalledExactlyOnceWith('sharer-1', 'initial');
+
+    vi.mocked(signaling.sendIce).mockClear();
+    const answer = `v=0\r\na=ice-ufrag:fresh\r\n${media}`;
+    pc.createAnswer.mockResolvedValue({ type: 'answer', sdp: answer });
+    await controller.acceptOffer('sharer-1', `v=0\r\na=x-babagan-ice-restart:probe\r\n${markedRestart ? marker : ''}${media}`, 'initial-restart');
+    const signaledAnswer = vi.mocked(signaling.sendAnswer).mock.lastCall?.[1];
+    expect(signaledAnswer?.includes(marker)).toBe(markedRestart);
+
+    const trickle = (raw: string, usernameFragment: string) => {
+      const candidate = { candidate: raw, sdpMid: '0', usernameFragment };
+      pc.onicecandidate?.({ candidate: { ...candidate, toJSON: () => candidate } } as unknown as RTCPeerConnectionIceEvent);
+    };
+    const ipv4 = 'candidate:1 1 udp 2130706431 192.0.2.1 51000 typ host';
+    const ipv6 = 'candidate:2 1 udp 2130706431 2001:db8::1 51000 typ host';
+    trickle(ipv6, 'stale');
+    trickle(ipv4, 'fresh');
+    expect(signaling.sendIce).toHaveBeenCalledTimes(markedRestart ? 0 : 1);
+    trickle(ipv6, 'fresh');
+    pc.onicecandidate?.({ candidate: null } as RTCPeerConnectionIceEvent);
+    await vi.advanceTimersByTimeAsync(750);
+    expect(vi.mocked(signaling.sendIce).mock.calls.map(([, candidate, generation]) => [
+      candidate === null ? null : (JSON.parse(candidate) as RTCIceCandidateInit).candidate, generation
+    ])).toEqual([...(markedRestart ? [ipv6, ipv4] : [ipv4, ipv6]), null].map(candidate => [candidate, 'initial-restart']));
+    expect(FakeRTCPeerConnection.instances).toEqual([pc]);
+    controller.close();
+  });
+
   it('lets a late direct candidate replace early TURN without restarting the ICE generation', async () => {
     const { controller, signaling, runHealthCheck } = makeHarness();
     await controller.acceptOffer('sharer-1', 'offer');
@@ -746,6 +789,18 @@ describe('p2p viewer controller', () => {
     expect(pc.addIceCandidate).toHaveBeenCalledTimes(3);
   });
 
+  it('associates a bare IPv6 candidate with the negotiated BUNDLE transport', async () => {
+    const { controller } = makeHarness();
+    const offer = 'v=0\r\na=group:BUNDLE screen audio\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=mid:screen\r\n'
+      + 'm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:audio\r\n';
+    const candidate = 'candidate:1 1 udp 2130706431 2001:db8::1 51000 typ host';
+    await controller.acceptOffer('sharer-1', offer, 'dual-stack');
+    await controller.handleIce('sharer-1', candidate, 'dual-stack');
+    expect(FakeRTCPeerConnection.instances[0].addIceCandidate)
+      .toHaveBeenCalledExactlyOnceWith({ candidate, sdpMLineIndex: 0 });
+    controller.close();
+  });
+
   it('applies end-of-candidates and bare-string candidates after the answer', async () => {
     const { controller } = makeHarness();
     await controller.acceptOffer('sharer-1', 'offer-sdp');
@@ -782,6 +837,63 @@ describe('p2p viewer controller', () => {
 
     pc.onicecandidate?.({ candidate: null } as unknown as RTCPeerConnectionIceEvent);
     expect(signaling.sendIce).toHaveBeenLastCalledWith('sharer-1', null);
+  });
+
+  it('answers before giving direct IPv6 candidates a bounded head start over IPv4 and relay', async () => {
+    const offer = 'v=0\r\na=x-babagan-ipv6-first:1\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\n';
+    const answer = 'v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\n';
+    const ipv4 = 'candidate:1 1 udp 2130706431 192.0.2.1 51000 typ host';
+    const ipv6 = 'candidate:2 1 udp 2130706431 2001:db8::1 51000 typ host';
+    const relay = 'candidate:3 1 udp 1 2001:db8::2 51000 typ relay';
+    const sent: string[] = [];
+    const { controller, signaling } = makeHarness({
+      onPcCreated: pc => {
+        pc.createAnswer.mockResolvedValue({ type: 'answer', sdp: answer });
+        pc.setLocalDescription.mockImplementation(async () => {
+          for (const candidate of [ipv4, relay, ipv6]) pc.onicecandidate?.(makeCandidate(candidate));
+          pc.onicecandidate?.({ candidate: null } as RTCPeerConnectionIceEvent);
+        });
+      }
+    });
+    vi.mocked(signaling.sendAnswer).mockImplementation(() => { sent.push('answer'); });
+    vi.mocked(signaling.sendIce).mockImplementation((_to, candidate) => {
+      sent.push(candidate === null ? 'end' : (JSON.parse(candidate) as RTCIceCandidateInit).candidate ?? '');
+    });
+
+    await controller.acceptOffer('sharer-1', offer, 'preferred');
+    expect(signaling.sendAnswer).toHaveBeenCalledWith('sharer-1', expect.stringContaining('a=x-babagan-ipv6-first:1'), 'preferred');
+    expect(sent).toEqual(['answer', ipv6]);
+    await vi.advanceTimersByTimeAsync(750);
+    expect(sent).toEqual(['answer', ipv6, ipv4, relay, 'end']);
+    expect(vi.mocked(signaling.sendIce).mock.calls.map(call => call[2])).toEqual(Array(4).fill('preferred'));
+    controller.close();
+  });
+
+  it('does not delay TURN when this viewer forces relay even if the offer prefers IPv6', async () => {
+    const offer = 'v=0\r\na=x-babagan-ipv6-first:1\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\n';
+    const answer = 'v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\n';
+    const { controller, signaling } = makeHarness({ iceTransportPolicy: 'relay',
+      onPcCreated: pc => pc.createAnswer.mockResolvedValue({ type: 'answer', sdp: answer }) });
+    await controller.acceptOffer('sharer-1', offer, 'forced-relay');
+    const pc = FakeRTCPeerConnection.instances[0];
+    const relay = 'candidate:1 1 udp 1 192.0.2.1 51000 typ relay';
+    pc.onicecandidate?.(makeCandidate(relay));
+    expect(signaling.sendAnswer).toHaveBeenCalledExactlyOnceWith('sharer-1', answer, 'forced-relay');
+    expect(signaling.sendIce).toHaveBeenCalledExactlyOnceWith('sharer-1', expect.stringContaining(relay), 'forced-relay');
+    controller.close();
+  });
+
+  it('does not leak a previous IPv6-first generation’s queued fallback on a new offer', async () => {
+    const offer = 'v=0\r\na=x-babagan-ipv6-first:1\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\n';
+    const { controller, signaling } = makeHarness();
+    await controller.acceptOffer('sharer-1', offer, 'old');
+    FakeRTCPeerConnection.instances[0].onicecandidate?.(makeCandidate('candidate:1 1 udp 2130706431 192.0.2.1 51000 typ host'));
+    expect(signaling.sendIce).not.toHaveBeenCalled();
+    await controller.acceptOffer('sharer-1', 'legacy-offer', 'new');
+    FakeRTCPeerConnection.instances[1].onicecandidate?.(makeCandidate('candidate:2 1 udp 2130706431 192.0.2.2 51000 typ host'));
+    await vi.advanceTimersByTimeAsync(750);
+    expect(signaling.sendIce).toHaveBeenCalledExactlyOnceWith('sharer-1', expect.stringContaining('192.0.2.2'), 'new');
+    controller.close();
   });
 
   it('collects the ontrack stream and transitions to p2p once video media arrives', async () => {

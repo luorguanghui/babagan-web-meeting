@@ -28,3 +28,20 @@ resolve_firewall_attestation() {
     return 1
   fi
 }
+
+verify_turn_ipv6_firewall_attestation() {
+  grep -Fqx 'Alibaba TURN IPv6 inbound: TCP 80,443,3478,5349; UDP 3478,49160-49200' "$1" &&
+    grep -Fqx 'Host TURN IPv6 firewall: TCP 80,443,3478,5349; UDP 3478,49160-49200; default deny inbound' "$1"
+}
+
+verify_turn_ipv6_network() {
+  local external=$1 relay=$2 canonical
+  [[ "$external" =~ ^[23][0-9a-fA-F]{3}:[0-9a-fA-F:]+$ ]] || return 1
+  [[ "$relay" =~ ^([23][0-9a-fA-F]{3}|[fF][cCdD][0-9a-fA-F]{2}):[0-9a-fA-F:]+$ ]] || return 1
+  canonical="$(getent ahostsv6 "$external" | awk 'NR==1 {print $1}')" || return 1
+  [[ -n "$canonical" && ! "$canonical" =~ ^2001:2:(0:|:) ]] || return 1
+  ip -6 -o addr show to "$relay/128" scope global |
+    awk '$3 == "inet6" && $0 !~ /(^| )(tentative|dadfailed)( |$)/ { found=1 } END { exit !found }' || return 1
+  getent ahostsv6 turn.babagan.cloud |
+    awk -v target="$canonical" '$1 == target { found=1 } END { exit !found }'
+}

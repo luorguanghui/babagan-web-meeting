@@ -48,4 +48,36 @@ if verify_firewall_attestation "$restricted" 1; then
   exit 1
 fi
 
+ipv6="$temp_dir/ipv6.txt"
+cp "$restricted" "$ipv6"
+printf '%s\n' \
+  'Alibaba TURN IPv6 inbound: TCP 80,443,3478,5349; UDP 3478,49160-49200' \
+  'Host TURN IPv6 firewall: TCP 80,443,3478,5349; UDP 3478,49160-49200; default deny inbound' >>"$ipv6"
+verify_turn_ipv6_firewall_attestation "$ipv6"
+if verify_turn_ipv6_firewall_attestation "$restricted"; then
+  echo 'IPv4-only evidence was accepted for an IPv6 TURN relay' >&2
+  exit 1
+fi
+
+ip() {
+  [[ "$*" == '-6 -o addr show to fd01::8/128 scope global' ]] || return 1
+  printf '%s\n' "${MOCK_LOCAL_IPV6-2: eth0 inet6 fd01::8/64 scope global}"
+}
+getent() {
+  case "$*" in
+    'ahostsv6 2001:db8:0000::10') printf '%s STREAM\n' '2001:db8::10' ;;
+    'ahostsv6 turn.babagan.cloud') printf '%s STREAM\n' "${MOCK_TURN_AAAA-2001:db8::10}" ;;
+    *) return 1 ;;
+  esac
+}
+verify_turn_ipv6_network '2001:db8:0000::10' 'fd01::8'
+if MOCK_TURN_AAAA='::ffff:192.0.2.10' verify_turn_ipv6_network '2001:db8:0000::10' 'fd01::8'; then
+  echo 'TURN IPv6 validation accepted an IPv4-mapped DNS answer instead of AAAA' >&2
+  exit 1
+fi
+if MOCK_LOCAL_IPV6='2: eth0 inet6 fd01::8/64 scope global tentative' verify_turn_ipv6_network '2001:db8:0000::10' 'fd01::8'; then
+  echo 'TURN IPv6 validation accepted an address that cannot bind yet' >&2
+  exit 1
+fi
+
 printf 'Firewall attestation tests passed.\n'
