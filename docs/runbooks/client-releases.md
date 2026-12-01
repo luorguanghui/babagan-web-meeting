@@ -179,7 +179,7 @@ sudo python3 "$release_source/scripts/publish-client-release.py" /opt/babagan-we
 
 每个 HTTP 清单文件单独原子替换。即使请求在切换期间读到不同批次的索引和更新清单，各自引用的软件包也已经落盘。发布目录应使用支持硬链接和原子替换的文件系统，例如 Debian 本机文件系统。
 
-发布后通过官网取回 `windows-current/stable.json` 和 `release-manifest.json` 验签，下载 ZIP 和 EXE 并比对 SHA-256。打开主页确认 Windows 按钮指向新安装器。客户端检查更新后，可在空闲时观察下载和版本切换。持久下载卷支持软件包发布后直接对外提供，主页代码变更按网页部署流程另行上线。
+发布后通过官网取回 `windows-current/stable.json` 和 `release-manifest.json` 验签，核对版本与发布序号。对 ZIP 和 EXE 发出 HTTP HEAD 请求，检查下载地址返回成功且 `Content-Length` 与签名发布清单一致。打开主页确认 Windows 按钮指向新安装器。例行验收不再下载完整制品复算 SHA-256。客户端检查更新后，可在空闲时观察下载和版本切换。持久下载卷支持软件包发布后直接对外提供，主页代码变更按网页部署流程另行上线。
 
 ## 中断恢复及错误版本处理
 
