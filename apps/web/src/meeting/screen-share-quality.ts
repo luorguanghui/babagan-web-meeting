@@ -104,6 +104,7 @@ export class ScreenShareQualityRecorder {
   private legacyIceEvidence = false;
   private legacyActualVideo = false;
   private legacyRtpPacketization = false;
+  private legacyNativeRecovery = false;
   private retry?: Batch;
   private retryAt = 0;
 
@@ -175,6 +176,24 @@ export class ScreenShareQualityRecorder {
   }
 
   private async uploadReport(report: ScreenShareQualityReport): Promise<void> {
+    if (report.samples.some(sample => sample.links.some(link =>
+      link.rtc?.rtpRateRecovery !== undefined || link.rtc?.encoderOutputMbps !== undefined))) {
+      if (!this.legacyNativeRecovery && !this.legacyQualitySchema) {
+        try { return await this.upload(report); }
+        catch (error) {
+          if (!(error instanceof ApiRequestError) || error.status !== 400) throw error;
+        }
+      }
+      await this.uploadReport({
+        ...report, samples: report.samples.map(sample => ({
+          ...sample, links: sample.links.map(link => link.rtc ? ({
+            ...link, rtc: { ...link.rtc, rtpRateRecovery: undefined, encoderOutputMbps: undefined }
+          }) : link)
+        }))
+      });
+      this.legacyNativeRecovery = true;
+      return;
+    }
     if (report.samples.some(sample => sample.links.some(link => link.rtc?.rtpPacketization !== undefined))) {
       if (!this.legacyRtpPacketization && !this.legacyQualitySchema) {
         try { return await this.upload(report); }
@@ -406,10 +425,14 @@ function readNativeRtpQuality(current: NativeRtpVideoStats, previous?: NativeRtp
   // carry buffered samples and cannot establish a trustworthy frame interval.
   const elapsed = previous && current.at - previous.at;
   const interval = elapsed !== undefined && elapsed >= 500 ? elapsed : undefined;
+  const outputBytesPerSecond = rate(current.encodedBytes, previous?.encodedBytes, interval);
+  const outputMbps = outputBytesPerSecond === undefined ? undefined : toMbps(outputBytesPerSecond * 8);
   return {
     encoderTargetMbps: toMbps(current.encoderBitrateBps),
+    encoderOutputMbps: outputMbps !== undefined && outputMbps <= 100 ? outputMbps : undefined,
     availableOutgoingMbps: toMbps(current.congestionEstimateBps),
     rtpPacketization: previous?.at === current.at ? undefined : current.rtpPacketization,
+    rtpRateRecovery: current.rtpRateRecovery,
     sourceFps: rate(current.capturedFrames, previous?.capturedFrames, interval),
     encodedFps: rate(current.encodedFrames, previous?.encodedFrames, interval)
   };

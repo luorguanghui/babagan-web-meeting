@@ -227,6 +227,32 @@ describe('screen-share quality uploads', () => {
     }, 'Screen share quality']]);
   });
 
+  it('keeps allowlisted native rate recovery evidence and rejects malformed probe data', async () => {
+    const log = vi.spyOn(fixture.app.log, 'info');
+    const { slug } = await fixture.createMeeting();
+    const joined = await fixture.join(slug, 'Diagnostics');
+    const headers = { cookie: cookiePair(joined.headers['set-cookie']), origin: config.publicBaseUrl.origin };
+    const url = `/api/v1/meetings/${slug}/screen-share-quality`;
+    const recovery = { phase: 'holding', reason: 'floor-raised', floorBps: 920_000, pathChanges: 1,
+      feedbackBatches: 51, validWindows: 12, trialsStarted: 2, rateIncreases: 1, vbvResets: 1,
+      window: { sentBps: 1_030_000, ackedBps: 900_000, packets: 190, lostPackets: 18, queueGrowthMs: -2 },
+      lastTrial: { outcome: 'confirmed', requestedBps: 240_000, requests: 42, chargedBytes: 46_000, delayRiseMs: -1 } };
+    const report = (rtpRateRecovery: unknown) => ({ ...payload, role: 'sender', samples: [{ at: 2000, mode: 'p2p',
+      links: [{ link: 1, transport: 'p2p', rtc: { encoderOutputMbps: 0.62, rtpRateRecovery } }] }] });
+    const post = (rate: unknown) => fixture.app.inject({ method: 'POST', url, headers, payload: report(rate) });
+    expect((await post(recovery)).statusCode).toBe(204);
+    for (const invalid of [{ ...recovery, phase: 'other' }, { ...recovery, vbvResets: -1 },
+      { ...recovery, window: { ...recovery.window, remoteAddress: '2001:db8::21' } },
+      { ...recovery, lastTrial: { ...recovery.lastTrial, chargedBytes: 65_537 } }]) {
+      expect((await post(invalid)).statusCode).toBe(400);
+    }
+    const rows = log.mock.calls.filter(([row]) => typeof row === 'object' && row !== null
+      && 'event' in row && row.event === 'screen_share_quality');
+    expect(rows).toEqual([[{
+      event: 'screen_share_quality', meetingKey: expect.stringMatching(/^[a-f0-9]{32}$/), ...report(recovery)
+    }, 'Screen share quality']]);
+  });
+
   it('logs native cadence and keyframe repair aggregates and validates their ranges', async () => {
     const log = vi.spyOn(fixture.app.log, 'info');
     const { slug } = await fixture.createMeeting();

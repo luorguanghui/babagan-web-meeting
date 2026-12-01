@@ -590,10 +590,12 @@ class GpuVideo:
         rate, vbv = _video_rate(bitrate_bps)
         if self.encoder.get_property('bitrate') != rate:
             self.encoder.set_property('bitrate', rate)
-        if reset_rate_control and self.encoder.get_property('vbv-buffer-size') != vbv:
+        vbv_changed = reset_rate_control and self.encoder.get_property('vbv-buffer-size') != vbv
+        if vbv_changed:
             self.encoder.set_property('vbv-buffer-size', vbv)
         with self._lock:
             self._bitrate = bitrate_bps
+        return vbv_changed
 
     def request_keyframe(self, running_time=None):
         with self._lock:

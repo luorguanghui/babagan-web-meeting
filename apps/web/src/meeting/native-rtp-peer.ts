@@ -1,5 +1,6 @@
-import { NATIVE_RTP_PROTOCOL, ScreenShareRtpPacketizationSchema, type NativeCaptureRawFrameRate,
-  type NativeVideoCodec, type ScreenShareRtpPacketization } from '@meeting/contracts';
+import { NATIVE_RTP_PROTOCOL, ScreenShareRtpPacketizationSchema, ScreenShareRtpRateRecoverySchema,
+  type NativeCaptureRawFrameRate, type NativeVideoCodec, type ScreenShareRtpPacketization,
+  type ScreenShareRtpRateRecovery } from '@meeting/contracts';
 import { Value } from '@sinclair/typebox/value';
 import { iceCandidateMediaIndex } from './p2p-ice.js';
 import type { RemoteControlTransport } from './remote-control-host.js';
@@ -46,9 +47,11 @@ export interface NativeRtpVideoStats {
   at: number;
   capturedFrames?: number;
   encodedFrames?: number;
+  encodedBytes?: number;
   encoderBitrateBps?: number;
   congestionEstimateBps?: number;
   rtpPacketization?: ScreenShareRtpPacketization;
+  rtpRateRecovery?: ScreenShareRtpRateRecovery;
 }
 
 type NativeRtpCandidate = Pick<RTCIceCandidateInit, 'candidate' | 'sdpMLineIndex' | 'sdpMid'>;
@@ -86,6 +89,12 @@ function readRtpPacketization(value: unknown): ScreenShareRtpPacketization | und
   const { mtuBytes, windowMtuBytes, smallSent, smallLost, largeSent, largeLost } = value;
   const aggregate = { mtuBytes, windowMtuBytes, smallSent, smallLost, largeSent, largeLost };
   return Value.Check(ScreenShareRtpPacketizationSchema, aggregate) ? aggregate : undefined;
+}
+
+function readRtpRateRecovery(value: unknown): ScreenShareRtpRateRecovery | undefined {
+  if (!record(value)) return;
+  const report = Value.Clean(ScreenShareRtpRateRecoverySchema, Value.Clone(value));
+  return Value.Check(ScreenShareRtpRateRecoverySchema, report) ? report : undefined;
 }
 
 export class NativeRtpPeer {
@@ -238,8 +247,9 @@ export class NativeRtpPeer {
       case 'gpu-stats': {
         // Keep encoded byte counts separate from on-wire RTP throughput.
         const stats = { capturedFrames: counter(message.capturedFrames), encodedFrames: counter(message.encodedFrames),
+          encodedBytes: counter(message.encodedBytes),
           encoderBitrateBps: counter(message.encoderBitrateBps), congestionEstimateBps: counter(message.congestionEstimateBps),
-          rtpPacketization: readRtpPacketization(message.rtpPacketization) };
+          rtpPacketization: readRtpPacketization(message.rtpPacketization), rtpRateRecovery: readRtpRateRecovery(message.rtpRateRecovery) };
         if (Object.values(stats).some(value => value !== undefined)) this.videoStats = { at: performance.now(), ...stats };
         break;
       }

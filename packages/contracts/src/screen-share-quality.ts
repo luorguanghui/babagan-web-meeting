@@ -24,6 +24,44 @@ export const ScreenShareRtpPacketizationSchema = Type.Object({
 }, { additionalProperties: false });
 export type ScreenShareRtpPacketization = Static<typeof ScreenShareRtpPacketizationSchema>;
 
+const recoveryRate = () => Type.Integer({ minimum: 0, maximum: 100_000_000 });
+const recoveryCount = () => Type.Integer({ minimum: 0, maximum: 65_535 });
+const recoveryMilliseconds = () => Type.Integer({ minimum: -60_000, maximum: 60_000 });
+export const ScreenShareRtpRateRecoverySchema = Type.Object({
+  phase: textEnum('inactive', 'waiting-feedback', 'collecting', 'probing', 'confirming', 'holding', 'cooldown'),
+  reason: Type.Optional(textEnum('path-ineligible', 'no-feedback', 'stale-feedback', 'insufficient-packets',
+    'insufficient-acks', 'window-gap', 'collecting-baseline', 'loss-too-low', 'loss-too-high', 'queue-growth',
+    'baseline-rate-low', 'unstable-baseline', 'estimate-sufficient', 'cap-headroom', 'probe-running',
+    'needs-confirmation', 'floor-raised', 'floor-withdrawn', 'feedback-timeout', 'proof-expired',
+    'loss-cleared', 'retry-delay')),
+  floorBps: recoveryRate(),
+  pathChanges: recoveryCount(),
+  feedbackBatches: recoveryCount(),
+  validWindows: recoveryCount(),
+  trialsStarted: recoveryCount(),
+  rateIncreases: recoveryCount(),
+  vbvResets: recoveryCount(),
+  window: Type.Optional(Type.Object({
+    sentBps: recoveryRate(), ackedBps: recoveryRate(), packets: recoveryCount(), lostPackets: recoveryCount(),
+    queueGrowthMs: recoveryMilliseconds()
+  }, { additionalProperties: false })),
+  lastTrial: Type.Optional(Type.Object({
+    outcome: textEnum('no-rtx', 'start-blocked', 'timed-out', 'queue-pressure', 'loss-increased', 'offered-gain-low',
+      'acked-gain-low', 'rate-gain-low', 'needs-confirmation', 'confirmed', 'path-reset', 'cap-change',
+      'loss-cleared', 'proof-expired'),
+    requestedBps: recoveryRate(),
+    requests: recoveryCount(),
+    chargedBytes: Type.Integer({ minimum: 0, maximum: 65_536 }),
+    rtxPackets: Type.Optional(recoveryCount()),
+    baselineSentBps: Type.Optional(recoveryRate()),
+    baselineAckedBps: Type.Optional(recoveryRate()),
+    sentBps: Type.Optional(recoveryRate()),
+    ackedBps: Type.Optional(recoveryRate()),
+    delayRiseMs: Type.Optional(recoveryMilliseconds())
+  }, { additionalProperties: false }))
+}, { additionalProperties: false });
+export type ScreenShareRtpRateRecovery = Static<typeof ScreenShareRtpRateRecoverySchema>;
+
 const RtcQualitySchema = Type.Object({
   codec: Type.Optional(VideoCodecSchema),
   codecProfile: Type.Optional(Type.String({ pattern: '^[a-fA-F0-9]{6}$' })),
@@ -42,8 +80,10 @@ const RtcQualitySchema = Type.Object({
   assemblyMs: optionalNumber(),
   bitrateMbps: optionalNumber(),
   encoderTargetMbps: optionalNumber(),
+  encoderOutputMbps: Type.Optional(Type.Number({ minimum: 0, maximum: 100 })),
   availableOutgoingMbps: optionalNumber(),
   rtpPacketization: Type.Optional(ScreenShareRtpPacketizationSchema),
+  rtpRateRecovery: Type.Optional(ScreenShareRtpRateRecoverySchema),
   limitation: Type.Optional(textEnum('none', 'cpu', 'bandwidth', 'other')),
   packetsLost: optionalNumber(),
   packetsReceived: optionalNumber(),

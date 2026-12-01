@@ -46,23 +46,85 @@ function nativePlaybackStream(): MediaStream {
   return stream;
 }
 
+function nativeRtpTelemetryPeer() {
+  const socket = Object.assign(new EventTarget(), { readyState: 1, protocol: NATIVE_RTP_PROTOCOL, bufferedAmount: 0,
+    send: vi.fn(), close: vi.fn() });
+  const peer = new NativeRtpPeer({ codecs: ['h265'], signal: new AbortController().signal, open: () => socket },
+    { codec: 'h265', maxBitrate: 10_000_000, audio: false, remoteControl: false, iceServers: [], iceTransportPolicy: 'all' },
+    { offer: vi.fn(), candidate: vi.fn(), state: vi.fn(), error: vi.fn() });
+  socket.dispatchEvent(new Event('open'));
+  return { peer, receive(stats: object) {
+    socket.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({ type: 'gpu-stats', ...stats }) }));
+  } };
+}
+
 describe('screen sharing quality uploads', () => {
+  it('uploads native recovery evidence and computed encoder output without raw addresses or a fabricated RTP rate', async () => {
+    const upload = vi.fn<(body: ScreenShareQualityReport) => Promise<void>>().mockResolvedValue(undefined);
+    const recorder = new ScreenShareQualityRecorder('room', 'sender', Promise.resolve('a'.repeat(32)), upload);
+    const { peer, receive } = nativeRtpTelemetryPeer();
+    const clock = vi.spyOn(performance, 'now');
+    const evidence = { phase: 'holding', reason: 'floor-raised', floorBps: 920_000, pathChanges: 1,
+      feedbackBatches: 51, validWindows: 12, trialsStarted: 2, rateIncreases: 1, vbvResets: 1,
+      window: { sentBps: 1_050_000, ackedBps: 880_000, packets: 180, lostPackets: 30, queueGrowthMs: -2 },
+      lastTrial: { outcome: 'confirmed', requestedBps: 240_000, requests: 42, chargedBytes: 46_000,
+        rtxPackets: 39, baselineSentBps: 750_000, baselineAckedBps: 630_000, sentBps: 1_050_000,
+        ackedBps: 880_000, delayRiseMs: -1 } };
+    try {
+      const samples = [
+        { encodedBytes: 100_000 },
+        { encodedBytes: 190_000, rtpRateRecovery: { ...evidence, window: { ...evidence.window, address: '2001:db8::20' } } },
+        { encodedBytes: 10, rtpRateRecovery: { ...evidence, lastTrial: { ...evidence.lastTrial, chargedBytes: 65_537 } } }
+      ];
+      for (const [index, stats] of samples.entries()) {
+        const at = (index + 1) * 1000;
+        clock.mockReturnValue(at);
+        receive({ encoderBitrateBps: 750_000, ...stats });
+        const link = { key: peer, transport: 'p2p' as const, nativeRtpStats: peer.getVideoStats() };
+        recorder.sample({ at, mode: 'p2p', links: [link] });
+      }
+      await recorder.finish();
+      const body = JSON.parse(JSON.stringify(upload.mock.calls[0][0]));
+      expect(Value.Check(ScreenShareQualityReportSchema, body)).toBe(true);
+      expect(body.samples.map((sample: ScreenShareQualityReport['samples'][number]) => sample.links[0].rtc)).toEqual([
+        { encoderTargetMbps: 0.75 },
+        { encoderTargetMbps: 0.75, encoderOutputMbps: 0.72, rtpRateRecovery: evidence },
+        { encoderTargetMbps: 0.75 }
+      ]);
+      expect(JSON.stringify(body)).not.toContain('2001:db8');
+    } finally { clock.mockRestore(); peer.close(); }
+  });
+
+  it('preserves packetization and bitrate telemetry when a legacy API rejects native recovery supplements', async () => {
+    const upload = vi.fn<(body: ScreenShareQualityReport) => Promise<void>>()
+      .mockRejectedValueOnce(new ApiRequestError('unsupported rate recovery fields', 400)).mockResolvedValue(undefined);
+    const recorder = new ScreenShareQualityRecorder('room', 'sender', Promise.resolve('a'.repeat(32)), upload);
+    const key = {};
+    const rtpRateRecovery = { phase: 'collecting' as const, floorBps: 100_000, pathChanges: 1, feedbackBatches: 10,
+      validWindows: 1, trialsStarted: 0, rateIncreases: 0, vbvResets: 0 };
+    for (const at of [1000, 2000]) {
+      const link = { key, transport: 'p2p' as const, nativeRtpStats: { at, encoderBitrateBps: 750_000,
+        encodedBytes: at * 100, rtpRateRecovery, rtpPacketization: { mtuBytes: 1200 } } };
+      recorder.sample({ at, mode: 'p2p', links: [link] });
+    }
+    await recorder.finish();
+    expect(upload).toHaveBeenCalledTimes(2);
+    const [original, retry] = upload.mock.calls.map(([body]) => JSON.parse(JSON.stringify(body)).samples[1].links[0].rtc);
+    expect(original).toEqual({ encoderTargetMbps: 0.75, encoderOutputMbps: 0.8,
+      rtpRateRecovery, rtpPacketization: { mtuBytes: 1200 } });
+    expect(retry).toEqual({ encoderTargetMbps: 0.75, rtpPacketization: { mtuBytes: 1200 } });
+  });
+
   it('uploads only valid native RTP packetization aggregates and accepts older sender samples', async () => {
     const upload = vi.fn<(body: ScreenShareQualityReport) => Promise<void>>().mockResolvedValue(undefined);
     const recorder = new ScreenShareQualityRecorder('room', 'sender', Promise.resolve('a'.repeat(32)), upload);
-    const socket = Object.assign(new EventTarget(), { readyState: 1, protocol: NATIVE_RTP_PROTOCOL, bufferedAmount: 0,
-      send: vi.fn(), close: vi.fn() });
-    const peer = new NativeRtpPeer({ codecs: ['h265'], signal: new AbortController().signal, open: () => socket },
-      { codec: 'h265', maxBitrate: 10_000_000, audio: false, remoteControl: false, iceServers: [], iceTransportPolicy: 'all' },
-      { offer: vi.fn(), candidate: vi.fn(), state: vi.fn(), error: vi.fn() });
+    const { peer, receive } = nativeRtpTelemetryPeer();
     const valid = { mtuBytes: 1160, windowMtuBytes: 1200, smallSent: 210, smallLost: 2, largeSent: 628, largeLost: 23 };
     const payloads = [{ ...valid, remoteAddress: '2001:db8::20' }, { ...valid, mtuBytes: 0 }, { ...valid, windowMtuBytes: 11 },
       { ...valid, smallLost: -1 }, { ...valid, smallSent: 65_536 }, { ...valid, largeLost: 0.5 },
       { mtuBytes: 1200 }, undefined];
-    socket.dispatchEvent(new Event('open'));
     for (const [index, rtpPacketization] of payloads.entries()) {
-      const data = JSON.stringify({ type: 'gpu-stats', encoderBitrateBps: 750_000, rtpPacketization });
-      socket.dispatchEvent(new MessageEvent('message', { data }));
+      receive({ encoderBitrateBps: 750_000, rtpPacketization });
       const link = { key: peer, transport: 'p2p' as const, nativeRtpStats: peer.getVideoStats() };
       recorder.sample({ at: (index + 1) * 1000, mode: 'p2p', links: [link] });
     }
@@ -105,7 +167,7 @@ describe('screen sharing quality uploads', () => {
     const first = { at: 1000, capturedFrames: 120, encodedFrames: 115, encoderBitrateBps: 625_000,
       congestionEstimateBps: 900_000, encodedBytes: 100_000 };
     const second = { ...first, at: 2000, capturedFrames: 180, encodedFrames: 171, encodedBytes: 175_000 };
-    const reset = { ...second, at: 3100, capturedFrames: 1, encodedFrames: 0 };
+    const reset = { ...second, at: 3100, capturedFrames: 1, encodedFrames: 0, encodedBytes: 0 };
     for (const [index, stats] of [first, second, second, reset].entries()) {
       const link = { key, transport: 'p2p' as const, nativeRtpStats: stats };
       recorder.sample({ at: (index + 1) * 1000, mode: 'p2p', links: [link] });
@@ -115,7 +177,7 @@ describe('screen sharing quality uploads', () => {
     expect(Value.Check(ScreenShareQualityReportSchema, payload)).toBe(true);
     expect(payload.samples.map((sample: ScreenShareQualityReport['samples'][number]) => sample.links[0].rtc)).toEqual([
       { encoderTargetMbps: 0.63, availableOutgoingMbps: 0.9 },
-      { encoderTargetMbps: 0.63, availableOutgoingMbps: 0.9, sourceFps: 60, encodedFps: 56 },
+      { encoderTargetMbps: 0.63, encoderOutputMbps: 0.6, availableOutgoingMbps: 0.9, sourceFps: 60, encodedFps: 56 },
       { encoderTargetMbps: 0.63, availableOutgoingMbps: 0.9 },
       { encoderTargetMbps: 0.63, availableOutgoingMbps: 0.9 }
     ]);

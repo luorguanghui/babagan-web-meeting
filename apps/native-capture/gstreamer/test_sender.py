@@ -255,6 +255,45 @@ class SenderPacketizationTest(unittest.TestCase):
         self.sender.update_packetization_path(path)
         return self.sender.packetization_epoch
 
+    def test_native_recovery_report_keeps_rejected_trial_and_uses_relative_window_values(self):
+        self.sender.can_probe_rtx = Mock(return_value=True)
+        self.sender.rtx_rate_probe = Mock()
+        self.sender.rtx_rate_probe.diagnostics.return_value = {'requests': 18, 'chargedBytes': 15_200,
+                                                               'rtxPackets': 21, 'ssrc': 42}
+        baseline = sender.DeliveryWindow(800_000, 680_000, 200, 30, 13_000_000_000, 0)
+        trial = sender.DeliveryWindow(900_000, 690_000, 250, 44, 13_010_500_000, 3_000_000)
+        self.sender.loss_latest_window = trial
+        self.sender.loss_probe.last_sample = 8
+        self.sender.loss_probe.reason = 'retry-delay'
+        self.sender.loss_probe.next_probe = 17
+        self.sender.finish_loss_trial((6, baseline, 240_000), 'acked-gain-low', trial)
+        stats = self.sender.loss_recovery_stats(8)
+        self.assertEqual((stats['phase'], stats['floorBps'], stats['pathChanges']), ('cooldown', 100_000, 1))
+        self.assertEqual(stats['window'], {'sentBps': 900_000, 'ackedBps': 690_000, 'packets': 250,
+                                           'lostPackets': 44, 'queueGrowthMs': 3})
+        self.assertEqual(stats['lastTrial'], {
+            'outcome': 'acked-gain-low', 'requestedBps': 240_000, 'requests': 18,
+            'chargedBytes': 15_200, 'rtxPackets': 21, 'baselineSentBps': 800_000,
+            'baselineAckedBps': 680_000, 'sentBps': 900_000, 'ackedBps': 690_000, 'delayRiseMs': 10,
+        })
+
+    def test_gpu_stats_report_feedback_gap_and_keep_last_result_after_cap_change(self):
+        self.sender.can_probe_rtx = Mock(return_value=True)
+        self.sender.rtx_rate_probe = Mock()
+        self.sender.rtx_rate_probe.diagnostics.return_value = {'requests': 3, 'chargedBytes': 2000}
+        self.sender.gpu_video = Mock()
+        self.sender.gpu_video.stats.return_value = {'encodedBytes': 130_000}
+        self.sender.loss_probe.trial = (2, sender.DeliveryWindow(650_000, 510_000, 100, 20, 400_000_000, 0), 220_000)
+        self.sender.reset_loss_probe('cap-change')
+        self.sender.loss_windows.reason = 'stale-feedback'
+        with patch('sender.time.monotonic', return_value=8):
+            self.sender.publish_gpu_stats()
+        published = self.sender.events.emit.call_args.kwargs['rtpRateRecovery']
+        self.assertEqual((published['phase'], published['reason']), ('waiting-feedback', 'stale-feedback'))
+        self.assertEqual(published['lastTrial']['outcome'], 'cap-change')
+        self.assertEqual(published['lastTrial']['chargedBytes'], 2000)
+        self.assertNotIn('window', published)
+
     def test_relay_switch_stops_probes_before_the_cached_path_updates(self):
         self.sender.answer_received = self.sender.direct = True
         self.sender.peer = Mock()
@@ -354,6 +393,36 @@ class SenderPacketizationTest(unittest.TestCase):
         self.assertEqual(sender.packet_size_loss([packet(1155, 96, False)], sent_after=1, mtu=1160), (0, 0, 1, 0))
 
 
+class DeliveryWindowDiagnosticsTest(unittest.TestCase):
+    def test_distinguishes_missing_feedback_from_a_window_still_gathering(self):
+        collector = sender.DeliveryWindows()
+        self.assertEqual(collector.reason, 'no-feedback')
+        self.assertIsNone(collector.record([(1, 0, 1, 1200, False)], clock_now=1))
+        self.assertIsNone(collector.reason)
+
+    def test_reports_stale_feedback_even_when_no_packet_enters_the_window(self):
+        collector = sender.DeliveryWindows()
+        self.assertIsNone(collector.record([(1, 0, 1, 1200, False)], clock_now=1_100_000_000))
+        self.assertEqual(collector.reason, 'stale-feedback')
+
+    def test_distinguishes_a_sparse_window_from_a_timing_gap(self):
+        for span_ms, reason in ((1500, 'insufficient-packets'), (3100, 'window-gap')):
+            with self.subTest(reason=reason):
+                collector = sender.DeliveryWindows()
+                end = span_ms * 1_000_000
+                self.assertIsNone(collector.record([(1, 0, 1, 1200, False)], clock_now=1))
+                self.assertIsNone(collector.record([(2, end, end + 1, 1200, False)], clock_now=end))
+                self.assertEqual(collector.reason, reason)
+
+    def test_reports_insufficient_acknowledgements_in_either_half(self):
+        collector = sender.DeliveryWindows()
+        packets = [(index, index * 30_000_000, index * 30_000_000 + 1, 1200, index < 18)
+                   for index in range(50)]
+        self.assertIsNone(collector.record(packets[:25], clock_now=720_000_000))
+        self.assertIsNone(collector.record(packets[25:], clock_now=1_470_000_000))
+        self.assertEqual(collector.reason, 'insufficient-acks')
+
+
 class LossRateProbeTest(unittest.TestCase):
     def setUp(self):
         self.probe = sender.LossRateProbe()
@@ -385,6 +454,7 @@ class LossRateProbeTest(unittest.TestCase):
         self.start_probe()
         self.assertIsNone(self.observe(4.4, 775_000, 496_000, 24))
         self.assertEqual(self.probe.minimum, 100_000)
+        self.assertEqual(self.probe.trial_outcome, 'acked-gain-low')
         self.assertIsNone(self.observe(6, 600_000, 492_000, estimate=100_000))
 
     def test_trial_feedback_arriving_past_deadline_cannot_confirm_the_rate(self):
@@ -395,6 +465,7 @@ class LossRateProbeTest(unittest.TestCase):
         self.observe(9)
         self.assertIsNone(self.observe(12.4, 775_000, 632_000, 19))
         self.assertEqual(self.probe.minimum, 100_000)
+        self.assertEqual(self.probe.trial_outcome, 'timed-out')
 
     def test_queue_growth_or_loss_spike_withdraws_a_trial_immediately(self):
         self.start_probe()
@@ -426,6 +497,7 @@ class LossRateProbeTest(unittest.TestCase):
     def test_clean_delivery_does_not_take_over_gcc(self):
         for now in range(1, 7):
             self.assertIsNone(self.observe(now, received=600_000, lost=0, estimate=500_000))
+        self.assertEqual(self.probe.reason, 'loss-too-low')
 
     def test_feedback_windows_deduplicate_and_measure_relative_delay(self):
         windows = sender.DeliveryWindows(1_000_000_000)
@@ -467,6 +539,21 @@ class SenderCongestionTest(unittest.TestCase):
             self.sender.apply_loss_adjustment(sender.LossRateAdjustment(1_500_000, 1_500_000))
             self.sender.apply_video_increase()
         self.sender.gpu_video.set_bitrate.assert_called_once_with(self.sender.video_budget(1_500_000))
+
+    def test_recovered_av1_also_refreshes_vbv_but_h264_uses_normal_rate_control(self):
+        for codec in ('av1', 'h264'):
+            with self.subTest(codec=codec):
+                self.setUp()
+                self.sender.codec = codec
+                with patch('sender.time.monotonic', return_value=1):
+                    self.sender.set_video_bitrate(100_000)
+                self.sender.gpu_video.set_bitrate.reset_mock()
+                self.sender.congestion.get_property.return_value = 1_000_000
+                with patch('sender.time.monotonic', return_value=8):
+                    self.sender.apply_loss_adjustment(sender.LossRateAdjustment(1_000_000, 1_000_000))
+                    self.sender.apply_video_increase()
+                options = {'reset_rate_control': True} if codec == 'av1' else {}
+                self.sender.gpu_video.set_bitrate.assert_called_once_with(self.sender.video_budget(1_000_000), **options)
 
     def sample_recovery(self, reports, delivered=650_000, estimates=None, reset_at=None):
         self.sender.direct = True
@@ -642,6 +729,7 @@ class RtxRateProbeTest(unittest.TestCase):
         self.rtx = Mock()
         self.rtx.get_factory.return_value.get_name.return_value = 'rtprtxsend'
         self.rtx.get_property.return_value.get_value.return_value = 97
+        self.rtx.get_static_pad.return_value.get_parent_element.return_value = self.rtx
         self.peer.iterate_recurse.return_value.next.return_value = ('ok', self.rtx)
         self.eligible = Mock(return_value=True)
         self.probe = sender.RtxRateProbe(self.glib, self.gst, self.peer, self.payloader, self.eligible)
@@ -700,6 +788,58 @@ class RtxRateProbeTest(unittest.TestCase):
         self.eligible.return_value = False
         self.assertFalse(tick())
         self.rtx.get_static_pad.return_value.send_event.assert_not_called()
+
+    def test_diagnostics_distinguish_blocked_start_and_missing_rtx(self):
+        self.assertIsNone(self.probe.diagnostics())
+        self.eligible.return_value = False
+        self.assertFalse(self.probe.start(200_000, 3))
+        self.assertEqual(self.probe.diagnostics(), {
+            'requestedBps': 200_000, 'requests': 0, 'chargedBytes': 0, 'startFailure': 'start-blocked',
+        })
+        self.probe.cancel()
+        self.assertEqual(self.probe.diagnostics()['startFailure'], 'start-blocked')
+        self.eligible.return_value = True
+        self.rtx.get_property.return_value = None
+        self.assertFalse(self.probe.start(220_000, 3))
+        self.assertEqual(self.probe.diagnostics(), {
+            'requestedBps': 220_000, 'requests': 0, 'chargedBytes': 0, 'startFailure': 'no-rtx',
+        })
+
+    def test_diagnostics_freeze_dispatched_requests_and_all_rtx_on_cancel(self):
+        payloads = self.rtx.get_property.return_value
+        count = 12
+        self.rtx.get_property.side_effect = lambda prop: payloads if prop == 'payload-type-map' else count
+        with patch('sender.time.monotonic_ns') as clock:
+            clock.return_value = 1_000_000_000
+            self.record(7)
+            self.assertTrue(self.probe.start(285_000, 3))
+            self.assertFalse(self.probe.start(200_000, 3))
+            _, tick = self.glib.timeout_add.call_args.args
+            clock.return_value = 1_050_000_000
+            self.assertTrue(tick())
+            self.rtx.get_static_pad.return_value.send_event.assert_called_once()
+            count += 3  # The native element counter also includes peer NACK repairs.
+            metrics = {'requestedBps': 285_000, 'requests': 1, 'chargedBytes': 1296, 'rtxPackets': 3}
+            self.assertEqual(self.probe.diagnostics(), metrics)
+            self.probe.cancel()
+        count += 7
+        self.assertEqual(self.probe.diagnostics(), metrics)
+
+    def test_diagnostics_snapshot_rtx_on_normal_pulse_completion(self):
+        payloads = self.rtx.get_property.return_value
+        count = 100
+        self.rtx.get_property.side_effect = lambda prop: payloads if prop == 'payload-type-map' else count
+        with patch('sender.time.monotonic_ns') as clock:
+            clock.return_value = 1_000_000_000
+            self.assertTrue(self.probe.start(285_000, 3))
+            _, tick = self.glib.timeout_add.call_args.args
+            count += 16
+            clock.return_value = 3_000_000_000
+            self.assertFalse(tick())
+        count += 2
+        self.assertEqual(self.probe.diagnostics(), {
+            'requestedBps': 285_000, 'requests': 0, 'chargedBytes': 0, 'rtxPackets': 16,
+        })
 
 
 if __name__ == '__main__':

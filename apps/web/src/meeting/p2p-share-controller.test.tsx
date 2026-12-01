@@ -384,9 +384,9 @@ describe('p2p share controller', () => {
       expect((await controller.getQualitySources!())[0]).toMatchObject({
         encoding: { maxBitrate: bitrate },
         ice: { selectedPair: { addressFamily: 'IPv6', localCandidateType: 'host', remoteCandidateType: 'srflx' } },
-        nativeRtpStats: { encoderBitrateBps: 625_664, congestionEstimateBps: 912_000, capturedFrames: 108, encodedFrames: 100 }
+        nativeRtpStats: { encoderBitrateBps: 625_664, congestionEstimateBps: 912_000, capturedFrames: 108,
+          encodedFrames: 100, encodedBytes: 98_765 }
       });
-      expect((await controller.getQualitySources!())[0].nativeRtpStats).not.toHaveProperty('encodedBytes');
       expect((await controller.getQualitySources!())[0].nativeRtpStats).not.toHaveProperty('encoderAdapterLuid');
       expect(controller.getEncodingDiagnostics!().get(viewers[0].identity)).toMatchObject({
         encoderTargetBitrateBps: 625_664, rtcEstimateBps: 912_000, selectedAddressFamily: 'IPv6'

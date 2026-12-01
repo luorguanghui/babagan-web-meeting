@@ -241,18 +241,28 @@ class DeliveryWindows:
     def __init__(self, sent_after=0):
         self.sent_after = sent_after
         self.packets = {}
+        self.reason = 'no-feedback'
 
     def record(self, packets, clock_now=None):
+        self.reason = None
+        stale_feedback = False
         for seq, sent, received, size, lost in packets:
-            if (sent >= self.sent_after and (clock_now is None or 0 <= clock_now - sent <= 1_000_000_000)
-                    and (seq not in self.packets or not lost)):
+            if sent < self.sent_after:
+                continue
+            if clock_now is not None and not 0 <= clock_now - sent <= 1_000_000_000:
+                stale_feedback = True
+                continue
+            if seq not in self.packets or not lost:
                 self.packets[seq] = sent, received, size, lost
         if not self.packets:
+            self.reason = 'stale-feedback' if stale_feedback else 'no-feedback'
             return None
         start = min(value[0] for value in self.packets.values())
         end = max(value[0] for value in self.packets.values())
         span = end - start
-        if (clock_now is not None and clock_now - end > 1_000_000_000) or len(self.packets) > 16_384:
+        stale_window = clock_now is not None and clock_now - end > 1_000_000_000
+        if stale_window or len(self.packets) > 16_384:
+            self.reason = 'stale-feedback' if stale_window else 'window-gap'
             self.packets.clear()
             self.sent_after = end + 1
             return None
@@ -260,7 +270,11 @@ class DeliveryWindows:
             return None
         self.sent_after = end + 1
         packets, self.packets = self.packets.values(), {}
-        if span > 3_000_000_000 or len(packets) < 48:
+        if span > 3_000_000_000:
+            self.reason = 'window-gap'
+            return None
+        if len(packets) < 48:
+            self.reason = 'insufficient-packets'
             return None
         half = start + span // 2
         # The two clocks have different origins. Only changes between these
@@ -268,6 +282,7 @@ class DeliveryWindows:
         early = [received - sent for sent, received, _, lost in packets if sent < half and not lost]
         late = [received - sent for sent, received, _, lost in packets if sent >= half and not lost]
         if min(len(early), len(late)) < 12:
+            self.reason = 'insufficient-acks'
             return None
         sent = sum(size for _, _, size, _ in packets) * 8_000_000_000 // span
         received = sum(size for _, _, size, lost in packets if not lost) * 8_000_000_000 // span
@@ -293,20 +308,31 @@ class LossRateProbe:
         self.samples = deque(maxlen=3)
         self.last_sample = 0
         self.next_probe = 0
+        self.reason = 'collecting-baseline'
+        self.trial_outcome = None
 
     @staticmethod
-    def pressure(window, reference):
-        return (window.queue_growth > 15_000_000 or window.delay - reference.delay > 20_000_000
-                or window.loss > reference.loss + 0.075
-                or window.received * 10 < reference.received * 7)
+    def pressure_reason(window, reference):
+        if window.queue_growth > 15_000_000 or window.delay - reference.delay > 20_000_000:
+            return 'queue-pressure'
+        if window.loss > reference.loss + 0.075:
+            return 'loss-increased'
+        if window.received * 10 < reference.received * 7:
+            return 'acked-gain-low'
+        return None
 
-    def cancel_trial(self, now):
+    def cancel_trial(self, now, outcome=None):
+        self.trial_outcome = outcome
         self.trial = None
         self.samples.clear()
         self.next_probe = now + 9
 
-    def withdraw(self, now, estimate=None):
-        self.cancel_trial(now)
+    def withdraw(self, now, estimate=None, *, reason='floor-withdrawn', outcome=None):
+        self.reason = reason
+        if self.trial is not None:
+            self.cancel_trial(now, outcome)
+        else:
+            self.cancel_trial(now, self.trial_outcome)
         self.reference = None
         self.candidate = None
         self.pressure_windows = 0
@@ -317,12 +343,13 @@ class LossRateProbe:
 
     def expire(self, now):
         if self.trial is not None and now - self.trial[0] > 3:
-            self.cancel_trial(now)
+            self.reason = 'feedback-timeout'
+            self.cancel_trial(now, 'timed-out')
         if self.reference is not None:
             if now - self.last_sample > 3.5:
-                return self.withdraw(now, self.stock_estimate)
+                return self.withdraw(now, self.stock_estimate, reason='feedback-timeout', outcome='timed-out')
             if now > self.proof_until:
-                return self.withdraw(now)
+                return self.withdraw(now, reason='proof-expired', outcome='proof-expired')
         return None
 
     def observe(self, now, window, estimate, cap):
@@ -334,30 +361,41 @@ class LossRateProbe:
             reference = self.reference
             delay_rise = window.delay - reference.delay
             if delay_rise > 35_000_000 or window.queue_growth > 30_000_000 or window.loss > 0.42:
-                return self.withdraw(now, self.stock_estimate)
+                outcome = 'loss-increased' if window.loss > 0.42 else 'queue-pressure'
+                return self.withdraw(now, self.stock_estimate, outcome=outcome)
             # Use delivery efficiency after the trial. Removing its extra
             # packets, or a quieter screen, reduces goodput without adding congestion.
             worse_delivery = window.received * reference.sent * 10 < reference.received * window.sent * 7
             pressure = delay_rise > 20_000_000 or window.queue_growth > 15_000_000 or worse_delivery
             self.pressure_windows = self.pressure_windows + 1 if pressure else 0
             if self.pressure_windows >= 2:
-                return self.withdraw(now, self.stock_estimate)
+                outcome = 'acked-gain-low' if worse_delivery else 'queue-pressure'
+                return self.withdraw(now, self.stock_estimate, outcome=outcome)
             if window.loss < 0.04:
-                return self.withdraw(now)
+                return self.withdraw(now, reason='loss-cleared', outcome='loss-cleared')
             if not pressure and self.trial is None and window.sent * 10 >= self.minimum * 9:
                 self.proof_until = now + 18
         if self.trial is not None:
             _, baseline, extra = self.trial
             self.cancel_trial(now)
+            self.reason = 'retry-delay'
             offered_gain = window.sent - baseline.sent
             ack_gain = window.received - baseline.received
             # A real bottleneck cannot deliver most of the extra offered bytes.
             # The trial uses valid paced RTX while GCC keeps its normal budget.
-            if (self.pressure(window, baseline) or offered_gain < max(60_000, extra // 3)
-                    or ack_gain * 100 < offered_gain * 55):
+            rejection = self.pressure_reason(window, baseline)
+            if rejection is not None:
+                self.trial_outcome = rejection
+                return None
+            if offered_gain < max(60_000, extra // 3):
+                self.trial_outcome = 'offered-gain-low'
+                return None
+            if ack_gain * 100 < offered_gain * 55:
+                self.trial_outcome = 'acked-gain-low'
                 return None
             proven = min(cap, window.sent, baseline.sent + extra, baseline.sent + ack_gain * 5 // 4)
             if proven < max(350_000, self.minimum * 110 // 100, estimate * 110 // 100):
+                self.trial_outcome = 'rate-gain-low'
                 return None
             candidate = self.candidate
             self.candidate = (now, baseline.sent, proven)
@@ -366,9 +404,11 @@ class LossRateProbe:
                 # A scene change can mimic one useful pulse. Recheck it
                 # separately at a comparable measured sending rate.
                 self.next_probe = now + 1.5
+                self.trial_outcome = self.reason = 'needs-confirmation'
                 return None
             proven = min(proven, candidate[2])
             if proven < max(self.minimum * 110 // 100, estimate * 110 // 100):
+                self.trial_outcome = 'rate-gain-low'
                 return None
             self.candidate = None
             self.minimum = proven
@@ -376,25 +416,47 @@ class LossRateProbe:
             self.pressure_windows = 0
             self.proof_until = now + 18
             self.next_probe = now + 2
+            self.trial_outcome = 'confirmed'
+            self.reason = 'floor-raised'
             return LossRateAdjustment(proven, proven)
-        if (now < self.next_probe or not 0.08 <= window.loss <= 0.32 or window.queue_growth > 10_000_000
-                or window.sent < 250_000):
+        if now < self.next_probe:
+            self.samples.clear()
+            return None
+        self.reason = self.baseline_reason(window)
+        if self.reason != 'collecting-baseline':
             self.samples.clear()
             return None
         self.samples.append(window)
         if len(self.samples) < self.samples.maxlen:
             return None
         baseline = sorted(self.samples, key=lambda w: w.sent)[1]
-        if (any(self.pressure(sample, baseline) for sample in self.samples)
-                or (self.reference is None and (estimate > INITIAL_PROBE_BITRATE or estimate * 10 > baseline.sent * 9))):
+        if any(self.pressure_reason(sample, baseline) for sample in self.samples):
+            self.reason = 'unstable-baseline'
+            return None
+        if self.reference is None and (estimate > INITIAL_PROBE_BITRATE or estimate * 10 > baseline.sent * 9):
+            self.reason = 'estimate-sufficient'
             return None
         extra = min(285_000, max(220_000, baseline.sent // 3), cap - max(estimate, baseline.sent))
         if extra < 80_000:
+            self.reason = 'cap-headroom'
             return None
         if self.reference is None:
             self.stock_estimate = max(GCC_MIN_BITRATE, min(estimate, baseline.received))
         self.trial = (now, baseline, extra)
+        self.reason = 'probe-running'
         return LossRateAdjustment(probe_bps=extra)
+
+    @staticmethod
+    def baseline_reason(window):
+        if window.loss < 0.08:
+            return 'loss-too-low'
+        if window.loss > 0.32:
+            return 'loss-too-high'
+        if window.queue_growth > 10_000_000:
+            return 'queue-growth'
+        if window.sent < 250_000:
+            return 'baseline-rate-low'
+        return 'collecting-baseline'
 
 
 def load_gstreamer():
@@ -961,7 +1023,26 @@ class RtxRateProbe:
         self._lock = threading.Lock()
         self._source = None
         self._pulse = None
+        self._metrics = None
+        self._rtx_meter = None
         payloader.get_static_pad('src').add_probe(gst.PadProbeType.BUFFER | gst.PadProbeType.BUFFER_LIST, self._remember)
+
+    def diagnostics(self):
+        if self._metrics is None:
+            return None
+        metrics = self._metrics.copy()
+        if self._rtx_meter is not None:
+            element, initial = self._rtx_meter
+            count = element.get_property('num-rtx-packets')
+            if type(count) is int and count >= initial:
+                # This native counter includes RTX sent in response to NACKs.
+                metrics['rtxPackets'] = count - initial
+        return metrics
+
+    def _finish_metrics(self):
+        if self._rtx_meter is not None:
+            self._metrics = self.diagnostics()
+            self._rtx_meter = None
 
     def _remember(self, _pad, info):
         if info.type & self.gst.PadProbeType.BUFFER_LIST:
@@ -1002,16 +1083,28 @@ class RtxRateProbe:
                     return element.get_static_pad('src')
 
     def start(self, extra_bps, epoch, duration_ms=1800):
-        if (self._pulse is not None or type(extra_bps) is not int or extra_bps <= 0
+        if self._pulse is not None:
+            return False
+        metrics = {'requestedBps': extra_bps if type(extra_bps) is int and extra_bps > 0 else 0,
+                   'requests': 0, 'chargedBytes': 0}
+        self._metrics = metrics
+        if (type(extra_bps) is not int or extra_bps <= 0
                 or type(duration_ms) is not int or not self._TICK_MS < duration_ms <= 1800 or not self.eligible(epoch)
                 or (self.has_headroom is not None and not self.has_headroom(extra_bps))):
+            metrics['startFailure'] = 'start-blocked'
             return False
         packet_limit = min(self._MAX_BYTES, extra_bps * duration_ms // 8000)
         if packet_limit <= self._ENVELOPE_BYTES + 12:
+            metrics['startFailure'] = 'start-blocked'
             return False
         pad = self._rtx_pad()
         if pad is None:
+            metrics['startFailure'] = 'no-rtx'
             return False
+        rtx = pad.get_parent_element()
+        initial = rtx.get_property('num-rtx-packets') if rtx is not None else None
+        if type(initial) is int and initial >= 0:
+            self._rtx_meter = (rtx, initial)
         started = time.monotonic_ns()
         duration = duration_ms * 1_000_000
         pulse = self._pulse = object()
@@ -1028,6 +1121,7 @@ class RtxRateProbe:
                     or (self.has_headroom is not None and not self.has_headroom(extra_bps))):
                 self._source = None
                 self._pulse = None
+                self._finish_metrics()
                 return False
             allowance = min(packet_limit, extra_bps * elapsed // 8_000_000_000) - charged
             with self._lock:
@@ -1043,6 +1137,8 @@ class RtxRateProbe:
             charged += size + self._ENVELOPE_BYTES
             used.add((ssrc, seq))
             request = self.gst.Structure.new_from_string(f'GstRTPRetransmissionRequest,seqnum=(uint){seq},ssrc=(uint){ssrc}')
+            metrics['requests'] += 1
+            metrics['chargedBytes'] = charged
             pad.send_event(self.gst.Event.new_custom(self.gst.EventType.CUSTOM_UPSTREAM, request))
             return True
 
@@ -1054,6 +1150,7 @@ class RtxRateProbe:
         if self._source is not None:
             self.glib.source_remove(self._source)
             self._source = None
+        self._finish_metrics()
         with self._lock:
             self._packets.clear()
 
@@ -1106,6 +1203,10 @@ class Sender:
         self.loss_windows = DeliveryWindows()
         self.loss_probe = LossRateProbe()
         self.rtx_rate_probe = None
+        self.loss_recovery_counts = dict.fromkeys(
+            ('pathChanges', 'feedbackBatches', 'validWindows', 'trialsStarted', 'rateIncreases', 'vbvResets'), 0)
+        self.loss_latest_window = None
+        self.loss_last_trial = None
         self.video_low_since = None
         self.video_recovery_reset = False
         self.last_video_rate_reset = -float('inf')
@@ -1190,7 +1291,7 @@ class Sender:
         elif kind == 'bitrate':
             self.requested_bitrate = self.valid_bitrate(command['maxBitrate'])
             if self.congestion is not None:
-                self.reset_loss_probe()
+                self.reset_loss_probe('cap-change')
                 self.congestion.set_property('max-bitrate', self.requested_bitrate)
             self.publish_estimate()
         elif kind == 'control':
@@ -1405,13 +1506,13 @@ class Sender:
                         self.glib.idle_add(self.observe_twcc_packet_sizes, epoch, mtu, time.monotonic(), counts)
                     if self.rtx_rate_probe is not None:
                         delivery = tuple(twcc_delivery_packets(packets, sent_after))
-                        if delivery:
-                            self.glib.idle_add(self.observe_loss_probe, epoch, mtu, delivery)
+                        self.glib.idle_add(self.observe_loss_probe, epoch, mtu, delivery)
         return self.gst.PadProbeReturn.OK
 
     def update_packetization_path(self, path):
         if path == self.packetization_path:
             return
+        self.loss_recovery_counts['pathChanges'] += 1
         self.packetization_path = path
         self.packetization_epoch += 1
         self.packetization_feedback = None
@@ -1470,41 +1571,108 @@ class Sender:
         now = time.monotonic()
         if adjustment.minimum == GCC_MIN_BITRATE:
             self.video_recovery_reset = False
-        elif (self.codec == 'h265' and self.video_low_since is not None and now - self.video_low_since >= 4
-              and now - self.last_video_rate_reset >= 30 and self.video_budget(adjustment.minimum) >= 450_000):
-            self.video_recovery_reset = True
+        else:
+            self.loss_recovery_counts['rateIncreases'] += 1
+            if (self.codec in ('h265', 'av1') and self.video_low_since is not None and now - self.video_low_since >= 4
+                    and now - self.last_video_rate_reset >= 30 and self.video_budget(adjustment.minimum) >= 450_000):
+                self.video_recovery_reset = True
         if adjustment.estimate is not None:
             self.congestion.set_property('estimated-bitrate', min(adjustment.estimate, self.requested_bitrate))
         self.publish_estimate()
 
-    def reset_loss_probe(self):
+    def reset_loss_probe(self, outcome='path-reset'):
         if self.rtx_rate_probe is not None:
             self.rtx_rate_probe.cancel()
+        if self.loss_probe.trial is not None:
+            self.finish_loss_trial(self.loss_probe.trial, outcome)
         if self.loss_probe.minimum != GCC_MIN_BITRATE:
             self.apply_loss_adjustment(LossRateAdjustment(GCC_MIN_BITRATE, self.loss_probe.stock_estimate))
         self.loss_probe = LossRateProbe()
+        self.loss_latest_window = None
         cutoff = self.gst.SystemClock.obtain().get_time() if self.packetization_feedback is not None else 0
         self.loss_windows = DeliveryWindows(cutoff)
 
     def observe_loss_probe(self, epoch, mtu, packets):
         if not self.can_probe_rtx(epoch) or self.packetization_feedback[2] != mtu:
             return False
+        self.loss_recovery_counts['feedbackBatches'] += 1
         window = self.loss_windows.record(packets, self.gst.SystemClock.obtain().get_time())
         if window is None:
             return False
+        self.loss_latest_window = window
+        self.loss_recovery_counts['validWindows'] += 1
         now = time.monotonic()
-        was_probing = self.loss_probe.trial is not None
+        trial = self.loss_probe.trial
         adjustment = self.loss_probe.observe(now, window, self.wire_budget(), self.requested_bitrate)
-        if was_probing and self.loss_probe.trial is None:
+        if trial is not None and self.loss_probe.trial is None:
             self.rtx_rate_probe.cancel()
+            outcome = self.loss_probe.trial_outcome
+            self.finish_loss_trial(trial, outcome, window if outcome != 'timed-out' else None)
             self.loss_windows = DeliveryWindows(self.gst.SystemClock.obtain().get_time())
         self.apply_loss_adjustment(adjustment)
         if adjustment is not None and adjustment.probe_bps:
             if self.rtx_rate_probe.start(adjustment.probe_bps, epoch):
+                self.loss_recovery_counts['trialsStarted'] += 1
                 self.loss_windows = DeliveryWindows(self.gst.SystemClock.obtain().get_time())
             else:
-                self.loss_probe.cancel_trial(now)
+                diagnostics = self.rtx_rate_probe.diagnostics() or {}
+                outcome = diagnostics.get('startFailure', 'start-blocked')
+                self.finish_loss_trial(self.loss_probe.trial, outcome)
+                self.loss_probe.cancel_trial(now, outcome)
+                self.loss_probe.reason = 'retry-delay'
         return False
+
+    def finish_loss_trial(self, trial, outcome, window=None):
+        _, baseline, requested = trial
+        diagnostics = self.rtx_rate_probe.diagnostics() or {}
+        reported = {
+            'outcome': outcome or 'start-blocked',
+            'requestedBps': requested,
+            'requests': min(65_535, diagnostics.get('requests', 0)),
+            'chargedBytes': min(65_536, diagnostics.get('chargedBytes', 0)),
+            'baselineSentBps': min(100_000_000, baseline.sent),
+            'baselineAckedBps': min(100_000_000, baseline.received),
+        }
+        if 'rtxPackets' in diagnostics:
+            reported['rtxPackets'] = min(65_535, diagnostics['rtxPackets'])
+        if window is not None:
+            reported.update(sentBps=min(100_000_000, window.sent), ackedBps=min(100_000_000, window.received),
+                            delayRiseMs=self.report_delay_ms(window.delay - baseline.delay))
+        self.loss_last_trial = reported
+
+    @staticmethod
+    def report_delay_ms(nanoseconds):
+        return max(-60_000, min(60_000, nanoseconds // 1_000_000))
+
+    def loss_recovery_stats(self, now):
+        probe = self.loss_probe
+        reason = probe.reason
+        if not self.can_probe_rtx(self.packetization_epoch):
+            phase, reason = 'inactive', 'path-ineligible'
+        elif probe.trial is not None:
+            phase, reason = 'probing', 'probe-running'
+        elif probe.reference is not None:
+            phase = 'holding'
+        elif probe.candidate is not None and now - probe.candidate[0] <= 24:
+            phase = 'confirming'
+        elif now < probe.next_probe:
+            phase = 'cooldown'
+        elif now - probe.last_sample > 3.5:
+            phase, reason = 'waiting-feedback', self.loss_windows.reason or 'no-feedback'
+        else:
+            phase = 'collecting'
+            if self.loss_windows.reason not in (None, 'no-feedback'):
+                reason = self.loss_windows.reason
+        stats = dict(phase=phase, reason=reason, floorBps=probe.minimum,
+                     **{field: min(65_535, count) for field, count in self.loss_recovery_counts.items()})
+        window = self.loss_latest_window
+        if window is not None:
+            stats['window'] = dict(sentBps=min(100_000_000, window.sent), ackedBps=min(100_000_000, window.received),
+                                   packets=min(65_535, window.packets), lostPackets=min(65_535, window.lost),
+                                   queueGrowthMs=self.report_delay_ms(window.queue_growth))
+        if self.loss_last_trial is not None:
+            stats['lastTrial'] = self.loss_last_trial
+        return stats
 
     def set_video_mtu(self, mtu):
         epoch = self.packetization_epoch
@@ -1546,7 +1714,8 @@ class Sender:
         elif target >= 450_000:
             self.video_low_since = None
         if reset_rate_control:
-            self.gpu_video.set_bitrate(target, reset_rate_control=True)
+            if self.gpu_video.set_bitrate(target, reset_rate_control=True):
+                self.loss_recovery_counts['vbvResets'] += 1
             self.last_video_rate_reset = now
         else:
             self.gpu_video.set_bitrate(target)
@@ -1649,13 +1818,19 @@ class Sender:
     def publish_gpu_stats(self):
         if self.failed or self.gpu_video is None:
             return False
+        now = time.monotonic()
         if self.congestion is not None:
-            self.apply_loss_adjustment(self.loss_probe.expire(time.monotonic()))
+            trial = self.loss_probe.trial
+            self.apply_loss_adjustment(self.loss_probe.expire(now))
+            if trial is not None and self.loss_probe.trial is None:
+                self.finish_loss_trial(trial, self.loss_probe.trial_outcome)
             if self.loss_probe.minimum == GCC_MIN_BITRATE and self.loss_probe.trial is None:
                 self.recover_gpu_delivery()
         stats = self.gpu_video.stats()
         if self.congestion is not None:
             stats['congestionEstimateBps'] = self.wire_budget()
+        if self.rtx_rate_probe is not None:
+            stats['rtpRateRecovery'] = self.loss_recovery_stats(now)
         if self.video_payloader is not None:
             packetization = {'mtuBytes': self.video_payloader.get_property('mtu')}
             if self.packetization_last_window is not None:
