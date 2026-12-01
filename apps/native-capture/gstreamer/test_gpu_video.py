@@ -42,6 +42,26 @@ class GpuVideoSettingsTest(unittest.TestCase):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 gpu_video._validate_secure_capture(invalid)
 
+    def test_set_bitrate_updates_bitrate_without_mutating_vbv_buffer_size(self):
+        class FakeEncoder:
+            def __init__(self):
+                self.props = {'bitrate': 1000, 'vbv-buffer-size': 100}
+
+            def get_property(self, name):
+                return self.props[name]
+
+            def set_property(self, name, value):
+                self.props[name] = value
+
+        gv = object.__new__(gpu_video.GpuVideo)
+        gv.encoder = FakeEncoder()
+        gv._lock = gpu_video.threading.Lock()
+        gv._bitrate = 1_000_000
+        gv.set_bitrate(2_000_000)
+        self.assertEqual(gv.encoder.props['bitrate'], 1953)
+        self.assertEqual(gv.encoder.props['vbv-buffer-size'], 100)
+        self.assertEqual(gv._bitrate, 2_000_000)
+
 
 if __name__ == '__main__':
     unittest.main()

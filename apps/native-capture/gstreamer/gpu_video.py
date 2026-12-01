@@ -128,7 +128,7 @@ def _build(gst, pipeline, source, codec, width, height, fps, bitrate_bps, adapte
     if device is None or not device.get_property('hardware') or device.get_property('vendor-id') != 0x10de:
         raise ValueError('The NVIDIA Direct3D11 adapter could not be initialized')
     rate, vbv = _video_rate(bitrate_bps)
-    for name, value in {'gop-size': fps // 2, 'bframes': 0, 'rc-lookahead': 0, 'zerolatency': True,
+    for name, value in {'gop-size': fps * 2, 'bframes': 0, 'rc-lookahead': 0, 'zerolatency': True,
                         'bitrate': rate, 'vbv-buffer-size': vbv}.items():
         encoder.set_property(name, value)
     for name, nick in (('preset', 'p3'), ('tune', 'ultra-low-latency'), ('rc-mode', 'cbr')):
@@ -457,6 +457,8 @@ class GpuVideo:
             raise ValueError('GPU video already observes an RTP pad')
 
     def set_bitrate(self, bitrate_bps):
+        # Only update bitrate at runtime: changing vbv-buffer-size triggers an NVENC
+        # reconfigure with forceIDR=1 in GStreamer nvcodec, causing IDR bursts under congestion.
         rate, _ = _video_rate(bitrate_bps)
         if self.encoder.get_property('bitrate') != rate:
             self.encoder.set_property('bitrate', rate)

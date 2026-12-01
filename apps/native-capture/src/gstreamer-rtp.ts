@@ -119,6 +119,7 @@ interface RtpClient {
   active?: EncoderLane;
   replacement?: EncoderLane;
   bitrateTimer?: ReturnType<typeof setTimeout>;
+  bitrateTimerUrgent?: boolean;
   estimate?: number;
   lastKeyframeRequest?: number;
   lastVideoCaptureUs?: number;
@@ -220,8 +221,19 @@ export class CaptureGstreamerRtpSessions {
     return Math.max(minimumVideoBitrate, videoBudget(settings, wireBps));
   }
   private scheduleBitrate(client: RtpClient): void {
-    client.bitrateTimer ??= setTimeout(() => {
+    const isGpu = client.videoBitrate !== undefined;
+    const isUrgentDecrease = isGpu && client.settings !== undefined
+      && this.bitrateTarget(client) < client.videoBitrate! * 0.9;
+    if (isUrgentDecrease && client.bitrateTimer !== undefined && !client.bitrateTimerUrgent) {
+      clearTimeout(client.bitrateTimer);
       client.bitrateTimer = undefined;
+    }
+    if (client.bitrateTimer !== undefined) return;
+    client.bitrateTimerUrgent = isUrgentDecrease;
+    const delayMs = isGpu ? (isUrgentDecrease ? 100 : 300) : 500;
+    client.bitrateTimer = setTimeout(() => {
+      client.bitrateTimer = undefined;
+      client.bitrateTimerUrgent = false;
       if (!this.clients.has(client) || !client.settings || !client.peer || client.replacement) return;
       const target = this.bitrateTarget(client);
       if (client.videoBitrate !== undefined) {
@@ -235,7 +247,7 @@ export class CaptureGstreamerRtpSessions {
       const current = client.active.bitrate;
       if (current <= videoBudget(client.settings) && Math.abs(target - current) < current * 0.2) return;
       this.subscribe(client, client.settings, target, true);
-    }, 500);
+    }, delayMs);
   }
   private subscribe(client: RtpClient, settings: NativeRtpStart, bitRate: number, replacing: boolean): void {
     if (!('encoders' in this.input)) return;

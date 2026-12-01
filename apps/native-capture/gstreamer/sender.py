@@ -1,14 +1,19 @@
 """GStreamer sender for an already-authorized native-capture session."""
+import ctypes
+from ctypes import wintypes
+import ipaddress
 import json
 import os
 from pathlib import Path
 import queue
 import secrets
+import socket
 import struct
 import sys
 import threading
 import time
 from urllib.parse import quote, urlsplit
+from urllib.request import Request, urlopen
 
 if __name__ == '__main__' and sys.flags.isolated:
     # Only load the packaged module next to this trusted entry point.
@@ -24,9 +29,19 @@ MAX_VIDEO_INBOX = 8
 VIDEO_TAGS = (b'K', b'V')
 VIDEO_LIMIT_BYTES = 4 * 1024 * 1024
 MAX_BITRATE = 40_000_000
+INITIAL_PROBE_BITRATE = 2_500_000
+RELAY_START_BITRATE = 2_000_000
 DIRECT_CANDIDATES = frozenset(('host', 'srflx', 'prflx'))
 CONTROL_LABEL = 'babagan-remote-control-v1'
 TWCC_URI = 'http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01'
+_FAKE_IPV4_NET = ipaddress.IPv4Network('198.18.0.0/15')
+_FAKE_IPV6_NET = ipaddress.IPv6Network('2001:2::/48')
+_ULA_IPV6_NET = ipaddress.IPv6Network('fc00::/7')
+_PUBLIC_DNS_SERVERS = ('223.5.5.5', '119.29.29.29', '8.8.8.8', '1.1.1.1')
+_DOH_ENDPOINTS = (
+    'https://223.5.5.5/resolve?name={host}&type=A',
+    'https://doh.pub/resolve?name={host}&type=A',
+)
 CODECS = {
     'av1': ('av1parse', 'rtpav1pay', 'AV1', 'video/x-av1,stream-format=obu-stream,alignment=tu'),
     'h265': ('h265parse', 'rtph265pay', 'H265', 'video/x-h265,stream-format=byte-stream,alignment=au'),
@@ -134,7 +149,403 @@ def probe(gst):
             if gst.ElementFactory.find(parser) and gst.ElementFactory.find(pay)]
 
 
-def ice_uris(servers):
+def _parse_ip(text):
+    try:
+        return ipaddress.ip_address(text)
+    except ValueError:
+        return None
+
+
+def is_fake_ip(text):
+    addr = _parse_ip(text)
+    if addr is None:
+        return False
+    if isinstance(addr, ipaddress.IPv4Address):
+        return addr in _FAKE_IPV4_NET
+    return addr in _FAKE_IPV6_NET
+
+
+def is_usable_local_ip(text):
+    addr = _parse_ip(text)
+    if addr is None:
+        return False
+    if addr.is_loopback or addr.is_link_local or addr.is_unspecified or addr.is_multicast:
+        return False
+    if isinstance(addr, ipaddress.IPv4Address):
+        return addr not in _FAKE_IPV4_NET
+    return addr not in _FAKE_IPV6_NET and addr not in _ULA_IPV6_NET
+
+
+def should_publish_local_candidate(candidate_text):
+    if not isinstance(candidate_text, str) or not candidate_text.startswith('candidate:'):
+        return True
+    parts = candidate_text.split()
+    if len(parts) < 8 or parts[6] != 'typ':
+        return True
+    if parts[7] != 'host':
+        return True
+    addr = _parse_ip(parts[4])
+    return addr is None or is_usable_local_ip(parts[4])
+
+
+def _discover_windows_physical_ips():
+    """Return (uplink_ipv4s, nice_local_ips) from active non-virtual Windows adapters."""
+    if os.name != 'nt':
+        return [], []
+
+    AF_UNSPEC = 0
+    GAA_FLAGS = 0x0002 | 0x0004 | 0x0008 | 0x0080  # SKIP_ANYCAST|MULTICAST|DNS|INCLUDE_GATEWAYS
+    IF_OPER_STATUS_UP = 1
+    EXCLUDED_IF_TYPES = (24, 53, 131)  # LOOPBACK, PROP_VIRTUAL (Wintun/VPN TUN), TUNNEL
+
+    class SOCKADDR_IN(ctypes.Structure):
+        _fields_ = [('sin_family', ctypes.c_ushort), ('sin_port', ctypes.c_ushort),
+                    ('sin_addr', ctypes.c_ubyte * 4), ('sin_zero', ctypes.c_char * 8)]
+
+    class SOCKADDR_IN6(ctypes.Structure):
+        _fields_ = [('sin6_family', ctypes.c_ushort), ('sin6_port', ctypes.c_ushort),
+                    ('sin6_flowinfo', ctypes.c_uint32), ('sin6_addr', ctypes.c_ubyte * 16),
+                    ('sin6_scope_id', ctypes.c_uint32)]
+
+    class SOCKET_ADDRESS(ctypes.Structure):
+        _fields_ = [('lpSockaddr', ctypes.c_void_p), ('iSockaddrLength', ctypes.c_int)]
+
+    class IP_ADAPTER_UNICAST_ADDRESS_LH(ctypes.Structure):
+        pass
+    IP_ADAPTER_UNICAST_ADDRESS_LH._fields_ = [
+        ('Length', wintypes.ULONG), ('Flags', wintypes.DWORD),
+        ('Next', ctypes.POINTER(IP_ADAPTER_UNICAST_ADDRESS_LH)),
+        ('Address', SOCKET_ADDRESS), ('PrefixOrigin', ctypes.c_int),
+        ('SuffixOrigin', ctypes.c_int), ('DadState', ctypes.c_int),
+        ('ValidLifetime', wintypes.ULONG), ('PreferredLifetime', wintypes.ULONG),
+        ('LeaseLifetime', wintypes.ULONG), ('OnLinkPrefixLength', ctypes.c_ubyte),
+    ]
+
+    class IP_ADAPTER_GATEWAY_ADDRESS_LH(ctypes.Structure):
+        pass
+    IP_ADAPTER_GATEWAY_ADDRESS_LH._fields_ = [
+        ('Length', wintypes.ULONG), ('Reserved', wintypes.DWORD),
+        ('Next', ctypes.POINTER(IP_ADAPTER_GATEWAY_ADDRESS_LH)),
+        ('Address', SOCKET_ADDRESS),
+    ]
+
+    class IP_ADAPTER_ADDRESSES_LH(ctypes.Structure):
+        pass
+    IP_ADAPTER_ADDRESSES_LH._fields_ = [
+        ('Length', wintypes.ULONG), ('IfIndex', wintypes.DWORD),
+        ('Next', ctypes.POINTER(IP_ADAPTER_ADDRESSES_LH)),
+        ('AdapterName', ctypes.c_char_p),
+        ('FirstUnicastAddress', ctypes.POINTER(IP_ADAPTER_UNICAST_ADDRESS_LH)),
+        ('FirstAnycastAddress', ctypes.c_void_p), ('FirstMulticastAddress', ctypes.c_void_p),
+        ('FirstDnsServerAddress', ctypes.c_void_p), ('DnsSuffix', ctypes.c_wchar_p),
+        ('Description', ctypes.c_wchar_p), ('FriendlyName', ctypes.c_wchar_p),
+        ('PhysicalAddress', ctypes.c_ubyte * 8), ('PhysicalAddressLength', wintypes.DWORD),
+        ('Flags', wintypes.DWORD), ('Mtu', wintypes.DWORD), ('IfType', wintypes.DWORD),
+        ('OperStatus', ctypes.c_int), ('Ipv6IfIndex', wintypes.DWORD),
+        ('ZoneIndices', wintypes.DWORD * 16), ('FirstPrefix', ctypes.c_void_p),
+        ('TransmitLinkSpeed', ctypes.c_uint64), ('ReceiveLinkSpeed', ctypes.c_uint64),
+        ('FirstWinsServerAddress', ctypes.c_void_p),
+        ('FirstGatewayAddress', ctypes.POINTER(IP_ADAPTER_GATEWAY_ADDRESS_LH)),
+        ('Ipv4Metric', wintypes.ULONG), ('Ipv6Metric', wintypes.ULONG),
+    ]
+
+    def parse_sa(sa):
+        if not sa.lpSockaddr or sa.iSockaddrLength < 2:
+            return None
+        fam = ctypes.c_ushort.from_address(sa.lpSockaddr).value
+        if fam == socket.AF_INET and sa.iSockaddrLength >= ctypes.sizeof(SOCKADDR_IN):
+            return ipaddress.IPv4Address(bytes(SOCKADDR_IN.from_address(sa.lpSockaddr).sin_addr))
+        if fam == socket.AF_INET6 and sa.iSockaddrLength >= ctypes.sizeof(SOCKADDR_IN6):
+            return ipaddress.IPv6Address(bytes(SOCKADDR_IN6.from_address(sa.lpSockaddr).sin6_addr))
+        return None
+
+    try:
+        iphlpapi = ctypes.WinDLL('iphlpapi')
+        iphlpapi.GetAdaptersAddresses.argtypes = [
+            wintypes.ULONG, wintypes.ULONG, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.POINTER(wintypes.ULONG),
+        ]
+        iphlpapi.GetAdaptersAddresses.restype = wintypes.ULONG
+        size = wintypes.ULONG(32768)
+        buf = ctypes.create_string_buffer(size.value)
+        ret = iphlpapi.GetAdaptersAddresses(AF_UNSPEC, GAA_FLAGS, None, buf, ctypes.byref(size))
+        if ret == 111:  # ERROR_BUFFER_OVERFLOW
+            buf = ctypes.create_string_buffer(size.value)
+            ret = iphlpapi.GetAdaptersAddresses(AF_UNSPEC, GAA_FLAGS, None, buf, ctypes.byref(size))
+        if ret != 0:
+            return [], []
+    except OSError:
+        return [], []
+
+    gw_v4 = []
+    lan_v4 = []
+    gw_v6 = []
+    node = ctypes.cast(buf, ctypes.POINTER(IP_ADAPTER_ADDRESSES_LH))
+    while node:
+        adapter = node.contents
+        node = adapter.Next
+        if adapter.OperStatus != IF_OPER_STATUS_UP or adapter.IfType in EXCLUDED_IF_TYPES:
+            continue
+        has_v4_gw = False
+        has_v6_gw = False
+        gw = adapter.FirstGatewayAddress
+        while gw:
+            ip = parse_sa(gw.contents.Address)
+            if isinstance(ip, ipaddress.IPv4Address) and not is_fake_ip(str(ip)):
+                has_v4_gw = True
+            elif isinstance(ip, ipaddress.IPv6Address) and not ip.is_unspecified:
+                has_v6_gw = True
+            gw = gw.contents.Next
+        adapter_v6 = None
+        uni = adapter.FirstUnicastAddress
+        while uni:
+            ip = parse_sa(uni.contents.Address)
+            if ip is not None and is_usable_local_ip(str(ip)):
+                if isinstance(ip, ipaddress.IPv4Address):
+                    if has_v4_gw:
+                        gw_v4.append((adapter.Ipv4Metric, str(ip)))
+                    else:
+                        lan_v4.append((adapter.Ipv4Metric, str(ip)))
+                elif isinstance(ip, ipaddress.IPv6Address) and has_v6_gw and adapter_v6 is None:
+                    adapter_v6 = (adapter.Ipv6Metric, str(ip))
+            uni = uni.contents.Next
+        if adapter_v6 is not None:
+            gw_v6.append(adapter_v6)
+
+    gw_v4.sort()
+    lan_v4.sort()
+    gw_v6.sort()
+    uplink_v4 = list(dict.fromkeys(ip for _, ip in gw_v4))
+    nice_ips = list(dict.fromkeys([
+        *(ip for _, ip in gw_v4),
+        *(ip for _, ip in lan_v4),
+        *(ip for _, ip in gw_v6),
+    ]))
+    return uplink_v4, nice_ips
+
+
+def _build_dns_a_query(hostname):
+    labels = hostname.rstrip('.').split('.')
+    if not labels or any(not 1 <= len(label) <= 63 for label in labels):
+        return None, None
+    txid = 1 + secrets.randbelow(0xfffe)
+    header = struct.pack('>HHHHHH', txid, 0x0100, 1, 0, 0, 0)
+    try:
+        qname = b''.join(bytes([len(label)]) + label.encode('ascii') for label in labels) + b'\x00'
+    except UnicodeEncodeError:
+        return None, None
+    return txid, header + qname + struct.pack('>HH', 1, 1)
+
+
+def _parse_dns_a_response(data, txid):
+    if len(data) < 12:
+        return []
+    r_txid, flags, qdcount, ancount, _, _ = struct.unpack_from('>HHHHHH', data, 0)
+    if r_txid != txid or (flags & 0x8000) == 0 or (flags & 0x000F) != 0:
+        return []
+    offset = 12
+
+    def skip_name(pos):
+        hops = 0
+        while pos < len(data) and hops < 128:
+            length = data[pos]
+            if length == 0:
+                return pos + 1
+            if (length & 0xC0) == 0xC0:
+                return pos + 2
+            pos += 1 + length
+            hops += 1
+        return len(data)
+
+    for _ in range(qdcount):
+        offset = skip_name(offset) + 4
+        if offset > len(data):
+            return []
+    ips = []
+    for _ in range(ancount):
+        if offset >= len(data):
+            break
+        offset = skip_name(offset)
+        if offset + 10 > len(data):
+            break
+        rtype, rclass, _ttl, rdlen = struct.unpack_from('>HHIH', data, offset)
+        offset += 10
+        if rtype == 1 and rclass == 1 and rdlen == 4 and offset + 4 <= len(data):
+            ips.append(socket.inet_ntoa(data[offset:offset + 4]))
+        offset += rdlen
+    return ips
+
+
+def _query_udp_dns_a_race(hostname, dns_servers=_PUBLIC_DNS_SERVERS, bind_ip=None, timeout=0.5):
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        if bind_ip:
+            sock.bind((bind_ip, 0))
+        pending = {}
+        for server in dns_servers:
+            txid, packet = _build_dns_a_query(hostname)
+            if packet is None:
+                return []
+            pending[txid] = server
+            try:
+                sock.sendto(packet, (server, 53))
+            except OSError:
+                pending.pop(txid, None)
+        if not pending:
+            return []
+        deadline = time.monotonic() + timeout
+        while pending:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            sock.settimeout(remaining)
+            try:
+                response, _ = sock.recvfrom(2048)
+            except OSError:
+                break
+            if len(response) < 2:
+                continue
+            r_txid, = struct.unpack_from('>H', response, 0)
+            if r_txid not in pending:
+                continue
+            pending.pop(r_txid, None)
+            ips = _parse_dns_a_response(response, r_txid)
+            usable = [ip for ip in ips
+                      if isinstance(_parse_ip(ip), ipaddress.IPv4Address) and is_usable_local_ip(ip)]
+            if usable:
+                return usable
+        return []
+    except OSError:
+        return []
+    finally:
+        sock.close()
+
+
+def _query_doh_a(hostname, timeout=1.2):
+    encoded = quote(hostname, safe='.-')
+    for template in _DOH_ENDPOINTS:
+        try:
+            req = Request(template.format(host=encoded), headers={'Accept': 'application/dns-json'})
+            with urlopen(req, timeout=timeout) as resp:
+                payload = json.loads(resp.read(16384).decode('utf-8'))
+            answers = payload.get('Answer', []) if isinstance(payload, dict) else []
+            ips = [item.get('data', '') for item in answers
+                   if isinstance(item, dict) and item.get('type') == 1 and isinstance(item.get('data'), str)]
+            usable = [ip for ip in ips if _parse_ip(ip) is not None and is_usable_local_ip(ip)]
+            if usable:
+                return usable[0]
+        except Exception:
+            continue
+    return None
+
+
+def resolve_ice_hostname(hostname, uplink_ipv4s=(), getaddrinfo_fn=socket.getaddrinfo,
+                         udp_query_fn=_query_udp_dns_a_race, doh_query_fn=_query_doh_a):
+    """Bypass Fake-IP DNS (e.g. Mihomo/Clash TUN 198.18.0.0/15) for non-TLS STUN/TURN hosts."""
+    if not hostname or _parse_ip(hostname) is not None:
+        return None
+    saw_fake = False
+    has_real_v4 = False
+    try:
+        for family, _, _, _, sockaddr in getaddrinfo_fn(hostname, None):
+            ip = sockaddr[0]
+            if is_fake_ip(ip):
+                saw_fake = True
+            elif family == socket.AF_INET and is_usable_local_ip(ip):
+                has_real_v4 = True
+    except OSError:
+        saw_fake = True
+    if has_real_v4 and not saw_fake:
+        return None
+    for bind_ip in (uplink_ipv4s or (None,)):
+        for ip in udp_query_fn(hostname, _PUBLIC_DNS_SERVERS, bind_ip=bind_ip):
+            addr = _parse_ip(ip)
+            if isinstance(addr, ipaddress.IPv4Address) and is_usable_local_ip(ip):
+                return ip
+    return doh_query_fn(hostname)
+
+
+def _find_loaded_dll(prefix):
+    for directory in os.environ.get('PATH', '').split(os.pathsep):
+        if not directory or not os.path.isdir(directory):
+            continue
+        try:
+            for name in os.listdir(directory):
+                low = name.lower()
+                if low.startswith(prefix) and low.endswith('.dll'):
+                    return os.path.join(directory, name)
+        except OSError:
+            continue
+    return None
+
+
+def configure_nice_local_addresses(peer, local_ips):
+    """Bind GstWebRTCNice's NiceAgent to physical local IPs without sinking webrtcbin's floating ice-agent ref."""
+    if os.name != 'nt' or not local_ips:
+        return 0
+    gobject_path = _find_loaded_dll('gobject-2.0')
+    nice_path = _find_loaded_dll('nice-')
+    if not gobject_path or not nice_path:
+        return 0
+    try:
+        gobj = ctypes.CDLL(gobject_path)
+        nice = ctypes.CDLL(nice_path)
+        gobj.g_type_name_from_instance.argtypes = [ctypes.c_void_p]
+        gobj.g_type_name_from_instance.restype = ctypes.c_char_p
+        gobj.g_object_get.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_void_p]
+        gobj.g_object_unref.argtypes = [ctypes.c_void_p]
+        nice.nice_address_new.restype = ctypes.c_void_p
+        nice.nice_address_free.argtypes = [ctypes.c_void_p]
+        nice.nice_address_set_from_string.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+        nice.nice_address_set_from_string.restype = ctypes.c_int
+        nice.nice_agent_add_local_address.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        nice.nice_agent_add_local_address.restype = ctypes.c_int
+    except (OSError, AttributeError):
+        return 0
+
+    wb_ptr = hash(peer)
+    if not wb_ptr or gobj.g_type_name_from_instance(wb_ptr) != b'GstWebRTCBin':
+        return 0
+    ice_ptr = ctypes.c_void_p(0)
+    gobj.g_object_get(wb_ptr, b'ice-agent', ctypes.byref(ice_ptr), None)
+    if not ice_ptr.value:
+        return 0
+    added = 0
+    try:
+        if gobj.g_type_name_from_instance(ice_ptr.value) != b'GstWebRTCNice':
+            return 0
+        agent_ptr = ctypes.c_void_p(0)
+        gobj.g_object_get(ice_ptr.value, b'agent', ctypes.byref(agent_ptr), None)
+        if not agent_ptr.value:
+            return 0
+        try:
+            if gobj.g_type_name_from_instance(agent_ptr.value) != b'NiceAgent':
+                return 0
+            for ip in local_ips:
+                addr = nice.nice_address_new()
+                if not addr:
+                    continue
+                try:
+                    if nice.nice_address_set_from_string(addr, ip.encode('ascii')):
+                        if nice.nice_agent_add_local_address(agent_ptr.value, addr):
+                            added += 1
+                finally:
+                    nice.nice_address_free(addr)
+        finally:
+            gobj.g_object_unref(agent_ptr.value)
+    finally:
+        gobj.g_object_unref(ice_ptr.value)
+    return added
+
+
+def _rewrite_ice_address(parsed, replacement_ip):
+    host = f'[{replacement_ip}]' if ':' in replacement_ip else replacement_ip
+    netloc = f'{host}:{parsed.port}' if parsed.port is not None else host
+    return f'{netloc}?{parsed.query}' if parsed.query else netloc
+
+
+def ice_uris(servers, resolve_host=None):
+    cache = {}
     for server in servers:
         urls = server.get('urls', [])
         if isinstance(urls, str):
@@ -147,6 +558,13 @@ def ice_uris(servers):
             parsed = urlsplit(f'{scheme}://{address}')
             if not parsed.hostname or parsed.username or parsed.path or parsed.fragment:
                 raise ValueError('Invalid ICE server address')
+            # Never replace the hostname on turns: so TLS SNI and certificate verification stay valid.
+            if resolve_host is not None and scheme in ('stun', 'turn'):
+                if parsed.hostname not in cache:
+                    cache[parsed.hostname] = resolve_host(parsed.hostname)
+                resolved = cache[parsed.hostname]
+                if resolved:
+                    address = _rewrite_ice_address(parsed, resolved)
             if scheme == 'stun':
                 yield scheme, f'{scheme}://{address}'
             else:
@@ -223,6 +641,9 @@ class Sender:
         self.last_key_request = 0
         self.last_estimate = None
         self.requested_bitrate = MAX_BITRATE
+        self.requested_video_bitrate = MAX_BITRATE
+        self.add_twcc = False
+        self.transport_rate_seeded = False
         self.failed = False
 
     def fail(self, message):
@@ -289,7 +710,11 @@ class Sender:
             else:
                 self.add_ice(candidate)
         elif kind == 'bitrate':
+            previous_bitrate = self.requested_bitrate
             self.requested_bitrate = self.valid_bitrate(command['maxBitrate'])
+            if previous_bitrate > 0:
+                scaled = int(self.requested_video_bitrate * self.requested_bitrate // previous_bitrate)
+                self.requested_video_bitrate = max(100_000, min(self.requested_bitrate, scaled))
             if self.congestion is not None:
                 self.congestion.set_property('max-bitrate', self.requested_bitrate)
             self.publish_estimate()
@@ -327,8 +752,11 @@ class Sender:
             raise ValueError('Unsupported ICE transport policy')
         if policy == 'relay':
             self.peer.set_property('ice-transport-policy', self.webrtc.WebRTCICETransportPolicy.RELAY)
+        uplink_ipv4s, nice_local_ips = _discover_windows_physical_ips()
+        configure_nice_local_addresses(self.peer, nice_local_ips)
         stun = False
-        for scheme, uri in ice_uris(options.get('iceServers', [])):
+        resolve_host = lambda host: resolve_ice_hostname(host, uplink_ipv4s=uplink_ipv4s)
+        for scheme, uri in ice_uris(options.get('iceServers', []), resolve_host=resolve_host):
             if scheme == 'stun':
                 if not stun:
                     self.peer.set_property('stun-server', uri)
@@ -340,6 +768,7 @@ class Sender:
         for name in ('connection-state', 'ice-connection-state', 'ice-gathering-state'):
             self.peer.connect('notify::' + name, lambda *_: self.glib.idle_add(self.transport_changed))
         add_twcc = gst.ElementFactory.find('rtpgccbwe') is not None
+        self.add_twcc = add_twcc
         if add_twcc:
             self.peer.connect('request-aux-sender', self.make_congestion)
 
@@ -348,8 +777,11 @@ class Sender:
             handle = gpu['monitorHandle']
             if not isinstance(handle, str) or not handle.isascii() or not handle.isdecimal() or not 0 < int(handle) < 2**64:
                 raise ValueError('Invalid authorized DXGI output')
+            self.requested_video_bitrate = self.valid_bitrate(gpu['videoBitrate'])
+            initial_video_bps = (min(self.requested_video_bitrate, INITIAL_PROBE_BITRATE)
+                                 if add_twcc else self.requested_video_bitrate)
             self.gpu_video = gpu_video.create(gst, self.pipeline, codec=codec, width=width, height=height, fps=fps,
-                                              bitrate_bps=self.valid_bitrate(gpu['videoBitrate']), monitor_handle=int(handle),
+                                              bitrate_bps=initial_video_bps, monitor_handle=int(handle),
                                               secure_capture=gpu.get('secureCapture'))
             video_elements = self.gpu_video.elements
             self.glib.timeout_add_seconds(1, self.publish_gpu_stats)
@@ -377,6 +809,7 @@ class Sender:
         bus = self.pipeline.get_bus()
         bus.add_signal_watch()
         bus.connect('message::error', self.pipeline_error)
+        bus.connect('message::latency', self.recalculate_latency)
         if self.pipeline.set_state(gst.State.PLAYING) == gst.StateChangeReturn.FAILURE:
             raise ValueError('GStreamer capture pipeline could not start')
         if self.gpu_video is not None:
@@ -399,6 +832,11 @@ class Sender:
         print(f'GStreamer pipeline error {error.domain}/{error.code} from {message.src.get_name()}',
               file=sys.stderr, flush=True)
         self.fail('GStreamer sender pipeline error')
+
+    def recalculate_latency(self, *_):
+        if self.pipeline is not None and not self.failed:
+            self.pipeline.recalculate_latency()
+        return False
 
     def make(self, name):
         item = self.gst.ElementFactory.make(name)
@@ -460,12 +898,28 @@ class Sender:
         estimator = self.gst.ElementFactory.make('rtpgccbwe')
         if estimator is None:
             return None
+        initial = min(self.requested_bitrate, INITIAL_PROBE_BITRATE)
         estimator.set_property('min-bitrate', 100_000)
-        estimator.set_property('estimated-bitrate', self.requested_bitrate)
+        estimator.set_property('estimated-bitrate', initial)
         estimator.set_property('max-bitrate', self.requested_bitrate)
         self.congestion = estimator
         estimator.connect('notify::estimated-bitrate', lambda *_: self.glib.idle_add(self.publish_estimate))
         return estimator
+
+    def _seed_transport_bitrate(self, direct):
+        if self.congestion is None:
+            return
+        current = self.congestion.get_property('estimated-bitrate')
+        if not direct:
+            relay_cap = min(self.requested_bitrate, RELAY_START_BITRATE)
+            if current > relay_cap:
+                self.congestion.set_property('estimated-bitrate', relay_cap)
+                current = relay_cap
+        if self.gpu_video is not None and self.requested_bitrate > 0:
+            ratio_bps = int(self.requested_video_bitrate * min(self.requested_bitrate, current) // self.requested_bitrate)
+            target_video = max(100_000, min(self.requested_video_bitrate, ratio_bps))
+            self.gpu_video.set_bitrate(target_video)
+        self.publish_estimate()
 
     def publish_estimate(self):
         if self.congestion is not None:
@@ -592,6 +1046,7 @@ class Sender:
             return self.fail('GStreamer could not set the RTP answer')
         self.answer_pending = False
         self.answer_received = True
+        self.recalculate_latency()
         for candidate in self.early_ice:
             self.add_ice(candidate)
         self.early_ice.clear()
@@ -607,6 +1062,9 @@ class Sender:
         self.peer.emit('add-ice-candidate', index, text)
 
     def local_ice(self, _, index, candidate):
+        if candidate and not should_publish_local_candidate(candidate):
+            return
+
         def publish():
             record = {'candidate': candidate, 'sdpMLineIndex': index}
             if self.offer_sent:
@@ -644,9 +1102,18 @@ class Sender:
         self.direct = connected and is_direct_pair(*self.ice_types)
         state = connection, ice, gathering, self.direct, *self.ice_types
         if self.last_state != state:
-            if self.gpu_video is not None and connected and (self.last_state is None
-                    or self.last_state[0] != 'connected' or self.last_state[1] not in ('connected', 'completed')):
-                self.request_keyframe()
+            was_connected = (self.last_state is not None
+                             and self.last_state[0] == 'connected'
+                             and self.last_state[1] in ('connected', 'completed'))
+            if connected and not was_connected:
+                self.recalculate_latency()
+                if self.gpu_video is not None:
+                    self.request_keyframe()
+                if not self.transport_rate_seeded:
+                    self.transport_rate_seeded = True
+                    self._seed_transport_bitrate(self.direct)
+            elif connected and was_connected and not self.direct and self.last_state[3]:
+                self._seed_transport_bitrate(False)
             if gathering == 'complete' and (not self.last_state or self.last_state[2] != 'complete'):
                 if self.offer_sent:
                     self.events.emit('candidate', candidate=None)
