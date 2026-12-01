@@ -200,6 +200,33 @@ describe('screen-share quality uploads', () => {
     }
   });
 
+  it('retains completed packetization windows and rejects raw fields inside the aggregate', async () => {
+    const log = vi.spyOn(fixture.app.log, 'info');
+    const { slug } = await fixture.createMeeting();
+    const joined = await fixture.join(slug, 'Diagnostics');
+    const headers = { cookie: cookiePair(joined.headers['set-cookie']), origin: config.publicBaseUrl.origin };
+    const url = `/api/v1/meetings/${slug}/screen-share-quality`;
+    const link = { link: 1, transport: 'p2p', actualVideo: { codec: 'H265', encoder: 'nvenc', mediaTransport: 'webrtc-rtp' } };
+    const original = { mtuBytes: 1200, windowMtuBytes: 1200, smallSent: 500, smallLost: 84, largeSent: 800, largeLost: 132 };
+    const compact = { mtuBytes: 1160, windowMtuBytes: 1160, smallSent: 510, smallLost: 81, largeSent: 790, largeLost: 126 };
+    const samples = [original, { ...original, mtuBytes: 1160 }, compact]
+      .map((rtpPacketization, index) => ({ at: (index + 1) * 2000, mode: 'p2p',
+      links: [{ ...link, rtc: { encoderTargetMbps: 0.75, rtpPacketization } }] }));
+    const post = (nextSamples: unknown) => fixture.app.inject({
+      method: 'POST', url, headers, payload: { ...payload, role: 'sender', samples: nextSamples }
+    });
+    expect((await post(samples)).statusCode).toBe(204);
+    expect((await post([{ ...samples[0], links: [{ ...link, rtc: {
+      rtpPacketization: { ...original, remoteAddress: '2001:db8::21' }
+    } }] }])).statusCode).toBe(400);
+    const rows = log.mock.calls.filter(([row]) => typeof row === 'object' && row !== null
+      && 'event' in row && row.event === 'screen_share_quality');
+    expect(rows).toEqual([[{
+      event: 'screen_share_quality', meetingKey: expect.stringMatching(/^[a-f0-9]{32}$/),
+      ...payload, role: 'sender', samples
+    }, 'Screen share quality']]);
+  });
+
   it('logs native cadence and keyframe repair aggregates and validates their ranges', async () => {
     const log = vi.spyOn(fixture.app.log, 'info');
     const { slug } = await fixture.createMeeting();

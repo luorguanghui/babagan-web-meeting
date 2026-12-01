@@ -1,4 +1,6 @@
-import { NATIVE_RTP_PROTOCOL, type NativeCaptureRawFrameRate, type NativeVideoCodec } from '@meeting/contracts';
+import { NATIVE_RTP_PROTOCOL, ScreenShareRtpPacketizationSchema, type NativeCaptureRawFrameRate,
+  type NativeVideoCodec, type ScreenShareRtpPacketization } from '@meeting/contracts';
+import { Value } from '@sinclair/typebox/value';
 import { iceCandidateMediaIndex } from './p2p-ice.js';
 import type { RemoteControlTransport } from './remote-control-host.js';
 
@@ -37,6 +39,16 @@ export interface NativeRtpState {
   direct: boolean;
   localCandidateType?: RTCIceCandidateType;
   remoteCandidateType?: RTCIceCandidateType;
+  selectedAddressFamily?: 'IPv4' | 'IPv6';
+}
+
+export interface NativeRtpVideoStats {
+  at: number;
+  capturedFrames?: number;
+  encodedFrames?: number;
+  encoderBitrateBps?: number;
+  congestionEstimateBps?: number;
+  rtpPacketization?: ScreenShareRtpPacketization;
 }
 
 type NativeRtpCandidate = Pick<RTCIceCandidateInit, 'candidate' | 'sdpMLineIndex' | 'sdpMid'>;
@@ -65,6 +77,17 @@ function readCandidate(value: unknown): NativeRtpCandidate | null | undefined {
     ...(typeof value.sdpMid === 'string' && value.sdpMid.length <= 256 ? { sdpMid: value.sdpMid } : {}) };
 }
 
+function counter(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
+function readRtpPacketization(value: unknown): ScreenShareRtpPacketization | undefined {
+  if (!record(value)) return;
+  const { mtuBytes, windowMtuBytes, smallSent, smallLost, largeSent, largeLost } = value;
+  const aggregate = { mtuBytes, windowMtuBytes, smallSent, smallLost, largeSent, largeLost };
+  return Value.Check(ScreenShareRtpPacketizationSchema, aggregate) ? aggregate : undefined;
+}
+
 export class NativeRtpPeer {
   private readonly socket: NativeRtpSocket;
   private state?: NativeRtpState;
@@ -72,6 +95,7 @@ export class NativeRtpPeer {
   private closed = false;
   private started = false;
   private remoteSdp?: string;
+  private videoStats?: NativeRtpVideoStats;
   private readonly controlListeners = new Set<{ message(data: unknown): void; refresh(): void }>();
 
   constructor(private readonly source: NativeRtpSource, private readonly settings: NativeRtpSettings,
@@ -103,6 +127,8 @@ export class NativeRtpPeer {
     this.remoteSdp = sdp;
     return true;
   }
+
+  getVideoStats(): NativeRtpVideoStats | undefined { return this.videoStats; }
 
   candidate(candidate: RTCIceCandidateInit | null): boolean {
     // The browser sends the final null after any per-media empty candidate
@@ -203,9 +229,18 @@ export class NativeRtpPeer {
         if (!connectionState || !iceConnectionState || !iceGatheringState) return;
         this.state = { connectionState, iceConnectionState, iceGatheringState, direct: message.direct === true,
           localCandidateType: member(message.localCandidateType, candidateTypes),
-          remoteCandidateType: member(message.remoteCandidateType, candidateTypes) };
+          remoteCandidateType: member(message.remoteCandidateType, candidateTypes),
+          selectedAddressFamily: member(message.selectedAddressFamily, ['IPv4', 'IPv6'] as const) };
         this.refreshControl();
         this.events.state(this.state);
+        break;
+      }
+      case 'gpu-stats': {
+        // Keep encoded byte counts separate from on-wire RTP throughput.
+        const stats = { capturedFrames: counter(message.capturedFrames), encodedFrames: counter(message.encodedFrames),
+          encoderBitrateBps: counter(message.encoderBitrateBps), congestionEstimateBps: counter(message.congestionEstimateBps),
+          rtpPacketization: readRtpPacketization(message.rtpPacketization) };
+        if (Object.values(stats).some(value => value !== undefined)) this.videoStats = { at: performance.now(), ...stats };
         break;
       }
       case 'control-state':

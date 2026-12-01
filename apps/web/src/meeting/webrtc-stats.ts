@@ -59,6 +59,7 @@ export interface WebRtcMediaStats {
   encoderTargetBitrateMbps?: number;
   packetsDiscardedOnSend?: number;
   selectedCandidateType?: string;
+  selectedCandidateAddressFamily?: 'IPv4' | 'IPv6';
   selectedCandidateUrl?: string;
   relayProtocol?: string;
   nackCount?: number;
@@ -105,19 +106,25 @@ export function summarizeWebRtcStats(
   const remoteInbound = byId.get(stringValue(outbound?.remoteId) ?? '')
     ?? entries.find((value) => value.type === 'remote-inbound-rtp' && mediaKind(value) === 'video'
       && (value.localId === undefined || value.localId === outbound?.id));
-  const transport = entries.find((value) => value.type === 'transport');
+  const videoTransport = byId.get(stringValue(outbound?.transportId ?? inbound?.transportId) ?? '');
+  const transport = videoTransport ?? entries.find((value) => value.type === 'transport');
   const selectedCandidatePairId = stringValue(transport?.selectedCandidatePairId);
   const candidatePair = (selectedCandidatePairId === undefined
     ? undefined
     : byId.get(selectedCandidatePairId)) ?? entries.find((value) => value.type === 'candidate-pair'
-    && value.state === 'succeeded' && (value.nominated === true || value.selected === true));
+    && value.state === 'succeeded' && (value.nominated === true || value.selected === true)
+    && (videoTransport === undefined || value.transportId === videoTransport.id));
   const localCandidate = typeof candidatePair?.localCandidateId === 'string'
     ? byId.get(candidatePair.localCandidateId)
+    : undefined;
+  const remoteCandidate = typeof candidatePair?.remoteCandidateId === 'string'
+    ? byId.get(candidatePair.remoteCandidateId)
     : undefined;
   const connection: WebRtcMediaStats | undefined = candidatePair && compact({
     roundTripTimeMs: secondsToMilliseconds(candidatePair.currentRoundTripTime),
     packetsDiscardedOnSend: numberValue(candidatePair.packetsDiscardedOnSend),
     selectedCandidateType: stringValue(localCandidate?.candidateType),
+    selectedCandidateAddressFamily: selectedCandidateAddressFamily(localCandidate, remoteCandidate),
     relayProtocol: stringValue(localCandidate?.relayProtocol),
     availableOutgoingBitrateMbps: toMbps(candidatePair.availableOutgoingBitrate)
   });
@@ -295,6 +302,23 @@ function stringValue(value: unknown): string | undefined {
   return typeof value === 'string' ? value : undefined;
 }
 
+export function selectedCandidateAddressFamily(local?: StatsRecord, remote?: StatsRecord): WebRtcMediaStats['selectedCandidateAddressFamily'] {
+  const localFamily = candidateAddressFamily(local);
+  const remoteFamily = candidateAddressFamily(remote);
+  return localFamily && remoteFamily && localFamily !== remoteFamily ? undefined : localFamily ?? remoteFamily;
+}
+
+function candidateAddressFamily(candidate?: StatsRecord): WebRtcMediaStats['selectedCandidateAddressFamily'] {
+  const address = stringValue(candidate?.address) ?? stringValue(candidate?.ip);
+  if (!address) return;
+  if (/^(?:\d{1,3}\.){3}\d{1,3}$/.test(address) && address.split('.').every(part => Number(part) < 256)) return 'IPv4';
+  if (!address.includes(':') || !/^[0-9a-f:.]+$/i.test(address)) return;
+  try {
+    const literal = new URL(`http://[${address}]`).hostname;
+    return literal.startsWith('[::ffff:') ? 'IPv4' : 'IPv6';
+  } catch { return undefined; }
+}
+
 function secondsToMilliseconds(value: unknown): number | undefined {
   const number = numberValue(value);
   return number === undefined ? undefined : round(number * 1_000, 1);
@@ -306,7 +330,7 @@ function averageMilliseconds(total: unknown, count: unknown): number | undefined
   return totalNumber === undefined || !countNumber ? undefined : round(totalNumber * 1_000 / countNumber, 2);
 }
 
-function toMbps(value: unknown): number | undefined {
+export function toMbps(value: unknown): number | undefined {
   const bitsPerSecond = numberValue(value);
   return bitsPerSecond === undefined ? undefined : round(bitsPerSecond / 1_000_000, 2);
 }

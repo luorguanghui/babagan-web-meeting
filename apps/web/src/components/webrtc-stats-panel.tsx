@@ -155,6 +155,7 @@ function StatsSection({ title, stats, actualVideo, sender = false }: {
     [t('stats.jitterBuffer'), unit(stats.averageJitterBufferDelayMs, 'ms')],
     [sender ? t('stats.rtcEstimate') : t('stats.bandwidth'), unit(stats.availableOutgoingBitrateMbps, 'Mbps')],
     [t('stats.selectedCandidate'), stats.selectedCandidateType],
+    [t('stats.selectedCandidateAddressFamily'), stats.selectedCandidateAddressFamily],
     [t('stats.selectedCandidateUrl'), stats.selectedCandidateUrl],
     [t('stats.relayProtocol'), stats.relayProtocol],
     [t('stats.limitation'), stats.qualityLimitationReason],
@@ -191,8 +192,14 @@ function EncodingDiagnosticsSection({ diagnostics }: { diagnostics: ReadonlyMap<
       <dl>
         {state.actualVideo && <ActualVideoRows video={state.actualVideo} />}
         <div><dt>{t('stats.selectedProvider')}</dt><dd>{state.provider ?? '—'}</dd></div>
+        {state.selectedAddressFamily
+          && <div><dt>{t('stats.selectedCandidateAddressFamily')}</dt><dd>{state.selectedAddressFamily}</dd></div>}
         <div><dt>{t('stats.profileTarget')}</dt><dd>{bitrate(state.profileTargetBitrateBps)}</dd></div>
         <div><dt>{t('stats.transportCap')}</dt><dd>{bitrate(state.transportBitrateCapBps)}</dd></div>
+        {state.encoderTargetBitrateBps !== undefined
+          && <div><dt>{t('stats.encoderTarget')}</dt><dd>{bitrate(state.encoderTargetBitrateBps)}</dd></div>}
+        {state.rtcEstimateBps !== undefined
+          && <div><dt>{t('stats.rtcEstimate')}</dt><dd>{bitrate(state.rtcEstimateBps)}</dd></div>}
         <div><dt>{t('stats.scale')}</dt><dd>{state.scaleResolutionDownBy.toFixed(2)}×</dd></div>
       </dl>
     </section>)}

@@ -1,4 +1,5 @@
 """GStreamer sender for an already-authorized native-capture session."""
+from collections import deque
 import ctypes
 from ctypes import wintypes
 import ipaddress
@@ -32,7 +33,10 @@ VIDEO_LIMIT_BYTES = 4 * 1024 * 1024
 MAX_BITRATE = 40_000_000
 INITIAL_PROBE_BITRATE = 2_500_000
 RELAY_START_BITRATE = 2_000_000
+TWCC_DELIVERY_FIELDS = ('bitrate-sent', 'bitrate-recv', 'packets-recv', 'packet-loss-pct', 'avg-delta-of-delta')
 VIDEO_PAYLOAD = 96
+RTP_VIDEO_MTU = 1200
+COMPACT_IPV6_VIDEO_MTU = 1160
 DIRECT_CANDIDATES = frozenset(('host', 'srflx', 'prflx'))
 CONTROL_LABEL = 'babagan-remote-control-v1'
 TWCC_URI = 'http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01'
@@ -127,6 +131,82 @@ def selected_candidate_types(pair):
 
 def is_direct_pair(local, remote):
     return local in DIRECT_CANDIDATES and remote in DIRECT_CANDIDATES
+
+
+def ice_pair_path(pair):
+    if pair is None:
+        return None
+    endpoints = []
+    for candidate in (pair.local, pair.remote):
+        stats = candidate.stats if candidate is not None else None
+        address = _parse_ip(getattr(stats, 'ipaddr', ''))
+        port = getattr(stats, 'port', 0)
+        if address is None or not 0 < port <= 65535:
+            return None
+        if address.version == 6 and address.ipv4_mapped is not None:
+            address = address.ipv4_mapped
+        endpoints.append((str(address), port, stats.proto, stats.type))
+    return tuple(endpoints)
+
+
+def ice_path_family(path):
+    if path is not None:
+        version = _parse_ip(path[0][0]).version
+        if _parse_ip(path[1][0]).version == version:
+            return f'IPv{version}'
+    return None
+
+
+def packet_size_loss(packets, sent_after=0, mtu=RTP_VIDEO_MTU):
+    small = small_lost = large = large_lost = 0
+    for packet in packets:
+        # GStreamer records the size and PT in the local send history, even
+        # when the remote feedback reports a packet as missing. Ignore RTX,
+        # audio, and reports with no matching record from this path.
+        payload_type = packet.get_value('payload-type')
+        # GI exposes the unsigned byte as a one-byte bytes object on Windows.
+        if isinstance(payload_type, bytes) and len(payload_type) == 1:
+            payload_type = payload_type[0]
+        if payload_type != VIDEO_PAYLOAD:
+            continue
+        sent = packet.get_value('local-ts')
+        if type(sent) is not int or sent < sent_after or sent == (1 << 64) - 1:
+            continue
+        size, lost = packet.get_value('size'), packet.get_value('lost')
+        if type(size) is not int or type(lost) is not bool:
+            continue
+        if 32 <= size <= 1000:
+            small += 1
+            small_lost += lost
+        elif size >= mtu - 30:
+            large += 1
+            large_lost += lost
+    return small, small_lost, large, large_lost
+
+
+class PacketSizeLossEvidence:
+    def __init__(self):
+        self.window_start = None
+        self.counts = (0, 0, 0, 0)
+        self.matches = 0
+
+    def record(self, now, counts):
+        if self.window_start is None or now - self.window_start > 4:
+            self.window_start = now
+            self.counts = (0, 0, 0, 0)
+            self.matches = 0
+        self.counts = tuple(a + b for a, b in zip(self.counts, counts))
+        if now - self.window_start < 2:
+            return None
+        completed = self.counts
+        small, small_lost, large, large_lost = self.counts
+        # Require independent two-second windows with working smaller
+        # packets and at least half of near-MTU packets lost in each window.
+        matched = small >= 24 and large >= 16 and 20 * small_lost <= small and 2 * large_lost >= large
+        self.matches = self.matches + 1 if matched else 0
+        self.window_start = now
+        self.counts = (0, 0, 0, 0)
+        return completed
 
 
 def load_gstreamer():
@@ -690,6 +770,11 @@ class Sender:
         self.gpu_video = None
         self.audio_source = None
         self.congestion = None
+        self.twcc_session = None
+        self.twcc_feedback = None
+        self.twcc_sampled_at = 0
+        self.twcc_delivery_samples = deque(maxlen=3)
+        self.twcc_previous_budget = None
         self.channel = None
         self.control_state = 'closed'
         self.answer_received = False
@@ -706,6 +791,15 @@ class Sender:
         self.ice_transport = None
         self.ice_pair_handler = None
         self.video_rtp_sender = None
+        self.video_payloader = None
+        self.selected_ice_path = None
+        self.packetization_path = None
+        self.last_packetization_path = None
+        self.packetization_epoch = 0
+        self.packetization_feedback = None
+        self.packetization_compact = False
+        self.packetization_evidence = PacketSizeLossEvidence()
+        self.packetization_last_window = None
         self.hevc_track = None
         self.clock_offset = None
         self.last_pts = {}
@@ -862,7 +956,7 @@ class Sender:
         parser = self.make(parser_name)
         pay = self.make(pay_name)
         pay.set_property('pt', VIDEO_PAYLOAD)
-        pay.set_property('mtu', 1200)
+        pay.set_property('mtu', RTP_VIDEO_MTU)
         if codec in ('h264', 'h265'):
             pay.set_property('config-interval', -1)
             gst.util_set_object_arg(pay, 'aggregate-mode', 'zero-latency')
@@ -963,6 +1057,7 @@ class Sender:
         if media == 'video':
             transceiver.set_property('do-nack', True)
             self.video_rtp_sender = transceiver.get_property('sender')
+            self.video_payloader = pay
         if capsfilter.get_static_pad('src').link(sink) != gst.PadLinkReturn.OK:
             raise ValueError('GStreamer WebRTC RTP track could not link')
         if media == 'video' and self.gpu_video is not None:
@@ -978,7 +1073,79 @@ class Sender:
         estimator.set_property('max-bitrate', self.requested_bitrate)
         self.congestion = estimator
         estimator.connect('notify::estimated-bitrate', lambda *_: self.glib.idle_add(self.publish_estimate))
+        estimator.get_static_pad('src').add_probe(self.gst.PadProbeType.EVENT_UPSTREAM, self.twcc_packet_sizes)
         return estimator
+
+    def twcc_packet_sizes(self, _pad, info):
+        feedback = self.packetization_feedback
+        if feedback is not None:
+            structure = info.get_event().get_structure()
+            if structure is not None and structure.get_name() == 'RTPTWCCPackets':
+                packets = structure.get_value('packets')
+                if isinstance(packets, list):
+                    epoch, sent_after, mtu = feedback
+                    counts = packet_size_loss(packets, sent_after, mtu)
+                    if counts[0] or counts[2]:
+                        self.glib.idle_add(self.observe_twcc_packet_sizes, epoch, mtu, time.monotonic(), counts)
+        return self.gst.PadProbeReturn.OK
+
+    def update_packetization_path(self, path):
+        if path == self.packetization_path:
+            return
+        self.packetization_path = path
+        self.packetization_epoch += 1
+        self.packetization_feedback = None
+        self.packetization_evidence = PacketSizeLossEvidence()
+        self.packetization_last_window = None
+        self.reset_gpu_delivery()
+        if path is None:
+            return
+        if path != self.last_packetization_path:
+            self.last_packetization_path = path
+            self.packetization_compact = False
+        if self.video_payloader is not None:
+            desired = COMPACT_IPV6_VIDEO_MTU if self.packetization_compact else RTP_VIDEO_MTU
+            # Reconcile on resume as a disconnect can cancel a queued pad write.
+            if self.video_payloader.get_property('mtu') != desired:
+                self.set_video_mtu(desired)
+            else:
+                self.arm_packetization_feedback(self.packetization_epoch, desired, self.gst.SystemClock.obtain().get_time())
+
+    def arm_packetization_feedback(self, epoch, mtu, sent_after):
+        path = self.packetization_path
+        if (not self.failed and epoch == self.packetization_epoch and ice_path_family(path) == 'IPv6'
+                and all(endpoint[2] == 'udp' and endpoint[3] in DIRECT_CANDIDATES for endpoint in path)):
+            self.packetization_feedback = (epoch, sent_after, mtu)
+        return False
+
+    def observe_twcc_packet_sizes(self, epoch, mtu, now, counts):
+        feedback = self.packetization_feedback
+        if self.failed or feedback is None or epoch != feedback[0] or mtu != feedback[2]:
+            return False
+        completed = self.packetization_evidence.record(now, counts)
+        if completed is not None:
+            self.packetization_last_window = (mtu, completed)
+        if not self.packetization_compact and self.packetization_evidence.matches >= 2:
+            self.packetization_compact = True
+            self.packetization_feedback = None
+            self.packetization_evidence = PacketSizeLossEvidence()
+            self.set_video_mtu(COMPACT_IPV6_VIDEO_MTU)
+        return False
+
+    def set_video_mtu(self, mtu):
+        epoch = self.packetization_epoch
+
+        def apply(_pad, _info):
+            # Change the property outside of packetization on its streaming
+            # pad, and skip decisions left behind by a path change.
+            if not self.failed and epoch == self.packetization_epoch:
+                self.video_payloader.set_property('mtu', mtu)
+                self.glib.idle_add(self.arm_packetization_feedback, epoch, mtu, self.gst.SystemClock.obtain().get_time())
+                if mtu == COMPACT_IPV6_VIDEO_MTU:
+                    self.glib.idle_add(self.request_keyframe)
+            return self.gst.PadProbeReturn.REMOVE
+
+        self.video_payloader.get_static_pad('sink').add_probe(self.gst.PadProbeType.IDLE, apply)
 
     def _seed_relay_bitrate(self):
         if self.congestion is None:
@@ -1024,6 +1191,66 @@ class Sender:
             self.events.emit('estimated-bitrate', bitsPerSecond=target)
         return False
 
+    def observe_twcc_feedback(self, session, _property):
+        epoch = self.packetization_epoch
+        now = time.monotonic()
+        stats = session.get_property('twcc-stats')
+        if epoch != self.packetization_epoch:
+            return
+        previous = self.twcc_feedback
+        last_pressure = previous[3] if previous is not None and previous[0] == epoch else -float('inf')
+        if stats is None or not all(stats.has_field(key) for key in TWCC_DELIVERY_FIELDS):
+            self.twcc_feedback = (epoch, now, 0, now)
+            return
+        sent, received, acked, loss, delta = (stats.get_value(key) for key in TWCC_DELIVERY_FIELDS)
+        if sent <= 0 or acked < 4 or loss >= 1 or delta > 300_000 or 10 * received < 9 * sent:
+            self.twcc_feedback = (epoch, now, 0, now)
+        else:
+            self.twcc_feedback = (epoch, now, min(sent, received), last_pressure)
+
+    def reset_gpu_delivery(self):
+        self.twcc_feedback = None
+        self.twcc_sampled_at = time.monotonic()
+        self.twcc_previous_budget = None
+        self.twcc_delivery_samples.clear()
+
+    def recover_gpu_delivery(self):
+        current = self.wire_budget()
+        limit = min(self.initial_wire_bitrate, self.requested_bitrate)
+        previous = self.twcc_previous_budget
+        self.twcc_previous_budget = current
+        if not self.direct or current >= limit or (previous is not None and current * 10 < previous * 9):
+            self.twcc_delivery_samples.clear()
+            return
+        if self.twcc_session is None:
+            rtpbin = self.peer.get_by_name('rtpbin')
+            session = rtpbin.emit('get-session', 0) if rtpbin is not None else None
+            if session is None or session.find_property('twcc-stats') is None:
+                return
+            self.twcc_session = session
+            session.connect('notify::twcc-stats', self.observe_twcc_feedback)
+        feedback = self.twcc_feedback
+        if feedback is None:
+            return
+        epoch, at, delivered, last_pressure = feedback
+        if (epoch != self.packetization_epoch or at <= self.twcc_sampled_at
+                or time.monotonic() - at > 1.5 or at - last_pressure < 2):
+            self.twcc_delivery_samples.clear()
+            return
+        self.twcc_sampled_at = at
+        self.twcc_delivery_samples.append(delivered)
+        if len(self.twcc_delivery_samples) < self.twcc_delivery_samples.maxlen:
+            return
+        # Bootstrap out of GCC's low-rate recovery only to a rate confirmed by
+        # actual RTP delivery. Loss or rising delay still drives GCC as usual.
+        target = min(limit, min(self.twcc_delivery_samples) * 9 // 10)
+        latest = self.twcc_feedback
+        if (target * 4 > current * 5 and latest is not None and latest[0] == epoch and latest[3] == last_pressure
+                and self.wire_budget() >= current):
+            self.congestion.set_property('estimated-bitrate', target)
+            self.twcc_delivery_samples.clear()
+            self.publish_estimate()
+
     def request_keyframe(self):
         if self.gpu_video is not None:
             self.gpu_video.request_keyframe()
@@ -1037,7 +1264,19 @@ class Sender:
     def publish_gpu_stats(self):
         if self.failed or self.gpu_video is None:
             return False
-        self.events.emit('gpu-stats', **self.gpu_video.stats())
+        if self.congestion is not None:
+            self.recover_gpu_delivery()
+        stats = self.gpu_video.stats()
+        if self.congestion is not None:
+            stats['congestionEstimateBps'] = self.wire_budget()
+        if self.video_payloader is not None:
+            packetization = {'mtuBytes': self.video_payloader.get_property('mtu')}
+            if self.packetization_last_window is not None:
+                window_mtu, counts = self.packetization_last_window
+                packetization['windowMtuBytes'] = window_mtu
+                packetization.update(zip(('smallSent', 'smallLost', 'largeSent', 'largeLost'), counts))
+            stats['rtpPacketization'] = packetization
+        self.events.emit('gpu-stats', **stats)
         return True
 
     def upstream_video(self, _pad, info, *_):
@@ -1228,6 +1467,7 @@ class Sender:
                 'on-selected-candidate-pair-change', lambda *_: self.glib.idle_add(self.transport_changed)
             ) if transport is not None else None)
         pair = transport.get_selected_candidate_pair() if transport is not None else None
+        self.selected_ice_path = ice_pair_path(pair)
         return selected_candidate_types(pair)
 
     def transport_changed(self):
@@ -1239,7 +1479,9 @@ class Sender:
         connected = connection == 'connected' and ice in ('connected', 'completed')
         self.ice_types = self.refresh_selected_pair() if connected else (None, None)
         self.direct = connected and is_direct_pair(*self.ice_types)
-        state = connection, ice, gathering, self.direct, *self.ice_types
+        path = self.selected_ice_path if connected else None
+        self.update_packetization_path(path)
+        state = connection, ice, gathering, self.direct, *self.ice_types, ice_path_family(path)
         if self.last_state != state:
             was_connected = (self.last_state is not None
                              and self.last_state[0] == 'connected'
@@ -1263,7 +1505,7 @@ class Sender:
                     self.early_local_ice.append(None)
             self.last_state = state
             names = ('connectionState', 'iceConnectionState', 'iceGatheringState', 'direct',
-                     'localCandidateType', 'remoteCandidateType')
+                     'localCandidateType', 'remoteCandidateType', 'selectedAddressFamily')
             self.events.emit('state', **{name: value for name, value in zip(names, state) if value is not None})
         self.update_channel()
         return False

@@ -12,6 +12,18 @@ const ActualVideoSchema = Type.Object({
   mediaTransport: textEnum('webrtc-rtp', 'webrtc-datachannel')
 }, { additionalProperties: false });
 
+const rtpPacketCount = () => Type.Optional(Type.Integer({ minimum: 0, maximum: 65_535 }));
+const rtpMtuBytes = () => Type.Integer({ minimum: 12, maximum: 65_535 });
+export const ScreenShareRtpPacketizationSchema = Type.Object({
+  mtuBytes: rtpMtuBytes(),
+  windowMtuBytes: Type.Optional(rtpMtuBytes()),
+  smallSent: rtpPacketCount(),
+  smallLost: rtpPacketCount(),
+  largeSent: rtpPacketCount(),
+  largeLost: rtpPacketCount()
+}, { additionalProperties: false });
+export type ScreenShareRtpPacketization = Static<typeof ScreenShareRtpPacketizationSchema>;
+
 const RtcQualitySchema = Type.Object({
   codec: Type.Optional(VideoCodecSchema),
   codecProfile: Type.Optional(Type.String({ pattern: '^[a-fA-F0-9]{6}$' })),
@@ -31,6 +43,7 @@ const RtcQualitySchema = Type.Object({
   bitrateMbps: optionalNumber(),
   encoderTargetMbps: optionalNumber(),
   availableOutgoingMbps: optionalNumber(),
+  rtpPacketization: Type.Optional(ScreenShareRtpPacketizationSchema),
   limitation: Type.Optional(textEnum('none', 'cpu', 'bandwidth', 'other')),
   packetsLost: optionalNumber(),
   packetsReceived: optionalNumber(),
@@ -113,6 +126,7 @@ const IceEvidenceSchema = Type.Object({
   directTcpPairs: iceCounter(),
   directSucceededPairs: iceCounter(),
   selectedRelayProtocol: Type.Optional(textEnum('udp', 'tcp', 'tls')),
+  selectedAddressFamily: Type.Optional(textEnum('IPv4', 'IPv6')),
   selectedLocalAdapter: Type.Optional(iceAdapter),
   directLocalAdapters: Type.Optional(Type.Array(iceAdapter, { minItems: 1, maxItems: 5, uniqueItems: true })),
   iceServerUnreachableErrors: iceCounter()

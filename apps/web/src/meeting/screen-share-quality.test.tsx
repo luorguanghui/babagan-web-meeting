@@ -1,4 +1,4 @@
-import { SCREEN_SHARE_QUALITY_BODY_LIMIT, ScreenShareQualityReportSchema, type ScreenShareQualityReport } from '@meeting/contracts';
+import { NATIVE_RTP_PROTOCOL, SCREEN_SHARE_QUALITY_BODY_LIMIT, ScreenShareQualityReportSchema, type ScreenShareQualityReport } from '@meeting/contracts';
 import { Value } from '@sinclair/typebox/value';
 import * as nativeCapture from './native-capture.js';
 import { describe, expect, it, vi } from 'vitest';
@@ -6,6 +6,7 @@ import { ScreenShareQualityRecorder, viewerLinkKey } from './screen-share-qualit
 import { emptyStats } from './software-media/encoder.js';
 import { markNativePlaybackStream } from './software-media/frame-cadence.js';
 import { ApiRequestError } from '../api/client.js';
+import { NativeRtpPeer } from './native-rtp-peer.js';
 
 function report(timestamp: number, frames: number, qpSum: number): RTCStatsReport {
   return new Map([
@@ -46,6 +47,80 @@ function nativePlaybackStream(): MediaStream {
 }
 
 describe('screen sharing quality uploads', () => {
+  it('uploads only valid native RTP packetization aggregates and accepts older sender samples', async () => {
+    const upload = vi.fn<(body: ScreenShareQualityReport) => Promise<void>>().mockResolvedValue(undefined);
+    const recorder = new ScreenShareQualityRecorder('room', 'sender', Promise.resolve('a'.repeat(32)), upload);
+    const socket = Object.assign(new EventTarget(), { readyState: 1, protocol: NATIVE_RTP_PROTOCOL, bufferedAmount: 0,
+      send: vi.fn(), close: vi.fn() });
+    const peer = new NativeRtpPeer({ codecs: ['h265'], signal: new AbortController().signal, open: () => socket },
+      { codec: 'h265', maxBitrate: 10_000_000, audio: false, remoteControl: false, iceServers: [], iceTransportPolicy: 'all' },
+      { offer: vi.fn(), candidate: vi.fn(), state: vi.fn(), error: vi.fn() });
+    const valid = { mtuBytes: 1160, windowMtuBytes: 1200, smallSent: 210, smallLost: 2, largeSent: 628, largeLost: 23 };
+    const payloads = [{ ...valid, remoteAddress: '2001:db8::20' }, { ...valid, mtuBytes: 0 }, { ...valid, windowMtuBytes: 11 },
+      { ...valid, smallLost: -1 }, { ...valid, smallSent: 65_536 }, { ...valid, largeLost: 0.5 },
+      { mtuBytes: 1200 }, undefined];
+    socket.dispatchEvent(new Event('open'));
+    for (const [index, rtpPacketization] of payloads.entries()) {
+      const data = JSON.stringify({ type: 'gpu-stats', encoderBitrateBps: 750_000, rtpPacketization });
+      socket.dispatchEvent(new MessageEvent('message', { data }));
+      const link = { key: peer, transport: 'p2p' as const, nativeRtpStats: peer.getVideoStats() };
+      recorder.sample({ at: (index + 1) * 1000, mode: 'p2p', links: [link] });
+    }
+    peer.close();
+    await recorder.finish();
+    const body = JSON.parse(JSON.stringify(upload.mock.calls[0][0]));
+    expect(Value.Check(ScreenShareQualityReportSchema, body)).toBe(true);
+    expect(body.samples.map((sample: { links: Array<{ rtc?: { rtpPacketization?: unknown } }> }) =>
+      sample.links[0].rtc?.rtpPacketization)).toEqual([
+        valid, undefined, undefined, undefined, undefined, undefined, { mtuBytes: 1200 }, undefined
+      ]);
+    expect(body.samples.at(-1).links[0].rtc).toEqual({ encoderTargetMbps: 0.75 });
+    expect(JSON.stringify(body)).not.toContain('2001:db8');
+    body.samples[0].links[0].rtc.rtpPacketization.smallSent = 65_536;
+    expect(Value.Check(ScreenShareQualityReportSchema, body)).toBe(false);
+  });
+
+  it('keeps supported bitrate and frame telemetry when the API lacks RTP packetization support', async () => {
+    const upload = vi.fn<(body: ScreenShareQualityReport) => Promise<void>>()
+      .mockRejectedValueOnce(new ApiRequestError('unsupported packetization field', 400)).mockResolvedValue(undefined);
+    const recorder = new ScreenShareQualityRecorder('room', 'sender', Promise.resolve('a'.repeat(32)), upload);
+    const key = {};
+    const sample = (at: number, encodedFrames: number) => recorder.sample({ at, mode: 'p2p', links: [{
+      key, transport: 'p2p', nativeRtpStats: { at, encoderBitrateBps: 750_000, encodedFrames,
+        rtpPacketization: { mtuBytes: 1200, smallSent: 200, smallLost: 25, largeSent: 400, largeLost: 50 } }
+    }] });
+    sample(1000, 60);
+    sample(2000, 120);
+    await recorder.finish();
+    expect(upload).toHaveBeenCalledTimes(2);
+    const [original, retry] = upload.mock.calls.map(([body]) => body.samples[1].links[0].rtc);
+    expect(original).toMatchObject({ encoderTargetMbps: 0.75, encodedFps: 60, rtpPacketization: { mtuBytes: 1200 } });
+    expect(retry).toEqual({ ...original, rtpPacketization: undefined });
+  });
+
+  it('reports native RTP encoder targets and valid frame deltas without inventing transmitted bitrate', async () => {
+    const upload = vi.fn<(body: ScreenShareQualityReport) => Promise<void>>().mockResolvedValue(undefined);
+    const recorder = new ScreenShareQualityRecorder('room', 'sender', Promise.resolve('a'.repeat(32)), upload);
+    const key = {};
+    const first = { at: 1000, capturedFrames: 120, encodedFrames: 115, encoderBitrateBps: 625_000,
+      congestionEstimateBps: 900_000, encodedBytes: 100_000 };
+    const second = { ...first, at: 2000, capturedFrames: 180, encodedFrames: 171, encodedBytes: 175_000 };
+    const reset = { ...second, at: 3100, capturedFrames: 1, encodedFrames: 0 };
+    for (const [index, stats] of [first, second, second, reset].entries()) {
+      const link = { key, transport: 'p2p' as const, nativeRtpStats: stats };
+      recorder.sample({ at: (index + 1) * 1000, mode: 'p2p', links: [link] });
+    }
+    await recorder.finish();
+    const payload = JSON.parse(JSON.stringify(upload.mock.calls[0][0]));
+    expect(Value.Check(ScreenShareQualityReportSchema, payload)).toBe(true);
+    expect(payload.samples.map((sample: ScreenShareQualityReport['samples'][number]) => sample.links[0].rtc)).toEqual([
+      { encoderTargetMbps: 0.63, availableOutgoingMbps: 0.9 },
+      { encoderTargetMbps: 0.63, availableOutgoingMbps: 0.9, sourceFps: 60, encodedFps: 56 },
+      { encoderTargetMbps: 0.63, availableOutgoingMbps: 0.9 },
+      { encoderTargetMbps: 0.63, availableOutgoingMbps: 0.9 }
+    ]);
+  });
+
   it('logs actual NVENC RTP and browser RTP fallback separately from the requested engine and ICE route', async () => {
     const upload = vi.fn<(body: ScreenShareQualityReport) => Promise<void>>().mockResolvedValue(undefined);
     const recorder = new ScreenShareQualityRecorder('room', 'sender', Promise.resolve('a'.repeat(32)), upload);

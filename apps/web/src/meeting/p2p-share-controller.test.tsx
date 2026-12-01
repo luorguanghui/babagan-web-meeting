@@ -370,6 +370,32 @@ afterEach(() => {
 });
 
 describe('p2p share controller', () => {
+  it('exposes the native encoder target and wire estimate through the normal loopback session', async () => {
+    const { controller } = makeHarness();
+    const { sockets, binding } = mockNativeRtp();
+    try {
+      await controller.start(makeStream(true, false), nativeShareOptions, [viewers[0]]);
+      const socket = sockets[0];
+      socket.open();
+      socket.receive({ type: 'offer', sdp: mediaSdp });
+      socket.receive({ ...connectedState, selectedAddressFamily: 'IPv6' });
+      socket.receive({ type: 'gpu-stats', encoderBitrateBps: 625_664, congestionEstimateBps: 912_000,
+        capturedFrames: 108, encodedFrames: 100, encodedBytes: 98_765, encoderAdapterLuid: 'private-adapter' });
+      expect((await controller.getQualitySources!())[0]).toMatchObject({
+        encoding: { maxBitrate: bitrate },
+        ice: { selectedPair: { addressFamily: 'IPv6', localCandidateType: 'host', remoteCandidateType: 'srflx' } },
+        nativeRtpStats: { encoderBitrateBps: 625_664, congestionEstimateBps: 912_000, capturedFrames: 108, encodedFrames: 100 }
+      });
+      expect((await controller.getQualitySources!())[0].nativeRtpStats).not.toHaveProperty('encodedBytes');
+      expect((await controller.getQualitySources!())[0].nativeRtpStats).not.toHaveProperty('encoderAdapterLuid');
+      expect(controller.getEncodingDiagnostics!().get(viewers[0].identity)).toMatchObject({
+        encoderTargetBitrateBps: 625_664, rtcEstimateBps: 912_000, selectedAddressFamily: 'IPv6'
+      });
+      socket.receive({ type: 'gpu-stats', encoderBitrateBps: -1, congestionEstimateBps: '900000', capturedFrames: 1.9 });
+      expect((await controller.getQualitySources!())[0].nativeRtpStats).toMatchObject({ capturedFrames: 108 });
+    } finally { await controller.stop(); binding.mockRestore(); }
+  });
+
   it('does not create offers for a share that stopped before its initial ICE credentials arrived', async () => {
     const { controller, fetchIceServers, signaling } = makeHarness();
     const waiting = Promise.withResolvers<RTCIceServer[]>();

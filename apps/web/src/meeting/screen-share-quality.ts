@@ -13,11 +13,12 @@ import {
 } from '@meeting/contracts';
 import { apiNoContent, ApiRequestError } from '../api/client.js';
 import { getNativePacingStats, isNativeCaptureTrack } from './native-capture.js';
+import type { NativeRtpVideoStats } from './native-rtp-peer.js';
 import { readScreenIceQuality, type ScreenIceSource } from './screen-ice-diagnostics.js';
 import type { ScreenCaptureConstraintResult, ScreenSharePublishOptions } from './screen-share.js';
 import type { ProjectStats } from './software-media/encoder.js';
 import { FrameCadence, isNativePlaybackStream } from './software-media/frame-cadence.js';
-import { sameCounter, summarizeWebRtcStats, type WebRtcStatsSnapshot } from './webrtc-stats.js';
+import { sameCounter, summarizeWebRtcStats, toMbps, type WebRtcStatsSnapshot } from './webrtc-stats.js';
 
 type Role = ScreenShareQualityReport['role'];
 type Batch = Pick<ScreenShareQualityReport, 'sequence' | 'samples'>;
@@ -44,6 +45,7 @@ export interface ScreenQualitySource {
   key: object;
   transport: Transport;
   report?: RTCStatsReport;
+  nativeRtpStats?: NativeRtpVideoStats;
   ice?: ScreenIceSource;
   turnProvider?: ScreenShareQualityLink['turnProvider'];
   encoding?: ScreenShareEncoding;
@@ -88,7 +90,7 @@ type SampleInput = Pick<ScreenShareQualitySample, 'at' | 'mode' | 'recovering'> 
 
 export class ScreenShareQualityRecorder {
   private readonly traceId = crypto.randomUUID().replaceAll('-', '');
-  private readonly connections = new WeakMap<object, { link: number; snapshot?: WebRtcStatsSnapshot }>();
+  private readonly connections = new WeakMap<object, { link: number; snapshot?: WebRtcStatsSnapshot; nativeRtpStats?: NativeRtpVideoStats }>();
   private lastLink = 0;
   private sequence = 0;
   private samples: ScreenShareQualitySample[] = [];
@@ -101,6 +103,7 @@ export class ScreenShareQualityRecorder {
   private legacyQualitySchema = false;
   private legacyIceEvidence = false;
   private legacyActualVideo = false;
+  private legacyRtpPacketization = false;
   private retry?: Batch;
   private retryAt = 0;
 
@@ -172,6 +175,23 @@ export class ScreenShareQualityRecorder {
   }
 
   private async uploadReport(report: ScreenShareQualityReport): Promise<void> {
+    if (report.samples.some(sample => sample.links.some(link => link.rtc?.rtpPacketization !== undefined))) {
+      if (!this.legacyRtpPacketization && !this.legacyQualitySchema) {
+        try { return await this.upload(report); }
+        catch (error) {
+          if (!(error instanceof ApiRequestError) || error.status !== 400) throw error;
+        }
+      }
+      await this.uploadReport({
+        ...report, samples: report.samples.map(sample => ({
+          ...sample, links: sample.links.map(link => link.rtc?.rtpPacketization === undefined ? link : ({
+            ...link, rtc: { ...link.rtc, rtpPacketization: undefined }
+          }))
+        }))
+      });
+      this.legacyRtpPacketization = true;
+      return;
+    }
     if (report.samples.some(sample => sample.links.some(link => link.actualVideo !== undefined))) {
       if (!this.legacyActualVideo && !this.legacyQualitySchema) {
         try { return await this.upload(report); }
@@ -240,6 +260,8 @@ export class ScreenShareQualityRecorder {
     const previous = entry.snapshot;
     const snapshot = source.report ? summarizeWebRtcStats([source.report], previous, at) : undefined;
     entry.snapshot = snapshot;
+    const previousNativeRtp = entry.nativeRtpStats;
+    entry.nativeRtpStats = source.nativeRtpStats;
     this.connections.set(source.key, entry);
     const { transport, turnProvider, encoding, project } = source;
     const sending = this.role === 'sender';
@@ -249,7 +271,9 @@ export class ScreenShareQualityRecorder {
       previousNativeCodec: source.previousNativeCodec, rejectedNativeCodecs: source.rejectedNativeCodecs,
       requestedEngine: source.requestedEngine, requestedCodec: source.requestedCodec,
       ice: source.ice && readScreenIceQuality(source.ice, source.report, transport),
-      rtc: readRtcQuality(this.role, snapshot, previous),
+      rtc: sending && source.nativeRtpStats
+        ? readNativeRtpQuality(source.nativeRtpStats, previousNativeRtp)
+        : readRtcQuality(this.role, snapshot, previous),
       project: project && {
         codec: project.codec, width: project.width, height: project.height, implementation: project.implementation,
         nativeCadence: project.implementation ? project.nativeCadence : undefined,
@@ -374,6 +398,20 @@ function readNativePipeline(current: NativeStats['pipeline'], previous: NativeSt
     contentChangedFps: rate(now.contentChangedFrames, before.contentChangedFrames, intervalMs),
     loopbackSentFps: rate(now.sentFrames, before.sentFrames, intervalMs),
     loopbackDroppedFrames: delta(now.droppedFrames, before.droppedFrames)
+  };
+}
+
+function readNativeRtpQuality(current: NativeRtpVideoStats, previous?: NativeRtpVideoStats): ScreenShareRtcQuality {
+  // The sidecar publishes about once per second. A short delivery burst can
+  // carry buffered samples and cannot establish a trustworthy frame interval.
+  const elapsed = previous && current.at - previous.at;
+  const interval = elapsed !== undefined && elapsed >= 500 ? elapsed : undefined;
+  return {
+    encoderTargetMbps: toMbps(current.encoderBitrateBps),
+    availableOutgoingMbps: toMbps(current.congestionEstimateBps),
+    rtpPacketization: previous?.at === current.at ? undefined : current.rtpPacketization,
+    sourceFps: rate(current.capturedFrames, previous?.capturedFrames, interval),
+    encodedFps: rate(current.encodedFrames, previous?.encodedFrames, interval)
   };
 }
 

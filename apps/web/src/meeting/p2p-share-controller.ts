@@ -109,6 +109,9 @@ export interface P2pEncodingDiagnostics {
   actualVideo?: ScreenShareActualVideo;
   profileTargetBitrateBps: number;
   transportBitrateCapBps: number;
+  encoderTargetBitrateBps?: number;
+  rtcEstimateBps?: number;
+  selectedAddressFamily?: NativeRtpState['selectedAddressFamily'];
   scaleResolutionDownBy: number;
   provider?: P2pTurnProvider;
 }
@@ -661,10 +664,14 @@ class P2pShareControllerImpl implements P2pShareController {
     const snapshot = new Map<string, P2pEncodingDiagnostics>();
     for (const [identity, session] of this.nativeSessions) {
       if (session.state === 'closed') continue;
+      const stats = session.peer.getVideoStats();
       snapshot.set(identity, {
         actualVideo: this.activeNativeVideo(session),
         profileTargetBitrateBps: this.activeOptions?.maxBitrate ?? session.maxBitrate,
         transportBitrateCapBps: session.maxBitrate,
+        encoderTargetBitrateBps: stats?.encoderBitrateBps,
+        rtcEstimateBps: stats?.congestionEstimateBps,
+        selectedAddressFamily: session.connected?.selectedAddressFamily,
         scaleResolutionDownBy: 1,
         ...(session.state === 'turn' ? { provider: session.configuration.turnProvider } : {})
       });
@@ -718,10 +725,17 @@ class P2pShareControllerImpl implements P2pShareController {
         requestedEngine: this.activeOptions?.encodingEngine, requestedCodec: this.activeOptions?.codec,
         userCapBps: this.activeOptions?.maxBitrate, key: session.peer, transport: session.state,
         actualVideo: this.activeNativeVideo(session),
+        nativeRtpStats: session.peer.getVideoStats(),
+        encoding: { maxBitrate: session.maxBitrate },
         turnProvider: session.state === 'turn' ? session.configuration.turnProvider : undefined,
         ice: { requestedPolicy, appliedPolicy: requestedPolicy, policyReason,
           state: session.connected?.iceConnectionState ?? 'new', gatheringState: session.connected?.iceGatheringState ?? 'new',
           ageMs: iceElapsedMs(this.nowMs(), session.startedAt), attemptReason: 'initial',
+          selectedPair: session.connected && {
+            addressFamily: session.connected.selectedAddressFamily,
+            localCandidateType: session.connected.localCandidateType,
+            remoteCandidateType: session.connected.remoteCandidateType
+          },
           localCandidateErrors: 0, remoteCandidateErrors: 0 }
       });
     }

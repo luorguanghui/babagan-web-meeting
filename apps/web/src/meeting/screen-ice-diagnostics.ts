@@ -3,13 +3,19 @@ import {
   SCREEN_SHARE_ICE_COUNTER_MAX,
   type ScreenShareIceQuality
 } from '@meeting/contracts';
+import { selectedCandidateAddressFamily } from './webrtc-stats.js';
 
 export type ScreenIceRetryReason = NonNullable<ScreenShareIceQuality['lastRetryReason']>;
 export type ScreenIceAttemptReason = ScreenShareIceQuality['attemptReason'];
 export type ScreenIcePolicyReason = ScreenShareIceQuality['policyReason'];
 export type ScreenIceSource = Pick<ScreenShareIceQuality,
   'requestedPolicy' | 'appliedPolicy' | 'policyReason' | 'state' | 'gatheringState' | 'ageMs' | 'attemptReason'
-  | 'lastRetryReason' | 'lastRetryAgoMs' | 'localCandidateErrors' | 'remoteCandidateErrors'> & { iceServerUnreachableErrors?: number };
+  | 'lastRetryReason' | 'lastRetryAgoMs' | 'localCandidateErrors' | 'remoteCandidateErrors'> & {
+  iceServerUnreachableErrors?: number;
+  selectedPair?: Pick<ScreenShareIceQuality, 'localCandidateType' | 'remoteCandidateType'> & {
+    addressFamily?: IceEvidence['selectedAddressFamily'];
+  };
+};
 
 type Stat = RTCStats & Record<string, unknown>;
 type IceEvidence = NonNullable<ScreenShareIceQuality['evidence']>;
@@ -71,6 +77,7 @@ export function readScreenIceQuality(
   let transportPairId: unknown;
   let videoTransportId: unknown;
   let fallbackPair: Stat | undefined;
+  const nominatedPairsByTransport = new Map<string, Stat>();
   report?.forEach(entry => {
     const stat = entry as Stat;
     if (stat.type === 'transport' && typeof stat.selectedCandidatePairId === 'string') {
@@ -91,7 +98,12 @@ export function readScreenIceQuality(
       } else remoteDirectCandidates = addCounter(remoteDirectCandidates, direct);
     }
     if (stat.type !== 'candidate-pair') return;
-    if (stat.state === 'succeeded' && (stat.nominated === true || stat.selected === true)) fallbackPair ??= stat;
+    if (stat.state === 'succeeded' && (stat.nominated === true || stat.selected === true)) {
+      fallbackPair ??= stat;
+      if (typeof stat.transportId === 'string' && !nominatedPairsByTransport.has(stat.transportId)) {
+        nominatedPairsByTransport.set(stat.transportId, stat);
+      }
+    }
     const local = get(stat.localCandidateId);
     const remote = get(stat.remoteCandidateId);
     const localType = candidateType(local);
@@ -110,13 +122,17 @@ export function readScreenIceQuality(
     }
   });
 
-  const pair = get(get(videoTransportId)?.selectedCandidatePairId) ?? get(transportPairId) ?? fallbackPair;
+  const pair = typeof videoTransportId === 'string'
+    ? get(get(videoTransportId)?.selectedCandidatePairId) ?? nominatedPairsByTransport.get(videoTransportId)
+    : get(transportPairId) ?? fallbackPair;
   const selectedLocal = get(pair?.localCandidateId);
+  const selectedRemote = get(pair?.remoteCandidateId);
   evidence.selectedLocalAdapter = candidateAdapter(selectedLocal);
   evidence.selectedRelayProtocol = relayProtocol(selectedLocal);
+  evidence.selectedAddressFamily = source.selectedPair?.addressFamily ?? selectedCandidateAddressFamily(selectedLocal, selectedRemote);
   if (directLocalAdapters.size > 0) evidence.directLocalAdapters = [...directLocalAdapters].sort();
-  const localCandidateType = candidateType(selectedLocal);
-  const remoteCandidateType = candidateType(get(pair?.remoteCandidateId));
+  const localCandidateType = source.selectedPair?.localCandidateType ?? candidateType(selectedLocal);
+  const remoteCandidateType = source.selectedPair?.remoteCandidateType ?? candidateType(selectedRemote);
   const selectedReason = localCandidateType === 'relay' || remoteCandidateType === 'relay' ? 'relay-pair'
     : localCandidateType && remoteCandidateType ? 'direct-pair'
     : transport === 'turn' && source.appliedPolicy === 'relay' ? 'relay-policy' : 'unknown';

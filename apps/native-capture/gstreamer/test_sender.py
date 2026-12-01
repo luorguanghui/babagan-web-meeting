@@ -2,7 +2,7 @@ import io
 import struct
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock, call
+from unittest.mock import Mock, call, patch
 
 import sender
 
@@ -235,6 +235,111 @@ class SenderOfferTest(unittest.TestCase):
         runtime.peer.emit.assert_called_once_with('create-offer', None, runtime.promise.return_value)
 
 
+class SenderPacketizationTest(unittest.TestCase):
+    def setUp(self):
+        self.gst = SimpleNamespace(PadProbeType=SimpleNamespace(IDLE='idle'), PadProbeReturn=SimpleNamespace(REMOVE='remove'),
+                                   SystemClock=SimpleNamespace(obtain=lambda: SimpleNamespace(get_time=lambda: 1)))
+        self.sender = sender.Sender((Mock(), self.gst, None, None, None), Mock())
+        self.sender.glib.idle_add.side_effect = lambda callback, *args: callback(*args)
+        self.sender.video_payloader = Mock()
+        self.mtu = 1200
+        self.sender.video_payloader.get_property.side_effect = lambda _: self.mtu
+        self.sender.video_payloader.set_property.side_effect = lambda _, mtu: setattr(self, 'mtu', mtu)
+        pad = self.sender.video_payloader.get_static_pad.return_value
+        pad.add_probe.side_effect = lambda _, apply: apply(pad, None)
+        self.sender.request_keyframe = Mock()
+        self.path = (('2606:4700::1', 5000, 'udp', 'host'), ('2606:4700::2', 6000, 'udp', 'prflx'))
+        self.select_path(self.path)
+
+    def select_path(self, path):
+        self.sender.update_packetization_path(path)
+        return self.sender.packetization_epoch
+
+    def reports(self, reports, epoch=None):
+        if epoch is None:
+            epoch = self.sender.packetization_epoch
+        for now, counts in reports:
+            self.sender.observe_twcc_packet_sizes(epoch, self.mtu, now, counts)
+
+    def test_only_repeated_large_packet_loss_changes_mtu_once(self):
+        large_only_loss = (60, 1, 40, 34)
+        self.reports([(0, large_only_loss), (2, large_only_loss)])
+        self.sender.video_payloader.set_property.assert_not_called()
+        self.reports([(4, large_only_loss), (6, large_only_loss), (8, large_only_loss)])
+        self.sender.video_payloader.set_property.assert_called_once_with('mtu', 1160)
+        self.sender.request_keyframe.assert_called_once()
+
+    def test_gpu_stats_distinguish_packet_size_windows_before_and_after_mtu_adjustment(self):
+        self.sender.gpu_video = Mock()
+        self.sender.gpu_video.stats.return_value = {}
+        selective_loss = (60, 1, 40, 34)
+        self.reports([(0, selective_loss), (2, selective_loss), (4, selective_loss)])
+        self.sender.publish_gpu_stats()
+        self.sender.events.emit.assert_called_once_with('gpu-stats', rtpPacketization={
+            'mtuBytes': 1160, 'windowMtuBytes': 1200, 'smallSent': 60, 'smallLost': 1, 'largeSent': 40, 'largeLost': 34,
+        })
+        self.reports([(5, (60, 0, 40, 0)), (7, (60, 0, 40, 0))])
+        self.sender.publish_gpu_stats()
+        self.assertEqual(self.sender.events.emit.call_args, call('gpu-stats', rtpPacketization={
+            'mtuBytes': 1160, 'windowMtuBytes': 1160, 'smallSent': 120, 'smallLost': 0, 'largeSent': 80, 'largeLost': 0,
+        }))
+        self.sender.video_payloader.set_property.assert_called_once_with('mtu', 1160)
+        self.select_path((self.path[0], ('2606:4700::2', 6001, 'udp', 'prflx')))
+        self.sender.publish_gpu_stats()
+        self.assertEqual(self.sender.events.emit.call_args, call('gpu-stats', rtpPacketization={'mtuBytes': 1200}))
+
+    def test_healthy_general_loss_and_missing_small_samples_do_not_shrink_packets(self):
+        samples = [(60, 0, 40, 0), (60, 10, 40, 9), (0, 0, 40, 40)]
+        for counts in samples:
+            self.reports([(0, counts), (2, counts), (4, counts)])
+            self.select_path(None)
+            self.select_path(self.path)
+        self.sender.video_payloader.set_property.assert_not_called()
+
+    def test_evidence_cannot_follow_a_new_pair_or_adjust_a_relay(self):
+        selective_loss = (60, 0, 40, 36)
+        old_epoch = self.sender.packetization_epoch
+        self.reports([(0, selective_loss), (2, selective_loss)])
+        self.select_path((self.path[0], ('2606:4700::2', 6001, 'udp', 'prflx')))
+        self.reports([(4, selective_loss), (6, selective_loss)], old_epoch)
+        self.reports([(4, selective_loss), (6, selective_loss)])
+        self.sender.video_payloader.set_property.assert_not_called()
+        self.reports([(8, selective_loss)])
+        self.sender.video_payloader.set_property.assert_called_once_with('mtu', 1160)
+        self.select_path((self.path[0], ('2606:4700::2', 6100, 'udp', 'relay')))
+        self.reports([(10, selective_loss), (12, selective_loss), (14, selective_loss)])
+        self.assertEqual(self.sender.video_payloader.set_property.call_args_list,
+                         [call('mtu', 1160), call('mtu', 1200)])
+
+    def test_same_new_pair_restores_default_after_disconnect_cancels_pending_write(self):
+        selective_loss = (60, 0, 40, 36)
+        self.reports([(0, selective_loss), (2, selective_loss), (4, selective_loss)])
+        self.assertEqual(self.mtu, 1160)
+        pad = self.sender.video_payloader.get_static_pad.return_value
+        pad.add_probe.side_effect = None
+        next_path = (self.path[0], ('2606:4700::2', 6001, 'udp', 'prflx'))
+        self.select_path(next_path)
+        _, cancelled = pad.add_probe.call_args.args
+        self.select_path(None)
+        cancelled(pad, None)
+        self.assertEqual(self.mtu, 1160)
+        self.select_path(next_path)
+        _, restored = pad.add_probe.call_args.args
+        restored(pad, None)
+        self.assertEqual(self.mtu, 1200)
+
+    def test_twcc_size_stats_use_only_known_video_packets(self):
+        def packet(size, pt, lost, sent=2):
+            fields = {'size': size, 'payload-type': pt, 'lost': lost, 'local-ts': sent}
+            return SimpleNamespace(get_value=fields.get)
+        packets = [packet(1188, bytes((96,)), True), packet(1188, 96, False), packet(400, 96, False),
+                   packet(125, 111, True), packet(1188, 97, True), packet(0, 96, True),
+                   packet(1188, None, True), packet(1100, 96, True), packet(700, 96, None),
+                   packet(1188, 96, True, sent=0), packet(1188, 96, True, sent=(1 << 64) - 1)]
+        self.assertEqual(sender.packet_size_loss(packets, sent_after=1), (1, 0, 2, 1))
+        self.assertEqual(sender.packet_size_loss([packet(1155, 96, False)], sent_after=1, mtu=1160), (0, 0, 1, 0))
+
+
 class SenderCongestionTest(unittest.TestCase):
     def setUp(self):
         self.sender = sender.Sender((Mock(), None, None, None, None), Mock())
@@ -243,6 +348,77 @@ class SenderCongestionTest(unittest.TestCase):
         self.sender.audio_enabled = True
         self.sender.video_bitrate = 2_000_000
         self.sender.congestion = Mock()
+
+    def sample_recovery(self, reports, delivered=650_000, estimates=None, reset_at=None):
+        self.sender.direct = True
+        self.sender.congestion.get_property.return_value = 100_000
+        self.sender.gpu_video.stats.return_value = {'encodedFrames': 100}
+        self.sender.peer = Mock()
+        session = self.sender.peer.get_by_name.return_value.emit.return_value
+        values = {'bitrate-sent': delivered, 'bitrate-recv': delivered, 'packets-recv': 8,
+                  'packet-loss-pct': 0, 'avg-delta-of-delta': 0}
+        session.get_property.return_value.has_field.side_effect = lambda key: key in values
+        session.get_property.return_value.get_value.side_effect = values.get
+        with patch('sender.time.monotonic') as clock:
+            clock.return_value = 9
+            self.sender.publish_gpu_stats()
+            for now, loss, poll in reports:
+                clock.return_value = now
+                if estimates is not None and now in estimates:
+                    self.sender.congestion.get_property.return_value = estimates[now]
+                if now == reset_at:
+                    self.sender.reset_gpu_delivery()
+                if loss is not None and session.connect.call_args:
+                    values['packet-loss-pct'] = loss
+                    _, callback = session.connect.call_args.args
+                    callback(session, None)
+                if poll:
+                    self.sender.publish_gpu_stats()
+
+    def test_recovers_to_less_than_the_rate_already_delivered_without_loss(self):
+        self.sample_recovery([(10, 0, True), (11, 0, True), (12, 0, True)])
+        self.sender.congestion.set_property.assert_called_once_with('estimated-bitrate', 585_000)
+        self.assertIn('congestionEstimateBps', self.sender.events.emit.call_args.kwargs)
+
+    def test_recent_packet_loss_blocks_rate_recovery_even_if_latest_report_was_clean(self):
+        self.sample_recovery([(10, 0, True), (11, 0, True), (11.9, 13, False), (12, 0, True)])
+        self.sender.congestion.set_property.assert_not_called()
+
+    def test_fresh_congestion_decrease_discards_prior_delivery_samples(self):
+        self.sample_recovery([(10, 0, True), (11, 0, True), (12, 0, True)], estimates={11: 400_000, 12: 100_000})
+        self.sender.congestion.set_property.assert_not_called()
+
+    def test_recovery_cannot_exceed_the_selected_session_limit(self):
+        self.sender.requested_bitrate = 500_000
+        self.sample_recovery([(10, 0, True), (11, 0, True), (12, 0, True)])
+        self.sender.congestion.set_property.assert_called_once_with('estimated-bitrate', 500_000)
+
+    def test_new_path_cannot_reuse_previous_delivery_windows(self):
+        self.sample_recovery([(10, 0, True), (11, 0, True), (11.5, None, False), (12, 0, True)], reset_at=11.5)
+        self.sender.congestion.set_property.assert_not_called()
+
+    def test_feedback_callback_crossing_a_path_change_does_not_publish_old_delivery(self):
+        session = Mock()
+        fields = {'bitrate-sent': 650_000, 'bitrate-recv': 650_000, 'packets-recv': 8,
+                  'packet-loss-pct': 0, 'avg-delta-of-delta': 0}
+        session.get_property.return_value.get_value.side_effect = fields.get
+
+        def switched_path(_key):
+            self.sender.packetization_epoch += 1
+            self.sender.reset_gpu_delivery()
+            return session.get_property.return_value
+
+        session.get_property.side_effect = switched_path
+        self.sender.observe_twcc_feedback(session, None)
+        self.assertIsNone(self.sender.twcc_feedback)
+
+    def test_stale_or_underused_delivery_is_not_evidence_for_rate_recovery(self):
+        self.sample_recovery([(10, 0, True), (11, None, True), (12, None, True)])
+        self.sender.congestion.set_property.assert_not_called()
+
+        self.setUp()
+        self.sample_recovery([(10, 0, True), (11, 0, True), (12, 0, True)], delivered=45_000)
+        self.sender.congestion.set_property.assert_not_called()
 
     def test_applies_each_tighter_wire_budget_before_a_rebound(self):
         self.sender.congestion.get_property.return_value = 1_500_000

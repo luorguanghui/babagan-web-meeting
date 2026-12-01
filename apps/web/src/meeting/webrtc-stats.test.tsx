@@ -210,4 +210,32 @@ describe('WebRTC screen-share statistics', () => {
     expect(current.sender?.selectedCandidateType).toBe('relay');
     expect(current.sender?.selectedCandidateUrl).toBe('turn:turn.cloudflare.com:3478?transport=udp');
   });
+
+  it('reports only the selected ICE address family even when the local address is masked', () => {
+    const values = report({
+      video: { id: 'video', type: 'inbound-rtp', kind: 'video' },
+      transport: { id: 'transport', type: 'transport', selectedCandidatePairId: 'selected' },
+      selected: { id: 'selected', type: 'candidate-pair', state: 'succeeded', localCandidateId: 'local', remoteCandidateId: 'remote' },
+      local: { id: 'local', type: 'local-candidate', candidateType: 'host', address: 'hidden.local' },
+      remote: { id: 'remote', type: 'remote-candidate', candidateType: 'host', address: '2001:db8::20' }
+    });
+    const snapshot = summarizeWebRtcStats([values]);
+    expect(snapshot.receiver).toMatchObject({ selectedCandidateAddressFamily: 'IPv6' });
+    expect(JSON.stringify(snapshot)).not.toMatch(/hidden\.local|2001:db8/);
+  });
+
+  it('reports the video path when the representative peer has multiple transports', () => {
+    const values = report({
+      audioTransport: { id: 'audioTransport', type: 'transport', selectedCandidatePairId: 'audioPair' },
+      audioPair: { id: 'audioPair', type: 'candidate-pair', localCandidateId: 'audioLocal', currentRoundTripTime: 0.150 },
+      audioLocal: { id: 'audioLocal', type: 'local-candidate', candidateType: 'relay', address: '192.0.2.1' },
+      video: { id: 'video', type: 'inbound-rtp', kind: 'video', transportId: 'videoTransport' },
+      videoTransport: { id: 'videoTransport', type: 'transport', selectedCandidatePairId: 'videoPair' },
+      videoPair: { id: 'videoPair', type: 'candidate-pair', localCandidateId: 'videoLocal', currentRoundTripTime: 0.036 },
+      videoLocal: { id: 'videoLocal', type: 'local-candidate', candidateType: 'host', address: '2001:db8::1' }
+    });
+    expect(summarizeWebRtcStats([values]).receiver).toMatchObject({
+      selectedCandidateAddressFamily: 'IPv6', selectedCandidateType: 'host', roundTripTimeMs: 36
+    });
+  });
 });
