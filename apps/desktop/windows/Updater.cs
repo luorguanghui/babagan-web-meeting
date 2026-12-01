@@ -71,7 +71,7 @@ namespace Babagan {
       } catch { Change("error", "更新准备失败，当前会议不受影响。"); }
     }
     internal static void ValidatePayload(string stage) {
-      foreach (var file in new[] { "Babagan.Client.exe", "Babagan.exe", "Microsoft.Web.WebView2.Core.dll", "Microsoft.Web.WebView2.WinForms.dll", "WebView2Loader.dll", "apps/native-capture/dist/desktop-host.js" })
+      foreach (var file in new[] { "Babagan.Client.exe", "Babagan.exe", "Babagan.Service.exe", "Babagan.Agent.exe", "Babagan.SecureCapture.exe", "Microsoft.Web.WebView2.Core.dll", "Microsoft.Web.WebView2.WinForms.dll", "WebView2Loader.dll", "apps/native-capture/dist/desktop-host.js" })
         if (!File.Exists(Package.Child(stage, file))) throw new InvalidDataException("客户端安装包不完整。");
     }
     internal static void ValidateReceipt(string stage, string expectedVersion, long expectedSequence) {

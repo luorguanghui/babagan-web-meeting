@@ -5,6 +5,7 @@ import { NATIVE_VIDEO_CODECS, P2P_MESSAGE_MAX_BYTES, screenVideoBitrateBudget,
 import { WebSocket, type RawData } from 'ws';
 import type { CaptureNvencStreams, NativeNvencSubscription } from './nvenc-http.js';
 import type { NvencFrame } from './nvenc.js';
+import type { SecureCaptureConfig } from './capture.js';
 
 const maxPeers = 4;
 const maxAudioBytes = 4096;
@@ -32,7 +33,7 @@ export type NativeRtpCommand = NativeRtpStart | { type: 'answer'; sdp: string }
   | { type: 'bitrate'; maxBitrate: number };
 type SidecarCommand = Exclude<NativeRtpCommand, NativeRtpStart> | { type: 'video-bitrate'; videoBitrate: number };
 type RtpFormat = NativeCaptureFormat | NativeCaptureGpuFormat;
-interface GpuRtpOptions { monitorHandle: string; videoBitrate: number }
+interface GpuRtpOptions { monitorHandle: string; videoBitrate: number; secureCapture?: SecureCaptureConfig }
 export interface NativeRtpPeer {
   readonly done: Promise<void>;
   control(command: SidecarCommand): void;
@@ -129,7 +130,7 @@ export class CaptureGstreamerRtpSessions {
   private closed = false;
   constructor(private readonly runtime: NativeRtpRuntime, private readonly format: RtpFormat,
     private readonly codecs: readonly NativeVideoCodec[],
-    private readonly input: { encoders: CaptureNvencStreams } | { monitorHandle: string }) {}
+    private readonly input: { encoders: CaptureNvencStreams } | { monitorHandle: string; getSecureCapture?: () => SecureCaptureConfig | undefined }) {}
 
   get hasRoom(): boolean { return !this.closed && this.clients.size < maxPeers && this.peers.size < maxPeers; }
   accept(socket: WebSocket): void {
@@ -172,7 +173,10 @@ export class CaptureGstreamerRtpSessions {
         this.fail(client, 'The selected wire bitrate is too low for native RTP.'); return;
       }
       client.settings = next;
-      const gpu = 'monitorHandle' in this.input ? { ...this.input, videoBitrate: videoBps } : undefined;
+      const secureCapture = 'monitorHandle' in this.input ? this.input.getSecureCapture?.() : undefined;
+      const gpu = 'monitorHandle' in this.input
+        ? { monitorHandle: this.input.monitorHandle, videoBitrate: videoBps, ...(secureCapture ? { secureCapture } : {}) }
+        : undefined;
       if (gpu) client.videoBitrate = videoBps;
       const peer = this.runtime.start(this.format, next, event => {
         if (!this.clients.has(client)) return;

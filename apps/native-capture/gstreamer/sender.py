@@ -349,7 +349,8 @@ class Sender:
             if not isinstance(handle, str) or not handle.isascii() or not handle.isdecimal() or not 0 < int(handle) < 2**64:
                 raise ValueError('Invalid authorized DXGI output')
             self.gpu_video = gpu_video.create(gst, self.pipeline, codec=codec, width=width, height=height, fps=fps,
-                                              bitrate_bps=self.valid_bitrate(gpu['videoBitrate']), monitor_handle=int(handle))
+                                              bitrate_bps=self.valid_bitrate(gpu['videoBitrate']), monitor_handle=int(handle),
+                                              secure_capture=gpu.get('secureCapture'))
             video_elements = self.gpu_video.elements
             self.glib.timeout_add_seconds(1, self.publish_gpu_stats)
         else:
@@ -378,6 +379,8 @@ class Sender:
         bus.connect('message::error', self.pipeline_error)
         if self.pipeline.set_state(gst.State.PLAYING) == gst.StateChangeReturn.FAILURE:
             raise ValueError('GStreamer capture pipeline could not start')
+        if self.gpu_video is not None:
+            self.gpu_video.start_secure_bridge()
         if options.get('remoteControl') is True and policy == 'all':
             channel_options = gst.Structure.new_empty('application/data-channel')
             for key, value in (('negotiated', True), ('ordered', True), ('id', 24)):
@@ -684,6 +687,8 @@ class Sender:
         try:
             self.loop.run()
         finally:
+            if self.gpu_video is not None:
+                self.gpu_video.stop()
             if self.pipeline is not None:
                 self.pipeline.set_state(self.gst.State.NULL)
         return 1 if self.failed else 0

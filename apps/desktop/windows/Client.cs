@@ -40,27 +40,39 @@ namespace Babagan {
     }
   }
   internal sealed class MeetingWindow : Form {
-    readonly WebView2 web = new WebView2(); readonly DesktopHelper helper = new DesktopHelper(); readonly CancellationTokenSource cancel = new CancellationTokenSource();
-    readonly ClientUpdater updater; readonly RemoteControl remoteControl; readonly string health; readonly Label status = new Label(); readonly EventWaitHandle open; readonly System.Windows.Forms.Timer poll;
+    readonly WebView2 web = new WebView2(); readonly DesktopHelper helper = new DesktopHelper(); readonly PrivilegedHost privilegedHost = new PrivilegedHost(); readonly CancellationTokenSource cancel = new CancellationTokenSource();
+    readonly ClientUpdater updater; readonly RemoteControl remoteControl; readonly string health;
+    readonly Panel footer = new Panel { Dock = DockStyle.Bottom, Height = 28 };
+    readonly Label status = new Label();
+    readonly LinkLabel serviceAction = new LinkLabel();
+    readonly EventWaitHandle open; readonly System.Windows.Forms.Timer poll;
     readonly DisplayPicker displayPicker;
     readonly System.Windows.Forms.Timer captureStartup = new System.Windows.Forms.Timer { Interval = 18000 };
     readonly Dictionary<CoreWebView2PermissionKind, CoreWebView2PermissionState> permissions = new Dictionary<CoreWebView2PermissionKind, CoreWebView2PermissionState>();
     ulong navigationId;
     bool captureDocumentReady;
     Screen pickerMonitor;
-    bool joined, closing, initialized, resourcesDisposed; string updateState = "current";
+    bool joined, closing, initialized, resourcesDisposed, enablingService; string updateState = "current";
     internal MeetingWindow(string healthFile) {
       health = healthFile; Text = "Babagan · 会议"; Width = 1240; Height = 840; MinimumSize = new Size(860, 620); StartPosition = FormStartPosition.CenterScreen;
       Icon = System.Drawing.Icon.ExtractAssociatedIcon(Application.ExecutablePath); BackColor = ColorTranslator.FromHtml("#fff7ed");
       Font = new Font("Microsoft YaHei UI", 9);
-      web.Dock = DockStyle.Fill; status.Dock = DockStyle.Bottom; status.Height = 28; status.Padding = new Padding(12, 5, 0, 0); status.ForeColor = ColorTranslator.FromHtml("#68412b"); status.Text = "正在准备会议…";
-      Controls.Add(web); Controls.Add(status);
+      web.Dock = DockStyle.Fill;
+      status.Dock = DockStyle.Fill; status.Padding = new Padding(12, 5, 0, 0); status.ForeColor = ColorTranslator.FromHtml("#68412b"); status.Text = "正在准备会议…";
+      serviceAction.Dock = DockStyle.Right; serviceAction.AutoSize = true; serviceAction.Padding = new Padding(8, 5, 14, 0);
+      serviceAction.LinkColor = ColorTranslator.FromHtml("#a94300"); serviceAction.ActiveLinkColor = ColorTranslator.FromHtml("#78350f");
+      serviceAction.LinkBehavior = LinkBehavior.HoverUnderline; serviceAction.Visible = false;
+      serviceAction.LinkClicked += async (_, e) => await EnablePrivilegedServiceAsync();
+      footer.BackColor = BackColor; footer.Controls.Add(status); footer.Controls.Add(serviceAction);
+      Controls.Add(web); Controls.Add(footer);
       open = new EventWaitHandle(false, EventResetMode.AutoReset, Package.MutexName + ".open");
       updater = new ClientUpdater(Package.Root, AppDomain.CurrentDomain.BaseDirectory, () => joined || helper.CaptureActive, UpdateChanged);
       var clock = Stopwatch.StartNew();
       displayPicker = new DisplayPicker(() => clock.ElapsedMilliseconds, RevokeDesktopCapture);
       remoteControl = new RemoteControl(this, () => !closing && joined && displayPicker.Capturing && helper.CaptureActive,
-        id => Reply(new { v = 1, @event = "remoteControl.stopped", sessionId = id }));
+        id => Reply(new { v = 1, @event = "remoteControl.stopped", sessionId = id }),
+        () => privilegedHost.Connected ? (IRemoteInputBackend)privilegedHost : null);
+      privilegedHost.StateChanged += () => Ui(SyncPrivilegedState);
       SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
       SystemEvents.SessionSwitch += OnSessionSwitch;
       helper.ActivityChanged += (sessionId, capturing) => {
@@ -89,8 +101,8 @@ namespace Babagan {
         if (closing) return;
         if ((joined || helper.CaptureActive) && MessageBox.Show("关闭客户端会离开会议并停止本机共享。是否继续？", "Babagan", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) { e.Cancel = true; return; }
         displayPicker.RotateEpoch(false); remoteControl.Stop(); closing = true; cancel.Cancel(); poll.Stop();
-        // Stop our own helper before permitting a pending update to activate.
-        helper.Dispose(); joined = false; helper.CaptureActive = false; updater.TryActivate();
+        // Stop our own helper and privileged agent before permitting a pending update to activate.
+        helper.Dispose(); privilegedHost.Dispose(); joined = false; helper.CaptureActive = false; updater.TryActivate();
       };
     }
     void Ui(Action action) { if (closing || IsDisposed || !IsHandleCreated) return; try { BeginInvoke(action); } catch (InvalidOperationException) {} }
@@ -144,13 +156,54 @@ namespace Babagan {
             captureDocumentReady = e.IsSuccess;
             RefreshPickerEpoch();
           }
-          if (!closing) status.Text = e.IsSuccess ? "Babagan · Windows 客户端 " + Package.Version : "网页连接失败，请检查网络后重新打开客户端。";
+          if (!closing) status.Text = e.IsSuccess ? DefaultStatusText() : "网页连接失败，请检查网络后重新打开客户端。";
         };
         await displayPicker.Register(web.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync);
         if (health != null) File.WriteAllText(health, "ready");
         initialized = true; web.CoreWebView2.Navigate(Package.ClientStartUrl(launch));
+        StartPrivilegedConnect();
         updater.TryActivate(); await updater.Check(cancel.Token);
       } catch { status.Text = "客户端启动失败。请检查网络，或重新运行安装器修复。"; }
+    }
+    string DefaultStatusText() {
+      return "Babagan · Windows 客户端 " + Package.Version + (privilegedHost.Connected ? " · 高权限远控已就绪" : "");
+    }
+    void StartPrivilegedConnect() {
+      if (closing) return;
+      Task.Run(() => privilegedHost.TryConnect(1500)).ContinueWith(t => Ui(SyncPrivilegedState), TaskScheduler.Default);
+    }
+    void SyncPrivilegedState() {
+      if (closing || IsDisposed) return;
+      if (privilegedHost.Connected) {
+        helper.SetSecureCaptureConfig(privilegedHost.CapturePipeName, privilegedHost.CaptureToken);
+        serviceAction.Visible = false;
+      } else {
+        helper.SetSecureCaptureConfig(null, null);
+        if (PrivilegedHost.HasServiceBinaries(AppDomain.CurrentDomain.BaseDirectory)) {
+          var svc = PrivilegedHost.QueryServiceStatus();
+          serviceAction.Text = svc.Installed && !svc.UpToDate ? "更新 UAC/管理员远控服务" : "启用 UAC/管理员远控";
+          serviceAction.Enabled = !enablingService;
+          serviceAction.Visible = true;
+        } else {
+          serviceAction.Visible = false;
+        }
+      }
+      if (captureDocumentReady && !enablingService) status.Text = DefaultStatusText();
+    }
+    async Task EnablePrivilegedServiceAsync() {
+      if (closing || enablingService) return;
+      enablingService = true;
+      serviceAction.Enabled = false;
+      status.Text = "正在启用 UAC / 管理员远控服务（请在系统弹窗中确认）…";
+      try {
+        bool installed = await Task.Run(() => PrivilegedHost.InstallOrUpgradeServiceElevated(AppDomain.CurrentDomain.BaseDirectory));
+        if (installed && !closing) {
+          await Task.Run(() => privilegedHost.TryConnect(3000));
+        }
+      } finally {
+        enablingService = false;
+        Ui(SyncPrivilegedState);
+      }
     }
     void External(string value) {
       Uri uri; if (!Uri.TryCreate(value, UriKind.Absolute, out uri) || uri.Scheme != "https" || uri.UserInfo.Length != 0) return;
@@ -266,7 +319,7 @@ namespace Babagan {
         downloadedBytes = current.downloadedBytes, totalBytes = current.totalBytes, updateRevision = current.updateRevision });
     }
     protected override void Dispose(bool disposing) {
-      if (disposing && !resourcesDisposed) { resourcesDisposed = true; closing = true; SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged; SystemEvents.SessionSwitch -= OnSessionSwitch; displayPicker.Stop(null, false); captureStartup.Dispose(); remoteControl.Dispose(); cancel.Cancel(); helper.Dispose(); poll.Dispose(); open.Dispose(); web.Dispose(); cancel.Dispose(); }
+      if (disposing && !resourcesDisposed) { resourcesDisposed = true; closing = true; SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged; SystemEvents.SessionSwitch -= OnSessionSwitch; displayPicker.Stop(null, false); captureStartup.Dispose(); remoteControl.Dispose(); cancel.Cancel(); helper.Dispose(); privilegedHost.Dispose(); poll.Dispose(); open.Dispose(); web.Dispose(); cancel.Dispose(); }
       base.Dispose(disposing);
     }
   }

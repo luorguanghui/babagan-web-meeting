@@ -10,6 +10,27 @@ $source = Join-Path $projectRoot 'apps/desktop/windows'
 $native = Join-Path $projectRoot 'apps/native-capture/windows'
 $compiler = Join-Path $env:WINDIR 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
 if (-not (Test-Path -LiteralPath $compiler)) { throw '.NET Framework compiler is required.' }
+function Find-VcVars64 {
+  $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+  if (Test-Path -LiteralPath $vswhere) {
+    $vsPaths = & $vswhere -all -products * -property installationPath 2>$null
+    foreach ($vs in $vsPaths) {
+      $candidate = Join-Path $vs 'VC/Auxiliary/Build/vcvars64.bat'
+      if (Test-Path -LiteralPath $candidate) { return $candidate }
+    }
+  }
+  foreach ($candidate in @(
+    'C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat',
+    'C:\Program Files\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat',
+    'C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Auxiliary\Build\vcvars64.bat',
+    'C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat'
+  )) {
+    if (Test-Path -LiteralPath $candidate) { return $candidate }
+  }
+  return $null
+}
+$vcvars64 = Find-VcVars64
+if (-not $vcvars64) { throw 'Visual Studio C++ x64 build tools (vcvars64.bat) are required to compile Babagan.SecureCapture.exe.' }
 $key = Join-Path $PSScriptRoot 'windows-update-public-key.json'
 if (-not (Test-Path -LiteralPath $key)) { throw 'The pinned public update key is required.' }
 $keyInfo = Get-Content -LiteralPath $key -Raw | ConvertFrom-Json
@@ -70,18 +91,30 @@ if (-not $version) { throw 'Missing desktop version.' }
 @{ version = $version; sequence = $Sequence } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $payload 'release.json') -Encoding utf8
 $icon = Join-Path $source 'assets/babagan.ico'
 if (-not (Test-Path -LiteralPath $icon)) { $icon = Join-Path $native 'assets/babagan.ico' }
-$options = @('/nologo', '/target:winexe', '/platform:x64', '/optimize+', '/utf8output', "/win32icon:$icon", "/win32manifest:$(Join-Path $native 'app.manifest')", '/reference:System.Windows.Forms.dll', '/reference:System.Drawing.dll', '/reference:System.IO.Compression.dll', '/reference:System.IO.Compression.FileSystem.dll', '/reference:System.Web.Extensions.dll', '/reference:System.Net.Http.dll', '/reference:Microsoft.CSharp.dll')
+$options = @('/nologo', '/target:winexe', '/platform:x64', '/optimize+', '/utf8output', "/win32icon:$icon", "/win32manifest:$(Join-Path $native 'app.manifest')", '/reference:System.Core.dll', '/reference:System.ServiceProcess.dll', '/reference:System.Windows.Forms.dll', '/reference:System.Drawing.dll', '/reference:System.IO.Compression.dll', '/reference:System.IO.Compression.FileSystem.dll', '/reference:System.Web.Extensions.dll', '/reference:System.Net.Http.dll', '/reference:Microsoft.CSharp.dll')
 $minimal = @((Join-Path $source 'AssemblyInfo.cs'), (Join-Path $source 'Package.cs'), (Join-Path $source 'Release.cs'))
 $common = @($minimal) + @((Join-Path $native 'RuntimeDependencies.cs'), (Join-Path $source 'Downloads.cs'), (Join-Path $source 'Updater.cs'))
-$remoteControl = @((Join-Path $source 'RemoteControl.cs'), (Join-Path $source 'RemoteInput.cs'))
+$privileged = @((Join-Path $source 'PrivilegedProtocol.cs'), (Join-Path $source 'PrivilegedHost.cs'))
+$remoteControl = @((Join-Path $source 'RemoteControl.cs'), (Join-Path $source 'RemoteInput.cs')) + $privileged
 $displayPicker = Join-Path $source 'DisplayPicker.cs'
 $pickerResource = "/resource:$(Join-Path $source 'display-picker.js'),display-picker.js"
 $shellIdentity = Join-Path $source 'ShellIdentity.cs'
+$secureCaptureSrc = Join-Path $source 'native/Babagan.SecureCapture.cpp'
+$secureCaptureObj = Join-Path $buildRoot 'Babagan.SecureCapture.obj'
+$secureCaptureExe = Join-Path $payload 'Babagan.SecureCapture.exe'
+& cmd.exe /c "`"$vcvars64`" >nul && cl.exe /nologo /O2 /W4 /EHsc /std:c++20 /MT /utf-8 `"$secureCaptureSrc`" /Fo:`"$secureCaptureObj`" /Fe:`"$secureCaptureExe`""
+if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $secureCaptureExe)) { throw 'Secure desktop capturer C++ build failed.' }
+& $compiler /nologo /target:exe /platform:x64 /optimize+ /utf8output "/win32icon:$icon" /reference:System.Core.dll /reference:System.ServiceProcess.dll /reference:System.Web.Extensions.dll /reference:System.IO.Compression.dll "/out:$(Join-Path $payload 'Babagan.Service.exe')" (Join-Path $source 'AssemblyInfo.cs') (Join-Path $source 'Package.cs') (Join-Path $source 'PrivilegedProtocol.cs') (Join-Path $source 'Service.cs')
+if ($LASTEXITCODE -ne 0) { throw 'Desktop privileged service build failed.' }
+& $compiler /nologo /target:exe /platform:x64 /optimize+ /utf8output "/win32icon:$icon" /reference:System.Core.dll /reference:System.Web.Extensions.dll /reference:System.IO.Compression.dll "/out:$(Join-Path $payload 'Babagan.Agent.exe')" (Join-Path $source 'AssemblyInfo.cs') (Join-Path $source 'Package.cs') (Join-Path $source 'PrivilegedProtocol.cs') (Join-Path $source 'RemoteInput.cs') (Join-Path $source 'Agent.cs')
+if ($LASTEXITCODE -ne 0) { throw 'Desktop privileged agent build failed.' }
 & $compiler @options "/out:$(Join-Path $payload 'Babagan.exe')" @minimal (Join-Path $source 'Bootstrap.cs')
 if ($LASTEXITCODE -ne 0) { throw 'Desktop bootstrap build failed.' }
 & $compiler @options "/out:$(Join-Path $payload 'Babagan.Client.exe')" "/reference:$(Join-Path $payload 'Microsoft.Web.WebView2.Core.dll')" "/reference:$(Join-Path $payload 'Microsoft.Web.WebView2.WinForms.dll')" "/resource:$key,update-key.json" "/resource:$(Join-Path $source 'runtime-artifacts.json'),webview-runtime.json" $pickerResource @common @remoteControl $displayPicker $shellIdentity (Join-Path $source 'Helper.cs') (Join-Path $source 'Client.cs')
 if ($LASTEXITCODE -ne 0) { throw 'Desktop client build failed.' }
 if (-not $SkipTests) {
+  $captureSelfTest = & $secureCaptureExe --self-test | ConvertFrom-Json
+  if ($LASTEXITCODE -ne 0 -or -not $captureSelfTest.gdiOk) { throw 'Secure desktop capturer self-test failed.' }
   $test = Join-Path $buildRoot 'UpdaterTests.exe'
   & $compiler /nologo /target:exe /platform:x64 /utf8output /reference:System.Web.Extensions.dll /reference:System.IO.Compression.dll /reference:System.IO.Compression.FileSystem.dll /reference:System.Net.Http.dll /reference:Microsoft.CSharp.dll "/out:$test" @common $shellIdentity (Join-Path $source 'UpdaterTests.cs')
   if ($LASTEXITCODE -ne 0) { throw 'Updater tests compilation failed.' }
@@ -93,7 +126,7 @@ if (-not $SkipTests) {
   & $test (Join-Path $buildRoot ('helper-test-' + [guid]::NewGuid().ToString('N'))) (Get-Command node.exe).Source
   if ($LASTEXITCODE -ne 0) { throw 'Desktop helper tests failed.' }
   $test = Join-Path $buildRoot 'RemoteControlTests.exe'
-  & $compiler /nologo /target:exe /platform:x64 /utf8output /reference:System.Windows.Forms.dll /reference:System.Drawing.dll "/out:$test" @remoteControl (Join-Path $source 'RemoteControlTests.cs')
+  & $compiler /nologo /target:exe /platform:x64 /utf8output /reference:System.Core.dll /reference:System.ServiceProcess.dll /reference:System.Web.Extensions.dll /reference:System.IO.Compression.dll /reference:System.Windows.Forms.dll /reference:System.Drawing.dll "/out:$test" (Join-Path $source 'Package.cs') @remoteControl (Join-Path $source 'RemoteControlTests.cs')
   if ($LASTEXITCODE -ne 0) { throw 'Remote control tests compilation failed.' }
   & $test
   if ($LASTEXITCODE -ne 0) { throw 'Remote control tests failed.' }
@@ -109,7 +142,7 @@ $zip = Join-Path $buildRoot 'client.zip'
 if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip }
 [IO.Compression.ZipFile]::CreateFromDirectory($payload, $zip, [IO.Compression.CompressionLevel]::Optimal, $false)
 $installer = Join-Path $buildRoot "BabaganClientSetup-$version.exe"
-& $compiler @options "/out:$installer" "/resource:$zip,client.zip" "/resource:$(Join-Path $source 'runtime-artifacts.json'),webview-runtime.json" @common $shellIdentity (Join-Path $source 'Installer.cs')
+& $compiler @options "/out:$installer" "/resource:$zip,client.zip" "/resource:$(Join-Path $source 'runtime-artifacts.json'),webview-runtime.json" @common @privileged $shellIdentity (Join-Path $source 'Installer.cs')
 if ($LASTEXITCODE -ne 0) { throw 'Desktop installer build failed.' }
 $manifest = @{ schema = 1; product = 'babagan-client'; platform = 'windows'; channel = 'stable'; version = $version; sequence = $Sequence; source = (& git -C $projectRoot rev-parse HEAD).Trim(); dirty = [bool](& git -C $projectRoot status --porcelain); payload = $payload; zip = @{ file = 'client.zip'; sha256 = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant(); bytes = (Get-Item -LiteralPath $zip).Length }; installer = @{ file = [IO.Path]::GetFileName($installer); sha256 = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLowerInvariant(); bytes = (Get-Item -LiteralPath $installer).Length }; webViewSdk = $sdkVersion }
 $manifest.updateKeyId = $keyInfo.keyId

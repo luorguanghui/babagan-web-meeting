@@ -3,7 +3,7 @@ import { createServer, type ServerResponse } from 'node:http';
 import { WebSocket, WebSocketServer } from 'ws';
 import { NATIVE_CAPTURE_PROTOCOL, NATIVE_RTP_PROTOCOL, P2P_MESSAGE_MAX_BYTES,
   type NativeCaptureGpuFormat, type NativeVideoCodec } from '@meeting/contracts';
-import { type CaptureSession, type CaptureSpawner } from './capture.js';
+import { isValidSecureCaptureConfig, type CaptureSession, type CaptureSpawner, type SecureCaptureConfig } from './capture.js';
 import { createRecoveringCaptureSession as createCaptureSession, type CaptureDiagnostic } from './capture-recovery.js';
 import { FrameSender } from './frame-sender.js';
 import { sendControl as send } from './control-sender.js';
@@ -41,6 +41,7 @@ export interface NativeCaptureServer {
   close(): Promise<void>;
   grantCapture(sessionId: string): string | undefined;
   revokeCapture(sessionId: string): void;
+  setSecureCaptureConfig(config: SecureCaptureConfig | undefined): void;
 }
 export function validateOrigin(origin: string): string {
   let parsed: URL;
@@ -80,6 +81,10 @@ export async function createNativeCaptureServer(options: NativeCaptureServerOpti
   const rtpCapability = Promise.resolve().then(() => gstreamer?.probe(probeController.signal)).catch(() => undefined);
   let nvencCapability: Promise<NativeVideoCodec[]> | undefined;
   let pendingDesktopGrant: PendingDesktopGrant | undefined;
+  let secureCaptureConfig: SecureCaptureConfig | undefined;
+  const setSecureCaptureConfig = (config: SecureCaptureConfig | undefined) => {
+    secureCaptureConfig = isValidSecureCaptureConfig(config) ? { pipe: config.pipe, token: config.token } : undefined;
+  };
   const clearGrant = () => {
     clearTimeout(pendingDesktopGrant?.expiry);
     pendingDesktopGrant = undefined;
@@ -186,7 +191,10 @@ export async function createNativeCaptureServer(options: NativeCaptureServerOpti
           clearGrant();
           const format: NativeCaptureGpuFormat = { type: 'format', format: 'D3D11', ...size, frameRate, statsId: id,
             source: { kind: 'sole-active-monitor', activeDisplayCount: 1, outputIndex: 0 }, nativeRtpCodecs };
-          const rtp = new CaptureGstreamerRtpSessions(gstreamer, format, nativeRtpCodecs, { monitorHandle: monitor.handle });
+          const rtp = new CaptureGstreamerRtpSessions(gstreamer, format, nativeRtpCodecs, {
+            monitorHandle: monitor.handle,
+            getSecureCapture: () => secureCaptureConfig
+          });
           const { promise: done, resolve } = Promise.withResolvers<void>();
           const session: CaptureSession = { done, stop: () => { response.destroy(); resolve(); } };
           response.once('close', session.stop);
@@ -205,6 +213,7 @@ export async function createNativeCaptureServer(options: NativeCaptureServerOpti
         const nativeRtpCodecs = nativeCodecs.filter(codec => rtpCodecs?.codecs.includes(codec));
         const httpStats = { id, response, sender, encoders, rtp: undefined as CaptureGstreamerRtpSessions | undefined };
         const session = createCaptureSession({ ffmpeg, frameRate, sourcePolicy, spawnProcess: options.spawnProcess,
+          secureCapture: secureCaptureConfig,
           startupTimeoutMs: options.startupTimeoutMs, getActiveDisplayCount: options.getActiveDisplayCount,
           getDesktopAvailability: options.getDesktopAvailability, onDiagnostic: options.onDiagnostic,
           onInterrupted: () => { sender.discardPending(); encoders?.clearLatest(); },
@@ -379,5 +388,5 @@ export async function createNativeCaptureServer(options: NativeCaptureServerOpti
   const address = http.address();
   if (!address || typeof address === 'string') throw new Error('Unable to bind loopback capture server');
   const launchUrl = token ? `${origin}/#nativeCapture=1.${address.port}.${token}` : `${origin}/`;
-  return { port: address.port, token, origin, launchUrl, closed, close, grantCapture, revokeCapture };
+  return { port: address.port, token, origin, launchUrl, closed, close, grantCapture, revokeCapture, setSecureCaptureConfig };
 }

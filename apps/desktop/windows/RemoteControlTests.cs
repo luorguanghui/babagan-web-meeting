@@ -85,7 +85,44 @@ namespace Babagan {
       Check(!partialText.Release() && partialText.HasHeldInput, "Preserves the matching release across another failure");
       Check(partialText.Release() && !partialText.HasHeldInput, "Clears the text key-up after it is delivered");
 
+      // Privileged protocol & secure desktop backend checks.
+      Check(PrivilegedProtocol.ValidAgentPipeName("BabaganAgent." + new string('a', 32)), "Valid agent pipe name accepted");
+      Check(!PrivilegedProtocol.ValidAgentPipeName("BabaganAgent..\\evil"), "Malformed agent pipe name rejected");
+      Check(PrivilegedProtocol.ValidCapturePipeName("BabaganCapture." + new string('0', 32)), "Valid capture pipe name accepted");
+      Check(!PrivilegedProtocol.ValidCapturePipeName("BabaganCapture.short"), "Short capture pipe name rejected");
+      Check(PrivilegedProtocol.ValidSecretToken(new string('f', 64)), "Valid 256-bit hex secret accepted");
+      Check(!PrivilegedProtocol.ValidSecretToken(new string('g', 64)), "Non-hex secret rejected");
+      Check(PrivilegedProtocol.FixedTimeEquals("abc123", "abc123") && !PrivilegedProtocol.FixedTimeEquals("abc123", "abc124"), "Constant-time comparison behaves accurately");
+      Check(PrivilegedProtocol.IsDefaultDesktopName("Default") && !PrivilegedProtocol.IsDefaultDesktopName("Winlogon"), "Identifies secure Winlogon desktop vs Default");
+
+      // Local backend rejects Winlogon desktop, whereas privileged backend remains eligible across UAC.
+      bool ordinary = false;
+      var localBackend = new LocalRemoteInputBackend(new RemoteInput(events => (uint)events.Length), () => ordinary);
+      Check(!localBackend.SupportsSecureDesktop && !localBackend.IsDesktopEligible(), "Local backend refuses non-Default desktop");
+      ordinary = true;
+      Check(localBackend.IsDesktopEligible(), "Local backend allows Default desktop");
+
+      var mockPrivileged = new MockPrivilegedBackend();
+      var privLease = new RemoteControlLease(() => mockPrivileged.IsDesktopEligible(), () => now, id => stopped++);
+      Check(privLease.Request(First) && privLease.Approve(First), "Privileged backend grants lease");
+      mockPrivileged.OnSecureDesktop = true;
+      privLease.Check();
+      Check(privLease.AcceptsInput(First), "Privileged lease remains active when switching to Winlogon (UAC)");
+      var transientResult = mockPrivileged.Apply(new Dictionary<string, object> { { "kind", "move" }, { "x", 100 }, { "y", 200 } }, false);
+      Check(!transientResult.Accepted && transientResult.TransientFailure && transientResult.IsSecureDesktop, "Distinguishes transient desktop-switch drop from invalid input");
+
       Console.WriteLine("Remote control tests passed (" + assertions + " assertions).");
+    }
+
+    sealed class MockPrivilegedBackend : IRemoteInputBackend {
+      internal bool OnSecureDesktop;
+      public bool SupportsSecureDesktop { get { return true; } }
+      public bool HasHeldInput { get { return false; } }
+      public bool IsDesktopEligible() { return true; }
+      public RemoteInputResult Apply(Dictionary<string, object> command, bool protectStopHotkey) {
+        return new RemoteInputResult { Accepted = !OnSecureDesktop, TransientFailure = OnSecureDesktop, IsSecureDesktop = OnSecureDesktop };
+      }
+      public bool Release() { return true; }
     }
 
     static Dictionary<string, object> Key(string code, bool down) {

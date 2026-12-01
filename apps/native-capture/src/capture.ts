@@ -1,13 +1,28 @@
 import { execFile, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { createConnection, type Socket } from 'node:net';
 import type { NativeCaptureFormat, NativeCaptureSourcePolicy, NativeCaptureSourceProof } from '@meeting/contracts';
 import { FrameClock, type CaptureFrameStage, type TimedFrame } from './timestamps.js';
 import { Y4mParser } from './y4m.js';
+
+export interface SecureCaptureConfig {
+  pipe: string;
+  token: string;
+}
+
+export function isValidSecureCaptureConfig(value: unknown): value is SecureCaptureConfig {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const candidate = value as Record<string, unknown>;
+  return typeof candidate.pipe === 'string' && /^BabaganCapture\.[a-f0-9]{32}$/.test(candidate.pipe)
+    && typeof candidate.token === 'string' && /^[a-f0-9]{64}$/.test(candidate.token);
+}
 
 export type CaptureSpawner = (executable: string, args: string[]) => ChildProcessWithoutNullStreams;
 export interface CaptureOptions {
   ffmpeg: string;
   frameRate: 30 | 60;
   spawnProcess?: CaptureSpawner;
+  secureCapture?: SecureCaptureConfig;
+  connectSecurePipe?: (pipe: string) => Socket;
   startupTimeoutMs?: number;
   getActiveDisplayCount?: () => Promise<number>;
   getDesktopAvailability?: () => Promise<boolean>;
@@ -96,6 +111,9 @@ export function buildCaptureArguments(frameRate: 30 | 60, outputSize?: { width: 
 
 export function createCaptureSession(options: CaptureOptions): CaptureSession {
   let child: ChildProcessWithoutNullStreams | undefined;
+  let securePipe: Socket | undefined;
+  let usingSecurePipe = false;
+  let lastSecureCaptureUs = 0;
   let stopped = false;
   let finished = false;
   let hadFrame = false;
@@ -120,6 +138,12 @@ export function createCaptureSession(options: CaptureOptions): CaptureSession {
     stopped = true;
     clearTimeout(deadline);
     clearInterval(desktopWatch);
+    if (securePipe) {
+      const pipe = securePipe;
+      securePipe = undefined;
+      pipe.destroy();
+      if (!child) { complete(); return; }
+    }
     if (!child) { complete(); return; }
     child.kill();
     killDeadline = setTimeout(() => child?.kill('SIGKILL'), 1500);
@@ -131,7 +155,7 @@ export function createCaptureSession(options: CaptureOptions): CaptureSession {
     stop();
   };
   const checkIdleDesktop = async () => {
-    if (stopped || finished || checkingDesktop || Date.now() - lastFrameAt < 5000) return;
+    if (usingSecurePipe || stopped || finished || checkingDesktop || Date.now() - lastFrameAt < 5000) return;
     checkingDesktop = true;
     const observedGeneration = frameGeneration;
     const stillIdle = () => !stopped && !finished && observedGeneration === frameGeneration && Date.now() - lastFrameAt >= 5000;
@@ -143,38 +167,40 @@ export function createCaptureSession(options: CaptureOptions): CaptureSession {
     } catch { if (stillIdle()) fail('capture_desktop_check', 'Unable to verify that the ordinary desktop is available.'); }
     finally { checkingDesktop = false; }
   };
-  const clock = new FrameClock((frame) => {
+  const deliverFrame = (frame: TimedFrame) => {
     if (stopped) return;
     hadFrame = true;
     frameGeneration++;
     lastFrameAt = Date.now();
     // dup_frames=0 may legitimately have no new frames on a static desktop.
     // Observe desktop availability, never infer a GPU failure from silence.
-    desktopWatch ??= setInterval(() => void checkIdleDesktop(), 5000);
+    if (!usingSecurePipe) desktopWatch ??= setInterval(() => void checkIdleDesktop(), 5000);
     clearTimeout(deadline);
     options.onFrame(frame);
-  }, Date.now, options.onCaptureFrame);
-  const parser = new Y4mParser({
-    onFormat: ({ width, height }) => options.onFormat({ type: 'format', format: 'I420', width, height, frameRate: options.frameRate,
-      ...(verifiedSource ? { source: verifiedSource } : {}) }),
-    onFrame: (frame, index) => clock.pushFrame(frame, index)
-  });
-  const deadline = setTimeout(() => fail('capture_timeout', 'Native capture did not produce a frame before its startup deadline.'), options.startupTimeoutMs ?? 15_000);
-  void (async () => {
-    try {
-      const count = await (options.getActiveDisplayCount ?? getActiveWindowsDisplayCount)();
-      if (stopped || finished) return;
-      if (count !== 1) {
-        fail('UNSUPPORTED_SOURCE', 'Native capture currently requires exactly one active display. Use the browser screen-sharing mode for other layouts.');
-        return;
+  };
+  const clock = new FrameClock(deliverFrame, Date.now, options.onCaptureFrame);
+  let parser!: Y4mParser;
+  const resetParser = () => {
+    parser = new Y4mParser({
+      onFormat: ({ width, height }) => options.onFormat({ type: 'format', format: 'I420', width, height, frameRate: options.frameRate,
+        ...(verifiedSource ? { source: verifiedSource } : {}) }),
+      onFrame: (frame, index) => {
+        if (usingSecurePipe) {
+          options.onCaptureFrame?.('dxgi');
+          options.onCaptureFrame?.('filtered');
+          lastSecureCaptureUs = Math.max(Date.now() * 1000, lastSecureCaptureUs + 1);
+          deliverFrame({ frame, index, captureUs: lastSecureCaptureUs });
+        } else {
+          clock.pushFrame(frame, index);
+        }
       }
-      // This proof follows the actual OS inventory check; it is never copied
-      // from a client-supplied source description. Recovery repeats this check.
-      if (options.sourcePolicy === 'single-active-monitor') verifiedSource = { kind: 'sole-active-monitor', activeDisplayCount: 1, outputIndex: 0 };
-    } catch {
-      fail('UNSUPPORTED_SOURCE', 'Unable to verify the desktop mapping. Native capture was not started.');
-      return;
-    }
+    });
+  };
+  resetParser();
+  const startFfmpeg = () => {
+    if (stopped || finished) return;
+    usingSecurePipe = false;
+    resetParser();
     try {
       const spawnProcess = options.spawnProcess ?? ((executable, args) => spawn(executable, args, {
         stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, shell: false
@@ -211,6 +237,68 @@ export function createCaptureSession(options: CaptureOptions): CaptureSession {
       fail('capture_launch', 'Unable to launch FFmpeg. Check the configured FFmpeg executable.');
       complete();
     }
+  };
+  const deadline = setTimeout(() => fail('capture_timeout', 'Native capture did not produce a frame before its startup deadline.'), options.startupTimeoutMs ?? 15_000);
+  void (async () => {
+    try {
+      const count = await (options.getActiveDisplayCount ?? getActiveWindowsDisplayCount)();
+      if (stopped || finished) return;
+      if (count !== 1) {
+        fail('UNSUPPORTED_SOURCE', 'Native capture currently requires exactly one active display. Use the browser screen-sharing mode for other layouts.');
+        return;
+      }
+      // This proof follows the actual OS inventory check; it is never copied
+      // from a client-supplied source description. Recovery repeats this check.
+      if (options.sourcePolicy === 'single-active-monitor') verifiedSource = { kind: 'sole-active-monitor', activeDisplayCount: 1, outputIndex: 0 };
+    } catch {
+      fail('UNSUPPORTED_SOURCE', 'Unable to verify the desktop mapping. Native capture was not started.');
+      return;
+    }
+    if (options.secureCapture && !options.spawnProcess && (process.platform === 'win32' || options.connectSecurePipe)) {
+      const { pipe, token } = options.secureCapture;
+      let fellBack = false;
+      const fallback = () => {
+        if (fellBack || stopped || finished) return;
+        fellBack = true;
+        if (securePipe) { securePipe.destroy(); securePipe = undefined; }
+        startFfmpeg();
+      };
+      try {
+        usingSecurePipe = true;
+        const socket = (options.connectSecurePipe ?? (name => createConnection(`\\\\.\\pipe\\${name}`)))(pipe);
+        securePipe = socket;
+        socket.once('connect', () => {
+          if (stopped || finished || fellBack) { socket.destroy(); return; }
+          socket.write(JSON.stringify({
+            v: 1, token, mode: 'y4m_i420',
+            width: options.outputSize?.width ?? 0,
+            height: options.outputSize?.height ?? 0,
+            fps: options.frameRate, onlySecureDesktop: false
+          }) + '\n');
+        });
+        socket.on('data', (chunk: Buffer) => {
+          if (stopped || fellBack) return;
+          try { parser.push(chunk); }
+          catch { fail('capture_stream', 'Secure desktop capture returned an invalid video stream.'); }
+        });
+        socket.on('error', () => {
+          if (!hadFrame) fallback();
+          else fail('capture_access_lost', 'Secure desktop capture stream disconnected.');
+        });
+        socket.on('close', () => {
+          if (securePipe === socket) securePipe = undefined;
+          if (fellBack || stopped || finished) return;
+          if (!hadFrame) { fallback(); return; }
+          fail('capture_access_lost', 'Secure desktop capture stream ended.');
+          complete();
+        });
+        return;
+      } catch {
+        fallback();
+        return;
+      }
+    }
+    startFfmpeg();
   })();
   return { stop, done };
 }

@@ -95,6 +95,19 @@ namespace Babagan {
       lock(activityLock) { if (pendingSession == sessionId && pendingGrant != null) pendingGrant.TrySetResult(null); }
       if (!CaptureCommand("capture-revoke", sessionId)) Stop(true);
     }
+    internal bool SetSecureCaptureConfig(string pipeName, string token) {
+      try {
+        var child = process;
+        if (child == null || child.HasExited) return false;
+        object payload = String.IsNullOrEmpty(pipeName) || String.IsNullOrEmpty(token)
+          ? (object)new { v = 1, type = "secure-capture-config", pipe = (string)null, token = (string)null }
+          : new { v = 1, type = "secure-capture-config", pipe = pipeName, token = token };
+        child.StandardInput.WriteLine(Package.Json().Serialize(payload));
+        child.StandardInput.Flush();
+        return true;
+      } catch (IOException) { return false; }
+      catch (InvalidOperationException) { return false; }
+    }
     bool CaptureCommand(string type, string sessionId) {
       try {
         var child = process;

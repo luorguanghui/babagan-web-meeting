@@ -28,6 +28,20 @@ class GpuVideoSettingsTest(unittest.TestCase):
             gpu_video.create(None, None, codec='av1', width=1921, height=1080,
                              fps=60, bitrate_bps=8_000_000, monitor_handle=1)
 
+    def test_secure_capture_config_validation(self):
+        valid = {'pipe': 'BabaganCapture.' + 'a' * 32, 'token': '0' * 64}
+        self.assertEqual(gpu_video._validate_secure_capture(valid), valid)
+        self.assertIsNone(gpu_video._validate_secure_capture(None))
+        for invalid in (
+            'not-a-dict',
+            {'pipe': 'BabaganCapture.short', 'token': '0' * 64},
+            {'pipe': '..\\evil', 'token': '0' * 64},
+            {'pipe': 'BabaganCapture.' + 'a' * 32, 'token': 'z' * 64},
+            {'pipe': 'BabaganCapture.' + 'a' * 32, 'token': '0' * 63},
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                gpu_video._validate_secure_capture(invalid)
+
 
 if __name__ == '__main__':
     unittest.main()

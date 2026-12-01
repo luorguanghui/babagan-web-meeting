@@ -43,34 +43,49 @@ namespace Babagan {
     }
   }
   internal sealed class SetupWindow : Form {
-    readonly Label status; readonly Button install; readonly CancellationTokenSource cancel = new CancellationTokenSource(); bool busy; string executable;
+    readonly Label status; readonly Button install; readonly CheckBox installService; readonly CancellationTokenSource cancel = new CancellationTokenSource(); bool busy; string executable;
     internal SetupWindow() {
-      Text = "安装 Babagan 客户端"; ClientSize = new Size(560, 350); StartPosition = FormStartPosition.CenterScreen; FormBorderStyle = FormBorderStyle.FixedDialog; MaximizeBox = false;
+      Text = "安装 Babagan 客户端"; ClientSize = new Size(560, 388); StartPosition = FormStartPosition.CenterScreen; FormBorderStyle = FormBorderStyle.FixedDialog; MaximizeBox = false;
       BackColor = ColorTranslator.FromHtml("#fff7ed"); ForeColor = ColorTranslator.FromHtml("#4b2d1e"); Font = new Font("Microsoft YaHei UI", 10); Icon = System.Drawing.Icon.ExtractAssociatedIcon(Application.ExecutablePath);
-      var title = new Label { Text = "在桌面相聚", Location = new Point(30, 28), Size = new Size(480, 45), Font = new Font(Font.FontFamily, 22, FontStyle.Bold) };
-      var detail = new Label { Text = "独立会议窗口 · 原生高质量共享 · 自动更新\n\n安装在当前用户目录，无需管理员权限。\n兼容的 Node.js、FFmpeg 和 WebView2 会直接复用。\n缺少的组件只从 Babagan 服务下载并校验。", Location = new Point(32, 90), Size = new Size(490, 135) };
-      status = new Label { Text = "已安装运行依赖的电脑通常只需下载客户端。", Location = new Point(32, 232), Size = new Size(490, 50) };
-      install = new Button { Text = "安装客户端", Location = new Point(310, 290), Size = new Size(215, 38), BackColor = ColorTranslator.FromHtml("#f4ad6b"), ForeColor = ColorTranslator.FromHtml("#3d2417"), FlatStyle = FlatStyle.Flat };
+      var title = new Label { Text = "在桌面相聚", Location = new Point(30, 26), Size = new Size(480, 45), Font = new Font(Font.FontFamily, 22, FontStyle.Bold) };
+      var detail = new Label { Text = "独立会议窗口 · 原生高质量共享 · 自动更新\n\n客户端安装在当前用户目录；兼容的 Node.js、FFmpeg 和 WebView2 会直接复用。\n缺少的组件只从 Babagan 服务下载并校验。", Location = new Point(32, 84), Size = new Size(496, 108) };
+      installService = new CheckBox { Text = "同时安装高权限远控服务（支持远程查看/点击 UAC 弹窗及操作管理员窗口，需一次管理员确认）", Location = new Point(32, 198), Size = new Size(496, 44), Checked = true };
+      status = new Label { Text = "已安装运行依赖的电脑通常只需下载客户端。", Location = new Point(32, 250), Size = new Size(496, 56) };
+      install = new Button { Text = "安装客户端", Location = new Point(310, 322), Size = new Size(215, 38), BackColor = ColorTranslator.FromHtml("#f4ad6b"), ForeColor = ColorTranslator.FromHtml("#3d2417"), FlatStyle = FlatStyle.Flat };
       install.Click += async (_, e) => {
         if (executable != null) { Process.Start(new ProcessStartInfo(executable) { UseShellExecute = true }); Close(); return; }
         bool first;
         using (var gate = new Mutex(true, Package.MutexName + ".install", out first)) {
           if (!first) { MessageBox.Show("另一个客户端安装器正在运行。", "Babagan"); return; }
-          busy = true; install.Enabled = false;
+          busy = true; install.Enabled = false; installService.Enabled = false;
           try {
             var installed = await DesktopInstaller.Install(Package.Root, Package.Child(Package.Root, "downloads"), new Progress<string>(text => { if (!IsDisposed) status.Text = text; }), cancel.Token);
             foreach (var folder in ShellIdentity.ShortcutFolders()) {
               if (Path.IsPathRooted(folder)) ShellIdentity.WriteShortcut(installed, folder);
             }
+            bool serviceReady = false;
+            if (installService.Checked) {
+              var current = VersionStore.Read(Package.Root);
+              if (current != null) {
+                if (!IsDisposed) status.Text = "正在安装高权限远控服务（请在系统弹窗中确认）…";
+                var versionDir = Package.Child(Package.Root, current.current);
+                serviceReady = await Task.Run(() => PrivilegedHost.InstallOrUpgradeServiceElevated(versionDir));
+              }
+            }
             executable = installed;
-            status.Text = "安装完成。更新会在会议结束后准备，下次打开客户端生效。"; install.Text = "打开 Babagan";
+            status.Text = serviceReady
+              ? "安装完成，高权限远控服务（UAC/管理员窗口穿透）已就绪。"
+              : (installService.Checked
+                ? "客户端安装完成（未启用高权限远控服务，可随时在客户端底部状态栏启用）。"
+                : "安装完成。更新会在会议结束后准备，下次打开客户端生效。");
+            install.Text = "打开 Babagan";
           } catch (OperationCanceledException) { status.Text = "安装已取消。"; }
           catch (Exception error) { status.Text = "安装未完成，可以重试。"; MessageBox.Show(error.Message, "Babagan", MessageBoxButtons.OK, MessageBoxIcon.Error); }
-          finally { busy = false; install.Enabled = true; gate.ReleaseMutex(); if (cancel.IsCancellationRequested) Close(); }
+          finally { busy = false; install.Enabled = true; installService.Enabled = executable == null; gate.ReleaseMutex(); if (cancel.IsCancellationRequested) Close(); }
         }
       };
       FormClosing += (_, e) => { if (busy) { e.Cancel = true; cancel.Cancel(); status.Text = "正在取消下载并清理…"; } };
-      Controls.AddRange(new Control[] { title, detail, status, install });
+      Controls.AddRange(new Control[] { title, detail, installService, status, install });
     }
   }
 }

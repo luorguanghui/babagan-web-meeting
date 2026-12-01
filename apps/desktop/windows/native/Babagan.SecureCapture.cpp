@@ -1,0 +1,1126 @@
+// Babagan.SecureCapture.cpp
+// Native Win32 DXGI Desktop Duplication + GDI Secure Desktop (Winlogon) capturer.
+// Designed to run inside an interactive session under SYSTEM + TokenUIAccess=1
+// (launched by Babagan.Service.exe -> Babagan.Agent.exe), on a pure windowless MTA thread.
+
+#ifndef UNICODE
+#define UNICODE
+#endif
+#ifndef _UNICODE
+#define _UNICODE
+#endif
+#define NOMINMAX
+#define WIN32_LEAN_AND_MEAN
+
+#include <windows.h>
+#include <d3d11.h>
+#include <dxgi1_5.h>
+#include <wrl/client.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
+#include <io.h>
+#include <string>
+#include <thread>
+#include <vector>
+
+#pragma comment(lib, "d3d11.lib")
+#pragma comment(lib, "dxgi.lib")
+#pragma comment(lib, "gdi32.lib")
+#pragma comment(lib, "user32.lib")
+#pragma comment(lib, "advapi32.lib")
+#pragma comment(lib, "ole32.lib")
+
+using Microsoft::WRL::ComPtr;
+
+namespace {
+
+constexpr uint32_t kFrameMagic = 0x4247464Du; // 'BGFM'
+constexpr uint8_t kPacketState = 1;
+constexpr uint8_t kPacketBgraFrame = 2;
+constexpr int kMaxDxgiConsecutiveFailures = 3;
+constexpr int kGdiDxgiRecoveryIntervalMs = 2000;
+constexpr int kSecureIdlePollMs = 40;
+constexpr int kKeepaliveIntervalMs = 200;
+
+std::atomic<bool> g_stop{false};
+
+uint64_t NowMicros() {
+  using namespace std::chrono;
+  return static_cast<uint64_t>(
+      duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count());
+}
+
+void EnableDpiAwareness() {
+  using SetDpiContextFn = BOOL(WINAPI*)(DPI_AWARENESS_CONTEXT);
+  HMODULE user32 = GetModuleHandleW(L"user32.dll");
+  if (user32) {
+    auto fn = reinterpret_cast<SetDpiContextFn>(
+        GetProcAddress(user32, "SetProcessDpiAwarenessContext"));
+    if (fn && fn(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)) {
+      return;
+    }
+  }
+  SetProcessDPIAware();
+}
+
+std::string WideToUtf8(const std::wstring& w) {
+  if (w.empty()) return {};
+  int needed = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()),
+                                   nullptr, 0, nullptr, nullptr);
+  if (needed <= 0) return {};
+  std::string out(static_cast<size_t>(needed), '\0');
+  WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()),
+                      out.data(), needed, nullptr, nullptr);
+  return out;
+}
+
+bool IsDefaultDesktopName(const std::wstring& name) {
+  return _wcsicmp(name.c_str(), L"Default") == 0;
+}
+
+bool QueryInputDesktopName(std::wstring& outName) {
+  HDESK hDesk = OpenInputDesktop(DF_ALLOWOTHERACCOUNTHOOK, FALSE, GENERIC_ALL);
+  if (!hDesk) {
+    hDesk = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
+  }
+  if (!hDesk) return false;
+  wchar_t buf[128] = {};
+  DWORD needed = 0;
+  bool ok = GetUserObjectInformationW(hDesk, UOI_NAME, buf, sizeof(buf), &needed) != FALSE;
+  CloseDesktop(hDesk);
+  if (ok) {
+    outName.assign(buf);
+  }
+  return ok;
+}
+
+// Pure windowless MTA thread desktop synchronization (no HWND, no hooks).
+bool SyncInputDesktopToCurrentThread(std::wstring* outName = nullptr) {
+  HDESK hDesk = OpenInputDesktop(DF_ALLOWOTHERACCOUNTHOOK, FALSE, GENERIC_ALL);
+  if (!hDesk) {
+    hDesk = OpenInputDesktop(0, FALSE, GENERIC_ALL);
+  }
+  if (!hDesk) return false;
+  if (outName) {
+    wchar_t buf[128] = {};
+    DWORD needed = 0;
+    if (GetUserObjectInformationW(hDesk, UOI_NAME, buf, sizeof(buf), &needed)) {
+      outName->assign(buf);
+    }
+  }
+  BOOL ok = SetThreadDesktop(hDesk);
+  CloseDesktop(hDesk);
+  return ok != FALSE;
+}
+
+bool WriteAllStdout(const void* data, size_t size) {
+  const uint8_t* ptr = static_cast<const uint8_t*>(data);
+  size_t remaining = size;
+  while (remaining > 0) {
+    size_t written = std::fwrite(ptr, 1, remaining, stdout);
+    if (written == 0) return false;
+    ptr += written;
+    remaining -= written;
+  }
+  return true;
+}
+
+void WriteBE32(uint8_t* dst, uint32_t v) {
+  dst[0] = static_cast<uint8_t>((v >> 24) & 0xFF);
+  dst[1] = static_cast<uint8_t>((v >> 16) & 0xFF);
+  dst[2] = static_cast<uint8_t>((v >> 8) & 0xFF);
+  dst[3] = static_cast<uint8_t>(v & 0xFF);
+}
+
+void WriteBE64(uint8_t* dst, uint64_t v) {
+  for (int i = 0; i < 8; ++i) {
+    dst[i] = static_cast<uint8_t>((v >> (56 - i * 8)) & 0xFF);
+  }
+}
+
+bool EmitBinaryPacket(uint8_t type, uint32_t width, uint32_t height,
+                      uint64_t timestampUs, const void* payload, uint32_t payloadLen) {
+  uint8_t header[25];
+  WriteBE32(header + 0, kFrameMagic);
+  header[4] = type;
+  WriteBE32(header + 5, width);
+  WriteBE32(header + 9, height);
+  WriteBE64(header + 13, timestampUs);
+  WriteBE32(header + 21, payloadLen);
+  if (!WriteAllStdout(header, sizeof(header))) return false;
+  if (payloadLen > 0 && !WriteAllStdout(payload, payloadLen)) return false;
+  return std::fflush(stdout) == 0;
+}
+
+bool EmitStatePacket(bool secure, const std::wstring& desktopName) {
+  std::string utf8 = WideToUtf8(desktopName);
+  std::vector<uint8_t> payload(1 + utf8.size());
+  payload[0] = secure ? 1 : 0;
+  if (!utf8.empty()) {
+    std::memcpy(payload.data() + 1, utf8.data(), utf8.size());
+  }
+  return EmitBinaryPacket(kPacketState, 0, 0, NowMicros(),
+                          payload.data(), static_cast<uint32_t>(payload.size()));
+}
+
+void ComputeAutoOutputSize(int srcW, int srcH, int& outW, int& outH) {
+  if (srcW <= 0 || srcH <= 0) {
+    outW = 1920;
+    outH = 1080;
+    return;
+  }
+  double minDim = static_cast<double>(std::min(srcW, srcH));
+  double maxDim = static_cast<double>(std::max(srcW, srcH));
+  double ratio = std::min({1.0, 1080.0 / minDim, 4096.0 / maxDim,
+                           std::sqrt(8294400.0 / (static_cast<double>(srcW) * srcH))});
+  outW = std::max(192, (static_cast<int>(std::floor(srcW * ratio)) / 2) * 2);
+  outH = std::max(128, (static_cast<int>(std::floor(srcH * ratio)) / 2) * 2);
+}
+
+// Fast aspect-preserving bilinear scaler with centered black letterbox/pillarbox.
+void ScaleBgraFit(const uint8_t* src, int srcW, int srcH, int srcStride,
+                  uint8_t* dst, int dstW, int dstH) {
+  if (srcW == dstW && srcH == dstH) {
+    for (int y = 0; y < dstH; ++y) {
+      std::memcpy(dst + static_cast<size_t>(y) * dstW * 4,
+                  src + static_cast<size_t>(y) * srcStride,
+                  static_cast<size_t>(dstW) * 4);
+    }
+    return;
+  }
+
+  double scale = std::min(static_cast<double>(dstW) / srcW,
+                          static_cast<double>(dstH) / srcH);
+  int fitW = std::max(1, std::min(dstW, static_cast<int>(std::lround(srcW * scale))));
+  int fitH = std::max(1, std::min(dstH, static_cast<int>(std::lround(srcH * scale))));
+  int padX = (dstW - fitW) / 2;
+  int padY = (dstH - fitH) / 2;
+
+  if (fitW != dstW || fitH != dstH) {
+    std::memset(dst, 0, static_cast<size_t>(dstW) * dstH * 4);
+  }
+
+  // Precompute fixed-point X sampling table (16.16).
+  std::vector<int> x0(static_cast<size_t>(fitW));
+  std::vector<int> x1(static_cast<size_t>(fitW));
+  std::vector<int> xw(static_cast<size_t>(fitW));
+  for (int dx = 0; dx < fitW; ++dx) {
+    double fx = ((dx + 0.5) * srcW / fitW) - 0.5;
+    fx = std::clamp(fx, 0.0, static_cast<double>(srcW - 1));
+    int ix = static_cast<int>(fx);
+    x0[dx] = ix * 4;
+    x1[dx] = std::min(ix + 1, srcW - 1) * 4;
+    xw[dx] = static_cast<int>((fx - ix) * 256.0 + 0.5);
+  }
+
+  for (int dy = 0; dy < fitH; ++dy) {
+    double fy = ((dy + 0.5) * srcH / fitH) - 0.5;
+    fy = std::clamp(fy, 0.0, static_cast<double>(srcH - 1));
+    int iy0 = static_cast<int>(fy);
+    int iy1 = std::min(iy0 + 1, srcH - 1);
+    int wy = static_cast<int>((fy - iy0) * 256.0 + 0.5);
+    int iwy = 256 - wy;
+
+    const uint8_t* row0 = src + static_cast<size_t>(iy0) * srcStride;
+    const uint8_t* row1 = src + static_cast<size_t>(iy1) * srcStride;
+    uint8_t* outRow = dst + (static_cast<size_t>(dy + padY) * dstW + padX) * 4;
+
+    for (int dx = 0; dx < fitW; ++dx) {
+      int wx = xw[dx];
+      int iwx = 256 - wx;
+      const uint8_t* p00 = row0 + x0[dx];
+      const uint8_t* p10 = row0 + x1[dx];
+      const uint8_t* p01 = row1 + x0[dx];
+      const uint8_t* p11 = row1 + x1[dx];
+
+      for (int c = 0; c < 3; ++c) {
+        int top = p00[c] * iwx + p10[c] * wx;
+        int bot = p01[c] * iwx + p11[c] * wx;
+        outRow[dx * 4 + c] = static_cast<uint8_t>((top * iwy + bot * wy + 32768) >> 16);
+      }
+      outRow[dx * 4 + 3] = 255;
+    }
+  }
+}
+
+// Exact BT.709 TV-range BGRA -> I420 conversion (matches FFmpeg bt709 tv).
+void BgraToI420Bt709(const uint8_t* bgra, int width, int height, uint8_t* i420) {
+  uint8_t* yPlane = i420;
+  uint8_t* uPlane = i420 + static_cast<size_t>(width) * height;
+  uint8_t* vPlane = uPlane + (static_cast<size_t>(width) / 2) * (static_cast<size_t>(height) / 2);
+
+  for (int y = 0; y < height; ++y) {
+    const uint8_t* row = bgra + static_cast<size_t>(y) * width * 4;
+    uint8_t* yOut = yPlane + static_cast<size_t>(y) * width;
+    for (int x = 0; x < width; ++x) {
+      int b = row[x * 4 + 0];
+      int g = row[x * 4 + 1];
+      int r = row[x * 4 + 2];
+      int yVal = 16 + ((47 * r + 157 * g + 16 * b + 128) >> 8);
+      yOut[x] = static_cast<uint8_t>(std::clamp(yVal, 16, 235));
+    }
+  }
+
+  int halfW = width / 2;
+  int halfH = height / 2;
+  for (int y = 0; y < halfH; ++y) {
+    const uint8_t* row0 = bgra + static_cast<size_t>(y * 2) * width * 4;
+    const uint8_t* row1 = bgra + static_cast<size_t>(y * 2 + 1) * width * 4;
+    uint8_t* uOut = uPlane + static_cast<size_t>(y) * halfW;
+    uint8_t* vOut = vPlane + static_cast<size_t>(y) * halfW;
+    for (int x = 0; x < halfW; ++x) {
+      int x0 = x * 8;
+      int x1 = x0 + 4;
+      int b = (row0[x0 + 0] + row0[x1 + 0] + row1[x0 + 0] + row1[x1 + 0] + 2) >> 2;
+      int g = (row0[x0 + 1] + row0[x1 + 1] + row1[x0 + 1] + row1[x1 + 1] + 2) >> 2;
+      int r = (row0[x0 + 2] + row0[x1 + 2] + row1[x0 + 2] + row1[x1 + 2] + 2) >> 2;
+      int uVal = 128 + ((-26 * r - 87 * g + 112 * b + 128) >> 8);
+      int vVal = 128 + ((112 * r - 102 * g - 10 * b + 128) >> 8);
+      uOut[x] = static_cast<uint8_t>(std::clamp(uVal, 16, 240));
+      vOut[x] = static_cast<uint8_t>(std::clamp(vVal, 16, 240));
+    }
+  }
+}
+
+uint8_t HalfFloatToByte(uint16_t h) {
+  // IEEE 754 binary16 -> linear float -> clamped sRGB-ish 8-bit.
+  uint32_t sign = (h >> 15) & 1u;
+  if (sign) return 0;
+  uint32_t exp = (h >> 10) & 0x1Fu;
+  uint32_t frac = h & 0x3FFu;
+  float val = 0.0f;
+  if (exp == 0) {
+    val = std::ldexp(static_cast<float>(frac), -24);
+  } else if (exp < 31) {
+    val = std::ldexp(static_cast<float>(frac | 0x400u), static_cast<int>(exp) - 25);
+  } else {
+    val = 1.0f;
+  }
+  val = std::clamp(val, 0.0f, 1.0f);
+  // Apply standard sRGB transfer for linear scRGB Desktop Duplication textures.
+  float srgb = (val <= 0.0031308f) ? (12.92f * val)
+                                   : (1.055f * std::pow(val, 1.0f / 2.4f) - 0.055f);
+  return static_cast<uint8_t>(std::clamp(static_cast<int>(srgb * 255.0f + 0.5f), 0, 255));
+}
+
+struct CursorState {
+  bool visible = false;
+  int x = 0;
+  int y = 0;
+  DXGI_OUTDUPL_POINTER_SHAPE_INFO info{};
+  std::vector<uint8_t> shape;
+
+  void DrawOntoBgra(uint8_t* frame, int frameW, int frameH) const {
+    if (!visible || shape.empty() || info.Width == 0 || info.Height == 0) return;
+    int ptrW = static_cast<int>(info.Width);
+    int ptrH = static_cast<int>(info.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME
+                                    ? info.Height / 2
+                                    : info.Height);
+    if (ptrW <= 0 || ptrH <= 0) return;
+
+    int pitch = static_cast<int>(info.Pitch);
+    for (int py = 0; py < ptrH; ++py) {
+      int fy = y + py;
+      if (fy < 0 || fy >= frameH) continue;
+      uint8_t* dstRow = frame + static_cast<size_t>(fy) * frameW * 4;
+      for (int px = 0; px < ptrW; ++px) {
+        int fx = x + px;
+        if (fx < 0 || fx >= frameW) continue;
+        uint8_t* dst = dstRow + static_cast<size_t>(fx) * 4;
+
+        if (info.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME) {
+          size_t andIdx = static_cast<size_t>(py) * pitch + (px / 8);
+          size_t xorIdx = static_cast<size_t>(py + ptrH) * pitch + (px / 8);
+          if (xorIdx >= shape.size()) continue;
+          uint8_t mask = static_cast<uint8_t>(0x80u >> (px & 7));
+          uint8_t andBit = (shape[andIdx] & mask) ? 0xFFu : 0x00u;
+          uint8_t xorBit = (shape[xorIdx] & mask) ? 0xFFu : 0x00u;
+          dst[0] = (dst[0] & andBit) ^ xorBit;
+          dst[1] = (dst[1] & andBit) ^ xorBit;
+          dst[2] = (dst[2] & andBit) ^ xorBit;
+          dst[3] = 255;
+        } else if (info.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR) {
+          size_t idx = static_cast<size_t>(py) * pitch + static_cast<size_t>(px) * 4;
+          if (idx + 3 >= shape.size()) continue;
+          uint8_t sb = shape[idx + 0];
+          uint8_t sg = shape[idx + 1];
+          uint8_t sr = shape[idx + 2];
+          uint8_t sa = shape[idx + 3];
+          uint8_t invA = static_cast<uint8_t>(255 - sa);
+          dst[0] = static_cast<uint8_t>((sb * sa + dst[0] * invA + 127) / 255);
+          dst[1] = static_cast<uint8_t>((sg * sa + dst[1] * invA + 127) / 255);
+          dst[2] = static_cast<uint8_t>((sr * sa + dst[2] * invA + 127) / 255);
+          dst[3] = 255;
+        } else if (info.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR) {
+          size_t idx = static_cast<size_t>(py) * pitch + static_cast<size_t>(px) * 4;
+          if (idx + 3 >= shape.size()) continue;
+          uint8_t sb = shape[idx + 0];
+          uint8_t sg = shape[idx + 1];
+          uint8_t sr = shape[idx + 2];
+          uint8_t mask = shape[idx + 3];
+          if (mask) {
+            dst[0] ^= sb;
+            dst[1] ^= sg;
+            dst[2] ^= sr;
+          } else {
+            dst[0] = sb;
+            dst[1] = sg;
+            dst[2] = sr;
+          }
+          dst[3] = 255;
+        }
+      }
+    }
+  }
+};
+
+enum class CaptureStatus {
+  Ok,
+  Timeout,
+  AccessLost,
+  Error
+};
+
+class DxgiCapturer {
+ public:
+  void Reset() {
+    dupl_.Reset();
+    staging_.Reset();
+    output_.Reset();
+    context_.Reset();
+    device_.Reset();
+    stagingW_ = 0;
+    stagingH_ = 0;
+    stagingFmt_ = DXGI_FORMAT_UNKNOWN;
+  }
+
+  void ReleaseDuplicatorOnly() {
+    dupl_.Reset();
+  }
+
+  bool IsInitialized() const { return dupl_ != nullptr; }
+  int Width() const { return width_; }
+  int Height() const { return height_; }
+  const std::wstring& DesktopName() const { return desktopName_; }
+
+  bool InitOrRecreate() {
+    dupl_.Reset();
+    std::wstring deskName;
+    SyncInputDesktopToCurrentThread(&deskName);
+    if (!deskName.empty() && _wcsicmp(deskName.c_str(), desktopName_.c_str()) != 0) {
+      hasBaseFrame_ = false;
+    }
+    desktopName_ = deskName;
+
+    if (!device_ || !output_ || FAILED(device_->GetDeviceRemovedReason())) {
+      Reset();
+      if (!CreateDeviceAndOutput()) {
+        return false;
+      }
+    }
+
+    // 1. Prefer IDXGIOutput5::DuplicateOutput1 (HDR + SDR formats).
+    ComPtr<IDXGIOutput5> output5;
+    if (SUCCEEDED(output_.As(&output5))) {
+      const DXGI_FORMAT formats[] = {
+          DXGI_FORMAT_B8G8R8A8_UNORM,
+          DXGI_FORMAT_R16G16B16A16_FLOAT,
+          DXGI_FORMAT_R10G10B10A2_UNORM,
+      };
+      HRESULT hr = output5->DuplicateOutput1(device_.Get(), 0,
+                                             static_cast<UINT>(std::size(formats)),
+                                             formats, &dupl_);
+      if (SUCCEEDED(hr) && dupl_) {
+        UpdateOutputDims();
+        return true;
+      }
+
+      // 2. Retry single-format SDR (some drivers reject HDR format lists on Winlogon).
+      SyncInputDesktopToCurrentThread(&desktopName_);
+      const DXGI_FORMAT sdrOnly[] = {DXGI_FORMAT_B8G8R8A8_UNORM};
+      hr = output5->DuplicateOutput1(device_.Get(), 0, 1, sdrOnly, &dupl_);
+      if (SUCCEEDED(hr) && dupl_) {
+        UpdateOutputDims();
+        return true;
+      }
+    }
+
+    // 3. Fallback to IDXGIOutput1::DuplicateOutput.
+    ComPtr<IDXGIOutput1> output1;
+    if (FAILED(output_.As(&output1))) return false;
+    SyncInputDesktopToCurrentThread(&desktopName_);
+    HRESULT hr = output1->DuplicateOutput(device_.Get(), &dupl_);
+    if (FAILED(hr) || !dupl_) {
+      return false;
+    }
+    UpdateOutputDims();
+    return true;
+  }
+
+  CaptureStatus CaptureFrame(int timeoutMs, std::vector<uint8_t>& outBgra,
+                             int& outW, int& outH, bool& contentUpdated) {
+    contentUpdated = false;
+    if (!dupl_) return CaptureStatus::AccessLost;
+
+    DXGI_OUTDUPL_FRAME_INFO frameInfo{};
+    ComPtr<IDXGIResource> desktopRes;
+    HRESULT hr = dupl_->AcquireNextFrame(static_cast<UINT>(timeoutMs), &frameInfo, &desktopRes);
+    if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
+      std::wstring currentDesk;
+      if (QueryInputDesktopName(currentDesk) && !currentDesk.empty() &&
+          _wcsicmp(currentDesk.c_str(), desktopName_.c_str()) != 0) {
+        return CaptureStatus::AccessLost;
+      }
+      return CaptureStatus::Timeout;
+    }
+    if (FAILED(hr)) {
+      if (hr == DXGI_ERROR_ACCESS_LOST || hr == DXGI_ERROR_DEVICE_REMOVED ||
+          hr == DXGI_ERROR_DEVICE_RESET || hr == E_ACCESSDENIED ||
+          hr == DXGI_ERROR_SESSION_DISCONNECTED) {
+        return CaptureStatus::AccessLost;
+      }
+      return CaptureStatus::Error;
+    }
+
+    struct FrameReleaser {
+      IDXGIOutputDuplication* d;
+      ~FrameReleaser() { if (d) d->ReleaseFrame(); }
+    } releaser{dupl_.Get()};
+
+    bool mouseUpdated = false;
+    if (frameInfo.LastMouseUpdateTime.QuadPart != 0) {
+      cursor_.visible = frameInfo.PointerPosition.Visible != FALSE;
+      cursor_.x = frameInfo.PointerPosition.Position.x;
+      cursor_.y = frameInfo.PointerPosition.Position.y;
+      mouseUpdated = true;
+
+      if (frameInfo.PointerShapeBufferSize > 0) {
+        cursor_.shape.resize(frameInfo.PointerShapeBufferSize);
+        UINT required = 0;
+        HRESULT shapeHr = dupl_->GetFramePointerShape(
+            frameInfo.PointerShapeBufferSize, cursor_.shape.data(), &required, &cursor_.info);
+        if (FAILED(shapeHr)) {
+          cursor_.shape.clear();
+        }
+      }
+    }
+
+    if (frameInfo.LastPresentTime.QuadPart != 0 && desktopRes) {
+      ComPtr<ID3D11Texture2D> tex;
+      if (FAILED(desktopRes.As(&tex))) return CaptureStatus::Error;
+      D3D11_TEXTURE2D_DESC desc{};
+      tex->GetDesc(&desc);
+      if (!EnsureStaging(desc)) return CaptureStatus::Error;
+
+      context_->CopyResource(staging_.Get(), tex.Get());
+      D3D11_MAPPED_SUBRESOURCE mapped{};
+      if (FAILED(context_->Map(staging_.Get(), 0, D3D11_MAP_READ, 0, &mapped))) {
+        return CaptureStatus::Error;
+      }
+
+      width_ = static_cast<int>(desc.Width);
+      height_ = static_cast<int>(desc.Height);
+      baseBgra_.resize(static_cast<size_t>(width_) * height_ * 4);
+
+      if (desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM) {
+        for (int y = 0; y < height_; ++y) {
+          std::memcpy(baseBgra_.data() + static_cast<size_t>(y) * width_ * 4,
+                      static_cast<const uint8_t*>(mapped.pData) + static_cast<size_t>(y) * mapped.RowPitch,
+                      static_cast<size_t>(width_) * 4);
+        }
+      } else if (desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT) {
+        for (int y = 0; y < height_; ++y) {
+          const uint16_t* srcRow = reinterpret_cast<const uint16_t*>(
+              static_cast<const uint8_t*>(mapped.pData) + static_cast<size_t>(y) * mapped.RowPitch);
+          uint8_t* dstRow = baseBgra_.data() + static_cast<size_t>(y) * width_ * 4;
+          for (int x = 0; x < width_; ++x) {
+            dstRow[x * 4 + 0] = HalfFloatToByte(srcRow[x * 4 + 2]);
+            dstRow[x * 4 + 1] = HalfFloatToByte(srcRow[x * 4 + 1]);
+            dstRow[x * 4 + 2] = HalfFloatToByte(srcRow[x * 4 + 0]);
+            dstRow[x * 4 + 3] = 255;
+          }
+        }
+      } else if (desc.Format == DXGI_FORMAT_R10G10B10A2_UNORM) {
+        for (int y = 0; y < height_; ++y) {
+          const uint32_t* srcRow = reinterpret_cast<const uint32_t*>(
+              static_cast<const uint8_t*>(mapped.pData) + static_cast<size_t>(y) * mapped.RowPitch);
+          uint8_t* dstRow = baseBgra_.data() + static_cast<size_t>(y) * width_ * 4;
+          for (int x = 0; x < width_; ++x) {
+            uint32_t p = srcRow[x];
+            dstRow[x * 4 + 2] = static_cast<uint8_t>((p & 0x3FFu) >> 2);
+            dstRow[x * 4 + 1] = static_cast<uint8_t>(((p >> 10) & 0x3FFu) >> 2);
+            dstRow[x * 4 + 0] = static_cast<uint8_t>(((p >> 20) & 0x3FFu) >> 2);
+            dstRow[x * 4 + 3] = 255;
+          }
+        }
+      } else {
+        context_->Unmap(staging_.Get(), 0);
+        return CaptureStatus::Error;
+      }
+
+      context_->Unmap(staging_.Get(), 0);
+      hasBaseFrame_ = true;
+      contentUpdated = true;
+    }
+
+    if (!hasBaseFrame_) {
+      return CaptureStatus::Timeout;
+    }
+
+    if (contentUpdated || mouseUpdated) {
+      outBgra = baseBgra_;
+      cursor_.DrawOntoBgra(outBgra.data(), width_, height_);
+      outW = width_;
+      outH = height_;
+      contentUpdated = true;
+      return CaptureStatus::Ok;
+    }
+    return CaptureStatus::Timeout;
+  }
+
+  bool CopyLatestWithCursor(std::vector<uint8_t>& outBgra, int& outW, int& outH) const {
+    if (!hasBaseFrame_ || width_ <= 0 || height_ <= 0) return false;
+    outBgra = baseBgra_;
+    cursor_.DrawOntoBgra(outBgra.data(), width_, height_);
+    outW = width_;
+    outH = height_;
+    return true;
+  }
+
+ private:
+  bool CreateDeviceAndOutput() {
+    ComPtr<IDXGIFactory1> factory;
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) return false;
+
+    ComPtr<IDXGIAdapter1> chosenAdapter;
+    ComPtr<IDXGIOutput> chosenOutput;
+    ComPtr<IDXGIAdapter1> fallbackAdapter;
+    ComPtr<IDXGIOutput> fallbackOutput;
+
+    for (UINT a = 0;; ++a) {
+      ComPtr<IDXGIAdapter1> adapter;
+      if (FAILED(factory->EnumAdapters1(a, &adapter))) break;
+      for (UINT o = 0;; ++o) {
+        ComPtr<IDXGIOutput> output;
+        if (FAILED(adapter->EnumOutputs(o, &output))) break;
+        DXGI_OUTPUT_DESC desc{};
+        if (FAILED(output->GetDesc(&desc)) || !desc.AttachedToDesktop) continue;
+        if (!fallbackOutput) {
+          fallbackAdapter = adapter;
+          fallbackOutput = output;
+        }
+        MONITORINFO mi{sizeof(mi)};
+        if (desc.Monitor && GetMonitorInfoW(desc.Monitor, &mi) &&
+            (mi.dwFlags & MONITORINFOF_PRIMARY) != 0) {
+          chosenAdapter = adapter;
+          chosenOutput = output;
+          break;
+        }
+      }
+      if (chosenOutput) break;
+    }
+
+    if (!chosenOutput) {
+      chosenAdapter = fallbackAdapter;
+      chosenOutput = fallbackOutput;
+    }
+    if (!chosenAdapter || !chosenOutput) return false;
+
+    const D3D_FEATURE_LEVEL levels[] = {
+        D3D_FEATURE_LEVEL_11_1,
+        D3D_FEATURE_LEVEL_11_0,
+        D3D_FEATURE_LEVEL_10_1,
+        D3D_FEATURE_LEVEL_10_0,
+    };
+    D3D_FEATURE_LEVEL createdLevel{};
+    HRESULT hr = D3D11CreateDevice(
+        chosenAdapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr,
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+        levels, static_cast<UINT>(std::size(levels)), D3D11_SDK_VERSION,
+        &device_, &createdLevel, &context_);
+    if (FAILED(hr)) return false;
+
+    output_ = chosenOutput;
+    return true;
+  }
+
+  void UpdateOutputDims() {
+    if (!dupl_) return;
+    DXGI_OUTDUPL_DESC d{};
+    dupl_->GetDesc(&d);
+    if (d.ModeDesc.Width > 0 && d.ModeDesc.Height > 0) {
+      width_ = static_cast<int>(d.ModeDesc.Width);
+      height_ = static_cast<int>(d.ModeDesc.Height);
+    }
+  }
+
+  bool EnsureStaging(const D3D11_TEXTURE2D_DESC& srcDesc) {
+    if (staging_ && stagingW_ == srcDesc.Width && stagingH_ == srcDesc.Height &&
+        stagingFmt_ == srcDesc.Format) {
+      return true;
+    }
+    staging_.Reset();
+    D3D11_TEXTURE2D_DESC desc = srcDesc;
+    desc.Usage = D3D11_USAGE_STAGING;
+    desc.BindFlags = 0;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    desc.MiscFlags = 0;
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    if (FAILED(device_->CreateTexture2D(&desc, nullptr, &staging_))) return false;
+    stagingW_ = desc.Width;
+    stagingH_ = desc.Height;
+    stagingFmt_ = desc.Format;
+    return true;
+  }
+
+  ComPtr<ID3D11Device> device_;
+  ComPtr<ID3D11DeviceContext> context_;
+  ComPtr<IDXGIOutput> output_;
+  ComPtr<IDXGIOutputDuplication> dupl_;
+  ComPtr<ID3D11Texture2D> staging_;
+  UINT stagingW_ = 0;
+  UINT stagingH_ = 0;
+  DXGI_FORMAT stagingFmt_ = DXGI_FORMAT_UNKNOWN;
+  int width_ = 0;
+  int height_ = 0;
+  bool hasBaseFrame_ = false;
+  std::wstring desktopName_;
+  std::vector<uint8_t> baseBgra_;
+  CursorState cursor_;
+};
+
+// Step 4 Secure Desktop GDI Fallback (explicitly skips WGC, syncs desktop every frame).
+class GdiCapturer {
+ public:
+  ~GdiCapturer() { Reset(); }
+
+  void Reset() {
+    if (oldBitmap_ && memDc_) {
+      SelectObject(memDc_, oldBitmap_);
+      oldBitmap_ = nullptr;
+    }
+    if (dib_) {
+      DeleteObject(dib_);
+      dib_ = nullptr;
+    }
+    if (memDc_) {
+      DeleteDC(memDc_);
+      memDc_ = nullptr;
+    }
+    dibBits_ = nullptr;
+    width_ = 0;
+    height_ = 0;
+  }
+
+  bool CaptureFrame(std::vector<uint8_t>& outBgra, int& outW, int& outH,
+                    std::wstring& outDesktopName) {
+    SyncInputDesktopToCurrentThread(&outDesktopName);
+
+    int w = GetSystemMetrics(SM_CXSCREEN);
+    int h = GetSystemMetrics(SM_CYSCREEN);
+    if (w <= 0 || h <= 0) return false;
+
+    HDC screenDc = GetDC(nullptr);
+    if (!screenDc) return false;
+
+    bool ok = EnsureDib(screenDc, w, h);
+    if (ok) {
+      if (!BitBlt(memDc_, 0, 0, w, h, screenDc, 0, 0, SRCCOPY)) {
+        ok = false;
+      } else {
+        DrawCursorGdi(memDc_);
+        GdiFlush();
+        outW = w;
+        outH = h;
+        size_t byteCount = static_cast<size_t>(w) * h * 4;
+        outBgra.resize(byteCount);
+        std::memcpy(outBgra.data(), dibBits_, byteCount);
+        for (size_t i = 3; i < byteCount; i += 4) {
+          outBgra[i] = 255;
+        }
+      }
+    }
+    ReleaseDC(nullptr, screenDc);
+    return ok;
+  }
+
+ private:
+  bool EnsureDib(HDC screenDc, int w, int h) {
+    if (memDc_ && dib_ && dibBits_ && width_ == w && height_ == h) return true;
+    Reset();
+    memDc_ = CreateCompatibleDC(screenDc);
+    if (!memDc_) return false;
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = w;
+    bmi.bmiHeader.biHeight = -h; // Top-down DIB.
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    dib_ = CreateDIBSection(memDc_, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!dib_ || !bits) {
+      Reset();
+      return false;
+    }
+    oldBitmap_ = SelectObject(memDc_, dib_);
+    dibBits_ = bits;
+    width_ = w;
+    height_ = h;
+    return true;
+  }
+
+  static void DrawCursorGdi(HDC targetDc) {
+    CURSORINFO ci{};
+    ci.cbSize = sizeof(ci);
+    if (!GetCursorInfo(&ci) || (ci.flags & CURSOR_SHOWING) == 0 || !ci.hCursor) return;
+    ICONINFO ii{};
+    int x = ci.ptScreenPos.x;
+    int y = ci.ptScreenPos.y;
+    if (GetIconInfo(ci.hCursor, &ii)) {
+      x -= static_cast<int>(ii.xHotspot);
+      y -= static_cast<int>(ii.yHotspot);
+      if (ii.hbmMask) DeleteObject(ii.hbmMask);
+      if (ii.hbmColor) DeleteObject(ii.hbmColor);
+    }
+    DrawIconEx(targetDc, x, y, ci.hCursor, 0, 0, 0, nullptr, DI_NORMAL);
+  }
+
+  HDC memDc_ = nullptr;
+  HBITMAP dib_ = nullptr;
+  HGDIOBJ oldBitmap_ = nullptr;
+  void* dibBits_ = nullptr;
+  int width_ = 0;
+  int height_ = 0;
+};
+
+struct Config {
+  std::string mode = "secure-bgra"; // "secure-bgra", "y4m-i420", "self-test"
+  int width = 0;
+  int height = 0;
+  int fps = 30;
+  bool onlySecureDesktop = false;
+};
+
+bool ParseArgs(int argc, wchar_t** argv, Config& cfg) {
+  for (int i = 1; i < argc; ++i) {
+    std::wstring arg(argv[i]);
+    if (arg == L"--self-test") {
+      cfg.mode = "self-test";
+    } else if (arg == L"--only-secure-desktop") {
+      cfg.onlySecureDesktop = true;
+    } else if (arg == L"--mode" && i + 1 < argc) {
+      std::wstring val(argv[++i]);
+      cfg.mode = WideToUtf8(val);
+    } else if (arg == L"--width" && i + 1 < argc) {
+      cfg.width = _wtoi(argv[++i]);
+    } else if (arg == L"--height" && i + 1 < argc) {
+      cfg.height = _wtoi(argv[++i]);
+    } else if (arg == L"--fps" && i + 1 < argc) {
+      cfg.fps = _wtoi(argv[++i]);
+    } else {
+      return false;
+    }
+  }
+  if (cfg.fps < 1 || cfg.fps > 120) cfg.fps = 30;
+  if (cfg.width < 0 || cfg.width > 4096 || cfg.height < 0 || cfg.height > 4096) return false;
+  return cfg.mode == "secure-bgra" || cfg.mode == "y4m-i420" || cfg.mode == "self-test";
+}
+
+void StartStdinWatchdog() {
+  std::thread([]() {
+    char buf[64];
+    while (std::fread(buf, 1, sizeof(buf), stdin) > 0) {
+      // Drain until parent closes stdin pipe.
+    }
+    g_stop.store(true, std::memory_order_release);
+  }).detach();
+}
+
+int RunSelfTest() {
+  DxgiCapturer dxgi;
+  GdiCapturer gdi;
+  std::vector<uint8_t> dxgiFrame, gdiFrame;
+  int dw = 0, dh = 0, gw = 0, gh = 0;
+  bool dxgiOk = false;
+  if (dxgi.InitOrRecreate()) {
+    for (int i = 0; i < 10; ++i) {
+      bool updated = false;
+      auto st = dxgi.CaptureFrame(50, dxgiFrame, dw, dh, updated);
+      if (st == CaptureStatus::Ok && dw > 0 && dh > 0) {
+        dxgiOk = true;
+        break;
+      }
+      if (st == CaptureStatus::AccessLost) {
+        dxgi.InitOrRecreate();
+      }
+    }
+  }
+  std::wstring gdiDesk;
+  bool gdiOk = gdi.CaptureFrame(gdiFrame, gw, gh, gdiDesk) && gw > 0 && gh > 0;
+  std::string deskUtf8 = WideToUtf8(gdiDesk);
+  std::printf("{\"dxgiOk\":%s,\"dxgiWidth\":%d,\"dxgiHeight\":%d,"
+              "\"gdiOk\":%s,\"gdiWidth\":%d,\"gdiHeight\":%d,\"desktop\":\"%s\"}\n",
+              dxgiOk ? "true" : "false", dw, dh,
+              gdiOk ? "true" : "false", gw, gh, deskUtf8.c_str());
+  return gdiOk ? 0 : 1;
+}
+
+class UnifiedCapturer {
+ public:
+  void Reset() {
+    dxgi_.Reset();
+    gdi_.Reset();
+    useGdi_ = false;
+    dxgiFailures_ = 0;
+    lastDxgiRetryUs_ = 0;
+  }
+
+  bool UsingGdi() const { return useGdi_; }
+
+  bool GrabFrame(int timeoutMs, std::vector<uint8_t>& outBgra,
+                 int& outW, int& outH, bool& freshFrame) {
+    freshFrame = false;
+
+    if (useGdi_) {
+      std::wstring deskName;
+      if (!gdi_.CaptureFrame(outBgra, outW, outH, deskName)) {
+        return false;
+      }
+      freshFrame = true;
+      // Step 4: Automatically recover back to zero-copy DXGI once back on Default desktop.
+      uint64_t now = NowMicros();
+      if (IsDefaultDesktopName(deskName) &&
+          (now - lastDxgiRetryUs_) >= static_cast<uint64_t>(kGdiDxgiRecoveryIntervalMs) * 1000ULL) {
+        lastDxgiRetryUs_ = now;
+        if (dxgi_.InitOrRecreate()) {
+          useGdi_ = false;
+          dxgiFailures_ = 0;
+          gdi_.Reset();
+        }
+      }
+      return true;
+    }
+
+    if (!dxgi_.IsInitialized()) {
+      if (!dxgi_.InitOrRecreate()) {
+        if (++dxgiFailures_ >= kMaxDxgiConsecutiveFailures) {
+          dxgi_.Reset();
+          useGdi_ = true;
+          lastDxgiRetryUs_ = NowMicros();
+          std::wstring deskName;
+          bool ok = gdi_.CaptureFrame(outBgra, outW, outH, deskName);
+          freshFrame = ok;
+          return ok;
+        }
+        return false;
+      }
+      dxgiFailures_ = 0;
+    }
+
+    auto status = dxgi_.CaptureFrame(timeoutMs, outBgra, outW, outH, freshFrame);
+    if (status == CaptureStatus::Ok) {
+      dxgiFailures_ = 0;
+      return true;
+    }
+    if (status == CaptureStatus::Timeout) {
+      return dxgi_.CopyLatestWithCursor(outBgra, outW, outH);
+    }
+
+    // DXGI_ERROR_ACCESS_LOST or device/driver failure -> hot-rebuild immediately.
+    dxgi_.ReleaseDuplicatorOnly();
+    if (dxgi_.InitOrRecreate()) {
+      dxgiFailures_ = 0;
+      status = dxgi_.CaptureFrame(timeoutMs, outBgra, outW, outH, freshFrame);
+      if (status == CaptureStatus::Ok) return true;
+      if (status == CaptureStatus::Timeout) {
+        return dxgi_.CopyLatestWithCursor(outBgra, outW, outH);
+      }
+    }
+
+    if (++dxgiFailures_ >= kMaxDxgiConsecutiveFailures) {
+      // Step 4: Skip WGC completely; switch directly to GDI with desktop sync.
+      dxgi_.Reset();
+      useGdi_ = true;
+      lastDxgiRetryUs_ = NowMicros();
+      std::wstring deskName;
+      bool ok = gdi_.CaptureFrame(outBgra, outW, outH, deskName);
+      freshFrame = ok;
+      return ok;
+    }
+    return false;
+  }
+
+ private:
+  DxgiCapturer dxgi_;
+  GdiCapturer gdi_;
+  bool useGdi_ = false;
+  int dxgiFailures_ = 0;
+  uint64_t lastDxgiRetryUs_ = 0;
+};
+
+int RunSecureBgraMode(const Config& cfg) {
+  if (cfg.width < 2 || cfg.height < 2 || (cfg.width & 1) || (cfg.height & 1)) {
+    return 2;
+  }
+  const int outW = cfg.width;
+  const int outH = cfg.height;
+  const uint64_t frameIntervalUs = 1000000ULL / static_cast<uint64_t>(cfg.fps);
+
+  UnifiedCapturer capturer;
+  std::vector<uint8_t> rawBgra;
+  std::vector<uint8_t> scaledBgra(static_cast<size_t>(outW) * outH * 4);
+
+  bool inSecure = false;
+  uint64_t lastEmitUs = 0;
+
+  // Report initial desktop state.
+  std::wstring initialDesk = L"Default";
+  QueryInputDesktopName(initialDesk);
+  inSecure = !IsDefaultDesktopName(initialDesk);
+  if (!EmitStatePacket(inSecure, initialDesk)) return 0;
+
+  while (!g_stop.load(std::memory_order_acquire)) {
+    std::wstring deskName;
+    bool queried = QueryInputDesktopName(deskName);
+    bool nowSecure = queried ? !IsDefaultDesktopName(deskName) : inSecure;
+
+    if (nowSecure != inSecure) {
+      inSecure = nowSecure;
+      if (!inSecure && cfg.onlySecureDesktop) {
+        capturer.Reset();
+      }
+      if (!EmitStatePacket(inSecure, queried ? deskName : (inSecure ? L"Winlogon" : L"Default"))) {
+        return 0;
+      }
+      lastEmitUs = 0;
+    }
+
+    if (cfg.onlySecureDesktop && !inSecure) {
+      Sleep(kSecureIdlePollMs);
+      continue;
+    }
+
+    uint64_t tickStart = NowMicros();
+    int srcW = 0, srcH = 0;
+    bool fresh = false;
+    bool haveFrame = capturer.GrabFrame(16, rawBgra, srcW, srcH, fresh);
+    uint64_t now = NowMicros();
+
+    if (haveFrame && srcW > 0 && srcH > 0 &&
+        (fresh || lastEmitUs == 0 || (now - lastEmitUs) >= static_cast<uint64_t>(kKeepaliveIntervalMs) * 1000ULL)) {
+      ScaleBgraFit(rawBgra.data(), srcW, srcH, srcW * 4, scaledBgra.data(), outW, outH);
+      if (!EmitBinaryPacket(kPacketBgraFrame, static_cast<uint32_t>(outW),
+                            static_cast<uint32_t>(outH), now,
+                            scaledBgra.data(), static_cast<uint32_t>(scaledBgra.size()))) {
+        return 0;
+      }
+      lastEmitUs = now;
+    }
+
+    uint64_t elapsed = NowMicros() - tickStart;
+    if (elapsed < frameIntervalUs) {
+      DWORD sleepMs = static_cast<DWORD>((frameIntervalUs - elapsed) / 1000ULL);
+      if (sleepMs > 0) Sleep(std::min<DWORD>(sleepMs, 33));
+    }
+  }
+  return 0;
+}
+
+int RunY4mI420Mode(const Config& cfg) {
+  const uint64_t frameIntervalUs = 1000000ULL / static_cast<uint64_t>(cfg.fps);
+  UnifiedCapturer capturer;
+  std::vector<uint8_t> rawBgra;
+  std::vector<uint8_t> scaledBgra;
+  std::vector<uint8_t> i420;
+
+  int outW = cfg.width;
+  int outH = cfg.height;
+  bool headerSent = false;
+  uint64_t lastEmitUs = 0;
+
+  while (!g_stop.load(std::memory_order_acquire)) {
+    uint64_t tickStart = NowMicros();
+    int srcW = 0, srcH = 0;
+    bool fresh = false;
+    bool haveFrame = capturer.GrabFrame(16, rawBgra, srcW, srcH, fresh);
+    uint64_t now = NowMicros();
+
+    if (haveFrame && srcW > 0 && srcH > 0) {
+      if (!headerSent) {
+        if (outW < 2 || outH < 2 || (outW & 1) || (outH & 1)) {
+          ComputeAutoOutputSize(srcW, srcH, outW, outH);
+        }
+        scaledBgra.resize(static_cast<size_t>(outW) * outH * 4);
+        i420.resize(static_cast<size_t>(outW) * outH * 3 / 2);
+        char header[128];
+        int len = std::snprintf(header, sizeof(header),
+                                "YUV4MPEG2 W%d H%d F%d:1 Ip A1:1 C420mpeg2\n",
+                                outW, outH, cfg.fps);
+        if (len <= 0 || !WriteAllStdout(header, static_cast<size_t>(len))) return 0;
+        headerSent = true;
+      }
+
+      if (fresh || lastEmitUs == 0 ||
+          (now - lastEmitUs) >= static_cast<uint64_t>(kKeepaliveIntervalMs) * 1000ULL) {
+        ScaleBgraFit(rawBgra.data(), srcW, srcH, srcW * 4, scaledBgra.data(), outW, outH);
+        BgraToI420Bt709(scaledBgra.data(), outW, outH, i420.data());
+        if (!WriteAllStdout("FRAME\n", 6) ||
+            !WriteAllStdout(i420.data(), i420.size()) ||
+            std::fflush(stdout) != 0) {
+          return 0;
+        }
+        lastEmitUs = now;
+      }
+    }
+
+    uint64_t elapsed = NowMicros() - tickStart;
+    if (elapsed < frameIntervalUs) {
+      DWORD sleepMs = static_cast<DWORD>((frameIntervalUs - elapsed) / 1000ULL);
+      if (sleepMs > 0) Sleep(std::min<DWORD>(sleepMs, 16));
+    }
+  }
+  return 0;
+}
+
+} // namespace
+
+int wmain(int argc, wchar_t** argv) {
+  EnableDpiAwareness();
+  CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+  _setmode(_fileno(stdout), _O_BINARY);
+  _setmode(_fileno(stdin), _O_BINARY);
+
+  Config cfg;
+  if (!ParseArgs(argc, argv, cfg)) {
+    std::fprintf(stderr, "Invalid arguments\n");
+    CoUninitialize();
+    return 2;
+  }
+
+  if (cfg.mode == "self-test") {
+    int rc = RunSelfTest();
+    CoUninitialize();
+    return rc;
+  }
+
+  StartStdinWatchdog();
+  int rc = 0;
+  if (cfg.mode == "secure-bgra") {
+    rc = RunSecureBgraMode(cfg);
+  } else {
+    rc = RunY4mI420Mode(cfg);
+  }
+
+  CoUninitialize();
+  return rc;
+}

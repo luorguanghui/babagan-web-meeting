@@ -58,38 +58,89 @@ namespace Babagan {
     }
   }
 
+  internal sealed class LocalRemoteInputBackend : IRemoteInputBackend {
+    readonly RemoteInput input;
+    readonly Func<bool> ordinaryDesktop;
+
+    internal LocalRemoteInputBackend(RemoteInput input = null, Func<bool> ordinaryDesktop = null) {
+      this.input = input ?? new RemoteInput();
+      this.ordinaryDesktop = ordinaryDesktop ?? RemoteInput.IsOrdinaryDesktop;
+    }
+
+    public bool SupportsSecureDesktop { get { return false; } }
+    public bool HasHeldInput { get { return input.HasHeldInput; } }
+    public bool IsDesktopEligible() { return ordinaryDesktop(); }
+
+    public RemoteInputResult Apply(Dictionary<string, object> command, bool protectStopHotkey) {
+      bool ok = input.Apply(command, protectStopHotkey);
+      return new RemoteInputResult {
+        Accepted = ok,
+        TransientFailure = false,
+        HasHeldInput = input.HasHeldInput,
+        IsSecureDesktop = false
+      };
+    }
+
+    public bool Release() { return input.Release(); }
+  }
+
   internal sealed class RemoteControl : IDisposable {
     readonly Form meeting;
     readonly RemoteControlLease lease;
-    readonly RemoteInput input = new RemoteInput();
+    readonly LocalRemoteInputBackend localBackend = new LocalRemoteInputBackend();
+    readonly Func<IRemoteInputBackend> getPrivilegedBackend;
     readonly Timer watchdog = new Timer { Interval = 250 };
     readonly Action<string> stopped;
+    IRemoteInputBackend activeBackend;
     DesktopConsentNotice consent;
     DesktopActivityNotice activity;
     TaskCompletionSource<bool> approval;
 
-    internal RemoteControl(Form meeting, Func<bool> sharing, Action<string> stopped) {
+    internal RemoteControl(Form meeting, Func<bool> sharing, Action<string> stopped, Func<IRemoteInputBackend> privilegedBackend = null) {
       this.meeting = meeting;
       this.stopped = stopped;
+      getPrivilegedBackend = privilegedBackend;
       var normalUser = IsStandardUser();
       var clock = Stopwatch.StartNew();
-      lease = new RemoteControlLease(() => normalUser && sharing() && Screen.AllScreens.Length == 1
-        && SystemInformation.ScreenOrientation == ScreenOrientation.Angle0 && RemoteInput.IsOrdinaryDesktop(),
-        () => clock.ElapsedMilliseconds, OnStopped);
+      lease = new RemoteControlLease(() => {
+        var backend = CurrentBackend();
+        return Environment.UserInteractive && (backend.SupportsSecureDesktop || normalUser)
+          && sharing() && Screen.AllScreens.Length == 1
+          && SystemInformation.ScreenOrientation == ScreenOrientation.Angle0
+          && backend.IsDesktopEligible();
+      }, () => clock.ElapsedMilliseconds, OnStopped);
       watchdog.Tick += (_, e) => {
         lease.Check();
-        if (!lease.Active && input.HasHeldInput && RemoteInput.IsOrdinaryDesktop()) input.Release();
-        if (consent == null && !lease.Active && !input.HasHeldInput) watchdog.Stop();
+        if (!lease.Active) {
+          var backend = CurrentBackend();
+          if (localBackend.HasHeldInput && RemoteInput.IsOrdinaryDesktop()) localBackend.Release();
+          if (backend != localBackend && backend.HasHeldInput && backend.IsDesktopEligible()) backend.Release();
+        }
+        if (consent == null && !lease.Active && !HasAnyHeldInput()) watchdog.Stop();
       };
     }
 
+    IRemoteInputBackend CurrentBackend() {
+      var privileged = getPrivilegedBackend != null ? getPrivilegedBackend() : null;
+      return privileged != null && privileged.SupportsSecureDesktop ? privileged : (IRemoteInputBackend)localBackend;
+    }
+
+    bool HasAnyHeldInput() {
+      var backend = CurrentBackend();
+      return localBackend.HasHeldInput || (backend != localBackend && backend.HasHeldInput);
+    }
+
     internal Task<bool> Request(string id, string nickname) {
-      if (nickname == null || nickname.Length == 0 || nickname.Length > 80 || input.HasHeldInput && !lease.Active || !lease.Request(id)) return Task.FromResult(false);
+      if (nickname == null || nickname.Length == 0 || nickname.Length > 80 || HasAnyHeldInput() && !lease.Active || !lease.Request(id)) return Task.FromResult(false);
       var decision = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
       approval = decision;
       try {
         var name = DisplayName(nickname);
-        consent = new DesktopConsentNotice(meeting, "允许远程控制？", "请确认请求人身份。允许后，对方可用键盘和鼠标操作这台电脑，你可以随时停止控制。",
+        var privileged = CurrentBackend().SupportsSecureDesktop;
+        var detail = privileged
+          ? "请确认请求人身份。允许后，对方可用键盘和鼠标操作这台电脑（含管理员窗口与 UAC 弹窗），你可以随时停止控制。"
+          : "请确认请求人身份。允许后，对方可用键盘和鼠标操作这台电脑，你可以随时停止控制。";
+        consent = new DesktopConsentNotice(meeting, "允许远程控制？", detail,
           "允许远程控制", "拒绝", () => Approve(id, name, decision), () => lease.Stop(id), "请求人  " + name, "Babagan · 远程协助");
         consent.Show();
         watchdog.Start();
@@ -100,6 +151,7 @@ namespace Babagan {
     void Approve(string id, string name, TaskCompletionSource<bool> decision) {
       if (!lease.Approve(id)) return;
       try {
+        activeBackend = CurrentBackend();
         DismissConsent();
         ActivityNotice().Present(name, () => lease.Stop(id));
         approval = null;
@@ -109,7 +161,14 @@ namespace Babagan {
 
     internal bool Apply(string id, Dictionary<string, object> command) {
       if (!lease.AcceptsInput(id)) return false;
-      if (input.Apply(command, activity != null && activity.HasStopHotkey)) return true;
+      var backend = activeBackend ?? CurrentBackend();
+      if (backend != CurrentBackend() && CurrentBackend().SupportsSecureDesktop) {
+        backend = activeBackend = CurrentBackend();
+      }
+      var result = backend.Apply(command, activity != null && activity.HasStopHotkey);
+      if (result.Accepted) return true;
+      // Tolerate brief Default <-> Winlogon transition drops on the privileged backend.
+      if (backend.SupportsSecureDesktop && result.TransientFailure) return true;
       lease.Stop(id);
       return false;
     }
@@ -128,7 +187,10 @@ namespace Babagan {
     }
 
     void OnStopped(string id) {
-      input.Release();
+      var backend = activeBackend ?? CurrentBackend();
+      activeBackend = null;
+      backend.Release();
+      if (backend != localBackend && localBackend.HasHeldInput) localBackend.Release();
       DismissConsent();
       var notice = activity;
       activity = null;

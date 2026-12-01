@@ -1,6 +1,7 @@
 import type { Readable, Writable } from 'node:stream';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isValidSecureCaptureConfig, type SecureCaptureConfig } from './capture.js';
 import { parseCliArgs, verifyFfmpeg } from './cli-config.js';
 import { createNativeCaptureServer, isDesktopCaptureSessionId, PREFERRED_NATIVE_CAPTURE_PORT, type NativeCaptureServer } from './server.js';
 
@@ -13,6 +14,7 @@ export async function runDesktopHost(args: string[], deps: {
   if (options.statusFile || options.edge || options.help) throw new Error('Unsupported desktop-host argument.');
   const input = deps.input ?? process.stdin, output = deps.output ?? process.stdout;
   let helper: NativeCaptureServer | undefined, ended = false, pending = '';
+  let pendingSecureConfig: SecureCaptureConfig | undefined;
   const stop = () => { ended = true; void helper?.close(); };
   const emit = (value: object) => { if (!output.destroyed) output.write(JSON.stringify({ v: 1, ...value }) + '\n'); };
   const onData = (chunk: Buffer | string) => {
@@ -23,9 +25,18 @@ export async function runDesktopHost(args: string[], deps: {
       const line = pending.slice(0, newline).trim(); pending = pending.slice(newline + 1);
       if (line === 'stop') { stop(); continue; }
       try {
-        const message = JSON.parse(line) as { v?: number; type?: string; sessionId?: unknown };
+        const message = JSON.parse(line) as { v?: number; type?: string; sessionId?: unknown; pipe?: unknown; token?: unknown };
         if (message.v !== 1) continue;
         if (message.type === 'stop') { stop(); continue; }
+        if (message.type === 'secure-capture-config' && Object.keys(message).length === 4) {
+          const next = message.pipe === null && message.token === null ? undefined
+            : isValidSecureCaptureConfig({ pipe: message.pipe, token: message.token })
+              ? { pipe: message.pipe as string, token: message.token as string }
+              : undefined;
+          pendingSecureConfig = next;
+          helper?.setSecureCaptureConfig?.(next);
+          continue;
+        }
         const { type, sessionId } = message;
         if (!helper || Object.keys(message).length !== 3 || !isDesktopCaptureSessionId(sessionId)) continue;
         if (type === 'capture-revoke') helper.revokeCapture(sessionId);
@@ -45,6 +56,7 @@ export async function runDesktopHost(args: string[], deps: {
       preferredPort: PREFERRED_NATIVE_CAPTURE_PORT, requireDesktopGrant: true,
       onActivity: (captureActive, sessionId) => emit({ type: 'activity', captureActive, sessionId }),
       onDiagnostic: event => emit({ type: 'diagnostic', ...event }) });
+    if (pendingSecureConfig) helper.setSecureCaptureConfig?.(pendingSecureConfig);
     if (ended) { await helper.close(); return; }
     emit({ type: 'ready', launchUrl: helper.launchUrl, port: helper.port });
     await helper.closed;

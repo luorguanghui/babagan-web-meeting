@@ -1,8 +1,9 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { EventEmitter } from 'node:events';
+import type { Socket } from 'node:net';
 import { PassThrough } from 'node:stream';
 import { describe, expect, it, vi } from 'vitest';
-import { buildCaptureArguments, createCaptureSession, type CaptureSpawner } from './capture.js';
+import { buildCaptureArguments, createCaptureSession, isValidSecureCaptureConfig, type CaptureSpawner } from './capture.js';
 import type { TimedFrame } from './timestamps.js';
 
 function fixture(script: string): { spawn: CaptureSpawner; child: () => ChildProcessWithoutNullStreams | undefined } {
@@ -131,5 +132,43 @@ describe('owned FFmpeg capture session', () => {
     expect(args[args.indexOf('-f', args.indexOf('-i')) + 1]).toBe('yuv4mpegpipe');
     const args30 = buildCaptureArguments(30);
     expect(args30[args30.indexOf('-i') + 1]).toBe('ddagrab=framerate=60:output_idx=0:draw_mouse=1:dup_frames=0');
+  });
+
+  it('streams Y4M frames from the privileged secure capture pipe when configured', async () => {
+    const pipeName = 'BabaganCapture.' + '1'.repeat(32);
+    const token = '2'.repeat(64);
+    expect(isValidSecureCaptureConfig({ pipe: pipeName, token })).toBe(true);
+    expect(isValidSecureCaptureConfig({ pipe: 'bad', token })).toBe(false);
+
+    const written: string[] = [];
+    const fakeSocket = Object.assign(new EventEmitter(), {
+      write(data: string) { written.push(data); return true; },
+      destroy() { queueMicrotask(() => this.emit('close')); return this; }
+    }) as unknown as Socket;
+    const formats: unknown[] = [];
+    const frames: TimedFrame[] = [];
+    const errors: string[] = [];
+    const session = createCaptureSession({
+      ffmpeg: 'unused', frameRate: 60, getActiveDisplayCount: async () => 1,
+      secureCapture: { pipe: pipeName, token },
+      connectSecurePipe: name => {
+        expect(name).toBe(pipeName);
+        queueMicrotask(() => {
+          fakeSocket.emit('connect');
+          fakeSocket.emit('data', Buffer.from('YUV4MPEG2 W4 H2 F60:1 Ip A1:1 C420mpeg2\nFRAME\nabcdefghijkl'));
+        });
+        return fakeSocket;
+      },
+      onFormat: value => formats.push(value),
+      onFrame: value => frames.push(value),
+      onError: code => errors.push(code)
+    });
+    await vi.waitFor(() => expect(frames).toHaveLength(1));
+    session.stop();
+    await session.done;
+    expect(JSON.parse(written[0]!.trim())).toEqual({ v: 1, token, mode: 'y4m_i420', width: 0, height: 0, fps: 60, onlySecureDesktop: false });
+    expect(formats).toEqual([{ type: 'format', format: 'I420', width: 4, height: 2, frameRate: 60 }]);
+    expect(frames[0]!.frame.toString()).toBe('abcdefghijkl');
+    expect(errors).toEqual([]);
   });
 });

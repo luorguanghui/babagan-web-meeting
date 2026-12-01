@@ -59,3 +59,32 @@ it('does not create a helper if the parent closes during executable validation',
   input.end(); await new Promise(resolve => setImmediate(resolve)); verified(); await run;
   expect(createServer).not.toHaveBeenCalled();
 });
+it('applies and clears validated secure-capture-config messages over the parent pipe', async () => {
+  const input = new PassThrough(), output = new PassThrough();
+  const configs: Array<unknown> = [];
+  let text = '';
+  output.on('data', chunk => { text += chunk; });
+  let resolveClosed!: () => void;
+  const closed = new Promise<void>(resolve => { resolveClosed = resolve; });
+  const run = runDesktopHost([], {
+    input, output, verify: async () => {},
+    createServer: async () => ({
+      port: 6851, origin: 'https://meet.babagan.cloud', launchUrl: 'https://meet.babagan.cloud/',
+      closed, close: async () => resolveClosed(),
+      grantCapture: () => undefined, revokeCapture: () => {},
+      setSecureCaptureConfig: cfg => { configs.push(cfg); }
+    })
+  });
+  await vi.waitFor(() => expect(text).toContain('"type":"ready"'));
+  const validPipe = 'BabaganCapture.' + 'a'.repeat(32);
+  const validToken = 'b'.repeat(64);
+  input.write(JSON.stringify({ v: 1, type: 'secure-capture-config', pipe: validPipe, token: validToken }) + '\n');
+  input.write(JSON.stringify({ v: 1, type: 'secure-capture-config', pipe: '../bad', token: validToken }) + '\n');
+  input.write(JSON.stringify({ v: 1, type: 'secure-capture-config', pipe: null, token: null }) + '\n');
+  await vi.waitFor(() => expect(configs.length).toBeGreaterThanOrEqual(3));
+  expect(configs[0]).toEqual({ pipe: validPipe, token: validToken });
+  expect(configs[1]).toBeUndefined();
+  expect(configs[2]).toBeUndefined();
+  input.end();
+  await run;
+});
