@@ -1,0 +1,19 @@
+import("//webrtc.gni")
+
+rtc_executable("babagan_rtp") {
+  sources = [ "rtp_sender.cc" ]
+  deps = [
+    "//:webrtc",
+    "//api:field_trials",
+    "//api:frame_transformer_factory",
+    "//api:frame_transformer_interface",
+    "//api:rtc_event_log_output_file",
+    "//api/video_codecs:builtin_video_decoder_factory",
+    "//api/video_codecs:builtin_video_encoder_factory",
+    "//api/video_codecs:video_codecs_api",
+    "//third_party/jsoncpp",
+  ]
+  if (is_win) {
+    libs = [ "ws2_32.lib" ]
+  }
+}

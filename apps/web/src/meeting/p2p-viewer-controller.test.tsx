@@ -13,7 +13,7 @@ import {
   type P2pViewerSignaling,
   type ViewerP2pState
 } from './p2p-viewer-controller.js';
-import { advertiseRemoteControl, hasRemoteControl, REMOTE_CONTROL_CHANNEL, REMOTE_CONTROL_CHANNEL_OPTIONS } from './remote-control-protocol.js';
+import { advertiseRemoteControl, advertiseRemoteCursor, hasRemoteControl, hasRemoteCursor, REMOTE_CONTROL_CHANNEL, REMOTE_CONTROL_CHANNEL_OPTIONS } from './remote-control-protocol.js';
 import { NATIVE_DELIVERY_FALLBACK } from './motion-delivery.js';
 import { CONTROL_LABEL, MEDIA_LABEL, fragmentFrame } from './software-media/protocol.js';
 
@@ -314,6 +314,26 @@ describe('p2p viewer controller', () => {
     expect(unsubscribe).toHaveBeenCalledOnce();
   });
 
+  it('answers the offered cursor capability only when remote control can observe presented video frames', async () => {
+    const sdp = 'v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\n';
+    const attachRemoteControl = vi.fn(() => vi.fn());
+    const { controller, signaling } = makeHarness({ attachRemoteControl,
+      onPcCreated: pc => pc.createAnswer.mockResolvedValue({ type: 'answer', sdp }) });
+    const cursorOffer = advertiseRemoteCursor(advertiseRemoteControl(sdp));
+    vi.stubGlobal('HTMLVideoElement', class {});
+    try {
+      await controller.acceptOffer('sharer-1', cursorOffer);
+      expect(hasRemoteCursor(vi.mocked(signaling.sendAnswer).mock.lastCall![1])).toBe(false);
+      vi.stubGlobal('HTMLVideoElement', class { requestVideoFrameCallback() {} });
+      await controller.acceptOffer('sharer-1', cursorOffer);
+      expect(hasRemoteCursor(vi.mocked(signaling.sendAnswer).mock.lastCall![1])).toBe(true);
+      expect(attachRemoteControl).toHaveBeenLastCalledWith(expect.anything(), expect.anything(), expect.any(Function), { supportsLocalCursor: true });
+    } finally {
+      controller.close();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('retries peer transport on failure without starting an automatic SFU handover', async () => {
     const onFallbackRequested = vi.fn();
     const { controller, signaling, onFallback } = makeHarness({ onFallbackRequested });
@@ -374,6 +394,89 @@ describe('p2p viewer controller', () => {
     expect(controller.getState()).toBe('turn');
     expect(signaling.sendRetry).not.toHaveBeenCalled();
     controller.close();
+  });
+
+  it('answers a native libwebrtc direct-path probe on the original viewer peer', async () => {
+    const detach = vi.fn();
+    const attachRemoteControl = vi.fn(() => detach);
+    const { controller, signaling, runHealthCheck } = makeHarness({ attachRemoteControl });
+    const sendIceRestart = vi.fn(() => true);
+    signaling.sendIceRestart = sendIceRestart;
+    const offer = 'v=0\r\na=ice-ufrag:old\r\na=x-babagan-rtp-video-encoder:nvenc\r\n'
+      + 'a=x-babagan-native-libwebrtc:1\r\na=x-babagan-ice-restart:1\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\n';
+    try {
+      await controller.acceptOffer('sharer-1', advertiseRemoteControl(offer), 'native-generation');
+      const [peer] = FakeRTCPeerConnection.instances;
+      peer.statsCandidateType = 'relay';
+      peer.setIceConnectionState('completed');
+      Object.assign(peer, { iceGatheringState: 'complete' });
+      peer.onicecandidate?.({ candidate: null } as RTCPeerConnectionIceEvent);
+      const stream = makeStream();
+      peer.fireTrack('video', stream).unmute();
+      await runHealthCheck();
+      await vi.advanceTimersByTimeAsync(P2P_ICE_NEGOTIATION_MAX_MS);
+      expect(sendIceRestart).toHaveBeenCalledExactlyOnceWith('sharer-1', 'native-generation');
+      const restartOffer = offer.replace('ufrag:old', 'ufrag:new').replace('restart:1', 'restart:probe');
+      await controller.acceptOffer('sharer-1', restartOffer, 'stale-generation');
+      await controller.acceptOffer('sharer-1', restartOffer.replace('a=x-babagan-native-libwebrtc:1\r\n', ''), 'native-generation-restart');
+      expect(peer.remoteDescriptions).toHaveLength(1);
+      await controller.acceptOffer('sharer-1', restartOffer, 'native-generation-restart');
+      expect(FakeRTCPeerConnection.instances).toEqual([peer]);
+      expect(peer.closed).toBe(false);
+      expect(controller.getStream()).toBe(stream);
+      expect(peer.createDataChannel).toHaveBeenCalledOnce();
+      expect(attachRemoteControl).toHaveBeenCalledOnce();
+      expect(detach).not.toHaveBeenCalled();
+      expect(signaling.sendAnswer).toHaveBeenLastCalledWith('sharer-1', expect.any(String), 'native-generation-restart');
+    } finally { controller.close(); }
+  });
+
+  it('probes a faster verified direct path only after multiple fresh responses and outside a control grant', async () => {
+    let engaged = true;
+    const { controller, signaling, runHealthCheck } = makeHarness({ isRemoteControlEngaged: () => engaged });
+    const sendIceRestart = vi.fn(() => true);
+    signaling.sendIceRestart = sendIceRestart;
+    controller.updateIceServers([...iceServers, { urls: 'turn:turn.example.test:3478?transport=udp' }]);
+    const base = 'v=0\r\na=x-babagan-rtp-video-encoder:nvenc\r\na=x-babagan-native-libwebrtc:1\r\n'
+      + 'a=x-babagan-ice-restart:1\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\n';
+    try {
+      await controller.acceptOffer('sharer-1', base, 'native-generation');
+      const [peer] = FakeRTCPeerConnection.instances;
+      peer.setIceConnectionState('completed');
+      Object.assign(peer, { iceGatheringState: 'complete' });
+      peer.onicecandidate?.({ candidate: null } as RTCPeerConnectionIceEvent);
+      const current = peer.getStats.getMockImplementation()!;
+      let responses = 0;
+      peer.getStats.mockImplementation(async () => {
+        const report = new Map(await current());
+        report.set('pair', { ...report.get('pair'), currentRoundTripTime: 0.07 } as RTCStats);
+        report.set('local', { ...report.get('local'), address: '192.0.2.1', protocol: 'udp' } as RTCStats);
+        report.set('remote', { ...report.get('remote'), address: '192.0.2.2', protocol: 'udp' } as RTCStats);
+        report.set('alternate', { id: 'alternate', type: 'candidate-pair', timestamp: 1, state: 'succeeded', transportId: 'transport',
+          localCandidateId: 'local-alt', remoteCandidateId: 'remote-alt', currentRoundTripTime: 0.02, responsesReceived: responses } as RTCStats);
+        report.set('local-alt', { id: 'local-alt', type: 'local-candidate', timestamp: 1, address: '2001:db8::1', candidateType: 'host', protocol: 'udp' } as RTCStats);
+        report.set('remote-alt', { id: 'remote-alt', type: 'remote-candidate', timestamp: 1, address: '2001:db8::2', candidateType: 'host', protocol: 'udp' } as RTCStats);
+        return report as unknown as RTCStatsReport;
+      });
+      peer.fireTrack('video', makeStream()).unmute();
+      for (let i = 0; i < 5; i++) { responses++; await runHealthCheck(); }
+      expect(sendIceRestart).not.toHaveBeenCalled();
+      engaged = false;
+      for (let i = 0; i < 5; i++) await runHealthCheck();
+      expect(sendIceRestart).not.toHaveBeenCalled();
+      for (let i = 0; i < 3; i++) { responses++; await runHealthCheck(); }
+      expect(sendIceRestart).toHaveBeenCalledExactlyOnceWith('sharer-1', 'native-generation');
+
+      const offer = base.replace('restart:1', 'restart:probe');
+      await controller.acceptOffer('sharer-1', offer, 'native-generation-restart');
+      expect(peer.remoteDescriptions).toHaveLength(1);
+      const directOffer = offer.replace('m=video', 'a=x-babagan-ice-direct-only:1\r\nm=video');
+      await controller.acceptOffer('sharer-1', directOffer, 'native-generation-restart');
+      await controller.handleIce('sharer-1', 'candidate:1 1 udp 1 192.0.2.1 5555 typ relay', 'native-generation-restart');
+      expect(peer.setConfiguration).toHaveBeenLastCalledWith({ iceServers, iceTransportPolicy: 'all' });
+      expect(peer.addIceCandidate).not.toHaveBeenCalled();
+      expect(FakeRTCPeerConnection.instances).toEqual([peer]);
+    } finally { controller.close(); }
   });
 
   it('answers an unsupported native RTP codec without starting a competing recovery', async () => {

@@ -1,0 +1,14 @@
+diff --git a/pc/encoded_video_frame_injector.cc b/pc/encoded_video_frame_injector.cc
+index 3f85fb5..4c3d1c9 100644
+--- a/pc/encoded_video_frame_injector.cc
++++ b/pc/encoded_video_frame_injector.cc
+@@ -266,6 +266,9 @@ class ProxyVideoEncoder : public VideoEncoder {
+     if (capture_time.has_value() && capture_time->IsFinite()) {
+       encoded_image.capture_time_ms_ = capture_time->ms();
+     }
++    if (const auto presentation_time = frame->GetPresentationTimestamp()) {
++      encoded_image.SetPresentationTimestamp(*presentation_time);
++    }
+     encoded_image.set_frame_type(frame->IsKeyFrame()
+                                      ? VideoFrameType::kVideoFrameKey
+                                      : VideoFrameType::kVideoFrameDelta);

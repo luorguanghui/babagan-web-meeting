@@ -43,6 +43,20 @@ The shaped run drags for 26 seconds. A local UDP proxy drops the available rate 
 
 Reports distinguish actual browser presentation callbacks from movement of the synthetic window's green marker. The latter counts horizontal-centroid changes of at least 0.25% of image width, so repeated static frames do not count as movement. Latency is measured at the first video RTP buffer entering the WebRTC sink. The 0.1.22 observer uses its FFmpeg-derived timestamp and the D3D11 path uses the source-pad observation clock. CPU sampling covers the helper tree and the separate sender Edge tree, excluding the receiver and stimulus. Windows GPU Engine counters report those trees by engine. Each failed run is retained with its guard or media error.
 
+## Compare D3D11 RTP senders on the same Windows machine
+
+Build `@meeting/native-capture` and set `BABAGAN_GSTREAMER_PYTHON`, `BABAGAN_GSTREAMER_SCRIPT`, `BABAGAN_TEST_FFMPEG` and `BABAGAN_LIBWEBRTC_RTP` to the known runtime paths. Run with the single-monitor guarded desktop free of other capture tests. The fixture temporarily positions its test cursor and verifies that the pointer returns to its original position after each run.
+
+```powershell
+node apps/native-capture/diagnostics/window-transitions.mjs --local-dwm --modes=native --drag-benchmark --gpu-capture --rtp-ab=both --rtp-repeats=3
+```
+
+`--rtp-ab=gstreamer` or `--rtp-ab=libwebrtc` runs one lane. The paired run alternates the order and keeps the same 1080p60 AV1, 10 Mbps setting and the same D3D11 capture and encoder adapters. The libwebrtc lane checks that GStreamer owns the NVENC encoder and a separate libwebrtc process owns RTP. Both lanes check the negotiated sender, the synthetic Opus tone, input released after host approval, and cursor visibility at the acknowledged video RTP timestamp. Reports under `output/native-validation/d3d11-rtp-ab-*.json` contain startup time from the start command, steady presentation FPS and p95, p99 and longest frame gaps. Cursor crops and audio samples stay in memory and only scalar observations enter the report.
+
+The report also includes before-and-after inbound RTP counters for the same six-second presentation window and GPU/encoder handoff deltas from samples inside it. Each section includes its actual observation duration. `videoTiming` records presentation, expected display, callback, receive, RTP and media timestamps when available, plus decoder processing duration. The interval summary and ≥25 ms presentation gaps align those clocks without retaining frame content. Add `--rtp-bitrate=4000000` to run a lower-cap diagnostic. The 10 Mbps default remains the parity run.
+
+For pacer experiments use distinct absolute `BABAGAN_TEST_RTP_WORK_ROOT`, `BABAGAN_TEST_RTP_REPORT_ROOT` and `BABAGAN_RTP_EVENT_LOG_DIR` directories per setting. Set `BABAGAN_GPU_HANDOFF_DIAGNOSTICS=1` on all comparison runs to include Node frame arrival and pipe-write summaries. An explicit `BABAGAN_TEST_RTP_EXPECTED_VIDEO=2344x1080` checks a different fixed capture layout without resizing the display. Use the same expected dimensions in all runs you compare.
+
 ## Force both synthetic peers through a local TURN allocation
 
 Install the optional test relay into the ignored validation directory. The harness starts a fresh loopback-only UDP listener, gives each run random credentials and closes the server and helper on exit. The `--local-turn` test uses generated scrolling video. It checks for a selected relay candidate at each end, including the candidate reported for the remote peer.

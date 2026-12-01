@@ -40,6 +40,7 @@ export function withNativeScreenBitrateHints(sdp: string, maxBitrate: number): s
 
 const videoEncoderAttribute = 'a=x-babagan-rtp-video-encoder:';
 const nativeRtpRetryAttribute = 'a=x-babagan-native-rtp-retry:1';
+const nativeLibwebrtcAttribute = 'a=x-babagan-native-libwebrtc:1';
 type RtpVideoEncoder = 'nvenc' | 'browser';
 
 export function advertiseRtpVideoEncoder(sdp: string, encoder: RtpVideoEncoder): string {
@@ -53,6 +54,10 @@ export function advertiseNativeRtpRetry(sdp: string): string {
 
 export function supportsNativeRtpRetry(sdp: string): boolean {
   return sdp.split(/\r?\nm=/, 1)[0].split(/\r?\n/).includes(nativeRtpRetryAttribute);
+}
+
+export function isNativeLibwebrtcOffer(sdp: string): boolean {
+  return sdp.split(/\r?\nm=/, 1)[0].split(/\r?\n/).includes(nativeLibwebrtcAttribute);
 }
 
 export function readRtpVideoEncoder(sdp: string): RtpVideoEncoder | undefined {

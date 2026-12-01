@@ -17,6 +17,7 @@ import {
   configureOpusSdp,
   createP2pShareController,
   type P2pShareOptions,
+  type P2pShareControllerDependencies,
   type P2pShareSignaling,
   type ViewerSessionState
 } from './p2p-share-controller.js';
@@ -281,7 +282,8 @@ function makeHarness(options: {
   iceTransportPolicy?: RTCIceTransportPolicy;
   turnProvider?: 'coturn';
   turnCredentialsExpiresAt?: number;
-  isRemoteControlEngaged?: (peer: RTCPeerConnection) => boolean;
+  isRemoteControlEngaged?: P2pShareControllerDependencies['isRemoteControlEngaged'];
+  attachNativeRemoteControl?: P2pShareControllerDependencies['attachNativeRemoteControl'];
 } = {}) {
   const signaling: P2pShareSignaling = { sendOffer: vi.fn(), sendIce: vi.fn(), sendBye: vi.fn() };
   const onViewerFallback = vi.fn();
@@ -312,7 +314,8 @@ function makeHarness(options: {
     },
     onViewerFallback,
     onAllViewersClosed,
-    isRemoteControlEngaged: options.isRemoteControlEngaged
+    isRemoteControlEngaged: options.isRemoteControlEngaged,
+    attachNativeRemoteControl: options.attachNativeRemoteControl
   });
   const runTransportChecks = async () => {
     await Promise.all([...transportChecks].map((check) => check()));
@@ -642,6 +645,64 @@ describe('p2p share controller', () => {
       expect(FakeRTCPeerConnection.instances).toHaveLength(0);
       sockets[1].open();
       expect(sockets[1].commands[0]).toMatchObject({ type: 'start', codec: 'h264' });
+    } finally { await controller.stop(); binding.mockRestore(); }
+  });
+
+  it('restarts a marked native libwebrtc peer in place and keeps its attached control transport', async () => {
+    const { binding, sockets } = mockNativeRtp();
+    const detach = vi.fn();
+    const attachNativeRemoteControl = vi.fn(() => detach);
+    let engaged = true;
+    const { controller, signaling } = makeHarness({ attachNativeRemoteControl, isRemoteControlEngaged: () => engaged });
+    signaling.supportsIceRestart = () => true;
+    const viewer = viewers[0];
+    const offer = mediaSdp.replace('m=video', 'a=ice-ufrag:old\r\na=x-babagan-native-libwebrtc:1\r\nm=video')
+      + 'm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n';
+    const answer = mediaSdp.replace('m=video', 'a=x-babagan-remote-control:1\r\na=ice-ufrag:viewer-old\r\nm=video');
+    try {
+      await controller.start(makeStream(true, false), { ...nativeShareOptions, codec: 'h264' }, [viewer]);
+      const [socket] = sockets;
+      socket.open();
+      socket.receive({ type: 'offer', sdp: offer });
+      const [, initialOffer, generation] = vi.mocked(signaling.sendOffer).mock.lastCall!;
+      expect(initialOffer).toContain('a=x-babagan-ice-restart:1');
+      await controller.handleAnswer(viewer.identity, answer, generation);
+      socket.receive(connectedState);
+      controller.handleMediaReady(viewer.identity, generation);
+      expect(attachNativeRemoteControl).toHaveBeenCalledOnce();
+
+      controller.handleRetry(viewer.identity, 'unrelated-generation');
+      controller.handleRetry(viewer.identity, generation);
+      expect(socket.commands.filter(command => (command as { type: string }).type === 'restart-ice')).toEqual([]);
+      engaged = false;
+      controller.handleRetry(viewer.identity, generation);
+      controller.handleRetry(viewer.identity, generation);
+      expect(socket.commands.filter(command => (command as { type: string }).type === 'restart-ice')).toEqual([
+        { type: 'restart-ice', directOnly: true }
+      ]);
+      socket.receive({ type: 'offer', sdp: offer.replace('ufrag:old', 'ufrag:new') });
+      const restartGeneration = `${generation}-restart`;
+      expect(signaling.sendOffer).toHaveBeenLastCalledWith(viewer.identity,
+        expect.stringContaining('a=x-babagan-ice-restart:probe'), restartGeneration, 'coturn');
+      expect(vi.mocked(signaling.sendOffer).mock.lastCall?.[1]).toContain('a=x-babagan-ice-direct-only:1');
+      await controller.handleAnswer(viewer.identity, answer, generation);
+      await controller.handleAnswer(viewer.identity, answer, restartGeneration);
+      expect(socket.commands.filter(command => (command as { type: string }).type === 'answer')).toHaveLength(1);
+      socket.receive({ type: 'candidate', candidate: { ...rtpCandidate, usernameFragment: 'old' } });
+      const freshCandidate = { ...rtpCandidate, usernameFragment: 'new' };
+      socket.receive({ type: 'candidate', candidate: freshCandidate });
+      socket.receive({ type: 'candidate', candidate: null });
+      expect(vi.mocked(signaling.sendIce).mock.calls).toEqual([
+        [viewer.identity, JSON.stringify(freshCandidate), restartGeneration], [viewer.identity, null, restartGeneration]
+      ]);
+      await controller.handleIce(viewer.identity, JSON.stringify(rtpCandidate), restartGeneration);
+      const freshAnswer = answer.replace('viewer-old', 'viewer-new');
+      await controller.handleAnswer(viewer.identity, freshAnswer, restartGeneration);
+      expect(socket.commands.slice(-2)).toEqual([{ type: 'answer', sdp: freshAnswer }, { type: 'candidate', candidate: rtpCandidate }]);
+      expect(sockets).toEqual([socket]);
+      expect(socket.readyState).toBe(1);
+      expect(attachNativeRemoteControl).toHaveBeenCalledOnce();
+      expect(detach).not.toHaveBeenCalled();
     } finally { await controller.stop(); binding.mockRestore(); }
   });
 

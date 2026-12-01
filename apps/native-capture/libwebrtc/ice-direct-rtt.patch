@@ -1,0 +1,406 @@
+diff --git a/p2p/base/basic_ice_controller.cc b/p2p/base/basic_ice_controller.cc
+index 120624a..1a90c11 100644
+--- a/p2p/base/basic_ice_controller.cc
++++ b/p2p/base/basic_ice_controller.cc
+@@ -44,6 +44,26 @@ namespace {
+ 
+ // The minimum improvement in RTT that justifies a switch.
+ constexpr TimeDelta kMinImprovement = TimeDelta::Millis(10);
++constexpr TimeDelta kVerifiedRttMaxAge = TimeDelta::Seconds(3);
++constexpr int kRetainedDirectBackupsPerNetwork = 2;
++
++bool SameIceCredentials(const Connection* a, const Connection* b) {
++  return a->local_candidate().username() == b->local_candidate().username() &&
++         a->remote_candidate().username() == b->remote_candidate().username();
++}
++
++bool IsDirectPair(const Connection* conn) {
++  return !conn->local_candidate().is_relay() &&
++         !conn->remote_candidate().is_relay();
++}
++
++bool IsNewerIceGeneration(const Connection* a, const Connection* b) {
++  const uint32_t remote_a = a->remote_candidate().generation();
++  const uint32_t remote_b = b->remote_candidate().generation();
++  return !SameIceCredentials(a, b) && a->generation() >= b->generation() &&
++         remote_a >= remote_b &&
++         (a->generation() > b->generation() || remote_a > remote_b);
++}
+ 
+ bool IsRelayRelay(const Connection* conn) {
+   return conn->local_candidate().is_relay() &&
+@@ -500,11 +520,55 @@ IceControllerInterface::SwitchResult BasicIceController::ShouldSwitchConnection(
+   if (!ReadyToSend(new_connection) || selected_connection_ == new_connection) {
+     return {};
+   }
++  const bool rank_direct_by_rtt = field_trials_->babagan_direct_rtt_selection &&
++                                  ice_role_func_() == ICEROLE_CONTROLLING;
++  if (rank_direct_by_rtt && IsBlockedByNomination(new_connection)) {
++    return {};
++  }
+ 
+   if (selected_connection_ == nullptr) {
+     return HandleInitialSelectDampening(new_connection);
+   }
+ 
++  if (rank_direct_by_rtt) {
++    const bool same_generation =
++        SameIceCredentials(selected_connection_, new_connection);
++    // A nomination already agreed with the remote endpoint cannot be replaced
++    // in the same generation, even if a faster check succeeds on another path.
++    if (same_generation && selected_connection_->nominated()) {
++      return {};
++    }
++    const Timestamp now = env_.clock().CurrentTime();
++    const bool verified_direct = IsVerifiedDirect(new_connection, now);
++    const bool newer_generation =
++        IsNewerIceGeneration(new_connection, selected_connection_);
++    if (newer_generation && IsDirectPair(new_connection) &&
++        selected_connection_->writable() && !verified_direct) {
++      const TimeDelta remaining =
++          config_.receiving_switching_delay_or_default() -
++          (now - new_connection->ReceivingUnchangedSince());
++      if (new_connection->receiving() && new_connection->rtt_samples() >= 2 &&
++          remaining > TimeDelta::Zero()) {
++        return {.recheck_event = IceRecheckEvent(reason, remaining.ms())};
++      }
++      return {};
++    }
++    if (verified_direct && CompareCandidatePairsByNetworkPreference(
++                               new_connection, selected_connection_,
++                               config_.network_preference) != b_is_better) {
++      if (newer_generation) {
++        return {.connection = new_connection};
++      }
++      if (same_generation && IsVerifiedDirect(selected_connection_, now)) {
++        if (new_connection->Rtt() <=
++            selected_connection_->Rtt() - kMinImprovement) {
++          return {.connection = new_connection};
++        }
++        return {};
++      }
++    }
++  }
++
+   // Do not switch to a connection that is not receiving if it is not on a
+   // preferred network or it has higher cost because it may be just spuriously
+   // better.
+@@ -578,6 +642,32 @@ BasicIceController::SortAndSwitchConnection(IceSwitchReason reason) {
+   const Connection* top_connection =
+       (!connections_.empty()) ? connections_[0] : nullptr;
+ 
++  if (top_connection != nullptr &&
++      field_trials_->babagan_direct_rtt_selection &&
++      ice_role_func_() == ICEROLE_CONTROLLING) {
++    const Timestamp now = env_.clock().CurrentTime();
++    const Connection* best_direct = nullptr;
++    const Connection* reference = top_connection;
++    for (const Connection* conn : connections_) {
++      if (!IsVerifiedDirect(conn, now) || IsBlockedByNomination(conn) ||
++          CompareCandidatePairsByNetworkPreference(
++              conn, top_connection, config_.network_preference) ==
++              b_is_better) {
++        continue;
++      }
++      if (IsNewerIceGeneration(conn, reference)) {
++        reference = conn;
++        best_direct = conn;
++      } else if (SameIceCredentials(conn, reference) &&
++                 (best_direct == nullptr || conn->Rtt() < best_direct->Rtt())) {
++        best_direct = conn;
++      }
++    }
++    if (best_direct != nullptr) {
++      top_connection = best_direct;
++    }
++  }
++
+   return ShouldSwitchConnection(reason, top_connection);
+ }
+ 
+@@ -599,6 +689,30 @@ bool BasicIceController::PresumedWritable(const Connection* conn) const {
+            conn->remote_candidate().is_prflx()));
+ }
+ 
++bool BasicIceController::IsVerifiedDirect(const Connection* conn,
++                                          Timestamp now) const {
++  return IsDirectPair(conn) && conn->connected() && conn->writable() &&
++         conn->receiving() && !conn->pruned() &&
++         !is_connection_pruned_func_(conn) && conn->rtt_samples() >= 2 &&
++         now - conn->LastPingResponseReceived() <= kVerifiedRttMaxAge &&
++         now - conn->ReceivingUnchangedSince() >=
++             config_.receiving_switching_delay_or_default();
++}
++
++bool BasicIceController::IsBlockedByNomination(const Connection* conn) const {
++  if (!sent_nomination_ || conn->id() == sent_nomination_->connection_id) {
++    return false;
++  }
++  const auto [local, remote] = sent_nomination_->generation;
++  return (conn->local_candidate().username() == sent_nomination_->local_ufrag &&
++          conn->remote_candidate().username() ==
++              sent_nomination_->remote_ufrag) ||
++         conn->generation() < local ||
++         conn->remote_candidate().generation() < remote ||
++         (conn->generation() == local &&
++          conn->remote_candidate().generation() == remote);
++}
++
+ // Compare two connections based on their writing, receiving, and connected
+ // states.
+ int BasicIceController::CompareConnectionStates(
+@@ -822,7 +936,20 @@ std::vector<const Connection*> BasicIceController::PruneConnections() {
+   // interface as the higher-priority, selected candidate pair.
+   std::vector<const Connection*> connections_to_prune;
+   auto best_connection_by_network = GetBestConnectionByNetwork();
++  std::map<const Network*, int> retained_direct_backups;
+   for (const Connection* conn : connections_) {
++    if (field_trials_->babagan_direct_rtt_selection && selected_connection_ &&
++        conn != selected_connection_ && IsDirectPair(conn) && !conn->pruned() &&
++        !is_connection_pruned_func_(conn) &&
++        (SameIceCredentials(conn, selected_connection_) ||
++         IsNewerIceGeneration(conn, selected_connection_))) {
++      int& retained = retained_direct_backups[conn->network()];
++      if (retained < kRetainedDirectBackupsPerNetwork) {
++        // Allow a bounded number of authenticated ICE checks on alternatives.
++        ++retained;
++        continue;
++      }
++    }
+     const Connection* best_conn = selected_connection_;
+     if (!IPIsAny(conn->network()->GetBestIP())) {
+       // If the connection is bound to a specific network interface (not an
+@@ -845,6 +972,29 @@ std::vector<const Connection*> BasicIceController::PruneConnections() {
+ bool BasicIceController::GetUseCandidateAttr(const Connection* conn,
+                                              NominationMode mode,
+                                              IceMode remote_ice_mode) const {
++  if (field_trials_->babagan_direct_rtt_selection) {
++    if (conn != selected_connection_ || IsBlockedByNomination(conn)) {
++      return false;
++    }
++    // Repeated checks may carry USE-CANDIDATE for the same nominated pair.
++    if (sent_nomination_ && conn->id() == sent_nomination_->connection_id) {
++      return true;
++    }
++    if (!conn->writable() || !conn->receiving() || conn->rtt_samples() == 0) {
++      return false;
++    }
++    if (IsDirectPair(conn) &&
++        !IsVerifiedDirect(conn, env_.clock().CurrentTime())) {
++      return false;
++    }
++    sent_nomination_ =
++        SentNomination{.connection_id = conn->id(),
++                       .generation = {conn->generation(),
++                                      conn->remote_candidate().generation()},
++                       .local_ufrag = conn->local_candidate().username(),
++                       .remote_ufrag = conn->remote_candidate().username()};
++    return true;
++  }
+   switch (mode) {
+     case NominationMode::REGULAR:
+       // TODO(honghaiz): Implement regular nomination.
+diff --git a/p2p/base/basic_ice_controller.h b/p2p/base/basic_ice_controller.h
+index faf04df..84ebd21 100644
+--- a/p2p/base/basic_ice_controller.h
++++ b/p2p/base/basic_ice_controller.h
+@@ -18,6 +18,8 @@
+ #include <optional>
+ #include <set>
+ #include <span>
++#include <string>
++#include <utility>
+ #include <vector>
+ 
+ #include "api/environment/environment.h"
+@@ -116,6 +118,8 @@ class BasicIceController : public IceControllerInterface {
+ 
+   bool ReadyToSend(const Connection* connection) const;
+   bool PresumedWritable(const Connection* conn) const;
++  bool IsVerifiedDirect(const Connection* conn, Timestamp now) const;
++  bool IsBlockedByNomination(const Connection* conn) const;
+ 
+   int CompareCandidatePairNetworks(const Connection* a,
+                                    const Connection* b) const;
+@@ -160,6 +164,13 @@ class BasicIceController : public IceControllerInterface {
+   // connections as `connections_`. These 2 sets maintain whether a
+   // connection should be pinged next or not.
+   const Connection* selected_connection_ = nullptr;
++  struct SentNomination {
++    uint32_t connection_id;
++    std::pair<int, uint32_t> generation;
++    std::string local_ufrag;
++    std::string remote_ufrag;
++  };
++  mutable std::optional<SentNomination> sent_nomination_;
+   std::vector<const Connection*> connections_;
+   std::set<const Connection*> pinged_connections_;
+   std::set<const Connection*> unpinged_connections_;
+diff --git a/p2p/base/connection.cc b/p2p/base/connection.cc
+index 062bbfb..170b183 100644
+--- a/p2p/base/connection.cc
++++ b/p2p/base/connection.cc
+@@ -1297,6 +1297,9 @@ void Connection::ReceivedPingResponse(
+     rtt_ = rtt;
+   }
+   rtt_samples_++;
++  if (field_trials_->babagan_direct_rtt_selection && rtt_samples_ == 2) {
++    NotifyStateChange(this);
++  }
+ }
+ 
+ Connection::WriteState Connection::write_state() const {
+diff --git a/p2p/base/p2p_transport_channel.cc b/p2p/base/p2p_transport_channel.cc
+index d9eb8aa..263a787 100644
+--- a/p2p/base/p2p_transport_channel.cc
++++ b/p2p/base/p2p_transport_channel.cc
+@@ -205,8 +205,14 @@ P2PTransportChannel::P2PTransportChannel(
+       .ice_role_func = [this] { return GetIceRole(); },
+       .is_connection_pruned_func =
+           [this](const Connection* connection) {
++            const Candidate& remote = connection->remote_candidate();
++            const bool discovered_peer_reflexive =
++                ice_field_trials_.babagan_direct_rtt_selection &&
++                remote.is_prflx() &&
++                remote.generation() == remote_ice_generation();
+             return IsPortPruned(connection->port()) ||
+-                   IsRemoteCandidatePruned(connection->remote_candidate());
++                   (IsRemoteCandidatePruned(remote) &&
++                    !discovered_peer_reflexive);
+           },
+       .ice_field_trials = &ice_field_trials_,
+       .ice_controller_field_trials =
+@@ -753,6 +759,8 @@ void P2PTransportChannel::ParseFieldTrials(
+       // Stop gathering on strongly connected.
+       "stop_gather_on_strongly_connected",
+       &ice_field_trials_.stop_gather_on_strongly_connected,
++      "babagan_direct_rtt_selection",
++      &ice_field_trials_.babagan_direct_rtt_selection,
+       // GOOG_DELTA
+       "enable_goog_delta", &ice_field_trials_.enable_goog_delta,
+       "answer_goog_delta", &ice_field_trials_.answer_goog_delta)
+@@ -2181,9 +2189,10 @@ void P2PTransportChannel::PingConnection(Connection* conn) {
+   bool use_candidate_attr = false;
+   uint32_t nomination = 0;
+   if (ice_role_ == ICEROLE_CONTROLLING) {
+-    bool renomination_supported = ice_parameters_.renomination &&
+-                                  !remote_ice_parameters_.empty() &&
+-                                  remote_ice_parameters_.back().renomination;
++    bool renomination_supported =
++        !ice_field_trials_.babagan_direct_rtt_selection &&
++        ice_parameters_.renomination && !remote_ice_parameters_.empty() &&
++        remote_ice_parameters_.back().renomination;
+     if (renomination_supported) {
+       nomination = GetNominationAttr(conn);
+     } else {
+diff --git a/p2p/base/p2p_transport_channel_ice_field_trials.h b/p2p/base/p2p_transport_channel_ice_field_trials.h
+index 952aca9..7799123 100644
+--- a/p2p/base/p2p_transport_channel_ice_field_trials.h
++++ b/p2p/base/p2p_transport_channel_ice_field_trials.h
+@@ -65,6 +65,10 @@ struct IceFieldTrials {
+   // Stop gathering when having a strong connection.
+   bool stop_gather_on_strongly_connected = true;
+ 
++  // Choose stable direct candidates by RTT and nominate once per ICE
++  // generation.
++  bool babagan_direct_rtt_selection = false;
++
+   bool piggyback_ice_check_acknowledgement = false;
+   bool extra_ice_ping = false;
+ 
+diff --git a/p2p/base/p2p_transport_channel_unittest.cc b/p2p/base/p2p_transport_channel_unittest.cc
+index c9edacd..3393bb1 100644
+--- a/p2p/base/p2p_transport_channel_unittest.cc
++++ b/p2p/base/p2p_transport_channel_unittest.cc
+@@ -3737,6 +3737,91 @@ TEST_F(P2PTransportChannelPingTest, TestAllConnectionsPingedSufficiently) {
+   }));
+ }
+ 
++TEST_F(P2PTransportChannelPingTest, BabaganPrefersLowestVerifiedDirectRtt) {
++  Environment env = CreateTestEnvironment(
++      {.field_trials =
++           "WebRTC-IceFieldTrials/babagan_direct_rtt_selection:true/",
++       .time = &time_controller_});
++  FakePortAllocator pa(env, ss());
++  P2PTransportChannel ch(env, "direct RTT selection", 1, &pa);
++  PrepareChannel(&ch);
++  IceConfig config;
++  config.receiving_switching_delay = TimeDelta::Zero();
++  ch.SetIceConfig(config);
++  ch.MaybeStartGathering();
++  Connection* slow =
++      CreateConnectionWithCandidate(&ch, "1.1.1.1", 1, 100, false);
++  Connection* fast =
++      CreateConnectionWithCandidate(&ch, "2.2.2.2", 2, 10, false);
++  ASSERT_NE(nullptr, slow);
++  ASSERT_NE(nullptr, fast);
++  for (int i = 0; i < 2; ++i) {
++    slow->ReceivedPingResponse(TimeDelta::Millis(70), "slow");
++    fast->ReceivedPingResponse(TimeDelta::Millis(20), "fast");
++  }
++  EXPECT_THAT(
++      DefaultWait().Until([&] { return ch.selected_connection(); }, Eq(fast)),
++      IsRtcOk());
++}
++
++TEST_F(P2PTransportChannelPingTest, BabaganKeepsNominationWithinGeneration) {
++  Environment env = CreateTestEnvironment(
++      {.field_trials =
++           "WebRTC-IceFieldTrials/babagan_direct_rtt_selection:true/",
++       .time = &time_controller_});
++  FakePortAllocator pa(env, ss());
++  P2PTransportChannel ch(env, "standard nomination", 1, &pa);
++  PrepareChannel(&ch);
++  IceConfig config;
++  config.receiving_switching_delay = TimeDelta::Zero();
++  ch.SetIceConfig(config);
++  ch.MaybeStartGathering();
++  Connection* nominated =
++      CreateConnectionWithCandidate(&ch, "1.1.1.1", 1, 10, false);
++  Connection* alternate =
++      CreateConnectionWithCandidate(&ch, "2.2.2.2", 2, 100, false);
++  ASSERT_NE(nullptr, nominated);
++  ASSERT_NE(nullptr, alternate);
++  nominated->ReceivedPingResponse(TimeDelta::Millis(70), "initial");
++  EXPECT_THAT(DefaultWait().Until([&] { return ch.selected_connection(); },
++                                  Eq(nominated)),
++              IsRtcOk());
++  nominated->ReceivedPingResponse(TimeDelta::Millis(70), "nomination", 1u);
++  ASSERT_TRUE(nominated->nominated());
++  for (int i = 0; i < 2; ++i) {
++    alternate->ReceivedPingResponse(TimeDelta::Millis(20), "alternate");
++  }
++  time_controller_.AdvanceTime(TimeDelta::Millis(50));
++  EXPECT_EQ(nominated, ch.selected_connection());
++
++  ch.SetIceParameters(kIceParams[2]);
++  ch.SetRemoteIceParameters(kIceParams[3]);
++  ch.MaybeStartGathering();
++  Candidate restarted_candidate =
++      CreateUdpCandidate(IceCandidateType::kHost, "2.2.2.2", 2, 1);
++  restarted_candidate.set_username(kIceParams[3].ufrag);
++  ch.AddRemoteCandidate(restarted_candidate);
++
++  Connection* restarted = nullptr;
++  ASSERT_TRUE(MediumWait().Until([&] {
++    for (Connection* conn : ch.connections()) {
++      if (conn->local_candidate().username() == kIceParams[2].ufrag &&
++          conn->remote_candidate().username() == kIceParams[3].ufrag) {
++        restarted = conn;
++        return true;
++      }
++    }
++    return false;
++  }));
++  restarted->ReceivedPingResponse(TimeDelta::Millis(20), "restart first");
++  time_controller_.AdvanceTime(TimeDelta::Millis(50));
++  EXPECT_EQ(nominated, ch.selected_connection());
++  restarted->ReceivedPingResponse(TimeDelta::Millis(20), "restart verified");
++  EXPECT_THAT(DefaultWait().Until([&] { return ch.selected_connection(); },
++                                  Eq(restarted)),
++              IsRtcOk());
++}
++
+ // Verify that the connections are pinged at the right time.
+ TEST_F(P2PTransportChannelPingTest, TestStunPingIntervals) {
+   int RTT_RATIO = 4;

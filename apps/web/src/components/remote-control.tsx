@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type HTMLAttributes, type PointerEvent, type ReactNode, type RefObject } from 'react';
-import { Keyboard, MousePointer2, MoveVertical, Pointer, Touchpad } from 'lucide-react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type HTMLAttributes, type PointerEvent, type ReactNode, type RefObject } from 'react';
+import { Ban, Crosshair, Hand, Keyboard, LoaderCircle, MousePointer2, Move, MoveDiagonal, MoveDiagonal2, MoveHorizontal,
+  MoveVertical, Pointer, TextCursor, Touchpad } from 'lucide-react';
 
 import { useI18n, type MessageKey } from '../i18n/i18n.js';
 import type { RemoteControlHostStatus } from '../meeting/remote-control-host.js';
@@ -113,6 +114,14 @@ const TOUCH_SLOP = 6;
 const TOUCH_HOLD_MS = 420;
 const DOUBLE_TAP_MS = 350;
 const DOUBLE_TAP_SLOP = 16;
+const MOVE_INTERVAL_MS = 15;
+const cursorIcons = {
+  arrow: MousePointer2, text: TextCursor, wait: LoaderCircle, crosshair: Crosshair, hand: Hand,
+  'ew-resize': MoveHorizontal, 'ns-resize': MoveVertical, 'nwse-resize': MoveDiagonal2, 'nesw-resize': MoveDiagonal,
+  move: Move, 'not-allowed': Ban, progress: LoaderCircle, hidden: undefined, video: undefined
+};
+const readNoCursor = () => undefined;
+const subscribeToNoCursor = () => () => undefined;
 
 function clampFraction(value: number): number { return Math.max(0, Math.min(1, value)); }
 function wheelAmount(delta: number): number { return Math.round(Math.max(-1_200, Math.min(1_200, delta))); }
@@ -125,13 +134,18 @@ export function useRemoteControlInput({ videoRef, viewer, touchMode, fullscreen,
   onReleaseFocus: () => void;
 }) {
   const { t } = useI18n();
+  const localCursor = useSyncExternalStore(viewer?.subscribe ?? subscribeToNoCursor, viewer?.getCursorSnapshot ?? readNoCursor);
+  const cursorReset = useSyncExternalStore(viewer?.subscribe ?? subscribeToNoCursor, viewer?.getCursorResetSnapshot ?? readNoCursor);
+  useLayoutEffect(() => {
+    if (cursorReset !== undefined) viewer?.acknowledgeCursorReset(cursorReset);
+  }, [cursorReset, viewer]);
   const surface = useRef<HTMLDivElement>(null);
   const cursorMarker = useRef<HTMLSpanElement>(null);
   const cursor = useRef({ x: 0.5, y: 0.5 });
   const pointer = useRef<RemotePointer>(undefined);
   const lastTap = useRef<{ x: number; y: number; at: number; point: RemotePosition }>(undefined);
   const keys = useRef(new Set<string>());
-  const frame = useRef<number>(undefined);
+  const moveTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
   const pendingMove = useRef<{ point: RemotePosition; updateCursor: boolean }>(undefined);
   const lastMoveAt = useRef(-Infinity);
 
@@ -175,10 +189,18 @@ export function useRemoteControlInput({ videoRef, viewer, touchMode, fullscreen,
   }, [placeCursor, viewer]);
 
   const cancelMove = useCallback(() => {
-    if (frame.current !== undefined) cancelAnimationFrame(frame.current);
-    frame.current = undefined;
+    clearTimeout(moveTimer.current);
+    moveTimer.current = undefined;
     pendingMove.current = undefined;
   }, []);
+
+  const flushMove = () => {
+    const latest = pendingMove.current;
+    cancelMove();
+    if (!latest) return;
+    lastMoveAt.current = performance.now();
+    sendInput({ kind: 'move', ...latest.point }, latest.updateCursor);
+  };
 
   const release = useCallback(() => {
     cancelMove();
@@ -222,7 +244,11 @@ export function useRemoteControlInput({ videoRef, viewer, touchMode, fullscreen,
     let timer: ReturnType<typeof setInterval> | undefined;
     if (video && typeof video.requestVideoFrameCallback === 'function') {
       let latestFrameAt = performance.now();
-      const watchFrame = () => { latestFrameAt = performance.now(); frameCallback = video.requestVideoFrameCallback(watchFrame); };
+      const watchFrame: VideoFrameRequestCallback = (_now, metadata) => {
+        latestFrameAt = performance.now();
+        frameCallback = video.requestVideoFrameCallback(watchFrame);
+        viewer.observeVideoFrame(video.srcObject, metadata.rtpTimestamp);
+      };
       frameCallback = video.requestVideoFrameCallback(watchFrame);
       timer = setInterval(() => { if (performance.now() - latestFrameAt >= 5_000) viewer.stop(); }, 1_000);
     }
@@ -241,23 +267,10 @@ export function useRemoteControlInput({ videoRef, viewer, touchMode, fullscreen,
   const sendButton = (press: RemotePointer, point: RemotePosition, down: boolean) =>
     sendInput({ kind: 'button', ...point, button: press.button, down }, press.kind === 'pointer');
   const moveTo = (point: RemotePosition, updateCursor = false) => {
-    const now = performance.now();
-    if (now - lastMoveAt.current >= 15) {
-      cancelMove();
-      lastMoveAt.current = now;
-      sendInput({ kind: 'move', ...point }, updateCursor);
-      return;
-    }
     pendingMove.current = { point, updateCursor };
-    if (frame.current !== undefined) return;
-    const send = (now: number) => {
-      if (now - lastMoveAt.current < 15) { frame.current = requestAnimationFrame(send); return; }
-      frame.current = undefined;
-      const latest = pendingMove.current;
-      pendingMove.current = undefined;
-      if (latest) { lastMoveAt.current = now; sendInput({ kind: 'move', ...latest.point }, latest.updateCursor); }
-    };
-    frame.current = requestAnimationFrame(send);
+    const delay = lastMoveAt.current + MOVE_INTERVAL_MS - performance.now();
+    if (delay <= 0) flushMove();
+    else if (moveTimer.current === undefined) moveTimer.current = setTimeout(flushMove, Math.ceil(delay));
   };
 
   const moveTouch = (press: TouchPress, x: number, y: number) => {
@@ -359,12 +372,7 @@ export function useRemoteControlInput({ videoRef, viewer, touchMode, fullscreen,
     if (press.kind === 'touch') {
       clearTimeout(press.hold);
       moveTouch(press, event.clientX, event.clientY);
-      const latest = pendingMove.current;
-      cancelMove();
-      if (latest) {
-        lastMoveAt.current = performance.now();
-        sendInput({ kind: 'move', ...latest.point }, latest.updateCursor);
-      }
+      flushMove();
       const point = cursorPosition();
       if (press.pressed) sendButton(press, point, false);
       else if (!press.moved && videoBounds()) {
@@ -391,6 +399,7 @@ export function useRemoteControlInput({ videoRef, viewer, touchMode, fullscreen,
 
   const sendKey = (code: string, down: boolean) => {
     if (!down && !keys.current.has(code)) return;
+    flushMove();
     const input: RemoteInput = { kind: 'key', code, down };
     if (sendInput(input)) {
       if (down) keys.current.add(code); else keys.current.delete(code);
@@ -412,11 +421,15 @@ export function useRemoteControlInput({ videoRef, viewer, touchMode, fullscreen,
       event.preventDefault(); event.stopPropagation(); sendKey(event.code, false);
     }
   };
+  const CursorIcon = localCursor === undefined ? MousePointer2 : cursorIcons[localCursor];
+  const cursorStyle = localCursor === 'video' || localCursor === 'hidden' ? 'none'
+    : localCursor === 'arrow' ? 'default' : localCursor === 'hand' ? 'pointer' : localCursor;
   return {
     screen: <div {...inputHandlers} ref={surface} className="remote-control-surface" data-touch-mode={touchMode}
-      data-direct-touch={fullscreen || undefined} aria-label={t(fullscreen ? 'remote.fullscreenSurface' : 'remote.surface')}>
+      data-direct-touch={fullscreen || undefined} style={cursorStyle ? { cursor: cursorStyle } : undefined}
+      aria-label={t(fullscreen ? 'remote.fullscreenSurface' : 'remote.surface')}>
       <span ref={cursorMarker} className="remote-control-cursor" aria-hidden="true" hidden>
-        <MousePointer2 size={24} strokeWidth={1.75} />
+        {CursorIcon && <CursorIcon size={24} strokeWidth={1.75} />}
       </span>
     </div>,
     touchpad: fullscreen ? undefined : <div {...inputHandlers} className="remote-control-touchpad" aria-label={t('remote.touchpad')}>

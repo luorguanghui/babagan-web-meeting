@@ -1,5 +1,8 @@
 import io
+import json
+import queue
 import struct
+import threading
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
@@ -7,7 +10,196 @@ from unittest.mock import Mock, call, patch
 import sender
 
 
+class EncodedDesktopOutputTest(unittest.TestCase):
+    def test_writes_control_then_the_exact_frame_as_one_queued_job(self):
+        output = object.__new__(sender.EncodedDesktopEvents)
+        output.pending = queue.Queue(sender.MAX_EVENTS)
+        output._lock = threading.Lock()
+        output._pending_video = 0
+        output._pending_bytes = 0
+        timestamp = 1780000000000011
+        boundary = {'type': 'cursor-boundary', 'epoch': 2, 'showCursor': False, 'shape': 'arrow', 'captureUs': timestamp}
+        output.emit('ready', cursorSeparation=True)
+        self.assertTrue(output.frame(True, timestamp, b'\x00\x00\x00\x01\x65', boundary))
+        _, ready = output.pending.get_nowait()
+        size, frame = output.pending.get_nowait()
+        records = io.BytesIO(b''.join((*ready, *frame)))
+        tag, record = sender.read_record(records)
+        self.assertEqual((tag, json.loads(record)), (b'J', {'type': 'ready', 'cursorSeparation': True}))
+        tag, record = sender.read_record(records)
+        self.assertEqual((tag, json.loads(record)), (b'J', boundary))
+        tag, record = sender.read_record(records)
+        self.assertEqual((tag, struct.unpack('>Q', record[:8])[0], record[8:]), (b'K', timestamp, b'\x00\x00\x00\x01\x65'))
+        self.assertEqual(size, 5)
+        self.assertIsNone(sender.read_record(records))
+
+    def test_bounds_frame_queue_without_publishing_an_unpaired_mode_event(self):
+        output = object.__new__(sender.EncodedDesktopEvents)
+        output.pending = queue.Queue(sender.MAX_EVENTS)
+        output._lock = threading.Lock()
+        output._pending_video = sender.MAX_VIDEO_INBOX
+        output._pending_bytes = 0
+        self.assertFalse(output.frame(False, 10, b'test', {'type': 'cursor-boundary', 'captureUs': 10}))
+        self.assertTrue(output.pending.empty())
+
+    def test_sample_waits_for_a_recovery_key_and_attaches_boundary_to_emitted_capture_timestamp(self):
+        gst = SimpleNamespace(FlowReturn=SimpleNamespace(OK='ok'), BufferFlags=SimpleNamespace(HEADER=1, DELTA_UNIT=2),
+                              CLOCK_TIME_NONE=2**64 - 1)
+        events = Mock()
+        events.frame.side_effect = [False, True]
+        producer = sender.EncodedDesktopSender((Mock(), gst, None, None, None), events)
+        producer.gpu_video = Mock()
+        mode = (1, False)
+        producer.gpu_video.take_encoded_capture.side_effect = [(1000, mode, 1), (1010, mode, 2), (2000, mode, 3)]
+        producer.output_ready = True
+        producer.waiting_for_key = False
+        producer.capture_clock_offset_ns = 1_000_000
+        producer.cursor_transition = (1, 7, 100)
+        producer.cursor_shape_probe = lambda: 'text'
+        sink = Mock()
+        buffer = sink.emit.return_value.get_buffer.return_value
+        buffer.has_flags.side_effect = [True, True, False]
+        buffer.get_size.return_value = 2
+        buffer.extract_dup.return_value = b'au'
+
+        self.assertEqual(producer.output_sample(sink), 'ok')
+        producer.gpu_video.confirm_encoded_cursor_mode.assert_not_called()
+        self.assertEqual(producer.output_sample(sink), 'ok')
+        events.frame.assert_called_once()
+        self.assertEqual(producer.output_sample(sink), 'ok')
+        self.assertEqual(events.frame.call_args.args, (True, 1002, b'au', {
+            'type': 'cursor-boundary', 'captureUs': 1002, 'epoch': 7, 'showCursor': False, 'shape': 'text',
+        }))
+        self.assertEqual(producer.last_capture_us, 1002)
+        producer.gpu_video.confirm_encoded_cursor_mode.assert_called_once_with(mode)
+
+    def test_reports_handoff_stage_counts_and_paired_pts_capture_intervals(self):
+        gst = SimpleNamespace(FlowReturn=SimpleNamespace(OK='ok'), BufferFlags=SimpleNamespace(HEADER=1, DELTA_UNIT=2),
+                              CLOCK_TIME_NONE=2**64 - 1)
+        events = Mock()
+        events.frame.side_effect = [False, True, True]
+        producer = sender.EncodedDesktopSender((Mock(), gst, None, None, None), events)
+        producer.gpu_video = Mock()
+        producer.gpu_video.stats.return_value = {'encodedFrames': 6}
+        producer.output_ready = True
+        producer.waiting_for_key = False
+        producer.capture_clock_offset_ns = 1_000_000_000
+        producer.gpu_video.take_encoded_capture.side_effect = [
+            (None, None, 0), (1_000_000, None, 1_000_000), (2_000_000, None, 2_000_000),
+            (3_000_000, None, 3_000_000), (5_000_000, None, 4_000_000), (25_000_000, None, 20_667_000),
+        ]
+        sink = Mock()
+        buffer = sink.emit.return_value.get_buffer.return_value
+        buffer.has_flags.side_effect = [False, False, False, True, False, True]
+        buffer.get_size.side_effect = [0, 2, 2, 2]
+        buffer.extract_dup.return_value = b'au'
+
+        for _ in range(6):
+            self.assertEqual(producer.output_sample(sink), 'ok')
+        self.assertTrue(producer.publish_gpu_stats())
+        self.assertEqual(events.emit.call_args.kwargs, {
+            'encodedFrames': 6,
+            'encodedHandoffAcceptedFrames': 2,
+            'encodedHandoffMissingCaptureFrames': 1,
+            'encodedHandoffInvalidSizeFrames': 1,
+            'encodedHandoffQueueRefusals': 1,
+            'encodedHandoffWaitingForKeyDrops': 1,
+            'encodedHandoffIntervals': {
+                'samples': 1, 'sourcePtsP95Ms': 16.667, 'observedCaptureP95Ms': 20.0, 'exportedCaptureP95Ms': 16.667,
+            },
+        })
+
+    def test_wire_timestamps_follow_regular_pts_despite_capture_delays_and_reanchor_on_discontinuities(self):
+        gst = SimpleNamespace(FlowReturn=SimpleNamespace(OK='ok'), BufferFlags=SimpleNamespace(HEADER=1, DELTA_UNIT=2),
+                              CLOCK_TIME_NONE=2**64 - 1)
+        events = Mock()
+        producer = sender.EncodedDesktopSender((Mock(), gst, None, None, None), events)
+        producer.gpu_video = Mock()
+        producer.output_ready = True
+        producer.capture_clock_offset_ns = 0
+        producer.cursor_transition = (1, 3, 100)
+        producer.cursor_shape_probe = lambda: 'arrow'
+        producer.gpu_video.take_encoded_capture.side_effect = [
+            (1_000_000_000, None, 0),
+            (1_030_700_000, (1, False), 16_666_667),
+            (1_031_500_000, None, 33_333_333),
+            (1_032_000_000, None, 5_000_000),
+            (1_050_000_000, None, gst.CLOCK_TIME_NONE),
+            (1_068_000_000, None, 20_000_000),
+            (1_090_000_000, None, 36_666_667),
+        ]
+        sink = Mock()
+        buffer = sink.emit.return_value.get_buffer.return_value
+        buffer.has_flags.return_value = False
+        buffer.get_size.return_value = 2
+        buffer.extract_dup.return_value = b'au'
+
+        for _ in range(7):
+            self.assertEqual(producer.output_sample(sink), 'ok')
+        timestamps = [call.args[1] for call in events.frame.call_args_list]
+        self.assertEqual(timestamps, [1_000_000, 1_016_666, 1_033_333, 1_033_334, 1_050_000, 1_068_000, 1_084_666])
+        self.assertEqual(events.frame.call_args_list[1].args[3], {
+            'type': 'cursor-boundary', 'captureUs': 1_016_666, 'epoch': 3, 'showCursor': False, 'shape': 'arrow',
+        })
+
+
 class SenderProtocolTest(unittest.TestCase):
+    def test_cursor_mode_is_advertised_only_by_the_verified_capture_and_accepted_only_after_negotiation(self):
+        active = sender.Sender((Mock(), Mock(), Mock(), Mock(), Mock()), Mock())
+        active.description_succeeded = Mock(return_value=True)
+        active.channel = Mock()
+        active.pipeline = Mock()
+        active.can_send_control = Mock(return_value=True)
+        active.gpu_video = Mock(cursor_separation_available=False)
+        active.cursor_shape_probe = Mock(return_value='arrow')
+        sdp = 'v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\n'
+        active.local_description_set(Mock(), sdp)
+        active.events.emit.assert_called_once_with('offer', sdp=sdp)
+
+        active.events.emit.reset_mock()
+        active.gpu_video.cursor_separation_available = True
+        active.local_description_set(Mock(), sdp)
+        marked = active.events.emit.call_args.kwargs['sdp']
+        self.assertIn('a=x-babagan-remote-cursor:1', marked.splitlines())
+
+        command = {'type': 'cursor-mode', 'epoch': 5, 'showCursor': False}
+        active.command(command)
+        active.gpu_video.request_cursor_mode.assert_not_called()
+        active.cursor_negotiated = True
+        active.gpu_video.request_cursor_mode.return_value = True
+        active.command(command)
+        active.gpu_video.request_cursor_mode.assert_called_once_with(False, 1)
+        active.gpu_video.take_cursor_mode_applied.return_value = {'epoch': 1, 'showCursor': False, 'rtpTimestamp': 8000}
+        active.events.emit.reset_mock()
+        self.assertFalse(active.publish_cursor_mode())
+        active.events.emit.assert_called_once_with('cursor-mode-applied', epoch=5, showCursor=False, rtpTimestamp=8000, shape='arrow')
+
+        active.events.emit.reset_mock()
+        self.assertTrue(active.publish_cursor_shape())
+        active.events.emit.assert_not_called()
+        active.cursor_shape_probe.return_value = 'text'
+        self.assertTrue(active.publish_cursor_shape())
+        active.events.emit.assert_called_once_with('cursor-shape', epoch=5, shape='text')
+
+        active.events.emit.reset_mock()
+        active.cursor_shape_probe.return_value = None
+        self.assertFalse(active.publish_cursor_shape())
+        active.events.emit.assert_called_once_with('cursor-unavailable', epoch=5)
+        active.gpu_video.request_cursor_mode.assert_called_once_with(False, 1)
+        active.restore_video_cursor()
+        active.gpu_video.request_cursor_mode.assert_called_with(True, 2)
+
+    def test_unrecognized_initial_cursor_keeps_embedded_video(self):
+        active = sender.Sender((Mock(), Mock(), Mock(), Mock(), Mock()), Mock())
+        active.pipeline = Mock()
+        active.gpu_video = Mock()
+        active.cursor_negotiated = True
+        active.can_send_control = Mock(return_value=True)
+        active.cursor_shape_probe = Mock(return_value=None)
+        active.command({'type': 'cursor-mode', 'epoch': 8, 'showCursor': False})
+        active.gpu_video.request_cursor_mode.assert_not_called()
+        active.events.emit.assert_called_once_with('cursor-unavailable', epoch=8)
+
     def test_accepts_binary_and_json_records(self):
         body = b'K' + struct.pack('>Q', 1790000000000000) + b'\x01\x02'
         stream = io.BytesIO(struct.pack('>I', len(body)) + body)

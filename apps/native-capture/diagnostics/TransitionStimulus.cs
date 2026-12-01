@@ -20,8 +20,14 @@ class TransitionStimulus {
   [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr handle, uint command);
   [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr handle);
   [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr handle, out Rect rect);
+  [DllImport("user32.dll")] static extern IntPtr SetCursor(IntPtr cursor);
+  [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr window);
+  [DllImport("user32.dll")] static extern bool GetCursorInfo(ref CursorInfo info);
+  [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
   [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr handle, int attr, out int value, int bytes);
   [StructLayout(LayoutKind.Sequential)] struct Rect { public int left, top, right, bottom; }
+  [StructLayout(LayoutKind.Sequential)] struct CursorInfo { public uint size, flags; public IntPtr cursor; public Point position; }
   static readonly Color backdropColor = Color.FromArgb(24, 23, 62);
   static readonly Color marker = Color.FromArgb(40, 223, 90);
   static Form back, subject;
@@ -31,6 +37,9 @@ class TransitionStimulus {
   static int lastDragStep;
   static int dragDuration;
   static string coverageFailure;
+  static bool cursorComparison, cursorMoved;
+  static Point originalCursor;
+  static IntPtr originalForeground;
   class DocumentWindow : Form {
     readonly Bitmap document = new Bitmap(1440, 960);
     public DocumentWindow() {
@@ -71,6 +80,16 @@ class TransitionStimulus {
     Console.Out.Flush();
   }
   static bool Uncovered(string reason) { coverageFailure=reason; return false; }
+  static bool WindowUncovered(string reason, IntPtr window) {
+    if (!cursorComparison) return Uncovered(reason);
+    uint processId;
+    GetWindowThreadProcessId(window, out processId);
+    var processName = "unknown";
+    try { using (var process = Process.GetProcessById((int)processId)) processName = process.ProcessName; } catch {}
+    // Window titles and pixels are not needed to identify an obstructing native process.
+    var detail = System.Text.RegularExpressions.Regex.Replace(processName, "[^a-zA-Z0-9_. -]", "_");
+    return Uncovered(reason+"/"+detail);
+  }
   static bool Covered() {
     coverageFailure=null;
     if (!back.Visible || Screen.AllScreens.Length != 1 || Screen.PrimaryScreen.Bounds != screen || back.Bounds != screen) return Uncovered("monitor-or-cover-changed");
@@ -81,7 +100,7 @@ class TransitionStimulus {
         int cloaked; Rect rect;
         if (!(DwmGetWindowAttribute(current, 14, out cloaked, 4) == 0 && cloaked != 0) && GetWindowRect(current, out rect) &&
             rect.right > rect.left && rect.bottom > rect.top &&
-            Rectangle.FromLTRB(rect.left, rect.top, rect.right, rect.bottom).IntersectsWith(screen)) return Uncovered("another-window-above-cover");
+            Rectangle.FromLTRB(rect.left, rect.top, rect.right, rect.bottom).IntersectsWith(screen)) return WindowUncovered("another-window-above-cover", current);
       }
       current = GetWindow(current, 2);
     }
@@ -89,7 +108,7 @@ class TransitionStimulus {
     foreach (int x in new [] {1, screen.Width/2, screen.Width-2})
       foreach (int y in new [] {1, screen.Height/2, screen.Height-2}) {
         IntPtr root = GetAncestor(WindowFromPoint(new Point(screen.X+x, screen.Y+y)), 2);
-        if (root != back.Handle && root != subject.Handle) return Uncovered("cover-point-obscured");
+        if (root != back.Handle && root != subject.Handle) return WindowUncovered("cover-point-obscured", root);
       }
     return true;
   }
@@ -97,6 +116,21 @@ class TransitionStimulus {
     if (command == "stop") { armed=false; back.Close(); return; }
     if (command == "check") { armed=Covered(); Say(armed ? "covered" : "uncovered"); return; }
     if (!armed || !Covered()) { armed=false; Say("uncovered"); return; }
+    if (cursorComparison && (command == "cursor-arrow" || command == "cursor-unsupported")) {
+      var point = new Point(screen.X+screen.Width/10, screen.Y+screen.Height/3);
+      if (GetAncestor(WindowFromPoint(point),2) != back.Handle) { Uncovered("cursor-probe-outside-backdrop"); Say("uncovered"); return; }
+      Cursor cursor = command == "cursor-arrow" ? Cursors.Arrow : Cursors.UpArrow;
+      back.Cursor = cursor;
+      cursorMoved = true;
+      Cursor.Position = point;
+      SetCursor(cursor.Handle);
+      var info = new CursorInfo { size=(uint)Marshal.SizeOf(typeof(CursorInfo)) };
+      bool valid = GetCursorInfo(ref info) && (info.flags & 1) != 0 && info.cursor == cursor.Handle && info.position == point;
+      Console.WriteLine("{\"event\":\""+command+"\",\"x\":"+(point.X-screen.X)+",\"y\":"+(point.Y-screen.Y)
+        +",\"width\":"+screen.Width+",\"height\":"+screen.Height+",\"valid\":"+(valid?"true":"false")+"}");
+      Console.Out.Flush();
+      return;
+    }
     if (command == "normal") {
       drag=null;
       ShowWindow(subject.Handle, 9); subject.Bounds=normal;
@@ -137,11 +171,13 @@ class TransitionStimulus {
       armed=false; drag=null; Uncovered("synthetic-move-failed"); Say("uncovered");
     }
   }
-  [STAThread] static void Main() {
+  [STAThread] static void Main(string[] args) {
     try { SetProcessDpiAwarenessContext(new IntPtr(-4)); } catch {}
     bool composition; Animation animation = new Animation(); animation.size=(uint)Marshal.SizeOf(animation);
     if (Screen.AllScreens.Length != 1 || DwmIsCompositionEnabled(out composition)!=0 || !composition ||
         !SystemParametersInfo(0x48,animation.size,ref animation,0) || animation.enabled == 0) { Say("unavailable"); return; }
+    cursorComparison = Array.IndexOf(args, "--cursor-comparison") >= 0;
+    if (cursorComparison) { originalCursor=Cursor.Position; originalForeground=GetForegroundWindow(); }
     Application.EnableVisualStyles(); screen = Screen.PrimaryScreen.Bounds;
     normal=new Rectangle(screen.X+screen.Width/5,screen.Y+screen.Height/5,screen.Width/2,screen.Height/2);
     back = new Form { FormBorderStyle=FormBorderStyle.None, StartPosition=FormStartPosition.Manual, Bounds=screen,
@@ -161,7 +197,12 @@ class TransitionStimulus {
         try { back.BeginInvoke(new Action(delegate { armed=false; back.Close(); })); } catch {}
       }); commands.IsBackground=true; commands.Start();
     };
-    back.FormClosed += delegate { armed=false; subject.Close(); };
+    back.FormClosed += delegate {
+      armed=false; subject.Close();
+      if (cursorMoved) Cursor.Position=originalCursor;
+      if (cursorComparison && originalForeground!=IntPtr.Zero) SetForegroundWindow(originalForeground);
+      if (cursorComparison) Say(Cursor.Position==originalCursor ? "cursor-restored" : "cursor-restore-failed");
+    };
     Application.Run(back);
   }
 }

@@ -714,7 +714,7 @@ export function MeetingRoomPage({
       if (viewerP2pRef.current === undefined) {
         const viewerController = new P2pViewerController(signaling, iceConfiguration.iceServers, {
           getPlaybackElement: () => screenPlaybackRef.current,
-          attachRemoteControl: (channel, pc, getStream) => remoteViewer.attach(channel, pc, getStream),
+          attachRemoteControl: (channel, pc, getStream, options) => remoteViewer.attach(channel, pc, getStream, options),
           isRemoteControlEngaged: remoteViewer.isEngagedOn,
           onProjectMediaError: setProjectMediaError,
           iceTransportPolicy: cfRef.current.sourceIdentityRef.current ? 'relay' : viewerTransportPreferenceToIcePolicy(viewerTransportPreferenceRef.current),

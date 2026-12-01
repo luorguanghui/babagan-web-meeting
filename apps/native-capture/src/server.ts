@@ -10,7 +10,7 @@ import { sendControl as send } from './control-sender.js';
 import { HttpCaptureError, httpFrameTransport, readHttpStart, writeHttpError, writeHttpFormat } from './http-stream.js';
 import { CaptureNvencStreams, probeNvencCodecs, type probeNvenc } from './nvenc-http.js';
 import type { createNvencEncoder } from './nvenc.js';
-import { CaptureGstreamerRtpSessions, createGstreamerRtpRuntime, type NativeRtpRuntime } from './gstreamer-rtp.js';
+import { CaptureGstreamerRtpSessions, createNativeRtpRuntime, type NativeRtpRuntime } from './gstreamer-rtp.js';
 import { getWindowsGpuMonitor, gpuOutputSize, type GpuMonitor } from './gpu-capture.js';
 
 export const PREFERRED_NATIVE_CAPTURE_PORT = 6851;
@@ -77,7 +77,7 @@ export async function createNativeCaptureServer(options: NativeCaptureServerOpti
   const capability = token ? Buffer.from(`auth.${token}`) : undefined;
   const legacyBearer = token ? Buffer.from(`Bearer ${token}`) : undefined;
   const probeController = new AbortController();
-  const gstreamer = requireDesktopGrant ? options.gstreamerRtp ?? createGstreamerRtpRuntime() : undefined;
+  const gstreamer = requireDesktopGrant ? options.gstreamerRtp ?? createNativeRtpRuntime() : undefined;
   const rtpCapability = Promise.resolve().then(() => gstreamer?.probe(probeController.signal)).catch(() => undefined);
   let nvencCapability: Promise<NativeVideoCodec[]> | undefined;
   let pendingDesktopGrant: PendingDesktopGrant | undefined;
@@ -193,7 +193,8 @@ export async function createNativeCaptureServer(options: NativeCaptureServerOpti
             source: { kind: 'sole-active-monitor', activeDisplayCount: 1, outputIndex: 0 }, nativeRtpCodecs };
           const rtp = new CaptureGstreamerRtpSessions(gstreamer, format, nativeRtpCodecs, {
             monitorHandle: monitor.handle,
-            getSecureCapture: () => secureCaptureConfig
+            getSecureCapture: () => secureCaptureConfig,
+            cursorSeparationVerified: process.env.BABAGAN_DXGI_CURSOR_SEPARATION_VERIFIED === '1'
           });
           const { promise: done, resolve } = Promise.withResolvers<void>();
           const session: CaptureSession = { done, stop: () => { response.destroy(); resolve(); } };

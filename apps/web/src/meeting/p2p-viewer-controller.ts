@@ -10,16 +10,18 @@ import { ProjectPeerReceiver } from './software-media/peer-receiver.js';
 import type { ProjectStats } from './software-media/encoder.js';
 
 import { inspectP2pMediaHealth, type P2pMediaHealth } from './p2p-media-health.js';
-import { hasActiveMedia, readRtpVideoEncoder, supportsNativeRtpRetry } from './native-screen-sdp.js';
+import { hasActiveMedia, isNativeLibwebrtcOffer, readRtpVideoEncoder, supportsNativeRtpRetry } from './native-screen-sdp.js';
 import {
-  belongsToIceGather, deserializeIceCandidate, hasIceRestartSdp, hasIpv6FirstSdp, iceRestartGeneration,
-  iceUsernameFragments, Ipv6FirstTrickle, markIpv6FirstSdp, serializeIceCandidate, withDefaultIceMediaLine
+  belongsToIceGather, deserializeIceCandidate, directIceServers, hasIceDirectOnlySdp, hasIceRestartSdp, hasIpv6FirstSdp,
+  iceRestartGeneration, iceUsernameFragments, isRelayIceCandidate, Ipv6FirstTrickle, markIpv6FirstSdp,
+  serializeIceCandidate, withDefaultIceMediaLine, withoutRelayIceCandidates
 } from './p2p-ice.js';
 import { viewerLinkKey, type ScreenQualitySource } from './screen-share-quality.js';
 import { iceElapsedMs, incrementIceCounter, type ScreenIceAttemptReason,
   type ScreenIcePolicyReason, type ScreenIceRetryReason } from './screen-ice-diagnostics.js';
 import { configureOpusSdp } from './p2p-share-controller.js';
-import { advertiseRemoteControl, hasRemoteControl, REMOTE_CONTROL_CHANNEL, REMOTE_CONTROL_CHANNEL_OPTIONS } from './remote-control-protocol.js';
+import { advertiseRemoteControl, advertiseRemoteCursor, hasRemoteControl, hasRemoteCursor,
+  REMOTE_CONTROL_CHANNEL, REMOTE_CONTROL_CHANNEL_OPTIONS } from './remote-control-protocol.js';
 import { CONTROL_LABEL, MEDIA_LABEL } from './software-media/protocol.js';
 
 export type ViewerP2pState = 'idle' | 'negotiating' | 'p2p' | 'turn' | 'livekit';
@@ -29,6 +31,56 @@ const P2P_QUALITY_LOSS_THRESHOLD = 0.15;
 const P2P_QUALITY_BAD_SAMPLE_LIMIT = 8;
 const P2P_EARLY_ICE_MAX_CANDIDATES = 32;
 const P2P_AUTO_RETRY_DELAYS_MS = [2_000, 30_000, 60_000] as const;
+const DIRECT_PROBE_MIN_RTT_GAIN_SECONDS = 0.01;
+const DIRECT_PROBE_REQUIRED_RESPONSES = 3;
+const DIRECT_PROBE_MAX_RESPONSE_GAP_MS = 4_000;
+
+type CandidateStat = RTCStats & Record<string, unknown>;
+const directCandidateTypes = new Set(['host', 'srflx', 'prflx']);
+
+function findFasterDirectPair(report: RTCStatsReport): { key: string; responses: number } | undefined {
+  const get = (id: unknown) => typeof id === 'string' ? report.get(id) as CandidateStat | undefined : undefined;
+  let videoTransportId: unknown;
+  let transport: CandidateStat | undefined;
+  const pairs: CandidateStat[] = [];
+  report.forEach(entry => {
+    const stat = entry as CandidateStat;
+    if (stat.type === 'inbound-rtp' && (stat.kind === 'video' || stat.mediaType === 'video')) videoTransportId ??= stat.transportId;
+    if (stat.type === 'transport' && typeof stat.selectedCandidatePairId === 'string') transport ??= stat;
+    if (stat.type === 'candidate-pair' && stat.state === 'succeeded') pairs.push(stat);
+  });
+  transport = get(videoTransportId) ?? transport;
+  const selected = get(transport?.selectedCandidatePairId);
+  const selectedRtt = selected?.currentRoundTripTime;
+  if (!selected || typeof selectedRtt !== 'number' || !Number.isFinite(selectedRtt)) return;
+
+  const directRoute = (pair: CandidateStat): string | undefined => {
+    const local = get(pair.localCandidateId);
+    const remote = get(pair.remoteCandidateId);
+    if (!local || !remote || typeof local.candidateType !== 'string' || typeof remote.candidateType !== 'string'
+      || !directCandidateTypes.has(local.candidateType) || !directCandidateTypes.has(remote.candidateType)
+      || local.protocol !== remote.protocol || (local.protocol !== 'udp' && local.protocol !== 'tcp')
+      || typeof local.address !== 'string' || !local.address || typeof remote.address !== 'string' || !remote.address) return;
+    // New ICE stats IDs or ephemeral ports alone do not show a different route.
+    return `${local.protocol}/${local.address}/${remote.address}`;
+  };
+
+  const selectedRoute = directRoute(selected);
+  if (!selectedRoute) return;
+  let best: ReturnType<typeof findFasterDirectPair>;
+  let bestRtt = Infinity;
+  for (const pair of pairs) {
+    const rtt = pair.currentRoundTripTime, responses = pair.responsesReceived;
+    if (pair.id === selected.id || pair.transportId !== transport?.id || typeof rtt !== 'number'
+      || !Number.isFinite(rtt) || rtt < 0 || rtt > selectedRtt - DIRECT_PROBE_MIN_RTT_GAIN_SECONDS || rtt >= bestRtt
+      || typeof responses !== 'number' || !Number.isSafeInteger(responses) || responses < 1) continue;
+    const route = directRoute(pair);
+    if (!route || route === selectedRoute) continue;
+    best = { key: `${selected.id}/${pair.id}`, responses };
+    bestRtt = rtt;
+  }
+  return best;
+}
 
 /**
  * Minimal signaling surface the viewer controller needs. `P2pSignalingClient`
@@ -46,7 +98,8 @@ export interface P2pViewerSignaling {
 
 export interface P2pViewerControllerDependencies {
   getPlaybackElement?: () => HTMLVideoElement | null;
-  attachRemoteControl?: (channel: RTCDataChannel, pc: RTCPeerConnection, getStream: () => MediaStream | undefined) => () => void;
+  attachRemoteControl?: (channel: RTCDataChannel, pc: RTCPeerConnection, getStream: () => MediaStream | undefined,
+    options?: { supportsLocalCursor?: boolean }) => () => void;
   isRemoteControlEngaged?: (peer: RTCPeerConnection) => boolean;
   onProjectMediaError?: (message: string) => void;
   /** PC factory; defaults to `window.RTCPeerConnection` with the given ICE servers and policy. */
@@ -82,7 +135,11 @@ interface ViewerPcSession {
   turnProvider: P2pTurnProvider;
   generation?: string;
   supportsIceRestart?: boolean;
+  nativeLibwebrtc?: boolean;
   iceRestartRequested?: boolean;
+  expectDirectRestart?: boolean;
+  iceDirectOnly?: boolean;
+  directProbeEvidence?: { key: string; responses: number; freshResponses: number; lastResponseAt: number };
   iceRestartApplying?: boolean;
   localIceEnded?: boolean;
   restartLocalIceFragments?: Set<string>;
@@ -197,7 +254,12 @@ export class P2pViewerController {
     if (this.explicitSfu) return;
     if (hasIceRestartSdp(sdp, 'probe')) {
       const session = this.session;
-      if (session?.iceRestartRequested && this.state === 'turn' && this.iceTransportPolicy === 'all' && session.iceTransportPolicy === 'all'
+      const directOnly = hasIceDirectOnlySdp(sdp);
+      if (session?.iceRestartRequested && (this.state === 'turn' || (session.nativeLibwebrtc && this.state === 'p2p'))
+        && Boolean(session.nativeLibwebrtc) === isNativeLibwebrtcOffer(sdp)
+        && (!session.expectDirectRestart || directOnly) && (!directOnly || session.nativeLibwebrtc)
+        && !this.isRemoteControlEngaged?.(session.pc)
+        && this.iceTransportPolicy === 'all' && session.iceTransportPolicy === 'all'
         && session.generation !== undefined && generation === iceRestartGeneration(session.generation)) {
         await this.applyIceRestartOffer(session, sdp, generation);
       }
@@ -212,6 +274,7 @@ export class P2pViewerController {
     this.stream = previousStream;
     const session = this.createSession(attemptReason, generation);
     session.rtpVideoEncoder = readRtpVideoEncoder(sdp);
+    session.nativeLibwebrtc = isNativeLibwebrtcOffer(sdp);
     session.supportsNativeRtpRetry = session.rtpVideoEncoder === 'nvenc' && supportsNativeRtpRetry(sdp);
     session.supportsIceRestart = hasIceRestartSdp(sdp, '1');
     this.prepareLocalIpv6First(session, sdp);
@@ -226,12 +289,16 @@ export class P2pViewerController {
     this.earlyIce = undefined;
     this.session = session;
     this.transition('negotiating');
+    const supportsLocalCursor = hasRemoteCursor(sdp)
+      && typeof HTMLVideoElement !== 'undefined' && typeof HTMLVideoElement.prototype.requestVideoFrameCallback === 'function';
     try {
       if (this.attachRemoteControl && hasRemoteControl(sdp)) {
         let channel: RTCDataChannel | undefined;
         try {
           channel = session.pc.createDataChannel(REMOTE_CONTROL_CHANNEL, REMOTE_CONTROL_CHANNEL_OPTIONS);
-          session.detachRemoteControl = this.attachRemoteControl(channel, session.pc, () => session.stream);
+          session.detachRemoteControl = supportsLocalCursor
+            ? this.attachRemoteControl(channel, session.pc, () => session.stream, { supportsLocalCursor })
+            : this.attachRemoteControl(channel, session.pc, () => session.stream);
         } catch { channel?.close(); }
       }
       await session.pc.setRemoteDescription({ type: 'offer', sdp });
@@ -245,7 +312,11 @@ export class P2pViewerController {
       await session.pc.setLocalDescription(answerWithSdp);
       if (!this.ownsSession(session)) return;
       if (answerWithSdp.sdp === undefined) throw new Error('createAnswer returned no SDP');
-      const signaledSdp = session.detachRemoteControl ? advertiseRemoteControl(answerWithSdp.sdp) : answerWithSdp.sdp;
+      let signaledSdp = answerWithSdp.sdp;
+      if (session.detachRemoteControl) {
+        signaledSdp = advertiseRemoteControl(signaledSdp);
+        if (supportsLocalCursor && !session.nativeVideoRejected) signaledSdp = advertiseRemoteCursor(signaledSdp);
+      }
       this.publishAnswer(session, signaledSdp);
       if (session.nativeVideoRejected) { this.closePc(session); return; }
       await this.flushCandidates(session);
@@ -265,12 +336,16 @@ export class P2pViewerController {
     const { pc } = session;
     const previousGeneration = session.generation;
     const previousLocalIceEnded = session.localIceEnded;
+    const previousDirectOnly = session.iceDirectOnly;
+    const directOnly = hasIceDirectOnlySdp(sdp);
     session.generation = generation;
     session.localIceEnded = false;
+    session.iceDirectOnly = directOnly;
     session.iceRestartApplying = true;
     this.prepareLocalIpv6First(session, sdp);
     try {
-      await pc.setRemoteDescription({ type: 'offer', sdp });
+      if (directOnly) pc.setConfiguration({ ...pc.getConfiguration?.(), iceServers: directIceServers(this.iceServers), iceTransportPolicy: 'all' });
+      await pc.setRemoteDescription({ type: 'offer', sdp: directOnly ? withoutRelayIceCandidates(sdp) : sdp });
       if (!this.ownsSession(session)) return;
       const answer = await pc.createAnswer();
       if (!this.ownsSession(session)) return;
@@ -279,7 +354,7 @@ export class P2pViewerController {
       session.restartLocalIceFragments = iceUsernameFragments(answerSdp);
       await pc.setLocalDescription({ type: 'answer', sdp: answerSdp });
       if (!this.ownsSession(session) || this.sharerIdentity === undefined) return;
-      this.publishAnswer(session, answerSdp);
+      this.publishAnswer(session, directOnly ? withoutRelayIceCandidates(answerSdp) : answerSdp);
       session.iceRestartApplying = false;
       await this.flushCandidates(session);
     } catch {
@@ -287,10 +362,15 @@ export class P2pViewerController {
       this.clearLocalIpv6First(session);
       session.generation = previousGeneration;
       session.localIceEnded = previousLocalIceEnded;
+      session.iceDirectOnly = previousDirectOnly;
       session.restartLocalIceFragments = undefined;
       session.queuedCandidates.length = 0;
       if (pc.signalingState === 'have-remote-offer') {
         await pc.setRemoteDescription({ type: 'rollback' }).catch(() => undefined);
+      }
+      if (directOnly && !previousDirectOnly) {
+        try { pc.setConfiguration({ ...pc.getConfiguration?.(), iceServers: this.iceServers, iceTransportPolicy: 'all' }); }
+        catch { /* The next peer will still use the complete ICE configuration. */ }
       }
     } finally {
       session.iceRestartApplying = false;
@@ -314,11 +394,13 @@ export class P2pViewerController {
     if (session === undefined || session.pcClosed) return;
     if ((session.iceRestartRequested || (generation !== undefined && session.generation !== undefined))
       && generation !== session.generation) return;
+    const init = candidate === null ? undefined : deserializeIceCandidate(candidate);
+    if (session.iceDirectOnly && isRelayIceCandidate(init?.candidate)) return;
     if (session.iceRestartApplying || session.pc.remoteDescription === null) {
-      session.queuedCandidates.push(candidate === null ? undefined : deserializeIceCandidate(candidate));
+      session.queuedCandidates.push(init);
       return;
     }
-    await this.applyCandidate(session, candidate === null ? undefined : deserializeIceCandidate(candidate));
+    await this.applyCandidate(session, init);
   }
 
   getStream(): MediaStream | null {
@@ -347,7 +429,7 @@ export class P2pViewerController {
       if (this.state !== 'turn') session.turnProvider = turnProvider;
       try {
         session.pc.setConfiguration({
-          iceServers,
+          iceServers: session.iceDirectOnly ? directIceServers(iceServers) : iceServers,
           iceTransportPolicy: session.iceTransportPolicy
         });
       } catch {
@@ -438,15 +520,23 @@ export class P2pViewerController {
     this.lastIceRetry = { reason, at: this.now() };
     if (this.iceTransportPolicy === 'all' && !this.explicitSfu) this.signaling.resumeConnection?.();
     const session = this.session;
-    if (session?.supportsNativeRtpRetry && session.generation
-      && this.signaling.sendIceRestart?.(this.sharerIdentity, session.generation)) return;
-    if (reason === 'direct-probe' && this.state === 'turn' && session?.supportsIceRestart && session.generation) {
+    const nativeDirectRestart = (reason === 'manual' || reason === 'direct-probe') && this.state === 'p2p'
+      && session?.nativeLibwebrtc && session.mediaReadySent
+      && (session.pc.iceConnectionState === 'connected' || session.pc.iceConnectionState === 'completed');
+    if (nativeDirectRestart && this.isRemoteControlEngaged?.(session.pc)) return;
+    if (this.iceTransportPolicy === 'all' && session?.supportsIceRestart && session.generation
+      && ((reason === 'direct-probe' && this.state === 'turn') || nativeDirectRestart
+        || (reason === 'manual' && this.state === 'turn' && session.nativeLibwebrtc))) {
       if (session.iceRestartRequested || !session.localIceEnded || session.pc.iceGatheringState !== 'complete') return;
       if (this.signaling.sendIceRestart?.(this.sharerIdentity, session.generation)) {
         session.iceRestartRequested = true;
+        session.expectDirectRestart = nativeDirectRestart;
         return;
       }
+      if (session.nativeLibwebrtc && reason === 'direct-probe') return;
     }
+    if (session?.supportsNativeRtpRetry && session.generation
+      && this.signaling.sendIceRestart?.(this.sharerIdentity, session.generation)) return;
     this.signaling.sendRetry(this.sharerIdentity);
   }
 
@@ -564,7 +654,8 @@ export class P2pViewerController {
   private async sampleMediaHealth(session: ViewerPcSession): Promise<void> {
     if (!this.ownsSession(session) || session.fallbackPending || session.nativeVideoRejected) return;
     try {
-      const health = inspectP2pMediaHealth(await session.pc.getStats());
+      const report = await session.pc.getStats();
+      const health = inspectP2pMediaHealth(report);
       const project = session.project?.getStats();
       if (project) { health.bytesReceived = project.receivedBytes; health.framesDecoded = project.decodedFrames; }
       if (!this.ownsSession(session) || session.fallbackPending) return;
@@ -639,6 +730,7 @@ export class P2pViewerController {
         this.recoverPeer(session, 'media-quality');
         return;
       }
+      this.observeNativeDirectPath(session, report);
       const stallEligible = this.state === 'p2p' || this.state === 'turn'
         || (this.state === 'negotiating' && session.mediaReadySent);
       if (stallEligible
@@ -653,6 +745,24 @@ export class P2pViewerController {
         this.recoverPeer(session, 'media-stalled');
       }
     }
+  }
+
+  private observeNativeDirectPath(session: ViewerPcSession, report: RTCStatsReport): void {
+    const eligible = session.nativeLibwebrtc && session.supportsIceRestart && !session.iceRestartRequested
+      && this.state === 'p2p' && this.iceTransportPolicy === 'all' && session.iceTransportPolicy === 'all'
+      && session.mediaReadySent && session.localIceEnded && session.pc.iceGatheringState === 'complete'
+      && (session.pc.iceConnectionState === 'connected' || session.pc.iceConnectionState === 'completed')
+      && !this.isRemoteControlEngaged?.(session.pc);
+    const pair = eligible ? findFasterDirectPair(report) : undefined;
+    if (!pair) { session.directProbeEvidence = undefined; return; }
+    const now = this.now();
+    const previous = session.directProbeEvidence;
+    const continuous = previous?.key === pair.key && pair.responses >= previous.responses
+      && now - previous.lastResponseAt <= DIRECT_PROBE_MAX_RESPONSE_GAP_MS;
+    const fresh = continuous && pair.responses > previous.responses;
+    session.directProbeEvidence = { ...pair, freshResponses: continuous ? previous.freshResponses + Number(fresh) : 0,
+      lastResponseAt: continuous && !fresh ? previous.lastResponseAt : now };
+    if (session.directProbeEvidence.freshResponses >= DIRECT_PROBE_REQUIRED_RESPONSES) this.requestRetry('direct-probe');
   }
 
   private hasHealthyIdleNativeSource(session: ViewerPcSession): boolean {
@@ -733,6 +843,7 @@ export class P2pViewerController {
   }
 
   private handleLocalCandidate(session: ViewerPcSession, event: RTCPeerConnectionIceEvent): void {
+    if (session.iceDirectOnly && isRelayIceCandidate(event.candidate?.candidate)) return;
     if (!this.ownsSession(session) || this.sharerIdentity === undefined || session.nativeVideoRejected) return;
     if (session.iceRestartRequested && !belongsToIceGather(session.pc, event, session.restartLocalIceFragments)) return;
     const candidate = event.candidate ? serializeIceCandidate(event.candidate) : null;
@@ -956,7 +1067,8 @@ export class P2pViewerController {
     if (this.closed || this.explicitSfu || this.iceTransportPolicy !== 'all'
       || this.sharerIdentity === undefined || this.autoRetryTimer !== undefined
       || (this.state !== 'livekit' && this.state !== 'turn')
-      || (this.state === 'turn' && this.session?.rtpVideoEncoder === 'nvenc')
+      || (this.state === 'turn' && this.session?.rtpVideoEncoder === 'nvenc'
+        && !(this.session.nativeLibwebrtc && this.session.supportsIceRestart))
       || (this.session && (this.session.iceRestartRequested || this.isRemoteControlEngaged?.(this.session.pc)))) return;
     const backoffDelay = P2P_AUTO_RETRY_DELAYS_MS[Math.min(this.autoRetryAttempt, P2P_AUTO_RETRY_DELAYS_MS.length - 1)];
     // Early relay media can arrive while STUN/direct candidate checks are

@@ -3,7 +3,8 @@ import { NATIVE_RTP_PROTOCOL, ScreenShareRtpPacketizationSchema, ScreenShareRtpR
   type ScreenShareRtpRateRecovery } from '@meeting/contracts';
 import { Value } from '@sinclair/typebox/value';
 import { iceCandidateMediaIndex } from './p2p-ice.js';
-import type { RemoteControlTransport } from './remote-control-host.js';
+import type { RemoteCaptureCursorEvent, RemoteControlTransport } from './remote-control-host.js';
+import { hasRemoteCursor, isRemoteCursorShape } from './remote-control-protocol.js';
 
 const maxAudioBufferedBytes = 4096;
 const maxControlBufferedBytes = 16_384;
@@ -54,7 +55,7 @@ export interface NativeRtpVideoStats {
   rtpRateRecovery?: ScreenShareRtpRateRecovery;
 }
 
-type NativeRtpCandidate = Pick<RTCIceCandidateInit, 'candidate' | 'sdpMLineIndex' | 'sdpMid'>;
+type NativeRtpCandidate = Pick<RTCIceCandidateInit, 'candidate' | 'sdpMLineIndex' | 'sdpMid' | 'usernameFragment'>;
 
 export interface NativeRtpEvents {
   offer(sdp: string): void;
@@ -77,11 +78,27 @@ function readCandidate(value: unknown): NativeRtpCandidate | null | undefined {
     || typeof value.sdpMLineIndex !== 'number' || !Number.isInteger(value.sdpMLineIndex)
     || value.sdpMLineIndex < 0 || value.sdpMLineIndex > 65_535) return;
   return { candidate: value.candidate, sdpMLineIndex: value.sdpMLineIndex,
-    ...(typeof value.sdpMid === 'string' && value.sdpMid.length <= 256 ? { sdpMid: value.sdpMid } : {}) };
+    ...(typeof value.sdpMid === 'string' && value.sdpMid.length <= 256 ? { sdpMid: value.sdpMid } : {}),
+    ...(typeof value.usernameFragment === 'string' && value.usernameFragment.length <= 256
+      ? { usernameFragment: value.usernameFragment } : {}) };
 }
 
 function counter(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
+function readCaptureCursorEvent(value: Record<string, unknown>): RemoteCaptureCursorEvent | undefined {
+  const epoch = counter(value.epoch);
+  if (!epoch || epoch > 0x7fff_ffff) return;
+  if (value.type === 'cursor-unavailable') return { type: value.type, epoch };
+  if (value.type === 'cursor-shape' && isRemoteCursorShape(value.shape)) return { type: value.type, epoch, shape: value.shape };
+  if (value.type !== 'cursor-mode-applied') return;
+  const rtpTimestamp = counter(value.rtpTimestamp);
+  if (rtpTimestamp === undefined || rtpTimestamp > 0xffff_ffff) return;
+  if (value.showCursor === true) return { type: value.type, epoch, showCursor: true, rtpTimestamp };
+  if (value.showCursor === false && isRemoteCursorShape(value.shape)) {
+    return { type: value.type, epoch, showCursor: false, rtpTimestamp, shape: value.shape };
+  }
 }
 
 function readRtpPacketization(value: unknown): ScreenShareRtpPacketization | undefined {
@@ -104,8 +121,10 @@ export class NativeRtpPeer {
   private closed = false;
   private started = false;
   private remoteSdp?: string;
+  private cursorOffered = false;
   private videoStats?: NativeRtpVideoStats;
   private readonly controlListeners = new Set<{ message(data: unknown): void; refresh(): void }>();
+  private readonly cursorListeners = new Set<(event: RemoteCaptureCursorEvent) => void>();
 
   constructor(private readonly source: NativeRtpSource, private readonly settings: NativeRtpSettings,
     private readonly events: NativeRtpEvents) {
@@ -128,6 +147,14 @@ export class NativeRtpPeer {
       const listener = { message, refresh };
       this.controlListeners.add(listener);
       return () => { this.controlListeners.delete(listener); };
+    },
+    cursor: {
+      requestMode: (showCursor, epoch) => this.cursorOffered && !!this.remoteSdp && hasRemoteCursor(this.remoteSdp)
+        && (showCursor || this.control.available()) && this.send({ type: 'cursor-mode', showCursor, epoch }),
+      subscribe: listener => {
+        this.cursorListeners.add(listener);
+        return () => { this.cursorListeners.delete(listener); };
+      }
     }
   };
 
@@ -138,6 +165,10 @@ export class NativeRtpPeer {
   }
 
   getVideoStats(): NativeRtpVideoStats | undefined { return this.videoStats; }
+
+  restartIce(directOnly = false): boolean {
+    return this.started && this.send(directOnly ? { type: 'restart-ice', directOnly } : { type: 'restart-ice' });
+  }
 
   candidate(candidate: RTCIceCandidateInit | null): boolean {
     // The browser sends the final null after any per-media empty candidate
@@ -174,6 +205,7 @@ export class NativeRtpPeer {
     this.socket.removeEventListener('close', this.interrupted);
     this.refreshControl();
     this.controlListeners.clear();
+    this.cursorListeners.clear();
     if (this.socket.readyState < 2) this.socket.close();
   }
 
@@ -224,7 +256,10 @@ export class NativeRtpPeer {
     if (!record(message)) return;
     switch (message.type) {
       case 'offer':
-        if (typeof message.sdp === 'string' && message.sdp.length > 0 && message.sdp.length <= 65_536) this.events.offer(message.sdp);
+        if (typeof message.sdp === 'string' && message.sdp.length > 0 && message.sdp.length <= 65_536) {
+          this.cursorOffered = hasRemoteCursor(message.sdp);
+          this.events.offer(message.sdp);
+        }
         break;
       case 'candidate': {
         const candidate = readCandidate(message.candidate);
@@ -262,6 +297,13 @@ export class NativeRtpPeer {
           for (const { message: listener } of this.controlListeners) listener(message.message);
         }
         break;
+      case 'cursor-mode-applied':
+      case 'cursor-shape':
+      case 'cursor-unavailable': {
+        const cursor = this.cursorOffered && this.remoteSdp && hasRemoteCursor(this.remoteSdp) && readCaptureCursorEvent(message);
+        if (cursor) for (const listener of this.cursorListeners) listener(cursor);
+        break;
+      }
       case 'error':
         this.fail(typeof message.message === 'string' ? message.message.slice(0, 512) : 'Native RTP peer failed');
         break;

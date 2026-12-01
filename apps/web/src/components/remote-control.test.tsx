@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { RemoteControlViewer } from '../meeting/remote-control-viewer.js';
 import { RemoteControlBar, useRemoteControlInput, type RemoteTouchMode } from './remote-control.js';
 
-function setup(fullscreen = false) {
+function setup(fullscreen = false, configure?: (video: HTMLVideoElement, viewer: RemoteControlViewer) => void) {
   const video = document.createElement('video');
   Object.defineProperties(video, {
     readyState: { value: HTMLMediaElement.HAVE_CURRENT_DATA },
@@ -14,6 +14,7 @@ function setup(fullscreen = false) {
   });
   const bounds = vi.spyOn(video, 'getBoundingClientRect').mockReturnValue(new DOMRect(60, 20, 400, 300));
   const viewer = new RemoteControlViewer();
+  configure?.(video, viewer);
   const send = vi.spyOn(viewer, 'sendInput').mockReturnValue(true);
   const props = { videoRef: { current: video }, viewer, onReleaseFocus: vi.fn() };
   function Input({ touchMode, fullscreen }: { touchMode: RemoteTouchMode; fullscreen: boolean }) {
@@ -108,13 +109,14 @@ describe('remote touchpad', () => {
     expect(inputs()).toEqual([{ kind: 'wheel', ...point, dx: 0, dy: 120 }, ...click(0, point)]);
   });
 
-  it('moves by the swipe delta and keeps it after lifting before the next frame', () => {
+  it('flushes the final swipe position on lift before the movement interval expires', () => {
     const { touch, inputs } = setup();
     touch('down', 100, 140);
-    touch('move', 140, 160);
+    touch('move', 120, 150);
+    touch('move', 130, 155);
     touch('up', 140, 160);
     advance(500);
-    expect(inputs()).toEqual([{ kind: 'move', x: 39_321, y: 38_593 }]);
+    expect(inputs()).toEqual([{ kind: 'move', x: 36_044, y: 35_680 }, { kind: 'move', x: 39_321, y: 38_593 }]);
   });
 
   it('sends the first movement immediately and coalesces a burst to its latest position', () => {
@@ -122,11 +124,32 @@ describe('remote touchpad', () => {
     touch('down', 100, 140);
     touch('move', 120, 140);
     expect(inputs()).toEqual([{ kind: 'move', x: 36_044, y: 32_768 }]);
+    advance(5);
     touch('move', 130, 140);
+    advance(5);
     touch('move', 140, 140);
-    advance(35);
+    advance(4);
+    expect(inputs()).toEqual([{ kind: 'move', x: 36_044, y: 32_768 }]);
+    advance(1);
+    expect(inputs()).toEqual([{ kind: 'move', x: 36_044, y: 32_768 }, { kind: 'move', x: 39_321, y: 32_768 }]);
     touch('up', 140, 140);
     expect(inputs()).toEqual([{ kind: 'move', x: 36_044, y: 32_768 }, { kind: 'move', x: 39_321, y: 32_768 }]);
+  });
+
+  it('sends the latest pending movement before the next keyboard input', () => {
+    const { mouse, surface, inputs } = setup();
+    mouse('move', 160, 170);
+    mouse('move', 260, 170);
+    mouse('move', 360, 170);
+    fireEvent.keyDown(surface, { code: 'KeyA' });
+    fireEvent.keyUp(surface, { code: 'KeyA' });
+    advance(35);
+    expect(inputs()).toEqual([
+      { kind: 'move', x: 16_384, y: 32_768 },
+      { kind: 'move', x: 49_151, y: 32_768 },
+      { kind: 'key', code: 'KeyA', down: true },
+      { kind: 'key', code: 'KeyA', down: false }
+    ]);
   });
 
   it('sends consecutive clicks at the cursor during a rapid double tap', () => {
@@ -180,6 +203,20 @@ describe('remote touchpad', () => {
     expect(inputs()).toEqual([{ kind: 'button', ...center, button: 0, down: true }, { kind: 'release' }]);
   });
 
+  it('discards queued movement when losing focus during a drag', () => {
+    const { mouse, inputs } = setup();
+    mouse('down', 160, 170);
+    mouse('move', 260, 170);
+    mouse('move', 360, 170);
+    fireEvent(window, new Event('blur'));
+    advance(35);
+    expect(inputs()).toEqual([
+      { kind: 'button', x: 16_384, y: 32_768, button: 0, down: true },
+      { kind: 'move', ...center },
+      { kind: 'release' }
+    ]);
+  });
+
   it('uses the same cursor for right clicks and scrolling', () => {
     const { touch, inputs, setMode } = setup();
     touch('down', 100, 140);
@@ -214,6 +251,46 @@ describe('remote touchpad', () => {
 describe('fullscreen direct touch', () => {
   beforeEach(() => vi.useFakeTimers());
   afterEach(() => { cleanup(); vi.useRealTimers(); });
+
+  it('renders the negotiated local cursor only after a matching presented video frame', () => {
+    const stream = {} as MediaStream;
+    const sent: Array<{ type: string; id: string }> = [];
+    const channel = Object.assign(new EventTarget(), { readyState: 'open', bufferedAmount: 0,
+      send: (data: string) => sent.push(JSON.parse(data)), close() {} });
+    const pc = Object.assign(new EventTarget(), { connectionState: 'connected' });
+    const receive = (message: unknown) => act(() => {
+      channel.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(message) }));
+    });
+    let dispose!: () => void;
+    let callback!: VideoFrameRequestCallback;
+    const { surface } = setup(true, (video, viewer) => {
+      Object.defineProperties(video, {
+        srcObject: { value: stream },
+        requestVideoFrameCallback: { value: (next: VideoFrameRequestCallback) => { callback = next; return 1; } },
+        cancelVideoFrameCallback: { value: vi.fn() }
+      });
+      dispose = viewer.attach(channel as unknown as RTCDataChannel, pc as unknown as RTCPeerConnection, () => stream,
+        { supportsLocalCursor: true });
+      viewer.setSignalingAvailable(true);
+      receive({ type: 'availability', available: true });
+      viewer.request();
+    });
+    try {
+      const id = sent.at(-1)!.id;
+      receive({ type: 'granted', id });
+      receive({ type: 'cursor-mode', id, epoch: 1, mode: 'local', rtpTimestamp: 100, shape: 'text' });
+      expect(surface.style.cursor).toBe('none');
+      expect(surface.querySelector('.remote-control-cursor svg')).toBeNull();
+      act(() => callback(0, { rtpTimestamp: 100 } as VideoFrameCallbackMetadata));
+      expect(surface.style.cursor).toBe('text');
+      expect(surface.querySelector('.remote-control-cursor svg')?.classList.contains('lucide-text-cursor')).toBe(true);
+      receive({ type: 'cursor-state', id, epoch: 1, shape: 'hidden' });
+      expect(surface.style.cursor).toBe('none');
+      expect(surface.querySelector('.remote-control-cursor svg')).toBeNull();
+      receive({ type: 'ended', id, reason: 'ended' });
+      expect(surface.style.cursor).toBe('');
+    } finally { act(dispose); }
+  });
 
   it('maps a swipe to the position on the rendered image without pressing a mouse button', () => {
     const { touch, inputs } = setup(true);

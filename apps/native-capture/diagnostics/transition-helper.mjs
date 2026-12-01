@@ -13,15 +13,19 @@ const rtpPeers = [], rtpSubmitted = [], rtpEstimates = [], gpuStats = [];
 let encoderInstances = 0;
 let rtp;
 if (benchmark) {
-  const { createGstreamerRtpRuntime } = await import(pathToFileURL(join(process.argv[3], 'gstreamer-rtp.js')).href);
-  const runtime = createGstreamerRtpRuntime();
+  const { createGstreamerRtpRuntime, createNativeRtpRuntime } = await import(pathToFileURL(join(process.argv[3], 'gstreamer-rtp.js')).href);
+  const runtime = process.env.BABAGAN_TEST_RTP_ENGINE ? createNativeRtpRuntime?.() : createGstreamerRtpRuntime();
   if (!runtime) throw new Error('A verified GStreamer runtime is required for this benchmark');
   rtp = { ...runtime, start(format, options, onEvent, gpu) {
     const peer = rtpPeers.length + 1;
-    rtpPeers.push({ peer, at: Date.now(), format: format.format, codec: options.codec, maxBitrate: options.maxBitrate });
+    const report = { peer, at: Date.now(), format: format.format, width: format.width, height: format.height,
+      codec: options.codec, maxBitrate: options.maxBitrate };
+    rtpPeers.push(report);
     const endpoint = runtime.start(format, options, event => {
       if (event.type === 'gpu-stats') gpuStats.push({ at: Date.now(), peer, ...event });
       if (event.type === 'estimated-bitrate') rtpEstimates.push([Date.now(), peer, event.bitsPerSecond]);
+      if (event.type === 'offer') report.engine = event.sdp.split(/\r?\n/).includes('a=x-babagan-native-libwebrtc:1')
+        ? 'libwebrtc' : 'gstreamer';
       onEvent(event);
     }, gpu);
     return { ...endpoint, video(frame) {

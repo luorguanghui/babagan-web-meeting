@@ -129,7 +129,7 @@ describe('Windows host remote-control authorization', () => {
     dispose();
   });
 
-  it.each([false, true])('coalesces queued moves across a heartbeat without crossing a keyboard action (key: %s)', async withKey => {
+  it.each([false, true])('renews the lease while input is pending and coalesces moves without crossing a keyboard action (key: %s)', async withKey => {
     const { request, attach, allow } = setup();
     const { channel, dispose } = attach('attendee-a');
     try {
@@ -156,18 +156,69 @@ describe('Windows host remote-control authorization', () => {
       await vi.advanceTimersByTimeAsync(1250);
       expect(dispatched).toEqual(withKey ? [
         ['remoteControl.input', move, 0],
+        ['remoteControl.pulse', undefined, 0],
         ['remoteControl.input', intermediate, 250],
         ['remoteControl.input', key, 500],
-        ['remoteControl.pulse', undefined, 750],
-        ['remoteControl.input', newest, 1000]
+        ['remoteControl.input', newest, 750]
       ] : [
         ['remoteControl.input', move, 0],
-        ['remoteControl.pulse', undefined, 250],
-        ['remoteControl.input', newest, 500]
+        ['remoteControl.pulse', undefined, 0],
+        ['remoteControl.input', newest, 250]
       ]);
       expect(channel.sent.filter(message => (message as { type: string }).type === 'ack'))
         .toEqual([{ type: 'ack', id: ID }]);
     } finally { dispose(); }
+  });
+
+  it('keeps input responsive with a single pending heartbeat and ignores its reply after a new grant', async () => {
+    const { host, request, attach, allow } = setup();
+    const { channel, dispose } = attach('attendee-a');
+    channel.receive({ type: 'request', id: ID });
+    allow(true);
+    await flushMessages();
+    let answerPulse!: () => void;
+    request.mockImplementationOnce(() => new Promise(resolve => { answerPulse = () => resolve({ ok: true }); }));
+
+    channel.receive({ type: 'pulse', id: ID });
+    channel.receive({ type: 'pulse', id: ID });
+    channel.receive({ type: 'input', id: ID, event: move });
+    await flushMessages();
+    const nativeId = request.mock.calls[0][1]?.sessionId;
+    expect(request.mock.calls.map(([method, params]) => [method, params?.sessionId])).toEqual([
+      ['remoteControl.request', nativeId],
+      ['remoteControl.pulse', nativeId],
+      ['remoteControl.input', nativeId]
+    ]);
+    channel.receive({ type: 'cancel', id: ID });
+    await vi.advanceTimersByTimeAsync(5000);
+    channel.receive({ type: 'request', id: otherId });
+    allow(true);
+    await flushMessages();
+    answerPulse();
+    await flushMessages();
+    expect(channel.sent).toContainEqual({ type: 'ended', id: ID, reason: 'ended' });
+    expect(channel.sent).not.toContainEqual({ type: 'ack', id: ID });
+    expect(channel.sent).toContainEqual({ type: 'granted', id: otherId });
+    expect(host.getSnapshot()?.phase).toBe('active');
+    dispose();
+  });
+
+  it('revokes the active grant when the native heartbeat fails during a pending input', async () => {
+    const { request, attach, allow } = setup();
+    const { channel, dispose } = attach('attendee-a');
+    channel.receive({ type: 'request', id: ID });
+    allow(true);
+    await flushMessages();
+    request.mockImplementation(method => {
+      if (method === 'remoteControl.input') return new Promise(() => undefined);
+      return Promise.resolve({ ok: method !== 'remoteControl.pulse' });
+    });
+    channel.receive({ type: 'input', id: ID, event: move });
+    channel.receive({ type: 'pulse', id: ID });
+    await flushMessages();
+    expect(channel.sent).toContainEqual({ type: 'ended', id: ID, reason: 'unavailable' });
+    expect(request.mock.calls.at(-1)?.[0]).toBe('remoteControl.stop');
+    dispose();
   });
 
   it('skips a queued hover bridge round trip when a click provides its own position', async () => {

@@ -14,7 +14,7 @@ import { Type } from '@sinclair/typebox';
 
 import { apiRequest } from '../api/client.js';
 import { applyBrowserVideoCodecPreference, setScreenVideoEncoding, type NativeAutoCodecSelection } from './browser-video-encoding.js';
-import { advertiseNativeRtpRetry, advertiseRtpVideoEncoder, hasActiveMedia, readHevcLevel, withNativeScreenBitrateHints } from './native-screen-sdp.js';
+import { advertiseNativeRtpRetry, advertiseRtpVideoEncoder, hasActiveMedia, isNativeLibwebrtcOffer, readHevcLevel, withNativeScreenBitrateHints } from './native-screen-sdp.js';
 import { computeResolutionScale } from './screen-resolution.js';
 export { computeResolutionScale } from './screen-resolution.js';
 import {
@@ -23,12 +23,15 @@ import {
   iceConfigurationExpiresSoon,
   iceRestartGeneration,
   iceUsernameFragments,
+  isRelayIceCandidate,
   Ipv6FirstTrickle,
+  markIceDirectOnlySdp,
   markIceRestartSdp,
   markIpv6FirstSdp,
   normalizeP2pIceServerConfiguration,
   serializeIceCandidate,
   withDefaultIceMediaLine,
+  withoutRelayIceCandidates,
   type P2pIceServerConfiguration
 } from './p2p-ice.js';
 import {
@@ -130,7 +133,7 @@ export interface P2pShareSignaling {
 export interface P2pShareControllerDependencies {
   attachRemoteControl?: (identity: string, channel: RTCDataChannel, pc: RTCPeerConnection, track: MediaStreamTrack) => () => void;
   attachNativeRemoteControl?: (identity: string, control: RemoteControlTransport, track: MediaStreamTrack) => () => void;
-  isRemoteControlEngaged?: (peer: RTCPeerConnection) => boolean;
+  isRemoteControlEngaged?: (peer: RTCPeerConnection | NativeRtpPeer) => boolean;
   slug: string;
   signaling: P2pShareSignaling;
   /** PC factory; defaults to `window.RTCPeerConnection` with the fetched ICE servers. */
@@ -188,6 +191,11 @@ interface NativeRtpSession {
   replacing?: boolean;
   offerSent: boolean;
   answerSent: boolean;
+  supportsIceRestart?: boolean;
+  iceRestartPhase?: 'offer' | 'answer' | 'complete';
+  iceRestartDirectOnly?: boolean;
+  localIceFragments?: Set<string>;
+  remoteIceFragments?: Set<string>;
   localCandidates: Array<string | null>;
   localIceTrickle?: Ipv6FirstTrickle;
   remoteCandidates: Array<RTCIceCandidateInit | null>;
@@ -335,23 +343,34 @@ class P2pShareControllerImpl implements P2pShareController {
     const native = this.nativeSessions.get(from);
     if (native && native.state !== 'closed') {
       if (native.replacing || generation !== native.generation || !native.offerSent || native.answerSent) return;
+      const restarting = native.iceRestartPhase === 'answer';
       if (!hasActiveMedia(sdp, 'video')
         || (native.hevcLevel !== undefined && (readHevcLevel(sdp, true) ?? 0) < native.hevcLevel)) {
-        await this.replaceNativeSession(native, native.remainingCodecs);
+        if (!restarting) await this.replaceNativeSession(native, native.remainingCodecs);
         return;
       }
       if (this.activeStream?.getAudioTracks().length && !hasActiveMedia(sdp, 'audio')) {
-        this.fallbackNative(native);
+        if (!restarting) this.fallbackNative(native);
         return;
       }
+      const fragments = native.supportsIceRestart ? iceUsernameFragments(sdp) : undefined;
+      if (restarting && (!fragments?.size || [...fragments].some(fragment => native.remoteIceFragments?.has(fragment)))) return;
+      if (!native.peer.answer(native.iceRestartDirectOnly ? withoutRelayIceCandidates(sdp) : sdp)) {
+        if (!restarting) this.fallbackNative(native);
+        return;
+      }
+      native.remoteIceFragments = fragments;
       native.answerSent = true;
-      if (!native.peer.answer(sdp)) { this.fallbackNative(native); return; }
-      if (hasRemoteControl(sdp)) {
+      if (restarting) native.iceRestartPhase = 'complete';
+      else if (hasRemoteControl(sdp)) {
         try { native.detachControl = this.deps.attachNativeRemoteControl?.(from, native.peer.control, native.track); }
         catch { /* An unavailable input channel does not prevent viewing. */ }
       }
       for (const candidate of native.remoteCandidates.splice(0)) {
-        if (!native.peer.candidate(candidate)) { this.fallbackNative(native); break; }
+        if (!native.peer.candidate(candidate)) {
+          if (!restarting) this.fallbackNative(native);
+          break;
+        }
       }
       return;
     }
@@ -386,9 +405,10 @@ class P2pShareControllerImpl implements P2pShareController {
     if (native && native.state !== 'closed') {
       if (native.replacing || generation !== native.generation) return;
       const init = candidate === null ? null : deserializeIceCandidate(candidate);
+      if (native.iceRestartDirectOnly && native.iceRestartPhase !== 'offer' && isRelayIceCandidate(init?.candidate)) return;
       if (!native.answerSent) {
         if (native.remoteCandidates.length < ICE_RESTART_MAX_QUEUED_CANDIDATES) native.remoteCandidates.push(init);
-      } else if (!native.peer.candidate(init)) this.fallbackNative(native);
+      } else if (!native.peer.candidate(init) && !native.iceRestartPhase) this.fallbackNative(native);
       return;
     }
     const session = this.sessions.get(from);
@@ -455,7 +475,11 @@ class P2pShareControllerImpl implements P2pShareController {
     if (this.activeStream === undefined || this.activeOptions === undefined) return;
     const native = this.nativeSessions.get(from);
     if (native && native.state !== 'closed') {
-      if (restartGeneration === undefined || restartGeneration === native.generation) this.recoverNativeSession(native);
+      if (restartGeneration === undefined) this.recoverNativeSession(native);
+      else if (restartGeneration === native.generation) {
+        if (native.supportsIceRestart) this.restartNativeIce(native);
+        else this.recoverNativeSession(native);
+      }
       return;
     }
     const existing = this.sessions.get(from);
@@ -472,6 +496,19 @@ class P2pShareControllerImpl implements P2pShareController {
     // A fresh PC and offer: the viewer rebuilds its session on the new offer,
     // so stale candidates from a failed attempt can never poison the retry.
     void this.retryViewer(from, retryToken, recoveringTurn);
+  }
+
+  private restartNativeIce(session: NativeRtpSession): void {
+    const state = session.connected;
+    if (this.deps.iceTransportPolicy === 'relay' || session.replacing || !session.ready || !session.answerSent
+      || session.iceRestartPhase || state?.connectionState !== 'connected' || state.iceGatheringState !== 'complete'
+      || (state.iceConnectionState !== 'connected' && state.iceConnectionState !== 'completed')) return;
+    const directOnly = session.state === 'p2p';
+    if (directOnly && (!state.direct || this.deps.isRemoteControlEngaged?.(session.peer))) return;
+    if (session.peer.restartIce(directOnly)) {
+      session.iceRestartPhase = 'offer';
+      session.iceRestartDirectOnly = directOnly;
+    }
   }
 
   private async restartActiveIce(session: ViewerSession): Promise<void> {
@@ -840,20 +877,42 @@ class P2pShareControllerImpl implements P2pShareController {
         iceServers: configuration.iceServers, iceTransportPolicy: this.deps.iceTransportPolicy ?? 'all'
       }, {
         offer: sdp => {
-          if (!ownsSession() || session.offerSent) return;
+          if (!ownsSession()) return;
+          const restarting = session.iceRestartPhase === 'offer';
+          if (session.offerSent && !restarting) return;
           if (!hasActiveMedia(sdp, 'video', true) || (audioTrack && !hasActiveMedia(sdp, 'audio', true))) {
-            this.fallbackNative(session);
+            if (!restarting) this.fallbackNative(session);
             return;
           }
+          const fragments = iceUsernameFragments(sdp);
+          if (restarting) {
+            if (!isNativeLibwebrtcOffer(sdp) || !fragments.size
+              || [...fragments].some(fragment => session.localIceFragments?.has(fragment))) return;
+            session.iceRestartPhase = 'answer';
+            session.generation = iceRestartGeneration(session.generation);
+            session.answerSent = false;
+            session.localIceTrickle?.close();
+            session.localIceTrickle = undefined;
+          } else {
+            session.supportsIceRestart = this.deps.iceTransportPolicy !== 'relay'
+              && isNativeLibwebrtcOffer(sdp) && this.deps.signaling.supportsIceRestart?.();
+          }
+          session.localIceFragments = fragments;
           session.offerSent = true;
           if (codec === 'h265') session.hevcLevel = readHevcLevel(sdp);
           const offer = advertiseRtpVideoEncoder(remoteControl && /^m=application /m.test(sdp) ? advertiseRemoteControl(sdp) : sdp, 'nvenc');
-          const annotated = this.markIpv6FirstOffer(session, advertiseNativeRtpRetry(offer));
-          this.deps.signaling.sendOffer(identity, annotated, generation, configuration.turnProvider);
+          const negotiated = this.markIpv6FirstOffer(session, session.supportsIceRestart
+            ? markIceRestartSdp(offer, restarting ? 'probe' : '1') : advertiseNativeRtpRetry(offer));
+          const annotated = restarting && session.iceRestartDirectOnly
+            ? markIceDirectOnlySdp(withoutRelayIceCandidates(negotiated)) : negotiated;
+          this.deps.signaling.sendOffer(identity, annotated, session.generation, configuration.turnProvider);
           for (const candidate of session.localCandidates.splice(0)) this.sendLocalCandidate(session, candidate);
         },
         candidate: candidate => {
           if (!ownsSession()) return;
+          if (session.iceRestartDirectOnly && session.iceRestartPhase !== 'offer' && isRelayIceCandidate(candidate?.candidate)) return;
+          if (session.iceRestartPhase && session.iceRestartPhase !== 'offer' && candidate?.usernameFragment
+            && !session.localIceFragments?.has(candidate.usernameFragment)) return;
           const serialized = candidate === null ? null : JSON.stringify(candidate);
           if (session.offerSent) this.sendLocalCandidate(session, serialized);
           else if (session.localCandidates.length < ICE_RESTART_MAX_QUEUED_CANDIDATES) session.localCandidates.push(serialized);

@@ -1,10 +1,11 @@
 import { parseRemoteControlMessage, sendRemoteControlMessage, supersedesRemoteHover, REMOTE_LEASE_TIMEOUT_MS, REMOTE_PULSE_INTERVAL_MS,
-  REMOTE_REQUEST_TIMEOUT_MS, type RemoteEndReason, type RemoteInput } from './remote-control-protocol.js';
+  REMOTE_REQUEST_TIMEOUT_MS, type RemoteCursorModeMessage, type RemoteEndReason, type RemoteInput } from './remote-control-protocol.js';
 
 interface ViewerLink {
   channel: RTCDataChannel;
   pc: RTCPeerConnection;
   getStream: () => MediaStream | undefined;
+  supportsLocalCursor: boolean;
   advertised: boolean;
   dispose: () => void;
 }
@@ -25,8 +26,21 @@ export class RemoteControlViewer {
   private lastAck = 0;
   private pendingMove?: Extract<RemoteInput, { kind: 'move' }>;
   private readonly pressedButtons = new Set<number>();
+  private cursorStream?: MediaStream;
+  private cursorEpoch = 0;
+  private cursorReady = false;
+  private cursorResetEpoch?: number;
+  private cursorMode?: RemoteCursorModeMessage;
+  private presentedCursorMode?: RemoteCursorModeMessage;
+  private lastVideoRtpTimestamp?: number;
 
   getSnapshot = () => this.status;
+  getCursorResetSnapshot = () => this.cursorResetEpoch;
+  getCursorSnapshot = () => {
+    if (this.status?.phase !== 'active' || !this.link?.supportsLocalCursor) return undefined;
+    return this.cursorStream === this.link.getStream() && this.presentedCursorMode?.mode === 'local'
+      ? this.presentedCursorMode.shape : 'video';
+  };
   subscribe = (listener: () => void) => { this.listeners.add(listener); return () => this.listeners.delete(listener); };
   isEngagedOn = (peer: RTCPeerConnection): boolean => this.link?.pc === peer && this.id !== undefined;
   matchesStream(stream: MediaStream | undefined): boolean { return Boolean(stream && stream === this.link?.getStream()); }
@@ -37,7 +51,8 @@ export class RemoteControlViewer {
     else if (!this.id) this.updateIdle(this.status?.reason);
   }
 
-  attach(channel: RTCDataChannel, pc: RTCPeerConnection, getStream: () => MediaStream | undefined): () => void {
+  attach(channel: RTCDataChannel, pc: RTCPeerConnection, getStream: () => MediaStream | undefined,
+    { supportsLocalCursor = false }: { supportsLocalCursor?: boolean } = {}): () => void {
     this.link?.dispose();
     const dispose = () => {
       if (this.link !== link) return;
@@ -65,6 +80,31 @@ export class RemoteControlViewer {
       if (!message) return;
       if (message.type === 'availability') { link.advertised = message.available; refresh(); return; }
       if (!this.id || message.id !== this.id) return;
+      if (message.type === 'cursor-reset') {
+        if (!link.supportsLocalCursor || this.status?.phase !== 'active' || message.epoch <= this.cursorEpoch) return;
+        this.cursorEpoch = message.epoch;
+        this.cursorMode = undefined;
+        this.presentedCursorMode = undefined;
+        this.cursorResetEpoch = message.epoch;
+        for (const listener of this.listeners) listener();
+        return;
+      }
+      if (message.type === 'cursor-mode' || message.type === 'cursor-state') {
+        if (!link.supportsLocalCursor || this.status?.phase !== 'active') return;
+        const stream = link.getStream();
+        if (!stream) return;
+        this.resetCursorStream(stream);
+        const current = this.cursorMode;
+        if (message.type === 'cursor-mode' && message.epoch > this.cursorEpoch) {
+          this.cursorEpoch = message.epoch;
+          this.cursorMode = message;
+        }
+        if (message.type === 'cursor-state' && current?.mode === 'local' && current.epoch === message.epoch) {
+          this.cursorMode = { ...current, shape: message.shape };
+        }
+        this.updatePresentedCursor();
+        return;
+      }
       if (message.type === 'ended') this.finish(message.reason, false);
       if (message.type === 'ack' && this.status?.phase === 'active') this.lastAck = Date.now();
       if (message.type === 'granted' && this.status?.phase === 'requesting') {
@@ -76,7 +116,7 @@ export class RemoteControlViewer {
         this.sendPulse();
       }
     };
-    const link: ViewerLink = { channel, pc, getStream, advertised: false, dispose };
+    const link: ViewerLink = { channel, pc, getStream, supportsLocalCursor, advertised: false, dispose };
     this.link = link;
     channel.bufferedAmountLowThreshold = 0;
     channel.addEventListener('message', receive);
@@ -86,6 +126,45 @@ export class RemoteControlViewer {
     pc.addEventListener('connectionstatechange', refresh);
     this.updateIdle();
     return dispose;
+  }
+
+  observeVideoFrame(stream: HTMLMediaElement['srcObject'], rtpTimestamp: number | undefined): void {
+    const { link, id } = this;
+    if (!id || !stream || stream !== link?.getStream() || !link.supportsLocalCursor || this.status?.phase !== 'active'
+      || rtpTimestamp === undefined || !Number.isInteger(rtpTimestamp) || rtpTimestamp < 0 || rtpTimestamp > 0xffff_ffff) return;
+    this.resetCursorStream(stream);
+    this.lastVideoRtpTimestamp = rtpTimestamp;
+    if (!this.cursorReady) this.cursorReady = sendRemoteControlMessage(link.channel, { type: 'cursor-ready', id });
+    this.updatePresentedCursor();
+  }
+
+  acknowledgeCursorReset(epoch: number): void {
+    const { link, id } = this;
+    if (!link?.supportsLocalCursor || !id || this.status?.phase !== 'active' || epoch !== this.cursorResetEpoch) return;
+    if (sendRemoteControlMessage(link.channel, { type: 'cursor-reset-ack', id, epoch })) {
+      this.cursorResetEpoch = undefined;
+      for (const listener of this.listeners) listener();
+    }
+  }
+
+  private resetCursorStream(stream: MediaStream): void {
+    if (stream === this.cursorStream) return;
+    const wasLocal = this.presentedCursorMode?.mode === 'local';
+    this.cursorStream = stream;
+    this.cursorMode = undefined;
+    this.presentedCursorMode = undefined;
+    this.lastVideoRtpTimestamp = undefined;
+    if (wasLocal) for (const listener of this.listeners) listener();
+  }
+
+  private updatePresentedCursor(): void {
+    const mode = this.cursorMode;
+    if (!mode || this.lastVideoRtpTimestamp === undefined || mode === this.presentedCursorMode) return;
+    // Compare serial numbers within the same video stream, including RTP timestamp wraparound.
+    if (mode.epoch !== this.presentedCursorMode?.epoch && ((this.lastVideoRtpTimestamp - mode.rtpTimestamp) >>> 0) >= 0x8000_0000) return;
+    const previous = this.getCursorSnapshot();
+    this.presentedCursorMode = mode;
+    if (this.getCursorSnapshot() !== previous) for (const listener of this.listeners) listener();
   }
 
   request = (): void => {
@@ -138,6 +217,13 @@ export class RemoteControlViewer {
     this.id = undefined;
     this.pendingMove = undefined;
     this.pressedButtons.clear();
+    this.cursorStream = undefined;
+    this.cursorEpoch = 0;
+    this.cursorReady = false;
+    this.cursorResetEpoch = undefined;
+    this.cursorMode = undefined;
+    this.presentedCursorMode = undefined;
+    this.lastVideoRtpTimestamp = undefined;
     clearTimeout(this.timeout);
     clearInterval(this.pulse);
     if (notify && id && this.link) sendRemoteControlMessage(this.link.channel, { type: 'cancel', id });

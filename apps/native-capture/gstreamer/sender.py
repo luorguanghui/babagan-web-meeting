@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import queue
+import re
 import secrets
 import socket
 from statistics import median
@@ -41,6 +42,7 @@ RTP_VIDEO_MTU = 1200
 COMPACT_IPV6_VIDEO_MTU = 1160
 DIRECT_CANDIDATES = frozenset(('host', 'srflx', 'prflx'))
 CONTROL_LABEL = 'babagan-remote-control-v1'
+CURSOR_SDP_ATTRIBUTE = 'a=x-babagan-remote-cursor:1'
 TWCC_URI = 'http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01'
 _FAKE_IPV4_NET = ipaddress.IPv4Network('198.18.0.0/15')
 _FAKE_IPV6_NET = ipaddress.IPv6Network('2001:2::/48')
@@ -471,6 +473,48 @@ def load_gstreamer():
     from gi.repository import GLib, Gst, GstRtp, GstSdp, GstWebRTC
     Gst.init(None)
     return GLib, Gst, GstRtp, GstSdp, GstWebRTC
+
+
+def windows_cursor_shape_probe():
+    """Return a read-only sampler of the interactive desktop's standard cursor."""
+    if os.name != 'nt':
+        return None
+
+    class CursorInfo(ctypes.Structure):
+        _fields_ = [('size', wintypes.DWORD), ('flags', wintypes.DWORD), ('handle', wintypes.HANDLE),
+                    ('position', wintypes.POINT)]
+
+    try:
+        user = ctypes.WinDLL('user32.dll', winmode=0x800)  # System32
+        load, query = user.LoadCursorW, user.GetCursorInfo
+        load.argtypes = (wintypes.HINSTANCE, ctypes.c_void_p)
+        load.restype = wintypes.HANDLE
+        query.argtypes = (ctypes.POINTER(CursorInfo),)
+        query.restype = wintypes.BOOL
+    except (AttributeError, OSError):
+        return None
+    standard = ((32512, 'arrow'), (32513, 'text'), (32514, 'wait'), (32515, 'crosshair'), (32642, 'nwse-resize'),
+                (32643, 'nesw-resize'), (32644, 'ew-resize'), (32645, 'ns-resize'), (32646, 'move'),
+                (32648, 'not-allowed'), (32649, 'hand'), (32650, 'progress'))
+    handles = {}
+    for resource, shape in standard:
+        handle = load(None, resource)
+        if handle:
+            handles[handle] = None if handle in handles else shape
+    if not any(handles.values()):
+        return None
+
+    def sample():
+        info = CursorInfo(size=ctypes.sizeof(CursorInfo))
+        if not query(ctypes.byref(info)):
+            return None
+        if info.flags in (0, 2):  # Hidden or suppressed by touch/pen.
+            return 'hidden'
+        if info.flags == 1:  # CURSOR_SHOWING
+            return handles.get(info.handle)
+        return None
+
+    return sample
 
 
 def probe(gst):
@@ -1006,6 +1050,58 @@ class Events:
         self.writer.join(timeout=1)
 
 
+class EncodedDesktopEvents(Events):
+    """Keep access units and frame metadata adjacent on the encoded handoff pipe."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._pending_video = 0
+        self._pending_bytes = 0
+        super().__init__()
+
+    @staticmethod
+    def json_record(message):
+        data = json.dumps(message, separators=(',', ':')).encode('utf-8')
+        if len(data) > MAX_COMMAND_BYTES:
+            raise ValueError('Sender event exceeds protocol limit')
+        return struct.pack('>Ic', len(data) + 1, b'J') + data
+
+    def emit(self, kind, **fields):
+        self.pending.put_nowait((0, (self.json_record({'type': kind, **fields}),)))
+
+    def frame(self, keyframe, capture_us, data, boundary=None):
+        if not 0 < len(data) <= MAX_RECORD - 9:
+            return False
+        with self._lock:
+            if self._pending_video >= MAX_VIDEO_INBOX or self._pending_bytes + len(data) > VIDEO_LIMIT_BYTES:
+                return False
+            records = (self.json_record(boundary),) if boundary else ()
+            header = struct.pack('>IcQ', len(data) + 9, b'K' if keyframe else b'V', capture_us)
+            try:
+                self.pending.put_nowait((len(data), (*records, header, data)))
+            except queue.Full:
+                return False
+            self._pending_video += 1
+            self._pending_bytes += len(data)
+            return True
+
+    def write(self):
+        try:
+            with open(sys.stdout.fileno(), 'wb', buffering=0, closefd=False) as pipe:
+                while (job := self.pending.get()) is not None:
+                    size, records = job
+                    for data in records:
+                        remaining = memoryview(data)
+                        while remaining:
+                            remaining = remaining[pipe.write(remaining):]
+                    if size:
+                        with self._lock:
+                            self._pending_video -= 1
+                            self._pending_bytes -= size
+        except OSError:
+            return
+
+
 class RtxRateProbe:
     """Pace a bounded number of valid negotiated RTX packets on the current path."""
 
@@ -1177,6 +1273,15 @@ class Sender:
         self.twcc_previous_budget = None
         self.channel = None
         self.control_state = 'closed'
+        self.cursor_offered = False
+        self.cursor_negotiated = False
+        self.cursor_epoch = 0
+        self.cursor_hidden = False
+        self.cursor_transition = None
+        self.cursor_timer_pending = False
+        self.cursor_shape_probe = None
+        self.cursor_shape = None
+        self.cursor_shape_timer_pending = False
         self.answer_received = False
         self.answer_pending = False
         self.offer_started = False
@@ -1298,8 +1403,85 @@ class Sender:
             message = command['message']
             if isinstance(message, str) and len(message) <= 2048 and self.can_send_control():
                 self.channel.send_string_full(message)
+        elif kind == 'cursor-mode':
+            epoch, show_cursor = command.get('epoch'), command.get('showCursor')
+            if type(epoch) is not int or not 0 < epoch <= 0xffffffff or type(show_cursor) is not bool:
+                raise ValueError('Invalid cursor mode')
+            if self.cursor_negotiated and self.gpu_video is not None and self.can_send_control():
+                if not show_cursor and (self.cursor_shape_probe is None or self.cursor_shape_probe() is None):
+                    self.events.emit('cursor-unavailable', epoch=epoch)
+                    return
+                self.cursor_epoch += 1
+                if self.gpu_video.request_cursor_mode(show_cursor, self.cursor_epoch):
+                    self.cursor_hidden = not show_cursor
+                    if show_cursor:
+                        self.cursor_shape = None
+                    self.cursor_transition = (self.cursor_epoch, epoch, time.monotonic() + 2)
+                    if not self.cursor_timer_pending:
+                        self.cursor_timer_pending = True
+                        self.glib.timeout_add(10, self.publish_cursor_mode)
+                else:
+                    self.events.emit('cursor-unavailable', epoch=epoch)
         else:
             raise ValueError('Unsupported or repeated sender command')
+
+    def publish_cursor_mode(self):
+        transition = self.cursor_transition
+        if transition is not None:
+            native_epoch, epoch, deadline = transition
+            if self.can_send_control() and time.monotonic() < deadline:
+                applied = self.gpu_video.take_cursor_mode_applied()
+                if applied is None:
+                    return True
+                if applied['epoch'] == native_epoch:
+                    self.cursor_transition = None
+                    if applied['showCursor']:
+                        self.events.emit('cursor-mode-applied', epoch=epoch, showCursor=True, rtpTimestamp=applied['rtpTimestamp'])
+                    else:
+                        shape = self.cursor_shape_probe()
+                        if shape is None:
+                            self.events.emit('cursor-unavailable', epoch=epoch)
+                        else:
+                            self.cursor_shape = (epoch, shape)
+                            self.events.emit('cursor-mode-applied', epoch=epoch, showCursor=False,
+                                             rtpTimestamp=applied['rtpTimestamp'], shape=shape)
+                            if not self.cursor_shape_timer_pending:
+                                self.cursor_shape_timer_pending = True
+                                self.glib.timeout_add(33, self.publish_cursor_shape)
+                else:
+                    return True
+            else:
+                self.restore_video_cursor()
+                self.events.emit('cursor-unavailable', epoch=epoch)
+        self.cursor_timer_pending = False
+        return False
+
+    def restore_video_cursor(self):
+        self.cursor_transition = None
+        self.cursor_shape = None
+        if self.cursor_hidden:
+            self.cursor_hidden = False
+            self.cursor_epoch += 1
+            self.gpu_video.request_cursor_mode(True, self.cursor_epoch)
+
+    def publish_cursor_shape(self):
+        if self.cursor_shape is not None:
+            if not self.can_send_control():
+                self.restore_video_cursor()
+                self.cursor_shape_timer_pending = False
+                return False
+            epoch, previous = self.cursor_shape
+            shape = self.cursor_shape_probe()
+            if shape is not None:
+                if shape != previous:
+                    self.cursor_shape = (epoch, shape)
+                    self.events.emit('cursor-shape', epoch=epoch, shape=shape)
+                return True
+            # Wait for the viewer to clear its local cursor before re-embedding an unknown shape.
+            self.cursor_shape = None
+            self.events.emit('cursor-unavailable', epoch=epoch)
+        self.cursor_shape_timer_pending = False
+        return False
 
     @staticmethod
     def valid_bitrate(value):
@@ -1307,13 +1489,30 @@ class Sender:
             raise ValueError('Invalid sender bitrate')
         return value
 
-    def start(self, options):
-        gst = self.gst
+    @staticmethod
+    def video_geometry(options):
         width, height, fps = options['width'], options['height'], options['frameRate']
         if (type(width) is not int or type(height) is not int or not 160 <= width <= 4096
                 or not 64 <= height <= 4096 or width % 2 or height % 2 or width * height > 8_294_400
                 or fps not in (30, 60)):
             raise ValueError('Unsupported native capture dimensions')
+        return width, height, fps
+
+    def create_gpu_video(self, gpu, width, height, *, require_gpu_transfer=False):
+        handle = gpu['monitorHandle']
+        if not isinstance(handle, str) or not handle.isascii() or not handle.isdecimal() or not 0 < int(handle) < 2**64:
+            raise ValueError('Invalid authorized DXGI output')
+        self.gpu_video = gpu_video.create(self.gst, self.pipeline, codec=self.codec, width=width, height=height, fps=self.fps,
+                                          bitrate_bps=self.video_bitrate, monitor_handle=int(handle),
+                                          secure_capture=gpu.get('secureCapture'),
+                                          cursor_separation_verified=gpu.get('cursorSeparationVerified') is True,
+                                          require_gpu_transfer=require_gpu_transfer)
+        if self.gpu_video.cursor_separation_available:
+            self.cursor_shape_probe = windows_cursor_shape_probe()
+
+    def start(self, options):
+        gst = self.gst
+        width, height, fps = self.video_geometry(options)
         codec = options['codec']
         parser_name, pay_name, encoding, media_caps = CODECS[codec]
         self.codec = codec
@@ -1353,13 +1552,8 @@ class Sender:
 
         gpu = options.get('gpu')
         if gpu is not None:
-            handle = gpu['monitorHandle']
-            if not isinstance(handle, str) or not handle.isascii() or not handle.isdecimal() or not 0 < int(handle) < 2**64:
-                raise ValueError('Invalid authorized DXGI output')
             self.video_bitrate = self.video_budget(self.initial_wire_bitrate if add_twcc else self.requested_bitrate)
-            self.gpu_video = gpu_video.create(gst, self.pipeline, codec=codec, width=width, height=height, fps=fps,
-                                              bitrate_bps=self.video_bitrate, monitor_handle=int(handle),
-                                              secure_capture=gpu.get('secureCapture'))
+            self.create_gpu_video(gpu, width, height)
             video_elements = self.gpu_video.elements
             self.glib.timeout_add_seconds(1, self.publish_gpu_stats)
         else:
@@ -1933,6 +2127,10 @@ class Sender:
     def local_description_set(self, promise, sdp):
         if not self.description_succeeded(promise, 'local-description'):
             return self.fail('GStreamer could not set its RTP offer')
+        if (self.channel is not None and self.gpu_video is not None and self.gpu_video.cursor_separation_available
+                and self.cursor_shape_probe is not None):
+            sdp = re.sub(r'(\r?\n)(?=m=)', lambda match: match[1] + CURSOR_SDP_ATTRIBUTE + match[1], sdp, count=1)
+            self.cursor_offered = CURSOR_SDP_ATTRIBUTE in sdp.splitlines()
         self.events.emit('offer', sdp=sdp)
         self.offer_sent = True
         for candidate in self.early_local_ice:
@@ -1952,19 +2150,21 @@ class Sender:
             return
         needs_periodic_keyframe = self.gpu_video is not None and not self.has_keyframe_feedback(video)
         answer = self.webrtc.WebRTCSessionDescription.new(self.webrtc.WebRTCSDPType.ANSWER, message)
+        remote_cursor = self.cursor_offered and CURSOR_SDP_ATTRIBUTE in sdp.splitlines()
         self.answer_pending = True
         self.peer.emit('set-remote-description', answer, self.promise(
-            lambda done: self.remote_description_set(done, needs_periodic_keyframe)))
+            lambda done: self.remote_description_set(done, needs_periodic_keyframe, remote_cursor)))
 
     def description_succeeded(self, promise, property_name):
         reply = promise.get_reply()
         return not (reply and reply.has_field('error')) and self.peer.get_property(property_name) is not None
 
-    def remote_description_set(self, promise, needs_periodic_keyframe):
+    def remote_description_set(self, promise, needs_periodic_keyframe, remote_cursor=False):
         if not self.description_succeeded(promise, 'remote-description'):
             return self.fail('GStreamer could not set the RTP answer')
         self.answer_pending = False
         self.answer_received = True
+        self.cursor_negotiated = remote_cursor
         if needs_periodic_keyframe:
             # A peer without PLI or FIR still needs an independent recovery point.
             self.glib.timeout_add_seconds(2, self.refresh_feedbackless_video)
@@ -2084,6 +2284,8 @@ class Sender:
         state = 'open' if ready and self.direct else 'closed'
         if state != self.control_state:
             self.control_state = state
+            if state == 'closed':
+                self.restore_video_cursor()
             self.events.emit('control-state', state=state)
         return False
 
@@ -2107,6 +2309,202 @@ class Sender:
         return 1 if self.failed else 0
 
 
+class EncodedDesktopSender(Sender):
+    """DXGI/NVENC producer that hands encoded video to a separate transport."""
+
+    def __init__(self, runtime, events):
+        super().__init__(runtime, events)
+        self.output_lock = threading.RLock()
+        self.output_ready = False
+        self.capture_clock_offset_ns = time.time_ns() - time.perf_counter_ns()
+        self.last_capture_us = 0
+        self.handoff_timestamp_anchor = None
+        self.handoff_last_source_pts = None
+        self.handoff_last_observed_capture_us = 0
+        self.handoff_intervals = deque(maxlen=240)
+        self.handoff_counts = dict.fromkeys(('encodedHandoffAcceptedFrames', 'encodedHandoffMissingCaptureFrames',
+            'encodedHandoffInvalidSizeFrames', 'encodedHandoffQueueRefusals', 'encodedHandoffWaitingForKeyDrops'), 0)
+
+    def start(self, options):
+        gst = self.gst
+        width, height, self.fps = self.video_geometry(options)
+        self.codec = options['codec']
+        parser_name, _, _, caps = CODECS[self.codec]
+        self.audio_enabled = options.get('audio') is True
+        self.requested_bitrate = self.valid_bitrate(options['maxBitrate'])
+        self.video_bitrate = self.video_budget(self.requested_bitrate)
+        self.pipeline = gst.Pipeline.new('babagan-encoded-desktop')
+        self.create_gpu_video(options['gpu'], width, height, require_gpu_transfer=True)
+        self.cursor_negotiated = self.cursor_shape_probe is not None
+        self.gpu_video.observe_encoded_handoff()
+        parser = self.make(parser_name)
+        if self.codec in ('h264', 'h265'):
+            parser.set_property('config-interval', -1)
+        sink = self.make('appsink')
+        for name, value in (('caps', gst.Caps.from_string(caps)), ('emit-signals', True), ('sync', False),
+                            ('async', False), ('max-buffers', 2), ('wait-on-eos', False)):
+            sink.set_property(name, value)
+        chain = (*self.gpu_video.elements, parser, sink)
+        if not all(before.link(after) for before, after in zip(chain, chain[1:])):
+            raise ValueError('Unable to link the encoded desktop output')
+        sink.connect('new-sample', self.output_sample)
+        bus = self.pipeline.get_bus()
+        bus.add_signal_watch()
+        bus.connect('message::error', self.pipeline_error)
+        if self.pipeline.set_state(gst.State.PLAYING) == gst.StateChangeReturn.FAILURE:
+            raise ValueError('The encoded desktop pipeline could not start')
+        with self.output_lock:
+            self.events.emit('ready', cursorSeparation=self.cursor_negotiated)
+            self.output_ready = True
+        self.gpu_video.start_secure_bridge()
+        self.glib.timeout_add_seconds(1, self.publish_gpu_stats)
+
+    def command(self, command):
+        kind = command['type']
+        if self.pipeline is None and kind == 'start':
+            self.start(command)
+            return
+        if self.pipeline is None:
+            raise ValueError('Encoded desktop has not started')
+        if kind == 'bitrate':
+            self.requested_bitrate = self.valid_bitrate(command['maxBitrate'])
+            self.set_video_bitrate(self.video_budget(self.requested_bitrate))
+        elif kind == 'keyframe':
+            self.request_keyframe()
+        elif kind == 'cursor-mode':
+            with self.output_lock:
+                super().command(command)
+        elif kind == 'restore-cursor':
+            with self.output_lock:
+                self.restore_video_cursor()
+        else:
+            raise ValueError('Unsupported encoded desktop command')
+
+    def push(self, _tag, _payload):
+        raise ValueError('Encoded desktop accepts controls as input')
+
+    def can_send_control(self):
+        # The parent helper binds these commands to the verified, authorized peer.
+        return self.cursor_negotiated and not self.failed and self.gpu_video.cursor_separation_available
+
+    def publish_cursor_mode(self):
+        with self.output_lock:
+            transition = self.cursor_transition
+            if transition is not None:
+                _, epoch, deadline = transition
+                if self.can_send_control() and time.monotonic() < deadline:
+                    return True
+                self.restore_video_cursor()
+                self.events.emit('cursor-unavailable', epoch=epoch)
+            self.cursor_timer_pending = False
+            return False
+
+    def publish_cursor_shape(self):
+        with self.output_lock:
+            return super().publish_cursor_shape()
+
+    def require_output_keyframe(self):
+        self.waiting_for_key = True
+        now = time.monotonic()
+        if now - self.last_key_request >= 0.15:
+            self.last_key_request = now
+            self.glib.idle_add(self.request_keyframe)
+
+    def publish_gpu_stats(self):
+        if self.failed or self.gpu_video is None:
+            return False
+        stats = self.gpu_video.stats()
+        with self.output_lock:
+            stats.update(self.handoff_counts)
+            if self.handoff_intervals:
+                source_ns, observed_us, capture_us = zip(*self.handoff_intervals)
+                rank = (len(source_ns) * 95 + 99) // 100 - 1
+                stats['encodedHandoffIntervals'] = {
+                    'samples': len(source_ns),
+                    'sourcePtsP95Ms': round(sorted(source_ns)[rank] / 1_000_000, 3),
+                    'observedCaptureP95Ms': round(sorted(observed_us)[rank] / 1000, 3),
+                    'exportedCaptureP95Ms': round(sorted(capture_us)[rank] / 1000, 3),
+                }
+        self.events.emit('gpu-stats', **stats)
+        return True
+
+    def output_sample(self, sink):
+        sample = sink.emit('pull-sample')
+        if sample is None:
+            return self.gst.FlowReturn.EOS
+        buffer = sample.get_buffer()
+        captured, mode, pts = self.gpu_video.take_encoded_capture(sink.get_static_pad('sink'), buffer)
+        with self.output_lock:
+            if not self.output_ready:
+                self.require_output_keyframe()
+                return self.gst.FlowReturn.OK
+            if captured is None:
+                if not buffer.has_flags(self.gst.BufferFlags.HEADER):
+                    self.handoff_counts['encodedHandoffMissingCaptureFrames'] += 1
+                    self.require_output_keyframe()
+                return self.gst.FlowReturn.OK
+            keyframe = not buffer.has_flags(self.gst.BufferFlags.DELTA_UNIT)
+            if self.waiting_for_key and not keyframe:
+                self.handoff_counts['encodedHandoffWaitingForKeyDrops'] += 1
+                return self.gst.FlowReturn.OK
+            observed_capture_us = (self.capture_clock_offset_ns + captured) // 1000
+            if type(pts) is not int or not 0 <= pts < self.gst.CLOCK_TIME_NONE:
+                pts = None
+            anchor = self.handoff_timestamp_anchor
+            capture_us = 0
+            if pts is not None and anchor is not None and pts > self.handoff_last_source_pts:
+                anchor_pts, anchor_capture_us = anchor
+                capture_us = anchor_capture_us + (pts - anchor_pts) // 1000
+            if capture_us <= self.last_capture_us:
+                # Use the physical capture time to start a PTS timeline in the shared wall-clock domain.
+                capture_us = max(self.last_capture_us + 1, observed_capture_us)
+                anchor = (pts, capture_us) if pts is not None else None
+            boundary = self.cursor_boundary(mode, capture_us)
+            size = buffer.get_size()
+            if not 0 < size <= MAX_RECORD - 9:
+                self.handoff_counts['encodedHandoffInvalidSizeFrames'] += 1
+                self.require_output_keyframe()
+                return self.gst.FlowReturn.OK
+            if not self.events.frame(keyframe, capture_us, buffer.extract_dup(0, size), boundary):
+                self.handoff_counts['encodedHandoffQueueRefusals'] += 1
+                self.require_output_keyframe()
+                return self.gst.FlowReturn.OK
+            self.waiting_for_key = False
+            self.handoff_counts['encodedHandoffAcceptedFrames'] += 1
+            if pts is not None and self.handoff_last_source_pts is not None and pts > self.handoff_last_source_pts:
+                self.handoff_intervals.append((pts - self.handoff_last_source_pts,
+                    observed_capture_us - self.handoff_last_observed_capture_us, capture_us - self.last_capture_us))
+            self.handoff_timestamp_anchor = anchor
+            self.handoff_last_source_pts = pts
+            self.handoff_last_observed_capture_us = observed_capture_us
+            self.last_capture_us = capture_us
+            if boundary is not None:
+                self.cursor_transition = None
+                self.gpu_video.confirm_encoded_cursor_mode(mode)
+                if not boundary['showCursor']:
+                    self.cursor_shape = (boundary['epoch'], boundary['shape'])
+                    if not self.cursor_shape_timer_pending:
+                        self.cursor_shape_timer_pending = True
+                        self.glib.timeout_add(33, self.publish_cursor_shape)
+        return self.gst.FlowReturn.OK
+
+    def cursor_boundary(self, mode, capture_us):
+        transition = self.cursor_transition
+        if mode is None or transition is None or mode[0] != transition[0]:
+            return None
+        _, epoch, _ = transition
+        show_cursor = mode[1]
+        boundary = {'type': 'cursor-boundary', 'captureUs': capture_us, 'epoch': epoch, 'showCursor': show_cursor}
+        if not show_cursor:
+            shape = self.cursor_shape_probe()
+            if shape is None:
+                self.cursor_transition = None
+                self.events.emit('cursor-unavailable', epoch=epoch)
+                return None
+            boundary['shape'] = shape
+        return boundary
+
+
 def main():
     if sys.argv[1:] == ['--probe']:
         try:
@@ -2117,7 +2515,8 @@ def main():
             codecs, gpu_codecs = [], []
         print(json.dumps({'codecs': codecs, 'gpuCodecs': gpu_codecs}, separators=(',', ':')), flush=True)
         return 0
-    events = Events()
+    encoded_desktop = sys.argv[1:] == ['--encoded-desktop']
+    events = EncodedDesktopEvents() if encoded_desktop else Events()
     try:
         runtime = load_gstreamer()
     except (ImportError, ValueError, OSError):
@@ -2125,7 +2524,7 @@ def main():
         events.close()
         return 1
     try:
-        return Sender(runtime, events).run()
+        return (EncodedDesktopSender if encoded_desktop else Sender)(runtime, events).run()
     finally:
         events.close()
 

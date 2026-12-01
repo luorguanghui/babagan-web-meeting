@@ -1,0 +1,418 @@
+diff --git a/experiments/field_trials.py b/experiments/field_trials.py
+index b9c4763..674ab9c 100755
+--- a/experiments/field_trials.py
++++ b/experiments/field_trials.py
+@@ -883,8 +883,13 @@ POLICY_EXEMPT_FIELD_TRIALS: FrozenSet[FieldTrial] = frozenset([
+ POLICY_EXEMPT_FIELD_TRIALS_DIGEST: str = \
+     '7b54198aa41a9697e30a2311d2b542355771f40c'
+ 
++# Downstream trials are tracked in Babagan's own source patch series.
++BABAGAN_FIELD_TRIALS: FrozenSet[FieldTrial] = frozenset([
++    FieldTrial('WebRTC-Babagan-WindowsPacer', 0, date(2027, 12, 2)),
++])
++
+ REGISTERED_FIELD_TRIALS: FrozenSet[FieldTrial] = ACTIVE_FIELD_TRIALS.union(
+-    POLICY_EXEMPT_FIELD_TRIALS)
++    POLICY_EXEMPT_FIELD_TRIALS, BABAGAN_FIELD_TRIALS)
+ 
+ 
+ def todays_date() -> date:
+diff --git a/modules/pacing/pacing_controller.cc b/modules/pacing/pacing_controller.cc
+index 6b7cd87..f9a83c3 100644
+--- a/modules/pacing/pacing_controller.cc
++++ b/modules/pacing/pacing_controller.cc
+@@ -69,9 +69,12 @@ PacingController::PacingController(Clock* clock,
+       fast_retransmissions_(
+           field_trials.IsEnabled("WebRTC-Pacer-FastRetransmissions")),
+       transport_overhead_per_packet_(DataSize::Zero()),
+-      send_burst_interval_(configuration.initial_pacer_config
+-                               ? configuration.initial_pacer_config->time_window
+-                               : configuration.send_burst_interval),
++      max_send_burst_interval_(configuration.max_send_burst_interval),
++      send_burst_interval_(std::min(
++          configuration.initial_pacer_config
++              ? configuration.initial_pacer_config->time_window
++              : configuration.send_burst_interval,
++          max_send_burst_interval_)),
+       last_timestamp_(clock_->CurrentTime()),
+       paused_(false),
+       media_debt_(DataSize::Zero()),
+@@ -188,7 +191,8 @@ void PacingController::SetPacerConfig(PacerConfig pacer_config) {
+   }
+ 
+   pacing_rate_ = pacer_config.data_rate();
+-  send_burst_interval_ = pacer_config.time_window;
++  send_burst_interval_ =
++      std::min(pacer_config.time_window, max_send_burst_interval_);
+ 
+   MaybeUpdateMediaRateDueToLongQueue(CurrentTime());
+ 
+@@ -269,7 +273,7 @@ void PacingController::SetTransportOverhead(DataSize overhead_per_packet) {
+ }
+ 
+ void PacingController::SetSendBurstInterval(TimeDelta burst_interval) {
+-  send_burst_interval_ = burst_interval;
++  send_burst_interval_ = std::min(burst_interval, max_send_burst_interval_);
+ }
+ 
+ void PacingController::SetAllowProbeWithoutMediaPacket(bool allow) {
+diff --git a/modules/pacing/pacing_controller.h b/modules/pacing/pacing_controller.h
+index afeb5c4..3e3a2ba 100644
+--- a/modules/pacing/pacing_controller.h
++++ b/modules/pacing/pacing_controller.h
+@@ -113,6 +113,8 @@ class PacingController {
+     // a packet "debt" that correspond to approximately the send rate during the
+     // burst interval.
+     TimeDelta send_burst_interval = PacerConfig::kDefaultTimeInterval;
++    // Limits the burst interval independently of the configured rate windows.
++    TimeDelta max_send_burst_interval = TimeDelta::PlusInfinity();
+     std::optional<PacerConfig> initial_pacer_config;
+   };
+ 
+@@ -246,6 +248,7 @@ class PacingController {
+   const bool ignore_transport_overhead_;
+   const bool fast_retransmissions_;
+   DataSize transport_overhead_per_packet_;
++  const TimeDelta max_send_burst_interval_;
+   TimeDelta send_burst_interval_;
+ 
+   // TODO(webrtc:9716): Remove this when we are certain clocks are monotonic.
+diff --git a/modules/pacing/task_queue_paced_sender.cc b/modules/pacing/task_queue_paced_sender.cc
+index 553f29f..8c8b075 100644
+--- a/modules/pacing/task_queue_paced_sender.cc
++++ b/modules/pacing/task_queue_paced_sender.cc
+@@ -10,6 +10,10 @@
+ 
+ #include "modules/pacing/task_queue_paced_sender.h"
+ 
++#if defined(WEBRTC_WIN)
++#include <windows.h>
++#endif
++
+ #include <algorithm>
+ #include <cstddef>
+ #include <cstdint>
+@@ -20,6 +24,7 @@
+ #include <vector>
+ 
+ #include "absl/cleanup/cleanup.h"
++#include "absl/functional/any_invocable.h"
+ #include "api/field_trials_view.h"
+ #include "api/sequence_checker.h"
+ #include "api/task_queue/pending_task_safety_flag.h"
+@@ -32,10 +37,100 @@
+ #include "modules/pacing/pacing_controller.h"
+ #include "modules/rtp_rtcp/source/rtp_packet_to_send.h"
+ #include "rtc_base/checks.h"
++#include "rtc_base/experiments/field_trial_parser.h"
+ #include "rtc_base/numerics/exp_filter.h"
+ #include "rtc_base/trace_event.h"
++#include "system_wrappers/include/clock.h"
+ 
+ namespace webrtc {
++namespace {
++
++constexpr TimeDelta kLowLatencyHoldback = TimeDelta::Millis(1);
++constexpr int kDefaultLowLatencyBurstMs = 5;
++constexpr char kWindowsPacerTrial[] = "WebRTC-Babagan-WindowsPacer";
++#if defined(WEBRTC_WIN)
++constexpr TimeDelta kHighResolutionWakeupLimit = TimeDelta::Millis(20);
++#endif
++
++TimeDelta ReadLowLatencyBurstWindow(const FieldTrialsView& field_trials) {
++  FieldTrialConstrained<int> burst_ms("burst_ms", kDefaultLowLatencyBurstMs,
++                                     1, 40);
++  ParseFieldTrial({&burst_ms}, field_trials.Lookup(kWindowsPacerTrial));
++  return TimeDelta::Millis(burst_ms.Get());
++}
++
++PacingController::Configuration WithBurstLimit(
++    PacingController::Configuration config,
++    TimeDelta limit) {
++  config.max_send_burst_interval =
++      std::min(config.max_send_burst_interval, limit);
++  return config;
++}
++
++}  // namespace
++
++#if defined(WEBRTC_WIN)
++// This timer only wakes the existing network task queue. Socket access,
++// pacing debt and packet selection stay on that queue.
++class TaskQueuePacedSender::HighResolutionWakeup {
++ public:
++  explicit HighResolutionWakeup(TaskQueueBase* queue)
++      : queue_(queue),
++        timer_(::CreateWaitableTimerExW(nullptr, nullptr,
++                                       CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
++                                       TIMER_MODIFY_STATE | SYNCHRONIZE)),
++        wait_(timer_ ? ::CreateThreadpoolWait(OnTimer, this, nullptr)
++                     : nullptr) {}
++
++  ~HighResolutionWakeup() {
++    if (wait_) {
++      Disarm();
++      ::CloseThreadpoolWait(wait_);
++    }
++    if (timer_) {
++      ::CloseHandle(timer_);
++    }
++  }
++
++  bool Schedule(TimeDelta delay, absl::AnyInvocable<void() &&>&& task) {
++    if (!wait_) {
++      return false;
++    }
++    Disarm();
++    LARGE_INTEGER due;
++    // Relative waitable timer deadlines use negative units of 100 ns.
++    due.QuadPart = -10 * std::max<int64_t>(1, delay.us());
++    if (!::SetWaitableTimer(timer_, &due, 0, nullptr, nullptr, FALSE)) {
++      return false;
++    }
++    task_ = std::move(task);
++    ::SetThreadpoolWait(wait_, timer_, nullptr);
++    return true;
++  }
++
++ private:
++  static void CALLBACK OnTimer(PTP_CALLBACK_INSTANCE,
++                               void* context,
++                               PTP_WAIT,
++                               TP_WAIT_RESULT result) {
++    auto* wakeup = static_cast<HighResolutionWakeup*>(context);
++    if (result == WAIT_OBJECT_0) {
++      wakeup->queue_->PostTask(std::move(wakeup->task_));
++    }
++  }
++
++  void Disarm() {
++    ::SetThreadpoolWait(wait_, nullptr, nullptr);
++    ::WaitForThreadpoolWaitCallbacks(wait_, TRUE);
++    ::CancelWaitableTimer(timer_);
++  }
++
++  TaskQueueBase* const queue_;
++  HANDLE const timer_;
++  PTP_WAIT const wait_;
++  absl::AnyInvocable<void() &&> task_;
++};
++#endif
+ 
+ const int TaskQueuePacedSender::kNoPacketHoldback = -1;
+ 
+@@ -65,9 +160,17 @@ TaskQueuePacedSender::TaskQueuePacedSender(
+     TaskQueueBase* task_queue,
+     PacingController::Configuration pacing_config)
+     : clock_(clock),
++      low_latency_pacing_(field_trials.IsEnabled(kWindowsPacerTrial)),
++      low_latency_burst_window_(low_latency_pacing_
++                                    ? ReadLowLatencyBurstWindow(field_trials)
++                                    : TimeDelta::PlusInfinity()),
+       max_hold_back_window_(max_hold_back_window),
+       max_hold_back_window_in_packets_(max_hold_back_window_in_packets),
+-      pacing_controller_(clock, packet_sender, field_trials, pacing_config),
++      pacing_controller_(clock,
++                         packet_sender,
++                         field_trials,
++                         WithBurstLimit(pacing_config,
++                                        low_latency_burst_window_)),
+       next_process_time_(Timestamp::MinusInfinity()),
+       is_started_(false),
+       is_shutdown_(false),
+@@ -76,6 +179,12 @@ TaskQueuePacedSender::TaskQueuePacedSender(
+       task_queue_(task_queue) {
+   RTC_DCHECK(task_queue_);
+   RTC_DCHECK_GE(max_hold_back_window_, PacingController::kMinSleepTime);
++#if defined(WEBRTC_WIN)
++  if (low_latency_pacing_ && clock_ == Clock::GetRealTimeClock()) {
++    high_resolution_wakeup_ =
++        std::make_unique<HighResolutionWakeup>(task_queue_);
++  }
++#endif
+ }
+ 
+ TaskQueuePacedSender::~TaskQueuePacedSender() {
+@@ -300,6 +409,9 @@ void TaskQueuePacedSender::MaybeProcessPackets(
+   TimeDelta hold_back_window = TimeDelta::Zero();
+   if (!pacing_controller_.IsProbing()) {
+     hold_back_window = max_hold_back_window_;
++    if (low_latency_pacing_) {
++      hold_back_window = std::min(hold_back_window, kLowLatencyHoldback);
++    }
+     DataRate pacing_rate = pacing_controller_.pacing_rate();
+     if (max_hold_back_window_in_packets_ != kNoPacketHoldback &&
+         !pacing_rate.IsZero() &&
+@@ -321,16 +433,31 @@ void TaskQueuePacedSender::MaybeProcessPackets(
+   // schedule a new one. Previous in flight task will be retired.
+   if (next_process_time_.IsMinusInfinity() ||
+       next_process_time_ > next_send_time) {
+-    // Prefer low precision if allowed and not probing.
+-    task_queue_->PostDelayedHighPrecisionTask(
+-        SafeTask(
+-            safety_.flag(),
+-            [this, next_send_time]() { MaybeProcessPackets(next_send_time); }),
+-        time_to_next_process.RoundUpTo(TimeDelta::Millis(1)));
++    ScheduleProcess(time_to_next_process, next_send_time);
+     next_process_time_ = next_send_time;
+   }
+ }
+ 
++void TaskQueuePacedSender::ScheduleProcess(TimeDelta delay,
++                                          Timestamp process_time) {
++  absl::AnyInvocable<void() &&> task = SafeTask(
++      safety_.flag(),
++      [this, process_time] { MaybeProcessPackets(process_time); });
++#if defined(WEBRTC_WIN)
++  // Cover the next wakeup after a bounded burst, including one packet of
++  // pacing debt. Longer idle and low-rate waits use the existing scheduler.
++  const auto wakeup_limit =
++      std::max(kHighResolutionWakeupLimit,
++               low_latency_burst_window_ + TimeDelta::Millis(5));
++  if (high_resolution_wakeup_ && delay <= wakeup_limit &&
++      high_resolution_wakeup_->Schedule(delay, std::move(task))) {
++    return;
++  }
++#endif
++  task_queue_->PostDelayedHighPrecisionTask(
++      std::move(task), delay.RoundUpTo(TimeDelta::Millis(1)));
++}
++
+ void TaskQueuePacedSender::UpdateStats() {
+   Stats new_stats;
+   new_stats.expected_queue_time = pacing_controller_.ExpectedQueueTime();
+diff --git a/modules/pacing/task_queue_paced_sender.h b/modules/pacing/task_queue_paced_sender.h
+index 63929f1..e3165a2 100644
+--- a/modules/pacing/task_queue_paced_sender.h
++++ b/modules/pacing/task_queue_paced_sender.h
+@@ -158,6 +158,8 @@ class TaskQueuePacedSender : public RtpPacketPacer, public RtpPacketSender {
+   // can execute immediately otherwise schedule a delay task that calls this
+   // method again with desired (finite) scheduled process time.
+   void MaybeProcessPackets(Timestamp scheduled_process_time);
++  void ScheduleProcess(TimeDelta delay, Timestamp process_time)
++      RTC_RUN_ON(task_queue_);
+ 
+   void UpdateStats() RTC_RUN_ON(task_queue_);
+   Stats GetStats() const;
+@@ -166,6 +168,8 @@ class TaskQueuePacedSender : public RtpPacketPacer, public RtpPacketSender {
+ 
+   // The holdback window prevents too frequent delayed MaybeProcessPackets()
+   // calls. These are only applicable if `allow_low_precision` is false.
++  const bool low_latency_pacing_;
++  const TimeDelta low_latency_burst_window_;
+   const TimeDelta max_hold_back_window_;
+   const int max_hold_back_window_in_packets_;
+ 
+@@ -197,6 +201,10 @@ class TaskQueuePacedSender : public RtpPacketPacer, public RtpPacketSender {
+ 
+   ScopedTaskSafety safety_;
+   TaskQueueBase* task_queue_;
++#if defined(WEBRTC_WIN)
++  class HighResolutionWakeup;
++  std::unique_ptr<HighResolutionWakeup> high_resolution_wakeup_;
++#endif
+ };
+ }  // namespace webrtc
+ #endif  // MODULES_PACING_TASK_QUEUE_PACED_SENDER_H_
+diff --git a/modules/pacing/task_queue_paced_sender_unittest.cc b/modules/pacing/task_queue_paced_sender_unittest.cc
+index 5673d61..e95a4e6 100644
+--- a/modules/pacing/task_queue_paced_sender_unittest.cc
++++ b/modules/pacing/task_queue_paced_sender_unittest.cc
+@@ -217,6 +217,97 @@ TEST(TaskQueuePacedSenderTest, PacesPacketsWithBurst) {
+   EXPECT_NEAR((end_time - start_time).ms<double>(), 500.0, 50.0);
+ }
+ 
++TEST(TaskQueuePacedSenderTest, LowLatencyCapsBurstAfterRateUpdate) {
++  GlobalSimulatedTimeController time_controller(Timestamp::Millis(1234));
++  MockPacketRouter packet_router;
++  FieldTrials trials =
++      CreateTestFieldTrials("WebRTC-Babagan-WindowsPacer/Enabled/");
++  const auto config = [&] {
++    return PacerConfig::Create(time_controller.GetClock()->CurrentTime(),
++                               DataRate::BitsPerSec(8'000'000), DataRate::Zero());
++  };
++  TaskQueuePacedSender pacer(
++      time_controller.GetClock(), &packet_router, trials, TimeDelta::Millis(5),
++      TaskQueuePacedSender::kNoPacketHoldback, time_controller.GetMainThread(),
++      config());
++  pacer.EnsureStarted();
++  pacer.SetConfig(config());
++
++  int video_packets_sent = 0;
++  EXPECT_CALL(packet_router, SendPacket)
++      .WillRepeatedly([&](std::unique_ptr<RtpPacketToSend> packet,
++                          const PacedPacketInfo&) {
++        if (packet->packet_type() == RtpPacketMediaType::kVideo) {
++          ++video_packets_sent;
++        }
++      });
++  pacer.EnqueuePackets(GeneratePackets(RtpPacketMediaType::kVideo, 20));
++
++  // Five 1234-byte packets fill the 5 ms pacing window at 8 Mbps.
++  EXPECT_EQ(video_packets_sent, 5);
++  time_controller.AdvanceTime(TimeDelta::Millis(50));
++  EXPECT_EQ(video_packets_sent, 20);
++}
++
++TEST(TaskQueuePacedSenderTest, LowLatencyDoesNotWaitForFiveMsHoldback) {
++  GlobalSimulatedTimeController time_controller(Timestamp::Millis(1234));
++  MockPacketRouter packet_router;
++  FieldTrials trials =
++      CreateTestFieldTrials("WebRTC-Babagan-WindowsPacer/Enabled/");
++  TaskQueuePacedSender pacer(
++      time_controller.GetClock(), &packet_router, trials, TimeDelta::Millis(5),
++      TaskQueuePacedSender::kNoPacketHoldback, time_controller.GetMainThread(),
++      PacerConfig::Create(time_controller.GetClock()->CurrentTime(),
++                          DataRate::BitsPerSec(8'000'000), DataRate::Zero(),
++                          TimeDelta::Zero()));
++  pacer.EnsureStarted();
++
++  int video_packets_sent = 0;
++  EXPECT_CALL(packet_router, SendPacket)
++      .WillRepeatedly([&](std::unique_ptr<RtpPacketToSend> packet,
++                          const PacedPacketInfo&) {
++        if (packet->packet_type() == RtpPacketMediaType::kVideo) {
++          ++video_packets_sent;
++        }
++      });
++  pacer.EnqueuePackets(GeneratePackets(RtpPacketMediaType::kVideo, 2));
++
++  EXPECT_EQ(video_packets_sent, 1);
++  time_controller.AdvanceTime(TimeDelta::Millis(2));
++  EXPECT_EQ(video_packets_sent, 2);
++}
++
++TEST(TaskQueuePacedSenderTest, LowLatencyCapsConfiguredSeventeenMsBurst) {
++  GlobalSimulatedTimeController time_controller(Timestamp::Millis(1234));
++  MockPacketRouter packet_router;
++  const FieldTrials trials = CreateTestFieldTrials(
++      "WebRTC-Babagan-WindowsPacer/Enabled,burst_ms:17/");
++  const PacerConfig config = PacerConfig::Create(
++      time_controller.GetClock()->CurrentTime(), DataRate::BitsPerSec(8'000'000),
++      DataRate::Zero());
++  TaskQueuePacedSender pacer(
++      time_controller.GetClock(), &packet_router, trials, TimeDelta::Millis(5),
++      TaskQueuePacedSender::kNoPacketHoldback, time_controller.GetMainThread(),
++      config);
++  pacer.EnsureStarted();
++  pacer.SetConfig(config);
++
++  int video_packets_sent = 0;
++  EXPECT_CALL(packet_router, SendPacket)
++      .WillRepeatedly([&](std::unique_ptr<RtpPacketToSend> packet,
++                          const PacedPacketInfo&) {
++        if (packet->packet_type() == RtpPacketMediaType::kVideo) {
++          ++video_packets_sent;
++        }
++      });
++  pacer.EnqueuePackets(GeneratePackets(RtpPacketMediaType::kVideo, 20));
++
++  // Fourteen 1234-byte packets fill the 17 ms pacing window at 8 Mbps.
++  EXPECT_EQ(video_packets_sent, 14);
++  time_controller.AdvanceTime(TimeDelta::Millis(50));
++  EXPECT_EQ(video_packets_sent, 20);
++}
++
+ TEST(TaskQueuePacedSenderTest, ReschedulesProcessOnRateChange) {
+   GlobalSimulatedTimeController time_controller(Timestamp::Millis(1234));
+   MockPacketRouter packet_router;

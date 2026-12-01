@@ -3,6 +3,7 @@ import type { P2pTurnProvider } from '@meeting/contracts';
 import { iceCredentialsExpireSoon } from './ice-credentials.js';
 
 const ICE_RESTART_ATTRIBUTE = 'a=x-babagan-ice-restart:';
+const ICE_DIRECT_ONLY_ATTRIBUTE = 'a=x-babagan-ice-direct-only:1';
 const IPV6_FIRST_ATTRIBUTE = 'a=x-babagan-ipv6-first:1';
 const IPV6_FIRST_GRACE_MS = 750;
 const IPV6_FIRST_MAX_PENDING = 120;
@@ -114,6 +115,30 @@ export function markIceRestartSdp(sdp: string, value: '1' | 'probe'): string {
 
 export function hasIceRestartSdp(sdp: string, value: '1' | 'probe'): boolean {
   return sdp.split(/\r?\n/).includes(ICE_RESTART_ATTRIBUTE + value);
+}
+
+export function markIceDirectOnlySdp(sdp: string): string {
+  return sdp.replace(/(\r?\n)(?=m=)/, `$1${ICE_DIRECT_ONLY_ATTRIBUTE}$1`);
+}
+
+export function hasIceDirectOnlySdp(sdp: string): boolean {
+  return sdp.split(/\r?\nm=/, 1)[0].split(/\r?\n/).includes(ICE_DIRECT_ONLY_ATTRIBUTE);
+}
+
+export function isRelayIceCandidate(candidate?: string): boolean {
+  return candidate !== undefined && /(?:^|\s)typ\s+relay(?:\s|$)/i.test(candidate);
+}
+
+export function withoutRelayIceCandidates(sdp: string): string {
+  return sdp.replace(/^a=(candidate:[^\r\n]*)(?:\r?\n|$)/gm,
+    (line, candidate: string) => isRelayIceCandidate(candidate) ? '' : line);
+}
+
+export function directIceServers(servers: RTCIceServer[]): RTCIceServer[] {
+  return servers.flatMap(server => {
+    const urls = (Array.isArray(server.urls) ? server.urls : [server.urls]).filter(url => /^stuns?:/i.test(url));
+    return urls.length ? [{ ...server, urls }] : [];
+  });
 }
 
 export function iceRestartGeneration(generation: string): string {

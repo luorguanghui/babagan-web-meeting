@@ -26,6 +26,14 @@ namespace Babagan {
         Arguments = Package.Quote(Path.Combine(directory, "apps/native-capture/dist/desktop-host.js")) + " --origin " + Package.Quote(Package.Origin) + " --ffmpeg " + Package.Quote(runtime.ffmpeg) };
       info.EnvironmentVariables.Remove("NODE_OPTIONS"); info.EnvironmentVariables.Remove("NODE_PATH");
       info.EnvironmentVariables.Remove("BABAGAN_GSTREAMER_PYTHON"); info.EnvironmentVariables.Remove("BABAGAN_GSTREAMER_SCRIPT");
+      info.EnvironmentVariables.Remove("BABAGAN_LIBWEBRTC_RTP");
+      info.EnvironmentVariables.Remove("BABAGAN_DXGI_CURSOR_SEPARATION_VERIFIED");
+      info.EnvironmentVariables.Remove("BABAGAN_GPU_HANDOFF_DIAGNOSTICS");
+      info.EnvironmentVariables.Remove("BABAGAN_RTP_EVENT_LOG_DIR");
+      info.EnvironmentVariables.Remove("BABAGAN_RTP_PACER_BURST_MS");
+      info.EnvironmentVariables.Remove("BABAGAN_RTP_TEST_PLAYOUT_MAX_MS");
+      var libwebrtc = Package.Child(directory, "runtime/libwebrtc/babagan_rtp.exe");
+      if (File.Exists(libwebrtc)) info.EnvironmentVariables["BABAGAN_LIBWEBRTC_RTP"] = libwebrtc;
       var gstreamer = Package.Child(directory, "runtime/gstreamer/python.exe");
       if (File.Exists(gstreamer)) {
         foreach (var key in new[] { "GI_TYPELIB_PATH", "PYGI_DLL_DIRS", "GST_PYTHONPATH_1_0", "GST_PLUGIN_PATH", "GST_PLUGIN_PATH_1_0",

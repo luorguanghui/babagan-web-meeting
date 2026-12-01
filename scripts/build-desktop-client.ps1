@@ -1,5 +1,11 @@
 #Requires -Version 7.0
-param([string] $Destination = 'output/desktop-client', [long] $Sequence = 1, [switch] $SkipTests, [string] $GStreamerRuntime)
+param(
+  [string] $Destination = 'output/desktop-client',
+  [long] $Sequence = 1,
+  [switch] $SkipTests,
+  [string] $GStreamerRuntime,
+  [string] $LibwebrtcRuntime
+)
 $ErrorActionPreference = 'Stop'
 $projectRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $buildRoot = [IO.Path]::GetFullPath((Join-Path $projectRoot $Destination))
@@ -132,6 +138,20 @@ $versionMatch = [regex]::Match((Get-Content -LiteralPath (Join-Path $source 'Pac
 $version = $versionMatch.Groups[1].Value
 if (-not $version) { throw 'Missing desktop version.' }
 @{ version = $version; sequence = $Sequence } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $payload 'release.json') -Encoding utf8
+if ($LibwebrtcRuntime) {
+  $bundle = (Resolve-Path -LiteralPath $LibwebrtcRuntime).Path
+  $files = @('babagan_rtp.exe', 'LICENSE.md', 'PATENTS') | ForEach-Object { Join-Path $bundle $_ }
+  foreach ($file in $files) {
+    if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "Incomplete native libwebrtc runtime: $file" }
+  }
+  $probe = & $files[0] --probe | ConvertFrom-Json
+  if ($LASTEXITCODE -ne 0 -or -not $probe.codecs) { throw 'The bundled libwebrtc runtime failed its RTP probe.' }
+  $nativeRtp = Join-Path $payload 'runtime/libwebrtc'
+  New-Item -ItemType Directory -Path $nativeRtp -Force | Out-Null
+  Copy-Item -LiteralPath $files -Destination $nativeRtp
+  Add-Content -LiteralPath (Join-Path $payload 'THIRD-PARTY-NOTICES.txt') -Value 'The native WebRTC runtime uses WebRTC and its dependencies. License and patent notices are in runtime/libwebrtc.'
+}
+
 $icon = Join-Path $source 'assets/babagan.ico'
 if (-not (Test-Path -LiteralPath $icon)) { $icon = Join-Path $native 'assets/babagan.ico' }
 $options = @('/nologo', '/target:winexe', '/platform:x64', '/optimize+', '/utf8output', "/win32icon:$icon", "/win32manifest:$(Join-Path $native 'app.manifest')", '/reference:System.Core.dll', '/reference:System.ServiceProcess.dll', '/reference:System.Windows.Forms.dll', '/reference:System.Drawing.dll', '/reference:System.IO.Compression.dll', '/reference:System.IO.Compression.FileSystem.dll', '/reference:System.Web.Extensions.dll', '/reference:System.Net.Http.dll', '/reference:Microsoft.CSharp.dll')

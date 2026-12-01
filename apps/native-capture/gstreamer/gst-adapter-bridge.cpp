@@ -47,6 +47,7 @@ struct TransferState {
   std::unique_ptr<Babagan::AdapterBridge> dma;
   std::deque<PendingFrame> pending;
   std::atomic<Route> route{Route::Pending};
+  bool allowStaging = true;
   gsize landingSize = 0;
   guint landingStride = 0;
 
@@ -79,7 +80,7 @@ private:
   GstD3D11Device* device_;
 };
 
-enum { PropZero, PropSource, PropDestination, PropRoute };
+enum { PropZero, PropSource, PropDestination, PropRoute, PropAllowStaging };
 
 typedef struct _GstBabaganAdapterBridge {
   GstBaseTransform base;
@@ -102,6 +103,10 @@ TransferState& State(GstBaseTransform* transform) {
 
 void SetProperty(GObject* object, guint property, const GValue* value, GParamSpec* spec) {
   auto& state = State(GST_BASE_TRANSFORM(object));
+  if (property == PropAllowStaging) {
+    state.allowStaging = g_value_get_boolean(value);
+    return;
+  }
   auto* device = static_cast<GstD3D11Device*>(g_value_get_object(value));
   if (property == PropSource) gst_object_replace(reinterpret_cast<GstObject**>(&state.source), GST_OBJECT(device));
   else if (property == PropDestination) gst_object_replace(reinterpret_cast<GstObject**>(&state.destination), GST_OBJECT(device));
@@ -112,6 +117,7 @@ void GetProperty(GObject* object, guint property, GValue* value, GParamSpec* spe
   const auto& state = State(GST_BASE_TRANSFORM(object));
   if (property == PropSource) g_value_set_object(value, state.source);
   else if (property == PropDestination) g_value_set_object(value, state.destination);
+  else if (property == PropAllowStaging) g_value_set_boolean(value, state.allowStaging);
   else if (property == PropRoute) {
     const Route route = state.route.load();
     g_value_set_static_string(value, route == Route::Dma ? "dma-buffer" : route == Route::Staging ? "staging" : "pending");
@@ -218,7 +224,7 @@ void OpenDma(GstBaseTransform* transform, TransferState& state, GstD3D11Memory* 
     }
   }
   state.route.store(state.dma ? Route::Dma : Route::Staging);
-  if (!state.dma) GST_INFO_OBJECT(transform, "Cross-adapter DMA unavailable at %s; using NV12 staging", failure);
+  if (!state.dma) GST_INFO_OBJECT(transform, "Cross-adapter DMA unavailable at %s", failure);
 }
 
 Babagan::AdapterBridge::Result Transfer(TransferState& state, GstD3D11Memory* texture, Babagan::AdapterBridge::Frame& landing) {
@@ -283,9 +289,13 @@ GstFlowReturn Prepare(GstBaseTransform* transform, GstBuffer* input, GstBuffer**
     }
     // Keep already-submitted resources alive until shutdown. The next output
     // stays on the same NVENC device and keeps its negotiated caps.
-    GST_WARNING_OBJECT(transform, "Cross-adapter DMA stopped; continuing with NV12 staging");
+    GST_WARNING_OBJECT(transform, "Cross-adapter DMA stopped");
     state.pending.clear();
     state.route.store(Route::Staging);
+  }
+  if (!state.allowStaging) {
+    GST_ERROR_OBJECT(transform, "GPU-only cross-adapter transfer is unavailable");
+    return GST_FLOW_ERROR;
   }
   const GstFlowReturn flow = CopyStaged(state, input, output);
   if (flow != GST_FLOW_OK) return flow;
@@ -319,6 +329,8 @@ void gst_babagan_adapter_bridge_class_init(GstBabaganAdapterBridgeClass* klass) 
       "D3D11 monitor adapter", GST_TYPE_D3D11_DEVICE, flags));
   g_object_class_install_property(object, PropDestination, g_param_spec_object("destination-device", "Encoder device",
       "D3D11 encoder adapter", GST_TYPE_D3D11_DEVICE, flags));
+  g_object_class_install_property(object, PropAllowStaging, g_param_spec_boolean("allow-staging", "Allow CPU staging",
+      "Allow sampled raw textures to fall back through CPU memory if DMA is unavailable", TRUE, flags));
   g_object_class_install_property(object, PropRoute, g_param_spec_string("route", "Transfer route",
       "Active NV12 inter-adapter transfer", "pending", static_cast<GParamFlags>(G_PARAM_READABLE | G_PARAM_STATIC_STRINGS)));
   g_signal_new_class_handler("texture-device", G_TYPE_FROM_CLASS(klass),
