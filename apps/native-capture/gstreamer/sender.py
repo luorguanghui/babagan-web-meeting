@@ -1357,7 +1357,8 @@ class Sender:
             if type(epoch) is not int or not 0 < epoch <= 0xffffffff or type(show_cursor) is not bool:
                 raise ValueError('Invalid cursor mode')
             if self.cursor_negotiated and self.gpu_video is not None and self.can_send_control():
-                if not show_cursor and (self.cursor_shape_probe is None or self.cursor_shape_probe() is None):
+                if not show_cursor and (not self.gpu_video.cursor_separation_available
+                                        or self.cursor_shape_probe is None or self.cursor_shape_probe() is None):
                     self.cursor_unavailable(epoch)
                     return
                 self.cursor_epoch += 1
@@ -1366,7 +1367,7 @@ class Sender:
                     if show_cursor:
                         self.cursor_local_published = False
                         self.cursor_shape = None
-                    self.cursor_transition = (self.cursor_epoch, epoch, time.monotonic() + 2)
+                    self.cursor_transition = (self.cursor_epoch, epoch, show_cursor, time.monotonic() + 2)
                     if not self.cursor_timer_pending:
                         self.cursor_timer_pending = True
                         self.glib.timeout_add(10, self.publish_cursor_mode)
@@ -1378,8 +1379,8 @@ class Sender:
     def publish_cursor_mode(self):
         transition = self.cursor_transition
         if transition is not None:
-            native_epoch, epoch, deadline = transition
-            if (self.can_send_control() and self.gpu_video.cursor_separation_available
+            native_epoch, epoch, show_cursor, deadline = transition
+            if (self.can_send_control() and (show_cursor or self.gpu_video.cursor_separation_available)
                     and time.monotonic() < deadline):
                 applied = self.gpu_video.take_cursor_mode_applied()
                 if applied is None:
@@ -1517,7 +1518,7 @@ class Sender:
             self.gpu_video = gpu_video.create(gst, self.pipeline, codec=codec, width=width, height=height, fps=fps,
                                               bitrate_bps=self.video_bitrate, monitor_handle=int(handle),
                                               secure_capture=gpu.get('secureCapture'))
-            if self.gpu_video.cursor_separation_available:
+            if self.gpu_video.cursor_separation_supported:
                 self.cursor_shape_probe = windows_cursor_shape_probe()
             video_elements = self.gpu_video.elements
             self.glib.timeout_add_seconds(1, self.publish_gpu_stats)
@@ -2092,7 +2093,7 @@ class Sender:
     def local_description_set(self, promise, sdp):
         if not self.description_succeeded(promise, 'local-description'):
             return self.fail('GStreamer could not set its RTP offer')
-        if (self.channel is not None and self.gpu_video is not None and self.gpu_video.cursor_separation_available
+        if (self.channel is not None and self.gpu_video is not None and self.gpu_video.cursor_separation_supported
                 and self.cursor_shape_probe is not None):
             sdp = re.sub(r'(\r?\n)(?=m=)', lambda match: match[1] + CURSOR_SDP_ATTRIBUTE + match[1], sdp, count=1)
             self.cursor_offered = CURSOR_SDP_ATTRIBUTE in sdp.splitlines()

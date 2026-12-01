@@ -219,7 +219,7 @@ export class CaptureGstreamerRtpSessions {
       if (!this.clients.has(client)) return;
       if (event.type === 'offer') {
         clearTimeout(client.timer);
-        client.supportsCursorSeparation = !!gpu && !secureCapture && settings.remoteControl
+        client.supportsCursorSeparation = !!gpu && settings.remoteControl
           && typeof event.sdp === 'string' && event.sdp.split(/\r?\n/).includes(cursorSeparationAttribute);
       }
       if (event.type === 'error') {

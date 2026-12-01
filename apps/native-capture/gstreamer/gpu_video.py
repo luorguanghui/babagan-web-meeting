@@ -216,7 +216,7 @@ def create(gst, pipeline, *, codec, width, height, fps, bitrate_bps, monitor_han
     source.set_property('show-cursor', True)
     return _build(gst, pipeline, source, codec, width, height, fps, bitrate_bps, adapter_luid,
                   verify_dxgi=True, monitor_luid=monitor_luid, secure_capture=secure,
-                  cursor_separation_verified=secure is None and _supports_cursor_control(source))
+                  cursor_separation_verified=_supports_cursor_control(source))
 
 
 def _build(gst, pipeline, source, codec, width, height, fps, bitrate_bps, adapter_luid, *,
@@ -458,7 +458,7 @@ class GpuVideo:
         self._rtp_capture = {}
         self._rtp_window = deque(maxlen=240)
         self._rtp_total_ns = 0
-        self._cursor_separation_verified = cursor_separation_verified is True and verify_dxgi and secure_bridge is None
+        self._cursor_separation_verified = cursor_separation_verified is True and verify_dxgi
         self._cursor_request = None
         self._cursor_mode = None
         self._cursor_frames = {}
@@ -466,7 +466,7 @@ class GpuVideo:
         self._cursor_mode_applied = None
         self._secure_bridge = secure_bridge
         self._desktop_lock = threading.Lock()
-        self._secure_desktop = False
+        self._secure_desktop = False if secure_bridge is None else None
         self._secure_selected = False
         self._last_desktop_pts = -1
         self._secure_pipe = None
@@ -510,11 +510,21 @@ class GpuVideo:
             return self.gst.PadProbeReturn.OK
         pts = self._running_pts(pad, buffer)
         with self._desktop_lock:
-            if self._stopped or self._failed or self._secure_desktop != use_secure:
+            if self._stopped or self._failed or (self._secure_desktop is True) != use_secure:
                 return self.gst.PadProbeReturn.DROP
+            if pts != self.gst.CLOCK_TIME_NONE and pts <= self._last_desktop_pts:
+                return self.gst.PadProbeReturn.DROP
+            if use_secure and self._cursor_separation_verified:
+                with self._lock:
+                    request = self._cursor_request
+                    if request is not None:
+                        # The secure branch embeds its cursor. Wait for the viewer's reset
+                        # before allowing any of its frames into this peer's RTP stream.
+                        if not request[1]:
+                            return self.gst.PadProbeReturn.DROP
+                        if request != self._cursor_reported and pts != self.gst.CLOCK_TIME_NONE:
+                            self._remember(self._cursor_frames, pts, request)
             if pts != self.gst.CLOCK_TIME_NONE:
-                if pts <= self._last_desktop_pts:
-                    return self.gst.PadProbeReturn.DROP
                 self._last_desktop_pts = pts
             if self._secure_selected != use_secure:
                 # Switch on this frame's streaming thread. Deferring to the signaling
@@ -588,7 +598,7 @@ class GpuVideo:
             pass
         finally:
             with self._desktop_lock:
-                self._secure_desktop = False
+                self._secure_desktop = None
             with self._lock:
                 self._secure_pipe = None
             if pipe is not None:
@@ -603,17 +613,25 @@ class GpuVideo:
             raise ValueError('GPU video already observes an RTP pad')
 
     @property
-    def cursor_separation_available(self):
+    def cursor_separation_supported(self):
         return (self._cursor_separation_verified and not self._stopped and not self._failed
                 and self.source.get_property('capture-api').value_nick == 'dxgi')
+
+    def _cursor_separation_on_dxgi(self):
+        return self.cursor_separation_supported and self._secure_desktop is False and not self._secure_selected
+
+    @property
+    def cursor_separation_available(self):
+        with self._desktop_lock:
+            return self._cursor_separation_on_dxgi()
 
     def request_cursor_mode(self, show_cursor, epoch):
         """Queue the verified capture's cursor setting for its own streaming thread."""
         if type(show_cursor) is not bool or type(epoch) is not int or not 0 < epoch <= 0xffffffff:
             return False
-        with self._lock:
+        with self._desktop_lock, self._lock:
             if (not self._cursor_separation_verified or self._stopped or self._failed
-                    or (not show_cursor and not self.cursor_separation_available)
+                    or (not show_cursor and not self._cursor_separation_on_dxgi())
                     or (self._cursor_request and epoch <= self._cursor_request[0])):
                 return False
             self._cursor_request = (epoch, show_cursor)
@@ -622,9 +640,11 @@ class GpuVideo:
 
     def take_cursor_mode_applied(self):
         """Consume the mode boundary only after its first matching RTP packet appears."""
-        with self._lock:
+        with self._desktop_lock, self._lock:
             result, self._cursor_mode_applied = self._cursor_mode_applied, None
-            return result if self.cursor_separation_available else None
+            if result is None or not self.cursor_separation_supported:
+                return None
+            return result if result['showCursor'] or self._cursor_separation_on_dxgi() else None
 
     def _capture_cursor_mode(self, pts):
         with self._lock:

@@ -85,7 +85,7 @@ it('leaves GPU congestion updates in the sender process and forwards explicit ca
   }
 });
 
-it('forwards a cursor change only after the eligible GPU sidecar advertises it', async () => {
+it('forwards a cursor change only after the secure-capable GPU sidecar advertises it', async () => {
   const control = vi.fn();
   let emitEvent!: (event: Record<string, unknown>) => void;
   const runtime: NativeRtpRuntime = {
@@ -98,7 +98,7 @@ it('forwards a cursor change only after the eligible GPU sidecar advertises it',
   };
   const sessions = new CaptureGstreamerRtpSessions(runtime,
     { type: 'format', format: 'D3D11', width: 1920, height: 1080, frameRate: 60 },
-    ['av1'], { monitorHandle: '65537' });
+    ['av1'], { monitorHandle: '65537', getSecureCapture: () => ({ pipe: `BabaganCapture.${'a'.repeat(32)}`, token: '0'.repeat(64) }) });
   const socket = Object.assign(new EventEmitter(), {
     readyState: WebSocket.OPEN, bufferedAmount: 0, send: vi.fn(), close: vi.fn(), terminate: vi.fn()
   }) as unknown as WebSocket;

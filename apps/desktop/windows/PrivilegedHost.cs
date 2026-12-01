@@ -31,7 +31,9 @@ namespace Babagan {
   }
 
   internal sealed class PrivilegedHost : IRemoteInputBackend, IDisposable {
+    static readonly Version MinimumResponsiveServiceVersion = new Version(0, 1, 33);
     readonly object ioLock = new object();
+    readonly string servicePipeName;
     volatile NamedPipeClientStream controlPipe;
     volatile string capturePipeName;
     volatile string captureToken;
@@ -43,6 +45,10 @@ namespace Babagan {
     bool lastDesktopAvailable;
 
     internal event Action StateChanged;
+
+    internal PrivilegedHost(string servicePipeName = PrivilegedProtocol.ServicePipeName) {
+      this.servicePipeName = servicePipeName;
+    }
 
     bool Disposed { get { return Volatile.Read(ref disposed) != 0; } }
 
@@ -71,23 +77,16 @@ namespace Babagan {
       string agentCaptureToken = null;
 
       try {
-        using (var service = new NamedPipeClientStream(".", PrivilegedProtocol.ServicePipeName, PipeDirection.InOut)) {
-          service.Connect(timeoutMs);
-          PrivilegedProtocol.WriteLine(service, Package.Json().Serialize(new {
-            v = PrivilegedProtocol.ServiceProtocolVersion,
-            cmd = "start_agent",
-            version = Package.Version
-          }));
-          var replyLine = PrivilegedProtocol.ReadBoundedLine(service, 8192);
-          if (String.IsNullOrEmpty(replyLine)) return false;
-          var reply = Package.Json().Deserialize<Dictionary<string, object>>(replyLine);
-          if (reply == null || !reply.ContainsKey("ok") || !(reply["ok"] is bool) || !(bool)reply["ok"]) return false;
+        // Protocol 1 predates the responsive input worker. Check the running
+        // service before spawning an agent and again after the service reply.
+        if (!IsResponsiveServiceReply(SendServiceCommand("ping", timeoutMs))) return false;
+        var reply = SendServiceCommand("start_agent", timeoutMs);
+        if (!IsResponsiveServiceReply(reply)) return false;
 
-          agentControlPipe = reply.ContainsKey("controlPipe") ? reply["controlPipe"] as string : null;
-          agentCapturePipe = reply.ContainsKey("capturePipe") ? reply["capturePipe"] as string : null;
-          agentControlToken = reply.ContainsKey("controlToken") ? reply["controlToken"] as string : null;
-          agentCaptureToken = reply.ContainsKey("captureToken") ? reply["captureToken"] as string : null;
-        }
+        agentControlPipe = reply.ContainsKey("controlPipe") ? reply["controlPipe"] as string : null;
+        agentCapturePipe = reply.ContainsKey("capturePipe") ? reply["capturePipe"] as string : null;
+        agentControlToken = reply.ContainsKey("controlToken") ? reply["controlToken"] as string : null;
+        agentCaptureToken = reply.ContainsKey("captureToken") ? reply["captureToken"] as string : null;
       } catch {
         return false;
       }
@@ -132,6 +131,26 @@ namespace Babagan {
         if (pipe != null) pipe.Dispose();
         return false;
       }
+    }
+
+    Dictionary<string, object> SendServiceCommand(string command, int timeoutMs) {
+      using (var service = new NamedPipeClientStream(".", servicePipeName, PipeDirection.InOut)) {
+        service.Connect(timeoutMs);
+        PrivilegedProtocol.WriteLine(service, Package.Json().Serialize(new {
+          v = PrivilegedProtocol.ServiceProtocolVersion, cmd = command, version = Package.Version
+        }));
+        var line = PrivilegedProtocol.ReadBoundedLine(service, 8192);
+        return String.IsNullOrEmpty(line) ? null : Package.Json().Deserialize<Dictionary<string, object>>(line);
+      }
+    }
+
+    static bool IsResponsiveServiceReply(Dictionary<string, object> reply) {
+      object ok, protocol, version;
+      Version reported;
+      return reply != null && reply.TryGetValue("ok", out ok) && ok is bool && (bool)ok
+        && reply.TryGetValue("serviceProtocol", out protocol) && protocol is int && (int)protocol == PrivilegedProtocol.ServiceProtocolVersion
+        && reply.TryGetValue("version", out version) && Version.TryParse(version as string, out reported)
+        && reported.CompareTo(MinimumResponsiveServiceVersion) >= 0;
     }
 
     public bool IsDesktopEligible() {

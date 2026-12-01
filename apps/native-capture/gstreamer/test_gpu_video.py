@@ -15,7 +15,7 @@ spec.loader.exec_module(gpu_video)
 
 class GpuVideoSettingsTest(unittest.TestCase):
     def cursor_source(self, *, verified=True, dxgi=True, secure_bridge=None):
-        gst = SimpleNamespace(CLOCK_TIME_NONE=-1, PadProbeReturn=SimpleNamespace(OK='ok'),
+        gst = SimpleNamespace(CLOCK_TIME_NONE=-1, PadProbeReturn=SimpleNamespace(OK='ok', DROP='drop'),
                               PadProbeType=SimpleNamespace(BUFFER=1, BUFFER_LIST=2, EVENT_UPSTREAM=4))
         source, device = Mock(), Mock()
         source.get_property.return_value.value_nick = 'dxgi'
@@ -24,13 +24,57 @@ class GpuVideoSettingsTest(unittest.TestCase):
         gpu._running_pts = lambda _pad, frame: frame.pts
         return gpu
 
-    def test_cursor_switch_is_off_by_default_and_excludes_secure_and_non_dxgi_sources(self):
-        for gpu in (self.cursor_source(verified=False), self.cursor_source(dxgi=False),
-                    self.cursor_source(secure_bridge={'secure_bgra': Mock(), 'dxgi_pad': Mock(), 'secure_pad': Mock()})):
+    def test_cursor_switch_is_off_by_default_and_excludes_non_dxgi_sources(self):
+        for gpu in (self.cursor_source(verified=False), self.cursor_source(dxgi=False)):
             self.assertFalse(gpu.cursor_separation_available)
             self.assertFalse(gpu.request_cursor_mode(False, 1))
             self.assertIsNone(gpu.take_cursor_mode_applied())
             gpu.source.set_property.assert_not_called()
+
+    def test_cursor_switch_uses_an_ordinary_dxgi_branch_of_a_secure_capable_capture(self):
+        bridge = {key: Mock() for key in ('secure_bgra', 'dxgi_pad', 'secure_pad', 'selector')}
+        gpu = self.cursor_source(secure_bridge=bridge)
+        self.assertTrue(gpu.cursor_separation_supported)
+        self.assertFalse(gpu.cursor_separation_available)
+        self.assertFalse(gpu.request_cursor_mode(False, 1))
+        # The privileged bridge positively reported Default.
+        gpu._secure_desktop = False
+        self.assertTrue(gpu.cursor_separation_available)
+        self.assertTrue(gpu.request_cursor_mode(False, 1))
+
+        # Entering secure desktop must hold the first embedded cursor frame
+        # while the old view can still have a local cursor.
+        gpu._secure_desktop = True
+        gpu.request_keyframe = Mock()
+        info = SimpleNamespace(get_buffer=lambda: SimpleNamespace(pts=120))
+        self.assertFalse(gpu.cursor_separation_available)
+        self.assertEqual(gpu._select_desktop_input(bridge['secure_pad'], info, True), 'drop')
+        bridge['selector'].set_property.assert_not_called()
+
+        # Accepting the viewer's reset allows the secure frame and marks its RTP boundary.
+        self.assertTrue(gpu.request_cursor_mode(True, 2))
+        self.assertEqual(gpu._select_desktop_input(bridge['secure_pad'], info, True), 'ok')
+        bridge['selector'].set_property.assert_called_once_with('active-pad', bridge['secure_pad'])
+        header = b'\x80\x61\x00\x01' + (3200).to_bytes(4, 'big')
+        packet = SimpleNamespace(pts=120, extract_dup=lambda offset, size: header[offset:offset + size])
+        gpu._rtp_submit(None, SimpleNamespace(type=1, get_buffer=lambda: packet))
+        self.assertEqual(gpu.take_cursor_mode_applied(), {'epoch': 2, 'showCursor': True, 'rtpTimestamp': 3200})
+
+        # A signal that Default returned is insufficient before the DXGI selector really switches.
+        gpu._secure_desktop = False
+        self.assertFalse(gpu.request_cursor_mode(False, 3))
+        resumed = SimpleNamespace(get_buffer=lambda: SimpleNamespace(pts=140))
+        self.assertEqual(gpu._select_desktop_input(bridge['dxgi_pad'], resumed, False), 'ok')
+        self.assertTrue(gpu.request_cursor_mode(False, 3))
+
+    def test_secure_capture_switches_without_waiting_if_no_local_cursor_was_requested(self):
+        bridge = {key: Mock() for key in ('secure_bgra', 'dxgi_pad', 'secure_pad', 'selector')}
+        gpu = self.cursor_source(secure_bridge=bridge)
+        gpu._secure_desktop = True
+        gpu.request_keyframe = Mock()
+        info = SimpleNamespace(get_buffer=lambda: SimpleNamespace(pts=120))
+        self.assertEqual(gpu._select_desktop_input(bridge['secure_pad'], info, True), 'ok')
+        bridge['selector'].set_property.assert_called_once_with('active-pad', bridge['secure_pad'])
 
     def test_cursor_switch_reports_first_matching_rtp_frame_and_skips_superseded_epochs(self):
         gpu = self.cursor_source()

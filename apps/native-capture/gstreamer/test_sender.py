@@ -14,14 +14,14 @@ class SenderProtocolTest(unittest.TestCase):
         active.channel = Mock()
         active.pipeline = Mock()
         active.can_send_control = Mock(return_value=True)
-        active.gpu_video = Mock(cursor_separation_available=False)
+        active.gpu_video = Mock(cursor_separation_supported=False, cursor_separation_available=False)
         active.cursor_shape_probe = Mock(return_value='arrow')
         sdp = 'v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\n'
         active.local_description_set(Mock(), sdp)
         active.events.emit.assert_called_once_with('offer', sdp=sdp)
 
         active.events.emit.reset_mock()
-        active.gpu_video.cursor_separation_available = True
+        active.gpu_video.cursor_separation_supported = True
         active.local_description_set(Mock(), sdp)
         marked = active.events.emit.call_args.kwargs['sdp']
         self.assertIn('a=x-babagan-remote-cursor:1', marked.splitlines())
@@ -30,6 +30,7 @@ class SenderProtocolTest(unittest.TestCase):
         active.command(command)
         active.gpu_video.request_cursor_mode.assert_not_called()
         active.cursor_negotiated = True
+        active.gpu_video.cursor_separation_available = True
         active.gpu_video.request_cursor_mode.return_value = True
         active.command(command)
         active.gpu_video.request_cursor_mode.assert_called_once_with(False, 1)
@@ -76,6 +77,23 @@ class SenderProtocolTest(unittest.TestCase):
         self.assertFalse(active.failed)
         active.gpu_video.request_cursor_mode.assert_called_once_with(True, 2)
         active.loop.quit.assert_not_called()
+
+    def test_cursor_reset_boundary_can_be_published_on_the_secure_branch(self):
+        active = sender.Sender((Mock(), Mock(), Mock(), Mock(), Mock()), Mock())
+        active.pipeline = Mock()
+        active.loop = Mock()
+        active.gpu_video = Mock(cursor_separation_available=False)
+        active.cursor_negotiated = True
+        active.can_send_control = Mock(return_value=True)
+        active.cursor_hidden = True
+        active.cursor_local_published = True
+        active.cursor_epoch = 1
+
+        active.command({'type': 'cursor-mode', 'epoch': 2, 'showCursor': True})
+        active.gpu_video.take_cursor_mode_applied.return_value = {'epoch': 2, 'showCursor': True, 'rtpTimestamp': 3200}
+        self.assertFalse(active.publish_cursor_mode())
+        self.assertFalse(active.failed)
+        active.events.emit.assert_called_once_with('cursor-mode-applied', epoch=2, showCursor=True, rtpTimestamp=3200)
 
     def test_direct_loss_retires_existing_viewer_only_after_local_cursor_publication(self):
         for published in (False, True):

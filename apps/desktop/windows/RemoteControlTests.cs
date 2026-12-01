@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Collections.Concurrent;
 using System.IO;
+using System.IO.Pipes;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -137,7 +138,98 @@ namespace Babagan {
 
       TestRemoteDispatch();
       TestTimedOutAgentInput();
+      TestServiceVersionHandshake();
+      TestServiceChangeBetweenPingAndStart();
       Console.WriteLine("Remote control tests passed (" + assertions + " assertions).");
+    }
+
+    static Dictionary<string, object> ReadPipeCommand(Stream pipe) {
+      return Package.Json().Deserialize<Dictionary<string, object>>(PrivilegedProtocol.ReadBoundedLine(pipe, 4096));
+    }
+
+    static void TestServiceVersionHandshake() {
+      string oldPipe = "Babagan.Test." + Guid.NewGuid().ToString("N");
+      using (var service = new NamedPipeServerStream(oldPipe, PipeDirection.InOut))
+      using (var host = new PrivilegedHost(oldPipe)) {
+        var request = Task.Run(() => {
+          service.WaitForConnection();
+          var message = ReadPipeCommand(service);
+          PrivilegedProtocol.WriteLine(service, Package.Json().Serialize(new { ok = true, serviceProtocol = 1, version = "0.1.26" }));
+          return message["cmd"] as string;
+        });
+        Check(!host.TryConnect(1000) && !host.Connected, "An old protocol-1 service must not supply privileged input");
+        Check(request.Wait(1000) && request.Result == "ping", "Query the running old service version before asking it to start its agent");
+      }
+
+      string currentPipe = "Babagan.Test." + Guid.NewGuid().ToString("N");
+      string agentPipe = "BabaganAgent." + Guid.NewGuid().ToString("N");
+      string capturePipe = "BabaganCapture." + Guid.NewGuid().ToString("N");
+      string token = new string('a', 64);
+      using (var service = new NamedPipeServerStream(currentPipe, PipeDirection.InOut))
+      using (var agent = new NamedPipeServerStream(agentPipe, PipeDirection.InOut))
+      using (var host = new PrivilegedHost(currentPipe)) {
+        var requests = Task.Run(() => {
+          service.WaitForConnection();
+          var ping = ReadPipeCommand(service);
+          PrivilegedProtocol.WriteLine(service, Package.Json().Serialize(new { ok = true, serviceProtocol = 1, version = "0.1.33" }));
+          service.WaitForPipeDrain();
+          service.Disconnect();
+          service.WaitForConnection();
+          var start = ReadPipeCommand(service);
+          PrivilegedProtocol.WriteLine(service, Package.Json().Serialize(new {
+            ok = true, serviceProtocol = 1, version = "0.1.33", controlPipe = agentPipe,
+            capturePipe = capturePipe, controlToken = token, captureToken = token
+          }));
+          return new[] { ping["cmd"] as string, start["cmd"] as string };
+        });
+        var auth = Task.Run(() => {
+          agent.WaitForConnection();
+          var message = ReadPipeCommand(agent);
+          PrivilegedProtocol.WriteLine(agent, Package.Json().Serialize(new { ok = true }));
+          return message["cmd"] as string;
+        });
+        Check(host.TryConnect(1500) && host.Connected && host.CapturePipeName == capturePipe,
+          "The earlier responsive service version can still supply its authorized agent");
+        Check(requests.Wait(1000) && requests.Result[0] == "ping" && requests.Result[1] == "start_agent",
+          "Only start an agent after a compatible running service responds");
+        Check(auth.Wait(1000) && auth.Result == "auth", "The compatible service still uses the existing agent authentication");
+      }
+    }
+
+    static void TestServiceChangeBetweenPingAndStart() {
+      string servicePipe = "Babagan.Test." + Guid.NewGuid().ToString("N");
+      string agentPipe = "BabaganAgent." + Guid.NewGuid().ToString("N");
+      string capturePipe = "BabaganCapture." + Guid.NewGuid().ToString("N");
+      string token = new string('b', 64);
+      using (var service = new NamedPipeServerStream(servicePipe, PipeDirection.InOut))
+      using (var agent = new NamedPipeServerStream(agentPipe, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous))
+      using (var cancelAgent = new CancellationTokenSource())
+      using (var host = new PrivilegedHost(servicePipe)) {
+        var requests = Task.Run(() => {
+          service.WaitForConnection();
+          ReadPipeCommand(service);
+          PrivilegedProtocol.WriteLine(service, Package.Json().Serialize(new { ok = true, serviceProtocol = 1, version = "0.1.34" }));
+          service.WaitForPipeDrain();
+          service.Disconnect();
+          service.WaitForConnection();
+          ReadPipeCommand(service);
+          PrivilegedProtocol.WriteLine(service, Package.Json().Serialize(new {
+            ok = true, serviceProtocol = 1, version = "0.1.26", controlPipe = agentPipe,
+            capturePipe = capturePipe, controlToken = token, captureToken = token
+          }));
+        });
+        var auth = Task.Run(async () => {
+          try { await agent.WaitForConnectionAsync(cancelAgent.Token); }
+          catch (OperationCanceledException) { return false; }
+          ReadPipeCommand(agent);
+          PrivilegedProtocol.WriteLine(agent, Package.Json().Serialize(new { ok = true }));
+          return true;
+        });
+        try {
+          Check(!host.TryConnect(1500) && !host.Connected, "Reject a stale start reply after a compatible ping");
+        } finally { cancelAgent.Cancel(); }
+        Check(requests.Wait(1000) && auth.Wait(1000) && !auth.Result, "Never authenticate an agent from a stale service reply");
+      }
     }
 
     static void TestRemoteDispatch() {
