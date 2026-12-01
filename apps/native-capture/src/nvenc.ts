@@ -4,7 +4,7 @@ import type { CaptureSpawner } from './capture.js';
 import type { TimedFrame } from './timestamps.js';
 
 interface NvencSettings { width: number; height: number; frameRate: 30 | 60; bitrate: number; codec?: NativeVideoCodec }
-export interface NvencFrame { index: number; captureUs: number; keyframe: boolean; data: Buffer; codecString?: string }
+export interface NvencFrame { index: number; captureUs: number; keyframe: boolean; data: Buffer; codecString?: string; refreshEpoch?: number }
 export interface NvencOptions extends NvencSettings {
   ffmpeg: string;
   spawnProcess?: CaptureSpawner;
@@ -232,7 +232,7 @@ export function createNvencEncoder(options: NvencOptions): NvencEncoder {
   const spawnProcess: CaptureSpawner = options.spawnProcess ?? ((file, argv) => spawn(file, argv, { windowsHide: true, shell: false }));
   const child = spawnProcess(options.ffmpeg, args);
   // Only frames written to FFmpeg participate in the output timestamp FIFO.
-  const pending: Array<Pick<TimedFrame, 'index' | 'captureUs'>> = [];
+  const pending: Array<Pick<TimedFrame, 'index' | 'captureUs' | 'refreshEpoch'>> = [];
   let waiting: TimedFrame | undefined;
   let stopped = false, blocked = false;
   let deadline: ReturnType<typeof setTimeout> | undefined;
@@ -256,8 +256,8 @@ export function createNvencEncoder(options: NvencOptions): NvencEncoder {
     clearTimeout(deadline);
     if (pending.length) deadline = setTimeout(fail, 5000).unref();
   };
-  const write = ({ frame, index, captureUs }: TimedFrame) => {
-    pending.push({ index, captureUs });
+  const write = ({ frame, index, captureUs, refreshEpoch }: TimedFrame) => {
+    pending.push({ index, captureUs, ...(refreshEpoch === undefined ? {} : { refreshEpoch }) });
     if (pending.length === 1) watch();
     try { blocked = !child.stdin.write(frame); }
     catch { fail(); return false; }

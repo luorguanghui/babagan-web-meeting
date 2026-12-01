@@ -530,11 +530,12 @@ namespace Babagan {
       } catch {}
     }
 
-    sealed class BgraSubscriber {
+    internal sealed class BgraSubscriber {
       readonly Stream stream;
       readonly object queueLock = new object();
-      readonly Queue<byte[]> pending = new Queue<byte[]>(4);
       readonly ManualResetEventSlim hasData = new ManualResetEventSlim(false);
+      byte[] pendingState;
+      byte[] pendingFrame;
       volatile bool closed;
 
       internal BgraSubscriber(Stream stream) {
@@ -545,24 +546,23 @@ namespace Babagan {
         if (closed) return;
         lock (queueLock) {
           if (closed) return;
-          if (!isStatePacket) {
-            // Keep state packets intact; drop stale video frames if a single viewer lags.
-            while (pending.Count >= 2) {
-              var head = pending.Peek();
-              if (head.Length > 4 && head[4] == 1) break;
-              pending.Dequeue();
-            }
+          if (isStatePacket) {
+            // Deliver the current state ahead of its frame, even if the consumer stalls.
+            pendingState = packet;
+            pendingFrame = null;
+          } else {
+            pendingFrame = packet;
           }
-          if (pending.Count < 8) {
-            pending.Enqueue(packet);
-            hasData.Set();
-          }
+          hasData.Set();
         }
       }
 
       internal void Close() {
-        closed = true;
-        hasData.Set();
+        lock (queueLock) {
+          if (closed) return;
+          closed = true;
+          hasData.Set();
+        }
       }
 
       internal void RunUntilClosed() {
@@ -570,10 +570,16 @@ namespace Babagan {
           while (!closed) {
             hasData.Wait(500);
             while (!closed) {
-              byte[] next = null;
+              byte[] next;
               lock (queueLock) {
-                if (pending.Count > 0) next = pending.Dequeue();
-                else hasData.Reset();
+                if (pendingState != null) {
+                  next = pendingState;
+                  pendingState = null;
+                } else {
+                  next = pendingFrame;
+                  pendingFrame = null;
+                }
+                if (next == null) hasData.Reset();
               }
               if (next == null) break;
               stream.Write(next, 0, next.Length);
@@ -581,9 +587,13 @@ namespace Babagan {
             }
           }
         } catch {
-          closed = true;
+          // The client disconnected.
         } finally {
-          hasData.Dispose();
+          lock (queueLock) {
+            closed = true;
+            pendingState = pendingFrame = null;
+            hasData.Dispose();
+          }
         }
       }
     }

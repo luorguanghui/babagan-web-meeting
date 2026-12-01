@@ -15,6 +15,7 @@ const maxEncodedFrameBytes = 2 * 1024 * 1024;
 const minimumVideoBitrate = 100_000;
 const startTimeoutMs = 8000;
 const replacementTimeoutMs = 2000;
+const stillRefreshMs = 2_000;
 
 type Json = Record<string, unknown>;
 interface NativeIceServer { urls: string | string[]; username?: string; credential?: string }
@@ -31,9 +32,9 @@ export interface NativeRtpStart {
 export type NativeRtpCommand = NativeRtpStart | { type: 'answer'; sdp: string }
   | { type: 'candidate'; candidate: NativeCandidate | null } | { type: 'control'; message: string }
   | { type: 'bitrate'; maxBitrate: number };
-type SidecarCommand = Exclude<NativeRtpCommand, NativeRtpStart> | { type: 'video-bitrate'; videoBitrate: number };
+type SidecarCommand = Exclude<NativeRtpCommand, NativeRtpStart>;
 type RtpFormat = NativeCaptureFormat | NativeCaptureGpuFormat;
-interface GpuRtpOptions { monitorHandle: string; videoBitrate: number; secureCapture?: SecureCaptureConfig }
+interface GpuRtpOptions { monitorHandle: string; secureCapture?: SecureCaptureConfig }
 export interface NativeRtpPeer {
   readonly done: Promise<void>;
   control(command: SidecarCommand): void;
@@ -119,11 +120,11 @@ interface RtpClient {
   active?: EncoderLane;
   replacement?: EncoderLane;
   bitrateTimer?: ReturnType<typeof setTimeout>;
-  bitrateTimerUrgent?: boolean;
+  stillRefreshTimer?: ReturnType<typeof setInterval>;
   estimate?: number;
   lastKeyframeRequest?: number;
   lastVideoCaptureUs?: number;
-  videoBitrate?: number;
+  lastVideoAt?: number;
 }
 export class CaptureGstreamerRtpSessions {
   private readonly clients = new Set<RtpClient>();
@@ -133,7 +134,7 @@ export class CaptureGstreamerRtpSessions {
     private readonly codecs: readonly NativeVideoCodec[],
     private readonly input: { encoders: CaptureNvencStreams } | { monitorHandle: string; getSecureCapture?: () => SecureCaptureConfig | undefined }) {}
 
-  get hasRoom(): boolean { return !this.closed && this.clients.size < maxPeers && this.peers.size < maxPeers; }
+  get hasRoom(): boolean { return !this.closed && this.clients.size < maxPeers; }
   accept(socket: WebSocket): void {
     if (!this.hasRoom) { socket.close(1013, 'Native RTP is busy'); return; }
     const client: RtpClient = { socket, timer: setTimeout(() => this.fail(client, 'Native RTP offer timed out.'), startTimeoutMs) };
@@ -157,10 +158,10 @@ export class CaptureGstreamerRtpSessions {
   }
   private message(client: RtpClient, data: Buffer, binary: boolean): void {
     if (binary) {
-      if (!client.settings?.audio || !client.peer || data.length <= 8 || data.length > maxAudioBytes + 8) throw new Error('Invalid audio');
+      if (!client.settings?.audio || data.length <= 8 || data.length > maxAudioBytes + 8) throw new Error('Invalid audio');
       const timestampUs = Number(data.readBigUInt64BE(0));
       if (!Number.isSafeInteger(timestampUs) || timestampUs <= 0) throw new Error('Invalid audio timestamp');
-      if (timestampUs <= (client.audioTimestamp ?? 0)) return;
+      if (!client.peer || timestampUs <= (client.audioTimestamp ?? 0)) return;
       client.audioTimestamp = timestampUs;
       client.peer.audio(data.subarray(8), timestampUs);
       return;
@@ -168,52 +169,71 @@ export class CaptureGstreamerRtpSessions {
     const next = command(JSON.parse(data.toString('utf8')) as unknown);
     if (!next) throw new Error('Invalid control');
     if (next.type === 'start') {
-      if (client.peer || this.peers.size >= maxPeers || !this.codecs.includes(next.codec)) throw new Error('Unavailable encoder');
-      const videoBps = videoBudget(next);
-      if (videoBps < minimumVideoBitrate) {
+      if (client.settings || !this.codecs.includes(next.codec)) throw new Error('Unavailable encoder');
+      if (videoBudget(next) < minimumVideoBitrate) {
         this.fail(client, 'The selected wire bitrate is too low for native RTP.'); return;
       }
       client.settings = next;
-      const secureCapture = 'monitorHandle' in this.input ? this.input.getSecureCapture?.() : undefined;
-      const gpu = 'monitorHandle' in this.input
-        ? { monitorHandle: this.input.monitorHandle, videoBitrate: videoBps, ...(secureCapture ? { secureCapture } : {}) }
-        : undefined;
-      if (gpu) client.videoBitrate = videoBps;
-      const peer = this.runtime.start(this.format, next, event => {
-        if (!this.clients.has(client)) return;
-        if (event.type === 'offer') clearTimeout(client.timer);
-        if (event.type === 'error') {
-          this.fail(client, boundedText(event.message, 512) ? event.message : 'Native RTP stopped.');
-        } else if (event.type === 'keyframe') {
-          if (!gpu) this.replayStillKeyframe(client);
-        } else if (event.type === 'estimated-bitrate' && typeof event.bitsPerSecond === 'number') {
-          client.estimate = Math.max(100_000, Math.floor(event.bitsPerSecond / 100_000) * 100_000);
-          this.scheduleBitrate(client);
-        } else {
-          writeEvent(client.socket, event);
-        }
-      }, gpu);
-      this.peers.add(peer);
-      void peer.done.finally(() => {
-        this.peers.delete(peer);
-        if (this.clients.has(client)) this.fail(client, 'Native RTP sender exited.');
-      }).catch(() => undefined);
-      if (!this.clients.has(client)) { peer.stop(); return; }
-      client.peer = peer;
-      if (!gpu) this.subscribe(client, next, videoBps, false);
+      this.startWaitingPeers();
       return;
     }
-    if (!client.peer || (next.type === 'control' && !client.settings?.remoteControl)) throw new Error('Native RTP has not started');
     if (next.type === 'bitrate' && client.settings) {
       if (videoBudget(client.settings, next.maxBitrate) < minimumVideoBitrate) {
         this.fail(client, 'The selected wire bitrate is too low for native RTP.'); return;
       }
       client.settings.maxBitrate = next.maxBitrate;
-      client.peer.control(next);
-      this.scheduleBitrate(client);
+      client.peer?.control(next);
+      if (client.active) this.scheduleBitrate(client);
       return;
     }
+    if (!client.peer || (next.type === 'control' && !client.settings?.remoteControl)) throw new Error('Native RTP has not started');
     client.peer.control(next);
+  }
+  private startWaitingPeers(): void {
+    for (const client of this.clients) {
+      if (this.closed || this.peers.size >= maxPeers) return;
+      if (client.settings && !client.peer && client.socket.readyState === WebSocket.OPEN) {
+        try { this.startPeer(client, client.settings); }
+        catch { this.fail(client, 'Native RTP sender could not start.'); }
+      }
+    }
+  }
+  private startPeer(client: RtpClient, settings: NativeRtpStart): void {
+    const secureCapture = 'monitorHandle' in this.input ? this.input.getSecureCapture?.() : undefined;
+    const gpu = 'monitorHandle' in this.input
+      ? { monitorHandle: this.input.monitorHandle, ...(secureCapture ? { secureCapture } : {}) }
+      : undefined;
+    const peer = this.runtime.start(this.format, settings, event => {
+      if (!this.clients.has(client)) return;
+      if (event.type === 'offer') clearTimeout(client.timer);
+      if (event.type === 'error') {
+        this.fail(client, boundedText(event.message, 512) ? event.message : 'Native RTP stopped.');
+      } else if (event.type === 'keyframe') {
+        if (!gpu) this.replayStillKeyframe(client);
+      } else if (event.type === 'estimated-bitrate' && typeof event.bitsPerSecond === 'number') {
+        if (!gpu) {
+          client.estimate = Math.max(100_000, Math.floor(event.bitsPerSecond / 100_000) * 100_000);
+          this.scheduleBitrate(client);
+        }
+      } else {
+        if (!gpu && event.type === 'state') {
+          const connected = event.connectionState === 'connected'
+            && (event.iceConnectionState === 'connected' || event.iceConnectionState === 'completed');
+          this.updateStillRefresh(client, connected);
+        }
+        writeEvent(client.socket, event);
+      }
+    }, gpu);
+    this.peers.add(peer);
+    void peer.done.finally(() => {
+      this.peers.delete(peer);
+      if (this.clients.has(client)) this.fail(client, 'Native RTP sender exited.');
+      // The previous WebSocket can close before its child releases NVENC.
+      this.startWaitingPeers();
+    }).catch(() => undefined);
+    if (!this.clients.has(client)) { peer.stop(); return; }
+    client.peer = peer;
+    if (!gpu) this.subscribe(client, settings, videoBudget(settings), false);
   }
   private bitrateTarget(client: RtpClient): number {
     const settings = client.settings!;
@@ -221,33 +241,14 @@ export class CaptureGstreamerRtpSessions {
     return Math.max(minimumVideoBitrate, videoBudget(settings, wireBps));
   }
   private scheduleBitrate(client: RtpClient): void {
-    const isGpu = client.videoBitrate !== undefined;
-    const isUrgentDecrease = isGpu && client.settings !== undefined
-      && this.bitrateTarget(client) < client.videoBitrate! * 0.9;
-    if (isUrgentDecrease && client.bitrateTimer !== undefined && !client.bitrateTimerUrgent) {
-      clearTimeout(client.bitrateTimer);
+    client.bitrateTimer ??= setTimeout(() => {
       client.bitrateTimer = undefined;
-    }
-    if (client.bitrateTimer !== undefined) return;
-    client.bitrateTimerUrgent = isUrgentDecrease;
-    const delayMs = isGpu ? (isUrgentDecrease ? 100 : 300) : 500;
-    client.bitrateTimer = setTimeout(() => {
-      client.bitrateTimer = undefined;
-      client.bitrateTimerUrgent = false;
-      if (!this.clients.has(client) || !client.settings || !client.peer || client.replacement) return;
+      if (!this.clients.has(client) || !client.settings || !client.active || client.replacement) return;
       const target = this.bitrateTarget(client);
-      if (client.videoBitrate !== undefined) {
-        const current = client.videoBitrate;
-        if (current <= videoBudget(client.settings) && Math.abs(target - current) < current * 0.1) return;
-        client.videoBitrate = target;
-        client.peer.control({ type: 'video-bitrate', videoBitrate: target });
-        return;
-      }
-      if (!client.active) return;
       const current = client.active.bitrate;
       if (current <= videoBudget(client.settings) && Math.abs(target - current) < current * 0.2) return;
       this.subscribe(client, client.settings, target, true);
-    }, delayMs);
+    }, 500);
   }
   private subscribe(client: RtpClient, settings: NativeRtpStart, bitRate: number, replacing: boolean): void {
     if (!('encoders' in this.input)) return;
@@ -278,8 +279,10 @@ export class CaptureGstreamerRtpSessions {
             old?.subscription?.stop();
           }
           if (client.active === lane) {
+            const repeatedPicture = frame.refreshEpoch !== undefined || frame.captureUs === client.lastVideoCaptureUs;
             client.lastVideoCaptureUs = frame.captureUs;
-            client.peer?.video(frame);
+            client.lastVideoAt = performance.now();
+            client.peer?.video(repeatedPicture ? { ...frame, captureUs: Date.now() * 1000 } : frame);
           }
         },
         onError: onFailure,
@@ -292,6 +295,18 @@ export class CaptureGstreamerRtpSessions {
     if (client.replacement === lane) client.replacement = undefined;
     clearTimeout(lane.timeout);
     lane.subscription?.stop();
+  }
+  private updateStillRefresh(client: RtpClient, connected: boolean): void {
+    if (!connected) {
+      clearInterval(client.stillRefreshTimer);
+      client.stillRefreshTimer = undefined;
+      return;
+    }
+    client.stillRefreshTimer ??= setInterval(() => {
+      if (client.lastVideoAt !== undefined && performance.now() - client.lastVideoAt >= stillRefreshMs) {
+        client.active?.subscription?.refreshStillFrame();
+      }
+    }, stillRefreshMs / 2).unref();
   }
   private replayStillKeyframe(client: RtpClient): void {
     const now = performance.now();
@@ -306,6 +321,7 @@ export class CaptureGstreamerRtpSessions {
     if (!this.clients.delete(client)) return;
     clearTimeout(client.timer);
     clearTimeout(client.bitrateTimer);
+    clearInterval(client.stillRefreshTimer);
     if (client.replacement) this.dropEncoder(client, client.replacement);
     client.active?.subscription?.stop();
     client.peer?.stop();

@@ -1,6 +1,10 @@
 import importlib.util
+import os
 from pathlib import Path
+from threading import Event, Thread
+from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock, patch
 
 
 module_path = Path(__file__).with_name('gpu_video.py')
@@ -10,6 +14,52 @@ spec.loader.exec_module(gpu_video)
 
 
 class GpuVideoSettingsTest(unittest.TestCase):
+    def test_encoder_prefers_monitor_adapter_but_can_use_another_nvidia_adapter(self):
+        caps = Mock()
+        factories = []
+        for name, luid in (('nvd3d11av1enc', 7), ('nvd3d11av1device1enc', 12)):
+            factory = Mock()
+            factory.get_name.return_value = name
+            factory.create.return_value.get_property.return_value = luid
+            factories.append(factory)
+        gst = Mock()
+        gst.Registry.get.return_value.get_feature_list_by_plugin.return_value = factories
+
+        self.assertEqual(gpu_video._encoder(gst, 'av1', caps, None, monitor_luid=12)
+                         .get_property('adapter-luid'), 12)
+        self.assertEqual(gpu_video._encoder(gst, 'av1', caps, None, monitor_luid=9)
+                         .get_property('adapter-luid'), 7)
+
+    def test_capture_frames_belong_to_the_monitor_and_encoder_frames_to_nvidia(self):
+        gv = object.__new__(gpu_video.GpuVideo)
+        gv._failed = False
+        gv._luid = 7
+        gv._capture_luid = 9
+        gv._adapter_bridge = None
+        gv.verify_dxgi = True
+        gv.source = Mock()
+        gv.source.get_property.return_value.value_nick = 'dxgi'
+        gv.gst = SimpleNamespace(PadProbeReturn=SimpleNamespace(OK='ok'), CLOCK_TIME_NONE=-1)
+        gv.d3d11 = Mock()
+        gv.device = Mock()
+        gv._lock = gpu_video.threading.Lock()
+        gv._stats = {'capturedFrames': 0, 'encoderInputFrames': 0}
+        gv._running_pts = Mock(return_value=-1)
+        gv._error = Mock(return_value='dropped')
+        info = Mock()
+        buffer = info.get_buffer.return_value
+        buffer.n_memory.return_value = 1
+        device = buffer.peek_memory.return_value.allocator.device
+        device.get_property.return_value = 9
+
+        self.assertEqual(gv._raw_frame(None, info, 'capture'), 'ok')
+        self.assertEqual(gv._stats['capturedFrames'], 1)
+        self.assertFalse(gv._stats['captureSharedDevice'])
+        self.assertEqual(gv._raw_frame(None, info, 'encoder'), 'dropped')
+        device.get_property.return_value = 7
+        self.assertEqual(gv._raw_frame(None, info, 'encoder'), 'ok')
+        self.assertEqual(gv._stats['encoderInputFrames'], 1)
+
     def test_vbv_uses_nvenc_binary_units_for_a_100ms_rate_budget(self):
         self.assertEqual(gpu_video._video_rate(8_000_000), (7813, 782))
         self.assertEqual(gpu_video._video_rate(100_999), (99, 10))
@@ -61,6 +111,106 @@ class GpuVideoSettingsTest(unittest.TestCase):
         self.assertEqual(gv.encoder.props['bitrate'], 1953)
         self.assertEqual(gv.encoder.props['vbv-buffer-size'], 100)
         self.assertEqual(gv._bitrate, 2_000_000)
+
+
+@unittest.skipUnless(os.name == 'nt', 'Direct3D11 needs Windows')
+class SecureDesktopHandoffTest(unittest.TestCase):
+    def test_decodes_a_single_secure_frame_without_running_the_signaling_loop(self):
+        try:
+            from gstreamer_libs import setup_python_environment
+        except ImportError:
+            self.skipTest('Run with the packaged GStreamer Python runtime')
+        setup_python_environment()
+        import gi
+        gi.require_version('Gst', '1.0')
+        from gi.repository import Gst
+        Gst.init(None)
+
+        factories = ('d3d11testsrc', 'h265parse', 'rtph265pay', 'rtph265depay', 'avdec_h265')
+        if not all(Gst.ElementFactory.find(name) for name in factories) or 'h265' not in gpu_video.probe(Gst):
+            self.skipTest('The Direct3D11 H.265 NVENC and RTP test requirements are unavailable')
+
+        width, height = 320, 180
+        ordinary_seen, secure_seen, ordinary_resumed, resume = (Event() for _ in range(4))
+        ordinary_source = Gst.ElementFactory.make('d3d11testsrc')
+        ordinary_source.set_property('is-live', True)
+        Gst.util_set_object_arg(ordinary_source, 'pattern', 'black')
+        pipeline = Gst.Pipeline.new()
+        capture = gpu_video._build(Gst, pipeline, ordinary_source, 'h265', width, height, 60, 2_500_000,
+                                   None, secure_capture={'pipe': 'test pipe', 'token': 'test token'})
+
+        def element(name):
+            item = Gst.ElementFactory.make(name)
+            pipeline.add(item)
+            return item
+
+        payloader = element('rtph265pay')
+        payloader.set_property('config-interval', -1)
+        Gst.util_set_object_arg(payloader, 'aggregate-mode', 'zero-latency')
+        output = element('capsfilter')
+        output.set_property('caps', Gst.Caps.from_string('video/x-raw,format=RGB'))
+        sink = element('appsink')
+        sink.set_property('async', False)
+        sink.set_property('sync', False)
+        sink.set_property('emit-signals', True)
+        elements = (*capture.elements, element('h265parse'), payloader, element('rtph265depay'),
+                    element('h265parse'), element('avdec_h265'), element('videoconvert'), output, sink)
+        for upstream, downstream in zip(elements, elements[1:]):
+            self.assertTrue(upstream.link(downstream))
+
+        def consume_frame(appsink):
+            buffer = appsink.emit('pull-sample').get_buffer()
+            pixel = buffer.extract_dup((height // 2 * width + width // 2) * 3, 3)
+            if pixel[1] > 180 and max(pixel[0], pixel[2]) < 50:
+                secure_seen.set()
+            elif secure_seen.is_set():
+                ordinary_resumed.set()
+            else:
+                ordinary_seen.set()
+            return Gst.FlowReturn.OK
+
+        class SecurePipe:
+            def __init__(self, _name):
+                self.packets = self.capture_packets()
+
+            @staticmethod
+            def capture_packets():
+                def packet(kind, width, height, data):
+                    return (gpu_video._SECURE_HEADER.pack(gpu_video._SECURE_MAGIC, kind, width, height, 0, len(data)), data)
+
+                if ordinary_seen.wait(5):
+                    yield from packet(1, 0, 0, b'\x01Winlogon')
+                    yield from packet(2, width, height, bytes((0, 255, 0, 255)) * width * height)
+                    resume.wait(5)
+                    yield from packet(1, 0, 0, b'\x00Default')
+
+            def read_exact(self, _size):
+                return next(self.packets, None)
+
+            def write_all(self, _request):
+                pass
+
+            def close(self):
+                pass
+
+        sink.connect('new-sample', consume_frame)
+        with patch.object(gpu_video, '_WinPipeClient', SecurePipe):
+            reader = Thread(target=capture._run_secure_reader, daemon=True)
+            try:
+                self.assertNotEqual(pipeline.set_state(Gst.State.PLAYING), Gst.StateChangeReturn.FAILURE)
+                reader.start()
+                self.assertTrue(ordinary_seen.wait(5), 'The ordinary desktop frame never decoded')
+                self.assertTrue(secure_seen.wait(5), 'The only secure desktop frame was lost')
+                secure_stats = capture.stats()
+                self.assertEqual(secure_stats['lastKeyEventOutputPtsNs'], secure_stats['lastKeyEventRequestedPtsNs'])
+                resume.set()
+                self.assertTrue(ordinary_resumed.wait(5), 'The ordinary desktop did not resume')
+            finally:
+                resume.set()
+                if reader.ident is not None:
+                    reader.join(timeout=6)
+                capture.stop()
+                pipeline.set_state(Gst.State.NULL)
 
 
 if __name__ == '__main__':

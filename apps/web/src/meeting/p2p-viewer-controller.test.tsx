@@ -360,6 +360,70 @@ describe('p2p viewer controller', () => {
     controller.close();
   });
 
+  it('leaves a healthy native RTP TURN stream running while ICE checks for direct paths', async () => {
+    const { controller, signaling, runHealthCheck } = makeHarness();
+    const sdp = 'v=0\r\na=x-babagan-rtp-video-encoder:nvenc\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\n';
+    await controller.acceptOffer('sharer-1', sdp, 'native-generation');
+    const pc = FakeRTCPeerConnection.instances[0];
+    pc.statsCandidateType = 'relay';
+    pc.fireTrack('video', makeStream()).unmute();
+    for (let elapsed = 0; elapsed <= P2P_ICE_NEGOTIATION_MAX_MS; elapsed += 1_000) {
+      await runHealthCheck();
+      await vi.advanceTimersByTimeAsync(1_000);
+    }
+    expect(controller.getState()).toBe('turn');
+    expect(signaling.sendRetry).not.toHaveBeenCalled();
+    controller.close();
+  });
+
+  it('answers an unsupported native RTP codec without starting a competing recovery', async () => {
+    const rejected = 'v=0\r\nm=video 0 UDP/TLS/RTP/SAVPF 0\r\na=recvonly\r\n';
+    const { controller, signaling } = makeHarness({
+      onPcCreated: pc => pc.createAnswer.mockResolvedValueOnce({ type: 'answer', sdp: rejected })
+    });
+    await controller.acceptOffer('sharer-1',
+      'v=0\r\na=x-babagan-rtp-video-encoder:nvenc\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\n', 'hevc-generation');
+    expect(signaling.sendAnswer).toHaveBeenCalledExactlyOnceWith('sharer-1', rejected, 'hevc-generation');
+    expect(FakeRTCPeerConnection.instances[0].closed).toBe(true);
+    await vi.advanceTimersByTimeAsync(P2P_ICE_NEGOTIATION_MAX_MS);
+    expect(signaling.sendRetry).not.toHaveBeenCalled();
+    controller.close();
+  });
+
+  it('keeps native RTP while the decoder is progressing through recoverable packet loss', async () => {
+    const { controller, signaling, runHealthCheck } = makeHarness();
+    const sdp = 'v=0\r\na=x-babagan-rtp-video-encoder:nvenc\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\n';
+    await controller.acceptOffer('sharer-1', sdp, 'native-generation');
+    const pc = FakeRTCPeerConnection.instances[0];
+    pc.fireTrack('video', makeStream()).unmute();
+    for (let i = 0; i < 9; i++) {
+      pc.statsPacketsReceived += 80;
+      pc.statsPacketsLost += 20;
+      await vi.advanceTimersByTimeAsync(1_000);
+      await runHealthCheck();
+    }
+    expect(controller.getState()).toBe('p2p');
+    expect(signaling.sendRetry).not.toHaveBeenCalled();
+    controller.close();
+  });
+
+  it('scopes native RTP recovery to the offer generation while continuing to accept its ICE', async () => {
+    const { controller, signaling } = makeHarness();
+    signaling.sendIceRestart = vi.fn(() => true);
+    const sdp = 'v=0\r\na=x-babagan-rtp-video-encoder:nvenc\r\na=x-babagan-native-rtp-retry:1\r\n'
+      + 'm=video 9 UDP/TLS/RTP/SAVPF 96\r\n';
+    await controller.acceptOffer('sharer-1', sdp, 'native-generation');
+    const pc = FakeRTCPeerConnection.instances[0];
+    await controller.handleIce('sharer-1', 'candidate:1 1 udp 1 192.0.2.1 5555 typ host', 'native-generation');
+    expect(pc.addIceCandidate).toHaveBeenCalledOnce();
+    expect(signaling.sendIceRestart).not.toHaveBeenCalled();
+
+    pc.setIceConnectionState('failed');
+    expect(signaling.sendIceRestart).toHaveBeenCalledExactlyOnceWith('sharer-1', 'native-generation');
+    expect(signaling.sendRetry).not.toHaveBeenCalled();
+    controller.close();
+  });
+
   it('retries unanswered peer recovery once per negotiation window and stops on close', async () => {
     const { controller, signaling } = makeHarness();
     await controller.acceptOffer('sharer-1', 'offer');

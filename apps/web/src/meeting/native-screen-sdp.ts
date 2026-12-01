@@ -39,11 +39,20 @@ export function withNativeScreenBitrateHints(sdp: string, maxBitrate: number): s
 }
 
 const videoEncoderAttribute = 'a=x-babagan-rtp-video-encoder:';
+const nativeRtpRetryAttribute = 'a=x-babagan-native-rtp-retry:1';
 type RtpVideoEncoder = 'nvenc' | 'browser';
 
 export function advertiseRtpVideoEncoder(sdp: string, encoder: RtpVideoEncoder): string {
   if (!/^m=video /m.test(sdp)) return sdp;
   return sdp.replace(/(\r?\n)(?=m=)/, `$1${videoEncoderAttribute}${encoder}$1`);
+}
+
+export function advertiseNativeRtpRetry(sdp: string): string {
+  return sdp.replace(/(\r?\n)(?=m=)/, `$1${nativeRtpRetryAttribute}$1`);
+}
+
+export function supportsNativeRtpRetry(sdp: string): boolean {
+  return sdp.split(/\r?\nm=/, 1)[0].split(/\r?\n/).includes(nativeRtpRetryAttribute);
 }
 
 export function readRtpVideoEncoder(sdp: string): RtpVideoEncoder | undefined {
@@ -52,4 +61,23 @@ export function readRtpVideoEncoder(sdp: string): RtpVideoEncoder | undefined {
   if (values.length !== 1) return;
   const encoder = values[0].slice(videoEncoderAttribute.length);
   return encoder === 'nvenc' || encoder === 'browser' ? encoder : undefined;
+}
+
+export function hasActiveMedia(sdp: string, kind: 'video' | 'audio', offer = false): boolean {
+  const section = sdp.split(/\r?\nm=/).find(part => part.startsWith(`${kind} `));
+  if (!section) return false;
+  const port = Number(section.split(' ', 2)[1]?.split('/')[0]);
+  return Number.isInteger(port) && (port > 0 || offer && port === 0 && /^a=bundle-only\r?$/m.test(section))
+    && !/^a=inactive\r?$/m.test(section);
+}
+
+export function readHevcLevel(sdp: string, receiver = false): number | undefined {
+  const section = sdp.split(/\r?\nm=/).find(part => part.startsWith('video '));
+  if (!section) return;
+  const payload = /^a=rtpmap:(\d+) H265\/90000\r?$/im.exec(section)?.[1];
+  if (!payload || !section.split(/\r?\n/, 1)[0].split(/\s+/).slice(3).includes(payload)) return;
+  const fmtp = new RegExp(`^a=fmtp:${payload} ([^\\r\\n]+)`, 'm').exec(section)?.[1] ?? '';
+  const level = /(?:^|;)\s*level-id=(\d{1,3})(?:\s*;|\s*$)/i.exec(fmtp)?.[1];
+  const maximum = receiver ? /(?:^|;)\s*max-recv-level-id=(\d{1,3})(?:\s*;|\s*$)/i.exec(fmtp)?.[1] : undefined;
+  return Number(maximum ?? level ?? 93);
 }

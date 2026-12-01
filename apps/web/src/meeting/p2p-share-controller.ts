@@ -14,7 +14,7 @@ import { Type } from '@sinclair/typebox';
 
 import { apiRequest } from '../api/client.js';
 import { applyBrowserVideoCodecPreference, setScreenVideoEncoding, type NativeAutoCodecSelection } from './browser-video-encoding.js';
-import { advertiseRtpVideoEncoder, withNativeScreenBitrateHints } from './native-screen-sdp.js';
+import { advertiseNativeRtpRetry, advertiseRtpVideoEncoder, hasActiveMedia, readHevcLevel, withNativeScreenBitrateHints } from './native-screen-sdp.js';
 import { computeResolutionScale } from './screen-resolution.js';
 export { computeResolutionScale } from './screen-resolution.js';
 import {
@@ -178,14 +178,6 @@ export function deserializeIceCandidate(raw: string): RTCIceCandidateInit {
 
 const ICE_RESTART_MAX_QUEUED_CANDIDATES = 120;
 
-function hasActiveMedia(sdp: string, kind: 'video' | 'audio', offer = false): boolean {
-  const section = sdp.split(/\r?\nm=/).find(part => part.startsWith(`${kind} `));
-  if (!section) return false;
-  const port = Number(section.split(' ', 2)[1]?.split('/')[0]);
-  return Number.isInteger(port) && (port > 0 || offer && port === 0 && /^a=bundle-only\r?$/m.test(section))
-    && !/^a=inactive\r?$/m.test(section);
-}
-
 interface IceRestartAttempt {
   previousGeneration: string;
   timer?: ReturnType<typeof setTimeout>;
@@ -200,12 +192,15 @@ interface NativeRtpSession {
   configuration: P2pIceServerConfiguration;
   peer: NativeRtpPeer;
   codec: NativeVideoCodec;
+  hevcLevel?: number;
   remainingCodecs: readonly NativeVideoCodec[];
   startedAt: number;
   maxBitrate: number;
   state: Exclude<ViewerSessionState, 'livekit-fallback'>;
   connected?: NativeRtpState;
   ready: boolean;
+  retried: boolean;
+  replacing?: boolean;
   offerSent: boolean;
   answerSent: boolean;
   localCandidates: Array<string | null>;
@@ -352,8 +347,12 @@ class P2pShareControllerImpl implements P2pShareController {
   async handleAnswer(from: string, sdp: string, generation?: string): Promise<void> {
     const native = this.nativeSessions.get(from);
     if (native && native.state !== 'closed') {
-      if (generation !== native.generation || !native.offerSent || native.answerSent) return;
-      if (!hasActiveMedia(sdp, 'video')) { this.nextNativeCodec(native); return; }
+      if (native.replacing || generation !== native.generation || !native.offerSent || native.answerSent) return;
+      if (!hasActiveMedia(sdp, 'video')
+        || (native.hevcLevel !== undefined && (readHevcLevel(sdp, true) ?? 0) < native.hevcLevel)) {
+        await this.replaceNativeSession(native, native.remainingCodecs);
+        return;
+      }
       if (this.activeStream?.getAudioTracks().length && !hasActiveMedia(sdp, 'audio')) {
         this.fallbackNative(native);
         return;
@@ -398,7 +397,7 @@ class P2pShareControllerImpl implements P2pShareController {
   async handleIce(from: string, candidate: string | null, generation?: string): Promise<void> {
     const native = this.nativeSessions.get(from);
     if (native && native.state !== 'closed') {
-      if (generation !== native.generation) return;
+      if (native.replacing || generation !== native.generation) return;
       const init = candidate === null ? null : deserializeIceCandidate(candidate);
       if (!native.answerSent) {
         if (native.remoteCandidates.length < ICE_RESTART_MAX_QUEUED_CANDIDATES) native.remoteCandidates.push(init);
@@ -420,7 +419,7 @@ class P2pShareControllerImpl implements P2pShareController {
   handleMediaReady(from: string, generation?: string): void {
     const native = this.nativeSessions.get(from);
     if (native && native.state !== 'closed') {
-      if (generation === native.generation) {
+      if (!native.replacing && generation === native.generation) {
         native.ready = true;
         this.refreshNativeState(native);
       }
@@ -469,7 +468,7 @@ class P2pShareControllerImpl implements P2pShareController {
     if (this.activeStream === undefined || this.activeOptions === undefined) return;
     const native = this.nativeSessions.get(from);
     if (native && native.state !== 'closed') {
-      if (restartGeneration === undefined) this.fallbackNative(native);
+      if (restartGeneration === undefined || restartGeneration === native.generation) this.recoverNativeSession(native);
       return;
     }
     const existing = this.sessions.get(from);
@@ -817,7 +816,7 @@ class P2pShareControllerImpl implements P2pShareController {
   }
 
   private startNativeSession(identity: string, stream: MediaStream, options: P2pShareOptions,
-    configuration: P2pIceServerConfiguration, remainingCodecs?: readonly NativeVideoCodec[]): boolean {
+    configuration: P2pIceServerConfiguration, remainingCodecs?: readonly NativeVideoCodec[], retried = false): boolean {
     if (!options.nativeCapture || (options.encodingEngine !== 'native-auto' && options.encodingEngine !== 'native-hevc-first')
       || this.deps.icePolicyReason === 'cloudflare-recovery') return false;
     const track = stream.getVideoTracks()[0];
@@ -834,7 +833,7 @@ class P2pShareControllerImpl implements P2pShareController {
     const generation = `share-${key}-${++this.nextGeneration}`;
     const remoteControl = !!this.deps.attachNativeRemoteControl && track.getSettings?.().displaySurface === 'monitor';
     let session: NativeRtpSession;
-    const ownsSession = () => this.nativeSessions.get(identity) === session && session.state !== 'closed';
+    const ownsSession = () => this.nativeSessions.get(identity) === session && session.state !== 'closed' && !session.replacing;
     try {
       const peer = new NativeRtpPeer(source, {
         codec, maxBitrate: options.maxBitrate, audio: !!audioTrack, remoteControl,
@@ -847,8 +846,9 @@ class P2pShareControllerImpl implements P2pShareController {
             return;
           }
           session.offerSent = true;
+          if (codec === 'h265') session.hevcLevel = readHevcLevel(sdp);
           const offer = advertiseRtpVideoEncoder(remoteControl && /^m=application /m.test(sdp) ? advertiseRemoteControl(sdp) : sdp, 'nvenc');
-          this.deps.signaling.sendOffer(identity, offer, generation, configuration.turnProvider);
+          this.deps.signaling.sendOffer(identity, advertiseNativeRtpRetry(offer), generation, configuration.turnProvider);
           for (const candidate of session.localCandidates.splice(0)) this.deps.signaling.sendIce(identity, candidate, generation);
         },
         candidate: candidate => {
@@ -862,13 +862,18 @@ class P2pShareControllerImpl implements P2pShareController {
           session.connected = state;
           this.refreshNativeState(session);
         },
-        error: () => { if (ownsSession()) this.fallbackNative(session); }
+        error: () => {
+          if (!ownsSession()) return;
+          if (!session.offerSent && !session.source.signal.aborted) {
+            void this.replaceNativeSession(session, session.remainingCodecs);
+          } else this.fallbackNative(session);
+        }
       });
-      session = { identity, generation, track, source, configuration, peer, codec, state: 'negotiating', ready: false,
+      session = { identity, generation, track, source, configuration, peer, codec, state: 'negotiating', ready: false, retried,
         remainingCodecs: alternatives, startedAt: this.nowMs(), maxBitrate: options.maxBitrate,
         offerSent: false, answerSent: false, localCandidates: [], remoteCandidates: [] };
       this.nativeSessions.set(identity, session);
-      session.timeout = setTimeout(() => this.fallbackNative(session), P2P_ICE_NEGOTIATION_MAX_MS);
+      session.timeout = setTimeout(() => this.recoverNativeSession(session), P2P_ICE_NEGOTIATION_MAX_MS);
       if (audioTrack) this.startNativeAudio(audioTrack);
       return true;
     } catch {
@@ -881,11 +886,11 @@ class P2pShareControllerImpl implements P2pShareController {
     if (!state) return;
     if (state.connectionState === 'failed' || state.connectionState === 'closed'
       || state.iceConnectionState === 'failed' || state.iceConnectionState === 'closed') {
-      this.fallbackNative(session);
+      this.recoverNativeSession(session);
       return;
     }
     if (state.connectionState === 'disconnected' || state.iceConnectionState === 'disconnected') {
-      session.disconnectTimer ??= setTimeout(() => this.fallbackNative(session), P2P_ICE_DISCONNECT_TIMEOUT_MS);
+      session.disconnectTimer ??= setTimeout(() => this.recoverNativeSession(session), P2P_ICE_DISCONNECT_TIMEOUT_MS);
       return;
     }
     if (state.connectionState !== 'connected') return;
@@ -906,6 +911,7 @@ class P2pShareControllerImpl implements P2pShareController {
 
   private closeNativeSession(session: NativeRtpSession): void {
     session.state = 'closed';
+    session.replacing = false;
     clearTimeout(session.timeout);
     clearTimeout(session.disconnectTimer);
     session.detachControl?.();
@@ -913,14 +919,36 @@ class P2pShareControllerImpl implements P2pShareController {
     session.peer.close();
   }
 
-  private nextNativeCodec(session: NativeRtpSession): void {
+  private recoverNativeSession(session: NativeRtpSession): void {
+    if (session.replacing || session.state === 'closed') return;
+    if (!session.ready && session.offerSent && (!session.answerSent || session.connected?.connectionState === 'connected')) {
+      void this.replaceNativeSession(session, session.remainingCodecs);
+    } else if (!session.retried || (session.ready && this.nowMs() - session.startedAt >= P2P_ICE_NEGOTIATION_MAX_MS)) {
+      void this.replaceNativeSession(session, [session.codec, ...session.remainingCodecs], true);
+    } else {
+      this.fallbackNative(session);
+    }
+  }
+
+  private async replaceNativeSession(session: NativeRtpSession, codecs: readonly NativeVideoCodec[], retried = false): Promise<void> {
+    if (session.replacing || session.state === 'closed') return;
+    if (codecs.length === 0) {
+      this.fallbackNative(session);
+      return;
+    }
+    session.replacing = true;
+    clearTimeout(session.timeout);
+    clearTimeout(session.disconnectTimer);
+    session.peer.close();
+    await session.peer.waitForClose();
+    if (this.nativeSessions.get(session.identity) !== session || !session.replacing) return;
     const stream = this.activeStream, options = this.activeOptions;
-    if (session.remainingCodecs.length === 0 || !stream || !options || stream.getVideoTracks()[0] !== session.track) {
+    if (!stream || !options || stream.getVideoTracks()[0] !== session.track) {
       this.fallbackNative(session);
       return;
     }
     const configuration = this.iceConfiguration ?? session.configuration;
-    if (!this.startNativeSession(session.identity, stream, options, configuration, session.remainingCodecs)) {
+    if (!this.startNativeSession(session.identity, stream, options, configuration, codecs, retried)) {
       this.fallbackNative(session);
       return;
     }

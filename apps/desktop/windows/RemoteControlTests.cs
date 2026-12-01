@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Runtime.InteropServices;
+using System.Threading;
 
 namespace Babagan {
   internal static class RemoteControlTests {
@@ -111,7 +113,36 @@ namespace Babagan {
       var transientResult = mockPrivileged.Apply(new Dictionary<string, object> { { "kind", "move" }, { "x", 100 }, { "y", 200 } }, false);
       Check(!transientResult.Accepted && transientResult.TransientFailure && transientResult.IsSecureDesktop, "Distinguishes transient desktop-switch drop from invalid input");
 
+      var captureStream = new CaptureTestStream();
+      var captureSubscriber = new SecureCaptureManager.BgraSubscriber(captureStream);
+      captureStream.OnSecondPacket = captureSubscriber.Close;
+      captureSubscriber.Enqueue(new byte[] { 0x42, 0x47, 0x46, 0x4D, 1, 1 }, true);
+      for (byte frame = 10; frame < 25; frame++) {
+        captureSubscriber.Enqueue(new byte[] { 0x42, 0x47, 0x46, 0x4D, 2, frame }, false);
+      }
+      captureSubscriber.Enqueue(new byte[] { 0x42, 0x47, 0x46, 0x4D, 1, 0 }, true);
+      for (byte frame = 40; frame < 55; frame++) {
+        captureSubscriber.Enqueue(new byte[] { 0x42, 0x47, 0x46, 0x4D, 2, frame }, false);
+      }
+      var deliverCapture = new Thread(captureSubscriber.RunUntilClosed) { IsBackground = true };
+      deliverCapture.Start();
+      bool delivered = deliverCapture.Join(5000);
+      captureSubscriber.Close();
+      Check(delivered, "The capture subscriber finishes after delivering the two pending packets");
+      var packets = captureStream.ToArray();
+      Check(packets.Length == 12 && packets[4] == 1 && packets[5] == 0 && packets[10] == 2 && packets[11] == 54,
+        "A stalled capture subscriber sends the current desktop state ahead of its latest frame");
+
       Console.WriteLine("Remote control tests passed (" + assertions + " assertions).");
+    }
+
+    sealed class CaptureTestStream : MemoryStream {
+      internal Action OnSecondPacket;
+      int writes;
+      public override void Write(byte[] buffer, int offset, int count) {
+        base.Write(buffer, offset, count);
+        if (++writes == 2) OnSecondPacket();
+      }
     }
 
     sealed class MockPrivilegedBackend : IRemoteInputBackend {

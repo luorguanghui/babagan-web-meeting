@@ -84,6 +84,49 @@ if ($GStreamerRuntime) {
   New-Item -ItemType Directory -Path $runtime | Out-Null
   Copy-Item -Recurse -LiteralPath $gst -Destination (Join-Path $runtime 'gstreamer')
   Add-Content -LiteralPath (Join-Path $payload 'THIRD-PARTY-NOTICES.txt') -Value 'Python embeddable distribution: https://www.python.org/downloads/release/python-31210/. GStreamer Python wheels: https://gstreamer.freedesktop.org/download/. License files are in the bundled runtime and its installed wheel metadata.'
+
+  # The bridge uses the D3D11 API of the same GStreamer version as the bundled wheels.
+  $gstVersion = '1.28.9'
+  $gstSdk = Join-Path $cache "gstreamer-sdk-$gstVersion"
+  $gstHeaders = Join-Path $gstSdk 'include/gstreamer-1.0/gst/d3d11/gstd3d11.h'
+  if (-not (Test-Path -LiteralPath $gstHeaders -PathType Leaf)) {
+    $gstInstallerName = "gstreamer-1.0-msvc-x86_64-$gstVersion.exe"
+    $gstInstaller = Join-Path $cache $gstInstallerName
+    if (-not (Test-Path -LiteralPath $gstInstaller -PathType Leaf)) {
+      $partial = "$gstInstaller.download"
+      Invoke-WebRequest -Uri "https://gstreamer.freedesktop.org/data/pkg/windows/$gstVersion/msvc/$gstInstallerName" -OutFile $partial
+      if ((Get-FileHash -LiteralPath $partial -Algorithm SHA256).Hash -ne 'CE4008705E8C6FE92803535B82FB3D6551E183F438E6EF26682AC4D0ACA61076') {
+        throw 'GStreamer SDK installer hash mismatch.'
+      }
+      Move-Item -LiteralPath $partial -Destination $gstInstaller
+    }
+    if ((Get-FileHash -LiteralPath $gstInstaller -Algorithm SHA256).Hash -ne 'CE4008705E8C6FE92803535B82FB3D6551E183F438E6EF26682AC4D0ACA61076') {
+      throw 'GStreamer SDK installer hash mismatch.'
+    }
+    $installSdk = Start-Process -FilePath $gstInstaller -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART',
+      '/CURRENTUSER', '/NOICONS', '/TYPE=devel', "/DIR=`"$gstSdk`"") -WindowStyle Hidden -Wait -PassThru
+    if ($installSdk.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $gstHeaders -PathType Leaf)) {
+      throw 'GStreamer SDK installation failed.'
+    }
+  }
+  $bridgeSource = Join-Path $projectRoot 'apps/native-capture/gstreamer'
+  $bridgeBuild = Join-Path $buildRoot 'adapter-bridge'
+  New-Item -ItemType Directory -Path $bridgeBuild -Force | Out-Null
+  $bridgeDll = Join-Path $payload 'apps/native-capture/gstreamer/gstbabaganadapterbridge.dll'
+  Push-Location $bridgeBuild
+  try {
+    & cmd.exe /c "`"$vcvars64`" >nul && cl.exe /nologo /O2 /W4 /EHsc /std:c++20 /MT /utf-8 /DNOMINMAX /DGST_USE_UNSTABLE_API /DPACKAGE=\`"babagan\`" /LD /I`"$gstSdk/include/gstreamer-1.0`" /I`"$gstSdk/include/glib-2.0`" /I`"$gstSdk/lib/glib-2.0/include`" /I`"$gstSdk/lib/gstreamer-1.0/include`" `"$bridgeSource/adapter-bridge.cpp`" `"$bridgeSource/gst-adapter-bridge.cpp`" /Fe:`"$bridgeDll`" /link /IMPLIB:gstbabaganadapterbridge.lib /LIBPATH:`"$gstSdk/lib`" d3d11.lib d3d12.lib dxgi.lib gstreamer-1.0.lib gstbase-1.0.lib gstd3d11-1.0.lib gstvideo-1.0.lib gobject-2.0.lib glib-2.0.lib"
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $bridgeDll -PathType Leaf)) { throw 'GStreamer adapter bridge build failed.' }
+    if (-not $SkipTests) {
+      & cmd.exe /c "`"$vcvars64`" >nul && cl.exe /nologo /O2 /W4 /EHsc /std:c++20 /MT /utf-8 /DNOMINMAX `"$bridgeSource/adapter-bridge.cpp`" `"$bridgeSource/adapter-bridge.test.cpp`" /Fe:adapter-bridge-test.exe /link d3d11.lib d3d12.lib dxgi.lib"
+      if ($LASTEXITCODE -ne 0) { throw 'D3D12 adapter bridge test compilation failed.' }
+      & ./adapter-bridge-test.exe
+      if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 77) { throw 'D3D12 adapter bridge test failed.' }
+    }
+  } finally { Pop-Location }
+  $bundledPython = Join-Path $runtime 'gstreamer/python.exe'
+  & $bundledPython -I -B -c 'from pathlib import Path; import sys; path = Path(sys.argv[1]); sys.path.insert(0, str(path.parent)); from sender import load_gstreamer; _, gst, *_ = load_gstreamer(); assert gst.version()[:3] == (1, 28, 9); assert gst.Plugin.load_file(str(path)); assert gst.ElementFactory.find("babaganadapterbridge")' $bridgeDll
+  if ($LASTEXITCODE -ne 0) { throw 'The packaged GStreamer runtime could not load the adapter bridge.' }
 }
 $versionMatch = [regex]::Match((Get-Content -LiteralPath (Join-Path $source 'Package.cs') -Raw), 'Version = "([0-9.]+)"')
 $version = $versionMatch.Groups[1].Value
@@ -126,7 +169,7 @@ if (-not $SkipTests) {
   & $test (Join-Path $buildRoot ('helper-test-' + [guid]::NewGuid().ToString('N'))) (Get-Command node.exe).Source
   if ($LASTEXITCODE -ne 0) { throw 'Desktop helper tests failed.' }
   $test = Join-Path $buildRoot 'RemoteControlTests.exe'
-  & $compiler /nologo /target:exe /platform:x64 /utf8output /reference:System.Core.dll /reference:System.ServiceProcess.dll /reference:System.Web.Extensions.dll /reference:System.IO.Compression.dll /reference:System.Windows.Forms.dll /reference:System.Drawing.dll "/out:$test" (Join-Path $source 'Package.cs') @remoteControl (Join-Path $source 'RemoteControlTests.cs')
+  & $compiler /nologo /target:exe /platform:x64 /utf8output /main:Babagan.RemoteControlTests /reference:System.Core.dll /reference:System.ServiceProcess.dll /reference:System.Web.Extensions.dll /reference:System.IO.Compression.dll /reference:System.Windows.Forms.dll /reference:System.Drawing.dll "/out:$test" (Join-Path $source 'Package.cs') @remoteControl (Join-Path $source 'Agent.cs') (Join-Path $source 'RemoteControlTests.cs')
   if ($LASTEXITCODE -ne 0) { throw 'Remote control tests compilation failed.' }
   & $test
   if ($LASTEXITCODE -ne 0) { throw 'Remote control tests failed.' }

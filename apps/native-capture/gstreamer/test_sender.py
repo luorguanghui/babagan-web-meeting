@@ -2,6 +2,7 @@ import io
 import struct
 import unittest
 from types import SimpleNamespace
+from unittest.mock import Mock, call
 
 import sender
 
@@ -148,6 +149,92 @@ class SenderProtocolTest(unittest.TestCase):
         response = struct.pack('>HHHHHH', txid, 0x8180, 1, 1, 0, 0) + qname + struct.pack('>HH', 1, 1) + answer
         self.assertEqual(sender._parse_dns_a_response(response, txid), ['47.110.43.33'])
         self.assertEqual(sender._parse_dns_a_response(response, txid ^ 1), [])
+
+
+class SenderOfferTest(unittest.TestCase):
+    def test_hevc_offer_waits_for_encoder_level_and_uses_the_actual_profile(self):
+        runtime = sender.Sender((Mock(), None, None, None, None), Mock())
+        runtime.peer = Mock()
+        runtime.promise = Mock()
+        payloader_pad, transceiver, base_caps = Mock(), Mock(), Mock()
+        runtime.hevc_track = (payloader_pad, transceiver, base_caps)
+        payloader_pad.get_current_caps.return_value = None
+        self.assertTrue(runtime.await_hevc_caps())
+        runtime.peer.emit.assert_not_called()
+
+        params = {'profile-id': '1', 'tier-flag': '0', 'level-id': '123'}
+        payloader_pad.get_current_caps.return_value = Mock()
+        payloader_pad.get_current_caps.return_value.is_empty.return_value = False
+        payloader_pad.get_current_caps.return_value.get_structure.return_value.get_string.side_effect = params.get
+        self.assertFalse(runtime.await_hevc_caps())
+        self.assertEqual(base_caps.copy.return_value.set_value.call_args_list,
+                         [call(key, value) for key, value in (*params.items(), ('tx-mode', 'SRST'))])
+        transceiver.set_property.assert_called_once_with('codec-preferences', base_caps.copy.return_value)
+        runtime.peer.emit.assert_called_once_with('create-offer', None, runtime.promise.return_value)
+
+
+class SenderCongestionTest(unittest.TestCase):
+    def setUp(self):
+        self.sender = sender.Sender((Mock(), None, None, None, None), Mock())
+        self.sender.requested_bitrate = 10_000_000
+        self.sender.gpu_video = Mock()
+        self.sender.audio_enabled = True
+        self.sender.video_bitrate = 2_000_000
+        self.sender.congestion = Mock()
+
+    def test_applies_each_tighter_wire_budget_before_a_rebound(self):
+        self.sender.congestion.get_property.return_value = 1_500_000
+        self.sender.publish_estimate()
+        self.sender.gpu_video.set_bitrate.assert_called_once_with(1_211_285)
+        self.sender.gpu_video.set_bitrate.reset_mock()
+
+        self.sender.congestion.get_property.return_value = 4_000_000
+        self.sender.publish_estimate()
+        self.sender.gpu_video.set_bitrate.assert_not_called()
+        _, apply_increase = self.sender.glib.timeout_add.call_args.args
+
+        self.sender.congestion.get_property.return_value = 1_420_000
+        self.sender.publish_estimate()
+        self.sender.gpu_video.set_bitrate.assert_called_once_with(1_139_857)
+        self.sender.gpu_video.set_bitrate.reset_mock()
+
+        apply_increase()
+        self.sender.gpu_video.set_bitrate.assert_not_called()
+
+    def test_applies_an_explicit_reduced_cap_without_transport_feedback(self):
+        self.sender.pipeline = object()
+        self.sender.congestion = None
+        self.sender.command({'type': 'bitrate', 'maxBitrate': 1_000_000})
+        self.sender.gpu_video.set_bitrate.assert_called_once_with(764_857)
+
+    def test_raises_video_bitrate_to_the_current_stable_wire_budget(self):
+        self.sender.audio_enabled = False
+        self.sender.congestion.get_property.return_value = 5_000_000
+        self.sender.publish_estimate()
+        self.sender.congestion.get_property.return_value = 4_000_000
+        self.sender.publish_estimate()
+        self.sender.gpu_video.set_bitrate.assert_not_called()
+        self.sender.glib.timeout_add.assert_called_once()
+        _, apply_increase = self.sender.glib.timeout_add.call_args.args
+        apply_increase()
+        self.sender.gpu_video.set_bitrate.assert_called_once_with(3_571_428)
+
+    def test_preserves_the_estimate_when_the_same_relay_reconnects(self):
+        transport = {'connection-state': 'connected', 'ice-connection-state': 'connected',
+                     'ice-gathering-state': 'complete'}
+        self.sender.peer = Mock()
+        self.sender.peer.get_property.side_effect = lambda key: SimpleNamespace(value_nick=transport[key])
+        self.sender.refresh_selected_pair = Mock(return_value=('host', 'relay'))
+        self.sender.congestion.get_property.return_value = 3_000_000
+        self.sender.transport_changed()
+        self.sender.congestion.set_property.assert_called_once_with('estimated-bitrate', 2_000_000)
+
+        self.sender.congestion.set_property.reset_mock()
+        transport['connection-state'] = 'disconnected'
+        self.sender.transport_changed()
+        transport['connection-state'] = 'connected'
+        self.sender.transport_changed()
+        self.sender.congestion.set_property.assert_not_called()
 
 
 if __name__ == '__main__':

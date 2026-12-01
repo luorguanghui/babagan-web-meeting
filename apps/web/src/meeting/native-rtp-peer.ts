@@ -132,6 +132,19 @@ export class NativeRtpPeer {
     if (this.socket.readyState < 2) this.socket.close();
   }
 
+  waitForClose(): Promise<void> {
+    if (this.socket.readyState === 3) return Promise.resolve();
+    return new Promise(resolve => {
+      const finish = () => {
+        clearTimeout(timer);
+        this.socket.removeEventListener('close', finish);
+        resolve();
+      };
+      const timer = setTimeout(finish, 1_000);
+      this.socket.addEventListener('close', finish);
+    });
+  }
+
   private open = (): void => {
     if (this.socket.protocol !== NATIVE_RTP_PROTOCOL || !this.send({ type: 'start', ...this.settings })) {
       this.interrupted();

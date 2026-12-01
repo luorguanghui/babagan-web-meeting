@@ -1,4 +1,4 @@
-export interface TimedFrame { frame: Buffer; index: number; captureUs: number }
+export interface TimedFrame { frame: Buffer; index: number; captureUs: number; refreshEpoch?: number }
 export type CaptureFrameStage = 'dxgi' | 'filtered';
 export class FrameClock {
   private readonly frames = new Map<number, Buffer>();

@@ -77,9 +77,9 @@ describe('desktop capture authorization', () => {
     expect(JSON.parse((await offer)[0].toString()).type).toBe('offer');
     expect(runtime.start).toHaveBeenCalledOnce();
     expect(runtime.start).toHaveBeenLastCalledWith(format, expect.anything(), expect.any(Function),
-      { monitorHandle: '65537', videoBitrate: 8_928_571 });
+      { monitorHandle: '65537' });
     socket.send(JSON.stringify({ type: 'bitrate', maxBitrate: 4_000_000 }));
-    await vi.waitFor(() => expect(control).toHaveBeenCalledWith({ type: 'video-bitrate', videoBitrate: 3_571_428 }));
+    await vi.waitFor(() => expect(control).toHaveBeenCalledWith({ type: 'bitrate', maxBitrate: 4_000_000 }));
     expect(runtime.start).toHaveBeenCalledOnce();
     expect(video).not.toHaveBeenCalled();
     expect(probeNvenc).not.toHaveBeenCalled();

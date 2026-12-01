@@ -10,7 +10,7 @@ import { ProjectPeerReceiver } from './software-media/peer-receiver.js';
 import type { ProjectStats } from './software-media/encoder.js';
 
 import { inspectP2pMediaHealth, type P2pMediaHealth } from './p2p-media-health.js';
-import { readRtpVideoEncoder } from './native-screen-sdp.js';
+import { hasActiveMedia, readRtpVideoEncoder, supportsNativeRtpRetry } from './native-screen-sdp.js';
 import { belongsToIceGather, hasIceRestartSdp, iceRestartGeneration, iceUsernameFragments } from './p2p-ice.js';
 import { viewerLinkKey, type ScreenQualitySource } from './screen-share-quality.js';
 import { iceElapsedMs, incrementIceCounter, type ScreenIceAttemptReason,
@@ -67,6 +67,8 @@ interface ViewerPcSession {
   project?: ProjectPeerReceiver;
   pc: RTCPeerConnection;
   rtpVideoEncoder?: ScreenQualitySource['rtpVideoEncoder'];
+  nativeVideoRejected?: boolean;
+  supportsNativeRtpRetry?: boolean;
   iceTransportPolicy: RTCIceTransportPolicy;
   startedAt: number;
   attemptReason: ScreenIceAttemptReason;
@@ -206,6 +208,7 @@ export class P2pViewerController {
     this.stream = previousStream;
     const session = this.createSession(attemptReason, generation);
     session.rtpVideoEncoder = readRtpVideoEncoder(sdp);
+    session.supportsNativeRtpRetry = session.rtpVideoEncoder === 'nvenc' && supportsNativeRtpRetry(sdp);
     session.supportsIceRestart = hasIceRestartSdp(sdp, '1');
     session.recoveringPeer = recoveringPeer;
     session.recoveryReason = recoveryReason;
@@ -229,7 +232,10 @@ export class P2pViewerController {
       await session.pc.setRemoteDescription({ type: 'offer', sdp });
       if (!this.ownsSession(session)) return;
       const answer = await session.pc.createAnswer();
+      if (!this.ownsSession(session)) return;
       const answerSdp = answer.sdp !== undefined ? configureOpusSdp(answer.sdp) : undefined;
+      session.nativeVideoRejected = session.rtpVideoEncoder === 'nvenc' && answerSdp !== undefined
+        && /^v=0\r?\n/.test(answerSdp) && !hasActiveMedia(answerSdp, 'video');
       const answerWithSdp = answerSdp !== undefined ? { ...answer, sdp: answerSdp } : answer;
       await session.pc.setLocalDescription(answerWithSdp);
       if (!this.ownsSession(session)) return;
@@ -237,6 +243,7 @@ export class P2pViewerController {
       const signaledSdp = session.detachRemoteControl ? advertiseRemoteControl(answerWithSdp.sdp) : answerWithSdp.sdp;
       if (session.generation === undefined) this.signaling.sendAnswer(this.sharerIdentity, signaledSdp);
       else this.signaling.sendAnswer(this.sharerIdentity, signaledSdp, session.generation);
+      if (session.nativeVideoRejected) { this.closePc(session); return; }
       await this.flushCandidates(session);
       if (!this.ownsSession(session)) return;
       this.armMediaTimer(session);
@@ -420,6 +427,8 @@ export class P2pViewerController {
     this.lastIceRetry = { reason, at: this.now() };
     if (this.iceTransportPolicy === 'all' && !this.explicitSfu) this.signaling.resumeConnection?.();
     const session = this.session;
+    if (session?.supportsNativeRtpRetry && session.generation
+      && this.signaling.sendIceRestart?.(this.sharerIdentity, session.generation)) return;
     if (reason === 'direct-probe' && this.state === 'turn' && session?.supportsIceRestart && session.generation) {
       if (session.iceRestartRequested || !session.localIceEnded || session.pc.iceGatheringState !== 'complete') return;
       if (this.signaling.sendIceRestart?.(this.sharerIdentity, session.generation)) {
@@ -542,7 +551,7 @@ export class P2pViewerController {
   }
 
   private async sampleMediaHealth(session: ViewerPcSession): Promise<void> {
-    if (!this.ownsSession(session) || session.fallbackPending) return;
+    if (!this.ownsSession(session) || session.fallbackPending || session.nativeVideoRejected) return;
     try {
       const health = inspectP2pMediaHealth(await session.pc.getStats());
       const project = session.project?.getStats();
@@ -566,7 +575,9 @@ export class P2pViewerController {
       }
       // Receiving undecodable packets does not mean the picture is moving.
       const progressed = health.framesDecoded > session.lastFramesDecoded;
-      const poorQuality = this.observeQuality(session, health);
+      // Native RTP applies its own congestion control while frames keep decoding.
+      // Keep its hard decode-stall and ICE recovery paths active.
+      const poorQuality = session.rtpVideoEncoder !== 'nvenc' && this.observeQuality(session, health);
       session.lastBytesReceived = health.bytesReceived;
       session.lastFramesDecoded = health.framesDecoded;
       if (progressed) {
@@ -711,7 +722,7 @@ export class P2pViewerController {
   }
 
   private handleLocalCandidate(session: ViewerPcSession, event: RTCPeerConnectionIceEvent): void {
-    if (!this.ownsSession(session) || this.sharerIdentity === undefined) return;
+    if (!this.ownsSession(session) || this.sharerIdentity === undefined || session.nativeVideoRejected) return;
     if (session.iceRestartRequested && !belongsToIceGather(session.pc, event, session.restartLocalIceFragments)) return;
     if (!event.candidate) session.localIceEnded = true;
     if (event.candidate) {
@@ -766,7 +777,7 @@ export class P2pViewerController {
   }
 
   private handleIceConnectionState(session: ViewerPcSession): void {
-    if (!this.ownsSession(session)) return;
+    if (!this.ownsSession(session) || session.nativeVideoRejected) return;
     const state = session.pc.iceConnectionState;
     if (state === 'connected' || state === 'completed') {
       this.clearDisconnectTimer(session);
@@ -903,6 +914,7 @@ export class P2pViewerController {
     if (this.closed || this.explicitSfu || this.iceTransportPolicy !== 'all'
       || this.sharerIdentity === undefined || this.autoRetryTimer !== undefined
       || (this.state !== 'livekit' && this.state !== 'turn')
+      || (this.state === 'turn' && this.session?.rtpVideoEncoder === 'nvenc')
       || (this.session && (this.session.iceRestartRequested || this.isRemoteControlEngaged?.(this.session.pc)))) return;
     const backoffDelay = P2P_AUTO_RETRY_DELAYS_MS[Math.min(this.autoRetryAttempt, P2P_AUTO_RETRY_DELAYS_MS.length - 1)];
     // Early relay media can arrive while STUN/direct candidate checks are

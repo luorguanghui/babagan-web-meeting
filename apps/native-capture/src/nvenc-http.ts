@@ -37,6 +37,8 @@ interface Client { bitrate: number; codec: NativeVideoCodec; encoder?: Encoder }
 interface Viewers {
   bitrate: number; codec: NativeVideoCodec; outputs: Set<NvencOutput>;
   awaitingFirst: boolean; currentKey?: NvencFrame;
+  lastFrame?: Pick<NvencFrame, 'index' | 'captureUs'>;
+  refreshPending?: boolean;
 }
 interface NvencOutput {
   isOpen(): boolean;
@@ -44,7 +46,11 @@ interface NvencOutput {
   onError(message: string): void;
   onClose(): void;
 }
-export interface NativeNvencSubscription { stop(): void; currentKey(): NvencFrame | undefined }
+export interface NativeNvencSubscription {
+  stop(): void;
+  currentKey(): NvencFrame | undefined;
+  refreshStillFrame(): void;
+}
 class NvencSubscriptionError extends Error {
   constructor(readonly status: number, readonly code: string, message: string) { super(message); }
 }
@@ -52,6 +58,7 @@ class NvencSubscriptionError extends Error {
 export class CaptureNvencStreams {
   format?: NativeCaptureFormat;
   private latest?: TimedFrame;
+  private captureEpoch = 0;
   private readonly cadence = new FrameCadence();
   private closed = false;
   private readonly clients = new Map<NvencOutput, Client>();
@@ -62,9 +69,12 @@ export class CaptureNvencStreams {
 
   clearLatest() {
     this.latest = undefined;
+    this.captureEpoch++;
     for (const [encoder, viewers] of this.processes) {
       viewers.awaitingFirst = false;
       viewers.currentKey = undefined;
+      viewers.lastFrame = undefined;
+      viewers.refreshPending = false;
       encoder.clearWaitingFrame();
     }
   }
@@ -121,6 +131,17 @@ export class CaptureNvencStreams {
       },
       currentKey: () => {
         return active.encoder && this.clients.has(output) ? this.processes.get(active.encoder)?.currentKey : undefined;
+      },
+      refreshStillFrame: () => {
+        const encoder = active.encoder;
+        const latest = this.latest;
+        const viewers = encoder && this.processes.get(encoder);
+        if (!encoder || !latest || !viewers || !this.clients.has(output) || viewers.refreshPending
+          || viewers.lastFrame?.index !== latest.index || viewers.lastFrame.captureUs !== latest.captureUs) return;
+        // The encoder has finished the newest captured picture. Feed those same pixels
+        // at idle cadence, keeping the live reference chain and avoiding a new IDR.
+        viewers.refreshPending = true;
+        if (!encoder.push({ ...latest, refreshEpoch: this.captureEpoch })) viewers.refreshPending = false;
       }
     };
     this.startWaiting();
@@ -149,8 +170,13 @@ export class CaptureNvencStreams {
       try {
         const encoder = this.createEncoder({ ffmpeg: this.ffmpeg, width, height, frameRate, bitrate: client.bitrate, codec: client.codec,
           onFrame: frame => {
+            if (frame.refreshEpoch !== undefined && frame.refreshEpoch !== this.captureEpoch) return;
+            // New input may also have replaced a repeat waiting for FFmpeg's stdin.
+            viewers.refreshPending = false;
             viewers.awaitingFirst = false;
-            viewers.currentKey = frame.keyframe && frame.index === this.latest?.index ? frame : undefined;
+            viewers.lastFrame = { index: frame.index, captureUs: frame.captureUs };
+            viewers.currentKey = frame.keyframe && frame.index === this.latest?.index && frame.captureUs === this.latest.captureUs
+              ? frame : undefined;
             for (const subscriber of viewers.outputs) subscriber.onFrame(frame);
           },
           onError: () => {
@@ -196,7 +222,7 @@ export class CaptureNvencStreams {
     }
     const header = Buffer.allocUnsafe(13);
     header.writeUInt32BE(9 + frame.data.byteLength);
-    header.writeBigUInt64BE(BigInt(frame.captureUs), 4);
+    header.writeBigUInt64BE(BigInt(frame.refreshEpoch === undefined ? frame.captureUs : Date.now() * 1000), 4);
     header[12] = Number(frame.keyframe);
     response.cork();
     try { response.write(header); response.write(frame.data); }

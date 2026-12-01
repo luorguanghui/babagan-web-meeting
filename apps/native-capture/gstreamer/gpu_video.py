@@ -3,12 +3,15 @@
 from collections import deque
 import ctypes
 from ctypes import wintypes
+from itertools import count
 import json
 import os
+from pathlib import Path
 import re
 import struct
 import threading
 import time
+from uuid import UUID
 
 
 _D3D11 = 'memory:D3D11Memory'
@@ -61,18 +64,104 @@ def _make(gst, name):
     return element
 
 
-def _encoder(gst, codec, caps, adapter_luid):
+def _make_adapter_bridge(gst, glib, source_device, destination_device):
+    name = 'babaganadapterbridge'
+    path = Path(__file__).with_name('gstbabaganadapterbridge.dll')
+    if not path.is_file():
+        return None
+    try:
+        gst.Plugin.load_file(str(path.resolve()))
+        bridge = _make(gst, name)
+    except (glib.Error, OSError, ValueError):
+        return None
+    bridge.set_property('source-device', source_device)
+    bridge.set_property('destination-device', destination_device)
+    return bridge
+
+
+def _monitor_adapter_luid(monitor_handle):
+    """Resolve the actual DXGI owner of the authorized HMONITOR."""
+    if os.name != 'nt':
+        return None
+
+    class OutputDesc(ctypes.Structure):
+        _fields_ = [('name', wintypes.WCHAR * 32), ('rect', wintypes.RECT),
+                    ('attached', wintypes.BOOL), ('rotation', ctypes.c_int), ('monitor', wintypes.HMONITOR)]
+
+    class AdapterDesc(ctypes.Structure):
+        _fields_ = [('description', wintypes.WCHAR * 128), ('vendor_id', wintypes.UINT),
+                    ('device_id', wintypes.UINT), ('subsystem_id', wintypes.UINT), ('revision', wintypes.UINT),
+                    ('video_memory', ctypes.c_size_t), ('system_memory', ctypes.c_size_t),
+                    ('shared_memory', ctypes.c_size_t), ('luid_low', wintypes.DWORD), ('luid_high', wintypes.LONG),
+                    ('flags', wintypes.UINT)]
+
+    pointer = ctypes.c_void_p
+    hresult = ctypes.c_long
+
+    def method(instance, slot, result, *types):
+        vtable = ctypes.cast(instance, ctypes.POINTER(ctypes.POINTER(pointer))).contents
+        return ctypes.WINFUNCTYPE(result, pointer, *types)(vtable[slot])
+
+    def release(instance):
+        method(instance, 2, wintypes.ULONG)(instance)  # IUnknown::Release
+
+    factory = pointer()
+    iid = (ctypes.c_ubyte * 16).from_buffer_copy(UUID('770aae78-f26f-4dba-a829-253c83d1b387').bytes_le)
+    create_factory = ctypes.WinDLL('dxgi.dll', winmode=0x800).CreateDXGIFactory1  # System32
+    create_factory.restype = hresult
+    create_factory.argtypes = [pointer, ctypes.POINTER(pointer)]
+    if create_factory(iid, ctypes.byref(factory)) < 0:
+        return None
+    try:
+        enum_adapters = method(factory, 12, hresult, wintypes.UINT, ctypes.POINTER(pointer))
+        for adapter_index in count():
+            adapter = pointer()
+            if enum_adapters(factory, adapter_index, ctypes.byref(adapter)) < 0:
+                return None
+            try:
+                enum_outputs = method(adapter, 7, hresult, wintypes.UINT, ctypes.POINTER(pointer))
+                for output_index in count():
+                    output = pointer()
+                    if enum_outputs(adapter, output_index, ctypes.byref(output)) < 0:
+                        break
+                    try:
+                        desc = OutputDesc()
+                        if method(output, 7, hresult, ctypes.POINTER(OutputDesc))(output, ctypes.byref(desc)) < 0:
+                            continue
+                        if desc.monitor == monitor_handle and desc.attached:
+                            adapter_desc = AdapterDesc()
+                            if method(adapter, 10, hresult, ctypes.POINTER(AdapterDesc))(adapter, ctypes.byref(adapter_desc)) < 0:
+                                return None
+                            return (adapter_desc.luid_high << 32) | adapter_desc.luid_low
+                    finally:
+                        release(output)
+            finally:
+                release(adapter)
+    finally:
+        release(factory)
+
+
+def _encoder(gst, codec, caps, adapter_luid, *, monitor_luid=None):
+    preferred_name = f'nvd3d11{codec}enc'
     selector = re.compile(r'nvd3d11' + codec + r'(?:device[0-9]+)?enc')
     factories = sorted(gst.Registry.get().get_feature_list_by_plugin('nvcodec'),
-                       key=lambda factory: factory.get_name())
+                       key=lambda factory: (factory.get_name() != preferred_name, factory.get_name()))
+    alternate = None
     for factory in factories:
         if not selector.fullmatch(factory.get_name()):
             continue
         element = factory.create(None)
         if element is None or not element.get_static_pad('sink').get_pad_template_caps().can_intersect(caps):
             continue
-        if adapter_luid is None or element.get_property('adapter-luid') == adapter_luid:
+        luid = element.get_property('adapter-luid')
+        if adapter_luid is not None and luid != adapter_luid:
+            continue
+        if monitor_luid is None or luid == monitor_luid:
             return element
+        if alternate is None:
+            alternate = element
+    if alternate is not None:
+        return alternate
     raise ValueError('No matching Direct3D11 NVENC encoder for this display and format')
 
 
@@ -108,25 +197,34 @@ def create(gst, pipeline, *, codec, width, height, fps, bitrate_bps, monitor_han
     if adapter_luid is not None and (type(adapter_luid) is not int or not -(2 ** 63) <= adapter_luid < 2 ** 63):
         raise ValueError('Invalid GPU adapter')
     secure = _validate_secure_capture(secure_capture)
+    monitor_luid = _monitor_adapter_luid(monitor_handle)
+    if monitor_luid is None:
+        raise ValueError('The authorized monitor has no active DXGI adapter')
     source = _make(gst, 'd3d11screencapturesrc')
     gst.util_set_object_arg(source, 'capture-api', 'dxgi')
     source.set_property('monitor-handle', monitor_handle)
     source.set_property('show-cursor', True)
     return _build(gst, pipeline, source, codec, width, height, fps, bitrate_bps, adapter_luid,
-                  verify_dxgi=True, secure_capture=secure)
+                  verify_dxgi=True, monitor_luid=monitor_luid, secure_capture=secure)
 
 
 def _build(gst, pipeline, source, codec, width, height, fps, bitrate_bps, adapter_luid, *,
-           verify_dxgi=False, secure_capture=None):
+           verify_dxgi=False, monitor_luid=None, secure_capture=None):
     glib, d3d11, video = _libraries()
     bgra_caps = gst.Caps.from_string(f'video/x-raw({_D3D11}),format=BGRA,framerate={fps}/1,pixel-aspect-ratio=1/1')
-    nv12_caps = gst.Caps.from_string(f'video/x-raw({_D3D11}),format=NV12,width={width},height={height},'
-                                    f'framerate={fps}/1,pixel-aspect-ratio=1/1,colorimetry=bt709')
-    encoder = _encoder(gst, codec, nv12_caps, adapter_luid)
+    nv12_fields = f'format=NV12,width={width},height={height},framerate={fps}/1,pixel-aspect-ratio=1/1,colorimetry=bt709'
+    nv12_caps = gst.Caps.from_string(f'video/x-raw({_D3D11}),{nv12_fields}')
+    encoder = _encoder(gst, codec, nv12_caps, adapter_luid, monitor_luid=monitor_luid)
     luid = encoder.get_property('adapter-luid')
     device = d3d11.D3D11Device.new_for_adapter_luid(luid, 0)
     if device is None or not device.get_property('hardware') or device.get_property('vendor-id') != 0x10de:
         raise ValueError('The NVIDIA Direct3D11 adapter could not be initialized')
+    cross_adapter = monitor_luid is not None and monitor_luid != luid
+    capture_device = device
+    if cross_adapter:
+        capture_device = d3d11.D3D11Device.new_for_adapter_luid(monitor_luid, 0)
+        if capture_device is None or not capture_device.get_property('hardware'):
+            raise ValueError('The display Direct3D11 adapter could not be initialized')
     rate, vbv = _video_rate(bitrate_bps)
     for name, value in {'gop-size': fps * 2, 'bframes': 0, 'rc-lookahead': 0, 'zerolatency': True,
                         'bitrate': rate, 'vbv-buffer-size': vbv}.items():
@@ -141,11 +239,32 @@ def _build(gst, pipeline, source, codec, width, height, fps, bitrate_bps, adapte
     bgra = _make(gst, 'capsfilter')
     bgra.set_property('caps', bgra_caps)
     convert = _make(gst, 'd3d11convert')
-    convert.set_property('adapter', device.get_property('adapter'))
+    convert.set_property('adapter', capture_device.get_property('adapter'))
     if not verify_dxgi and source.find_property('adapter') is not None:
-        source.set_property('adapter', device.get_property('adapter'))
+        source.set_property('adapter', capture_device.get_property('adapter'))
     nv12 = _make(gst, 'capsfilter')
     nv12.set_property('caps', nv12_caps)
+    ordinary_elements = (source, bgra, convert, nv12)
+    capture_context_elements = (source, convert)
+    bridge = None
+    if cross_adapter:
+        # D3D11 textures are local to their adapter. Resize and convert on the
+        # display GPU before transferring just the NV12 planes to NVIDIA.
+        bridge = _make_adapter_bridge(gst, glib, capture_device, device)
+        if bridge is not None:
+            ordinary_elements += (bridge,)
+        else:
+            download = _make(gst, 'd3d11download')
+            download.set_property('adapter', capture_device.get_property('adapter'))
+            staging = _make(gst, 'capsfilter')
+            staging.set_property('caps', gst.Caps.from_string(f'video/x-raw,{nv12_fields}'))
+            upload = _make(gst, 'd3d11upload')
+            upload.set_property('adapter', device.get_property('adapter'))
+            ordinary_elements += (download, staging, upload)
+            capture_context_elements += (download,)
+        uploaded = _make(gst, 'capsfilter')
+        uploaded.set_property('caps', nv12_caps)
+        ordinary_elements += (uploaded,)
     queue = _make(gst, 'queue')
     queue.set_property('max-size-buffers', 2)
     queue.set_property('max-size-bytes', 0)
@@ -171,22 +290,30 @@ def _build(gst, pipeline, source, codec, width, height, fps, bitrate_bps, adapte
         secure_src.set_property('caps', gst.Caps.from_string(
             f'video/x-raw,format=BGRA,width={width},height={height},framerate={fps}/1,pixel-aspect-ratio=1/1'))
         secure_upload = _make(gst, 'd3d11upload')
+        secure_upload.set_property('adapter', device.get_property('adapter'))
         secure_bgra = _make(gst, 'capsfilter')
         secure_bgra.set_property('caps', gst.Caps.from_string(
             f'video/x-raw({_D3D11}),format=BGRA,width={width},height={height},framerate={fps}/1,pixel-aspect-ratio=1/1'))
+        secure_convert = _make(gst, 'd3d11convert')
+        secure_convert.set_property('adapter', device.get_property('adapter'))
+        secure_nv12 = _make(gst, 'capsfilter')
+        secure_nv12.set_property('caps', nv12_caps)
+        secure_elements = (secure_src, secure_upload, secure_bgra, secure_convert, secure_nv12)
 
-        for element in (source, bgra, secure_src, secure_upload, secure_bgra, selector, convert, nv12, queue, encoder, output):
+        for element in (*ordinary_elements, *secure_elements, selector, queue, encoder, output):
             pipeline.add(element)
-        if not source.link(bgra) or not secure_src.link(secure_upload) or not secure_upload.link(secure_bgra):
-            raise ValueError('Failed to link secure desktop capture branch')
+        for branch in (ordinary_elements, secure_elements):
+            if not all(before.link(after) for before, after in zip(branch, branch[1:])):
+                raise ValueError('Failed to link a desktop capture branch')
         dxgi_pad = selector.request_pad_simple('sink_%u')
         secure_pad = selector.request_pad_simple('sink_%u')
         if (dxgi_pad is None or secure_pad is None
-                or bgra.get_static_pad('src').link(dxgi_pad) != gst.PadLinkReturn.OK
-                or secure_bgra.get_static_pad('src').link(secure_pad) != gst.PadLinkReturn.OK):
+                or ordinary_elements[-1].get_static_pad('src').link(dxgi_pad) != gst.PadLinkReturn.OK
+                or secure_nv12.get_static_pad('src').link(secure_pad) != gst.PadLinkReturn.OK):
             raise ValueError('Failed to attach capture inputs to input-selector')
         selector.set_property('active-pad', dxgi_pad)
-        elements = (selector, convert, nv12, queue, encoder, output)
+        elements = (selector, queue, encoder, output)
+        converted = selector
         secure_bridge = {
             'config': secure_capture,
             'pipeline': pipeline,
@@ -200,16 +327,20 @@ def _build(gst, pipeline, source, codec, width, height, fps, bitrate_bps, adapte
             'fps': fps,
         }
     else:
-        elements = (source, bgra, convert, nv12, queue, encoder, output)
+        elements = (*ordinary_elements, queue, encoder, output)
+        converted = ordinary_elements[-1]
         for element in elements:
             pipeline.add(element)
 
-    # The converter and the encoder share a device on the monitor's adapter.
-    # DXGI resolves the HMONITOR itself. The raw pad guards reject a display
-    # that actually belongs to another adapter or falls back to WGC.
+    # Keep the ordinary capture on its display adapter and give all NVIDIA-side
+    # elements the encoding context. Same-adapter capture stays in GPU memory.
     pipeline.set_context(d3d11.d3d11_context_new(device))
-    return GpuVideo(gst, glib, d3d11, video, device, source, nv12, encoder, elements, bitrate_bps, verify_dxgi,
-                    secure_bridge=secure_bridge)
+    if cross_adapter:
+        context = d3d11.d3d11_context_new(capture_device)
+        for element in capture_context_elements:
+            element.set_context(context)
+    return GpuVideo(gst, glib, d3d11, video, device, source, converted, encoder, elements, bitrate_bps, verify_dxgi,
+                    monitor_luid=monitor_luid, adapter_bridge=bridge, secure_bridge=secure_bridge)
 
 
 class _WinPipeClient:
@@ -290,8 +421,8 @@ class _WinPipeClient:
 
 
 class GpuVideo:
-    def __init__(self, gst, glib, d3d11, video, device, source, nv12, encoder, elements, bitrate_bps, verify_dxgi,
-                 secure_bridge=None):
+    def __init__(self, gst, glib, d3d11, video, device, source, converted, encoder, elements, bitrate_bps, verify_dxgi,
+                 monitor_luid=None, adapter_bridge=None, secure_bridge=None):
         self.gst, self.glib, self.d3d11, self.video = gst, glib, d3d11, video
         self.device = device
         self.elements = elements
@@ -299,6 +430,8 @@ class GpuVideo:
         self.verify_dxgi = verify_dxgi
         self.encoder_pad = self.encoder.get_static_pad('src')
         self._luid = device.get_property('adapter-luid')
+        self._capture_luid = self._luid if monitor_luid is None else monitor_luid
+        self._adapter_bridge = adapter_bridge
         self._lock = threading.Lock()
         self._failed = False
         self._stopped = False
@@ -312,8 +445,10 @@ class GpuVideo:
         self._rtp_window = deque(maxlen=240)
         self._rtp_total_ns = 0
         self._secure_bridge = secure_bridge
-        self._secure_active = False
-        self._awaiting_dxgi_resume = False
+        self._desktop_lock = threading.Lock()
+        self._secure_desktop = False
+        self._secure_selected = False
+        self._last_desktop_pts = -1
         self._secure_pipe = None
         self._secure_thread = None
         self._last_secure_pts = -1
@@ -322,12 +457,14 @@ class GpuVideo:
                        'encoderKeyEvents': 0, 'captureToRtpMatchedFrames': 0,
                        'secureDesktopFrames': 0}
         for pad, stage in ((self.source.get_static_pad('src'), 'capture'),
-                           (nv12.get_static_pad('src'), 'convert'),
+                           (converted.get_static_pad('src'), 'convert'),
                            (self.encoder.get_static_pad('sink'), 'encoder')):
             pad.add_probe(gst.PadProbeType.BUFFER, self._raw_frame, stage)
         if secure_bridge is not None:
             secure_bridge['secure_bgra'].get_static_pad('src').add_probe(
                 gst.PadProbeType.BUFFER, self._raw_frame, 'secure_capture')
+            secure_bridge['dxgi_pad'].add_probe(gst.PadProbeType.BUFFER, self._select_desktop_input, False)
+            secure_bridge['secure_pad'].add_probe(gst.PadProbeType.BUFFER, self._select_desktop_input, True)
         self.encoder_pad.add_probe(gst.PadProbeType.BUFFER, self._encoded_frame)
         self.encoder_pad.add_probe(gst.PadProbeType.EVENT_UPSTREAM, self._key_event)
 
@@ -347,15 +484,26 @@ class GpuVideo:
         if thread is not None and thread.is_alive():
             thread.join(timeout=1.0)
 
-    def _switch_input_pad(self, use_secure):
-        bridge = self._secure_bridge
-        if bridge is None or self._stopped or self._failed:
-            return False
-        target = bridge['secure_pad'] if use_secure else bridge['dxgi_pad']
-        if bridge['selector'].get_property('active-pad') != target:
-            bridge['selector'].set_property('active-pad', target)
-            self.request_keyframe()
-        return False
+    def _select_desktop_input(self, pad, info, use_secure):
+        buffer = info.get_buffer()
+        if buffer is None:
+            return self.gst.PadProbeReturn.OK
+        pts = self._running_pts(pad, buffer)
+        with self._desktop_lock:
+            if self._stopped or self._failed or self._secure_desktop != use_secure:
+                return self.gst.PadProbeReturn.DROP
+            if pts != self.gst.CLOCK_TIME_NONE:
+                if pts <= self._last_desktop_pts:
+                    return self.gst.PadProbeReturn.DROP
+                self._last_desktop_pts = pts
+            if self._secure_selected != use_secure:
+                # Switch on this frame's streaming thread. Deferring to the signaling
+                # loop can lose the only updated frame of a static secure desktop.
+                # Target its timestamp so older frames already queued cannot take the IDR.
+                self.request_keyframe(pts)
+                self._secure_bridge['selector'].set_property('active-pad', pad)
+                self._secure_selected = use_secure
+        return self.gst.PadProbeReturn.OK
 
     def _run_secure_reader(self):
         bridge = self._secure_bridge
@@ -392,34 +540,15 @@ class GpuVideo:
                 payload = pipe.read_exact(payload_len)
                 if payload is None:
                     break
-                if pkt_type == _SECURE_STATE:
-                    is_secure = len(payload) >= 1 and payload[0] != 0
-                    with self._lock:
-                        if is_secure:
-                            self._secure_active = True
-                            self._awaiting_dxgi_resume = False
-                        elif self._secure_active:
-                            self._awaiting_dxgi_resume = True
-                    if is_secure:
-                        self.glib.idle_add(self._switch_input_pad, True)
-                    else:
-                        # Switch back after a short grace window if DXGI has not already resumed on its own probe.
-                        def fallback_back():
-                            with self._lock:
-                                if not self._awaiting_dxgi_resume:
-                                    return False
-                                self._awaiting_dxgi_resume = False
-                                self._secure_active = False
-                            return self._switch_input_pad(False)
-                        self.glib.timeout_add(180, fallback_back)
+                if pkt_type == _SECURE_STATE and payload and payload[0] in (0, 1):
+                    with self._desktop_lock:
+                        self._secure_desktop = payload[0] == 1
                 elif pkt_type == _SECURE_BGRA_FRAME:
                     if pkt_w != width or pkt_h != height or len(payload) != expected_bytes:
                         continue
-                    with self._lock:
-                        if not self._secure_active:
-                            self._secure_active = True
-                            self._awaiting_dxgi_resume = False
-                            self.glib.idle_add(self._switch_input_pad, True)
+                    with self._desktop_lock:
+                        if not self._secure_desktop:
+                            continue
                     clock = bridge['pipeline'].get_clock()
                     if clock is None:
                         continue
@@ -438,15 +567,12 @@ class GpuVideo:
             # Secure desktop bridge is optional; never tear down the active DXGI pipeline.
             pass
         finally:
+            with self._desktop_lock:
+                self._secure_desktop = False
             with self._lock:
-                was_secure = self._secure_active
-                self._secure_active = False
-                self._awaiting_dxgi_resume = False
                 self._secure_pipe = None
             if pipe is not None:
                 pipe.close()
-            if was_secure and not self._stopped and not self._failed:
-                self.glib.idle_add(self._switch_input_pad, False)
 
     def observe_rtp(self, pad):
         """Measure the first actual RTP packet for each matched captured frame."""
@@ -465,12 +591,13 @@ class GpuVideo:
         with self._lock:
             self._bitrate = bitrate_bps
 
-    def request_keyframe(self):
+    def request_keyframe(self, running_time=None):
         with self._lock:
             self._force_count += 1
             count = self._force_count
             expected_event = self._stats['encoderKeyEvents'] + 1
-        event = self.video.video_event_new_upstream_force_key_unit(self.gst.CLOCK_TIME_NONE, True, count)
+        pts = self.gst.CLOCK_TIME_NONE if running_time is None else running_time
+        event = self.video.video_event_new_upstream_force_key_unit(pts, True, count)
         accepted = self.encoder_pad.send_event(event)
         if not accepted:
             with self._lock:
@@ -480,12 +607,16 @@ class GpuVideo:
 
     def stats(self):
         encoder_rate = self.encoder.get_property('bitrate') * 1024
+        route = (self._adapter_bridge.get_property('route') if self._adapter_bridge is not None
+                 else 'direct' if self._capture_luid == self._luid else 'staging')
         with self._lock:
             result = {
                 **self._stats,
                 'bitrateTargetBps': self._bitrate,
                 'encoderBitrateBps': encoder_rate,
                 'encoderAdapterLuid': str(self._luid),
+                'captureAdapterLuid': str(self._capture_luid),
+                'adapterTransfer': route,
                 'forceKeyRequests': self._force_count,
                 'gpuVideoFailed': self._failed,
             }
@@ -530,26 +661,24 @@ class GpuVideo:
             return self._error('The authorized monitor could not be captured using DXGI')
         if not buffer.n_memory():
             return self._error('GPU video did not produce a Direct3D11 texture')
+        expected_luid = self._capture_luid if stage == 'capture' else self._luid
         for index in range(buffer.n_memory()):
             memory = buffer.peek_memory(index)
             if not self.d3d11.is_d3d11_memory(memory):
                 return self._error('GPU video negotiated a non-Direct3D11 memory buffer')
             device = getattr(memory.allocator, 'device', None)
-            if device is None or device.get_property('adapter-luid') != self._luid:
-                return self._error('The monitor and the NVIDIA encoder do not share a Direct3D11 adapter')
+            if device is None and self._adapter_bridge is not None:
+                device = self._adapter_bridge.emit('texture-device', memory)
+            if device is None or device.get_property('adapter-luid') != expected_luid:
+                return self._error('GPU video received a texture from an unexpected Direct3D11 adapter')
 
         now = time.perf_counter_ns()
         pts = self._running_pts(pad, buffer)
-        resume_dxgi = False
         with self._lock:
             stat_stage = 'capture' if stage == 'secure_capture' else stage
             self._stats[stat_stage + 'Memory'] = self.d3d11.D3D11_MEMORY_NAME
             if stage == 'capture' and self.verify_dxgi:
                 self._stats['captureApi'] = 'dxgi'
-                if self._awaiting_dxgi_resume:
-                    self._awaiting_dxgi_resume = False
-                    self._secure_active = False
-                    resume_dxgi = True
             self._stats[stat_stage + 'SharedDevice'] = device == self.device
             if stage in ('capture', 'secure_capture'):
                 self._stats['capturedFrames'] += 1
@@ -568,8 +697,6 @@ class GpuVideo:
                     if pending and pending['input'] is None and (pending['pts'] is None or pts >= pending['pts']):
                         pending['input'] = pts
                         self._stats['lastKeyEventNextInputPtsNs'] = pts
-        if resume_dxgi:
-            self.glib.idle_add(self._switch_input_pad, False)
         return self.gst.PadProbeReturn.OK
 
     def _record_latency(self, name, started, now):

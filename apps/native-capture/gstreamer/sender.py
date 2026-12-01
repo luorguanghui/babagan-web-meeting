@@ -632,18 +632,21 @@ class Sender:
         self.last_state = None
         self.direct = False
         self.ice_types = (None, None)
+        self.last_resolved_path = None
         self.ice_transport = None
         self.ice_pair_handler = None
         self.video_rtp_sender = None
+        self.hevc_track = None
         self.clock_offset = None
         self.last_pts = {}
         self.waiting_for_key = True
         self.last_key_request = 0
         self.last_estimate = None
         self.requested_bitrate = MAX_BITRATE
-        self.requested_video_bitrate = MAX_BITRATE
-        self.add_twcc = False
-        self.transport_rate_seeded = False
+        self.audio_enabled = False
+        self.video_bitrate = 0
+        self.video_increase_pending = False
+        self.initial_wire_bitrate = INITIAL_PROBE_BITRATE
         self.failed = False
 
     def fail(self, message):
@@ -710,16 +713,10 @@ class Sender:
             else:
                 self.add_ice(candidate)
         elif kind == 'bitrate':
-            previous_bitrate = self.requested_bitrate
             self.requested_bitrate = self.valid_bitrate(command['maxBitrate'])
-            if previous_bitrate > 0:
-                scaled = int(self.requested_video_bitrate * self.requested_bitrate // previous_bitrate)
-                self.requested_video_bitrate = max(100_000, min(self.requested_bitrate, scaled))
             if self.congestion is not None:
                 self.congestion.set_property('max-bitrate', self.requested_bitrate)
             self.publish_estimate()
-        elif kind == 'video-bitrate' and self.gpu_video is not None:
-            self.gpu_video.set_bitrate(self.valid_bitrate(command['videoBitrate']))
         elif kind == 'control':
             message = command['message']
             if isinstance(message, str) and len(message) <= 2048 and self.can_send_control():
@@ -744,12 +741,15 @@ class Sender:
         parser_name, pay_name, encoding, media_caps = CODECS[codec]
         self.fps = fps
         self.requested_bitrate = self.valid_bitrate(options['maxBitrate'])
+        self.audio_enabled = options.get('audio') is True
         self.pipeline = gst.Pipeline.new('babagan-native-rtp')
         self.peer = self.make('webrtcbin')
         self.peer.set_property('bundle-policy', self.webrtc.WebRTCBundlePolicy.MAX_BUNDLE)
         policy = options.get('iceTransportPolicy', 'all')
         if policy not in ('all', 'relay'):
             raise ValueError('Unsupported ICE transport policy')
+        self.initial_wire_bitrate = min(self.requested_bitrate,
+                                        RELAY_START_BITRATE if policy == 'relay' else INITIAL_PROBE_BITRATE)
         if policy == 'relay':
             self.peer.set_property('ice-transport-policy', self.webrtc.WebRTCICETransportPolicy.RELAY)
         uplink_ipv4s, nice_local_ips = _discover_windows_physical_ips()
@@ -768,7 +768,6 @@ class Sender:
         for name in ('connection-state', 'ice-connection-state', 'ice-gathering-state'):
             self.peer.connect('notify::' + name, lambda *_: self.glib.idle_add(self.transport_changed))
         add_twcc = gst.ElementFactory.find('rtpgccbwe') is not None
-        self.add_twcc = add_twcc
         if add_twcc:
             self.peer.connect('request-aux-sender', self.make_congestion)
 
@@ -777,11 +776,9 @@ class Sender:
             handle = gpu['monitorHandle']
             if not isinstance(handle, str) or not handle.isascii() or not handle.isdecimal() or not 0 < int(handle) < 2**64:
                 raise ValueError('Invalid authorized DXGI output')
-            self.requested_video_bitrate = self.valid_bitrate(gpu['videoBitrate'])
-            initial_video_bps = (min(self.requested_video_bitrate, INITIAL_PROBE_BITRATE)
-                                 if add_twcc else self.requested_video_bitrate)
+            self.video_bitrate = self.video_budget(self.initial_wire_bitrate if add_twcc else self.requested_bitrate)
             self.gpu_video = gpu_video.create(gst, self.pipeline, codec=codec, width=width, height=height, fps=fps,
-                                              bitrate_bps=initial_video_bps, monitor_handle=int(handle),
+                                              bitrate_bps=self.video_bitrate, monitor_handle=int(handle),
                                               secure_capture=gpu.get('secureCapture'))
             video_elements = self.gpu_video.elements
             self.glib.timeout_add_seconds(1, self.publish_gpu_stats)
@@ -798,9 +795,11 @@ class Sender:
             pay.set_property('config-interval', -1)
             gst.util_set_object_arg(pay, 'aggregate-mode', 'zero-latency')
         profile = ',packetization-mode=(string)1' if codec == 'h264' else ''
-        self.attach_track((*video_elements, parser, pay),
-                          'video', encoding, 96, 90000, profile, add_twcc)
-        if options.get('audio') is True:
+        track = self.attach_track((*video_elements, parser, pay),
+                                  'video', encoding, 96, 90000, profile, add_twcc)
+        if codec == 'h265':
+            self.hevc_track = track
+        if self.audio_enabled:
             self.audio_source = self.source('audio/x-opus,channel-mapping-family=0,rate=48000,channels=2', 10)
             opus = self.make('rtpopuspay')
             opus.set_property('pt', 111)
@@ -825,7 +824,10 @@ class Sender:
                 self.channel.connect(signal, lambda *_: self.glib.idle_add(self.update_channel))
             self.channel.connect('on-message-string', self.receive_control)
         self.glib.timeout_add(500, self.poll_transport)
-        self.create_offer()
+        if self.hevc_track is not None:
+            self.glib.timeout_add(20, self.await_hevc_caps)
+        else:
+            self.create_offer()
 
     def pipeline_error(self, _bus, message):
         error, _ = message.parse_error()
@@ -893,40 +895,61 @@ class Sender:
             raise ValueError('GStreamer WebRTC RTP track could not link')
         if media == 'video' and self.gpu_video is not None:
             self.gpu_video.observe_rtp(sink)
+        return pay.get_static_pad('src'), transceiver, caps
 
     def make_congestion(self, *_):
         estimator = self.gst.ElementFactory.make('rtpgccbwe')
         if estimator is None:
             return None
-        initial = min(self.requested_bitrate, INITIAL_PROBE_BITRATE)
         estimator.set_property('min-bitrate', 100_000)
-        estimator.set_property('estimated-bitrate', initial)
+        estimator.set_property('estimated-bitrate', self.initial_wire_bitrate)
         estimator.set_property('max-bitrate', self.requested_bitrate)
         self.congestion = estimator
         estimator.connect('notify::estimated-bitrate', lambda *_: self.glib.idle_add(self.publish_estimate))
         return estimator
 
-    def _seed_transport_bitrate(self, direct):
+    def _seed_relay_bitrate(self):
         if self.congestion is None:
             return
-        current = self.congestion.get_property('estimated-bitrate')
-        if not direct:
-            relay_cap = min(self.requested_bitrate, RELAY_START_BITRATE)
-            if current > relay_cap:
-                self.congestion.set_property('estimated-bitrate', relay_cap)
-                current = relay_cap
-        if self.gpu_video is not None and self.requested_bitrate > 0:
-            ratio_bps = int(self.requested_video_bitrate * min(self.requested_bitrate, current) // self.requested_bitrate)
-            target_video = max(100_000, min(self.requested_video_bitrate, ratio_bps))
-            self.gpu_video.set_bitrate(target_video)
-        self.publish_estimate()
+        relay_cap = min(self.requested_bitrate, RELAY_START_BITRATE)
+        if self.congestion.get_property('estimated-bitrate') > relay_cap:
+            self.congestion.set_property('estimated-bitrate', relay_cap)
+
+    def wire_budget(self):
+        if self.congestion is None:
+            return self.requested_bitrate
+        return min(self.requested_bitrate, self.congestion.get_property('estimated-bitrate'))
+
+    def video_budget(self, wire_bps):
+        # Match screenVideoBitrateBudget in @meeting/contracts: 12% RTP overhead and Opus.
+        audio_bps = 128_000 if self.audio_enabled else 0
+        return max(100_000, wire_bps * 100 // 112 - audio_bps)
+
+    def set_video_bitrate(self, target):
+        self.gpu_video.set_bitrate(target)
+        self.video_bitrate = target
+
+    def apply_video_increase(self):
+        self.video_increase_pending = False
+        target = self.video_budget(self.wire_budget())
+        if not self.failed and 10 * target >= 11 * self.video_bitrate:
+            self.set_video_bitrate(target)
+        return False
 
     def publish_estimate(self):
-        if self.congestion is not None:
-            target = min(self.requested_bitrate, self.congestion.get_property('estimated-bitrate'))
-            if target != self.last_estimate and target > 0:
-                self.last_estimate = target
-                self.events.emit('estimated-bitrate', bitsPerSecond=target)
+        target = self.wire_budget()
+        if self.gpu_video is not None:
+            video = self.video_budget(target)
+            # The hardware encoder and pacer live in this process. Apply decreases
+            # here before sending another burst at the former bitrate.
+            if video < self.video_bitrate:
+                self.set_video_bitrate(video)
+            elif 10 * video >= 11 * self.video_bitrate and not self.video_increase_pending:
+                self.video_increase_pending = True
+                self.glib.timeout_add(300, self.apply_video_increase)
+        elif self.congestion is not None and target != self.last_estimate and target > 0:
+            self.last_estimate = target
+            self.events.emit('estimated-bitrate', bitsPerSecond=target)
         return False
 
     def request_keyframe(self):
@@ -996,8 +1019,29 @@ class Sender:
         return self.gst.Promise.new_with_change_func(
             lambda promise, *_: self.glib.idle_add(callback, promise), None, None)
 
+    def await_hevc_caps(self):
+        if self.failed or self.hevc_track is None:
+            return False
+        pad, transceiver, base_caps = self.hevc_track
+        caps = pad.get_current_caps()
+        if not caps or caps.is_empty():
+            return True
+        # Without the parsed SPS, the SDP defaults to HEVC level 3.1.
+        # Match the profile, tier and level the encoder is actually sending.
+        structure = caps.get_structure(0)
+        params = {key: structure.get_string(key) for key in ('profile-id', 'tier-flag', 'level-id')}
+        if not all(params.values()):
+            return True
+        offer_caps = base_caps.copy()
+        for key, value in params.items():
+            offer_caps.set_value(key, value)
+        offer_caps.set_value('tx-mode', 'SRST')
+        transceiver.set_property('codec-preferences', offer_caps)
+        self.hevc_track = None
+        return self.create_offer()
+
     def create_offer(self):
-        if self.peer is None or self.offer_started:
+        if self.peer is None or self.offer_started or self.hevc_track is not None:
             return False
         self.offer_started = True
         self.peer.emit('create-offer', None, self.promise(self.offer_created))
@@ -1105,15 +1149,18 @@ class Sender:
             was_connected = (self.last_state is not None
                              and self.last_state[0] == 'connected'
                              and self.last_state[1] in ('connected', 'completed'))
+            if 'relay' in self.ice_types:
+                if self.last_resolved_path != 'relay':
+                    self._seed_relay_bitrate()
+                self.last_resolved_path = 'relay'
+            elif self.direct:
+                self.last_resolved_path = 'direct'
+            if connected:
+                self.publish_estimate()
             if connected and not was_connected:
                 self.recalculate_latency()
                 if self.gpu_video is not None:
                     self.request_keyframe()
-                if not self.transport_rate_seeded:
-                    self.transport_rate_seeded = True
-                    self._seed_transport_bitrate(self.direct)
-            elif connected and was_connected and not self.direct and self.last_state[3]:
-                self._seed_transport_bitrate(False)
             if gathering == 'complete' and (not self.last_state or self.last_state[2] != 'complete'):
                 if self.offer_sent:
                     self.events.emit('candidate', candidate=None)
