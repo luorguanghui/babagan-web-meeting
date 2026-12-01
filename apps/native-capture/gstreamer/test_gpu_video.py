@@ -96,12 +96,14 @@ class GpuVideoSettingsTest(unittest.TestCase):
         class FakeEncoder:
             def __init__(self):
                 self.props = {'bitrate': 1000, 'vbv-buffer-size': 100}
+                self.changes = []
 
             def get_property(self, name):
                 return self.props[name]
 
             def set_property(self, name, value):
                 self.props[name] = value
+                self.changes.append((name, value))
 
         gv = object.__new__(gpu_video.GpuVideo)
         gv.encoder = FakeEncoder()
@@ -110,7 +112,32 @@ class GpuVideoSettingsTest(unittest.TestCase):
         gv.set_bitrate(2_000_000)
         self.assertEqual(gv.encoder.props['bitrate'], 1953)
         self.assertEqual(gv.encoder.props['vbv-buffer-size'], 100)
+        self.assertEqual(gv.encoder.changes, [('bitrate', 1953)])
         self.assertEqual(gv._bitrate, 2_000_000)
+
+    def test_set_bitrate_can_reset_vbv_to_the_new_rate_when_requested(self):
+        gv = object.__new__(gpu_video.GpuVideo)
+        gv.encoder = Mock()
+        gv.encoder.get_property.side_effect = {'bitrate': 98, 'vbv-buffer-size': 218}.get
+        gv._lock = gpu_video.threading.Lock()
+        gv._bitrate = 100_000
+
+        gv.set_bitrate(1_670_144, reset_rate_control=True)
+
+        self.assertEqual([call.args for call in gv.encoder.set_property.call_args_list],
+                         [('bitrate', 1631), ('vbv-buffer-size', 164)])
+        self.assertEqual(gv._bitrate, 1_670_144)
+
+    def test_set_bitrate_can_reset_vbv_after_the_target_was_already_applied(self):
+        gv = object.__new__(gpu_video.GpuVideo)
+        gv.encoder = Mock()
+        gv.encoder.get_property.side_effect = {'bitrate': 1631, 'vbv-buffer-size': 218}.get
+        gv._lock = gpu_video.threading.Lock()
+        gv._bitrate = 1_670_144
+
+        gv.set_bitrate(1_670_144, reset_rate_control=True)
+
+        gv.encoder.set_property.assert_called_once_with('vbv-buffer-size', 164)
 
 
 @unittest.skipUnless(os.name == 'nt', 'Direct3D11 needs Windows')

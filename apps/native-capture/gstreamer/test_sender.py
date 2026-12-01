@@ -255,6 +255,20 @@ class SenderPacketizationTest(unittest.TestCase):
         self.sender.update_packetization_path(path)
         return self.sender.packetization_epoch
 
+    def test_relay_switch_stops_probes_before_the_cached_path_updates(self):
+        self.sender.answer_received = self.sender.direct = True
+        self.sender.peer = Mock()
+        self.sender.peer.get_property.return_value.value_nick = 'connected'
+        transport = self.sender.ice_transport = Mock()
+        def pair(path):
+            local, remote = [SimpleNamespace(stats=SimpleNamespace(ipaddr=ip, port=port, proto=proto, type=kind))
+                             for ip, port, proto, kind in path]
+            return SimpleNamespace(local=local, remote=remote)
+        transport.get_selected_candidate_pair.return_value = pair(self.path)
+        self.assertTrue(self.sender.can_probe_rtx(self.sender.packetization_epoch))
+        transport.get_selected_candidate_pair.return_value = pair((self.path[0], (*self.path[1][:3], 'relay')))
+        self.assertFalse(self.sender.can_probe_rtx(self.sender.packetization_epoch))
+
     def reports(self, reports, epoch=None):
         if epoch is None:
             epoch = self.sender.packetization_epoch
@@ -340,6 +354,94 @@ class SenderPacketizationTest(unittest.TestCase):
         self.assertEqual(sender.packet_size_loss([packet(1155, 96, False)], sent_after=1, mtu=1160), (0, 0, 1, 0))
 
 
+class LossRateProbeTest(unittest.TestCase):
+    def setUp(self):
+        self.probe = sender.LossRateProbe()
+
+    def observe(self, now, sent=600_000, received=492_000, lost=18, delay=0, growth=0, estimate=100_000):
+        window = sender.DeliveryWindow(sent, received, 100, lost, delay, growth)
+        return self.probe.observe(now, window, estimate, 10_000_000)
+
+    def start_probe(self):
+        self.assertIsNone(self.observe(1))
+        self.assertIsNone(self.observe(2))
+        self.assertEqual(self.observe(3), sender.LossRateAdjustment(probe_bps=220_000))
+        self.assertEqual(self.probe.minimum, 100_000)
+
+    def prove_rate(self):
+        self.start_probe()
+        self.assertIsNone(self.observe(4.4, 775_000, 632_000, 19))
+        self.assertEqual(self.probe.minimum, 100_000)
+        self.assertIsNone(self.observe(6))
+        self.assertIsNone(self.observe(7.5))
+        self.assertEqual(self.observe(9), sender.LossRateAdjustment(probe_bps=220_000))
+        return self.observe(10.4, 775_000, 632_000, 19)
+
+    def test_requires_two_trials_with_added_acknowledged_delivery_at_the_higher_offer(self):
+        self.assertEqual(self.prove_rate(), sender.LossRateAdjustment(775_000, 775_000))
+        self.assertEqual(self.probe.minimum, 775_000)
+
+    def test_stalled_goodput_restores_default_and_waits_before_retrying(self):
+        self.start_probe()
+        self.assertIsNone(self.observe(4.4, 775_000, 496_000, 24))
+        self.assertEqual(self.probe.minimum, 100_000)
+        self.assertIsNone(self.observe(6, 600_000, 492_000, estimate=100_000))
+
+    def test_trial_feedback_arriving_past_deadline_cannot_confirm_the_rate(self):
+        self.start_probe()
+        self.observe(4.4, 775_000, 632_000, 19)
+        self.observe(6)
+        self.observe(7.5)
+        self.observe(9)
+        self.assertIsNone(self.observe(12.4, 775_000, 632_000, 19))
+        self.assertEqual(self.probe.minimum, 100_000)
+
+    def test_queue_growth_or_loss_spike_withdraws_a_trial_immediately(self):
+        self.start_probe()
+        self.assertIsNone(self.observe(4.4, 775_000, 608_000, 20, growth=25_000_000))
+        self.assertIsNone(self.probe.trial)
+        self.setUp()
+        self.start_probe()
+        self.assertIsNone(self.observe(4.4, 775_000, 608_000, 33))
+        self.assertIsNone(self.probe.trial)
+
+    def test_verified_rate_is_revoked_on_new_congestion_or_feedback_timeout(self):
+        self.prove_rate()
+        self.assertIsNone(self.observe(11.8, 766_000, 394_000, 36, estimate=775_000))
+        self.assertEqual(self.observe(13.2, 766_000, 394_000, 36, estimate=775_000), sender.LossRateAdjustment(100_000, 100_000))
+        self.setUp()
+        self.prove_rate()
+        self.assertEqual(self.probe.expire(14), sender.LossRateAdjustment(100_000, 100_000))
+
+    def test_still_accepts_a_clean_path_after_withdrawing_override(self):
+        self.prove_rate()
+        self.assertEqual(self.observe(11.8, 770_000, 760_000, 1, estimate=775_000), sender.LossRateAdjustment(100_000))
+
+    def test_quieter_content_has_lower_goodput_without_signalling_congestion(self):
+        self.prove_rate()
+        for now in (11.8, 13.2, 14.6):
+            self.assertIsNone(self.observe(now, 425_000, 351_000, 18, estimate=775_000))
+        self.assertEqual(self.probe.minimum, 775_000)
+
+    def test_clean_delivery_does_not_take_over_gcc(self):
+        for now in range(1, 7):
+            self.assertIsNone(self.observe(now, received=600_000, lost=0, estimate=500_000))
+
+    def test_feedback_windows_deduplicate_and_measure_relative_delay(self):
+        windows = sender.DeliveryWindows(1_000_000_000)
+        packets = [(seq, 1_000_000_000 + seq * 20_000_000,
+                    4_000_000_000 + seq * 20_000_000 + (20_000_000 if seq >= 35 else 0), 1000, seq % 10 == 0)
+                   for seq in range(71)]
+        self.assertIsNone(windows.record(packets[:30]))
+        closed = windows.record(packets[20:])
+        self.assertEqual((closed.packets, closed.lost, closed.queue_growth), (71, 8, 20_000_000))
+        self.assertEqual(closed.received, 360_000)
+        self.assertIsNone(windows.record(packets[50:]))
+        delayed = sender.DeliveryWindows()
+        self.assertIsNone(delayed.record(packets, 5_000_000_000))
+        self.assertFalse(delayed.packets)
+
+
 class SenderCongestionTest(unittest.TestCase):
     def setUp(self):
         self.sender = sender.Sender((Mock(), None, None, None, None), Mock())
@@ -348,6 +450,23 @@ class SenderCongestionTest(unittest.TestCase):
         self.sender.audio_enabled = True
         self.sender.video_bitrate = 2_000_000
         self.sender.congestion = Mock()
+
+    def test_recovered_h265_refreshes_vbv_once_after_sustained_low_target(self):
+        self.sender.codec = 'h265'
+        with patch('sender.time.monotonic', return_value=1):
+            self.sender.set_video_bitrate(100_000)
+        self.sender.gpu_video.set_bitrate.reset_mock()
+        self.sender.congestion.get_property.return_value = 1_000_000
+        with patch('sender.time.monotonic', return_value=8):
+            self.sender.apply_loss_adjustment(sender.LossRateAdjustment(1_000_000, 1_000_000))
+            self.sender.apply_video_increase()
+        self.sender.gpu_video.set_bitrate.assert_called_once_with(self.sender.video_budget(1_000_000), reset_rate_control=True)
+        self.sender.gpu_video.set_bitrate.reset_mock()
+        self.sender.congestion.get_property.return_value = 1_500_000
+        with patch('sender.time.monotonic', return_value=12):
+            self.sender.apply_loss_adjustment(sender.LossRateAdjustment(1_500_000, 1_500_000))
+            self.sender.apply_video_increase()
+        self.sender.gpu_video.set_bitrate.assert_called_once_with(self.sender.video_budget(1_500_000))
 
     def sample_recovery(self, reports, delivered=650_000, estimates=None, reset_at=None):
         self.sender.direct = True
@@ -510,6 +629,77 @@ class SenderVideoRecoveryTest(unittest.TestCase):
         active.last_state = ('connected', 'completed')
         self.assertTrue(refresh())
         active.gpu_video.request_keyframe.assert_called_once()
+
+
+class RtxRateProbeTest(unittest.TestCase):
+    def setUp(self):
+        self.glib = Mock()
+        self.gst = SimpleNamespace(PadProbeType=SimpleNamespace(BUFFER=1, BUFFER_LIST=2),
+                                   PadProbeReturn=SimpleNamespace(OK='ok'), IteratorResult=SimpleNamespace(OK='ok', RESYNC='resync'),
+                                   EventType=SimpleNamespace(CUSTOM_UPSTREAM='upstream'), Structure=Mock(), Event=Mock())
+        self.payloader = Mock()
+        self.peer = Mock()
+        self.rtx = Mock()
+        self.rtx.get_factory.return_value.get_name.return_value = 'rtprtxsend'
+        self.rtx.get_property.return_value.get_value.return_value = 97
+        self.peer.iterate_recurse.return_value.next.return_value = ('ok', self.rtx)
+        self.eligible = Mock(return_value=True)
+        self.probe = sender.RtxRateProbe(self.glib, self.gst, self.peer, self.payloader, self.eligible)
+
+    def record(self, seq, size=1200):
+        _, callback = self.payloader.get_static_pad.return_value.add_probe.call_args.args
+        buffer = Mock()
+        buffer.get_size.return_value = size
+        buffer.extract_dup.return_value = struct.pack('>BBHII', 0x80, 96, seq, 100, 400)
+        callback(None, SimpleNamespace(type=1, get_buffer=lambda: buffer))
+
+    def test_needs_the_current_path_and_negotiated_video_rtx(self):
+        self.eligible.return_value = False
+        self.assertFalse(self.probe.start(200_000, 3))
+        self.peer.iterate_recurse.assert_not_called()
+        self.eligible.return_value = True
+        self.rtx.get_property.return_value = None
+        self.assertFalse(self.probe.start(200_000, 3))
+        self.glib.timeout_add.assert_not_called()
+
+    def test_caps_paced_rtx_with_fresh_distinct_original_packets(self):
+        with patch('sender.time.monotonic_ns') as clock:
+            clock.return_value = 1_000_000_000
+            self.assertTrue(self.probe.start(10_000_000, 3))
+            self.assertFalse(self.probe.start(10_000_000, 3))
+            tick_ms, tick = self.glib.timeout_add.call_args.args
+            self.assertGreaterEqual(tick_ms, 15)
+            for index in range(100):
+                clock.return_value = 1_000_000_000 + index * tick_ms * 1_000_000
+                self.record(index)
+                tick()
+        requests = self.gst.Structure.new_from_string.call_args_list
+        self.assertGreater(len(requests), 20)
+        self.assertLessEqual(len(requests) * (1200 + 96), 64 * 1024)
+        self.assertEqual(len(requests), len({item.args[0] for item in requests}))
+
+    def test_canceled_trial_cannot_send_or_use_stale_packets(self):
+        with patch('sender.time.monotonic_ns') as clock:
+            clock.return_value = 1_000_000_000
+            self.record(12)
+            self.assertTrue(self.probe.start(300_000, 3))
+            _, tick = self.glib.timeout_add.call_args.args
+            self.probe.cancel()
+            clock.return_value = 1_050_000_000
+            self.assertFalse(tick())
+            self.glib.source_remove.assert_called_once()
+            self.assertTrue(self.probe.start(300_000, 4))
+            _, new_tick = self.glib.timeout_add.call_args.args
+            clock.return_value = 1_100_000_000
+            self.assertTrue(new_tick())
+        self.rtx.get_static_pad.return_value.send_event.assert_not_called()
+
+    def test_a_path_becoming_ineligible_stops_a_running_trial(self):
+        self.assertTrue(self.probe.start(300_000, 3))
+        _, tick = self.glib.timeout_add.call_args.args
+        self.eligible.return_value = False
+        self.assertFalse(tick())
+        self.rtx.get_static_pad.return_value.send_event.assert_not_called()
 
 
 if __name__ == '__main__':

@@ -584,12 +584,14 @@ class GpuVideo:
         elif self._rtp_pad != pad:
             raise ValueError('GPU video already observes an RTP pad')
 
-    def set_bitrate(self, bitrate_bps):
-        # Only update bitrate at runtime: changing vbv-buffer-size triggers an NVENC
-        # reconfigure with forceIDR=1 in GStreamer nvcodec, causing IDR bursts under congestion.
-        rate, _ = _video_rate(bitrate_bps)
+    def set_bitrate(self, bitrate_bps, *, reset_rate_control=False):
+        # Regular bitrate updates preserve VBV. A caller that has confirmed
+        # recovery can request one full NVENC rate-control reconfigure and IDR.
+        rate, vbv = _video_rate(bitrate_bps)
         if self.encoder.get_property('bitrate') != rate:
             self.encoder.set_property('bitrate', rate)
+        if reset_rate_control and self.encoder.get_property('vbv-buffer-size') != vbv:
+            self.encoder.set_property('vbv-buffer-size', vbv)
         with self._lock:
             self._bitrate = bitrate_bps
 

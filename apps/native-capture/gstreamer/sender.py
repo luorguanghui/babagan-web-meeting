@@ -9,6 +9,7 @@ from pathlib import Path
 import queue
 import secrets
 import socket
+from statistics import median
 import struct
 import sys
 import threading
@@ -31,6 +32,7 @@ MAX_VIDEO_INBOX = 8
 VIDEO_TAGS = (b'K', b'V')
 VIDEO_LIMIT_BYTES = 4 * 1024 * 1024
 MAX_BITRATE = 40_000_000
+GCC_MIN_BITRATE = 100_000
 INITIAL_PROBE_BITRATE = 2_500_000
 RELAY_START_BITRATE = 2_000_000
 TWCC_DELIVERY_FIELDS = ('bitrate-sent', 'bitrate-recv', 'packets-recv', 'packet-loss-pct', 'avg-delta-of-delta')
@@ -207,6 +209,192 @@ class PacketSizeLossEvidence:
         self.window_start = now
         self.counts = (0, 0, 0, 0)
         return completed
+
+
+class DeliveryWindow(NamedTuple):
+    sent: int
+    received: int
+    packets: int
+    lost: int
+    delay: int
+    queue_growth: int
+
+    @property
+    def loss(self):
+        return self.lost / self.packets
+
+
+def twcc_delivery_packets(packets, sent_after):
+    for packet in packets:
+        seq, sent, size = (packet.get_value(key) for key in ('seqnum', 'local-ts', 'size'))
+        lost = packet.get_value('lost')
+        if (type(seq) is not int or type(sent) is not int or not sent_after <= sent < (1 << 64) - 1
+                or type(size) is not int or size <= 0 or type(lost) is not bool):
+            continue
+        received = packet.get_value('remote-ts')
+        if not lost and (type(received) is not int or not 0 <= received < (1 << 64) - 1):
+            continue
+        yield seq, sent, 0 if lost else received, size, lost
+
+
+class DeliveryWindows:
+    def __init__(self, sent_after=0):
+        self.sent_after = sent_after
+        self.packets = {}
+
+    def record(self, packets, clock_now=None):
+        for seq, sent, received, size, lost in packets:
+            if (sent >= self.sent_after and (clock_now is None or 0 <= clock_now - sent <= 1_000_000_000)
+                    and (seq not in self.packets or not lost)):
+                self.packets[seq] = sent, received, size, lost
+        if not self.packets:
+            return None
+        start = min(value[0] for value in self.packets.values())
+        end = max(value[0] for value in self.packets.values())
+        span = end - start
+        if (clock_now is not None and clock_now - end > 1_000_000_000) or len(self.packets) > 16_384:
+            self.packets.clear()
+            self.sent_after = end + 1
+            return None
+        if span < 1_350_000_000:
+            return None
+        self.sent_after = end + 1
+        packets, self.packets = self.packets.values(), {}
+        if span > 3_000_000_000 or len(packets) < 48:
+            return None
+        half = start + span // 2
+        # The two clocks have different origins. Only changes between these
+        # delay offsets on the same path are meaningful.
+        early = [received - sent for sent, received, _, lost in packets if sent < half and not lost]
+        late = [received - sent for sent, received, _, lost in packets if sent >= half and not lost]
+        if min(len(early), len(late)) < 12:
+            return None
+        sent = sum(size for _, _, size, _ in packets) * 8_000_000_000 // span
+        received = sum(size for _, _, size, lost in packets if not lost) * 8_000_000_000 // span
+        return DeliveryWindow(sent, received, len(packets), sum(p[3] for p in packets),
+                              int(median(early + late)), int(median(late) - median(early)))
+
+
+class LossRateAdjustment(NamedTuple):
+    minimum: int | None = None
+    estimate: int | None = None
+    probe_bps: int = 0
+
+
+class LossRateProbe:
+    def __init__(self):
+        self.minimum = GCC_MIN_BITRATE
+        self.stock_estimate = GCC_MIN_BITRATE
+        self.reference = None
+        self.pressure_windows = 0
+        self.proof_until = 0
+        self.trial = None
+        self.candidate = None
+        self.samples = deque(maxlen=3)
+        self.last_sample = 0
+        self.next_probe = 0
+
+    @staticmethod
+    def pressure(window, reference):
+        return (window.queue_growth > 15_000_000 or window.delay - reference.delay > 20_000_000
+                or window.loss > reference.loss + 0.075
+                or window.received * 10 < reference.received * 7)
+
+    def cancel_trial(self, now):
+        self.trial = None
+        self.samples.clear()
+        self.next_probe = now + 9
+
+    def withdraw(self, now, estimate=None):
+        self.cancel_trial(now)
+        self.reference = None
+        self.candidate = None
+        self.pressure_windows = 0
+        if self.minimum == GCC_MIN_BITRATE:
+            return None
+        self.minimum = GCC_MIN_BITRATE
+        return LossRateAdjustment(GCC_MIN_BITRATE, estimate)
+
+    def expire(self, now):
+        if self.trial is not None and now - self.trial[0] > 3:
+            self.cancel_trial(now)
+        if self.reference is not None:
+            if now - self.last_sample > 3.5:
+                return self.withdraw(now, self.stock_estimate)
+            if now > self.proof_until:
+                return self.withdraw(now)
+        return None
+
+    def observe(self, now, window, estimate, cap):
+        expired = self.expire(now)
+        if expired is not None:
+            return expired
+        self.last_sample = now
+        if self.reference is not None:
+            reference = self.reference
+            delay_rise = window.delay - reference.delay
+            if delay_rise > 35_000_000 or window.queue_growth > 30_000_000 or window.loss > 0.42:
+                return self.withdraw(now, self.stock_estimate)
+            # Use delivery efficiency after the trial. Removing its extra
+            # packets, or a quieter screen, reduces goodput without adding congestion.
+            worse_delivery = window.received * reference.sent * 10 < reference.received * window.sent * 7
+            pressure = delay_rise > 20_000_000 or window.queue_growth > 15_000_000 or worse_delivery
+            self.pressure_windows = self.pressure_windows + 1 if pressure else 0
+            if self.pressure_windows >= 2:
+                return self.withdraw(now, self.stock_estimate)
+            if window.loss < 0.04:
+                return self.withdraw(now)
+            if not pressure and self.trial is None and window.sent * 10 >= self.minimum * 9:
+                self.proof_until = now + 18
+        if self.trial is not None:
+            _, baseline, extra = self.trial
+            self.cancel_trial(now)
+            offered_gain = window.sent - baseline.sent
+            ack_gain = window.received - baseline.received
+            # A real bottleneck cannot deliver most of the extra offered bytes.
+            # The trial uses valid paced RTX while GCC keeps its normal budget.
+            if (self.pressure(window, baseline) or offered_gain < max(60_000, extra // 3)
+                    or ack_gain * 100 < offered_gain * 55):
+                return None
+            proven = min(cap, window.sent, baseline.sent + extra, baseline.sent + ack_gain * 5 // 4)
+            if proven < max(350_000, self.minimum * 110 // 100, estimate * 110 // 100):
+                return None
+            candidate = self.candidate
+            self.candidate = (now, baseline.sent, proven)
+            if (candidate is None or now - candidate[0] > 24
+                    or 4 * max(baseline.sent, candidate[1]) > 5 * min(baseline.sent, candidate[1])):
+                # A scene change can mimic one useful pulse. Recheck it
+                # separately at a comparable measured sending rate.
+                self.next_probe = now + 1.5
+                return None
+            proven = min(proven, candidate[2])
+            if proven < max(self.minimum * 110 // 100, estimate * 110 // 100):
+                return None
+            self.candidate = None
+            self.minimum = proven
+            self.reference = baseline
+            self.pressure_windows = 0
+            self.proof_until = now + 18
+            self.next_probe = now + 2
+            return LossRateAdjustment(proven, proven)
+        if (now < self.next_probe or not 0.08 <= window.loss <= 0.32 or window.queue_growth > 10_000_000
+                or window.sent < 250_000):
+            self.samples.clear()
+            return None
+        self.samples.append(window)
+        if len(self.samples) < self.samples.maxlen:
+            return None
+        baseline = sorted(self.samples, key=lambda w: w.sent)[1]
+        if (any(self.pressure(sample, baseline) for sample in self.samples)
+                or (self.reference is None and (estimate > INITIAL_PROBE_BITRATE or estimate * 10 > baseline.sent * 9))):
+            return None
+        extra = min(285_000, max(220_000, baseline.sent // 3), cap - max(estimate, baseline.sent))
+        if extra < 80_000:
+            return None
+        if self.reference is None:
+            self.stock_estimate = max(GCC_MIN_BITRATE, min(estimate, baseline.received))
+        self.trial = (now, baseline, extra)
+        return LossRateAdjustment(probe_bps=extra)
 
 
 def load_gstreamer():
@@ -756,6 +944,120 @@ class Events:
         self.writer.join(timeout=1)
 
 
+class RtxRateProbe:
+    """Pace a bounded number of valid negotiated RTX packets on the current path."""
+
+    _MAX_BYTES = 64 * 1024
+    _ENVELOPE_BYTES = 96
+    _TICK_MS = 17
+
+    def __init__(self, glib, gst, peer, payloader, eligible, has_headroom=None):
+        self.glib = glib
+        self.gst = gst
+        self.peer = peer
+        self.eligible = eligible
+        self.has_headroom = has_headroom
+        self._packets = deque(maxlen=128)
+        self._lock = threading.Lock()
+        self._source = None
+        self._pulse = None
+        payloader.get_static_pad('src').add_probe(gst.PadProbeType.BUFFER | gst.PadProbeType.BUFFER_LIST, self._remember)
+
+    def _remember(self, _pad, info):
+        if info.type & self.gst.PadProbeType.BUFFER_LIST:
+            buffers = info.get_buffer_list()
+            if buffers is not None:
+                for index in range(buffers.length()):
+                    self._remember_packet(buffers.get(index))
+        else:
+            self._remember_packet(info.get_buffer())
+        return self.gst.PadProbeReturn.OK
+
+    def _remember_packet(self, buffer):
+        if buffer is None:
+            return
+        size = buffer.get_size()
+        if not 12 < size <= RTP_VIDEO_MTU + 32:
+            return
+        header = buffer.extract_dup(0, 12)
+        if len(header) != 12 or header[0] >> 6 != 2 or header[1] & 127 != VIDEO_PAYLOAD:
+            return
+        _, _, sequence, _, ssrc = struct.unpack('>BBHII', header)
+        with self._lock:
+            self._packets.append((time.monotonic_ns(), size, ssrc, sequence))
+
+    def _rtx_pad(self):
+        elements = self.peer.iterate_recurse()
+        for _ in range(128):
+            status, element = elements.next()
+            if status == self.gst.IteratorResult.RESYNC:
+                elements.resync()
+                continue
+            if status != self.gst.IteratorResult.OK:
+                return None
+            factory = element.get_factory()
+            if factory is not None and factory.get_name() == 'rtprtxsend':
+                payloads = element.get_property('payload-type-map')
+                if payloads is not None and type(payloads.get_value(str(VIDEO_PAYLOAD))) is int:
+                    return element.get_static_pad('src')
+
+    def start(self, extra_bps, epoch, duration_ms=1800):
+        if (self._pulse is not None or type(extra_bps) is not int or extra_bps <= 0
+                or type(duration_ms) is not int or not self._TICK_MS < duration_ms <= 1800 or not self.eligible(epoch)
+                or (self.has_headroom is not None and not self.has_headroom(extra_bps))):
+            return False
+        packet_limit = min(self._MAX_BYTES, extra_bps * duration_ms // 8000)
+        if packet_limit <= self._ENVELOPE_BYTES + 12:
+            return False
+        pad = self._rtx_pad()
+        if pad is None:
+            return False
+        started = time.monotonic_ns()
+        duration = duration_ms * 1_000_000
+        pulse = self._pulse = object()
+        used = set()
+        charged = 0
+
+        def tick():
+            nonlocal charged
+            if self._pulse is not pulse:
+                return False
+            now = time.monotonic_ns()
+            elapsed = now - started
+            if (elapsed >= duration or charged >= packet_limit or not self.eligible(epoch)
+                    or (self.has_headroom is not None and not self.has_headroom(extra_bps))):
+                self._source = None
+                self._pulse = None
+                return False
+            allowance = min(packet_limit, extra_bps * elapsed // 8_000_000_000) - charged
+            with self._lock:
+                packets = tuple(self._packets)
+            packet = max((entry for entry in packets if 40_000_000 <= now - entry[0] <= 480_000_000
+                          and entry[2:] not in used and entry[1] + self._ENVELOPE_BYTES <= packet_limit - charged),
+                         key=lambda entry: entry[1], default=None)
+            if packet is None or packet[1] + self._ENVELOPE_BYTES > allowance:
+                return True
+            _, size, ssrc, seq = packet
+            # A successfully consumed event is not proof of wire delivery. The
+            # caller measures actual TWCC on the two pulse windows separately.
+            charged += size + self._ENVELOPE_BYTES
+            used.add((ssrc, seq))
+            request = self.gst.Structure.new_from_string(f'GstRTPRetransmissionRequest,seqnum=(uint){seq},ssrc=(uint){ssrc}')
+            pad.send_event(self.gst.Event.new_custom(self.gst.EventType.CUSTOM_UPSTREAM, request))
+            return True
+
+        self._source = self.glib.timeout_add(self._TICK_MS, tick)
+        return True
+
+    def cancel(self):
+        self._pulse = None
+        if self._source is not None:
+            self.glib.source_remove(self._source)
+            self._source = None
+        with self._lock:
+            self._packets.clear()
+
+
 class Sender:
     def __init__(self, runtime, events):
         self.glib, self.gst, self.rtp, self.sdp, self.webrtc = runtime
@@ -768,6 +1070,7 @@ class Sender:
         self.peer = None
         self.video_source = None
         self.gpu_video = None
+        self.codec = None
         self.audio_source = None
         self.congestion = None
         self.twcc_session = None
@@ -800,6 +1103,12 @@ class Sender:
         self.packetization_compact = False
         self.packetization_evidence = PacketSizeLossEvidence()
         self.packetization_last_window = None
+        self.loss_windows = DeliveryWindows()
+        self.loss_probe = LossRateProbe()
+        self.rtx_rate_probe = None
+        self.video_low_since = None
+        self.video_recovery_reset = False
+        self.last_video_rate_reset = -float('inf')
         self.hevc_track = None
         self.clock_offset = None
         self.last_pts = {}
@@ -857,6 +1166,8 @@ class Sender:
         return False
 
     def stop(self):
+        if self.rtx_rate_probe is not None:
+            self.rtx_rate_probe.cancel()
         self.loop.quit()
         return False
 
@@ -879,6 +1190,7 @@ class Sender:
         elif kind == 'bitrate':
             self.requested_bitrate = self.valid_bitrate(command['maxBitrate'])
             if self.congestion is not None:
+                self.reset_loss_probe()
                 self.congestion.set_property('max-bitrate', self.requested_bitrate)
             self.publish_estimate()
         elif kind == 'control':
@@ -903,6 +1215,7 @@ class Sender:
             raise ValueError('Unsupported native capture dimensions')
         codec = options['codec']
         parser_name, pay_name, encoding, media_caps = CODECS[codec]
+        self.codec = codec
         self.fps = fps
         self.requested_bitrate = self.valid_bitrate(options['maxBitrate'])
         self.audio_enabled = options.get('audio') is True
@@ -1062,13 +1375,16 @@ class Sender:
             raise ValueError('GStreamer WebRTC RTP track could not link')
         if media == 'video' and self.gpu_video is not None:
             self.gpu_video.observe_rtp(sink)
+            # Register the original video packets before the RTP session caches them for RTX.
+            self.rtx_rate_probe = RtxRateProbe(self.glib, self.gst, self.peer, pay, self.can_probe_rtx,
+                                              lambda extra: self.wire_budget() + extra <= self.requested_bitrate)
         return pay.get_static_pad('src'), transceiver, caps
 
     def make_congestion(self, *_):
         estimator = self.gst.ElementFactory.make('rtpgccbwe')
         if estimator is None:
             return None
-        estimator.set_property('min-bitrate', 100_000)
+        estimator.set_property('min-bitrate', GCC_MIN_BITRATE)
         estimator.set_property('estimated-bitrate', self.initial_wire_bitrate)
         estimator.set_property('max-bitrate', self.requested_bitrate)
         self.congestion = estimator
@@ -1087,6 +1403,10 @@ class Sender:
                     counts = packet_size_loss(packets, sent_after, mtu)
                     if counts[0] or counts[2]:
                         self.glib.idle_add(self.observe_twcc_packet_sizes, epoch, mtu, time.monotonic(), counts)
+                    if self.rtx_rate_probe is not None:
+                        delivery = tuple(twcc_delivery_packets(packets, sent_after))
+                        if delivery:
+                            self.glib.idle_add(self.observe_loss_probe, epoch, mtu, delivery)
         return self.gst.PadProbeReturn.OK
 
     def update_packetization_path(self, path):
@@ -1098,6 +1418,7 @@ class Sender:
         self.packetization_evidence = PacketSizeLossEvidence()
         self.packetization_last_window = None
         self.reset_gpu_delivery()
+        self.reset_loss_probe()
         if path is None:
             return
         if path != self.last_packetization_path:
@@ -1116,6 +1437,7 @@ class Sender:
         if (not self.failed and epoch == self.packetization_epoch and ice_path_family(path) == 'IPv6'
                 and all(endpoint[2] == 'udp' and endpoint[3] in DIRECT_CANDIDATES for endpoint in path)):
             self.packetization_feedback = (epoch, sent_after, mtu)
+            self.loss_windows = DeliveryWindows(sent_after)
         return False
 
     def observe_twcc_packet_sizes(self, epoch, mtu, now, counts):
@@ -1129,7 +1451,59 @@ class Sender:
             self.packetization_compact = True
             self.packetization_feedback = None
             self.packetization_evidence = PacketSizeLossEvidence()
+            self.reset_loss_probe()
             self.set_video_mtu(COMPACT_IPV6_VIDEO_MTU)
+        return False
+
+    def can_probe_rtx(self, epoch):
+        if (self.failed or not self.answer_received or not self.direct or self.packetization_feedback is None
+                or epoch != self.packetization_epoch or self.ice_transport is None):
+            return False
+        if self.peer.get_property('ice-connection-state').value_nick not in ('connected', 'completed'):
+            return False
+        return ice_pair_path(self.ice_transport.get_selected_candidate_pair()) == self.packetization_path
+
+    def apply_loss_adjustment(self, adjustment):
+        if adjustment is None or adjustment.minimum is None or self.congestion is None:
+            return
+        self.congestion.set_property('min-bitrate', adjustment.minimum)
+        now = time.monotonic()
+        if adjustment.minimum == GCC_MIN_BITRATE:
+            self.video_recovery_reset = False
+        elif (self.codec == 'h265' and self.video_low_since is not None and now - self.video_low_since >= 4
+              and now - self.last_video_rate_reset >= 30 and self.video_budget(adjustment.minimum) >= 450_000):
+            self.video_recovery_reset = True
+        if adjustment.estimate is not None:
+            self.congestion.set_property('estimated-bitrate', min(adjustment.estimate, self.requested_bitrate))
+        self.publish_estimate()
+
+    def reset_loss_probe(self):
+        if self.rtx_rate_probe is not None:
+            self.rtx_rate_probe.cancel()
+        if self.loss_probe.minimum != GCC_MIN_BITRATE:
+            self.apply_loss_adjustment(LossRateAdjustment(GCC_MIN_BITRATE, self.loss_probe.stock_estimate))
+        self.loss_probe = LossRateProbe()
+        cutoff = self.gst.SystemClock.obtain().get_time() if self.packetization_feedback is not None else 0
+        self.loss_windows = DeliveryWindows(cutoff)
+
+    def observe_loss_probe(self, epoch, mtu, packets):
+        if not self.can_probe_rtx(epoch) or self.packetization_feedback[2] != mtu:
+            return False
+        window = self.loss_windows.record(packets, self.gst.SystemClock.obtain().get_time())
+        if window is None:
+            return False
+        now = time.monotonic()
+        was_probing = self.loss_probe.trial is not None
+        adjustment = self.loss_probe.observe(now, window, self.wire_budget(), self.requested_bitrate)
+        if was_probing and self.loss_probe.trial is None:
+            self.rtx_rate_probe.cancel()
+            self.loss_windows = DeliveryWindows(self.gst.SystemClock.obtain().get_time())
+        self.apply_loss_adjustment(adjustment)
+        if adjustment is not None and adjustment.probe_bps:
+            if self.rtx_rate_probe.start(adjustment.probe_bps, epoch):
+                self.loss_windows = DeliveryWindows(self.gst.SystemClock.obtain().get_time())
+            else:
+                self.loss_probe.cancel_trial(now)
         return False
 
     def set_video_mtu(self, mtu):
@@ -1164,15 +1538,26 @@ class Sender:
         audio_bps = 128_000 if self.audio_enabled else 0
         return max(100_000, wire_bps * 100 // 112 - audio_bps)
 
-    def set_video_bitrate(self, target):
-        self.gpu_video.set_bitrate(target)
+    def set_video_bitrate(self, target, *, reset_rate_control=False):
+        now = time.monotonic()
+        if target <= 300_000:
+            if self.video_low_since is None:
+                self.video_low_since = now
+        elif target >= 450_000:
+            self.video_low_since = None
+        if reset_rate_control:
+            self.gpu_video.set_bitrate(target, reset_rate_control=True)
+            self.last_video_rate_reset = now
+        else:
+            self.gpu_video.set_bitrate(target)
         self.video_bitrate = target
 
     def apply_video_increase(self):
         self.video_increase_pending = False
         target = self.video_budget(self.wire_budget())
         if not self.failed and 10 * target >= 11 * self.video_bitrate:
-            self.set_video_bitrate(target)
+            self.set_video_bitrate(target, reset_rate_control=self.video_recovery_reset and target >= 450_000)
+        self.video_recovery_reset = False
         return False
 
     def publish_estimate(self):
@@ -1265,7 +1650,9 @@ class Sender:
         if self.failed or self.gpu_video is None:
             return False
         if self.congestion is not None:
-            self.recover_gpu_delivery()
+            self.apply_loss_adjustment(self.loss_probe.expire(time.monotonic()))
+            if self.loss_probe.minimum == GCC_MIN_BITRATE and self.loss_probe.trial is None:
+                self.recover_gpu_delivery()
         stats = self.gpu_video.stats()
         if self.congestion is not None:
             stats['congestionEstimateBps'] = self.wire_budget()
