@@ -8,6 +8,116 @@ import sender
 
 
 class SenderProtocolTest(unittest.TestCase):
+    def test_cursor_mode_is_advertised_only_by_the_verified_capture_and_accepted_only_after_negotiation(self):
+        active = sender.Sender((Mock(), Mock(), Mock(), Mock(), Mock()), Mock())
+        active.description_succeeded = Mock(return_value=True)
+        active.channel = Mock()
+        active.pipeline = Mock()
+        active.can_send_control = Mock(return_value=True)
+        active.gpu_video = Mock(cursor_separation_available=False)
+        active.cursor_shape_probe = Mock(return_value='arrow')
+        sdp = 'v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\n'
+        active.local_description_set(Mock(), sdp)
+        active.events.emit.assert_called_once_with('offer', sdp=sdp)
+
+        active.events.emit.reset_mock()
+        active.gpu_video.cursor_separation_available = True
+        active.local_description_set(Mock(), sdp)
+        marked = active.events.emit.call_args.kwargs['sdp']
+        self.assertIn('a=x-babagan-remote-cursor:1', marked.splitlines())
+
+        command = {'type': 'cursor-mode', 'epoch': 5, 'showCursor': False}
+        active.command(command)
+        active.gpu_video.request_cursor_mode.assert_not_called()
+        active.cursor_negotiated = True
+        active.gpu_video.request_cursor_mode.return_value = True
+        active.command(command)
+        active.gpu_video.request_cursor_mode.assert_called_once_with(False, 1)
+        active.gpu_video.take_cursor_mode_applied.return_value = {'epoch': 1, 'showCursor': False, 'rtpTimestamp': 8000}
+        active.events.emit.reset_mock()
+        self.assertFalse(active.publish_cursor_mode())
+        active.events.emit.assert_called_once_with('cursor-mode-applied', epoch=5, showCursor=False, rtpTimestamp=8000, shape='arrow')
+
+        active.events.emit.reset_mock()
+        self.assertTrue(active.publish_cursor_shape())
+        active.events.emit.assert_not_called()
+        active.cursor_shape_probe.return_value = 'text'
+        self.assertTrue(active.publish_cursor_shape())
+        active.events.emit.assert_called_once_with('cursor-shape', epoch=5, shape='text')
+
+        active.events.emit.reset_mock()
+        active.cursor_shape_probe.return_value = None
+        self.assertFalse(active.publish_cursor_shape())
+        active.events.emit.assert_called_once_with('cursor-unavailable', epoch=5)
+        active.gpu_video.request_cursor_mode.assert_called_once_with(False, 1)
+        delay, restore = active.glib.timeout_add.call_args.args
+        self.assertEqual(delay, 5000)
+        active.loop = Mock()
+        self.assertFalse(restore())
+        active.gpu_video.request_cursor_mode.assert_called_once_with(False, 1)
+        self.assertTrue(active.failed)
+        active.loop.quit.assert_called_once()
+
+    def test_acknowledged_cursor_reset_reembeds_without_failing_the_viewer(self):
+        active = sender.Sender((Mock(), Mock(), Mock(), Mock(), Mock()), Mock())
+        active.pipeline = Mock()
+        active.loop = Mock()
+        active.gpu_video = Mock()
+        active.cursor_negotiated = True
+        active.can_send_control = Mock(return_value=True)
+        active.cursor_hidden = True
+        active.cursor_local_published = True
+        active.cursor_epoch = 1
+
+        active.cursor_unavailable(1)
+        _, on_timeout = active.glib.timeout_add.call_args.args
+        active.command({'type': 'cursor-mode', 'epoch': 2, 'showCursor': True})
+        self.assertFalse(on_timeout())
+        self.assertFalse(active.failed)
+        active.gpu_video.request_cursor_mode.assert_called_once_with(True, 2)
+        active.loop.quit.assert_not_called()
+
+    def test_direct_loss_retires_existing_viewer_only_after_local_cursor_publication(self):
+        for published in (False, True):
+            active = sender.Sender((Mock(), Mock(), Mock(), Mock(), Mock()), Mock())
+            active.loop = Mock()
+            active.channel = Mock()
+            active.control_state = 'open'
+            active.gpu_video = Mock()
+            active.cursor_hidden = True
+            active.cursor_local_published = published
+            active.cursor_epoch = 1
+            active.direct = False
+            self.assertFalse(active.update_channel())
+            self.assertEqual(active.failed, published)
+            if published:
+                active.gpu_video.request_cursor_mode.assert_not_called()
+                active.loop.quit.assert_called_once()
+            else:
+                active.gpu_video.request_cursor_mode.assert_called_once_with(True, 2)
+                active.loop.quit.assert_not_called()
+
+    def test_cursor_lost_before_publication_restores_the_embedded_frame(self):
+        active = sender.Sender((Mock(), Mock(), Mock(), Mock(), Mock()), Mock())
+        active.gpu_video = Mock()
+        active.cursor_hidden = True
+        active.cursor_epoch = 1
+        active.cursor_unavailable(1)
+        self.assertFalse(active.failed)
+        active.gpu_video.request_cursor_mode.assert_called_once_with(True, 2)
+        active.glib.timeout_add.assert_not_called()
+
+    def test_unrecognized_initial_cursor_keeps_embedded_video(self):
+        active = sender.Sender((Mock(), Mock(), Mock(), Mock(), Mock()), Mock())
+        active.pipeline = Mock()
+        active.gpu_video = Mock()
+        active.cursor_negotiated = True
+        active.can_send_control = Mock(return_value=True)
+        active.cursor_shape_probe = Mock(return_value=None)
+        active.command({'type': 'cursor-mode', 'epoch': 8, 'showCursor': False})
+        active.gpu_video.request_cursor_mode.assert_not_called()
+        active.events.emit.assert_called_once_with('cursor-unavailable', epoch=8)
+
     def test_accepts_binary_and_json_records(self):
         body = b'K' + struct.pack('>Q', 1790000000000000) + b'\x01\x02'
         stream = io.BytesIO(struct.pack('>I', len(body)) + body)

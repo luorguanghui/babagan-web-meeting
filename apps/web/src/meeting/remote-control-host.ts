@@ -1,19 +1,34 @@
 import type { ClientHost } from '../client/host-bridge.js';
-import { parseRemoteControlMessage, sendRemoteControlMessage, supersedesRemoteHover, REMOTE_REQUEST_TIMEOUT_MS,
-  type RemoteControlMessage, type RemoteEndReason, type RemoteInput } from './remote-control-protocol.js';
+import { parseRemoteControlMessage, sendRemoteControlMessage, supersedesRemoteHover, REMOTE_LEASE_TIMEOUT_MS, REMOTE_REQUEST_TIMEOUT_MS,
+  type RemoteControlMessage, type RemoteCursorShape, type RemoteEndReason, type RemoteInput } from './remote-control-protocol.js';
+
+export type RemoteCaptureCursorEvent =
+  | { type: 'cursor-mode-applied'; epoch: number; showCursor: false; rtpTimestamp: number; shape: RemoteCursorShape }
+  | { type: 'cursor-mode-applied'; epoch: number; showCursor: true; rtpTimestamp: number }
+  | { type: 'cursor-shape'; epoch: number; shape: RemoteCursorShape }
+  | { type: 'cursor-unavailable'; epoch: number };
+
+export interface RemoteCursorTransport {
+  requestMode(showCursor: boolean, epoch: number): boolean;
+  subscribe(listener: (event: RemoteCaptureCursorEvent) => void): () => void;
+  abandon(): void;
+}
 
 export interface RemoteControlTransport {
   readonly key: object;
   available(): boolean;
   send(message: RemoteControlMessage): boolean;
   subscribe(message: (data: unknown) => void, refresh: () => void): () => void;
+  readonly cursor?: RemoteCursorTransport;
   close?(): void;
 }
 
 interface HostLink {
   transport: RemoteControlTransport;
   isAvailable: () => boolean;
+  canClearCursor: () => boolean;
   refresh: () => void;
+  cursorCleanup?: { id: string; epoch: number; reason: RemoteEndReason; timer: ReturnType<typeof setTimeout> };
 }
 
 interface HostSession {
@@ -27,6 +42,8 @@ interface HostSession {
   pending: Array<RemoteInput | null>;
   pressedButtons: Set<number>;
   draining: boolean;
+  cursor?: { phase: 'pending' | 'local' | 'resetting' | 'restoring' | 'video'; epoch: number };
+  cursorResetTimer?: ReturnType<typeof setTimeout>;
   rateWindow: number;
   messageCount: number;
 }
@@ -47,6 +64,7 @@ export class RemoteControlHost {
   private status?: RemoteControlHostStatus;
   private signalingAvailable = false;
   private nextPromptAt = 0;
+  private nextCursorEpoch = 0;
 
   constructor(private readonly getNativeHost: () => ClientHost | undefined,
     private readonly getNickname: (identity: string) => string | undefined) {}
@@ -103,29 +121,40 @@ export class RemoteControlHost {
   attachTransport(identity: string, transport: RemoteControlTransport, track: MediaStreamTrack): () => void {
     let advertised: boolean | undefined;
     let disposed = false;
+    const canClearCursor = () => !disposed && track.readyState === 'live' && transport.available();
     const link: HostLink = {
       transport,
-      isAvailable: () => !disposed && this.signalingAvailable && track.readyState === 'live' && transport.available(),
+      isAvailable: () => this.signalingAvailable && canClearCursor(),
+      canClearCursor,
       refresh: () => {
         const available = link.isAvailable();
         if (!available && this.current?.link === link) this.end(this.current, 'unavailable');
+        if (link.cursorCleanup && !link.canClearCursor()) this.finishCursorCleanup(link, false);
         if (advertised !== available && transport.send({ type: 'availability', available })) advertised = available;
       }
     };
     const receive = (data: unknown) => {
       const message = parseRemoteControlMessage(data);
       if (!message || !('id' in message)) return;
+      const cleanup = link.cursorCleanup;
+      if (message.type === 'cursor-reset-ack' && cleanup?.id === message.id && cleanup.epoch === message.epoch) {
+        this.finishCursorCleanup(link, true);
+        return;
+      }
       if (!link.isAvailable()) { link.refresh(); return; }
       if (message.type === 'request') { void this.request(link, identity, message.id); return; }
       const session = this.current;
       if (!session || session.link !== link || session.id !== message.id) return;
       if (message.type === 'cancel') this.end(session, 'ended');
-      else if (session.active && (message.type === 'input' || message.type === 'pulse')) {
-        this.enqueue(session, message.type === 'input' ? message.event : null);
+      else if (session.active) {
+        if (message.type === 'input' || message.type === 'pulse') this.enqueue(session, message.type === 'input' ? message.event : null);
+        else if (message.type === 'cursor-ready') this.startLocalCursor(session);
+        else if (message.type === 'cursor-reset-ack') this.restoreAfterCursorReset(session, message.epoch);
       }
     };
     this.links.add(link);
     const unsubscribe = transport.subscribe(receive, link.refresh);
+    const unsubscribeCursor = transport.cursor?.subscribe(event => this.handleCapturedCursor(link, event));
     track.addEventListener('ended', link.refresh);
     link.refresh();
     const dispose = () => {
@@ -133,7 +162,10 @@ export class RemoteControlHost {
       disposed = true;
       this.links.delete(link);
       if (this.current?.link === link) this.end(this.current, 'unavailable');
+      clearTimeout(link.cursorCleanup?.timer);
+      link.cursorCleanup = undefined;
       unsubscribe();
+      unsubscribeCursor?.();
       track.removeEventListener('ended', link.refresh);
       transport.close?.();
     };
@@ -144,7 +176,7 @@ export class RemoteControlHost {
 
   private async request(link: HostLink, identity: string, id: string): Promise<void> {
     const reject = (reason: RemoteEndReason) => link.transport.send({ type: 'ended', id, reason });
-    if (this.current) { reject('busy'); return; }
+    if (this.current || link.cursorCleanup) { reject('busy'); return; }
     const nativeHost = this.getNativeHost();
     const nickname = this.getNickname(identity);
     if (!link.isAvailable() || !nativeHost || !nickname) { reject('unavailable'); return; }
@@ -177,6 +209,65 @@ export class RemoteControlHost {
     session.active = true;
     session.rateWindow = Date.now();
     this.updateStatus();
+  }
+
+  private startLocalCursor(session: HostSession): void {
+    const transport = session.link.transport.cursor;
+    if (!transport || session.cursor) return;
+    const epoch = ++this.nextCursorEpoch;
+    session.cursor = { phase: 'pending', epoch };
+    if (!transport.requestMode(false, epoch)) session.cursor = { phase: 'video', epoch };
+  }
+
+  private handleCapturedCursor(link: HostLink, event: RemoteCaptureCursorEvent): void {
+    const session = this.current;
+    const cursor = session?.cursor;
+    if (!session?.active || session.link !== link || !cursor || cursor.epoch !== event.epoch || !link.isAvailable()) return;
+    const { id } = session;
+    const { epoch } = cursor;
+    let message: RemoteControlMessage | undefined;
+    if (event.type === 'cursor-mode-applied') {
+      const { rtpTimestamp } = event;
+      if (event.showCursor && cursor.phase === 'restoring') {
+        cursor.phase = 'video';
+        message = { type: 'cursor-mode', mode: 'video', id, epoch, rtpTimestamp };
+      } else if (!event.showCursor && cursor.phase === 'pending') {
+        cursor.phase = 'local';
+        message = { type: 'cursor-mode', mode: 'local', id, epoch, rtpTimestamp, shape: event.shape };
+      }
+    } else if (event.type === 'cursor-shape' && cursor.phase === 'local') {
+      message = { type: 'cursor-state', id, epoch, shape: event.shape };
+    } else if (event.type === 'cursor-unavailable') {
+      if (cursor.phase === 'pending' || cursor.phase === 'local') this.clearLocalCursor(session);
+      else if (cursor.phase === 'restoring') this.end(session, 'unavailable', true, 'reset-failed');
+    }
+    if (message && !link.transport.send(message)) this.end(session, 'unavailable');
+  }
+
+  private clearLocalCursor(session: HostSession): void {
+    const epoch = ++this.nextCursorEpoch;
+    session.cursor = { phase: 'resetting', epoch };
+    session.cursorResetTimer = setTimeout(() => this.end(session, 'unavailable', true, 'reset-failed'), REMOTE_LEASE_TIMEOUT_MS);
+    if (!session.link.transport.send({ type: 'cursor-reset', id: session.id, epoch })) this.end(session, 'unavailable', true, 'reset-failed');
+  }
+
+  private restoreAfterCursorReset(session: HostSession, epoch: number): void {
+    const cursor = session.cursor;
+    if (cursor?.phase !== 'resetting' || cursor.epoch !== epoch) return;
+    clearTimeout(session.cursorResetTimer);
+    cursor.phase = 'restoring';
+    if (!session.link.transport.cursor?.requestMode(true, epoch)) this.end(session, 'unavailable', true, 'reset-failed');
+  }
+
+  private finishCursorCleanup(link: HostLink, acknowledged: boolean): void {
+    const cleanup = link.cursorCleanup;
+    if (!cleanup) return;
+    clearTimeout(cleanup.timer);
+    link.cursorCleanup = undefined;
+    link.transport.send({ type: 'ended', id: cleanup.id, reason: cleanup.reason });
+    if (!acknowledged || !link.canClearCursor() || !link.transport.cursor?.requestMode(true, cleanup.epoch)) {
+      link.transport.cursor?.abandon();
+    }
   }
 
   private enqueue(session: HostSession, event: RemoteInput | null): void {
@@ -218,13 +309,27 @@ export class RemoteControlHost {
     finally { session.draining = false; }
   }
 
-  private end(session: HostSession, reason: RemoteEndReason, stopNative = true): void {
+  private end(session: HostSession, reason: RemoteEndReason, stopNative = true,
+    cursorEnd?: 'reset-failed'): void {
     if (this.current !== session) return;
     this.current = undefined;
     session.pending.length = 0;
+    clearTimeout(session.cursorResetTimer);
     session.unsubscribe();
     if (stopNative) void session.nativeHost.request('remoteControl.stop', { sessionId: session.nativeId }, { timeoutMs: 1_500 }).catch(() => undefined);
-    session.link.transport.send({ type: 'ended', id: session.id, reason });
+    const { cursor, id, link } = session;
+    const cursorMayBeLocal = cursor?.phase === 'local' || cursor?.phase === 'resetting';
+    if (!cursorEnd && cursorMayBeLocal && link.canClearCursor()) {
+      // Native input is already revoked. Keep the former grant only to clear its rendered cursor.
+      const epoch = cursor.phase === 'resetting' ? cursor.epoch : ++this.nextCursorEpoch;
+      const timer = setTimeout(() => this.finishCursorCleanup(link, false), REMOTE_LEASE_TIMEOUT_MS);
+      link.cursorCleanup = { id, epoch, reason, timer };
+      if (cursor.phase === 'local' && !link.transport.send({ type: 'cursor-reset', id, epoch })) this.finishCursorCleanup(link, false);
+    } else {
+      link.transport.send({ type: 'ended', id, reason });
+      if (cursorEnd === 'reset-failed' || cursorMayBeLocal) link.transport.cursor?.abandon();
+      else if (cursor && cursor.phase !== 'video') link.transport.cursor?.requestMode(true, ++this.nextCursorEpoch);
+    }
     this.updateStatus();
   }
 

@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import queue
+import re
 import secrets
 import socket
 from statistics import median
@@ -41,6 +42,7 @@ RTP_VIDEO_MTU = 1200
 COMPACT_IPV6_VIDEO_MTU = 1160
 DIRECT_CANDIDATES = frozenset(('host', 'srflx', 'prflx'))
 CONTROL_LABEL = 'babagan-remote-control-v1'
+CURSOR_SDP_ATTRIBUTE = 'a=x-babagan-remote-cursor:1'
 TWCC_URI = 'http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01'
 _FAKE_IPV4_NET = ipaddress.IPv4Network('198.18.0.0/15')
 _FAKE_IPV6_NET = ipaddress.IPv6Network('2001:2::/48')
@@ -471,6 +473,48 @@ def load_gstreamer():
     from gi.repository import GLib, Gst, GstRtp, GstSdp, GstWebRTC
     Gst.init(None)
     return GLib, Gst, GstRtp, GstSdp, GstWebRTC
+
+
+def windows_cursor_shape_probe():
+    """Return a read-only sampler of the interactive desktop's standard cursor."""
+    if os.name != 'nt':
+        return None
+
+    class CursorInfo(ctypes.Structure):
+        _fields_ = [('size', wintypes.DWORD), ('flags', wintypes.DWORD), ('handle', wintypes.HANDLE),
+                    ('position', wintypes.POINT)]
+
+    try:
+        user = ctypes.WinDLL('user32.dll', winmode=0x800)  # System32
+        load, query = user.LoadCursorW, user.GetCursorInfo
+        load.argtypes = (wintypes.HINSTANCE, ctypes.c_void_p)
+        load.restype = wintypes.HANDLE
+        query.argtypes = (ctypes.POINTER(CursorInfo),)
+        query.restype = wintypes.BOOL
+    except (AttributeError, OSError):
+        return None
+    standard = ((32512, 'arrow'), (32513, 'text'), (32514, 'wait'), (32515, 'crosshair'), (32642, 'nwse-resize'),
+                (32643, 'nesw-resize'), (32644, 'ew-resize'), (32645, 'ns-resize'), (32646, 'move'),
+                (32648, 'not-allowed'), (32649, 'hand'), (32650, 'progress'))
+    handles = {}
+    for resource, shape in standard:
+        handle = load(None, resource)
+        if handle:
+            handles[handle] = None if handle in handles else shape
+    if not any(handles.values()):
+        return None
+
+    def sample():
+        info = CursorInfo(size=ctypes.sizeof(CursorInfo))
+        if not query(ctypes.byref(info)):
+            return None
+        if info.flags in (0, 2):  # Hidden or suppressed by touch/pen.
+            return 'hidden'
+        if info.flags == 1:  # CURSOR_SHOWING
+            return handles.get(info.handle)
+        return None
+
+    return sample
 
 
 def probe(gst):
@@ -1177,6 +1221,16 @@ class Sender:
         self.twcc_previous_budget = None
         self.channel = None
         self.control_state = 'closed'
+        self.cursor_offered = False
+        self.cursor_negotiated = False
+        self.cursor_epoch = 0
+        self.cursor_hidden = False
+        self.cursor_local_published = False
+        self.cursor_transition = None
+        self.cursor_timer_pending = False
+        self.cursor_shape_probe = None
+        self.cursor_shape = None
+        self.cursor_shape_timer_pending = False
         self.answer_received = False
         self.answer_pending = False
         self.offer_started = False
@@ -1298,8 +1352,111 @@ class Sender:
             message = command['message']
             if isinstance(message, str) and len(message) <= 2048 and self.can_send_control():
                 self.channel.send_string_full(message)
+        elif kind == 'cursor-mode':
+            epoch, show_cursor = command.get('epoch'), command.get('showCursor')
+            if type(epoch) is not int or not 0 < epoch <= 0xffffffff or type(show_cursor) is not bool:
+                raise ValueError('Invalid cursor mode')
+            if self.cursor_negotiated and self.gpu_video is not None and self.can_send_control():
+                if not show_cursor and (self.cursor_shape_probe is None or self.cursor_shape_probe() is None):
+                    self.cursor_unavailable(epoch)
+                    return
+                self.cursor_epoch += 1
+                if self.gpu_video.request_cursor_mode(show_cursor, self.cursor_epoch):
+                    self.cursor_hidden = not show_cursor
+                    if show_cursor:
+                        self.cursor_local_published = False
+                        self.cursor_shape = None
+                    self.cursor_transition = (self.cursor_epoch, epoch, time.monotonic() + 2)
+                    if not self.cursor_timer_pending:
+                        self.cursor_timer_pending = True
+                        self.glib.timeout_add(10, self.publish_cursor_mode)
+                else:
+                    self.cursor_unavailable(epoch)
         else:
             raise ValueError('Unsupported or repeated sender command')
+
+    def publish_cursor_mode(self):
+        transition = self.cursor_transition
+        if transition is not None:
+            native_epoch, epoch, deadline = transition
+            if (self.can_send_control() and self.gpu_video.cursor_separation_available
+                    and time.monotonic() < deadline):
+                applied = self.gpu_video.take_cursor_mode_applied()
+                if applied is None:
+                    return True
+                if applied['epoch'] == native_epoch:
+                    self.cursor_transition = None
+                    if applied['showCursor']:
+                        self.events.emit('cursor-mode-applied', epoch=epoch, showCursor=True, rtpTimestamp=applied['rtpTimestamp'])
+                    else:
+                        shape = self.cursor_shape_probe()
+                        if shape is None:
+                            self.cursor_unavailable(epoch)
+                        else:
+                            self.cursor_shape = (epoch, shape)
+                            self.events.emit('cursor-mode-applied', epoch=epoch, showCursor=False,
+                                             rtpTimestamp=applied['rtpTimestamp'], shape=shape)
+                            self.cursor_local_published = True
+                            if not self.cursor_shape_timer_pending:
+                                self.cursor_shape_timer_pending = True
+                                self.glib.timeout_add(33, self.publish_cursor_shape)
+                else:
+                    return True
+            else:
+                self.restore_or_fail_cursor()
+                if not self.failed:
+                    self.events.emit('cursor-unavailable', epoch=epoch)
+        self.cursor_timer_pending = False
+        return False
+
+    def cursor_unavailable(self, epoch):
+        self.events.emit('cursor-unavailable', epoch=epoch)
+        if not self.cursor_local_published:
+            self.restore_video_cursor()
+            return
+        # Once local mode has been sent, the viewer must clear its local
+        # cursor before this peer can resume sending embedded cursor frames.
+        native_epoch = self.cursor_epoch
+
+        def finish():
+            if self.cursor_local_published and self.cursor_epoch == native_epoch:
+                self.restore_or_fail_cursor()
+            return False
+
+        self.glib.timeout_add(5000, finish)
+
+    def restore_or_fail_cursor(self):
+        if self.cursor_local_published:
+            self.fail('Native cursor session could not continue safely')
+        else:
+            self.restore_video_cursor()
+
+    def restore_video_cursor(self):
+        self.cursor_transition = None
+        self.cursor_shape = None
+        if self.cursor_hidden:
+            self.cursor_hidden = False
+            self.cursor_epoch += 1
+            self.gpu_video.request_cursor_mode(True, self.cursor_epoch)
+
+    def publish_cursor_shape(self):
+        if self.cursor_shape is not None:
+            if not self.can_send_control():
+                self.restore_or_fail_cursor()
+                self.cursor_shape_timer_pending = False
+                return False
+            epoch, previous = self.cursor_shape
+            shape = self.cursor_shape_probe() if self.gpu_video.cursor_separation_available else None
+            if shape is not None:
+                if shape != previous:
+                    self.cursor_shape = (epoch, shape)
+                    self.events.emit('cursor-shape', epoch=epoch, shape=shape)
+                return True
+            # Wait for the viewer to clear its local cursor before re-embedding an unknown shape.
+            self.cursor_shape = None
+            self.cursor_unavailable(epoch)
+        self.cursor_shape_timer_pending = False
+        return False
 
     @staticmethod
     def valid_bitrate(value):
@@ -1360,6 +1517,8 @@ class Sender:
             self.gpu_video = gpu_video.create(gst, self.pipeline, codec=codec, width=width, height=height, fps=fps,
                                               bitrate_bps=self.video_bitrate, monitor_handle=int(handle),
                                               secure_capture=gpu.get('secureCapture'))
+            if self.gpu_video.cursor_separation_available:
+                self.cursor_shape_probe = windows_cursor_shape_probe()
             video_elements = self.gpu_video.elements
             self.glib.timeout_add_seconds(1, self.publish_gpu_stats)
         else:
@@ -1933,6 +2092,10 @@ class Sender:
     def local_description_set(self, promise, sdp):
         if not self.description_succeeded(promise, 'local-description'):
             return self.fail('GStreamer could not set its RTP offer')
+        if (self.channel is not None and self.gpu_video is not None and self.gpu_video.cursor_separation_available
+                and self.cursor_shape_probe is not None):
+            sdp = re.sub(r'(\r?\n)(?=m=)', lambda match: match[1] + CURSOR_SDP_ATTRIBUTE + match[1], sdp, count=1)
+            self.cursor_offered = CURSOR_SDP_ATTRIBUTE in sdp.splitlines()
         self.events.emit('offer', sdp=sdp)
         self.offer_sent = True
         for candidate in self.early_local_ice:
@@ -1952,19 +2115,21 @@ class Sender:
             return
         needs_periodic_keyframe = self.gpu_video is not None and not self.has_keyframe_feedback(video)
         answer = self.webrtc.WebRTCSessionDescription.new(self.webrtc.WebRTCSDPType.ANSWER, message)
+        remote_cursor = self.cursor_offered and CURSOR_SDP_ATTRIBUTE in sdp.splitlines()
         self.answer_pending = True
         self.peer.emit('set-remote-description', answer, self.promise(
-            lambda done: self.remote_description_set(done, needs_periodic_keyframe)))
+            lambda done: self.remote_description_set(done, needs_periodic_keyframe, remote_cursor)))
 
     def description_succeeded(self, promise, property_name):
         reply = promise.get_reply()
         return not (reply and reply.has_field('error')) and self.peer.get_property(property_name) is not None
 
-    def remote_description_set(self, promise, needs_periodic_keyframe):
+    def remote_description_set(self, promise, needs_periodic_keyframe, remote_cursor=False):
         if not self.description_succeeded(promise, 'remote-description'):
             return self.fail('GStreamer could not set the RTP answer')
         self.answer_pending = False
         self.answer_received = True
+        self.cursor_negotiated = remote_cursor
         if needs_periodic_keyframe:
             # A peer without PLI or FIR still needs an independent recovery point.
             self.glib.timeout_add_seconds(2, self.refresh_feedbackless_video)
@@ -2084,6 +2249,10 @@ class Sender:
         state = 'open' if ready and self.direct else 'closed'
         if state != self.control_state:
             self.control_state = state
+            if state == 'closed':
+                self.restore_or_fail_cursor()
+                if self.failed:
+                    return False
             self.events.emit('control-state', state=state)
         return False
 

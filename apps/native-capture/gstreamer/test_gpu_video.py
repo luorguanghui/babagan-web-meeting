@@ -14,6 +14,74 @@ spec.loader.exec_module(gpu_video)
 
 
 class GpuVideoSettingsTest(unittest.TestCase):
+    def cursor_source(self, *, verified=True, dxgi=True, secure_bridge=None):
+        gst = SimpleNamespace(CLOCK_TIME_NONE=-1, PadProbeReturn=SimpleNamespace(OK='ok'),
+                              PadProbeType=SimpleNamespace(BUFFER=1, BUFFER_LIST=2, EVENT_UPSTREAM=4))
+        source, device = Mock(), Mock()
+        source.get_property.return_value.value_nick = 'dxgi'
+        gpu = gpu_video.GpuVideo(gst, None, None, None, device, source, Mock(), Mock(), (), 1_000_000, dxgi,
+                                 cursor_separation_verified=verified, secure_bridge=secure_bridge)
+        gpu._running_pts = lambda _pad, frame: frame.pts
+        return gpu
+
+    def test_cursor_switch_is_off_by_default_and_excludes_secure_and_non_dxgi_sources(self):
+        for gpu in (self.cursor_source(verified=False), self.cursor_source(dxgi=False),
+                    self.cursor_source(secure_bridge={'secure_bgra': Mock(), 'dxgi_pad': Mock(), 'secure_pad': Mock()})):
+            self.assertFalse(gpu.cursor_separation_available)
+            self.assertFalse(gpu.request_cursor_mode(False, 1))
+            self.assertIsNone(gpu.take_cursor_mode_applied())
+            gpu.source.set_property.assert_not_called()
+
+    def test_cursor_switch_reports_first_matching_rtp_frame_and_skips_superseded_epochs(self):
+        gpu = self.cursor_source()
+
+        def rtp(pts, timestamp):
+            header = b'\x80\x61\x00\x01' + timestamp.to_bytes(4, 'big')
+            packet = SimpleNamespace(pts=pts, extract_dup=lambda offset, size: header[offset:offset + size])
+            info = SimpleNamespace(type=1, get_buffer=lambda: packet)
+            self.assertEqual(gpu._rtp_submit(None, info), 'ok')
+
+        self.assertTrue(gpu.cursor_separation_available)
+        self.assertFalse(gpu.request_cursor_mode(False, 0))
+        self.assertTrue(gpu.request_cursor_mode(False, 1))
+        self.assertFalse(gpu.request_cursor_mode(True, 1))
+        gpu._capture_cursor_mode(100)
+        gpu.source.set_property.assert_called_once_with('show-cursor', False)
+        rtp(100, 1600)
+        self.assertIsNone(gpu.take_cursor_mode_applied())
+        gpu._capture_cursor_mode(120)
+        rtp(120, 3200)
+        self.assertEqual(gpu.take_cursor_mode_applied(), {'epoch': 1, 'showCursor': False, 'rtpTimestamp': 3200})
+        self.assertIsNone(gpu.take_cursor_mode_applied())
+
+        self.assertTrue(gpu.request_cursor_mode(True, 2))
+        gpu._capture_cursor_mode(140)
+        gpu._capture_cursor_mode(160)
+        self.assertTrue(gpu.request_cursor_mode(False, 3))
+        rtp(160, 4800)
+        self.assertIsNone(gpu.take_cursor_mode_applied())
+        gpu._capture_cursor_mode(180)
+        gpu._capture_cursor_mode(200)
+        rtp(200, 6400)
+        self.assertEqual(gpu.take_cursor_mode_applied(), {'epoch': 3, 'showCursor': False, 'rtpTimestamp': 6400})
+        gpu.stop()
+        self.assertFalse(gpu.cursor_separation_available)
+
+    def test_capture_backend_change_rejects_the_frame_before_updating_cursor(self):
+        gpu = self.cursor_source()
+        self.assertTrue(gpu.request_cursor_mode(False, 1))
+        gpu._capture_cursor_mode(100)
+        gpu.source.set_property.assert_called_once_with('show-cursor', False)
+
+        gpu.source.get_property.return_value.value_nick = 'wgc'
+        gpu._error = Mock(return_value='drop')
+        info = SimpleNamespace(get_buffer=lambda: Mock())
+        self.assertEqual(gpu._raw_frame(None, info, 'capture'), 'drop')
+        gpu._error.assert_called_once()
+        gpu.source.set_property.assert_called_once_with('show-cursor', False)
+        self.assertFalse(gpu.cursor_separation_available)
+        self.assertFalse(gpu.request_cursor_mode(False, 2))
+
     def test_encoder_prefers_monitor_adapter_but_can_use_another_nvidia_adapter(self):
         caps = Mock()
         factories = []
@@ -36,6 +104,7 @@ class GpuVideoSettingsTest(unittest.TestCase):
         gv._luid = 7
         gv._capture_luid = 9
         gv._adapter_bridge = None
+        gv._cursor_separation_verified = False
         gv.verify_dxgi = True
         gv.source = Mock()
         gv.source.get_property.return_value.value_nick = 'dxgi'

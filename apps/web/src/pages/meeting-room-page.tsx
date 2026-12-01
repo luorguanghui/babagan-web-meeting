@@ -30,7 +30,7 @@ import { MeetingTopBar } from '../components/meeting-top-bar.js';
 import { ParticipantList } from '../components/participant-list.js';
 import { MeetingBrandNote } from '../components/meeting-brand-note.js';
 import { ScreenStage } from '../components/screen-stage.js';
-import { RemoteControlHostNotice } from '../components/remote-control.js';
+import { RemoteControlHostNotice, useRemoteCursorResetAck } from '../components/remote-control.js';
 import { WebRtcStatsPanel } from '../components/webrtc-stats-panel.js';
 import { useExitPresence } from '../components/use-exit-presence.js';
 import { type MessageKey, type Translate, useI18n } from '../i18n/i18n.js';
@@ -339,6 +339,7 @@ export function MeetingRoomPage({
   const [remoteViewer] = useState(() => new RemoteControlViewer());
   const remoteHostStatus = useSyncExternalStore(remoteHost.subscribe, remoteHost.getSnapshot);
   const remoteViewerStatus = useSyncExternalStore(remoteViewer.subscribe, remoteViewer.getSnapshot);
+  useRemoteCursorResetAck(remoteViewer);
   const watchingRemoteControl = Boolean(remoteHostStatus || remoteViewerStatus?.phase === 'active' || remoteViewerStatus?.phase === 'requesting');
   useEffect(() => {
     if (watchingRemoteControl) return signalingRef.current?.watchRemoteLiveness();
@@ -714,7 +715,7 @@ export function MeetingRoomPage({
       if (viewerP2pRef.current === undefined) {
         const viewerController = new P2pViewerController(signaling, iceConfiguration.iceServers, {
           getPlaybackElement: () => screenPlaybackRef.current,
-          attachRemoteControl: (channel, pc, getStream) => remoteViewer.attach(channel, pc, getStream),
+          attachRemoteControl: (channel, pc, getStream, options) => remoteViewer.attach(channel, pc, getStream, options),
           isRemoteControlEngaged: remoteViewer.isEngagedOn,
           onProjectMediaError: setProjectMediaError,
           iceTransportPolicy: cfRef.current.sourceIdentityRef.current ? 'relay' : viewerTransportPreferenceToIcePolicy(viewerTransportPreferenceRef.current),

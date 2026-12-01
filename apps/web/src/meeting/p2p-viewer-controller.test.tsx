@@ -13,7 +13,7 @@ import {
   type P2pViewerSignaling,
   type ViewerP2pState
 } from './p2p-viewer-controller.js';
-import { advertiseRemoteControl, hasRemoteControl, REMOTE_CONTROL_CHANNEL, REMOTE_CONTROL_CHANNEL_OPTIONS } from './remote-control-protocol.js';
+import { advertiseRemoteControl, advertiseRemoteCursor, hasRemoteControl, hasRemoteCursor, REMOTE_CONTROL_CHANNEL, REMOTE_CONTROL_CHANNEL_OPTIONS } from './remote-control-protocol.js';
 import { NATIVE_DELIVERY_FALLBACK } from './motion-delivery.js';
 import { CONTROL_LABEL, MEDIA_LABEL, fragmentFrame } from './software-media/protocol.js';
 
@@ -313,6 +313,27 @@ describe('p2p viewer controller', () => {
     controller.close();
     expect(unsubscribe).toHaveBeenCalledOnce();
   });
+
+  it('answers the offered cursor capability only when remote control can observe presented video frames', async () => {
+    const sdp = 'v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\n';
+    const attachRemoteControl = vi.fn(() => vi.fn());
+    const { controller, signaling } = makeHarness({ attachRemoteControl,
+      onPcCreated: pc => pc.createAnswer.mockResolvedValue({ type: 'answer', sdp }) });
+    const cursorOffer = advertiseRemoteCursor(advertiseRemoteControl(sdp));
+    vi.stubGlobal('HTMLVideoElement', class {});
+    try {
+      await controller.acceptOffer('sharer-1', cursorOffer);
+      expect(hasRemoteCursor(vi.mocked(signaling.sendAnswer).mock.lastCall![1])).toBe(false);
+      vi.stubGlobal('HTMLVideoElement', class { requestVideoFrameCallback() {} });
+      await controller.acceptOffer('sharer-1', cursorOffer);
+      expect(hasRemoteCursor(vi.mocked(signaling.sendAnswer).mock.lastCall![1])).toBe(true);
+      expect(attachRemoteControl).toHaveBeenLastCalledWith(expect.anything(), expect.anything(), expect.any(Function), { supportsLocalCursor: true });
+    } finally {
+      controller.close();
+      vi.unstubAllGlobals();
+    }
+  });
+
 
   it('retries peer transport on failure without starting an automatic SFU handover', async () => {
     const onFallbackRequested = vi.fn();

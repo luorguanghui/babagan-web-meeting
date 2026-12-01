@@ -13,7 +13,7 @@ vi.mock('node:child_process', async (original) => ({
   spawn: vi.fn()
 }));
 
-it('forwards both GStreamer ICE completion notifications without stopping the sender', async () => {
+it('forwards GStreamer ICE completion and cursor events without stopping the sender', async () => {
   const child = new EventEmitter();
   const stdout = new PassThrough();
   const kill = vi.fn(() => { queueMicrotask(() => child.emit('close')); return true; });
@@ -27,8 +27,13 @@ it('forwards both GStreamer ICE completion notifications without stopping the se
     const endOfMedia = { type: 'candidate', candidate: { candidate: '', sdpMLineIndex: 0 } };
     const endOfGathering = { type: 'candidate', candidate: null };
     const complete = { type: 'state', connectionState: 'new', iceConnectionState: 'new', iceGatheringState: 'complete', direct: false };
-    for (const event of [endOfMedia, endOfGathering, complete]) stdout.write(JSON.stringify(event) + '\n');
-    expect(onEvent.mock.calls).toEqual([[endOfMedia], [endOfGathering], [complete]]);
+    const hidden = { type: 'cursor-mode-applied', epoch: 1, showCursor: false, rtpTimestamp: 0xffff_ff00, shape: 'arrow' };
+    const changed = { type: 'cursor-shape', epoch: 1, shape: 'text' };
+    const unavailable = { type: 'cursor-unavailable', epoch: 1 };
+    const restored = { type: 'cursor-mode-applied', epoch: 2, showCursor: true, rtpTimestamp: 0x10 };
+    const events = [endOfMedia, endOfGathering, complete, hidden, changed, unavailable, restored];
+    for (const event of events) stdout.write(JSON.stringify(event) + '\n');
+    expect(onEvent.mock.calls).toEqual(events.map(event => [event]));
     expect(kill).not.toHaveBeenCalled();
   } finally {
     peer.stop();
@@ -77,6 +82,40 @@ it('leaves GPU congestion updates in the sender process and forwards explicit ca
     await sessions.stop();
   } finally {
     vi.useRealTimers();
+  }
+});
+
+it('forwards a cursor change only after the eligible GPU sidecar advertises it', async () => {
+  const control = vi.fn();
+  let emitEvent!: (event: Record<string, unknown>) => void;
+  const runtime: NativeRtpRuntime = {
+    probe: async () => ({ codecs: ['av1'], gpuCodecs: ['av1'] }),
+    start: (_format, _command, onEvent) => {
+      emitEvent = onEvent;
+      const { promise: done, resolve } = Promise.withResolvers<void>();
+      return { done, stop: () => resolve(), control, video: vi.fn(), audio: vi.fn() };
+    }
+  };
+  const sessions = new CaptureGstreamerRtpSessions(runtime,
+    { type: 'format', format: 'D3D11', width: 1920, height: 1080, frameRate: 60 },
+    ['av1'], { monitorHandle: '65537' });
+  const socket = Object.assign(new EventEmitter(), {
+    readyState: WebSocket.OPEN, bufferedAmount: 0, send: vi.fn(), close: vi.fn(), terminate: vi.fn()
+  }) as unknown as WebSocket;
+  const send = (message: object) => socket.emit('message', Buffer.from(JSON.stringify(message)), false);
+  sessions.accept(socket);
+  try {
+    send({ type: 'start', codec: 'av1', maxBitrate: 10_000_000, audio: false, remoteControl: true,
+      iceServers: [], iceTransportPolicy: 'all' });
+    const hide = { type: 'cursor-mode', epoch: 1, showCursor: false };
+    send(hide);
+    expect(control).not.toHaveBeenCalled();
+    expect(socket.close).not.toHaveBeenCalled();
+    emitEvent({ type: 'offer', sdp: 'v=0\r\na=x-babagan-remote-cursor:1\r\n' });
+    send(hide);
+    expect(control).toHaveBeenCalledExactlyOnceWith(hide);
+  } finally {
+    await sessions.stop();
   }
 });
 

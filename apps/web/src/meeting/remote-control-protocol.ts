@@ -1,6 +1,8 @@
 export const REMOTE_CONTROL_CHANNEL = 'babagan-remote-control-v1';
 export const REMOTE_CONTROL_CHANNEL_OPTIONS = { negotiated: true, id: 24, ordered: true } as const;
 const REMOTE_CONTROL_SDP_ATTRIBUTE = 'a=x-babagan-remote-control:1';
+const REMOTE_CURSOR_SDP_ATTRIBUTE = 'a=x-babagan-remote-cursor:1';
+const MAX_CURSOR_EPOCH = 0x7fff_ffff;
 export const REMOTE_TEXT_LIMIT = 256;
 export const REMOTE_REQUEST_TIMEOUT_MS = 30_000;
 export const REMOTE_PULSE_INTERVAL_MS = 1_000;
@@ -15,6 +17,14 @@ export function advertiseRemoteControl(sdp: string): string {
 
 export function hasRemoteControl(sdp: string): boolean {
   return sdp.split(/\r?\n/).includes(REMOTE_CONTROL_SDP_ATTRIBUTE);
+}
+
+export function advertiseRemoteCursor(sdp: string): string {
+  return sdp.replace(/(\r?\n)(?=m=)/, `$1${REMOTE_CURSOR_SDP_ATTRIBUTE}$1`);
+}
+
+export function hasRemoteCursor(sdp: string): boolean {
+  return sdp.split(/\r?\n/).includes(REMOTE_CURSOR_SDP_ATTRIBUTE);
 }
 
 export interface RemotePosition { x: number; y: number; }
@@ -33,11 +43,19 @@ export function supersedesRemoteHover(input: RemoteInput): boolean {
 
 const endReasons = ['declined', 'busy', 'unavailable', 'timeout', 'ended'] as const;
 export type RemoteEndReason = typeof endReasons[number];
+const cursorShapes = ['arrow', 'text', 'wait', 'crosshair', 'hand', 'ew-resize', 'ns-resize', 'nwse-resize', 'nesw-resize',
+  'move', 'not-allowed', 'progress', 'hidden'] as const;
+export type RemoteCursorShape = typeof cursorShapes[number];
+interface CursorModeBoundary { type: 'cursor-mode'; id: string; epoch: number; rtpTimestamp: number; }
+export type RemoteCursorModeMessage = CursorModeBoundary & ({ mode: 'video' } | { mode: 'local'; shape: RemoteCursorShape });
 export type RemoteControlMessage =
   | { type: 'availability'; available: boolean }
-  | { type: 'request' | 'cancel' | 'granted' | 'pulse' | 'ack'; id: string }
+  | { type: 'request' | 'cancel' | 'granted' | 'pulse' | 'ack' | 'cursor-ready'; id: string }
   | { type: 'ended'; id: string; reason: RemoteEndReason }
-  | { type: 'input'; id: string; event: RemoteInput };
+  | { type: 'input'; id: string; event: RemoteInput }
+  | RemoteCursorModeMessage
+  | { type: 'cursor-reset' | 'cursor-reset-ack'; id: string; epoch: number }
+  | { type: 'cursor-state'; id: string; epoch: number; shape: RemoteCursorShape };
 
 const keyCodes = /^(Key[A-Z]|Digit[0-9]|Numpad(?:[0-9]|Add|Subtract|Multiply|Divide|Decimal|Enter)|F(?:[1-9]|1[0-2])|Arrow(?:Up|Down|Left|Right)|(?:Shift|Control|Alt|Meta)(?:Left|Right)|Backspace|Tab|Enter|Escape|Space|PageUp|PageDown|Home|End|Insert|Delete|CapsLock|NumLock|ScrollLock|PrintScreen|ContextMenu|Backquote|Minus|Equal|BracketLeft|BracketRight|Backslash|IntlBackslash|Semicolon|Quote|Comma|Period|Slash)$/;
 export const isRemoteKeyCode = (code: string) => keyCodes.test(code);
@@ -48,6 +66,10 @@ function record(value: unknown): value is Record<string, unknown> {
 
 function integer(value: unknown, min: number, max: number): value is number {
   return typeof value === 'number' && Number.isInteger(value) && value >= min && value <= max;
+}
+
+export function isRemoteCursorShape(value: unknown): value is RemoteCursorShape {
+  return cursorShapes.includes(value as RemoteCursorShape);
 }
 
 function parseInput(value: unknown): RemoteInput | undefined {
@@ -72,11 +94,22 @@ export function parseRemoteControlMessage(data: unknown): RemoteControlMessage |
   const count = Object.keys(value).length;
   if (type === 'availability' && count === 2 && typeof available === 'boolean') return { type, available };
   if (typeof id !== 'string' || !/^[\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12}$/.test(id)) return;
-  if (count === 2 && (type === 'request' || type === 'cancel' || type === 'granted' || type === 'pulse' || type === 'ack')) return { type, id };
+  if (count === 2 && (type === 'request' || type === 'cancel' || type === 'granted' || type === 'pulse' || type === 'ack' || type === 'cursor-ready')) return { type, id };
+  if ((type === 'cursor-reset' || type === 'cursor-reset-ack') && count === 3 && integer(value.epoch, 1, MAX_CURSOR_EPOCH)) {
+    return { type, id, epoch: value.epoch };
+  }
   if (type === 'ended' && count === 3 && endReasons.includes(reason as RemoteEndReason)) return { type, id, reason: reason as RemoteEndReason };
   if (type === 'input' && count === 3) {
     const event = parseInput(value.event);
     if (event) return { type, id, event };
+  }
+  if (type === 'cursor-mode' || type === 'cursor-state') {
+    const { epoch, mode, rtpTimestamp, shape } = value;
+    if (!integer(epoch, 1, MAX_CURSOR_EPOCH)) return;
+    if (type === 'cursor-state' && count === 4 && isRemoteCursorShape(shape)) return { type, id, epoch, shape };
+    if (type !== 'cursor-mode' || !integer(rtpTimestamp, 0, 0xffff_ffff)) return;
+    if (mode === 'video' && count === 5) return { type, id, epoch, mode, rtpTimestamp };
+    if (mode === 'local' && count === 6 && isRemoteCursorShape(shape)) return { type, id, epoch, mode, rtpTimestamp, shape };
   }
 }
 

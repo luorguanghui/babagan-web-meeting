@@ -2,9 +2,9 @@ import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { RemoteControlViewer } from '../meeting/remote-control-viewer.js';
-import { RemoteControlBar, useRemoteControlInput, type RemoteTouchMode } from './remote-control.js';
+import { RemoteControlBar, useRemoteControlInput, useRemoteCursorResetAck, type RemoteTouchMode } from './remote-control.js';
 
-function setup(fullscreen = false) {
+function setup(fullscreen = false, configure?: (video: HTMLVideoElement, viewer: RemoteControlViewer) => void) {
   const video = document.createElement('video');
   Object.defineProperties(video, {
     readyState: { value: HTMLMediaElement.HAVE_CURRENT_DATA },
@@ -14,10 +14,12 @@ function setup(fullscreen = false) {
   });
   const bounds = vi.spyOn(video, 'getBoundingClientRect').mockReturnValue(new DOMRect(60, 20, 400, 300));
   const viewer = new RemoteControlViewer();
+  configure?.(video, viewer);
   const send = vi.spyOn(viewer, 'sendInput').mockReturnValue(true);
   const props = { videoRef: { current: video }, viewer, onReleaseFocus: vi.fn() };
-  function Input({ touchMode, fullscreen }: { touchMode: RemoteTouchMode; fullscreen: boolean }) {
-    const input = useRemoteControlInput({ ...props, touchMode, fullscreen });
+  function Input({ touchMode, fullscreen, showInput = true }: { touchMode: RemoteTouchMode; fullscreen: boolean; showInput?: boolean }) {
+    useRemoteCursorResetAck(viewer);
+    const input = useRemoteControlInput({ ...props, viewer: showInput ? viewer : undefined, touchMode, fullscreen });
     return <>{input.screen}{input.touchpad}</>;
   }
   const view = render(<Input touchMode="pointer" fullscreen={fullscreen} />);
@@ -39,7 +41,8 @@ function setup(fullscreen = false) {
     rejectNextInput: () => { send.mockReturnValueOnce(false); },
     inputs: () => send.mock.calls.map(([input]) => input),
     setMode: (touchMode: RemoteTouchMode) => view.rerender(<Input touchMode={touchMode} fullscreen={fullscreen} />),
-    setFullscreen: (enabled: boolean) => view.rerender(<Input touchMode="pointer" fullscreen={enabled} />)
+    setFullscreen: (enabled: boolean) => view.rerender(<Input touchMode="pointer" fullscreen={enabled} />),
+    hideOverlay: () => view.rerender(<Input touchMode="pointer" fullscreen={fullscreen} showInput={false} />)
   };
 }
 
@@ -214,6 +217,101 @@ describe('remote touchpad', () => {
 describe('fullscreen direct touch', () => {
   beforeEach(() => vi.useFakeTimers());
   afterEach(() => { cleanup(); vi.useRealTimers(); });
+
+  it('renders the negotiated local cursor only after a matching presented video frame', () => {
+    let stream = {} as MediaStream;
+    const sent: Array<{ type: string; id: string }> = [];
+    const channel = Object.assign(new EventTarget(), { readyState: 'open', bufferedAmount: 0,
+      send: (data: string) => sent.push(JSON.parse(data)), close() {} });
+    const pc = Object.assign(new EventTarget(), { connectionState: 'connected' });
+    const receive = (message: unknown) => act(() => {
+      channel.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(message) }));
+    });
+    let dispose!: () => void;
+    let callback!: VideoFrameRequestCallback;
+    let replaceStream!: () => void;
+    const { surface } = setup(true, (video, viewer) => {
+      Object.defineProperties(video, {
+        srcObject: { value: stream, writable: true },
+        requestVideoFrameCallback: { value: (next: VideoFrameRequestCallback) => { callback = next; return 1; } },
+        cancelVideoFrameCallback: { value: vi.fn() }
+      });
+      replaceStream = () => { stream = {} as MediaStream; video.srcObject = stream; };
+      dispose = viewer.attach(channel as unknown as RTCDataChannel, pc as unknown as RTCPeerConnection, () => stream,
+        { supportsLocalCursor: true });
+      viewer.setSignalingAvailable(true);
+      receive({ type: 'availability', available: true });
+      viewer.request();
+    });
+    try {
+      const id = sent.at(-1)!.id;
+      receive({ type: 'granted', id });
+      receive({ type: 'cursor-mode', id, epoch: 1, mode: 'local', rtpTimestamp: 100, shape: 'text' });
+      expect(surface.style.cursor).toBe('none');
+      expect(surface.querySelector('.remote-control-cursor svg')).toBeNull();
+      act(() => callback(0, { rtpTimestamp: 100 } as VideoFrameCallbackMetadata));
+      expect(surface.style.cursor).toBe('text');
+      expect(surface.querySelector('.remote-control-cursor svg')?.classList.contains('lucide-text-cursor')).toBe(true);
+      receive({ type: 'cursor-state', id, epoch: 1, shape: 'hidden' });
+      expect(surface.style.cursor).toBe('none');
+      expect(surface.querySelector('.remote-control-cursor svg')).toBeNull();
+      replaceStream();
+      receive({ type: 'cursor-mode', id, epoch: 2, mode: 'local', rtpTimestamp: 10, shape: 'arrow' });
+      act(() => callback(0, { rtpTimestamp: 100 } as VideoFrameCallbackMetadata));
+      expect(surface.style.cursor).toBe('none');
+      act(() => callback(0, { rtpTimestamp: 10 } as VideoFrameCallbackMetadata));
+      expect(surface.style.cursor).toBe('default');
+      receive({ type: 'cursor-reset', id, epoch: 3 });
+      expect(surface.style.cursor).toBe('none');
+      expect(surface.querySelector('.remote-control-cursor svg')).toBeNull();
+      expect(sent.at(-1)).toEqual({ type: 'cursor-reset-ack', id, epoch: 3 });
+      receive({ type: 'ended', id, reason: 'ended' });
+      expect(surface.style.cursor).toBe('');
+    } finally { act(dispose); }
+  });
+
+  it('acknowledges a cancelled viewer reset from the mounted screen owner after removing the input overlay', () => {
+    const stream = {} as MediaStream;
+    const sent: Array<{ type: string; id: string }> = [];
+    const surfacesAtAck: Array<Element | null> = [];
+    const channel = Object.assign(new EventTarget(), { readyState: 'open', bufferedAmount: 0, close() {},
+      send(data: string) {
+        const message = JSON.parse(data) as { type: string; id: string };
+        sent.push(message);
+        if (message.type === 'cursor-reset-ack') surfacesAtAck.push(document.querySelector('.remote-control-surface'));
+      }
+    });
+    const pc = Object.assign(new EventTarget(), { connectionState: 'connected' });
+    const receive = (message: unknown) => channel.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(message) }));
+    let dispose!: () => void;
+    let viewer!: RemoteControlViewer;
+    const { hideOverlay, surface } = setup(true, (_video, owner) => {
+      viewer = owner;
+      dispose = viewer.attach(channel as unknown as RTCDataChannel, pc as unknown as RTCPeerConnection, () => stream,
+        { supportsLocalCursor: true });
+      viewer.setSignalingAvailable(true);
+      receive({ type: 'availability', available: true });
+      viewer.request();
+    });
+    try {
+      const id = sent.at(-1)!.id;
+      act(() => {
+        receive({ type: 'granted', id });
+        viewer.observeVideoFrame(stream, 100);
+        receive({ type: 'cursor-mode', id, epoch: 1, mode: 'local', rtpTimestamp: 100, shape: 'text' });
+      });
+      expect(surface.style.cursor).toBe('text');
+      act(() => {
+        viewer.stop();
+        receive({ type: 'cursor-reset', id, epoch: 2 });
+        expect(sent.at(-1)).toEqual({ type: 'cancel', id });
+        expect(surfacesAtAck).toEqual([]);
+        hideOverlay();
+      });
+      expect(sent.at(-1)).toEqual({ type: 'cursor-reset-ack', id, epoch: 2 });
+      expect(surfacesAtAck).toEqual([null]);
+    } finally { act(dispose); }
+  });
 
   it('maps a swipe to the position on the rendered image without pressing a mouse button', () => {
     const { touch, inputs } = setup(true);

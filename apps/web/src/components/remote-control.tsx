@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type HTMLAttributes, type PointerEvent, type ReactNode, type RefObject } from 'react';
-import { Keyboard, MousePointer2, MoveVertical, Pointer, Touchpad } from 'lucide-react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type HTMLAttributes, type PointerEvent, type ReactNode, type RefObject } from 'react';
+import { Ban, Crosshair, Hand, Keyboard, LoaderCircle, MousePointer2, Move, MoveDiagonal, MoveDiagonal2, MoveHorizontal,
+  MoveVertical, Pointer, TextCursor, Touchpad } from 'lucide-react';
 
 import { useI18n, type MessageKey } from '../i18n/i18n.js';
 import type { RemoteControlHostStatus } from '../meeting/remote-control-host.js';
@@ -113,6 +114,21 @@ const TOUCH_SLOP = 6;
 const TOUCH_HOLD_MS = 420;
 const DOUBLE_TAP_MS = 350;
 const DOUBLE_TAP_SLOP = 16;
+const cursorIcons = {
+  arrow: MousePointer2, text: TextCursor, wait: LoaderCircle, crosshair: Crosshair, hand: Hand,
+  'ew-resize': MoveHorizontal, 'ns-resize': MoveVertical, 'nwse-resize': MoveDiagonal2, 'nesw-resize': MoveDiagonal,
+  move: Move, 'not-allowed': Ban, progress: LoaderCircle, hidden: undefined, video: undefined
+};
+const readNoCursor = () => undefined;
+const subscribeToNoCursor = () => () => undefined;
+
+/** The screen owner remains mounted when the input overlay is dismissed. */
+export function useRemoteCursorResetAck(viewer: RemoteControlViewer): void {
+  const cursorReset = useSyncExternalStore(viewer.subscribe, viewer.getCursorResetSnapshot);
+  useLayoutEffect(() => {
+    if (cursorReset !== undefined) viewer.acknowledgeCursorReset(cursorReset);
+  }, [cursorReset, viewer]);
+}
 
 function clampFraction(value: number): number { return Math.max(0, Math.min(1, value)); }
 function wheelAmount(delta: number): number { return Math.round(Math.max(-1_200, Math.min(1_200, delta))); }
@@ -125,6 +141,7 @@ export function useRemoteControlInput({ videoRef, viewer, touchMode, fullscreen,
   onReleaseFocus: () => void;
 }) {
   const { t } = useI18n();
+  const localCursor = useSyncExternalStore(viewer?.subscribe ?? subscribeToNoCursor, viewer?.getCursorSnapshot ?? readNoCursor);
   const surface = useRef<HTMLDivElement>(null);
   const cursorMarker = useRef<HTMLSpanElement>(null);
   const cursor = useRef({ x: 0.5, y: 0.5 });
@@ -222,8 +239,15 @@ export function useRemoteControlInput({ videoRef, viewer, touchMode, fullscreen,
     let timer: ReturnType<typeof setInterval> | undefined;
     if (video && typeof video.requestVideoFrameCallback === 'function') {
       let latestFrameAt = performance.now();
-      const watchFrame = () => { latestFrameAt = performance.now(); frameCallback = video.requestVideoFrameCallback(watchFrame); };
-      frameCallback = video.requestVideoFrameCallback(watchFrame);
+      const watchFrame = (): void => {
+        const source = video.srcObject;
+        frameCallback = video.requestVideoFrameCallback((_now, metadata) => {
+          latestFrameAt = performance.now();
+          watchFrame();
+          viewer.observeVideoFrame(source, metadata.rtpTimestamp);
+        });
+      };
+      watchFrame();
       timer = setInterval(() => { if (performance.now() - latestFrameAt >= 5_000) viewer.stop(); }, 1_000);
     }
     return () => {
@@ -412,11 +436,15 @@ export function useRemoteControlInput({ videoRef, viewer, touchMode, fullscreen,
       event.preventDefault(); event.stopPropagation(); sendKey(event.code, false);
     }
   };
+  const CursorIcon = localCursor === undefined ? MousePointer2 : cursorIcons[localCursor];
+  const cursorStyle = localCursor === 'video' || localCursor === 'hidden' ? 'none'
+    : localCursor === 'arrow' ? 'default' : localCursor === 'hand' ? 'pointer' : localCursor;
   return {
     screen: <div {...inputHandlers} ref={surface} className="remote-control-surface" data-touch-mode={touchMode}
-      data-direct-touch={fullscreen || undefined} aria-label={t(fullscreen ? 'remote.fullscreenSurface' : 'remote.surface')}>
+      data-direct-touch={fullscreen || undefined} style={cursorStyle ? { cursor: cursorStyle } : undefined}
+      aria-label={t(fullscreen ? 'remote.fullscreenSurface' : 'remote.surface')}>
       <span ref={cursorMarker} className="remote-control-cursor" aria-hidden="true" hidden>
-        <MousePointer2 size={24} strokeWidth={1.75} />
+        {CursorIcon && <CursorIcon size={24} strokeWidth={1.75} />}
       </span>
     </div>,
     touchpad: fullscreen ? undefined : <div {...inputHandlers} className="remote-control-touchpad" aria-label={t('remote.touchpad')}>

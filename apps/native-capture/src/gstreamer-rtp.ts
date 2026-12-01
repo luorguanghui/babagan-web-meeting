@@ -16,6 +16,7 @@ const minimumVideoBitrate = 100_000;
 const startTimeoutMs = 8000;
 const replacementTimeoutMs = 2000;
 const stillRefreshMs = 2_000;
+const cursorSeparationAttribute = 'a=x-babagan-remote-cursor:1';
 
 type Json = Record<string, unknown>;
 interface NativeIceServer { urls: string | string[]; username?: string; credential?: string }
@@ -31,7 +32,8 @@ export interface NativeRtpStart {
 }
 export type NativeRtpCommand = NativeRtpStart | { type: 'answer'; sdp: string }
   | { type: 'candidate'; candidate: NativeCandidate | null } | { type: 'control'; message: string }
-  | { type: 'bitrate'; maxBitrate: number };
+  | { type: 'bitrate'; maxBitrate: number }
+  | { type: 'cursor-mode'; epoch: number; showCursor: boolean };
 type SidecarCommand = Exclude<NativeRtpCommand, NativeRtpStart>;
 type RtpFormat = NativeCaptureFormat | NativeCaptureGpuFormat;
 interface GpuRtpOptions { monitorHandle: string; secureCapture?: SecureCaptureConfig }
@@ -52,6 +54,9 @@ function record(value: unknown): value is Json {
 }
 function boundedText(value: unknown, bytes: number): value is string {
   return typeof value === 'string' && Buffer.byteLength(value) > 0 && Buffer.byteLength(value) <= bytes;
+}
+function cursorEpoch(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value > 0 && value <= 0x7fff_ffff;
 }
 function candidate(value: unknown): value is NativeCandidate | null {
   return value === null || record(value)
@@ -98,6 +103,11 @@ function command(value: unknown): NativeRtpCommand | undefined {
     case 'bitrate':
       if (fields === 2 && bitrate(value.maxBitrate)) return { type: 'bitrate', maxBitrate: value.maxBitrate };
       break;
+    case 'cursor-mode':
+      if (fields === 3 && cursorEpoch(value.epoch) && typeof value.showCursor === 'boolean') {
+        return { type: 'cursor-mode', epoch: value.epoch, showCursor: value.showCursor };
+      }
+      break;
   }
 }
 function received(data: RawData): Buffer {
@@ -125,6 +135,7 @@ interface RtpClient {
   lastKeyframeRequest?: number;
   lastVideoCaptureUs?: number;
   lastVideoAt?: number;
+  supportsCursorSeparation?: boolean;
 }
 export class CaptureGstreamerRtpSessions {
   private readonly clients = new Set<RtpClient>();
@@ -187,6 +198,7 @@ export class CaptureGstreamerRtpSessions {
       return;
     }
     if (!client.peer || (next.type === 'control' && !client.settings?.remoteControl)) throw new Error('Native RTP has not started');
+    if (next.type === 'cursor-mode' && !client.supportsCursorSeparation) return;
     client.peer.control(next);
   }
   private startWaitingPeers(): void {
@@ -205,7 +217,11 @@ export class CaptureGstreamerRtpSessions {
       : undefined;
     const peer = this.runtime.start(this.format, settings, event => {
       if (!this.clients.has(client)) return;
-      if (event.type === 'offer') clearTimeout(client.timer);
+      if (event.type === 'offer') {
+        clearTimeout(client.timer);
+        client.supportsCursorSeparation = !!gpu && !secureCapture && settings.remoteControl
+          && typeof event.sdp === 'string' && event.sdp.split(/\r?\n/).includes(cursorSeparationAttribute);
+      }
       if (event.type === 'error') {
         this.fail(client, boundedText(event.message, 512) ? event.message : 'Native RTP stopped.');
       } else if (event.type === 'keyframe') {
@@ -359,6 +375,17 @@ function sidecarEvent(raw: Buffer): Json | undefined {
       return value;
     case 'control-state':
       if (value.state === 'connecting' || value.state === 'open' || value.state === 'closing' || value.state === 'closed') return value;
+      break;
+    case 'cursor-mode-applied':
+      if (cursorEpoch(value.epoch) && typeof value.showCursor === 'boolean' && typeof value.rtpTimestamp === 'number'
+        && Number.isInteger(value.rtpTimestamp) && value.rtpTimestamp >= 0 && value.rtpTimestamp <= 0xffff_ffff
+        && (value.showCursor || boundedText(value.shape, 32))) return value;
+      break;
+    case 'cursor-shape':
+      if (cursorEpoch(value.epoch) && boundedText(value.shape, 32)) return value;
+      break;
+    case 'cursor-unavailable':
+      if (cursorEpoch(value.epoch)) return value;
       break;
     case 'state':
       if (boundedText(value.connectionState, 32) && boundedText(value.iceConnectionState, 32)
