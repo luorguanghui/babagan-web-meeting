@@ -108,6 +108,10 @@ export class P2pViewerController {
   private stream: MediaStream | null = null;
   private earlyIce?: { from: string; generation?: string; candidates: Array<string | null> };
   private lastRecoveryRequestAt?: number;
+  private explicitSfu = false;
+  private manualRetryTimer?: ReturnType<typeof setTimeout>;
+  private manualRetryActive = false;
+  private manualRetrySession?: ViewerPcSession;
   private closed = false;
 
   constructor(
@@ -137,7 +141,7 @@ export class P2pViewerController {
    * previous PC is closed and a fresh session is built on the new SDP.
    */
   async acceptOffer(from: string, sdp: string, generation?: string): Promise<void> {
-    if (this.closed) return;
+    if (this.closed || this.explicitSfu) return;
     if (this.sharerIdentity === undefined) this.sharerIdentity = from;
     if (from !== this.sharerIdentity) return;
     const recoveringTurn = this.state === 'turn' || this.session?.recoveringTurn === true;
@@ -152,6 +156,7 @@ export class P2pViewerController {
     }
     this.earlyIce = undefined;
     this.session = session;
+    if (this.manualRetryActive) this.manualRetrySession = session;
     this.transition('negotiating');
     try {
       await session.pc.setRemoteDescription({ type: 'offer', sdp });
@@ -233,11 +238,14 @@ export class P2pViewerController {
   /** Sets the policy used by the next peer connection. */
   setIceTransportPolicy(policy: RTCIceTransportPolicy): void {
     this.iceTransportPolicy = policy;
+    this.explicitSfu = false;
   }
 
   /** Requests an immediate handover to the LiveKit SFU path. */
   requestSfu(): void {
     if (this.closed) return;
+    this.explicitSfu = true;
+    this.clearManualRetry();
     const session = this.session;
     if (session !== undefined
       && (this.state === 'negotiating' || this.state === 'p2p' || this.state === 'turn')) {
@@ -267,9 +275,33 @@ export class P2pViewerController {
    * viewer. The sharer rebuilds the session with a new PC and ICE, and this
    * viewer's `acceptOffer` treats the fresh offer as a renegotiation.
    */
-  requestRetry(): void {
-    if (this.closed || this.sharerIdentity === undefined) return;
+  requestRetry(from = this.sharerIdentity): void {
+    if (this.closed || this.explicitSfu || from === undefined) return;
+    this.sharerIdentity = from;
+    this.clearManualRetry();
+    this.manualRetryActive = true;
     this.signaling.sendRetry(this.sharerIdentity);
+    this.armManualRetry();
+  }
+
+  private armManualRetry(): void {
+    if (!this.manualRetryActive || this.closed || this.explicitSfu) return;
+    this.manualRetryTimer = setTimeout(() => {
+      this.manualRetryTimer = undefined;
+      // Give in-flight negotiations their own full deadline. A lost request
+      // or failed credential fetch must not strand a manual mode selection.
+      if (this.state !== 'negotiating' && this.sharerIdentity !== undefined) {
+        this.signaling.sendRetry(this.sharerIdentity);
+      }
+      this.armManualRetry();
+    }, P2P_ICE_NEGOTIATION_MAX_MS);
+  }
+
+  private clearManualRetry(): void {
+    if (this.manualRetryTimer !== undefined) clearTimeout(this.manualRetryTimer);
+    this.manualRetryTimer = undefined;
+    this.manualRetryActive = false;
+    this.manualRetrySession = undefined;
   }
 
   subscribe(listener: (state: ViewerP2pState) => void): () => void {
@@ -282,6 +314,7 @@ export class P2pViewerController {
   close(): void {
     if (this.closed) return;
     this.closed = true;
+    this.clearManualRetry();
     this.teardownSession();
     this.sharerIdentity = undefined;
     this.earlyIce = undefined;
@@ -361,9 +394,17 @@ export class P2pViewerController {
       if (!this.ownsSession(session) || session.fallbackPending) return;
       // Receiving undecodable packets does not mean the picture is moving.
       const progressed = health.framesDecoded > session.lastFramesDecoded;
+      const incomingVideo = health.bytesReceived > session.lastBytesReceived;
+      const connected = session.pc.iceConnectionState === 'connected'
+        || session.pc.iceConnectionState === 'completed';
+      // Screen capture can stop producing frames on a static desktop. Keep
+      // that last frame while ICE is healthy and the track remains unmuted.
+      // Incoming undecodable video still trips the decoder-stall deadline.
+      const idleDesktop = !incomingVideo && connected
+        && session.videoTrack?.muted === false && session.mediaReadySent;
       session.lastBytesReceived = health.bytesReceived;
       session.lastFramesDecoded = health.framesDecoded;
-      if (progressed) {
+      if (progressed || idleDesktop) {
         session.lastProgressAt = this.now();
         if (session.pc.iceConnectionState !== 'failed'
           && session.pc.iceConnectionState !== 'disconnected') {
@@ -382,6 +423,7 @@ export class P2pViewerController {
         && health.bytesReceived > 0
         && health.framesDecoded > 0;
       if (this.state === 'negotiating' && hasDecodedVideo) {
+        if (this.manualRetrySession === session) this.clearManualRetry();
         session.recoveringTurn = false;
         this.clearMediaTimer(session);
         if (!session.mediaReadySent && this.sharerIdentity !== undefined) {
@@ -595,7 +637,7 @@ export class P2pViewerController {
     }, remainingCooldown || P2P_ICE_NEGOTIATION_MAX_MS);
     if (remainingCooldown === 0) {
       this.lastRecoveryRequestAt = this.now();
-      this.requestRetry();
+      if (this.sharerIdentity !== undefined) this.signaling.sendRetry(this.sharerIdentity);
     }
   }
 

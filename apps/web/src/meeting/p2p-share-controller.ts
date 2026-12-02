@@ -350,11 +350,8 @@ class P2pShareControllerImpl implements P2pShareController {
     if (this.activeStream === undefined || this.activeOptions === undefined) return;
     const existing = this.sessions.get(from);
     const recoveringTurn = existing?.state === 'turn' || existing?.recoveringTurn === true;
-    if (existing) {
-      existing.recoveringTurn = recoveringTurn;
-      this.closeSession(existing);
-      if (existing.state !== 'closed') this.transition(existing, 'closed');
-    }
+    // Preserve working media until replacement credentials are available.
+    // A temporary provider outage must not turn a manual switch into a drop.
     const retryToken = ++this.nextRetryToken;
     this.pendingRetryTokens.set(from, retryToken);
     // A fresh PC and offer: the viewer rebuilds its session on the new offer,

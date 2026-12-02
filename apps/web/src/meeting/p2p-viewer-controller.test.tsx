@@ -200,6 +200,44 @@ afterEach(() => {
 });
 
 describe('p2p viewer controller', () => {
+  it('keeps a connected unmuted static desktop instead of declaring an RTP stall', async () => {
+    const { controller, runHealthCheck, signaling } = makeHarness();
+    await controller.acceptOffer('sharer-1', 'offer', 'g1');
+    const pc = FakeRTCPeerConnection.instances[0];
+    pc.setIceConnectionState('connected');
+    pc.autoProgress = false;
+    pc.fireTrack('video', makeStream()).unmute();
+    await vi.advanceTimersByTimeAsync(0);
+    for (let i = 0; i < 20; i++) {
+      await vi.advanceTimersByTimeAsync(1_000);
+      await runHealthCheck();
+    }
+    expect(controller.getState()).toBe('p2p');
+    expect(pc.closed).toBe(false);
+    expect(signaling.sendBye).not.toHaveBeenCalled();
+    pc.setIceConnectionState('failed');
+    expect(controller.getState()).toBe('livekit');
+  });
+
+  it('keeps a manual relay switch pending until an offer succeeds and cancels it for SFU', async () => {
+    const { controller, signaling } = makeHarness();
+    await controller.acceptOffer('sharer-1', 'offer', 'g1');
+    const pc = FakeRTCPeerConnection.instances[0];
+    pc.fireTrack('video', makeStream()).unmute();
+    await vi.advanceTimersByTimeAsync(0);
+    controller.setIceTransportPolicy('relay');
+    controller.requestRetry();
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(signaling.sendRetry).toHaveBeenCalledTimes(2);
+    expect(pc.closed).toBe(false);
+    controller.requestSfu();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(signaling.sendRetry).toHaveBeenCalledTimes(2);
+    await controller.acceptOffer('sharer-1', 'late-offer', 'g2');
+    expect(controller.getState()).toBe('livekit');
+    expect(FakeRTCPeerConnection.instances).toHaveLength(1);
+  });
+
   it('creates relay-only peer connections when the viewer chooses TURN', async () => {
     const signaling: P2pViewerSignaling = {
       sendAnswer: vi.fn(), sendIce: vi.fn(), sendMediaReady: vi.fn(), sendRetry: vi.fn(), sendBye: vi.fn()

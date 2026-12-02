@@ -10,7 +10,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { MonitorUp } from 'lucide-react';
 
-import { apiNoContent, apiRequest } from '../api/client.js';
+import { ApiRequestError, apiNoContent, apiRequest } from '../api/client.js';
 import { AdminEndMeetingForm } from '../components/admin-end-meeting-form.js';
 import { HostMenu } from '../components/host-menu.js';
 import { ConnectionBanner } from '../components/connection-banner.js';
@@ -410,6 +410,9 @@ export function MeetingRoomPage({
     let iceConfiguration: P2pIceServerConfiguration | undefined;
     let retryTimer: ReturnType<typeof setTimeout> | undefined;
     let iceRefreshTimer: ReturnType<typeof setTimeout> | undefined;
+    // A revoked/expired session cannot recover by polling. Keep this scoped
+    // to the join effect so a fresh join can fetch credentials again.
+    let terminalIceError: ApiRequestError | undefined;
     type ViewerSignal =
       | { type: 'offer'; from: string; sdp: string; generation?: string; turnProvider?: P2pTurnProvider }
       | { type: 'ice'; from: string; candidate: string | null; generation?: string };
@@ -420,9 +423,20 @@ export function MeetingRoomPage({
     let latestViewerIceRequestToken = 0;
     let blockedViewerSignalProvider: RequestedIceTurnProvider | undefined;
     const fetchIceServersOnce = (requestedProvider: RequestedIceTurnProvider = 'auto'): Promise<P2pIceServerConfiguration> => {
+      if (terminalIceError) return Promise.reject(terminalIceError);
       const inFlight = iceServersFetches.get(requestedProvider);
       if (inFlight) return inFlight;
-      const fetchPromise = requestMeetingIceServers(requestedProvider).finally(() => {
+      const fetchPromise = requestMeetingIceServers(requestedProvider).catch((error: unknown) => {
+        if (error instanceof ApiRequestError && [401, 403, 404, 410].includes(error.status)) {
+          terminalIceError = error;
+          if (retryTimer !== undefined) clearTimeout(retryTimer);
+          if (iceRefreshTimer !== undefined) clearTimeout(iceRefreshTimer);
+          retryTimer = undefined;
+          iceRefreshTimer = undefined;
+          pendingViewerSignals.length = 0;
+        }
+        throw error;
+      }).finally(() => {
         iceServersFetches.delete(requestedProvider);
       });
       iceServersFetches.set(requestedProvider, fetchPromise);
@@ -445,7 +459,7 @@ export function MeetingRoomPage({
       if (!configurationMatchesRequest(fresh, requestedProvider)) {
         throw new Error(`Requested ${requestedProvider} ICE configuration but received ${fresh.turnProvider}.`);
       }
-      if (cancelled || requestToken !== latestViewerIceRequestToken) return false;
+      if (cancelled || terminalIceError || requestToken !== latestViewerIceRequestToken) return false;
       applyIceConfiguration(fresh);
       return true;
     };
@@ -454,6 +468,7 @@ export function MeetingRoomPage({
       for (const pending of queued) dispatchViewerSignal(pending);
     };
     const scheduleIceServersRetry = (requestedProvider: RequestedIceTurnProvider = 'auto'): void => {
+      if (cancelled || terminalIceError) return;
       if (retryTimer !== undefined) clearTimeout(retryTimer);
       retryTimer = setTimeout(() => {
         retryTimer = undefined;
@@ -462,7 +477,7 @@ export function MeetingRoomPage({
     };
     const refreshViewerIceServers = (requestedProvider: RequestedIceTurnProvider = iceConfiguration?.turnProvider ?? 'auto'): void => {
       void fetchAndApplyIceServers(requestedProvider).catch(() => {
-        if (cancelled) return;
+        if (cancelled || terminalIceError) return;
         iceRefreshTimer = setTimeout(() => {
           iceRefreshTimer = undefined;
           refreshViewerIceServers(requestedProvider);
@@ -505,9 +520,9 @@ export function MeetingRoomPage({
       return viewerP2pRef.current;
     };
     const dispatchViewerSignal = (signal: ViewerSignal): void => {
-      if (cancelled) return;
+      if (cancelled || terminalIceError) return;
       viewerSignalTail = viewerSignalTail.then(async () => {
-        if (cancelled) return;
+        if (cancelled || terminalIceError) return;
         if (blockedViewerSignalProvider !== undefined && signal.type === 'ice') {
           pendingViewerSignals.push(signal);
           return;
@@ -539,6 +554,7 @@ export function MeetingRoomPage({
                 return;
               }
             } catch {
+              if (cancelled || terminalIceError) return;
               blockedViewerSignalProvider = requestedProvider;
               pendingViewerSignals.push(signal);
               scheduleIceServersRetry(requestedProvider);
@@ -552,7 +568,8 @@ export function MeetingRoomPage({
             return;
           }
           blockedViewerSignalProvider = undefined;
-          if (cancelled) return;
+          // The user may select SFU while the provider request is in flight.
+          if (cancelled || viewerTransportPreferenceRef.current === 'sfu') return;
         }
         if (iceConfiguration === undefined) {
           pendingViewerSignals.push(signal);
@@ -802,7 +819,8 @@ export function MeetingRoomPage({
       ?? viewerController?.getSharerIdentity();
     if (sharerIdentity) {
       signalingRef.current?.retryConnection();
-      signalingRef.current?.sendRetry(sharerIdentity);
+      if (viewerController) viewerController.requestRetry(sharerIdentity);
+      else signalingRef.current?.sendRetry(sharerIdentity);
     }
   }, [controller, state.remoteScreenShare?.sharerIdentity]);
   const handleScreenShareTurnProviderChange = useCallback((preference: ScreenShareTurnProviderPreference) => {

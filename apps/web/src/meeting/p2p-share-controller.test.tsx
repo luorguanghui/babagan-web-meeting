@@ -1989,6 +1989,24 @@ describe('p2p share controller', () => {
     expect(fetchIceServers).toHaveBeenCalledTimes(2);
   });
 
+  it('keeps the working connection when a manual retry credential fetch fails', async () => {
+    const { controller, fetchIceServers, signaling } = makeHarness();
+    await controller.start(makeStream(), shareOptions, [viewers[0]]);
+    const pc = FakeRTCPeerConnection.instances[0];
+    pc.setIceConnectionState('connected');
+    controller.handleMediaReady('viewer-1');
+    await vi.waitFor(() => expect(controller.getViewerStates().get('viewer-1')).toBe('p2p'));
+    fetchIceServers.mockRejectedValueOnce(new Error('temporary TURN outage'));
+    controller.handleRetry('viewer-1');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(pc.closed).toBe(false);
+    expect(controller.getViewerStates().get('viewer-1')).toBe('p2p');
+    expect(signaling.sendOffer).toHaveBeenCalledTimes(1);
+    controller.handleRetry('viewer-1');
+    await vi.waitFor(() => expect(signaling.sendOffer).toHaveBeenCalledTimes(2));
+    expect(pc.closed).toBe(true);
+  });
+
   it('keeps only the newest retry when credential refreshes overlap', async () => {
     const { controller, signaling, fetchIceServers } = makeHarness();
     await controller.start(makeStream(), shareOptions, [viewers[0]]);
