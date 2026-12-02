@@ -1231,6 +1231,10 @@ class Sender:
         self.cursor_shape_probe = None
         self.cursor_shape = None
         self.cursor_shape_timer_pending = False
+        self.cursor_fallback_pending = False
+        self.cursor_recheck_epoch = None
+        self.cursor_recheck_since = None
+        self.cursor_recheck_pending = False
         self.answer_received = False
         self.answer_pending = False
         self.offer_started = False
@@ -1363,6 +1367,7 @@ class Sender:
                     return
                 self.cursor_epoch += 1
                 if self.gpu_video.request_cursor_mode(show_cursor, self.cursor_epoch):
+                    self.cursor_recheck_epoch = None
                     self.cursor_hidden = not show_cursor
                     if show_cursor:
                         self.cursor_local_published = False
@@ -1389,6 +1394,13 @@ class Sender:
                     self.cursor_transition = None
                     if applied['showCursor']:
                         self.events.emit('cursor-mode-applied', epoch=epoch, showCursor=True, rtpTimestamp=applied['rtpTimestamp'])
+                        if self.cursor_fallback_pending:
+                            self.cursor_fallback_pending = False
+                            self.cursor_recheck_epoch = epoch
+                            self.cursor_recheck_since = None
+                            if not self.cursor_recheck_pending:
+                                self.cursor_recheck_pending = True
+                                self.glib.timeout_add(33, self.publish_cursor_available)
                     else:
                         shape = self.cursor_shape_probe()
                         if shape is None:
@@ -1406,11 +1418,12 @@ class Sender:
             else:
                 self.restore_or_fail_cursor()
                 if not self.failed:
-                    self.events.emit('cursor-unavailable', epoch=epoch)
+                    self.cursor_unavailable(epoch)
         self.cursor_timer_pending = False
         return False
 
     def cursor_unavailable(self, epoch):
+        self.cursor_fallback_pending = True
         self.events.emit('cursor-unavailable', epoch=epoch)
         if not self.cursor_local_published:
             self.restore_video_cursor()
@@ -1425,6 +1438,22 @@ class Sender:
             return False
 
         self.glib.timeout_add(5000, finish)
+
+    def publish_cursor_available(self):
+        epoch = self.cursor_recheck_epoch
+        if epoch is not None and self.can_send_control():
+            if not self.gpu_video.cursor_separation_available or self.cursor_shape_probe() is None:
+                self.cursor_recheck_since = None
+                return True
+            now = time.monotonic()
+            if self.cursor_recheck_since is None:
+                self.cursor_recheck_since = now
+            if now - self.cursor_recheck_since < 0.2:
+                return True
+            self.events.emit('cursor-available', epoch=epoch)
+        self.cursor_recheck_epoch = None
+        self.cursor_recheck_pending = False
+        return False
 
     def restore_or_fail_cursor(self):
         if self.cursor_local_published:

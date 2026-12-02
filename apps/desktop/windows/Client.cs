@@ -42,6 +42,7 @@ namespace Babagan {
   internal sealed class MeetingWindow : Form {
     readonly WebView2 web = new WebView2(); readonly DesktopHelper helper = new DesktopHelper(); readonly PrivilegedHost privilegedHost = new PrivilegedHost(); readonly CancellationTokenSource cancel = new CancellationTokenSource();
     readonly ClientUpdater updater; readonly RemoteControl remoteControl; readonly string health;
+    readonly RemoteCaptionButtons remoteCaption = new RemoteCaptionButtons();
     readonly Panel footer = new Panel { Dock = DockStyle.Bottom, Height = 28 };
     readonly Label status = new Label();
     readonly LinkLabel serviceAction = new LinkLabel();
@@ -70,7 +71,7 @@ namespace Babagan {
       var clock = Stopwatch.StartNew();
       displayPicker = new DisplayPicker(() => clock.ElapsedMilliseconds, RevokeDesktopCapture);
       remoteControl = new RemoteControl(this, () => !closing && joined && displayPicker.Capturing && helper.CaptureActive,
-        id => Reply(new { v = 1, @event = "remoteControl.stopped", sessionId = id }),
+        id => { ResetRemoteCaption(); Reply(new { v = 1, @event = "remoteControl.stopped", sessionId = id }); },
         () => privilegedHost.Connected ? (IRemoteInputBackend)privilegedHost : null);
       privilegedHost.StateChanged += () => Ui(SyncPrivilegedState);
       SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
@@ -115,6 +116,59 @@ namespace Babagan {
         if (e.Cancel) Close();
       };
     }
+
+    protected override void WndProc(ref Message message) {
+      if (remoteCaption != null) {
+        bool pressing = remoteCaption.IsPressed;
+        bool captionButton = message.Msg == RemoteCaptionButtons.Down || message.Msg == RemoteCaptionButtons.Up;
+        bool capturedRelease = pressing && message.Msg == RemoteCaptionButtons.ClientUp;
+        bool remoteInput = (captionButton || capturedRelease) && remoteControl != null
+          && LocalNoticeButton.IsInjected() && remoteControl.HasActiveGrant();
+        Point? ownedPosition = null;
+        if (remoteInput) {
+          var packed = message.LParam.ToInt64();
+          var point = new Point(unchecked((short)packed), unchecked((short)(packed >> 16)));
+          if (capturedRelease) point = PointToScreen(point);
+          if (WindowFromPoint(point) == Handle) ownedPosition = point;
+        }
+        int hit = message.Msg == RemoteCaptionButtons.Down || (message.Msg == RemoteCaptionButtons.Up && ownedPosition.HasValue)
+          ? message.WParam.ToInt32() : capturedRelease && ownedPosition.HasValue ? HitTestRemoteCaptionRelease(ownedPosition.Value) : 0;
+        int action;
+        // DefWindowProc tracks a caption press in a modal loop until the button is released.
+        // Remote releases are serialized behind the WebView's acknowledgement of button down.
+        bool handled = remoteCaption.Handle(message.Msg, hit, remoteInput, out action, ownedPosition);
+        if (handled && message.Msg == RemoteCaptionButtons.Down) {
+          // Receive the eventual up even when the pointer leaves the window.
+          Capture = true;
+          if (!Capture) remoteCaption.Reset();
+        } else if (pressing && !remoteCaption.IsPressed && Capture) Capture = false;
+        if (handled) {
+          message.Result = IntPtr.Zero;
+          if (action == RemoteCaptionButtons.Minimize) WindowState = FormWindowState.Minimized;
+          else if (action == RemoteCaptionButtons.Maximize) {
+            WindowState = WindowState == FormWindowState.Maximized ? FormWindowState.Normal : FormWindowState.Maximized;
+          }
+          return;
+        }
+      }
+      base.WndProc(ref message);
+    }
+
+    void ResetRemoteCaption() {
+      bool pressing = remoteCaption.IsPressed;
+      remoteCaption.Reset();
+      if (pressing && IsHandleCreated && Capture) Capture = false;
+    }
+
+    int HitTestRemoteCaptionRelease(Point point) {
+      var screen = unchecked((int)(((uint)point.X & 0xffff) | ((uint)point.Y & 0xffff) << 16));
+      var hitTest = Message.Create(Handle, 0x0084, IntPtr.Zero, new IntPtr(screen)); // WM_NCHITTEST.
+      base.WndProc(ref hitTest);
+      return hitTest.Result.ToInt32();
+    }
+
+    [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(Point point);
+
     void Ui(Action action) { if (closing || IsDisposed || !IsHandleCreated) return; try { BeginInvoke(action); } catch (InvalidOperationException) {} }
     async Task Initialize() {
       try {

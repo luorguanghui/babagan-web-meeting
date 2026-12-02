@@ -81,6 +81,34 @@ it('clears the local cursor before re-embedding an unsupported shape and keeps t
   } finally { dispose(); }
 });
 
+it('re-enables the local cursor only for the same grant after its embedded boundary and recovered capture proof', async () => {
+  const { host, actions, receive, grant, emit, dispose } = setup();
+  const recovered = (epoch: number) => emit({ type: 'cursor-available', epoch });
+  try {
+    receive({ type: 'request', id });
+    await grant();
+    recovered(1);
+    expect(actions.at(-1)).toEqual({ type: 'granted', id });
+    receive({ type: 'cursor-ready', id });
+    emit({ type: 'cursor-mode-applied', epoch: 1, showCursor: false, shape: 'hand', rtpTimestamp: 100 });
+    emit({ type: 'cursor-unavailable', epoch: 1 });
+    recovered(2);
+    expect(actions.at(-1)).toEqual({ type: 'cursor-reset', id, epoch: 2 });
+    receive({ type: 'cursor-reset-ack', id, epoch: 2 });
+    recovered(2);
+    expect(actions.at(-1)).toEqual([true, 2]);
+    emit({ type: 'cursor-mode-applied', epoch: 2, showCursor: true, rtpTimestamp: 200 });
+    recovered(1);
+    expect(actions.at(-1)).toEqual({ type: 'cursor-mode', id, mode: 'video', epoch: 2, rtpTimestamp: 200 });
+    recovered(2);
+    recovered(2);
+    expect(actions.filter(Array.isArray)).toEqual([[false, 1], [true, 2], [false, 3]]);
+    emit({ type: 'cursor-mode-applied', epoch: 3, showCursor: false, shape: 'arrow', rtpTimestamp: 300 });
+    expect(actions.at(-1)).toEqual({ type: 'cursor-mode', id, mode: 'local', epoch: 3, shape: 'arrow', rtpTimestamp: 300 });
+    expect(host.getSnapshot()?.phase).toBe('active');
+  } finally { dispose(); }
+});
+
 it('restores video when the controlling link disconnects and drops stale capture updates', async () => {
   const { actions, receive, grant, emit, disconnect, dispose } = setup();
   try {

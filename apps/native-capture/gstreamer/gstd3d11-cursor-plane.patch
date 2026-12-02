@@ -1,0 +1,192 @@
+diff --git a/subprojects/gst-plugins-bad/sys/d3d11/gstd3d11dxgicapture.cpp b/subprojects/gst-plugins-bad/sys/d3d11/gstd3d11dxgicapture.cpp
+index 89efaba..b889465 100644
+--- a/subprojects/gst-plugins-bad/sys/d3d11/gstd3d11dxgicapture.cpp
++++ b/subprojects/gst-plugins-bad/sys/d3d11/gstd3d11dxgicapture.cpp
+@@ -155,6 +155,7 @@ public:
+   PTR_INFO ()
+     : PtrShapeBuffer (nullptr)
+     , BufferSize (0)
++    , Visible (false)
+   {
+     LastTimeStamp.QuadPart = 0;
+   }
+@@ -322,6 +323,13 @@ public:
+     return GST_FLOW_OK;
+   }
+
++  bool
++  HasSeparatePointer () const
++  {
++    // DXGI only updates pointer fields on a nonzero LastMouseUpdateTime.
++    return ptr_info_.LastTimeStamp.QuadPart != 0 && ptr_info_.Visible;
++  }
++
+   bool
+   DrawMouse (GstD3D11Device * device, ID3D11RenderTargetView * rtv,
+       ShaderResource * resource, D3D11_BOX * cropBox)
+@@ -1463,7 +1471,7 @@ static GstFlowReturn
+ gst_d3d11_dxgi_capture_do_capture (GstD3D11ScreenCapture * capture,
+     GstD3D11Device * device, ID3D11Texture2D * texture,
+     ID3D11RenderTargetView * rtv, ShaderResource * resource,
+-    D3D11_BOX * crop_box, gboolean draw_mouse);
++    D3D11_BOX * crop_box, gboolean draw_mouse, gboolean * pointer_separate);
+
+ #define gst_d3d11_dxgi_capture_parent_class parent_class
+ G_DEFINE_TYPE (GstD3D11DxgiCapture, gst_d3d11_dxgi_capture,
+@@ -1781,7 +1789,7 @@ static GstFlowReturn
+ gst_d3d11_dxgi_capture_do_capture (GstD3D11ScreenCapture * capture,
+     GstD3D11Device * device, ID3D11Texture2D * texture,
+     ID3D11RenderTargetView * rtv, ShaderResource * resource,
+-    D3D11_BOX * crop_box, gboolean draw_mouse)
++    D3D11_BOX * crop_box, gboolean draw_mouse, gboolean * pointer_separate)
+ {
+   GstD3D11DxgiCapture *self = GST_D3D11_DXGI_CAPTURE (capture);
+   GstFlowReturn ret = GST_FLOW_OK;
+@@ -1849,6 +1857,7 @@ gst_d3d11_dxgi_capture_do_capture (GstD3D11ScreenCapture * capture,
+   if (ret != GST_FLOW_OK)
+     goto out;
+
++  *pointer_separate = self->dupl_obj->HasSeparatePointer ();
+   if (draw_mouse)
+     self->dupl_obj->DrawMouse (device, rtv, resource, crop_box);
+
+diff --git a/subprojects/gst-plugins-bad/sys/d3d11/gstd3d11screencapture.cpp b/subprojects/gst-plugins-bad/sys/d3d11/gstd3d11screencapture.cpp
+index f3a209e..b1f50ac 100644
+--- a/subprojects/gst-plugins-bad/sys/d3d11/gstd3d11screencapture.cpp
++++ b/subprojects/gst-plugins-bad/sys/d3d11/gstd3d11screencapture.cpp
+@@ -123,7 +123,7 @@ GstFlowReturn
+ gst_d3d11_screen_capture_do_capture (GstD3D11ScreenCapture * capture,
+     GstD3D11Device * device, ID3D11Texture2D * texture,
+     ID3D11RenderTargetView * rtv, ShaderResource * resource,
+-    D3D11_BOX * crop_box, gboolean draw_mouse)
++    D3D11_BOX * crop_box, gboolean draw_mouse, gboolean * pointer_separate)
+ {
+   GstD3D11ScreenCaptureClass *klass;
+
+@@ -133,8 +133,9 @@ gst_d3d11_screen_capture_do_capture (GstD3D11ScreenCapture * capture,
+   klass = GST_D3D11_SCREEN_CAPTURE_GET_CLASS (capture);
+   g_assert (klass->do_capture);
+
++  *pointer_separate = FALSE;
+   return klass->do_capture (capture, device, texture, rtv,
+-      resource, crop_box, draw_mouse);
++      resource, crop_box, draw_mouse, pointer_separate);
+ }
+
+ HRESULT
+diff --git a/subprojects/gst-plugins-bad/sys/d3d11/gstd3d11screencapture.h b/subprojects/gst-plugins-bad/sys/d3d11/gstd3d11screencapture.h
+index 6befb5f..23a69ac 100644
+--- a/subprojects/gst-plugins-bad/sys/d3d11/gstd3d11screencapture.h
++++ b/subprojects/gst-plugins-bad/sys/d3d11/gstd3d11screencapture.h
+@@ -40,6 +40,7 @@ typedef struct _GstD3D11ScreenCaptureClass GstD3D11ScreenCaptureClass;
+ #define GST_D3D11_SCREEN_CAPTURE_FLOW_EXPECTED_ERROR GST_FLOW_CUSTOM_SUCCESS
+ #define GST_D3D11_SCREEN_CAPTURE_FLOW_SIZE_CHANGED GST_FLOW_CUSTOM_SUCCESS_1
+ #define GST_D3D11_SCREEN_CAPTURE_FLOW_UNSUPPORTED GST_FLOW_CUSTOM_ERROR
++#define BABAGAN_DXGI_CURSOR_META "BabaganDxgiCursorMeta"
+
+ struct ShaderResource
+ {
+@@ -79,7 +80,8 @@ struct _GstD3D11ScreenCaptureClass
+                                     ID3D11RenderTargetView * rtv,
+                                     ShaderResource * resource,
+                                     D3D11_BOX * crop_box,
+-                                    gboolean draw_mouse);
++                                    gboolean draw_mouse,
++                                    gboolean * pointer_separate);
+ };
+
+ GType           gst_d3d11_screen_capture_get_type (void);
+@@ -103,7 +105,8 @@ GstFlowReturn   gst_d3d11_screen_capture_do_capture  (GstD3D11ScreenCapture * ca
+                                                       ID3D11RenderTargetView * rtv,
+                                                       ShaderResource * resource,
+                                                       D3D11_BOX * crop_box,
+-                                                      gboolean draw_mouse);
++                                                      gboolean draw_mouse,
++                                                      gboolean * pointer_separate);
+
+ HRESULT         gst_d3d11_screen_capture_find_output_for_monitor (HMONITOR monitor,
+                                                                   IDXGIAdapter1 ** adapter,
+diff --git a/subprojects/gst-plugins-bad/sys/d3d11/gstd3d11screencapturesrc.cpp b/subprojects/gst-plugins-bad/sys/d3d11/gstd3d11screencapturesrc.cpp
+index 5dd7278..fb61e80 100644
+--- a/subprojects/gst-plugins-bad/sys/d3d11/gstd3d11screencapturesrc.cpp
++++ b/subprojects/gst-plugins-bad/sys/d3d11/gstd3d11screencapturesrc.cpp
+@@ -1180,6 +1180,7 @@ gst_d3d11_screen_capture_src_create (GstBaseSrc * bsrc, guint64 offset,
+   gboolean update_latency = FALSE;
+   guint64 next_frame_no;
+   gboolean draw_mouse;
++  gboolean pointer_separate;
+   /* Just magic number... */
+   gint unsupported_retry_count = 100;
+   GstBuffer *buffer = NULL;
+@@ -1325,7 +1326,8 @@ again:
+   texture = (ID3D11Texture2D *) info.data;
+   before_capture = gst_clock_get_time (clock);
+   ret = gst_d3d11_screen_capture_do_capture (self->capture, self->device,
+-      texture, rtv, &self->resource, &self->crop_box, draw_mouse);
++      texture, rtv, &self->resource, &self->crop_box, draw_mouse,
++      &pointer_separate);
+   gst_memory_unmap (mem, &info);
+
+   switch (ret) {
+@@ -1382,6 +1384,15 @@ again:
+   GST_BUFFER_PTS (buffer) = next_capture_ts;
+   GST_BUFFER_DURATION (buffer) = dur;
+
++  if (pointer_separate) {
++    GstCustomMeta *meta =
++        gst_buffer_add_custom_meta (buffer, BABAGAN_DXGI_CURSOR_META);
++    if (meta) {
++      gst_structure_set (gst_custom_meta_get_structure (meta),
++          "excluded", G_TYPE_BOOLEAN, !draw_mouse, nullptr);
++    }
++  }
++
+   after_capture = gst_clock_get_time (clock);
+   latency = after_capture - before_capture;
+   if (!GST_CLOCK_TIME_IS_VALID (self->min_latency)) {
+diff --git a/subprojects/gst-plugins-bad/sys/d3d11/gstd3d11winrtcapture.cpp b/subprojects/gst-plugins-bad/sys/d3d11/gstd3d11winrtcapture.cpp
+index 8f29a77..900fcc3 100644
+--- a/subprojects/gst-plugins-bad/sys/d3d11/gstd3d11winrtcapture.cpp
++++ b/subprojects/gst-plugins-bad/sys/d3d11/gstd3d11winrtcapture.cpp
+@@ -269,7 +269,7 @@ static GstFlowReturn
+ gst_d3d11_winrt_capture_do_capture (GstD3D11ScreenCapture * capture,
+     GstD3D11Device * device, ID3D11Texture2D * texture,
+     ID3D11RenderTargetView * rtv, ShaderResource * resource,
+-    D3D11_BOX * crop_box, gboolean draw_mouse);
++    D3D11_BOX * crop_box, gboolean draw_mouse, gboolean * pointer_separate);
+ static gpointer
+ gst_d3d11_winrt_capture_thread_func (GstD3D11WinRTCapture * self);
+
+@@ -836,7 +836,7 @@ static GstFlowReturn
+ gst_d3d11_winrt_capture_do_capture (GstD3D11ScreenCapture * capture,
+     GstD3D11Device * device, ID3D11Texture2D * texture,
+     ID3D11RenderTargetView * rtv, ShaderResource * resource,
+-    D3D11_BOX * crop_box, gboolean draw_mouse)
++    D3D11_BOX * crop_box, gboolean draw_mouse, gboolean *)
+ {
+   GstD3D11WinRTCapture *self = GST_D3D11_WINRT_CAPTURE (capture);
+   GstD3D11WinRTCaptureInner *inner = self->inner;
+diff --git a/subprojects/gst-plugins-bad/sys/d3d11/plugin.cpp b/subprojects/gst-plugins-bad/sys/d3d11/plugin.cpp
+index ab5d4d2..956a4c5 100644
+--- a/subprojects/gst-plugins-bad/sys/d3d11/plugin.cpp
++++ b/subprojects/gst-plugins-bad/sys/d3d11/plugin.cpp
+@@ -81,6 +81,7 @@
+ #include "gstd3d11ipcclient.h"
+
+ #if !GST_D3D11_WINAPI_ONLY_APP
++#include "gstd3d11screencapture.h"
+ #include "gstd3d11screencapturesrc.h"
+ #include "gstd3d11screencapturedevice.h"
+ #endif
+@@ -128,6 +129,11 @@ plugin_init (GstPlugin * plugin)
+   HRESULT hr;
+   ComPtr < IDXGIFactory1 > factory;
+
++#if !GST_D3D11_WINAPI_ONLY_APP
++  if (!gst_meta_register_custom_simple (BABAGAN_DXGI_CURSOR_META))
++    return FALSE;
++#endif
++
+   GST_DEBUG_CATEGORY_INIT (gst_d3d11_debug, "d3d11", 0, "direct3d 11 plugin");
+   GST_DEBUG_CATEGORY_INIT (gst_d3d11_plugin_utils_debug,
+       "d3d11pluginutils", 0, "d3d11 plugin utility functions");

@@ -1,11 +1,11 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type HTMLAttributes, type PointerEvent, type ReactNode, type RefObject } from 'react';
-import { Ban, Crosshair, Hand, Keyboard, LoaderCircle, MousePointer2, Move, MoveDiagonal, MoveDiagonal2, MoveHorizontal,
-  MoveVertical, Pointer, TextCursor, Touchpad } from 'lucide-react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type CSSProperties, type HTMLAttributes,
+  type PointerEvent, type ReactNode, type RefObject } from 'react';
+import { Keyboard, MousePointer2, MoveVertical, Pointer, Touchpad } from 'lucide-react';
 
 import { useI18n, type MessageKey } from '../i18n/i18n.js';
 import type { RemoteControlHostStatus } from '../meeting/remote-control-host.js';
 import { isRemoteKeyCode, remotePositionFromFraction, remoteScreenBounds, remoteScreenPosition, REMOTE_MAX_COORDINATE, REMOTE_TEXT_LIMIT,
-  type RemoteEndReason, type RemoteInput, type RemotePosition, type RemoteScreenBounds } from '../meeting/remote-control-protocol.js';
+  type RemoteCursorShape, type RemoteEndReason, type RemoteInput, type RemotePosition, type RemoteScreenBounds } from '../meeting/remote-control-protocol.js';
 import type { RemoteControlViewer, RemoteControlViewerStatus } from '../meeting/remote-control-viewer.js';
 import './remote-control.css';
 
@@ -114,11 +114,33 @@ const TOUCH_SLOP = 6;
 const TOUCH_HOLD_MS = 420;
 const DOUBLE_TAP_MS = 350;
 const DOUBLE_TAP_SLOP = 16;
-const cursorIcons = {
-  arrow: MousePointer2, text: TextCursor, wait: LoaderCircle, crosshair: Crosshair, hand: Hand,
-  'ew-resize': MoveHorizontal, 'ns-resize': MoveVertical, 'nwse-resize': MoveDiagonal2, 'nesw-resize': MoveDiagonal,
-  move: Move, 'not-allowed': Ban, progress: LoaderCircle, hidden: undefined, video: undefined
+type VisibleCursorShape = Exclude<RemoteCursorShape, 'hidden'>;
+const resizeCursorPath = 'M2 12 8 6v4h8V6l6 6-6 6v-4H8v4Z';
+const cursorPaths: Record<VisibleCursorShape, string> = {
+  arrow: 'M4 4v15l4.4-4.4L12 21l3-1.5-3.6-6.4H18Z',
+  text: 'M6 3h12v3h-4v12h4v3H6v-3h4V6H6Z',
+  wait: 'M12 2a10 10 0 1 1 0 20 10 10 0 0 1 0-20Z',
+  crosshair: 'M10 3h4v7h7v4h-7v7h-4v-7H3v-4h7Z',
+  hand: 'M9 3a2 2 0 0 1 4 0v6a1.7 1.7 0 0 1 3-.5 1.7 1.7 0 0 1 3 1 1.7 1.7 0 0 1 3 1v4c0 4-2 7-6 7h-3c-2 0-3-1-4-3l-4-5a2 2 0 0 1 3-2.5l1 1Z',
+  'ew-resize': resizeCursorPath, 'ns-resize': resizeCursorPath, 'nwse-resize': resizeCursorPath, 'nesw-resize': resizeCursorPath,
+  move: 'M12 2l4 4h-2v4h4V8l4 4-4 4v-2h-4v4h2l-4 4-4-4h2v-4H6v2l-4-4 4-4v2h4V6H8Z',
+  'not-allowed': 'M12 2a10 10 0 1 1 0 20 10 10 0 0 1 0-20Z',
+  progress: 'M3 3v15l4-4 2.5 5 3-1.5L9.8 12H17ZM17 12a5 5 0 1 1 0 10 5 5 0 0 1 0-10Z'
 };
+const cursorRotations: Partial<Record<VisibleCursorShape, number>> = { 'ns-resize': 90, 'nwse-resize': 45, 'nesw-resize': -45 };
+const cursorHotspots: Partial<Record<VisibleCursorShape, [number, number]>> = { arrow: [4, 4], hand: [10, 2], progress: [3, 3] };
+
+function RemoteCursorGlyph({ shape }: { shape: VisibleCursorShape }) {
+  const [left, top] = cursorHotspots[shape] ?? [12, 12];
+  const angle = cursorRotations[shape];
+  return <svg data-shape={shape} width="24" height="24" viewBox="0 0 24 24" fill="#fff" stroke="#211d20"
+    strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" style={{ marginLeft: -left, marginTop: -top }}>
+    <path d={cursorPaths[shape]} transform={angle === undefined ? undefined : `rotate(${angle} 12 12)`} />
+    {shape === 'wait' && <path d="M12 6v6l4 2" fill="none" />}
+    {shape === 'progress' && <path d="M17 14.5v2.5l2 1" fill="none" />}
+    {shape === 'not-allowed' && <path d="m5.5 5.5 13 13" fill="none" />}
+  </svg>;
+}
 const readNoCursor = () => undefined;
 const subscribeToNoCursor = () => () => undefined;
 
@@ -171,13 +193,20 @@ export function useRemoteControlInput({ videoRef, viewer, touchMode, fullscreen,
     const marker = cursorMarker.current;
     const element = surface.current;
     if (!marker || !element) return;
-    marker.hidden = !bounds;
-    if (!bounds) return;
+    marker.hidden = !bounds || element.dataset.pointer === 'direct';
+    if (marker.hidden || !bounds) return;
     const surfaceBounds = element.getBoundingClientRect();
     const x = bounds.left - surfaceBounds.left + cursor.current.x * bounds.width;
     const y = bounds.top - surfaceBounds.top + cursor.current.y * bounds.height;
     marker.style.transform = `translate(${x}px, ${y}px)`;
   }, []);
+
+  const selectCursorInput = useCallback((input: 'touch' | 'direct') => {
+    const element = surface.current;
+    if (!element || element.dataset.pointer === input) return;
+    element.dataset.pointer = input;
+    paintCursor(videoBounds());
+  }, [paintCursor, videoBounds]);
 
   const cursorPosition = () => remotePositionFromFraction(cursor.current.x, cursor.current.y);
   const placeCursor = useCallback((point: RemotePosition) => {
@@ -215,6 +244,7 @@ export function useRemoteControlInput({ videoRef, viewer, touchMode, fullscreen,
     const element = surface.current;
     const video = videoRef.current;
     const wheel = (event: WheelEvent) => {
+      if (!pointer.current) selectCursorInput('direct');
       const point = position(event.clientX, event.clientY);
       if (!point) return;
       event.preventDefault();
@@ -260,7 +290,7 @@ export function useRemoteControlInput({ videoRef, viewer, touchMode, fullscreen,
       if (frameCallback !== undefined) video?.cancelVideoFrameCallback(frameCallback);
       clearInterval(timer);
     };
-  }, [cancelMove, paintCursor, position, release, sendInput, videoBounds, videoRef, viewer]);
+  }, [cancelMove, paintCursor, position, release, selectCursorInput, sendInput, videoBounds, videoRef, viewer]);
 
   const sendButton = (press: RemotePointer, point: RemotePosition, down: boolean) =>
     sendInput({ kind: 'button', ...point, button: press.button, down }, press.kind === 'pointer');
@@ -315,17 +345,12 @@ export function useRemoteControlInput({ videoRef, viewer, touchMode, fullscreen,
     if (relative ? !touch || fullscreen : touch && !fullscreen) return;
     if (!event.isPrimary && event.pointerType !== 'mouse') { release(); return; }
     if (pointer.current) return;
+    if (!touch) selectCursorInput('direct');
     const origin = relative ? (videoBounds() && cursorPosition()) : position(event.clientX, event.clientY);
     if (!origin || event.button < 0 || event.button > 2) return;
     event.preventDefault();
     event.currentTarget.focus({ preventScroll: true });
-    if (surface.current) {
-      const pointerType = touch ? 'touch' : 'direct';
-      if (surface.current.dataset.pointer !== pointerType) {
-        surface.current.dataset.pointer = pointerType;
-        if (touch) paintCursor(videoBounds());
-      }
-    }
+    if (touch) selectCursorInput('touch');
     cancelMove();
     const mode = touch ? touchMode : 'pointer';
     const base: PointerPress = {
@@ -350,8 +375,9 @@ export function useRemoteControlInput({ videoRef, viewer, touchMode, fullscreen,
 
   const pointerMove = (event: PointerEvent<HTMLDivElement>) => {
     const press = pointer.current;
-    if (!press && (event.pointerType !== 'mouse' || event.currentTarget !== surface.current || event.currentTarget !== document.activeElement)) return;
     if (press && (press.id !== event.pointerId || press.target !== event.currentTarget)) return;
+    if (event.currentTarget === surface.current && (event.pointerType === 'mouse' || event.pointerType === 'pen')) selectCursorInput('direct');
+    if (!press && (event.pointerType !== 'mouse' || event.currentTarget !== surface.current || event.currentTarget !== document.activeElement)) return;
     if (press?.kind === 'touch') {
       moveTouch(press, event.clientX, event.clientY);
       return;
@@ -368,7 +394,6 @@ export function useRemoteControlInput({ videoRef, viewer, touchMode, fullscreen,
     }
     const point = position(event.clientX, event.clientY, Boolean(press));
     if (!point) return;
-    event.currentTarget.dataset.pointer = 'direct';
     if (press && !press.pressed) {
       if (Math.hypot(event.clientX - press.x, event.clientY - press.y) < TOUCH_SLOP) return;
       press.pressed = sendButton(press, press.origin, true);
@@ -436,15 +461,19 @@ export function useRemoteControlInput({ videoRef, viewer, touchMode, fullscreen,
       event.preventDefault(); event.stopPropagation(); sendKey(event.code, false);
     }
   };
-  const CursorIcon = localCursor === undefined ? MousePointer2 : cursorIcons[localCursor];
+  const cursorShape = localCursor === 'video' || localCursor === 'hidden' ? undefined : localCursor ?? 'arrow';
   const cursorStyle = localCursor === 'video' || localCursor === 'hidden' ? 'none'
     : localCursor === 'arrow' ? 'default' : localCursor === 'hand' ? 'pointer' : localCursor;
   return {
     screen: <div {...inputHandlers} ref={surface} className="remote-control-surface" data-touch-mode={touchMode}
-      data-direct-touch={fullscreen || undefined} style={cursorStyle ? { cursor: cursorStyle } : undefined}
+      data-direct-touch={fullscreen || undefined}
+      onPointerEnter={event => {
+        if (!pointer.current && (event.pointerType === 'mouse' || event.pointerType === 'pen')) selectCursorInput('direct');
+      }}
+      style={cursorStyle ? { '--remote-control-direct-cursor': cursorStyle } as CSSProperties : undefined}
       aria-label={t(fullscreen ? 'remote.fullscreenSurface' : 'remote.surface')}>
       <span ref={cursorMarker} className="remote-control-cursor" aria-hidden="true" hidden>
-        {CursorIcon && <CursorIcon size={24} strokeWidth={1.75} />}
+        {cursorShape && <RemoteCursorGlyph shape={cursorShape} />}
       </span>
     </div>,
     touchpad: fullscreen ? undefined : <div {...inputHandlers} className="remote-control-touchpad" aria-label={t('remote.touchpad')}>

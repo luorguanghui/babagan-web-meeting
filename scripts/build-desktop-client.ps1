@@ -1,6 +1,8 @@
 #Requires -Version 7.0
-param([string] $Destination = 'output/desktop-client', [long] $Sequence = 1, [switch] $SkipTests, [string] $GStreamerRuntime)
+param([string] $Destination = 'output/desktop-client', [long] $Sequence = 1, [switch] $SkipTests,
+  [string] $GStreamerRuntime, [string] $GStreamerCursorPlugin)
 $ErrorActionPreference = 'Stop'
+if ($GStreamerCursorPlugin -and -not $GStreamerRuntime) { throw 'The D3D11 cursor plug-in requires a portable GStreamer runtime.' }
 $projectRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $buildRoot = [IO.Path]::GetFullPath((Join-Path $projectRoot $Destination))
 $allowedRoot = [IO.Path]::GetFullPath((Join-Path $projectRoot 'output')) + [IO.Path]::DirectorySeparatorChar
@@ -83,6 +85,12 @@ if ($GStreamerRuntime) {
   $runtime = Join-Path $payload 'runtime'
   New-Item -ItemType Directory -Path $runtime | Out-Null
   Copy-Item -Recurse -LiteralPath $gst -Destination (Join-Path $runtime 'gstreamer')
+  if ($GStreamerCursorPlugin) {
+    $patchedD3D11 = (Resolve-Path -LiteralPath $GStreamerCursorPlugin).Path
+    $runtimeD3D11 = Join-Path $runtime 'gstreamer/Lib/site-packages/gstreamer_plugins/lib/gstreamer-1.0/gstd3d11.dll'
+    if (-not (Test-Path -LiteralPath $runtimeD3D11 -PathType Leaf)) { throw 'The GStreamer portable runtime layout has changed.' }
+    Copy-Item -LiteralPath $patchedD3D11 -Destination $runtimeD3D11 -Force
+  }
   Add-Content -LiteralPath (Join-Path $payload 'THIRD-PARTY-NOTICES.txt') -Value 'Python embeddable distribution: https://www.python.org/downloads/release/python-31210/. GStreamer Python wheels: https://gstreamer.freedesktop.org/download/. License files are in the bundled runtime and its installed wheel metadata.'
 
   # The bridge uses the D3D11 API of the same GStreamer version as the bundled wheels.
@@ -127,6 +135,14 @@ if ($GStreamerRuntime) {
   $bundledPython = Join-Path $runtime 'gstreamer/python.exe'
   & $bundledPython -I -B -c 'from pathlib import Path; import sys; path = Path(sys.argv[1]); sys.path.insert(0, str(path.parent)); from sender import load_gstreamer; _, gst, *_ = load_gstreamer(); assert gst.version()[:3] == (1, 28, 9); assert gst.Plugin.load_file(str(path)); assert gst.ElementFactory.find("babaganadapterbridge")' $bridgeDll
   if ($LASTEXITCODE -ne 0) { throw 'The packaged GStreamer runtime could not load the adapter bridge.' }
+  & $bundledPython -I -B -c 'from pathlib import Path; import sys; sys.path.insert(0, str(Path(sys.argv[1]).parent)); import gpu_video; from sender import load_gstreamer; _, gst, *_ = load_gstreamer(); source = gst.ElementFactory.make("d3d11screencapturesrc"); assert source is not None and gpu_video._supports_cursor_control(gst, source), "DXGI cursor metadata is missing"' $bridgeDll
+  if ($LASTEXITCODE -ne 0) { throw 'Use the project GStreamer D3D11 plug-in with DXGI cursor metadata.' }
+  $gstSourceNotice = Join-Path $payload 'licenses/GStreamer-D3D11'
+  New-Item -ItemType Directory -Path $gstSourceNotice -Force | Out-Null
+  Copy-Item -LiteralPath @((Join-Path $bridgeSource 'gstd3d11-cursor-plane.patch'), (Join-Path $bridgeSource 'build-cursor-plane-plugin.ps1')) -Destination $gstSourceNotice
+  Add-Content -LiteralPath (Join-Path $payload 'THIRD-PARTY-NOTICES.txt') -Value 'Modified LGPL GStreamer 1.28.9 D3D11 capture plug-in. The corresponding upstream source is https://github.com/GStreamer/gstreamer/tree/3ced45da096032bdac8e0922faa492a079c3180e. The patch and build script are in licenses/GStreamer-D3D11.'
+
+
 }
 $versionMatch = [regex]::Match((Get-Content -LiteralPath (Join-Path $source 'Package.cs') -Raw), 'Version = "([0-9.]+)"')
 $version = $versionMatch.Groups[1].Value

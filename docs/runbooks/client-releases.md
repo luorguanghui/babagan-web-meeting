@@ -146,13 +146,14 @@ sudo docker compose --env-file infra/.env.production "${compose_files[@]}" \
 ## 构建和签名 Windows 下一版本
 
 1. 更新 `apps/desktop/windows/Package.cs` 的 `Version`，同步 `AssemblyInfo.cs` 的三个程序集版本字段。
-2. 提交源码并在干净检出中构建。读取 `windows-current/stable.json`，选择比线上更大的 `sequence`。当前 Windows 序号为 34。再次发布前以线上清单为准。
-3. 在配置了现有 Windows 签名私钥的发布机运行。构建和签名使用同一个序号。Windows 单独发布所需的两份软件包由 Windows 安装器构建脚本生成。
+2. 提交源码并在干净检出中构建。读取 `windows-current/stable.json`，选择比线上更大的 `sequence`。再次发布前以线上清单为准。
+3. 在配置了现有 Windows 签名私钥的发布机运行。构建和签名使用同一个序号。Windows 安装器构建脚本生成更新 ZIP 和完整安装器。先按 GStreamer 运行手册编译带 DXGI 光标元数据的 D3D11 插件。 [插件构建步骤](gstreamer-native-rtp.md#构建-dxgi-光标插件)
 
 ```powershell
-$releaseSequence = 35
+$releaseSequence = 37
 ./scripts/prepare-gstreamer-runtime.ps1
-./scripts/build-desktop-client.ps1 -Sequence $releaseSequence -GStreamerRuntime output/gstreamer-portable
+./scripts/build-desktop-client.ps1 -Sequence $releaseSequence -GStreamerRuntime output/gstreamer-portable `
+  -GStreamerCursorPlugin output/gstreamer-cursor/gstd3d11.dll
 node scripts/prepare-client-release.mjs --windows-only --sequence $releaseSequence `
   --destination "output/client-releases/windows-$releaseSequence"
 ```

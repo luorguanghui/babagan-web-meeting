@@ -95,6 +95,34 @@ class SenderProtocolTest(unittest.TestCase):
         self.assertFalse(active.failed)
         active.events.emit.assert_called_once_with('cursor-mode-applied', epoch=2, showCursor=True, rtpTimestamp=3200)
 
+    def test_cursor_becomes_available_once_after_video_mode_and_stable_proof(self):
+        active = sender.Sender((Mock(), Mock(), Mock(), Mock(), Mock()), Mock())
+        active.pipeline = Mock()
+        active.gpu_video = Mock(cursor_separation_available=False)
+        active.cursor_shape_probe = Mock(return_value='arrow')
+        active.cursor_negotiated = True
+        active.can_send_control = Mock(return_value=True)
+        active.cursor_unavailable(5)
+        active.command({'type': 'cursor-mode', 'epoch': 6, 'showCursor': True})
+        active.gpu_video.take_cursor_mode_applied.return_value = {'epoch': 1, 'showCursor': True, 'rtpTimestamp': 3200}
+        self.assertFalse(active.publish_cursor_mode())
+        self.assertEqual(active.events.emit.call_args_list, [
+            call('cursor-unavailable', epoch=5),
+            call('cursor-mode-applied', epoch=6, showCursor=True, rtpTimestamp=3200),
+        ])
+        _, recheck = active.glib.timeout_add.call_args.args
+        self.assertTrue(recheck())
+        active.gpu_video.cursor_separation_available = True
+        with patch.object(sender.time, 'monotonic', side_effect=(1.0, 1.1, 1.31, 1.53)):
+            self.assertTrue(recheck())
+            active.cursor_shape_probe.return_value = None
+            self.assertTrue(recheck())
+            active.cursor_shape_probe.return_value = 'arrow'
+            self.assertTrue(recheck())
+            self.assertFalse(recheck())
+        self.assertFalse(recheck())
+        self.assertEqual(active.events.emit.call_args_list[-1], call('cursor-available', epoch=6))
+
     def test_direct_loss_retires_existing_viewer_only_after_local_cursor_publication(self):
         for published in (False, True):
             active = sender.Sender((Mock(), Mock(), Mock(), Mock(), Mock()), Mock())

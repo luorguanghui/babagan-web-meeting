@@ -6,7 +6,7 @@ export type RemoteCaptureCursorEvent =
   | { type: 'cursor-mode-applied'; epoch: number; showCursor: false; rtpTimestamp: number; shape: RemoteCursorShape }
   | { type: 'cursor-mode-applied'; epoch: number; showCursor: true; rtpTimestamp: number }
   | { type: 'cursor-shape'; epoch: number; shape: RemoteCursorShape }
-  | { type: 'cursor-unavailable'; epoch: number };
+  | { type: 'cursor-unavailable' | 'cursor-available'; epoch: number };
 
 export interface RemoteCursorTransport {
   requestMode(showCursor: boolean, epoch: number): boolean;
@@ -148,7 +148,7 @@ export class RemoteControlHost {
       if (message.type === 'cancel') this.end(session, 'ended');
       else if (session.active) {
         if (message.type === 'input' || message.type === 'pulse') this.enqueue(session, message.type === 'input' ? message.event : null);
-        else if (message.type === 'cursor-ready') this.startLocalCursor(session);
+        else if (message.type === 'cursor-ready' && !session.cursor) this.startLocalCursor(session);
         else if (message.type === 'cursor-reset-ack') this.restoreAfterCursorReset(session, message.epoch);
       }
     };
@@ -213,7 +213,7 @@ export class RemoteControlHost {
 
   private startLocalCursor(session: HostSession): void {
     const transport = session.link.transport.cursor;
-    if (!transport || session.cursor) return;
+    if (!transport) return;
     const epoch = ++this.nextCursorEpoch;
     session.cursor = { phase: 'pending', epoch };
     if (!transport.requestMode(false, epoch)) session.cursor = { phase: 'video', epoch };
@@ -240,6 +240,8 @@ export class RemoteControlHost {
     } else if (event.type === 'cursor-unavailable') {
       if (cursor.phase === 'pending' || cursor.phase === 'local') this.clearLocalCursor(session);
       else if (cursor.phase === 'restoring') this.end(session, 'unavailable', true, 'reset-failed');
+    } else if (event.type === 'cursor-available' && cursor.phase === 'video') {
+      this.startLocalCursor(session);
     }
     if (message && !link.transport.send(message)) this.end(session, 'unavailable');
   }

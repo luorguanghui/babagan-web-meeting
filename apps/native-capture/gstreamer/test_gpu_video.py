@@ -21,6 +21,7 @@ class GpuVideoSettingsTest(unittest.TestCase):
         source.get_property.return_value.value_nick = 'dxgi'
         gpu = gpu_video.GpuVideo(gst, None, None, None, device, source, Mock(), Mock(), (), 1_000_000, dxgi,
                                  cursor_separation_verified=verified, secure_bridge=secure_bridge)
+        gpu._cursor_plane_available = verified and dxgi
         gpu._running_pts = lambda _pad, frame: frame.pts
         return gpu
 
@@ -30,6 +31,28 @@ class GpuVideoSettingsTest(unittest.TestCase):
             self.assertFalse(gpu.request_cursor_mode(False, 1))
             self.assertIsNone(gpu.take_cursor_mode_applied())
             gpu.source.set_property.assert_not_called()
+
+    def test_stock_plugin_version_does_not_prove_cursor_plane_exclusion(self):
+        gst, source = Mock(), Mock()
+        source.get_factory.return_value.get_plugin.return_value.get_version.return_value = '1.28.9'
+        with patch.object(gpu_video.os, 'name', 'nt'):
+            gst.Meta.get_info.return_value = None
+            self.assertFalse(gpu_video._supports_cursor_control(gst, source))
+            gst.Meta.get_info.return_value = Mock()
+            self.assertTrue(gpu_video._supports_cursor_control(gst, source))
+
+    def test_unverified_frame_is_held_until_viewer_reset(self):
+        gpu = self.cursor_source()
+        self.assertTrue(gpu.request_cursor_mode(False, 1))
+        self.assertFalse(gpu._capture_cursor_mode(100, False))
+        self.assertTrue(gpu._capture_cursor_mode(120, None))
+        self.assertFalse(gpu.cursor_separation_available)
+        self.assertTrue(gpu._capture_cursor_mode(140, False))
+        self.assertEqual(gpu._cursor_frames, {})
+        self.assertTrue(gpu.request_cursor_mode(True, 2))
+        self.assertFalse(gpu._capture_cursor_mode(160, None))
+        self.assertFalse(gpu._capture_cursor_mode(180, None))
+        self.assertEqual(gpu._cursor_frames, {180: (2, True)})
 
     def test_cursor_switch_uses_an_ordinary_dxgi_branch_of_a_secure_capable_capture(self):
         bridge = {key: Mock() for key in ('secure_bgra', 'dxgi_pad', 'secure_pad', 'selector')}
@@ -89,23 +112,23 @@ class GpuVideoSettingsTest(unittest.TestCase):
         self.assertFalse(gpu.request_cursor_mode(False, 0))
         self.assertTrue(gpu.request_cursor_mode(False, 1))
         self.assertFalse(gpu.request_cursor_mode(True, 1))
-        gpu._capture_cursor_mode(100)
+        gpu._capture_cursor_mode(100, False)
         gpu.source.set_property.assert_called_once_with('show-cursor', False)
         rtp(100, 1600)
         self.assertIsNone(gpu.take_cursor_mode_applied())
-        gpu._capture_cursor_mode(120)
+        gpu._capture_cursor_mode(120, True)
         rtp(120, 3200)
         self.assertEqual(gpu.take_cursor_mode_applied(), {'epoch': 1, 'showCursor': False, 'rtpTimestamp': 3200})
         self.assertIsNone(gpu.take_cursor_mode_applied())
 
         self.assertTrue(gpu.request_cursor_mode(True, 2))
-        gpu._capture_cursor_mode(140)
-        gpu._capture_cursor_mode(160)
+        gpu._capture_cursor_mode(140, True)
+        gpu._capture_cursor_mode(160, False)
         self.assertTrue(gpu.request_cursor_mode(False, 3))
         rtp(160, 4800)
         self.assertIsNone(gpu.take_cursor_mode_applied())
-        gpu._capture_cursor_mode(180)
-        gpu._capture_cursor_mode(200)
+        gpu._capture_cursor_mode(180, False)
+        gpu._capture_cursor_mode(200, True)
         rtp(200, 6400)
         self.assertEqual(gpu.take_cursor_mode_applied(), {'epoch': 3, 'showCursor': False, 'rtpTimestamp': 6400})
         gpu.stop()
@@ -114,7 +137,7 @@ class GpuVideoSettingsTest(unittest.TestCase):
     def test_capture_backend_change_rejects_the_frame_before_updating_cursor(self):
         gpu = self.cursor_source()
         self.assertTrue(gpu.request_cursor_mode(False, 1))
-        gpu._capture_cursor_mode(100)
+        gpu._capture_cursor_mode(100, False)
         gpu.source.set_property.assert_called_once_with('show-cursor', False)
 
         gpu.source.get_property.return_value.value_nick = 'wgc'

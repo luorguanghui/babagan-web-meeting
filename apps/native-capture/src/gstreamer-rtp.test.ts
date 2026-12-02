@@ -31,7 +31,8 @@ it('forwards GStreamer ICE completion and cursor events without stopping the sen
     const changed = { type: 'cursor-shape', epoch: 1, shape: 'text' };
     const unavailable = { type: 'cursor-unavailable', epoch: 1 };
     const restored = { type: 'cursor-mode-applied', epoch: 2, showCursor: true, rtpTimestamp: 0x10 };
-    const events = [endOfMedia, endOfGathering, complete, hidden, changed, unavailable, restored];
+    const available = { type: 'cursor-available', epoch: 2 };
+    const events = [endOfMedia, endOfGathering, complete, hidden, changed, unavailable, restored, available];
     for (const event of events) stdout.write(JSON.stringify(event) + '\n');
     expect(onEvent.mock.calls).toEqual(events.map(event => [event]));
     expect(kill).not.toHaveBeenCalled();

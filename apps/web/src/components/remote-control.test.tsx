@@ -56,6 +56,8 @@ const click = (button: 0 | 2, point = center) => [
   { kind: 'button', ...point, button, down: false }
 ];
 
+const directCursor = (surface: HTMLElement) => surface.style.getPropertyValue('--remote-control-direct-cursor');
+
 describe('remote touchpad', () => {
   beforeEach(() => vi.useFakeTimers());
   afterEach(() => { cleanup(); vi.useRealTimers(); });
@@ -81,6 +83,33 @@ describe('remote touchpad', () => {
     const point = { x: 16_384, y: 32_768 };
     expect(inputs()).toEqual([...click(0, point), ...click(0, point)]);
   });
+
+  it('switches from the touch marker to the mouse on letterboxed hover without forwarding a move', () => {
+    const { mouse, touch, inputs, surface } = setup();
+    touch('down', 40, 500);
+    touch('up', 40, 500);
+    const marker = surface.querySelector<HTMLElement>('.remote-control-cursor');
+    expect(surface.dataset.pointer).toBe('touch');
+    expect(marker?.hidden).toBe(false);
+    mouse('move', 160, 50);
+    expect(surface.dataset.pointer).toBe('direct');
+    expect(marker?.hidden).toBe(true);
+    expect(inputs()).toEqual(click(0));
+  });
+
+  it.each(['arrow', 'text', 'ew-resize', 'ns-resize', 'nwse-resize', 'nesw-resize'] as const)(
+    'uses a closed silhouette and separate hotspot for %s in touch mode', shape => {
+      const { touch, surface } = setup(false, (_video, viewer) => {
+        vi.spyOn(viewer, 'getCursorSnapshot').mockReturnValue(shape);
+      });
+      touch('down', 40, 500);
+      const icon = surface.querySelector<SVGSVGElement>('.remote-control-cursor svg');
+      expect(icon?.getAttribute('data-shape')).toBe(shape);
+      expect(icon?.querySelector('path')?.getAttribute('d')).toMatch(/Z$/);
+      expect(icon?.getAttribute('fill')).toBe('#fff');
+      expect(icon?.style.marginLeft).toBe(shape === 'arrow' ? '-4px' : '-12px');
+    }
+  );
 
   it('starts the touchpad at the last successfully queued mouse move', () => {
     const { mouse, touch, inputs, rejectNextInput } = setup();
@@ -247,26 +276,26 @@ describe('fullscreen direct touch', () => {
       const id = sent.at(-1)!.id;
       receive({ type: 'granted', id });
       receive({ type: 'cursor-mode', id, epoch: 1, mode: 'local', rtpTimestamp: 100, shape: 'text' });
-      expect(surface.style.cursor).toBe('none');
+      expect(directCursor(surface)).toBe('none');
       expect(surface.querySelector('.remote-control-cursor svg')).toBeNull();
       act(() => callback(0, { rtpTimestamp: 100 } as VideoFrameCallbackMetadata));
-      expect(surface.style.cursor).toBe('text');
-      expect(surface.querySelector('.remote-control-cursor svg')?.classList.contains('lucide-text-cursor')).toBe(true);
+      expect(directCursor(surface)).toBe('text');
+      expect(surface.querySelector('.remote-control-cursor svg')?.getAttribute('data-shape')).toBe('text');
       receive({ type: 'cursor-state', id, epoch: 1, shape: 'hidden' });
-      expect(surface.style.cursor).toBe('none');
+      expect(directCursor(surface)).toBe('none');
       expect(surface.querySelector('.remote-control-cursor svg')).toBeNull();
       replaceStream();
       receive({ type: 'cursor-mode', id, epoch: 2, mode: 'local', rtpTimestamp: 10, shape: 'arrow' });
       act(() => callback(0, { rtpTimestamp: 100 } as VideoFrameCallbackMetadata));
-      expect(surface.style.cursor).toBe('none');
+      expect(directCursor(surface)).toBe('none');
       act(() => callback(0, { rtpTimestamp: 10 } as VideoFrameCallbackMetadata));
-      expect(surface.style.cursor).toBe('default');
+      expect(directCursor(surface)).toBe('default');
       receive({ type: 'cursor-reset', id, epoch: 3 });
-      expect(surface.style.cursor).toBe('none');
+      expect(directCursor(surface)).toBe('none');
       expect(surface.querySelector('.remote-control-cursor svg')).toBeNull();
       expect(sent.at(-1)).toEqual({ type: 'cursor-reset-ack', id, epoch: 3 });
       receive({ type: 'ended', id, reason: 'ended' });
-      expect(surface.style.cursor).toBe('');
+      expect(directCursor(surface)).toBe('');
     } finally { act(dispose); }
   });
 
@@ -300,7 +329,7 @@ describe('fullscreen direct touch', () => {
         viewer.observeVideoFrame(stream, 100);
         receive({ type: 'cursor-mode', id, epoch: 1, mode: 'local', rtpTimestamp: 100, shape: 'text' });
       });
-      expect(surface.style.cursor).toBe('text');
+      expect(directCursor(surface)).toBe('text');
       act(() => {
         viewer.stop();
         receive({ type: 'cursor-reset', id, epoch: 2 });

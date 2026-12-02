@@ -13,6 +13,33 @@ using Volatile = System.Threading.Volatile;
 using System.Windows.Forms;
 
 namespace Babagan {
+  internal sealed class RemoteCaptionButtons {
+    internal const int Down = 0x00A1, Up = 0x00A2, ClientUp = 0x0202, Minimize = 8, Maximize = 9;
+    private int pressed;
+    private Point? pressedPosition;
+
+    internal bool IsPressed { get { return pressed != 0; } }
+    internal void Reset() { pressed = 0; pressedPosition = null; }
+
+    internal bool Handle(int message, int hit, bool remoteInput, out int action, Point? ownedPosition = null) {
+      action = 0;
+      if (message == Down) {
+        pressed = remoteInput && (hit == Minimize || hit == Maximize) ? hit : 0;
+        pressedPosition = pressed != 0 ? ownedPosition : null;
+        return pressed != 0;
+      }
+      if (message == Up || message == ClientUp) {
+        // The routed nonclient down can disagree with a later WM_NCHITTEST at the same point.
+        bool samePoint = pressedPosition.HasValue && pressedPosition == ownedPosition;
+        if (remoteInput && pressed != 0 && (hit == pressed || samePoint)) action = pressed;
+        Reset();
+        return action != 0;
+      }
+      if (message == 0x001F || message == 0x0215) Reset(); // Cancel mode or capture changed.
+      return false;
+    }
+  }
+
   internal sealed class RemoteControlLease {
     readonly Func<bool> eligible;
     readonly Func<long> now;
@@ -229,6 +256,10 @@ namespace Babagan {
 
     internal bool Pulse(string id) { return lease.Pulse(id); }
     internal void Stop(string id = null) { lease.Stop(id); }
+    internal bool HasActiveGrant() {
+      lease.Check();
+      return lease.Active;
+    }
     internal Task PendingLocalRelease() {
       return releasing != null && !releasing.Privileged && releaseTask != null ? releaseTask : Task.FromResult(true);
     }

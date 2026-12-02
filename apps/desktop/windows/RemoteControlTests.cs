@@ -138,6 +138,7 @@ namespace Babagan {
 
       TestRemoteDispatch();
       TestTimedOutAgentInput();
+      TestRemoteCaptionButtons();
       TestServiceVersionHandshake();
       TestServiceChangeBetweenPingAndStart();
       Console.WriteLine("Remote control tests passed (" + assertions + " assertions).");
@@ -296,6 +297,45 @@ namespace Babagan {
       Check(sent.Count == 2 && sent[0].Data.Keyboard.Scan == 0x1E && sent[1].Data.Keyboard.Scan == 0x1E
         && sent[0].Data.Keyboard.Flags == 8 && sent[1].Data.Keyboard.Flags == 10,
         "Only the already-started key down and matching release reached the fake OS");
+    }
+
+    static void TestRemoteCaptionButtons() {
+      const int Down = 0x00A1, Up = 0x00A2, ClientUp = 0x0202, Cancel = 0x001F;
+      const int Caption = 2, Minimize = 8, Maximize = 9, Close = 20;
+      var caption = new RemoteCaptionButtons();
+      int action;
+      Check(caption.Handle(Down, Minimize, true, out action) && action == 0,
+        "An injected minimize down must not enter the default caption tracking loop or act before up");
+      Check(caption.Handle(Up, Minimize, true, out action) && action == Minimize,
+        "An injected minimize release acts on its matching caption button");
+      Check(caption.Handle(Down, Maximize, true, out action) && caption.Handle(Up, Maximize, true, out action) && action == Maximize,
+        "An injected maximize/restore click uses the same down/up path");
+      Check(caption.Handle(Down, Minimize, true, out action)
+        && !caption.Handle(Up, Caption, true, out action) && action == 0
+        && !caption.Handle(Up, Minimize, true, out action), "Dragging off the caption or releasing twice must not minimize");
+      Check(caption.Handle(Down, Minimize, true, out action)
+        && !caption.Handle(ClientUp, 0, true, out action) && !caption.Handle(Up, Minimize, true, out action),
+        "A release in the client area clears the pending caption press");
+      Check(caption.Handle(Down, Minimize, true, out action)
+        && caption.Handle(ClientUp, Minimize, true, out action) && action == Minimize,
+        "A captured client button-up can complete the press at the hit-tested caption button");
+      var point = new System.Drawing.Point(100, 50);
+      Check(caption.Handle(Down, Maximize, true, out action, point)
+        && caption.Handle(ClientUp, Minimize, true, out action, point) && action == Maximize,
+        "An unchanged owned point retains Windows' routed button when a second hit test disagrees");
+      Check(caption.Handle(Down, Maximize, true, out action, point)
+        && !caption.Handle(ClientUp, Minimize, true, out action, new System.Drawing.Point(101, 51)) && action == 0,
+        "A moved release must match the pressed caption button");
+      Check(caption.Handle(Down, Maximize, true, out action, point)
+        && !caption.Handle(ClientUp, 0, true, out action) && action == 0,
+        "An occluded release cannot use the original pressed point");
+      Check(caption.Handle(Down, Minimize, true, out action)
+        && !caption.Handle(Cancel, 0, false, out action) && !caption.Handle(Up, Minimize, true, out action),
+        "Cancelling window tracking clears the remote caption press");
+      Check(!caption.Handle(Down, Minimize, false, out action) && !caption.Handle(Down, Close, true, out action) && action == 0,
+        "Real local caption actions and the close button retain Windows handling");
+      Check(caption.Handle(Down, Minimize, true, out action) && !caption.Handle(Up, Minimize, false, out action) && action == 0,
+        "An unauthorized or physical release must not complete a remote press");
     }
 
     sealed class PumpInputBackend : IRemoteInputBackend, IDisposable {

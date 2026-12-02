@@ -385,6 +385,7 @@ function sidecarEvent(raw: Buffer): Json | undefined {
       if (cursorEpoch(value.epoch) && boundedText(value.shape, 32)) return value;
       break;
     case 'cursor-unavailable':
+    case 'cursor-available':
       if (cursorEpoch(value.epoch)) return value;
       break;
     case 'state':

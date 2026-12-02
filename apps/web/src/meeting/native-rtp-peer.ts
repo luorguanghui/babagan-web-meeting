@@ -88,7 +88,7 @@ function counter(value: unknown): number | undefined {
 function readCaptureCursorEvent(value: Record<string, unknown>): RemoteCaptureCursorEvent | undefined {
   const epoch = counter(value.epoch);
   if (!epoch || epoch > 0x7fff_ffff) return;
-  if (value.type === 'cursor-unavailable') return { type: value.type, epoch };
+  if (value.type === 'cursor-unavailable' || value.type === 'cursor-available') return { type: value.type, epoch };
   if (value.type === 'cursor-shape' && isRemoteCursorShape(value.shape)) return { type: value.type, epoch, shape: value.shape };
   if (value.type !== 'cursor-mode-applied') return;
   const rtpTimestamp = counter(value.rtpTimestamp);
@@ -294,7 +294,8 @@ export class NativeRtpPeer {
         break;
       case 'cursor-mode-applied':
       case 'cursor-shape':
-      case 'cursor-unavailable': {
+      case 'cursor-unavailable':
+      case 'cursor-available': {
         const cursor = this.cursorOffered && this.remoteSdp && hasRemoteCursor(this.remoteSdp) && readCaptureCursorEvent(message);
         if (cursor) for (const listener of this.cursorListeners) listener(cursor);
         break;
