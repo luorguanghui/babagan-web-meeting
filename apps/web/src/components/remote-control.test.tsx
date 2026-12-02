@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { RemoteControlViewer } from '../meeting/remote-control-viewer.js';
 import { RemoteControlBar, useRemoteControlInput, useRemoteCursorResetAck, type RemoteTouchMode } from './remote-control.js';
 
-function setup(fullscreen = false, configure?: (video: HTMLVideoElement, viewer: RemoteControlViewer) => void) {
+function setup(fullscreen = false, configure?: (video: HTMLVideoElement, viewer: RemoteControlViewer) => void, touchControls = true) {
   const video = document.createElement('video');
   Object.defineProperties(video, {
     readyState: { value: HTMLMediaElement.HAVE_CURRENT_DATA },
@@ -19,7 +19,7 @@ function setup(fullscreen = false, configure?: (video: HTMLVideoElement, viewer:
   const props = { videoRef: { current: video }, viewer, onReleaseFocus: vi.fn() };
   function Input({ touchMode, fullscreen, showInput = true }: { touchMode: RemoteTouchMode; fullscreen: boolean; showInput?: boolean }) {
     useRemoteCursorResetAck(viewer);
-    const input = useRemoteControlInput({ ...props, viewer: showInput ? viewer : undefined, touchMode, fullscreen });
+    const input = useRemoteControlInput({ ...props, viewer: showInput ? viewer : undefined, touchMode, fullscreen, touchControls });
     return <>{input.screen}{input.touchpad}</>;
   }
   const view = render(<Input touchMode="pointer" fullscreen={fullscreen} />);
@@ -57,6 +57,18 @@ const click = (button: 0 | 2, point = center) => [
 ];
 
 const directCursor = (surface: HTMLElement) => surface.style.getPropertyValue('--remote-control-direct-cursor');
+
+it('keeps direct mouse input available on a PC without a separate touchpad', () => {
+  const { mouse, inputs } = setup(false, undefined, false);
+  try {
+    expect(screen.queryByRole('application', { name: 'Touchpad' })).toBeNull();
+    mouse('down', 160, 170);
+    mouse('up', 160, 170);
+    expect(inputs()).toEqual(click(0, { x: 16_384, y: 32_768 }));
+  } finally {
+    cleanup();
+  }
+});
 
 describe('remote touchpad', () => {
   beforeEach(() => vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'requestAnimationFrame', 'cancelAnimationFrame', 'performance'] }));

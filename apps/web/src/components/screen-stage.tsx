@@ -116,11 +116,14 @@ export function ScreenStage({
   const localVideoRef = useRef<HTMLVideoElement>(null);
   const videoRef = playbackRef ?? localVideoRef;
   const remoteStopRef = useRef<HTMLButtonElement>(null);
+  const remoteToolsRef = useRef<HTMLButtonElement>(null);
   const [touchMode, setTouchMode] = useState<RemoteTouchMode>('pointer');
   const remoteActive = remoteControl?.status.phase === 'active';
   const remoteRequested = remoteControl?.status.phase === 'requesting';
   const remoteController = remoteControl?.viewer;
-  const releaseRemoteFocus = useCallback(() => remoteStopRef.current?.focus({ preventScroll: true }), []);
+  const platform = getClientHost()?.platform;
+  const touchControls = platform === 'android' || (!platform && /Android|iPhone|iPad|iPod|Mobi/i.test(navigator.userAgent));
+  const releaseRemoteFocus = useCallback(() => (remoteToolsRef.current ?? remoteStopRef.current)?.focus({ preventScroll: true }), []);
   const videoElementRef = useRef<HTMLVideoElement | null>(null);
   const committedRef = useRef<StageSource>(null);
   const pendingSourceRef = useRef<StageSource>(null);
@@ -138,7 +141,7 @@ export function ScreenStage({
   const isFullscreen = nativeFullscreen || viewportFullscreen;
   useEffect(() => { setTouchMode('pointer'); }, [isFullscreen, remoteActive]);
   const remoteInput = useRemoteControlInput({ videoRef, viewer: remoteActive && !pipKind && !pipBusy ? remoteController : undefined,
-    touchMode, fullscreen: isFullscreen, onReleaseFocus: releaseRemoteFocus });
+    touchMode, touchControls, fullscreen: isFullscreen, onReleaseFocus: releaseRemoteFocus });
   const [displayMessage, setDisplayMessage] = useState<string | null>(null);
   const [dimensions, setDimensions] = useState<{ width: number; height: number } | null>(null);
   const hasSource = Boolean(stream || track);
@@ -533,7 +536,7 @@ export function ScreenStage({
     </div>}
     {hasSource && remoteControl && !pipKind && !pipBusy && <RemoteControlBar key={remoteControl.status.phase}
       viewer={remoteControl.viewer} status={remoteControl.status} touchMode={touchMode} onTouchMode={setTouchMode}
-      stopRef={remoteStopRef} touchpad={remoteInput.touchpad} fullscreen={isFullscreen} />}
+      stopRef={remoteStopRef} toolsRef={remoteToolsRef} touchpad={remoteInput.touchpad} fullscreen={isFullscreen} touchControls={touchControls} />}
     {displayMessage && <p className="screen-stage-display-message" role="status">{displayMessage}</p>}
     {hasSource && children}
   </section>;

@@ -68,6 +68,44 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+it('omits phone controls for a Windows browser with a touch screen', () => {
+  vi.stubGlobal('matchMedia', vi.fn().mockReturnValue({ matches: true, addEventListener: vi.fn(), removeEventListener: vi.fn() }));
+  render(<ScreenStage stream={makeStream()} remoteControl={{ viewer: new RemoteControlViewer(), status: { phase: 'active' } }} />);
+  expect(screen.queryByRole('application', { name: 'Touchpad' })).not.toBeInTheDocument();
+  expect(screen.queryByRole('button', { name: 'Right click' })).not.toBeInTheDocument();
+  expect(screen.queryByRole('button', { name: /^Scroll$/ })).not.toBeInTheDocument();
+  expect(screen.getByRole('button', { name: 'Stop remote control' })).toBeInTheDocument();
+});
+
+it('collapses the phone fullscreen tools and clears the ended notification', async () => {
+  const userAgent = vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('Mozilla/5.0 (Linux; Android 16) Chrome/144.0.0.0 Mobile');
+  const viewer = new RemoteControlViewer();
+  const stream = makeStream();
+  try {
+    const view = render(<ScreenStage stream={stream} remoteControl={{ viewer, status: { phase: 'active', clipboard: true } }} />);
+    const stage = screen.getByRole('region', { name: 'Shared screen stage' });
+    Object.assign(stage, { requestFullscreen: undefined, showPopover: vi.fn(), hidePopover: vi.fn() });
+    fireEvent.click(screen.getByRole('button', { name: 'View shared screen fullscreen' }));
+    await screen.findByRole('button', { name: 'Exit full screen' });
+    const tools = screen.getByRole('button', { name: 'Remote control tools' });
+    expect(tools).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.queryByRole('button', { name: 'Stop remote control' })).not.toBeInTheDocument();
+    fireEvent.click(tools);
+    expect(screen.getByRole('button', { name: 'Stop remote control' })).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: 'Right click' }));
+    expect(tools).toHaveAttribute('aria-expanded', 'false');
+    expect(tools).toHaveFocus();
+    vi.useFakeTimers();
+    view.rerender(<ScreenStage stream={stream} remoteControl={{ viewer, status: { phase: 'ready', reason: 'ended' } }} />);
+    expect(screen.getByText('Remote control ended.')).toBeVisible();
+    act(() => vi.advanceTimersByTime(3_000));
+    expect(screen.queryByText('Remote control ended.')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Request remote control' })).toBeVisible();
+  } finally {
+    userAgent.mockRestore();
+  }
+});
+
 it('offers a floating request in fullscreen and restores the normal controls on exit', async () => {
   const viewer = new RemoteControlViewer();
   const request = vi.spyOn(viewer, 'request');

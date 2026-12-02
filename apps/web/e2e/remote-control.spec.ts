@@ -218,7 +218,7 @@ test('Windows approval gates desktop and touch control over the real P2P screen 
   await installWindowsHost(page.context());
   const meeting = await createMeeting(page);
   const slug = new URL(meeting).pathname.split('/').pop();
-  const desktopContext = await browser.newContext({ baseURL: e2eOrigin });
+  const desktopContext = await browser.newContext({ baseURL: e2eOrigin, hasTouch: true });
   const legacyContext = await browser.newContext({ baseURL: e2eOrigin });
   const touchContext = await browser.newContext({ baseURL: e2eOrigin, hasTouch: true, isMobile: true,
     viewport: { width: 390, height: 844 }, deviceScaleFactor: 2 });
@@ -263,6 +263,8 @@ test('Windows approval gates desktop and touch control over the real P2P screen 
       await expect.poll(() => desktop.evaluate(() => document.visibilityState)).toBe('visible');
       await page.evaluate(() => (window as unknown as HostPage).remoteControlTest.decide(true));
       await expect(surface(desktop)).toBeVisible();
+      await expect(desktop.getByRole('application', { name: 'Touchpad' })).toHaveCount(0);
+      await expect(desktop.getByRole('button', { name: 'Right click' })).toHaveCount(0);
       await expect(surface(touch)).toHaveCount(0);
     });
 
@@ -290,6 +292,7 @@ test('Windows approval gates desktop and touch control over the real P2P screen 
       const stage = touch.getByRole('region', { name: 'Shared screen stage' });
       const fullscreen = touch.getByRole('button', { name: 'View shared screen fullscreen' });
       const exit = touch.getByRole('button', { name: 'Exit full screen' });
+      await touch.setViewportSize({ width: 844, height: 390 });
       await fullscreen.tap();
       await expect(exit).toBeVisible();
       const viewingVideo = await stage.locator('video').boundingBox();
@@ -300,7 +303,20 @@ test('Windows approval gates desktop and touch control over the real P2P screen 
       await expect.poll(pending).toBe('Touch Viewer');
       await page.evaluate(() => (window as unknown as HostPage).remoteControlTest.decide(true));
       await expect(surface(touch)).toBeVisible();
+      const tools = touch.getByRole('button', { name: 'Remote control tools' });
+      await expect(tools).toHaveAttribute('aria-expanded', 'false');
+      await expect(touch.getByRole('button', { name: 'Stop remote control' })).toHaveCount(0);
+      const toolButton = await tools.boundingBox(), exitButton = await exit.boundingBox();
+      if (!toolButton || !exitButton) throw new Error('The fullscreen corner controls are missing');
+      expect(toolButton.width).toBe(44);
+      expect(toolButton.x).toBe(exitButton.x);
+      expect(toolButton.y).toBeGreaterThanOrEqual(exitButton.y + exitButton.height);
+      await tools.tap();
+      await expect(touch.getByRole('button', { name: 'Stop remote control' })).toBeVisible();
+      await tools.tap();
+      await expect(touch.getByRole('button', { name: 'Stop remote control' })).toHaveCount(0);
       await exit.tap();
+      await touch.setViewportSize({ width: 390, height: 844 });
       const touchpad = touch.getByRole('application', { name: 'Touchpad' });
       await expect(touchpad).toBeVisible();
       const inputCount = (await readNativeInputs(page)).length;
@@ -375,6 +391,8 @@ test('Windows approval gates desktop and touch control over the real P2P screen 
       await expect(exit).toBeVisible();
       await expect(touchpad).toHaveCount(0);
       await expect.poll(() => stage.evaluate(element => document.fullscreenElement === element)).toBe(true);
+
+      await expect(tools).toHaveAttribute('aria-expanded', 'false');
 
       const fullscreenVideo = await stage.locator('video').boundingBox();
       if (!fullscreenVideo) throw new Error('The fullscreen video is not displayed');

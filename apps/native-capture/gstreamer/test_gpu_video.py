@@ -1,4 +1,6 @@
+import ctypes
 import importlib.util
+import json
 import os
 from pathlib import Path
 from threading import Event, Thread
@@ -14,6 +16,32 @@ spec.loader.exec_module(gpu_video)
 
 
 class GpuVideoSettingsTest(unittest.TestCase):
+    def test_secure_pipe_reads_fragments_into_the_same_frame_buffer(self):
+        pipe = object.__new__(gpu_video._WinPipeClient)
+        pipe._handle = 1
+        parts = iter((b'ABCD', b'EF', b'GH'))
+        addresses = []
+
+        def read(_handle, target, count, written, _overlapped):
+            data = next(parts)
+            self.assertLessEqual(len(data), count)
+            addresses.append(ctypes.cast(target, ctypes.c_void_p).value)
+            ctypes.memmove(target, data, len(data))
+            written._obj.value = len(data)
+            return True
+
+        pipe._kernel32 = SimpleNamespace(ReadFile=read)
+        self.assertEqual(pipe.read_exact(8), b'ABCDEFGH')
+        self.assertEqual([address - addresses[0] for address in addresses], [0, 4, 6])
+
+    def test_secure_capture_size_bounds_pipe_bandwidth_at_the_session_frame_rate(self):
+        self.assertEqual(gpu_video._secure_capture_size(1920, 1080, 30), (1920, 1080))
+        self.assertEqual(gpu_video._secure_capture_size(1920, 1080, 60), (1356, 762))
+        self.assertEqual(gpu_video._secure_capture_size(320, 180, 60), (320, 180))
+        width, height = gpu_video._secure_capture_size(3440, 1440, 60)
+        self.assertLessEqual(width * height * 60, 1920 * 1080 * 30)
+        self.assertAlmostEqual(width / height, 3440 / 1440, delta=0.01)
+
     def cursor_source(self, *, verified=True, dxgi=True, secure_bridge=None):
         gst = SimpleNamespace(CLOCK_TIME_NONE=-1, PadProbeReturn=SimpleNamespace(OK='ok', DROP='drop'),
                               PadProbeType=SimpleNamespace(BUFFER=1, BUFFER_LIST=2, EVENT_UPSTREAM=4))
@@ -359,7 +387,7 @@ class SecureDesktopHandoffTest(unittest.TestCase):
         if not all(Gst.ElementFactory.find(name) for name in factories) or 'h265' not in gpu_video.probe(Gst):
             self.skipTest('The Direct3D11 H.265 NVENC and RTP test requirements are unavailable')
 
-        width, height = 320, 180
+        width, height = 1920, 1080
         ordinary_seen, secure_seen, ordinary_resumed, resume = (Event() for _ in range(4))
         ordinary_source = Gst.ElementFactory.make('d3d11testsrc')
         ordinary_source.set_property('is-live', True)
@@ -388,7 +416,8 @@ class SecureDesktopHandoffTest(unittest.TestCase):
             self.assertTrue(upstream.link(downstream))
 
         def consume_frame(appsink):
-            buffer = appsink.emit('pull-sample').get_buffer()
+            sample = appsink.emit('pull-sample')
+            buffer = sample.get_buffer()
             pixel = buffer.extract_dup((height // 2 * width + width // 2) * 3, 3)
             if pixel[1] > 180 and max(pixel[0], pixel[2]) < 50:
                 secure_seen.set()
@@ -400,29 +429,32 @@ class SecureDesktopHandoffTest(unittest.TestCase):
 
         class SecurePipe:
             def __init__(self, _name):
-                self.packets = self.capture_packets()
+                self.packets = None
 
             @staticmethod
-            def capture_packets():
+            def capture_packets(frame_width, frame_height):
                 def packet(kind, width, height, data):
                     return (gpu_video._SECURE_HEADER.pack(gpu_video._SECURE_MAGIC, kind, width, height, 0, len(data)), data)
 
                 if ordinary_seen.wait(5):
                     yield from packet(1, 0, 0, b'\x01Winlogon')
-                    yield from packet(2, width, height, bytes((0, 255, 0, 255)) * width * height)
+                    yield from packet(2, frame_width, frame_height, bytes((0, 255, 0, 255)) * frame_width * frame_height)
                     resume.wait(5)
                     yield from packet(1, 0, 0, b'\x00Default')
 
             def read_exact(self, _size):
                 return next(self.packets, None)
 
-            def write_all(self, _request):
-                pass
+            def write_all(self, request):
+                configuration = json.loads(request)
+                capture_profile.append((configuration['width'], configuration['height'], configuration['fps']))
+                self.packets = self.capture_packets(configuration['width'], configuration['height'])
 
             def close(self):
                 pass
 
         sink.connect('new-sample', consume_frame)
+        capture_profile = []
         with patch.object(gpu_video, '_WinPipeClient', SecurePipe):
             reader = Thread(target=capture._run_secure_reader, daemon=True)
             try:
@@ -430,6 +462,7 @@ class SecureDesktopHandoffTest(unittest.TestCase):
                 reader.start()
                 self.assertTrue(ordinary_seen.wait(5), 'The ordinary desktop frame never decoded')
                 self.assertTrue(secure_seen.wait(5), 'The only secure desktop frame was lost')
+                self.assertEqual(capture_profile, [(1356, 762, 60)])
                 secure_stats = capture.stats()
                 self.assertEqual(secure_stats['lastKeyEventOutputPtsNs'], secure_stats['lastKeyEventRequestedPtsNs'])
                 resume.set()

@@ -18,7 +18,6 @@
 :is(.remote-control-bar, .remote-control-floating) button,
 .remote-control-host button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 36px; padding: 6px 11px; font-size: inherit; touch-action: manipulation; }
 :is(.remote-control-bar, .remote-control-floating) button[aria-pressed="true"] { outline: 2px solid var(--accent); outline-offset: -2px; }
-:is(.remote-control-bar, .remote-control-floating) .remote-control-touch { display: none; }
 .remote-control-active-label { font-weight: 600; margin-inline-end: auto; }
 .remote-control-panel { display: flex; flex: 1 1 100%; align-items: end; flex-wrap: wrap; gap: 8px; }
 .remote-control-text { display: flex; flex: 1; min-width: 12ch; flex-direction: column; gap: 4px; }
@@ -38,6 +37,11 @@
   color: var(--text);
   font-size: .875rem;
 }
+.remote-control-floating[data-touch-controls] {
+  --remote-control-top: calc(max(10px, env(safe-area-inset-top)) + 52px);
+  --remote-control-right: max(10px, env(safe-area-inset-right));
+  --remote-control-panel-width: calc(100dvw - var(--remote-control-right) - 52px - max(10px, env(safe-area-inset-left)));
+}
 .remote-control-floating > .remote-control-actions { gap: 5px; width: auto; justify-content: flex-end; }
 .remote-control-floating .remote-control-toolbar-button {
   width: 44px;
@@ -51,9 +55,38 @@
 .remote-control-floating .remote-control-toolbar-button:hover { background: #363e3cee; }
 .remote-control-floating .remote-control-toolbar-button.danger { background: #9e2831; border-color: #ffffff55; }
 .remote-control-floating .remote-control-toolbar-button span { display: none; }
-.remote-control-floating .remote-control-active-label { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); overflow: hidden; }
-.remote-control-floating > p,
+.remote-control-floating .remote-control-active-label,
+.remote-control-compact-status { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); overflow: hidden; }
+.remote-control-floating > p:not(.remote-control-compact-status),
 .remote-control-floating .remote-control-panel { padding: 9px 12px; border-radius: 10px; background: var(--surface); box-shadow: 0 2px 10px #0004; }
+.remote-control-floating[data-touch-controls] .remote-control-feedback {
+  position: absolute;
+  inset: 0 calc(100% + 8px) auto auto;
+  width: max-content;
+  max-width: min(15rem, var(--remote-control-panel-width));
+  padding: 6px 10px;
+}
+.remote-control-tool-panel {
+  position: absolute;
+  inset: 0 calc(100% + 8px) auto auto;
+  display: grid;
+  gap: 8px;
+  width: min(23rem, var(--remote-control-panel-width));
+  max-height: calc(100dvh - var(--remote-control-top) - max(10px, env(safe-area-inset-bottom)));
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+  box-shadow: 0 2px 10px #0004;
+}
+.remote-control-floating .remote-control-tool-panel .remote-control-toolbar-button {
+  width: auto;
+  height: auto;
+  padding: 6px 10px;
+}
+.remote-control-floating .remote-control-tool-panel .remote-control-toolbar-button span { display: inline; }
 .remote-control-floating .remote-control-panel {
   flex: 0 1 390px;
   max-width: 100%;
@@ -61,6 +94,7 @@
   overflow: auto;
   overscroll-behavior: contain;
 }
+.remote-control-tool-panel .remote-control-panel { max-height: none; overflow: visible; padding: 0; box-shadow: none; }
 .screen-stage-media:has(.remote-control-surface) { position: relative; }
 .remote-control-surface { position: absolute; inset: 0; user-select: none; cursor: var(--remote-control-direct-cursor, crosshair); }
 .remote-control-surface[data-touchpad],
@@ -69,7 +103,7 @@
 .remote-control-surface:focus-visible,
 .remote-control-touchpad:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .remote-control-touchpad {
-  display: none;
+  display: flex;
   flex: 1 0 100%;
   align-items: center;
   justify-content: center;
@@ -96,8 +130,5 @@
   .remote-control-surface:not([data-pointer]) { cursor: none; }
   .remote-control-surface:not([data-pointer]) .remote-control-cursor:not([hidden]) { display: block; }
 }
-@media (any-pointer: coarse) {
-  :is(.remote-control-bar, .remote-control-floating) .remote-control-touch, .remote-control-touchpad { display: inline-flex; }
-  :is(.remote-control-bar, .remote-control-floating) button { min-height: 44px; }
-  .remote-control-text textarea { font-size: max(1rem, 16px); }
-}
+:is(.remote-control-bar, .remote-control-floating)[data-touch-controls] button { min-height: 44px; }
+[data-touch-controls] .remote-control-text textarea { font-size: max(1rem, 16px); }

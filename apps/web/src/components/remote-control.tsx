@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type CSSProperties, type HTMLAttributes,
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type CSSProperties, type HTMLAttributes,
   type PointerEvent, type ReactNode, type RefObject } from 'react';
 import { flushSync } from 'react-dom';
-import { Clipboard, Gamepad2, Keyboard, MousePointer2, MoveVertical, Pointer, Square, Touchpad, X } from 'lucide-react';
+import { Clipboard, Gamepad2, Keyboard, MousePointer2, MoveVertical, Pointer, SlidersHorizontal, Square, Touchpad, X } from 'lucide-react';
 
 import { useI18n, type MessageKey } from '../i18n/i18n.js';
 import type { RemoteControlHostStatus } from '../meeting/remote-control-host.js';
@@ -31,16 +31,30 @@ export function RemoteControlHostNotice({ status, stop }: { status: RemoteContro
   </div>;
 }
 
-export function RemoteControlBar({ viewer, status, touchMode, onTouchMode, stopRef, touchpad, fullscreen = false }: {
+function RemoteControlFeedback({ reason, fullscreen }: { reason: RemoteEndReason; fullscreen: boolean }) {
+  const { t } = useI18n();
+  const [expired, setExpired] = useState(false);
+  useEffect(() => {
+    const timeout = setTimeout(() => setExpired(true), 3_000);
+    return () => clearTimeout(timeout);
+  }, []);
+  return fullscreen && expired ? null : <p className="remote-control-feedback" role="status">{t(reasonLabels[reason])}</p>;
+}
+
+export function RemoteControlBar({ viewer, status, touchMode, onTouchMode, stopRef, toolsRef, touchpad, fullscreen = false, touchControls = false }: {
   viewer: RemoteControlViewer;
   status: RemoteControlViewerStatus;
   touchMode: RemoteTouchMode;
   onTouchMode: (mode: RemoteTouchMode) => void;
   stopRef: RefObject<HTMLButtonElement | null>;
+  toolsRef?: RefObject<HTMLButtonElement | null>;
   touchpad?: ReactNode;
   fullscreen?: boolean;
+  touchControls?: boolean;
 }) {
   const { t } = useI18n();
+  const toolPanelId = useId();
+  const [toolsOpen, setToolsOpen] = useState(false);
   const [panel, setPanel] = useState<'keyboard' | 'clipboard'>();
   const [text, setText] = useState('');
   const [textSent, setTextSent] = useState(false);
@@ -49,7 +63,21 @@ export function RemoteControlBar({ viewer, status, touchMode, onTouchMode, stopR
   const composing = useRef(false);
   const textInput = useRef<HTMLTextAreaElement>(null);
   const bar = fullscreen ? 'remote-control-floating' : 'remote-control-bar';
+  const compact = fullscreen && touchControls;
+  const touchAttribute = touchControls || undefined;
+  const ToolIcon = touchMode === 'right' ? Pointer : touchMode === 'scroll' ? MoveVertical : SlidersHorizontal;
+  const feedback = status.reason && <RemoteControlFeedback key={status.reason} reason={status.reason} fullscreen={fullscreen} />;
   const keyboard = panel === 'keyboard';
+  useEffect(() => { setToolsOpen(false); }, [compact]);
+  const closeTools = () => {
+    setToolsOpen(false);
+    setPanel(undefined);
+    toolsRef?.current?.focus({ preventScroll: true });
+  };
+  const selectTouchMode = (mode: RemoteTouchMode) => {
+    onTouchMode(touchMode === mode ? 'pointer' : mode);
+    if (compact) closeTools();
+  };
   const toggleKeyboard = () => {
     if (keyboard) { setPanel(undefined); return; }
     // Focus within the button's user gesture so mobile browsers can open the IME.
@@ -60,32 +88,32 @@ export function RemoteControlBar({ viewer, status, touchMode, onTouchMode, stopR
     if (document.activeElement === textInput.current) event.preventDefault();
   };
 
-  if (status.phase === 'unavailable') return fullscreen && !status.reason ? null : <div className={bar}>
-    <p role="status">{t(status.reason ? reasonLabels[status.reason] : 'remote.directRequired')}</p>
+  if (status.phase === 'unavailable') return fullscreen && !feedback ? null : <div className={bar} data-touch-controls={touchAttribute}>
+    {feedback || <p role="status">{t('remote.directRequired')}</p>}
   </div>;
-  if (status.phase === 'ready') return <div className={bar}>
+  if (status.phase === 'ready') return <div className={bar} data-touch-controls={touchAttribute}>
     <button type="button" className="secondary remote-control-toolbar-button" onClick={viewer.request}
       aria-label={t('remote.request')} title={t('remote.request')}><MousePointer2 size={18} aria-hidden="true" /><span>{t('remote.request')}</span></button>
-    {status.reason && <p role="status">{t(reasonLabels[status.reason])}</p>}
+    {feedback}
   </div>;
-  if (status.phase === 'requesting') return <div className={bar}>
-    <p role="status">{t('remote.pending')}</p>
+  if (status.phase === 'requesting') return <div className={bar} data-touch-controls={touchAttribute}>
+    <p className={compact ? 'remote-control-compact-status' : undefined} role="status">{t('remote.pending')}</p>
     <button type="button" className="secondary remote-control-toolbar-button" onClick={viewer.stop}
       aria-label={t('remote.cancel')} title={t('remote.cancel')}><X size={18} aria-hidden="true" /><span>{t('remote.cancel')}</span></button>
   </div>;
 
-  return <div className={`${bar} remote-control-active`}>
+  const controls = <>
     <div className="remote-control-actions">
-      <p role="status" className="remote-control-active-label">{t('remote.active')}</p>
+      {!compact && <p role="status" className="remote-control-active-label">{t('remote.active')}</p>}
       {cursor && cursor !== 'video' && <button type="button" className="secondary remote-control-toolbar-button" aria-pressed={gameCursorOnly}
         aria-label={t('remote.gameCursorOnly')} title={t('remote.gameCursorOnly')} onClick={() => viewer.setGameCursorOnly(!gameCursorOnly)}>
         <Gamepad2 size={18} aria-hidden="true" /><span>{t('remote.gameCursorOnly')}</span></button>}
-      <button type="button" className="secondary remote-control-touch remote-control-toolbar-button" aria-pressed={touchMode === 'right'}
-        aria-label={t('remote.rightClick')} title={t('remote.rightClick')} onClick={() => onTouchMode(touchMode === 'right' ? 'pointer' : 'right')}>
+      {touchControls && <><button type="button" className="secondary remote-control-toolbar-button" aria-pressed={touchMode === 'right'}
+        aria-label={t('remote.rightClick')} title={t('remote.rightClick')} onClick={() => selectTouchMode('right')}>
         <Pointer size={18} aria-hidden="true" /><span>{t('remote.rightClick')}</span></button>
-      <button type="button" className="secondary remote-control-touch remote-control-toolbar-button" aria-pressed={touchMode === 'scroll'}
-        aria-label={t('remote.scroll')} title={t('remote.scroll')} onClick={() => onTouchMode(touchMode === 'scroll' ? 'pointer' : 'scroll')}>
-        <MoveVertical size={18} aria-hidden="true" /><span>{t('remote.scroll')}</span></button>
+      <button type="button" className="secondary remote-control-toolbar-button" aria-pressed={touchMode === 'scroll'}
+        aria-label={t('remote.scroll')} title={t('remote.scroll')} onClick={() => selectTouchMode('scroll')}>
+        <MoveVertical size={18} aria-hidden="true" /><span>{t('remote.scroll')}</span></button></>}
       <button type="button" className="secondary remote-control-toolbar-button" aria-expanded={keyboard}
         aria-label={t('remote.keyboard')} title={t('remote.keyboard')} onClick={toggleKeyboard}>
         <Keyboard size={18} aria-hidden="true" /><span>{t('remote.keyboard')}</span></button>
@@ -129,6 +157,24 @@ export function RemoteControlBar({ viewer, status, touchMode, onTouchMode, stopR
       <button type="submit" disabled={!text} onPointerDown={keepKeyboardFocus}>{t('remote.sendText')}</button>
       {textSent && <p role="status">{t('remote.textSent')}</p>}
     </form>}
+  </>;
+
+  return <div className={`${bar} remote-control-active`} data-touch-controls={touchAttribute} onKeyDown={event => {
+    if (compact && toolsOpen && event.key === 'Escape' && !event.nativeEvent.isComposing) {
+      event.preventDefault();
+      event.stopPropagation();
+      closeTools();
+    }
+  }}>
+    {compact ? <>
+      <p className="remote-control-compact-status" role="status">{t('remote.active')}</p>
+      <button ref={toolsRef} type="button" className="secondary remote-control-toolbar-button" aria-expanded={toolsOpen}
+        aria-controls={toolsOpen ? toolPanelId : undefined} aria-label={t('remote.tools')} title={t('remote.tools')}
+        onClick={() => toolsOpen ? closeTools() : setToolsOpen(true)}>
+        <ToolIcon size={18} aria-hidden="true" />
+      </button>
+      {toolsOpen && <div id={toolPanelId} role="group" aria-label={t('remote.tools')} className="remote-control-tool-panel">{controls}</div>}
+    </> : controls}
   </div>;
 }
 
@@ -253,10 +299,11 @@ export function useRemoteCursorResetAck(viewer: RemoteControlViewer): void {
 function clampFraction(value: number): number { return Math.max(0, Math.min(1, value)); }
 function wheelAmount(delta: number): number { return Math.round(Math.max(-1_200, Math.min(1_200, delta))); }
 
-export function useRemoteControlInput({ videoRef, viewer, touchMode, fullscreen, onReleaseFocus }: {
+export function useRemoteControlInput({ videoRef, viewer, touchMode, touchControls, fullscreen, onReleaseFocus }: {
   videoRef: RefObject<HTMLVideoElement | null>;
   viewer?: RemoteControlViewer;
   touchMode: RemoteTouchMode;
+  touchControls: boolean;
   fullscreen: boolean;
   onReleaseFocus: () => void;
 }) {
@@ -333,7 +380,7 @@ export function useRemoteControlInput({ videoRef, viewer, touchMode, fullscreen,
     keys.current.clear();
   }, [cancelMove, sendInput]);
 
-  useLayoutEffect(() => release, [fullscreen, release, touchMode]);
+  useLayoutEffect(() => release, [fullscreen, release, touchControls, touchMode]);
 
   useEffect(() => {
     if (!viewer) { cursor.current = { x: 0.5, y: 0.5 }; return; }
@@ -550,12 +597,12 @@ export function useRemoteControlInput({ videoRef, viewer, touchMode, fullscreen,
         if (!pointer.current && (event.pointerType === 'mouse' || event.pointerType === 'pen')) selectCursorInput('direct');
       }}
       style={cursorStyle ? { '--remote-control-direct-cursor': cursorStyle } as CSSProperties : undefined}
-      aria-label={t(fullscreen ? 'remote.fullscreenSurface' : 'remote.surface')}>
+      aria-label={t(touchControls && fullscreen ? 'remote.fullscreenSurface' : 'remote.surface')}>
       <span ref={cursorMarker} className="remote-control-cursor" aria-hidden="true" hidden>
         {cursorShape && <RemoteCursorGlyph shape={cursorShape} />}
       </span>
     </div>,
-    touchpad: fullscreen ? undefined : <div {...inputHandlers} className="remote-control-touchpad" aria-label={t('remote.touchpad')}>
+    touchpad: !touchControls || fullscreen ? undefined : <div {...inputHandlers} className="remote-control-touchpad" aria-label={t('remote.touchpad')}>
       <Touchpad size={20} aria-hidden="true" /> {t('remote.touchpad')}
     </div>
   };

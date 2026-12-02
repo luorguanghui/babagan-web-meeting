@@ -5,6 +5,7 @@ import ctypes
 from ctypes import wintypes
 from itertools import count
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -22,6 +23,7 @@ _SECURE_BGRA_FRAME = 2
 _SECURE_HEADER = struct.Struct('>IBIIQI')
 _SECURE_PIPE_RE = re.compile(r'^BabaganCapture\.[a-f0-9]{32}$')
 _SECURE_TOKEN_RE = re.compile(r'^[a-f0-9]{64}$')
+_SECURE_PIPE_PIXELS_PER_SECOND = 1920 * 1080 * 30
 _ENCODED_CAPS = {
     'av1': 'video/x-av1,profile=main,stream-format=obu-stream,alignment=tu',
     'h265': 'video/x-h265,profile=main,stream-format=byte-stream,alignment=au',
@@ -40,6 +42,12 @@ def _validate_secure_capture(secure_capture):
             or not isinstance(token, str) or not _SECURE_TOKEN_RE.fullmatch(token)):
         raise ValueError('Invalid secure capture pipe or token')
     return {'pipe': pipe, 'token': token}
+
+
+def _secure_capture_size(width, height, fps):
+    # Let a 60 fps session keep its cadence without doubling the raw BGRA pipe load.
+    scale = min(1.0, math.sqrt(_SECURE_PIPE_PIXELS_PER_SECOND / (width * height * fps)))
+    return (int(width * scale) & ~1, int(height * scale) & ~1)
 
 
 def _video_rate(bitrate_bps):
@@ -289,6 +297,8 @@ def _build(gst, pipeline, source, codec, width, height, fps, bitrate_bps, adapte
 
     secure_bridge = None
     if secure_capture is not None and gst.ElementFactory.find('input-selector') and gst.ElementFactory.find('d3d11upload'):
+        secure_width, secure_height = _secure_capture_size(width, height, fps)
+        secure_geometry = f'width={secure_width},height={secure_height},framerate={fps}/1,pixel-aspect-ratio=1/1'
         selector = _make(gst, 'input-selector')
         selector.set_property('sync-streams', False)
         if selector.find_property('drop-backwards') is not None:
@@ -298,16 +308,14 @@ def _build(gst, pipeline, source, codec, width, height, fps, bitrate_bps, adapte
         secure_src.set_property('is-live', True)
         secure_src.set_property('format', gst.Format.TIME)
         secure_src.set_property('block', False)
-        secure_src.set_property('max-buffers', 2)
+        secure_src.set_property('max-buffers', 1)
         secure_src.set_property('max-bytes', 0)
         gst.util_set_object_arg(secure_src, 'leaky-type', 'downstream')
-        secure_src.set_property('caps', gst.Caps.from_string(
-            f'video/x-raw,format=BGRA,width={width},height={height},framerate={fps}/1,pixel-aspect-ratio=1/1'))
+        secure_src.set_property('caps', gst.Caps.from_string(f'video/x-raw,format=BGRA,{secure_geometry}'))
         secure_upload = _make(gst, 'd3d11upload')
         secure_upload.set_property('adapter', device.get_property('adapter'))
         secure_bgra = _make(gst, 'capsfilter')
-        secure_bgra.set_property('caps', gst.Caps.from_string(
-            f'video/x-raw({_D3D11}),format=BGRA,width={width},height={height},framerate={fps}/1,pixel-aspect-ratio=1/1'))
+        secure_bgra.set_property('caps', gst.Caps.from_string(f'video/x-raw({_D3D11}),format=BGRA,{secure_geometry}'))
         secure_convert = _make(gst, 'd3d11convert')
         secure_convert.set_property('adapter', device.get_property('adapter'))
         secure_nv12 = _make(gst, 'capsfilter')
@@ -336,8 +344,8 @@ def _build(gst, pipeline, source, codec, width, height, fps, bitrate_bps, adapte
             'secure_pad': secure_pad,
             'secure_src': secure_src,
             'secure_bgra': secure_bgra,
-            'width': width,
-            'height': height,
+            'width': secure_width,
+            'height': secure_height,
             'fps': fps,
         }
     else:
@@ -480,17 +488,15 @@ class _WinPipeClient:
     def read_exact(self, size):
         if size == 0:
             return b''
-        buf = bytearray(size)
+        buf = ctypes.create_string_buffer(size)
+        read = wintypes.DWORD()
         offset = 0
         while offset < size:
-            chunk = (ctypes.c_char * (size - offset))()
-            read = wintypes.DWORD(0)
-            ok = self._kernel32.ReadFile(self._handle, chunk, size - offset, ctypes.byref(read), None)
+            ok = self._kernel32.ReadFile(self._handle, ctypes.byref(buf, offset), size - offset, ctypes.byref(read), None)
             if not ok or read.value == 0:
                 return None
-            buf[offset:offset + read.value] = chunk[:read.value]
             offset += read.value
-        return bytes(buf)
+        return buf.raw
 
     def close(self):
         with self._lock:
@@ -615,7 +621,7 @@ class GpuVideo:
         cfg = bridge['config']
         width, height = bridge['width'], bridge['height']
         expected_bytes = width * height * 4
-        secure_fps = min(30, bridge['fps'])
+        secure_fps = bridge['fps']
         pipe = None
         try:
             pipe = _WinPipeClient(cfg['pipe'])

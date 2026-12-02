@@ -58,6 +58,32 @@ uint64_t NowMicros() {
       duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count());
 }
 
+class SecureFrameTimer {
+ public:
+  SecureFrameTimer()
+      : timer_(CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                     TIMER_MODIFY_STATE | SYNCHRONIZE)) {}
+  ~SecureFrameTimer() { if (timer_) CloseHandle(timer_); }
+  SecureFrameTimer(const SecureFrameTimer&) = delete;
+  SecureFrameTimer& operator=(const SecureFrameTimer&) = delete;
+
+  void WaitUntil(uint64_t deadlineUs) const {
+    const uint64_t now = NowMicros();
+    if (now >= deadlineUs) return;
+    const uint64_t remainingUs = deadlineUs - now;
+    LARGE_INTEGER due{};
+    due.QuadPart = -static_cast<LONGLONG>(remainingUs * 10); // Relative, in 100 ns units.
+    if (timer_ && SetWaitableTimer(timer_, &due, 0, nullptr, nullptr, FALSE) &&
+        WaitForSingleObject(timer_, INFINITE) == WAIT_OBJECT_0) {
+      return;
+    }
+    Sleep(static_cast<DWORD>((remainingUs + 999) / 1000));
+  }
+
+ private:
+  HANDLE timer_;
+};
+
 void EnableDpiAwareness() {
   using SetDpiContextFn = BOOL(WINAPI*)(DPI_AWARENESS_CONTEXT);
   HMODULE user32 = GetModuleHandleW(L"user32.dll");
@@ -977,6 +1003,7 @@ int RunSecureBgraMode(const Config& cfg) {
   const uint64_t frameIntervalUs = 1000000ULL / static_cast<uint64_t>(cfg.fps);
 
   UnifiedCapturer capturer;
+  SecureFrameTimer frameTimer;
   std::vector<uint8_t> rawBgra;
   std::vector<uint8_t> scaledBgra(static_cast<size_t>(outW) * outH * 4);
 
@@ -1027,11 +1054,7 @@ int RunSecureBgraMode(const Config& cfg) {
       lastEmitUs = now;
     }
 
-    uint64_t elapsed = NowMicros() - tickStart;
-    if (elapsed < frameIntervalUs) {
-      DWORD sleepMs = static_cast<DWORD>((frameIntervalUs - elapsed) / 1000ULL);
-      if (sleepMs > 0) Sleep(std::min<DWORD>(sleepMs, 33));
-    }
+    frameTimer.WaitUntil(tickStart + frameIntervalUs);
   }
   return 0;
 }
