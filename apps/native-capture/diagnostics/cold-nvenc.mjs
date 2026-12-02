@@ -135,7 +135,7 @@ try {
           if (gstreamerRtp) tx.on('websocket', socket => {
             if (!/^\/rtp\/[a-f0-9]{32}$/.test(new URL(socket.url()).pathname)) return;
             const runtime = { codec: undefined, offers: 0, connected: false, closed: false, failures: [],
-              iceStates: [], localCandidateTypes: [], remoteCandidateTypes: [] };
+              iceStates: [], localCandidateTypes: [], remoteCandidateTypes: [], motionPackets: 0 };
             const candidateType = candidate => candidate?.candidate?.match(/\btyp (host|srflx|prflx|relay)\b/)?.[1] ?? 'end';
             nativeRtpSessions.push(runtime);
             socket.on('framesent', ({ payload }) => {
@@ -153,7 +153,9 @@ try {
                 if (event.type === 'offer') {
                   runtime.offers++;
                   runtime.offerStreams = event.sdp.split(/\r?\n/).filter(line => /^m=|^a=msid:|^a=ssrc:\d+ msid:/.test(line));
+                  runtime.offeredMotion = event.sdp.split(/\r?\n/).includes('a=x-babagan-remote-motion:1');
                 }
+                if (event.type === 'control-motion') runtime.motionPackets++;
                 if (event.type === 'candidate') runtime.localCandidateTypes.push(candidateType(event.candidate));
                 if (event.type === 'state') {
                   runtime.iceStates.push([event.connectionState, event.iceConnectionState, event.iceGatheringState]);
@@ -206,6 +208,9 @@ try {
             const accepted = await control;
             controlledInputs = await tx.evaluate(() => globalThis.nativeRtpControlInputs());
             if (!accepted || !controlledInputs) throw new Error('GStreamer remote control did not deliver a consented input');
+            if (nativeRtpSessions.some(s => s.offeredMotion) && !nativeRtpSessions.some(s => s.motionPackets > 0)) {
+              throw new Error('GStreamer remote control did not deliver motion on the negotiated channel');
+            }
           }
           encoded = await request(helper, 'encoded');
           if (relay)

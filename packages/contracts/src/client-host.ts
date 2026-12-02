@@ -1,5 +1,6 @@
 export const CLIENT_HOST_PROTOCOL = 1;
 export const REMOTE_CONTROL_MESSAGE_LIMIT = 16_384;
+export const REMOTE_MOTION_MESSAGE_LIMIT = 256;
 export interface ClientHostInfo {
   platform: 'windows' | 'android';
   appVersion: string;

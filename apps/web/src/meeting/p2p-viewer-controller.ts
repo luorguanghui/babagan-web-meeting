@@ -20,7 +20,7 @@ import { viewerLinkKey, type ScreenQualitySource } from './screen-share-quality.
 import { iceElapsedMs, incrementIceCounter, type ScreenIceAttemptReason,
   type ScreenIcePolicyReason, type ScreenIceRetryReason } from './screen-ice-diagnostics.js';
 import { configureOpusSdp } from './p2p-share-controller.js';
-import { advertiseRemoteControl, advertiseRemoteCursor, hasRemoteControl, hasRemoteCursor,
+import { advertiseRemoteControl, advertiseRemoteCursor, advertiseRemoteMotion, createRemoteMotionChannel, hasRemoteControl, hasRemoteCursor, hasRemoteMotion,
   REMOTE_CONTROL_CHANNEL, REMOTE_CONTROL_CHANNEL_OPTIONS } from './remote-control-protocol.js';
 import { CONTROL_LABEL, MEDIA_LABEL } from './software-media/protocol.js';
 
@@ -50,7 +50,7 @@ export interface P2pViewerSignaling {
 export interface P2pViewerControllerDependencies {
   getPlaybackElement?: () => HTMLVideoElement | null;
   attachRemoteControl?: (channel: RTCDataChannel, pc: RTCPeerConnection, getStream: () => MediaStream | undefined,
-    options?: { supportsLocalCursor?: boolean }) => () => void;
+    options?: { supportsLocalCursor?: boolean; motionChannel?: RTCDataChannel }) => () => void;
   isRemoteControlEngaged?: (peer: RTCPeerConnection) => boolean;
   onProjectMediaError?: (message: string) => void;
   /** PC factory; defaults to `window.RTCPeerConnection` with the given ICE servers and policy. */
@@ -258,15 +258,19 @@ export class P2pViewerController {
     }
     const supportsLocalCursor = hasRemoteCursor(sdp)
       && typeof HTMLVideoElement !== 'undefined' && typeof HTMLVideoElement.prototype.requestVideoFrameCallback === 'function';
+    let motionChannel: RTCDataChannel | undefined;
     try {
       if (this.attachRemoteControl && hasRemoteControl(sdp)) {
         let channel: RTCDataChannel | undefined;
         try {
           channel = session.pc.createDataChannel(REMOTE_CONTROL_CHANNEL, REMOTE_CONTROL_CHANNEL_OPTIONS);
-          session.detachRemoteControl = supportsLocalCursor
-            ? this.attachRemoteControl(channel, session.pc, () => session.stream, { supportsLocalCursor })
+          motionChannel = hasRemoteMotion(sdp) ? createRemoteMotionChannel(session.pc) : undefined;
+          session.detachRemoteControl = supportsLocalCursor || motionChannel
+            ? this.attachRemoteControl(channel, session.pc, () => session.stream, {
+                ...(supportsLocalCursor ? { supportsLocalCursor } : {}), ...(motionChannel ? { motionChannel } : {})
+              })
             : this.attachRemoteControl(channel, session.pc, () => session.stream);
-        } catch { channel?.close(); }
+        } catch { channel?.close(); motionChannel?.close(); motionChannel = undefined; }
       }
       await session.pc.setRemoteDescription({ type: 'offer', sdp });
       if (!this.ownsSession(session)) return;
@@ -282,6 +286,7 @@ export class P2pViewerController {
       let signaledSdp = answerWithSdp.sdp;
       if (session.detachRemoteControl) {
         signaledSdp = advertiseRemoteControl(signaledSdp);
+        if (motionChannel && !session.nativeVideoRejected) signaledSdp = advertiseRemoteMotion(signaledSdp);
         if (supportsLocalCursor && !session.nativeVideoRejected) signaledSdp = advertiseRemoteCursor(signaledSdp);
       }
       this.publishAnswer(session, signaledSdp);

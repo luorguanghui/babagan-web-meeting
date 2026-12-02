@@ -38,7 +38,8 @@ import {
   type SenderVideoStats
 } from './p2p-media-health.js';
 import type { Peer } from './p2p-signaling.js';
-import { advertiseRemoteControl, hasRemoteControl, REMOTE_CONTROL_CHANNEL, REMOTE_CONTROL_CHANNEL_OPTIONS } from './remote-control-protocol.js';
+import { advertiseRemoteControl, advertiseRemoteMotion, createRemoteMotionChannel, hasRemoteControl, hasRemoteMotion,
+  REMOTE_CONTROL_CHANNEL, REMOTE_CONTROL_CHANNEL_OPTIONS } from './remote-control-protocol.js';
 import { normalizeScreenEncodingEngine, type ScreenEncodingEngine } from './screen-share.js';
 import { getNativeNvencSource, getNativeRtpSource } from './native-capture.js';
 import { NativeRtpPeer, type NativeRtpSource, type NativeRtpState } from './native-rtp-peer.js';
@@ -130,7 +131,8 @@ export interface P2pShareSignaling {
 }
 
 export interface P2pShareControllerDependencies {
-  attachRemoteControl?: (identity: string, channel: RTCDataChannel, pc: RTCPeerConnection, track: MediaStreamTrack) => () => void;
+  attachRemoteControl?: (identity: string, channel: RTCDataChannel, pc: RTCPeerConnection, track: MediaStreamTrack,
+    motion?: RTCDataChannel) => () => void;
   attachNativeRemoteControl?: (identity: string, control: RemoteControlTransport, track: MediaStreamTrack) => () => void;
   isRemoteControlEngaged?: (peer: RTCPeerConnection) => boolean;
   slug: string;
@@ -227,7 +229,7 @@ interface ViewerSession {
   pendingOffer: boolean;
   offerSent: boolean;
   pcClosed: boolean;
-  remoteControl?: { channel: RTCDataChannel; track: MediaStreamTrack; detach?: () => void };
+  remoteControl?: { channel: RTCDataChannel; track: MediaStreamTrack; motion?: RTCDataChannel; detach?: () => void };
   transportConnected: boolean;
   mediaReadyReceived: boolean;
   mediaReadyConfirmed: boolean;
@@ -375,9 +377,17 @@ class P2pShareControllerImpl implements P2pShareController {
         ? withNativeScreenBitrateHints(sdp, session.options.maxBitrate) : sdp });
       const control = session.remoteControl;
       if (!session.pcClosed && control && !control.detach) {
-        if (hasRemoteControl(sdp)) {
-          try { control.detach = this.deps.attachRemoteControl?.(from, control.channel, session.pc, control.track); }
-          catch { control.channel.close(); }
+        const accepted = hasRemoteControl(sdp);
+        if (!accepted || !hasRemoteMotion(sdp)) {
+          control.motion?.close();
+          control.motion = undefined;
+        }
+        if (accepted) {
+          try {
+            control.detach = control.motion
+              ? this.deps.attachRemoteControl?.(from, control.channel, session.pc, control.track, control.motion)
+              : this.deps.attachRemoteControl?.(from, control.channel, session.pc, control.track);
+          } catch { control.channel.close(); control.motion?.close(); }
         } else control.channel.close();
       }
       if (session.codecSelection) await this.applySenderParameters(session);
@@ -1077,7 +1087,7 @@ class P2pShareControllerImpl implements P2pShareController {
       if (track?.getSettings?.().displaySurface === 'monitor') {
         try {
           const channel = pc.createDataChannel(REMOTE_CONTROL_CHANNEL, REMOTE_CONTROL_CHANNEL_OPTIONS);
-          session.remoteControl = { channel, track };
+          session.remoteControl = { channel, track, motion: createRemoteMotionChannel(pc) };
         } catch { /* The screen can still be shared. */ }
       }
     }
@@ -1121,6 +1131,7 @@ class P2pShareControllerImpl implements P2pShareController {
       if (session.pcClosed || this.sessions.get(session.identity) !== session) return;
       if (offerWithSdp.sdp === undefined) throw new Error('createOffer returned no SDP');
       let signaledSdp = session.remoteControl ? advertiseRemoteControl(offerWithSdp.sdp) : offerWithSdp.sdp;
+      if (session.remoteControl?.motion) signaledSdp = advertiseRemoteMotion(signaledSdp);
       if (session.videoSender) signaledSdp = advertiseRtpVideoEncoder(signaledSdp, 'browser');
       if (typeof session.pc.restartIce === 'function' && this.deps.signaling.supportsIceRestart?.()) {
         signaledSdp = markIceRestartSdp(signaledSdp, '1');

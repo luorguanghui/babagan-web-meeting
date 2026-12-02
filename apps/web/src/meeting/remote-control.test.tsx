@@ -85,9 +85,9 @@ describe('Windows host remote-control authorization', () => {
     const native = { platform: 'windows', request, subscribe: () => () => undefined } as unknown as ClientHost;
     const host = new RemoteControlHost(() => native, identity => identity === 'attendee-a' ? 'Alex' : 'Jo');
     host.setSignalingAvailable(true);
-    function attach(identity: string) {
+    function attach(identity: string, motion?: Channel) {
       const channel = new Channel(), { pc, track, ice } = connection();
-      const dispose = host.attach(identity, channel as unknown as RTCDataChannel, pc, track);
+      const dispose = host.attach(identity, channel as unknown as RTCDataChannel, pc, track, motion as unknown as RTCDataChannel | undefined);
       return { channel, pc, track, ice, dispose };
     }
     return { host, request, attach, allow: (result: boolean, clipboard?: boolean) => allow({ allowed: result, clipboard }) };
@@ -113,6 +113,45 @@ describe('Windows host remote-control authorization', () => {
     a.dispose();
     expect(request.mock.calls.map(([method]) => method).at(-1)).toBe('remoteControl.stop');
     b.dispose();
+  });
+
+  it('orders best-effort mouse positions around reliable input and rejects positions outside the grant', async () => {
+    const { request, attach, allow, host } = setup();
+    const motion = new Channel(), otherMotion = new Channel();
+    const { channel, dispose } = attach('attendee-a', motion);
+    const other = attach('attendee-b', otherMotion);
+    const inputs = () => request.mock.calls.filter(([method]) => method === 'remoteControl.input').map(([, params]) => params?.event);
+    const hover = (sequence: number, after: number, x: number) => ({ type: 'motion', id: ID, sequence, after, x, y: 2048 });
+    try {
+      channel.receive({ type: 'request', id: ID });
+      motion.receive(hover(1, 0, 100));
+      expect(inputs()).toEqual([]);
+      allow(true);
+      await flushMessages();
+      otherMotion.receive(hover(2, 0, 200));
+      channel.receive(hover(2, 0, 200)); // A motion packet on the reliable channel is invalid.
+      motion.receive(hover(2, 0, 300));
+      motion.receive(hover(1, 0, 200));
+      await flushMessages();
+      expect(inputs()).toEqual([{ ...move, x: 300 }]);
+
+      const down = { kind: 'button', button: 0, down: true, x: 400, y: 2048 };
+      const up = { ...down, down: false, x: 500 };
+      channel.receive({ type: 'input', id: ID, event: down });
+      motion.receive(hover(3, 0, 100)); // Arrives after the click it predates.
+      motion.receive(hover(4, 1, 140)); // A fast hover is never a drag.
+      motion.receive(hover(5, 2, 800)); // The fast lane can overtake button-up.
+      motion.receive(hover(6, 2, 900)); // Keep only the newest future position.
+      await flushMessages();
+      expect(inputs()).toEqual([{ ...move, x: 300 }, down]);
+      channel.receive({ type: 'input', id: ID, event: up });
+      await flushMessages();
+      expect(inputs()).toEqual([{ ...move, x: 300 }, down, up, { ...move, x: 900 }]);
+      host.stop();
+      motion.receive(hover(7, 2, 1000));
+      await flushMessages();
+      expect(inputs()).toHaveLength(4);
+    } finally { dispose(); other.dispose(); }
   });
 
   it('revokes on relay migration and ignores a late native grant after the request is cancelled', async () => {
@@ -283,9 +322,10 @@ describe('remote-control viewer lease', () => {
   beforeEach(() => vi.useFakeTimers());
   afterEach(() => vi.useRealTimers());
 
-  function activeViewer() {
+  function activeViewer(motion?: Channel) {
     const channel = new Channel(), { pc } = connection(), viewer = new RemoteControlViewer();
-    const dispose = viewer.attach(channel as unknown as RTCDataChannel, pc, () => ({} as MediaStream));
+    const dispose = viewer.attach(channel as unknown as RTCDataChannel, pc, () => ({} as MediaStream),
+      { motionChannel: motion as unknown as RTCDataChannel | undefined });
     viewer.setSignalingAvailable(true);
     channel.receive({ type: 'availability', available: true });
     viewer.request();
@@ -306,6 +346,46 @@ describe('remote-control viewer lease', () => {
     channel.drain();
     expect(inputs()).toEqual([{ kind: 'move', x: 100, y: 200 }, { kind: 'move', x: 160, y: 200 }]);
     dispose();
+  });
+
+  it('delivers unpressed mouse moves while reliable data is buffered and orders drag input', () => {
+    const motion = new Channel();
+    const { channel, viewer, dispose, inputs, id } = activeViewer(motion);
+    try {
+      channel.bufferedAmount = 4_096;
+      viewer.sendInput({ kind: 'move', x: 10, y: 20 });
+      expect(motion.sent).toEqual([{ type: 'motion', id, sequence: 1, after: 0, x: 10, y: 20 }]);
+      expect(inputs()).toEqual([]);
+      const down = { kind: 'button', button: 0, down: true, x: 10, y: 20 } as const;
+      const drag = { kind: 'move', x: 20, y: 40 } as const;
+      const up = { ...down, down: false, x: 20, y: 40 };
+      viewer.sendInput(down);
+      viewer.sendInput(drag);
+      viewer.sendInput(up);
+      expect(inputs()).toEqual([down, drag, up]);
+      viewer.sendInput({ kind: 'move', x: 30, y: 60 });
+      expect(motion.sent.at(-1)).toEqual({ type: 'motion', id, sequence: 2, after: 3, x: 30, y: 60 });
+      const key = { kind: 'key', code: 'KeyA', down: true } as const;
+      viewer.sendInput(key);
+      expect(inputs()).toEqual([down, drag, up, { kind: 'move', x: 30, y: 60 }, key]);
+      motion.close();
+      channel.drain();
+      viewer.sendInput({ kind: 'move', x: 50, y: 80 });
+      expect(inputs().at(-1)).toEqual({ kind: 'move', x: 50, y: 80 });
+    } finally { dispose(); }
+  });
+
+  it('sends one reliable final position after a burst of best-effort movements', () => {
+    const motion = new Channel();
+    const { viewer, dispose, inputs } = activeViewer(motion);
+    try {
+      viewer.sendInput({ kind: 'move', x: 100, y: 200 });
+      viewer.sendInput({ kind: 'move', x: 300, y: 400 });
+      expect(motion.sent).toHaveLength(2);
+      expect(inputs()).toEqual([]);
+      vi.advanceTimersByTime(100);
+      expect(inputs()).toEqual([{ kind: 'move', x: 300, y: 400 }]);
+    } finally { dispose(); }
   });
 
   it('lets an absolute click replace unsent movement and never replays the move after it', () => {

@@ -1,6 +1,7 @@
 import type { ClientHost } from '../client/host-bridge.js';
-import { isRemoteClipboardText, parseRemoteControlMessage, sendRemoteControlMessage, supersedesRemoteHover, REMOTE_LEASE_TIMEOUT_MS, REMOTE_REQUEST_TIMEOUT_MS,
-  type RemoteClipboardRequest, type RemoteClipboardResult, type RemoteControlMessage, type RemoteCursorShape, type RemoteEndReason, type RemoteInput } from './remote-control-protocol.js';
+import { isRemoteClipboardText, parseRemoteControlMessage, parseRemoteMotionMessage, sendRemoteControlMessage, supersedesRemoteHover,
+  REMOTE_LEASE_TIMEOUT_MS, REMOTE_REQUEST_TIMEOUT_MS, type RemoteClipboardRequest, type RemoteClipboardResult,
+  type RemoteControlMessage, type RemoteCursorShape, type RemoteEndReason, type RemoteInput, type RemoteMotionMessage } from './remote-control-protocol.js';
 
 export type RemoteCaptureCursorEvent =
   | { type: 'cursor-mode-applied'; epoch: number; showCursor: false; rtpTimestamp: number; shape: RemoteCursorShape }
@@ -18,7 +19,7 @@ export interface RemoteControlTransport {
   readonly key: object;
   available(): boolean;
   send(message: RemoteControlMessage): boolean;
-  subscribe(message: (data: unknown) => void, refresh: () => void): () => void;
+  subscribe(message: (data: unknown, lane?: 'motion') => void, refresh: () => void): () => void;
   readonly cursor?: RemoteCursorTransport;
   close?(): void;
 }
@@ -40,6 +41,9 @@ interface HostSession {
   unsubscribe: () => void;
   active: boolean;
   pending: RemoteInput[];
+  reliableInputs: number;
+  latestMotionSequence: number;
+  pendingMotion?: RemoteMotionMessage;
   pressedButtons: Set<number>;
   draining: boolean;
   pulsePending: boolean;
@@ -83,7 +87,7 @@ export class RemoteControlHost {
     for (const link of this.links) link.refresh();
   }
 
-  attach(identity: string, channel: RTCDataChannel, pc: RTCPeerConnection, track: MediaStreamTrack): () => void {
+  attach(identity: string, channel: RTCDataChannel, pc: RTCPeerConnection, track: MediaStreamTrack, motion?: RTCDataChannel): () => void {
     let usable = true;
     return this.attachTransport(identity, {
       key: pc,
@@ -92,6 +96,7 @@ export class RemoteControlHost {
       subscribe: (message, refresh) => {
         let iceTransport: RTCIceTransport | undefined;
         const receive = (event: MessageEvent) => message(event.data);
+        const receiveMotion = (event: MessageEvent) => message(event.data, 'motion');
         const changed = () => {
           const ice = pc.sctp?.transport.iceTransport;
           if (iceTransport !== ice) {
@@ -103,6 +108,7 @@ export class RemoteControlHost {
         };
         const ended = () => { usable = false; refresh(); };
         channel.addEventListener('message', receive);
+        motion?.addEventListener('message', receiveMotion);
         channel.addEventListener('open', changed);
         channel.addEventListener('close', ended);
         channel.addEventListener('error', ended);
@@ -111,6 +117,7 @@ export class RemoteControlHost {
         changed();
         return () => {
           channel.removeEventListener('message', receive);
+          motion?.removeEventListener('message', receiveMotion);
           channel.removeEventListener('open', changed);
           channel.removeEventListener('close', ended);
           channel.removeEventListener('error', ended);
@@ -119,7 +126,10 @@ export class RemoteControlHost {
           iceTransport?.removeEventListener('selectedcandidatepairchange', changed);
         };
       },
-      close: () => { if (channel.readyState !== 'closed') channel.close(); }
+      close: () => {
+        if (channel.readyState !== 'closed') channel.close();
+        if (motion && motion.readyState !== 'closed') motion.close();
+      }
     }, track);
   }
 
@@ -138,7 +148,15 @@ export class RemoteControlHost {
         if (advertised !== available && transport.send({ type: 'availability', available })) advertised = available;
       }
     };
-    const receive = (data: unknown) => {
+    const receive = (data: unknown, lane?: 'motion') => {
+      if (lane === 'motion') {
+        const motion = parseRemoteMotionMessage(data);
+        const session = this.current;
+        if (motion && session?.active && session.link === link && session.id === motion.id && link.isAvailable()) {
+          this.handleMotion(session, motion);
+        }
+        return;
+      }
       const message = parseRemoteControlMessage(data);
       if (!message || !('id' in message)) return;
       const cleanup = link.cursorCleanup;
@@ -154,8 +172,15 @@ export class RemoteControlHost {
       else if (session.active) {
         if (message.type === 'input' || message.type === 'pulse') {
           if (!this.acceptInputMessage(session)) return;
-          if (message.type === 'input') this.enqueue(session, message.event);
-          else void this.pulse(session);
+          if (message.type === 'input') {
+            session.reliableInputs++;
+            this.enqueue(session, message.event);
+            const pending = session.pendingMotion;
+            if (pending && pending.after <= session.reliableInputs) {
+              session.pendingMotion = undefined;
+              this.applyMotion(session, pending);
+            }
+          } else void this.pulse(session);
         }
         else if (message.type === 'clipboard-read' || message.type === 'clipboard-write') void this.exchangeClipboard(session, message);
         else if (message.type === 'cursor-ready' && !session.cursor) this.startLocalCursor(session);
@@ -195,6 +220,7 @@ export class RemoteControlHost {
     const nativeId = crypto.randomUUID();
     const session: HostSession = {
       id, nativeId, link, nickname, nativeHost, active: false, pending: [], pressedButtons: new Set(), draining: false, pulsePending: false,
+      reliableInputs: 0, latestMotionSequence: 0,
       clipboardSupported: false, clipboardPending: false, clipboardWindow: Date.now(), clipboardCount: 0,
       rateWindow: Date.now(), messageCount: 0,
       unsubscribe: nativeHost.subscribe(event => {
@@ -316,6 +342,21 @@ export class RemoteControlHost {
     if (++session.messageCount <= 240) return true;
     this.end(session, 'unavailable');
     return false;
+  }
+
+  private handleMotion(session: HostSession, motion: RemoteMotionMessage): void {
+    if (!this.acceptInputMessage(session) || motion.after < session.reliableInputs
+        || motion.sequence <= session.latestMotionSequence) return;
+    session.latestMotionSequence = motion.sequence;
+    // An unordered position can overtake its preceding click or key event.
+    session.pendingMotion = motion.after > session.reliableInputs ? motion : undefined;
+    if (!session.pendingMotion) this.applyMotion(session, motion);
+  }
+
+  private applyMotion(session: HostSession, motion: RemoteMotionMessage): void {
+    if (this.current === session && motion.after === session.reliableInputs && session.pressedButtons.size === 0) {
+      this.enqueue(session, { kind: 'move', x: motion.x, y: motion.y });
+    }
   }
 
   private async pulse(session: HostSession): Promise<void> {

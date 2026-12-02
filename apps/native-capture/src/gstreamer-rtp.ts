@@ -1,6 +1,6 @@
 import { execFile, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { NATIVE_VIDEO_CODECS, P2P_MESSAGE_MAX_BYTES, REMOTE_CONTROL_MESSAGE_LIMIT, screenVideoBitrateBudget,
+import { NATIVE_VIDEO_CODECS, P2P_MESSAGE_MAX_BYTES, REMOTE_CONTROL_MESSAGE_LIMIT, REMOTE_MOTION_MESSAGE_LIMIT, screenVideoBitrateBudget,
   type NativeCaptureFormat, type NativeCaptureGpuFormat, type NativeVideoCodec } from '@meeting/contracts';
 import { WebSocket, type RawData } from 'ws';
 import type { CaptureNvencStreams, NativeNvencSubscription } from './nvenc-http.js';
@@ -362,6 +362,9 @@ function sidecarEvent(raw: Buffer): Json | undefined {
       break;
     case 'control':
       if (boundedText(value.message, REMOTE_CONTROL_MESSAGE_LIMIT)) return { type: 'control', message: value.message };
+      break;
+    case 'control-motion':
+      if (boundedText(value.message, REMOTE_MOTION_MESSAGE_LIMIT)) return { type: 'control-motion', message: value.message };
       break;
     case 'keyframe':
       return { type: 'keyframe' };

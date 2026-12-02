@@ -44,6 +44,9 @@ COMPACT_IPV6_VIDEO_MTU = 1160
 DIRECT_CANDIDATES = frozenset(('host', 'srflx', 'prflx'))
 CONTROL_LABEL = 'babagan-remote-control-v1'
 MAX_REMOTE_CONTROL_MESSAGE_LENGTH = 16_384
+MOTION_LABEL = 'babagan-remote-motion-v1'
+MOTION_SDP_ATTRIBUTE = 'a=x-babagan-remote-motion:1'
+MAX_REMOTE_MOTION_MESSAGE_LENGTH = 256
 CURSOR_SDP_ATTRIBUTE = 'a=x-babagan-remote-cursor:1'
 TWCC_URI = 'http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01'
 _FAKE_IPV4_NET = ipaddress.IPv4Network('198.18.0.0/15')
@@ -1230,6 +1233,8 @@ class Sender:
         self.twcc_delivery_samples = deque(maxlen=3)
         self.twcc_previous_budget = None
         self.channel = None
+        self.motion_channel = None
+        self.motion_negotiated = False
         self.control_state = 'closed'
         self.cursor_offered = False
         self.cursor_negotiated = False
@@ -1601,6 +1606,15 @@ class Sender:
             for signal in ('on-open', 'on-close'):
                 self.channel.connect(signal, lambda *_: self.glib.idle_add(self.update_channel))
             self.channel.connect('on-message-string', self.receive_control)
+            motion_options = gst.Structure.new_empty('application/data-channel')
+            for key, value in (('negotiated', True), ('ordered', False), ('max-retransmits', 0), ('id', 25)):
+                motion_options.set_value(key, value)
+            try:
+                self.motion_channel = self.peer.emit('create-data-channel', MOTION_LABEL, motion_options)
+            except (TypeError, self.glib.Error):
+                pass  # Keep the reliable channel if the runtime cannot open the optional motion channel.
+            if self.motion_channel is not None:
+                self.motion_channel.connect('on-message-string', self.receive_control, True)
         self.glib.timeout_add(500, self.poll_transport)
         if self.hevc_track is not None:
             self.glib.timeout_add(20, self.await_hevc_caps)
@@ -2134,6 +2148,8 @@ class Sender:
         if self.channel is not None and self.gpu_video is not None and self.gpu_video.cursor_separation_supported:
             sdp = re.sub(r'(\r?\n)(?=m=)', lambda match: match[1] + CURSOR_SDP_ATTRIBUTE + match[1], sdp, count=1)
             self.cursor_offered = CURSOR_SDP_ATTRIBUTE in sdp.splitlines()
+        if self.motion_channel is not None:
+            sdp = re.sub(r'(\r?\n)(?=m=)', lambda match: match[1] + MOTION_SDP_ATTRIBUTE + match[1], sdp, count=1)
         self.events.emit('offer', sdp=sdp)
         self.offer_sent = True
         for candidate in self.early_local_ice:
@@ -2154,20 +2170,22 @@ class Sender:
         needs_periodic_keyframe = self.gpu_video is not None and not self.has_keyframe_feedback(video)
         answer = self.webrtc.WebRTCSessionDescription.new(self.webrtc.WebRTCSDPType.ANSWER, message)
         remote_cursor = self.cursor_offered and CURSOR_SDP_ATTRIBUTE in sdp.splitlines()
+        remote_motion = self.motion_channel is not None and MOTION_SDP_ATTRIBUTE in sdp.splitlines()
         self.answer_pending = True
         self.peer.emit('set-remote-description', answer, self.promise(
-            lambda done: self.remote_description_set(done, needs_periodic_keyframe, remote_cursor)))
+            lambda done: self.remote_description_set(done, needs_periodic_keyframe, remote_cursor, remote_motion)))
 
     def description_succeeded(self, promise, property_name):
         reply = promise.get_reply()
         return not (reply and reply.has_field('error')) and self.peer.get_property(property_name) is not None
 
-    def remote_description_set(self, promise, needs_periodic_keyframe, remote_cursor=False):
+    def remote_description_set(self, promise, needs_periodic_keyframe, remote_cursor=False, remote_motion=False):
         if not self.description_succeeded(promise, 'remote-description'):
             return self.fail('GStreamer could not set the RTP answer')
         self.answer_pending = False
         self.answer_received = True
         self.cursor_negotiated = remote_cursor
+        self.motion_negotiated = remote_motion
         if needs_periodic_keyframe:
             # A peer without PLI or FIR still needs an independent recovery point.
             self.glib.timeout_add_seconds(2, self.refresh_feedbackless_video)
@@ -2294,12 +2312,18 @@ class Sender:
             self.events.emit('control-state', state=state)
         return False
 
-    def receive_control(self, _, message):
+    def receive_control(self, _, message, motion=False):
+        limit = MAX_REMOTE_MOTION_MESSAGE_LENGTH if motion else MAX_REMOTE_CONTROL_MESSAGE_LENGTH
+        if len(message) > limit or (motion and not message.isascii()):
+            return
+
         def publish():
-            if self.can_send_control() and len(message) <= MAX_REMOTE_CONTROL_MESSAGE_LENGTH:
-                self.events.emit('control', message=message)
+            if self.can_send_control() and (not motion or self.motion_negotiated):
+                self.events.emit('control-motion' if motion else 'control', message=message)
             return False
-        self.glib.idle_add(publish)
+
+        # Keep the direct-pair check on the main context, without waiting for media events to go idle.
+        self.glib.idle_add(publish, priority=self.glib.PRIORITY_DEFAULT)
 
     def run(self):
         reader = threading.Thread(target=self.read_input, daemon=True)

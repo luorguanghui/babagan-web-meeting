@@ -1,10 +1,10 @@
-import { NATIVE_RTP_PROTOCOL, REMOTE_CONTROL_MESSAGE_LIMIT, ScreenShareRtpPacketizationSchema, ScreenShareRtpRateRecoverySchema,
+import { NATIVE_RTP_PROTOCOL, REMOTE_CONTROL_MESSAGE_LIMIT, REMOTE_MOTION_MESSAGE_LIMIT, ScreenShareRtpPacketizationSchema, ScreenShareRtpRateRecoverySchema,
   type NativeCaptureRawFrameRate, type NativeVideoCodec, type ScreenShareRtpPacketization,
   type ScreenShareRtpRateRecovery } from '@meeting/contracts';
 import { Value } from '@sinclair/typebox/value';
 import { iceCandidateMediaIndex } from './p2p-ice.js';
 import type { RemoteCaptureCursorEvent, RemoteControlTransport } from './remote-control-host.js';
-import { hasRemoteCursor, isRemoteCursorShape } from './remote-control-protocol.js';
+import { hasRemoteCursor, hasRemoteMotion, isRemoteCursorShape } from './remote-control-protocol.js';
 
 const maxAudioBufferedBytes = 4096;
 const maxControlBufferedBytes = REMOTE_CONTROL_MESSAGE_LIMIT;
@@ -120,8 +120,9 @@ export class NativeRtpPeer {
   private started = false;
   private remoteSdp?: string;
   private cursorOffered = false;
+  private motionOffered = false;
   private videoStats?: NativeRtpVideoStats;
-  private readonly controlListeners = new Set<{ message(data: unknown): void; refresh(): void }>();
+  private readonly controlListeners = new Set<{ message(data: unknown, lane?: 'motion'): void; refresh(): void }>();
   private readonly cursorListeners = new Set<(event: RemoteCaptureCursorEvent) => void>();
 
   constructor(private readonly source: NativeRtpSource, private readonly settings: NativeRtpSettings,
@@ -253,6 +254,7 @@ export class NativeRtpPeer {
       case 'offer':
         if (typeof message.sdp === 'string' && message.sdp.length > 0 && message.sdp.length <= 65_536) {
           this.cursorOffered = hasRemoteCursor(message.sdp);
+          this.motionOffered = hasRemoteMotion(message.sdp);
           this.events.offer(message.sdp);
         }
         break;
@@ -290,6 +292,12 @@ export class NativeRtpPeer {
       case 'control':
         if (this.control.available() && typeof message.message === 'string' && message.message.length <= REMOTE_CONTROL_MESSAGE_LIMIT) {
           for (const { message: listener } of this.controlListeners) listener(message.message);
+        }
+        break;
+      case 'control-motion':
+        if (this.control.available() && this.motionOffered && this.remoteSdp && hasRemoteMotion(this.remoteSdp)
+            && typeof message.message === 'string' && message.message.length <= REMOTE_MOTION_MESSAGE_LIMIT) {
+          for (const { message: listener } of this.controlListeners) listener(message.message, 'motion');
         }
         break;
       case 'cursor-mode-applied':

@@ -198,7 +198,7 @@ if (role === 'viewer') {
   viewer = new P2pViewerController({ sendAnswer: send('answer'), sendIce: send('ice'), sendMediaReady: send('mediaReady'),
     sendRetry: send('retry'), sendBye: send('bye') }, iceServersForTest, { iceTransportPolicy: relayPolicy,
     createPeerConnection: peer, getPlaybackElement: () => video, onFallback: () => report('Viewer switched to SFU'), onProjectMediaError: report,
-    ...(remoteViewer ? { attachRemoteControl: (channel, pc, getStream) => remoteViewer.attach(channel, pc, getStream) } : {})
+    ...(remoteViewer ? { attachRemoteControl: (channel, pc, getStream, options) => remoteViewer.attach(channel, pc, getStream, options) } : {})
   });
   viewer.subscribe(() => {
     const stream = viewer.getStream();

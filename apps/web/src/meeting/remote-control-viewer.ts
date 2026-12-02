@@ -1,9 +1,12 @@
 import { isRemoteClipboardText, parseRemoteControlMessage, sendRemoteControlMessage, supersedesRemoteHover, REMOTE_LEASE_TIMEOUT_MS, REMOTE_PULSE_INTERVAL_MS,
   REMOTE_REQUEST_TIMEOUT_MS, type RemoteClipboardRequest, type RemoteClipboardResult, type RemoteCursorModeMessage, type RemoteEndReason,
-  type RemoteInput } from './remote-control-protocol.js';
+  type RemoteInput, type RemoteMotionMessage } from './remote-control-protocol.js';
+
+const MOTION_SETTLE_MS = 80;
 
 interface ViewerLink {
   channel: RTCDataChannel;
+  motionChannel?: RTCDataChannel;
   pc: RTCPeerConnection;
   getStream: () => MediaStream | undefined;
   supportsLocalCursor: boolean;
@@ -28,6 +31,10 @@ export class RemoteControlViewer {
   private lastAck = 0;
   private clipboard?: { requestId: string; reading: boolean; resolve: (result?: RemoteClipboardResult) => void; timer: ReturnType<typeof setTimeout> };
   private pendingMove?: Extract<RemoteInput, { kind: 'move' }>;
+  private lastFastMove?: Extract<RemoteInput, { kind: 'move' }>;
+  private motionSettle?: ReturnType<typeof setTimeout>;
+  private motionSequence = 0;
+  private reliableInputs = 0;
   private readonly pressedButtons = new Set<number>();
   private cursorStream?: MediaStream;
   private cursorEpoch = 0;
@@ -64,7 +71,7 @@ export class RemoteControlViewer {
   }
 
   attach(channel: RTCDataChannel, pc: RTCPeerConnection, getStream: () => MediaStream | undefined,
-    { supportsLocalCursor = false }: { supportsLocalCursor?: boolean } = {}): () => void {
+    { supportsLocalCursor = false, motionChannel }: { supportsLocalCursor?: boolean; motionChannel?: RTCDataChannel } = {}): () => void {
     this.link?.dispose();
     const dispose = () => {
       if (this.link !== link) return;
@@ -76,8 +83,11 @@ export class RemoteControlViewer {
       channel.removeEventListener('bufferedamountlow', flushMove);
       channel.removeEventListener('close', dispose);
       channel.removeEventListener('error', dispose);
+      motionChannel?.removeEventListener('bufferedamountlow', flushMotion);
+      motionChannel?.removeEventListener('close', flushMotion);
       pc.removeEventListener('connectionstatechange', refresh);
       if (channel.readyState !== 'closed') channel.close();
+      if (motionChannel && motionChannel.readyState !== 'closed') motionChannel.close();
       this.update(undefined);
     };
     const refresh = () => {
@@ -89,6 +99,12 @@ export class RemoteControlViewer {
       if (this.link !== link || channel.bufferedAmount !== 0) return;
       if (this.clearedCursorResetEpoch !== undefined) this.acknowledgeCursorReset(this.clearedCursorResetEpoch);
       if (this.pendingMove) this.sendInput(this.pendingMove);
+      else if (this.motionSettle === undefined) this.settleMotion();
+    };
+    const flushMotion = () => {
+      if (this.link !== link) return;
+      const move = this.pendingMove ?? (motionChannel?.readyState === 'closed' ? this.lastFastMove : undefined);
+      if (move) this.sendInput(move);
     };
     const receive = (event: MessageEvent) => {
       if (this.link !== link) return;
@@ -150,13 +166,18 @@ export class RemoteControlViewer {
         this.sendPulse();
       }
     };
-    const link: ViewerLink = { channel, pc, getStream, supportsLocalCursor, advertised: false, dispose };
+    const link: ViewerLink = { channel, motionChannel, pc, getStream, supportsLocalCursor, advertised: false, dispose };
     this.link = link;
     channel.bufferedAmountLowThreshold = 0;
     channel.addEventListener('message', receive);
     channel.addEventListener('bufferedamountlow', flushMove);
     channel.addEventListener('close', dispose);
     channel.addEventListener('error', dispose);
+    if (motionChannel) {
+      motionChannel.bufferedAmountLowThreshold = 0;
+      motionChannel.addEventListener('bufferedamountlow', flushMotion);
+      motionChannel.addEventListener('close', flushMotion);
+    }
     pc.addEventListener('connectionstatechange', refresh);
     this.updateIdle();
     return dispose;
@@ -222,13 +243,33 @@ export class RemoteControlViewer {
     if (!this.available()) { this.finish('unavailable'); return false; }
     const pending = this.pendingMove;
     this.pendingMove = undefined;
+    const motion = link.motionChannel;
+    if (event.kind === 'move' && this.pressedButtons.size === 0 && motion?.readyState === 'open') {
+      if (motion.bufferedAmount > 0) { this.pendingMove = event; return true; }
+      const packet: RemoteMotionMessage = { type: 'motion', id, sequence: ++this.motionSequence, after: this.reliableInputs,
+        x: event.x, y: event.y };
+      try {
+        motion.send(JSON.stringify(packet));
+        this.lastFastMove = event;
+        clearTimeout(this.motionSettle);
+        this.motionSettle = setTimeout(() => {
+          this.motionSettle = undefined;
+          this.settleMotion();
+        }, MOTION_SETTLE_MS);
+        return true;
+      } catch { /* An unavailable optional channel falls back to the reliable input path. */ }
+    }
     // Accept the latest position locally without queuing old coordinates ahead of clicks and keys.
     if (event.kind === 'move' && link.channel.bufferedAmount > 0) { this.pendingMove = event; return true; }
-    if (event.kind !== 'move' && pending && (this.pressedButtons.size > 0 || !supersedesRemoteHover(event))
-      && !sendRemoteControlMessage(link.channel, { type: 'input', id, event: pending })) {
+    const preceding = pending ?? this.lastFastMove;
+    this.lastFastMove = undefined;
+    clearTimeout(this.motionSettle);
+    this.motionSettle = undefined;
+    if (event.kind !== 'move' && preceding && (this.pressedButtons.size > 0 || !supersedesRemoteHover(event))
+      && !this.sendReliableInput(link, id, preceding)) {
       this.finish('unavailable'); return false;
     }
-    if (sendRemoteControlMessage(link.channel, { type: 'input', id, event })) {
+    if (this.sendReliableInput(link, id, event)) {
       if (event.kind === 'button') {
         if (event.down) this.pressedButtons.add(event.button);
         else this.pressedButtons.delete(event.button);
@@ -238,6 +279,19 @@ export class RemoteControlViewer {
     if (event.kind !== 'move') this.finish('unavailable');
     return false;
   };
+
+  private sendReliableInput(link: ViewerLink, id: string, event: RemoteInput): boolean {
+    if (!sendRemoteControlMessage(link.channel, { type: 'input', id, event })) return false;
+    this.reliableInputs++;
+    return true;
+  }
+
+  private settleMotion(): void {
+    const { link, id, lastFastMove } = this;
+    // A lost final position must still reach a resting pointer, once the reliable lane can accept it.
+    if (link && id && lastFastMove && !this.pendingMove && link.channel.bufferedAmount === 0 && this.available()
+        && this.sendReliableInput(link, id, lastFastMove)) this.lastFastMove = undefined;
+  }
 
   stop = (): void => { if (this.id) this.finish(); };
 
@@ -283,6 +337,10 @@ export class RemoteControlViewer {
     this.finishClipboard();
     this.gameCursorOnly = false;
     this.pendingMove = undefined;
+    this.lastFastMove = undefined;
+    clearTimeout(this.motionSettle);
+    this.motionSettle = undefined;
+    this.reliableInputs = this.motionSequence = 0;
     this.pressedButtons.clear();
     this.cursorStream = undefined;
     this.cursorReady = false;

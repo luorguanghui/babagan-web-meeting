@@ -8,12 +8,42 @@ import sender
 
 
 class SenderProtocolTest(unittest.TestCase):
+    def test_control_delivery_does_not_wait_for_the_media_loop_to_go_idle(self):
+        try:
+            glib, *_ = sender.load_gstreamer()
+        except ImportError:
+            self.skipTest('Run with the packaged GStreamer Python runtime')
+        context = glib.MainContext.default()
+        media_turns = 0
+        delivered = []
+
+        def media_ready():
+            nonlocal media_turns
+            media_turns += 1
+            return media_turns < 32
+
+        media = glib.idle_add(media_ready, priority=glib.PRIORITY_DEFAULT)
+        active = sender.Sender((glib, Mock(), Mock(), Mock(), Mock()),
+                               Mock(emit=lambda *_args, **_kwargs: delivered.append(media_turns)))
+        active.can_send_control = Mock(return_value=True)
+        try:
+            active.receive_control(None, '{"type":"pulse"}')
+            for _ in range(96):
+                context.iteration(False)
+                if delivered:
+                    break
+            self.assertEqual(len(delivered), 1)
+            self.assertLessEqual(delivered[0], 1)
+        finally:
+            if context.find_source_by_id(media) is not None:
+                glib.source_remove(media)
+
     def test_control_forwarding_allows_clipboard_payloads_and_keeps_a_size_limit(self):
         active = sender.Sender((Mock(), Mock(), Mock(), Mock(), Mock()), Mock())
         active.pipeline = Mock()
         active.channel = Mock()
         active.can_send_control = Mock(return_value=True)
-        active.glib.idle_add.side_effect = lambda action: action()
+        active.glib.idle_add.side_effect = lambda action, **_kwargs: action()
         message = 'a' * 12288
         active.command({'type': 'control', 'message': message})
         active.receive_control(active.channel, message)
@@ -22,6 +52,21 @@ class SenderProtocolTest(unittest.TestCase):
         active.receive_control(active.channel, oversized)
         active.channel.send_string_full.assert_called_once_with(message)
         active.events.emit.assert_called_once_with('control', message=message)
+
+    def test_motion_uses_a_separate_small_event_after_negotiation(self):
+        active = sender.Sender((Mock(), Mock(), Mock(), Mock(), Mock()), Mock())
+        active.glib.idle_add.side_effect = lambda action, **_kwargs: action()
+        active.can_send_control = Mock(return_value=True)
+        message = '{"type":"motion","after":0,"sequence":1,"x":300,"y":200}'
+        active.receive_control(None, message, True)
+        active.events.emit.assert_not_called()
+        active.motion_negotiated = True
+        active.receive_control(None, message, True)
+        active.receive_control(None, 'a' * 257, True)
+        active.events.emit.assert_called_once_with('control-motion', message=message)
+        active.can_send_control.return_value = False
+        active.receive_control(None, message, True)
+        self.assertEqual(active.events.emit.call_count, 1)
 
     def test_cursor_mode_is_advertised_only_by_the_verified_capture_and_accepted_only_after_negotiation(self):
         active = sender.Sender((Mock(), Mock(), Mock(), Mock(), Mock()), Mock())

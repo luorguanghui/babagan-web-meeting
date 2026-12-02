@@ -140,7 +140,7 @@ async function installWindowsHost(context: BrowserContext) {
   });
 }
 
-type TouchPage = Window & { impairedQualitySince?: number };
+type TouchPage = Window & { impairedQualitySince?: number; sentMotion?: number };
 
 async function installAndroidViewer(context: BrowserContext) {
   await context.addInitScript(() => {
@@ -156,6 +156,17 @@ async function installAndroidViewer(context: BrowserContext) {
     const Peer = window.RTCPeerConnection;
     window.RTCPeerConnection = class extends Peer {
       private lossSamples = 0;
+      override createDataChannel(label: string, options?: RTCDataChannelInit) {
+        const channel = super.createDataChannel(label, options);
+        if (label === 'babagan-remote-motion-v1') {
+          const send = channel.send.bind(channel);
+          Object.defineProperty(channel, 'send', { value: (data: string) => {
+            target.sentMotion = (target.sentMotion ?? 0) + 1;
+            send(data);
+          } });
+        }
+        return channel;
+      }
       override async getStats(selector?: MediaStreamTrack | null) {
         const report = await super.getStats(selector);
         if (target.impairedQualitySince === undefined) return report;
@@ -361,6 +372,7 @@ test('Windows approval gates desktop and touch control over the real P2P screen 
       const beforeMove = (await readNativeInputs(page)).length;
       await start(); await move(35, 10);
       await expect.poll(() => eventsAfter(beforeMove)).toContainEqual(expect.objectContaining({ kind: 'move' }));
+      expect(await touch.evaluate(() => (window as TouchPage).sentMotion ?? 0)).toBeGreaterThan(0);
       await end();
       const movement = await eventsAfter(beforeMove);
       expect(movement.every(event => event.kind === 'move')).toBe(true);

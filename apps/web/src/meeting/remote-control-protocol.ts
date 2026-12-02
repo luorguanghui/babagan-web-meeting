@@ -1,9 +1,18 @@
-import { REMOTE_CONTROL_MESSAGE_LIMIT } from '@meeting/contracts';
+import { REMOTE_CONTROL_MESSAGE_LIMIT, REMOTE_MOTION_MESSAGE_LIMIT } from '@meeting/contracts';
 
 export const REMOTE_CONTROL_CHANNEL = 'babagan-remote-control-v1';
 export const REMOTE_CONTROL_CHANNEL_OPTIONS = { negotiated: true, id: 24, ordered: true } as const;
+export const REMOTE_MOTION_CHANNEL = 'babagan-remote-motion-v1';
+export const REMOTE_MOTION_CHANNEL_OPTIONS = { negotiated: true, id: 25, ordered: false, maxRetransmits: 0 } as const;
+
+export function createRemoteMotionChannel(pc: RTCPeerConnection): RTCDataChannel | undefined {
+  try { return pc.createDataChannel(REMOTE_MOTION_CHANNEL, REMOTE_MOTION_CHANNEL_OPTIONS); }
+  catch { return undefined; }
+}
+
 const REMOTE_CONTROL_SDP_ATTRIBUTE = 'a=x-babagan-remote-control:1';
 const REMOTE_CURSOR_SDP_ATTRIBUTE = 'a=x-babagan-remote-cursor:1';
+const REMOTE_MOTION_SDP_ATTRIBUTE = 'a=x-babagan-remote-motion:1';
 const MAX_CURSOR_EPOCH = 0x7fff_ffff;
 export const REMOTE_TEXT_LIMIT = 256;
 export const REMOTE_CLIPBOARD_TEXT_LIMIT = 2_048;
@@ -30,7 +39,23 @@ export function hasRemoteCursor(sdp: string): boolean {
   return sdp.split(/\r?\n/).includes(REMOTE_CURSOR_SDP_ATTRIBUTE);
 }
 
+export function advertiseRemoteMotion(sdp: string): string {
+  return sdp.replace(/(\r?\n)(?=m=)/, (line) => line + REMOTE_MOTION_SDP_ATTRIBUTE + line);
+}
+
+export function hasRemoteMotion(sdp: string): boolean {
+  return sdp.split(/\r?\n/).includes(REMOTE_MOTION_SDP_ATTRIBUTE);
+}
+
 export interface RemotePosition { x: number; y: number; }
+export interface RemoteMotionMessage extends RemotePosition {
+  type: 'motion';
+  id: string;
+  sequence: number;
+  /** Number of input messages that precede this position on the reliable channel. */
+  after: number;
+}
+
 export type RemoteInput =
   | ({ kind: 'move' } & RemotePosition)
   | ({ kind: 'button'; button: 0 | 1 | 2; down: boolean } & RemotePosition)
@@ -79,6 +104,18 @@ function integer(value: unknown, min: number, max: number): value is number {
 
 function isId(value: unknown): value is string {
   return typeof value === 'string' && /^[\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12}$/.test(value);
+}
+
+export function parseRemoteMotionMessage(data: unknown): RemoteMotionMessage | undefined {
+  if (typeof data !== 'string' || data.length > REMOTE_MOTION_MESSAGE_LIMIT) return;
+  let value: unknown;
+  try { value = JSON.parse(data); } catch { return; }
+  if (!record(value) || Object.keys(value).length !== 6) return;
+  const { type, id, sequence, after, x, y } = value;
+  if (type !== 'motion' || !isId(id) || !integer(sequence, 1, Number.MAX_SAFE_INTEGER)
+      || !integer(after, 0, Number.MAX_SAFE_INTEGER) || !integer(x, 0, REMOTE_MAX_COORDINATE)
+      || !integer(y, 0, REMOTE_MAX_COORDINATE)) return;
+  return { type, id, sequence, after, x, y };
 }
 
 export function isRemoteClipboardText(value: unknown): value is string {
