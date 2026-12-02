@@ -15,7 +15,7 @@ class SenderProtocolTest(unittest.TestCase):
         active.pipeline = Mock()
         active.can_send_control = Mock(return_value=True)
         active.gpu_video = Mock(cursor_separation_supported=False, cursor_separation_available=False)
-        active.cursor_shape_probe = Mock(return_value='arrow')
+        active.cursor_shape_probe = Mock(return_value=None)
         sdp = 'v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\n'
         active.local_description_set(Mock(), sdp)
         active.events.emit.assert_called_once_with('offer', sdp=sdp)
@@ -48,6 +48,12 @@ class SenderProtocolTest(unittest.TestCase):
 
         active.events.emit.reset_mock()
         active.cursor_shape_probe.return_value = None
+        self.assertTrue(active.publish_cursor_shape())
+        active.cursor_shape_probe.return_value = 'hidden'
+        self.assertTrue(active.publish_cursor_shape())
+        self.assertEqual(active.cursor_shape, (5, 'text'))
+        active.events.emit.assert_not_called()
+        active.gpu_video.cursor_separation_available = False
         self.assertFalse(active.publish_cursor_shape())
         active.events.emit.assert_called_once_with('cursor-unavailable', epoch=5)
         active.gpu_video.request_cursor_mode.assert_called_once_with(False, 1)
@@ -95,7 +101,7 @@ class SenderProtocolTest(unittest.TestCase):
         self.assertFalse(active.failed)
         active.events.emit.assert_called_once_with('cursor-mode-applied', epoch=2, showCursor=True, rtpTimestamp=3200)
 
-    def test_cursor_becomes_available_once_after_video_mode_and_stable_proof(self):
+    def test_cursor_becomes_available_once_after_video_mode_and_dxgi_resumes(self):
         active = sender.Sender((Mock(), Mock(), Mock(), Mock(), Mock()), Mock())
         active.pipeline = Mock()
         active.gpu_video = Mock(cursor_separation_available=False)
@@ -115,9 +121,9 @@ class SenderProtocolTest(unittest.TestCase):
         active.gpu_video.cursor_separation_available = True
         with patch.object(sender.time, 'monotonic', side_effect=(1.0, 1.1, 1.31, 1.53)):
             self.assertTrue(recheck())
-            active.cursor_shape_probe.return_value = None
+            active.gpu_video.cursor_separation_available = False
             self.assertTrue(recheck())
-            active.cursor_shape_probe.return_value = 'arrow'
+            active.gpu_video.cursor_separation_available = True
             self.assertTrue(recheck())
             self.assertFalse(recheck())
         self.assertFalse(recheck())
@@ -153,7 +159,7 @@ class SenderProtocolTest(unittest.TestCase):
         active.gpu_video.request_cursor_mode.assert_called_once_with(True, 2)
         active.glib.timeout_add.assert_not_called()
 
-    def test_unrecognized_initial_cursor_keeps_embedded_video(self):
+    def test_unrecognized_initial_cursor_uses_local_arrow(self):
         active = sender.Sender((Mock(), Mock(), Mock(), Mock(), Mock()), Mock())
         active.pipeline = Mock()
         active.gpu_video = Mock()
@@ -161,8 +167,10 @@ class SenderProtocolTest(unittest.TestCase):
         active.can_send_control = Mock(return_value=True)
         active.cursor_shape_probe = Mock(return_value=None)
         active.command({'type': 'cursor-mode', 'epoch': 8, 'showCursor': False})
-        active.gpu_video.request_cursor_mode.assert_not_called()
-        active.events.emit.assert_called_once_with('cursor-unavailable', epoch=8)
+        active.gpu_video.request_cursor_mode.assert_called_once_with(False, 1)
+        active.gpu_video.take_cursor_mode_applied.return_value = {'epoch': 1, 'showCursor': False, 'rtpTimestamp': 9000}
+        self.assertFalse(active.publish_cursor_mode())
+        active.events.emit.assert_called_once_with('cursor-mode-applied', epoch=8, showCursor=False, rtpTimestamp=9000, shape='arrow')
 
     def test_accepts_binary_and_json_records(self):
         body = b'K' + struct.pack('>Q', 1790000000000000) + b'\x01\x02'

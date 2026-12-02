@@ -1361,8 +1361,7 @@ class Sender:
             if type(epoch) is not int or not 0 < epoch <= 0xffffffff or type(show_cursor) is not bool:
                 raise ValueError('Invalid cursor mode')
             if self.cursor_negotiated and self.gpu_video is not None and self.can_send_control():
-                if not show_cursor and (not self.gpu_video.cursor_separation_available
-                                        or self.cursor_shape_probe is None or self.cursor_shape_probe() is None):
+                if not show_cursor and not self.gpu_video.cursor_separation_available:
                     self.cursor_unavailable(epoch)
                     return
                 self.cursor_epoch += 1
@@ -1402,17 +1401,14 @@ class Sender:
                                 self.cursor_recheck_pending = True
                                 self.glib.timeout_add(33, self.publish_cursor_available)
                     else:
-                        shape = self.cursor_shape_probe()
-                        if shape is None:
-                            self.cursor_unavailable(epoch)
-                        else:
-                            self.cursor_shape = (epoch, shape)
-                            self.events.emit('cursor-mode-applied', epoch=epoch, showCursor=False,
-                                             rtpTimestamp=applied['rtpTimestamp'], shape=shape)
-                            self.cursor_local_published = True
-                            if not self.cursor_shape_timer_pending:
-                                self.cursor_shape_timer_pending = True
-                                self.glib.timeout_add(33, self.publish_cursor_shape)
+                        shape = self.sample_cursor_shape() or 'arrow'
+                        self.cursor_shape = (epoch, shape)
+                        self.events.emit('cursor-mode-applied', epoch=epoch, showCursor=False,
+                                         rtpTimestamp=applied['rtpTimestamp'], shape=shape)
+                        self.cursor_local_published = True
+                        if not self.cursor_shape_timer_pending:
+                            self.cursor_shape_timer_pending = True
+                            self.glib.timeout_add(33, self.publish_cursor_shape)
                 else:
                     return True
             else:
@@ -1442,7 +1438,7 @@ class Sender:
     def publish_cursor_available(self):
         epoch = self.cursor_recheck_epoch
         if epoch is not None and self.can_send_control():
-            if not self.gpu_video.cursor_separation_available or self.cursor_shape_probe() is None:
+            if not self.gpu_video.cursor_separation_available:
                 self.cursor_recheck_since = None
                 return True
             now = time.monotonic()
@@ -1469,6 +1465,12 @@ class Sender:
             self.cursor_epoch += 1
             self.gpu_video.request_cursor_mode(True, self.cursor_epoch)
 
+    def sample_cursor_shape(self):
+        shape = self.cursor_shape_probe() if self.cursor_shape_probe is not None else None
+        # Windows can hide its pointer while typing or suppress it during touch input.
+        # Retain a visible local pointer when a shape is hidden or cannot be mapped.
+        return None if shape == 'hidden' else shape
+
     def publish_cursor_shape(self):
         if self.cursor_shape is not None:
             if not self.can_send_control():
@@ -1476,13 +1478,13 @@ class Sender:
                 self.cursor_shape_timer_pending = False
                 return False
             epoch, previous = self.cursor_shape
-            shape = self.cursor_shape_probe() if self.gpu_video.cursor_separation_available else None
-            if shape is not None:
-                if shape != previous:
+            if self.gpu_video.cursor_separation_available:
+                shape = self.sample_cursor_shape()
+                if shape is not None and shape != previous:
                     self.cursor_shape = (epoch, shape)
                     self.events.emit('cursor-shape', epoch=epoch, shape=shape)
                 return True
-            # Wait for the viewer to clear its local cursor before re-embedding an unknown shape.
+            # The secure desktop branch needs the existing layout-confirmed reset.
             self.cursor_shape = None
             self.cursor_unavailable(epoch)
         self.cursor_shape_timer_pending = False
@@ -2122,8 +2124,7 @@ class Sender:
     def local_description_set(self, promise, sdp):
         if not self.description_succeeded(promise, 'local-description'):
             return self.fail('GStreamer could not set its RTP offer')
-        if (self.channel is not None and self.gpu_video is not None and self.gpu_video.cursor_separation_supported
-                and self.cursor_shape_probe is not None):
+        if self.channel is not None and self.gpu_video is not None and self.gpu_video.cursor_separation_supported:
             sdp = re.sub(r'(\r?\n)(?=m=)', lambda match: match[1] + CURSOR_SDP_ATTRIBUTE + match[1], sdp, count=1)
             self.cursor_offered = CURSOR_SDP_ATTRIBUTE in sdp.splitlines()
         self.events.emit('offer', sdp=sdp)

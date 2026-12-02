@@ -49,24 +49,13 @@ node apps/native-capture/diagnostics/cold-nvenc.mjs --gstreamer-rtp --routes=dir
 
 `--remote-control` 使用正常浏览器授权流程及隔离的 Windows 宿主测试替身，交付测试输入，避免移动实机鼠标。对支持 H.265 RTP 的浏览器可用 `--codecs=h265`。如果浏览器的 SDP 拒绝 H.265，可加 `--expect-rtp-codec=av1` 验证仍走 GStreamer AV1。
 
-## 构建 DXGI 光标插件
-
-Windows 安装包使用 GStreamer 1.28.9 的 D3D11 插件。项目补丁在 DXGI 光标可分离状态或采集光标设置变化时发出通知。发送端用最新通知决定是否可以显示虚拟光标。普通箭头、文本等形状变化沿用已有的控制通道。插件构建需要 GStreamer 1.28.9 MSVC x64 SDK，以及 Visual Studio C++ 工具链的 `vcvars64.bat`。 [上游源码](https://github.com/GStreamer/gstreamer/tree/1.28.9) · [项目补丁](../../apps/native-capture/gstreamer/gstd3d11-cursor-plane.patch)
-
-以下命令中的 `$gstSdk` 和 `$vcVars` 指向本机的 SDK 目录和编译器环境脚本。构建脚本会核对 GStreamer 源码提交与 SDK 版本。正式发布前，从稳定清单读取当前序号并选择下一序号。
+构建前编译依赖的 contracts 包。向桌面构建脚本同时传入发布序号和便携 GStreamer 目录，生成包含 GStreamer 与混合 GPU 桥接的 ZIP 和安装器。下面用 Windows 0.1.33 的参数做本机构建验证。正式发布前核对稳定清单，使用更高且尚未发布的序号。签名步骤沿用构建时的同一序号。 [签名发布流程](client-releases.md#构建和签名-windows-下一版本)
 
 ```powershell
 pnpm --filter '@meeting/contracts' build
-git clone --depth 1 --branch 1.28.9 https://github.com/GStreamer/gstreamer.git output/gstreamer-source
-$cursorPlugin = Join-Path (Get-Location) 'output/gstreamer-cursor/gstd3d11.dll'
-./apps/native-capture/gstreamer/build-cursor-plane-plugin.ps1 `
-  -GstSourceRoot output/gstreamer-source -GstSdk $gstSdk -VcVars $vcVars -OutputFile $cursorPlugin
-$releaseSequence = 37
-./scripts/build-desktop-client.ps1 -Sequence $releaseSequence -GStreamerRuntime output/gstreamer-portable `
-  -GStreamerCursorPlugin $cursorPlugin
+$releaseSequence = 34
+pwsh -NoProfile -File scripts/build-desktop-client.ps1 -Sequence $releaseSequence -GStreamerRuntime output/gstreamer-portable
 ```
-
-安装包构建会加载插件并检查 DXGI 光标状态通知接口。签名沿用构建时的同一序号。 [签名发布流程](client-releases.md#构建和签名-windows-下一版本)
 
 ## 当前版本与实测证据
 

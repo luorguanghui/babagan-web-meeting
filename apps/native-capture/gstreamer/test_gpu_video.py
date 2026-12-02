@@ -1,6 +1,5 @@
 import importlib.util
 import os
-import sys
 from pathlib import Path
 from threading import Event, Thread
 from types import SimpleNamespace
@@ -22,8 +21,6 @@ class GpuVideoSettingsTest(unittest.TestCase):
         source.get_property.return_value.value_nick = 'dxgi'
         gpu = gpu_video.GpuVideo(gst, None, None, None, device, source, Mock(), Mock(), (), 1_000_000, dxgi,
                                  cursor_separation_verified=verified, secure_bridge=secure_bridge)
-        if verified and dxgi:
-            gpu._cursor_plane_changed(source, True, False)
         gpu._running_pts = lambda _pad, frame: frame.pts
         return gpu
 
@@ -40,43 +37,20 @@ class GpuVideoSettingsTest(unittest.TestCase):
             self.assertIsNone(gpu.take_cursor_mode_applied())
             gpu.source.set_property.assert_not_called()
 
-    def test_stock_plugin_version_does_not_prove_cursor_plane_exclusion(self):
-        source, gobject = Mock(), Mock()
-        source.__gtype__ = object()
-        source.get_factory.return_value.get_plugin.return_value.get_version.return_value = '1.28.9'
-        modules = {'gi.repository': SimpleNamespace(GObject=gobject)}
-        with patch.object(gpu_video.os, 'name', 'nt'), patch.dict(sys.modules, modules):
-            gobject.signal_lookup.return_value = 0
-            self.assertFalse(gpu_video._supports_cursor_control(source))
-            gobject.signal_lookup.return_value = 1
-            gobject.signal_query.return_value = SimpleNamespace(return_type=gobject.TYPE_NONE,
-                                                              param_types=(gobject.TYPE_BOOLEAN, gobject.TYPE_BOOLEAN))
+    def test_supported_stock_dxgi_can_disable_its_cursor(self):
+        source = Mock()
+        plugin = source.get_factory.return_value.get_plugin.return_value
+        with patch.object(gpu_video.os, 'name', 'nt'):
+            plugin.get_version.return_value = '1.28.9'
             self.assertTrue(gpu_video._supports_cursor_control(source))
-
-    def test_unverified_frame_is_held_until_viewer_reset(self):
-        gpu = self.cursor_source()
-        self.assertTrue(gpu.request_cursor_mode(False, 1))
-        self.assertEqual(self.capture_frame(gpu, 100), 'ok')
-        gpu._cursor_plane_changed(gpu.source, False, False)
-        self.assertEqual(self.capture_frame(gpu, 120), 'drop')
-        self.assertFalse(gpu.cursor_separation_available)
-        gpu._cursor_plane_changed(gpu.source, True, False)
-        self.assertEqual(self.capture_frame(gpu, 140), 'drop')
-        self.assertEqual(gpu._cursor_frames, {})
-        self.assertTrue(gpu.request_cursor_mode(True, 2))
-        gpu._cursor_plane_changed(gpu.source, False, False)
-        self.assertEqual(self.capture_frame(gpu, 160), 'ok')
-        self.assertEqual(self.capture_frame(gpu, 180), 'ok')
-        self.assertEqual(gpu._cursor_frames, {180: (2, True)})
+            source.find_property.return_value = None
+            self.assertFalse(gpu_video._supports_cursor_control(source))
 
     def test_cursor_switch_uses_an_ordinary_dxgi_branch_of_a_secure_capable_capture(self):
         bridge = {key: Mock() for key in ('secure_bgra', 'dxgi_pad', 'secure_pad', 'selector')}
         gpu = self.cursor_source(secure_bridge=bridge)
         self.assertTrue(gpu.cursor_separation_supported)
-        self.assertFalse(gpu.cursor_separation_available)
-        self.assertFalse(gpu.request_cursor_mode(False, 1))
-        # The privileged bridge positively reported Default.
-        gpu._secure_desktop = False
+        # DXGI already produces ordinary desktop frames before the pipe reports its first state.
         self.assertTrue(gpu.cursor_separation_available)
         self.assertTrue(gpu.request_cursor_mode(False, 1))
 
@@ -131,7 +105,6 @@ class GpuVideoSettingsTest(unittest.TestCase):
         gpu.source.set_property.assert_called_once_with('show-cursor', False)
         rtp(100, 1600)
         self.assertIsNone(gpu.take_cursor_mode_applied())
-        gpu._cursor_plane_changed(gpu.source, True, True)
         self.capture_frame(gpu, 120)
         rtp(120, 3200)
         self.assertEqual(gpu.take_cursor_mode_applied(), {'epoch': 1, 'showCursor': False, 'rtpTimestamp': 3200})
@@ -139,13 +112,11 @@ class GpuVideoSettingsTest(unittest.TestCase):
 
         self.assertTrue(gpu.request_cursor_mode(True, 2))
         self.capture_frame(gpu, 140)
-        gpu._cursor_plane_changed(gpu.source, True, False)
         self.capture_frame(gpu, 160)
         self.assertTrue(gpu.request_cursor_mode(False, 3))
         rtp(160, 4800)
         self.assertIsNone(gpu.take_cursor_mode_applied())
         self.capture_frame(gpu, 180)
-        gpu._cursor_plane_changed(gpu.source, True, True)
         self.capture_frame(gpu, 200)
         rtp(200, 6400)
         self.assertEqual(gpu.take_cursor_mode_applied(), {'epoch': 3, 'showCursor': False, 'rtpTimestamp': 6400})
