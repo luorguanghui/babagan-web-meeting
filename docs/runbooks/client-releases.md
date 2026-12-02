@@ -192,6 +192,8 @@ sudo python3 "$release_source/scripts/publish-client-release.py" /opt/babagan-we
 
 发布后通过官网取回 `windows-current/stable.json` 和 `release-manifest.json` 验签，核对版本与发布序号。对 ZIP 和 EXE 发出 HTTP HEAD 请求，检查下载地址返回成功且 `Content-Length` 与签名发布清单一致。打开主页确认 Windows 按钮指向新安装器。例行验收不再下载完整制品复算 SHA-256。客户端检查更新后，可在空闲时观察下载和版本切换。持久下载卷支持软件包发布后直接对外提供，主页代码变更按网页部署流程另行上线。
 
+每次更新验收通过后清理本机暂存与生成文件。按平台和渠道保留当前及上一份已验签的发布归档。[本机清理步骤](local-cleanup.md)
+
 ## 中断恢复及错误版本处理
 
 Windows 发布状态保存在 `/opt/babagan-web-meeting/var/.downloads-windows-client-publisher/`。历史联合发布仍使用 `.downloads-client-publisher/`。`pending.json` 包含元数据备份，`history/` 保留提交与回滚记录。进程捕获错误时恢复原元数据，下次正式发布也会先恢复被中断的事务。单独恢复 Windows 发布时运行以下命令。
