@@ -63,6 +63,13 @@ export function readRtpVideoEncoder(sdp: string): RtpVideoEncoder | undefined {
   return encoder === 'nvenc' || encoder === 'browser' ? encoder : undefined;
 }
 
+/** Give native screen audio its own WebRTC sync group so its buffer cannot hold back interactive video. */
+export function withIndependentNativeScreenAudio(sdp: string): string {
+  return sdp.split(/(?=^m=)/m).map(section => section.startsWith('m=audio ')
+    ? section.replace(/^(a=msid:|a=ssrc:\d+ msid:)babagan-screen(?=[ \t]|\r?$)/gm, '$1babagan-screen-audio')
+    : section).join('');
+}
+
 export function hasActiveMedia(sdp: string, kind: 'video' | 'audio', offer = false): boolean {
   const section = sdp.split(/\r?\nm=/).find(part => part.startsWith(`${kind} `));
   if (!section) return false;

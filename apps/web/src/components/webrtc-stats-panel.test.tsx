@@ -6,7 +6,7 @@ import { WebRtcStatsPanel } from './webrtc-stats-panel.js';
 
 afterEach(cleanup);
 
-it('separates the receive bitrate and average jitter buffer delay from the sender estimate', () => {
+it('shows the recent jitter buffer delay alongside the receive bitrate', () => {
   render(<LanguageProvider initialLocale="zh-CN"><WebRtcStatsPanel embedded mode="p2p" requestedCodec="auto"
     snapshot={{ sampledAt: 1, counters: {},
       sender: { bitrateMbps: 8.2, encoderTargetBitrateMbps: 8.4, availableOutgoingBitrateMbps: 9.3 },
@@ -16,7 +16,8 @@ it('separates the receive bitrate and average jitter buffer delay from the sende
   /></LanguageProvider>);
 
   expect(rowValue('实际接收视频码率')).toHaveTextContent(/^8\.9 Mbps$/);
-  expect(rowValue('平均抖动缓冲时长')).toHaveTextContent(/^10\.75 ms$/);
+  expect(rowValue('抖动缓冲时长（最近采样）')).toHaveTextContent(/^4\.1 ms$/);
+  expect(screen.queryByText('10.75 ms')).not.toBeInTheDocument();
   expect(screen.queryByText('可用上行带宽')).not.toBeInTheDocument();
   expect(screen.queryByText('0.3 Mbps')).not.toBeInTheDocument();
   expect(rowValue('实际发送码率')).toHaveTextContent(/^8\.2 Mbps$/);

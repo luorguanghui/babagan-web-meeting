@@ -10,7 +10,7 @@ import { ProjectPeerReceiver } from './software-media/peer-receiver.js';
 import type { ProjectStats } from './software-media/encoder.js';
 
 import { inspectP2pMediaHealth, type P2pMediaHealth } from './p2p-media-health.js';
-import { hasActiveMedia, readRtpVideoEncoder, supportsNativeRtpRetry } from './native-screen-sdp.js';
+import { hasActiveMedia, readRtpVideoEncoder, supportsNativeRtpRetry, withIndependentNativeScreenAudio } from './native-screen-sdp.js';
 import {
   belongsToIceGather, deserializeIceCandidate, hasIceRestartSdp, hasIpv6FirstSdp, iceRestartGeneration,
   allowsIpv4DirectTrickle, directIceServers, ipv4DirectSdp, isIpv4DirectCandidate, readRecoveryRoute,
@@ -84,6 +84,7 @@ interface ViewerPcSession {
   project?: ProjectPeerReceiver;
   pc: RTCPeerConnection;
   rtpVideoEncoder?: ScreenQualitySource['rtpVideoEncoder'];
+  independentScreenAudio?: boolean;
   nativeVideoRejected?: boolean;
   supportsNativeRtpRetry?: boolean;
   iceTransportPolicy: RTCIceTransportPolicy;
@@ -272,7 +273,10 @@ export class P2pViewerController {
             : this.attachRemoteControl(channel, session.pc, () => session.stream);
         } catch { channel?.close(); motionChannel?.close(); motionChannel = undefined; }
       }
-      await session.pc.setRemoteDescription({ type: 'offer', sdp });
+      const playbackSdp = session.rtpVideoEncoder === 'nvenc' && session.detachRemoteControl && session.iceTransportPolicy === 'all'
+        ? withIndependentNativeScreenAudio(sdp) : sdp;
+      session.independentScreenAudio = playbackSdp !== sdp;
+      await session.pc.setRemoteDescription({ type: 'offer', sdp: playbackSdp });
       if (!this.ownsSession(session)) return;
       const answer = await session.pc.createAnswer();
       if (!this.ownsSession(session)) return;
@@ -313,7 +317,10 @@ export class P2pViewerController {
     session.iceRestartApplying = true;
     this.prepareLocalIpv6First(session, sdp);
     try {
-      await pc.setRemoteDescription({ type: 'offer', sdp });
+      await pc.setRemoteDescription({
+        type: 'offer',
+        sdp: session.independentScreenAudio ? withIndependentNativeScreenAudio(sdp) : sdp
+      });
       if (!this.ownsSession(session)) return;
       const answer = await pc.createAnswer();
       if (!this.ownsSession(session)) return;
@@ -598,7 +605,11 @@ export class P2pViewerController {
   private handleTrack(session: ViewerPcSession, event: RTCTrackEvent): void {
     if (!this.ownsSession(session)) return;
     const { track } = event;
-    if (event.streams.length > 0) {
+    if (session.independentScreenAudio) {
+      // Keep one playback stream while the RTCRtpReceivers keep their separate sync groups.
+      session.stream ??= new MediaStream();
+      session.stream.addTrack(track);
+    } else if (event.streams.length > 0) {
       session.stream = event.streams[0];
     } else {
       // The sharer adds tracks without explicit streams; assemble our own stream.

@@ -152,7 +152,7 @@ function StatsSection({ title, stats, actualVideo, sender = false }: {
     [t('stats.powerEfficientDecoder'), stats.powerEfficientDecoder === undefined ? undefined
       : t(stats.powerEfficientDecoder ? 'stats.yes' : 'stats.no')],
     [t('stats.jitter'), unit(stats.jitterMs, 'ms')],
-    [t('stats.jitterBuffer'), unit(stats.averageJitterBufferDelayMs, 'ms')],
+    [t('stats.jitterBuffer'), unit(stats.averageIntervalJitterBufferDelayMs, 'ms')],
     [t('stats.rtcEstimate'), sender ? unit(stats.availableOutgoingBitrateMbps, 'Mbps') : undefined],
     [t('stats.selectedCandidate'), stats.selectedCandidateType],
     [t('stats.selectedCandidateAddressFamily'), stats.selectedCandidateAddressFamily],

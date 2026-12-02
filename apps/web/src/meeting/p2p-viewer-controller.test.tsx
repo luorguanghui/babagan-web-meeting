@@ -211,6 +211,7 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.useRealTimers();
+  vi.unstubAllGlobals();
 });
 
 describe('p2p viewer controller', () => {
@@ -379,6 +380,50 @@ describe('p2p viewer controller', () => {
     expect((await controller.getQualitySource())?.rtpVideoEncoder).toBe('browser');
     await controller.acceptOffer('sharer-1', sdp, 'old-generation');
     expect((await controller.getQualitySource())?.rtpVideoEncoder).toBeUndefined();
+    controller.close();
+  });
+
+  const sharedScreenOffer = 'v=0\r\na=x-babagan-rtp-video-encoder:nvenc\r\n'
+    + 'm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=ssrc:100 msid:babagan-screen screen-video\r\n'
+    + 'm=audio 0 UDP/TLS/RTP/SAVPF 111\r\na=bundle-only\r\na=msid:babagan-screen screen-audio\r\n'
+    + 'a=ssrc:200 msid:babagan-screen screen-audio\r\nm=application 0 UDP/DTLS/SCTP webrtc-datachannel\r\n';
+
+  it.each(['video', 'audio'] as const)('plays native remote video independently with the %s track arriving first', async (first) => {
+    vi.stubGlobal('MediaStream', class {
+      tracks: FakeTrack[] = [];
+      addTrack(track: FakeTrack) { this.tracks.push(track); }
+      getTracks() { return this.tracks; }
+    });
+    const detach = vi.fn();
+    const { controller, signaling } = makeHarness({ attachRemoteControl: () => detach });
+    const offer = advertiseRemoteControl(sharedScreenOffer);
+    await controller.acceptOffer('sharer-1', offer, 'native-remote');
+    const pc = FakeRTCPeerConnection.instances[0];
+    expect(pc.remoteDescriptions[0].sdp).toBe(offer.replaceAll('babagan-screen screen-audio', 'babagan-screen-audio screen-audio'));
+    expect(pc.createDataChannel).toHaveBeenCalledWith(REMOTE_CONTROL_CHANNEL, REMOTE_CONTROL_CHANNEL_OPTIONS);
+
+    const second = first === 'video' ? 'audio' : 'video';
+    const track1 = pc.fireTrack(first, makeStream());
+    const displayed = controller.getStream();
+    const track2 = pc.fireTrack(second, makeStream());
+    (first === 'video' ? track1 : track2).unmute();
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(controller.getStream()).toBe(displayed);
+    expect(displayed?.getTracks()).toEqual([track1, track2]);
+    expect(controller.getState()).toBe('p2p');
+    expect(signaling.sendRetry).not.toHaveBeenCalled();
+    expect(detach).not.toHaveBeenCalled();
+    controller.close();
+  });
+
+  it.each([
+    ['native viewing', sharedScreenOffer, 'all'],
+    ['browser RTP', advertiseRemoteControl(sharedScreenOffer.replace('encoder:nvenc', 'encoder:browser')), 'all'],
+    ['relay-only viewing', advertiseRemoteControl(sharedScreenOffer), 'relay']
+  ] as const)('preserves the offered audio timing for %s', async (_mode, offer, iceTransportPolicy) => {
+    const { controller } = makeHarness({ attachRemoteControl: () => vi.fn(), iceTransportPolicy });
+    await controller.acceptOffer('sharer-1', offer, 'view');
+    expect(FakeRTCPeerConnection.instances[0].remoteDescriptions[0].sdp).toBe(offer);
     controller.close();
   });
 
