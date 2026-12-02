@@ -8,6 +8,21 @@ import sender
 
 
 class SenderProtocolTest(unittest.TestCase):
+    def test_control_forwarding_allows_clipboard_payloads_and_keeps_a_size_limit(self):
+        active = sender.Sender((Mock(), Mock(), Mock(), Mock(), Mock()), Mock())
+        active.pipeline = Mock()
+        active.channel = Mock()
+        active.can_send_control = Mock(return_value=True)
+        active.glib.idle_add.side_effect = lambda action: action()
+        message = 'a' * 12288
+        active.command({'type': 'control', 'message': message})
+        active.receive_control(active.channel, message)
+        oversized = 'a' * 16385
+        active.command({'type': 'control', 'message': oversized})
+        active.receive_control(active.channel, oversized)
+        active.channel.send_string_full.assert_called_once_with(message)
+        active.events.emit.assert_called_once_with('control', message=message)
+
     def test_cursor_mode_is_advertised_only_by_the_verified_capture_and_accepted_only_after_negotiation(self):
         active = sender.Sender((Mock(), Mock(), Mock(), Mock(), Mock()), Mock())
         active.description_succeeded = Mock(return_value=True)

@@ -120,34 +120,37 @@ namespace Babagan {
     protected override void WndProc(ref Message message) {
       if (remoteCaption != null) {
         bool pressing = remoteCaption.IsPressed;
-        bool captionButton = message.Msg == RemoteCaptionButtons.Down || message.Msg == RemoteCaptionButtons.Up;
+        bool down = RemoteCaptionButtons.IsDown(message.Msg);
+        bool captionButton = down || message.Msg == RemoteCaptionButtons.Up;
         bool capturedRelease = pressing && message.Msg == RemoteCaptionButtons.ClientUp;
-        bool remoteInput = (captionButton || capturedRelease) && remoteControl != null
-          && LocalNoticeButton.IsInjected() && remoteControl.HasActiveGrant();
+        // Windows can route nonclient mouse messages with a different input source than the original press.
+        // During a grant keep both local and remote caption clicks out of DefWindowProc's modal input loop.
+        bool hasGrant = (captionButton || capturedRelease) && remoteControl != null && remoteControl.HasActiveGrant();
         Point? ownedPosition = null;
-        if (remoteInput) {
+        if (hasGrant) {
           var packed = message.LParam.ToInt64();
           var point = new Point(unchecked((short)packed), unchecked((short)(packed >> 16)));
           if (capturedRelease) point = PointToScreen(point);
           if (WindowFromPoint(point) == Handle) ownedPosition = point;
         }
-        int hit = message.Msg == RemoteCaptionButtons.Down || (message.Msg == RemoteCaptionButtons.Up && ownedPosition.HasValue)
+        int hit = down || (message.Msg == RemoteCaptionButtons.Up && ownedPosition.HasValue)
           ? message.WParam.ToInt32() : capturedRelease && ownedPosition.HasValue ? HitTestRemoteCaptionRelease(ownedPosition.Value) : 0;
         int action;
         // DefWindowProc tracks a caption press in a modal loop until the button is released.
         // Remote releases are serialized behind the WebView's acknowledgement of button down.
-        bool handled = remoteCaption.Handle(message.Msg, hit, remoteInput, out action, ownedPosition);
-        if (handled && message.Msg == RemoteCaptionButtons.Down) {
+        bool handled = remoteCaption.Handle(message.Msg, hit, hasGrant, out action, ownedPosition);
+        if (handled && down) {
           // Receive the eventual up even when the pointer leaves the window.
           Capture = true;
           if (!Capture) remoteCaption.Reset();
         } else if (pressing && !remoteCaption.IsPressed && Capture) Capture = false;
         if (handled) {
           message.Result = IntPtr.Zero;
-          if (action == RemoteCaptionButtons.Minimize) WindowState = FormWindowState.Minimized;
-          else if (action == RemoteCaptionButtons.Maximize) {
-            WindowState = WindowState == FormWindowState.Maximized ? FormWindowState.Normal : FormWindowState.Maximized;
-          }
+          if (action != 0) Ui(() => {
+            if (!remoteControl.HasActiveGrant()) return;
+            if (action == RemoteCaptionButtons.Minimize) WindowState = FormWindowState.Minimized;
+            else WindowState = WindowState == FormWindowState.Maximized ? FormWindowState.Normal : FormWindowState.Maximized;
+          });
           return;
         }
       }
@@ -277,16 +280,19 @@ namespace Babagan {
       object id = null;
       try {
         if (!Package.TrustedUrl(e.Source) || !Package.TrustedUrl(web.CoreWebView2.Source)) return;
-        if (e.WebMessageAsJson.Length > 8192) throw new InvalidDataException();
-        var request = Package.Json().Deserialize<Dictionary<string, object>>(e.WebMessageAsJson);
+        var json = e.WebMessageAsJson;
+        if (json.Length > 16384) throw new InvalidDataException();
+        var request = Package.Json().Deserialize<Dictionary<string, object>>(json);
         object type;
         if (request != null && request.TryGetValue("type", out type) && type as string == "displayPicker") {
+          if (json.Length > 8192) throw new InvalidDataException();
           displayPicker.Receive(request, !closing && joined && captureDocumentReady);
           return;
         }
         if (request == null || !request.ContainsKey("v") || Convert.ToInt32(request["v"]) != 1 || !request.ContainsKey("id")) throw new InvalidDataException();
         id = request["id"]; if (!(id is string) || ((string)id).Length > 128) throw new InvalidDataException();
         var method = Convert.ToString(request["method"]); object result;
+        if (json.Length > 8192 && method != "remoteControl.clipboardWrite") throw new InvalidDataException();
         if (method == "client.info") result = new { protocol = 1, platform = "windows", appVersion = Package.Version, screenCapture = true, systemAudio = false, nativeDisplayPicker = displayPicker.Registered, remoteControl = true, autoUpdate = true, updateState = updater.State };
         else if (method == "meeting.state") {
           var parameters = request.ContainsKey("params") ? request["params"] as Dictionary<string, object> : null;
@@ -314,11 +320,16 @@ namespace Babagan {
           Guid parsed;
           if (!Guid.TryParseExact(sessionId, "D", out parsed)) throw new InvalidDataException();
           if (method == "remoteControl.request" && parameters.Count == 2 && parameters.ContainsKey("nickname")) {
-            result = new { allowed = await remoteControl.Request(sessionId, parameters["nickname"] as string) };
+            var allowed = await remoteControl.Request(sessionId, parameters["nickname"] as string);
+            result = new { allowed, clipboard = allowed };
           } else if (method == "remoteControl.input" && parameters.Count == 2 && parameters.ContainsKey("event")) {
             result = new { ok = await remoteControl.Apply(sessionId, parameters["event"] as Dictionary<string, object>) };
           } else if (method == "remoteControl.pulse" && parameters.Count == 1) {
             result = new { ok = remoteControl.Pulse(sessionId) };
+          } else if (method == "remoteControl.clipboardRead" && parameters.Count == 1) {
+            result = await remoteControl.ExchangeClipboard(sessionId);
+          } else if (method == "remoteControl.clipboardWrite" && parameters.Count == 2 && parameters.ContainsKey("text") && parameters["text"] is string) {
+            result = await remoteControl.ExchangeClipboard(sessionId, (string)parameters["text"]);
           } else if (method == "remoteControl.stop" && parameters.Count == 1) {
             remoteControl.Stop(sessionId); result = new { ok = true };
           } else throw new InvalidDataException();

@@ -9,6 +9,7 @@ interface NativeTestState {
   captureStarts: number;
   lastRequestedAt: number;
   inputs: Record<string, unknown>[];
+  clipboard: string;
   stops: number;
   decide(allow: boolean): void;
   allowCapture(): void;
@@ -33,7 +34,7 @@ async function installWindowsHost(context: BrowserContext) {
     let chooserVideo: MediaStreamTrack | undefined;
     const respond = (id: string, result: unknown) => channel.dispatchEvent(new MessageEvent('message', { data: { v: 1, id, ok: true, result } }));
     const state: NativeTestState = {
-      lastRequestedAt: 0, inputs: [], stops: 0, pickerPending: false, captureStarts: 0,
+      lastRequestedAt: 0, inputs: [], clipboard: '', stops: 0, pickerPending: false, captureStarts: 0,
       allowCapture() {
         const pending = pendingPicker;
         if (!pending) throw new Error('No original picker approval pending');
@@ -59,7 +60,7 @@ async function installWindowsHost(context: BrowserContext) {
         const pending = state.pending;
         state.pending = undefined;
         if (allow) sessionId = pending.params?.sessionId;
-        respond(pending.id, { allowed: allow });
+        respond(pending.id, { allowed: allow, clipboard: allow });
       },
       revoke() {
         if (!sessionId) throw new Error('No native grant');
@@ -91,6 +92,14 @@ async function installWindowsHost(context: BrowserContext) {
           if (id && id === sessionId) state.inputs.push(request.params?.event as Record<string, unknown>);
           respond(request.id, { ok: Boolean(id && id === sessionId) });
         } else if (request.method === 'remoteControl.pulse') respond(request.id, { ok: Boolean(id && id === sessionId) });
+        else if (request.method === 'remoteControl.clipboardWrite') {
+          const text = request.params?.text;
+          const ok = Boolean(id && id === sessionId && typeof text === 'string');
+          if (ok && typeof text === 'string') state.clipboard = text;
+          respond(request.id, { ok });
+        } else if (request.method === 'remoteControl.clipboardRead') {
+          respond(request.id, { ok: Boolean(id && id === sessionId), text: state.clipboard });
+        }
         else if (request.method === 'remoteControl.stop') {
           if (id === sessionId) { sessionId = undefined; state.stops++; }
           if (state.pending?.params?.sessionId === id) state.decide(false);
@@ -106,7 +115,9 @@ async function installWindowsHost(context: BrowserContext) {
       if (!captureId || new Headers(options?.headers).get('authorization') !== `Bearer ${token}`) {
         throw new Error('Native frames were requested without individual screen consent');
       }
-      const { frameRate } = JSON.parse(String(options?.body));
+      const { frameRate, gpuRtp } = JSON.parse(String(options?.body));
+      // This fixture supplies raw monitor frames. The real picker falls back after a rejected GPU lease.
+      if (gpuRtp) return new Response(null, { status: 422 });
       const metadata = new TextEncoder().encode(JSON.stringify({ type: 'format', format: 'I420', width: 320, height: 180, frameRate,
         source: { kind: 'sole-active-monitor', activeDisplayCount: 1, outputIndex: 0 } }));
       let timer: ReturnType<typeof setInterval>;
@@ -273,13 +284,23 @@ test('Windows approval gates desktop and touch control over the real P2P screen 
       await expect(video).toBeVisible();
     });
 
-    await test.step('uses a separate touchpad in the window and direct gestures in fullscreen', async () => {
+    await test.step('keeps fullscreen viewing clear and uses relative touch control', async () => {
       await waitForRequestCooldown();
       await touch.bringToFront();
+      const stage = touch.getByRole('region', { name: 'Shared screen stage' });
+      const fullscreen = touch.getByRole('button', { name: 'View shared screen fullscreen' });
+      const exit = touch.getByRole('button', { name: 'Exit full screen' });
+      await fullscreen.tap();
+      await expect(exit).toBeVisible();
+      const viewingVideo = await stage.locator('video').boundingBox();
+      const viewingStage = await stage.boundingBox();
+      expect(viewingVideo!.height).toBeGreaterThan(viewingStage!.height - 4);
+      expect((await request(touch).boundingBox())?.width).toBe(44);
       await request(touch).tap();
       await expect.poll(pending).toBe('Touch Viewer');
       await page.evaluate(() => (window as unknown as HostPage).remoteControlTest.decide(true));
       await expect(surface(touch)).toBeVisible();
+      await exit.tap();
       const touchpad = touch.getByRole('application', { name: 'Touchpad' });
       await expect(touchpad).toBeVisible();
       const inputCount = (await readNativeInputs(page)).length;
@@ -296,6 +317,19 @@ test('Windows approval gates desktop and touch control over the real P2P screen 
         { kind: 'text', text: '你好🙂' }
       ]));
       await touch.getByRole('button', { name: 'Right click' }).tap();
+
+      const clipboard = touch.getByRole('button', { name: 'Clipboard', exact: true });
+      await clipboard.tap();
+      const clipboardField = touch.getByLabel('Clipboard text');
+      const copyToHost = '会议资料🙂'.repeat(340);
+      await clipboardField.fill(copyToHost);
+      await touch.getByRole('button', { name: 'Send to computer' }).tap();
+      await expect(touch.getByText('Saved to the computer clipboard.')).toBeVisible();
+      expect(await page.evaluate(() => (window as unknown as HostPage).remoteControlTest.clipboard)).toBe(copyToHost);
+      await page.evaluate(() => { (window as unknown as HostPage).remoteControlTest.clipboard = '来自 Windows 的内容'; });
+      await touch.getByRole('button', { name: 'Get from computer' }).tap();
+      await expect(clipboardField).toHaveValue('来自 Windows 的内容');
+      await clipboard.tap();
 
       const bounds = await touchpad.boundingBox();
       if (!bounds) throw new Error('The touchpad is not displayed');
@@ -336,9 +370,6 @@ test('Windows approval gates desktop and touch control over the real P2P screen 
       await start(); await move(0, -20); await end();
       await expect.poll(() => eventsAfter(beforeScroll)).toContainEqual(expect.objectContaining({ kind: 'wheel', dx: 0, dy: 50 }));
 
-      const stage = touch.getByRole('region', { name: 'Shared screen stage' });
-      const fullscreen = touch.getByRole('button', { name: 'View shared screen fullscreen' });
-      const exit = touch.getByRole('button', { name: 'Exit full screen' });
       await touch.setViewportSize({ width: 844, height: 390 });
       await fullscreen.click();
       await expect(exit).toBeVisible();
@@ -348,21 +379,25 @@ test('Windows approval gates desktop and touch control over the real P2P screen 
       const fullscreenVideo = await stage.locator('video').boundingBox();
       if (!fullscreenVideo) throw new Error('The fullscreen video is not displayed');
       const imageWidth = Math.min(fullscreenVideo.width, fullscreenVideo.height * 16 / 9);
-      const directPoint = { x: fullscreenVideo.x + fullscreenVideo.width / 2 - imageWidth / 4, y: fullscreenVideo.y + fullscreenVideo.height / 2 };
-      const beforeDirect = (await readNativeInputs(page)).length;
-      await start(directPoint); await end();
-      await start({ x: directPoint.x + 6, y: directPoint.y + 3 }); await end();
-      await expect.poll(() => eventsAfter(beforeDirect)).toHaveLength(4);
-      const directClicks = await eventsAfter(beforeDirect);
-      expect(Number(directClicks[0].x)).toBeCloseTo(16_384, -3);
-      expect(directClicks.map(event => [event.button, event.down, event.x, event.y])).toEqual(
-        [true, false, true, false].map(down => [0, down, directClicks[0].x, directClicks[0].y]));
+      const fullscreenPoint = { x: fullscreenVideo.x + fullscreenVideo.width / 2 - imageWidth / 4, y: fullscreenVideo.y + fullscreenVideo.height / 2 };
+      const previousInputs = await readNativeInputs(page);
+      const lastPosition = previousInputs.findLast(input => input.kind === 'wheel')!;
+      const beforeFullscreenClicks = previousInputs.length;
+      await start(fullscreenPoint); await end();
+      await start({ x: fullscreenPoint.x + imageWidth / 3, y: fullscreenPoint.y + 13 }); await end();
+      await expect.poll(() => eventsAfter(beforeFullscreenClicks)).toHaveLength(4);
+      const fullscreenClicks = await eventsAfter(beforeFullscreenClicks);
+      expect(fullscreenClicks.map(event => [event.button, event.down, event.x, event.y])).toEqual(
+        [true, false, true, false].map(down => [0, down, lastPosition.x, lastPosition.y]));
 
-      const beforeDirectHold = (await readNativeInputs(page)).length;
-      await start(directPoint);
-      await expect.poll(() => eventsAfter(beforeDirectHold)).toContainEqual(expect.objectContaining({ kind: 'button', button: 0, down: true }));
-      await move(26, 0, directPoint); await end();
-      await expect.poll(() => eventsAfter(beforeDirectHold)).toContainEqual(expect.objectContaining({ kind: 'button', button: 0, down: false }));
+      const beforeFullscreenHold = (await readNativeInputs(page)).length;
+      await start(fullscreenPoint);
+      await expect.poll(() => eventsAfter(beforeFullscreenHold)).toContainEqual(expect.objectContaining({ kind: 'button', button: 0, down: true }));
+      await move(26, 0, fullscreenPoint); await end();
+      await expect.poll(async () => {
+        const released = (await eventsAfter(beforeFullscreenHold)).find(input => input.kind === 'button' && input.down === false);
+        return Number(released?.x);
+      }).toBeCloseTo(Number(lastPosition.x) + 26 * 65_535 / imageWidth, -1);
       await exit.click();
       await expect(touchpad).toBeVisible();
 

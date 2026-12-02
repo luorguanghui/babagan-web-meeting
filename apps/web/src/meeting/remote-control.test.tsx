@@ -35,6 +35,7 @@ function connection() {
 const ID = '3b907392-8626-4dc3-93c7-e24c8efe6f9c';
 const otherId = 'bbb4c2e2-e3fa-4ae4-8eb2-39364858a54d';
 const move = { kind: 'move', x: 1024, y: 2048 };
+const clipboardSample = '\\"中文🙂\r\n'.repeat(200);
 
 async function flushMessages() { await vi.advanceTimersByTimeAsync(0); }
 
@@ -58,6 +59,19 @@ describe('remote-control wire protocol', () => {
     expect(remoteScreenPosition(box, 1920, 1080, 600, 325, true)).toEqual({ x: 65535, y: 65535 });
     expect(remoteScreenPosition(box, 0, 0, 300, 160)).toBeUndefined();
   });
+
+  it('accepts bounded multiline Unicode clipboard text and rejects malformed responses and oversize text', () => {
+    const write = { type: 'clipboard-write', id: ID, requestId: otherId, text: clipboardSample };
+    expect(JSON.stringify(write).length).toBeGreaterThan(2048);
+    expect(parseRemoteControlMessage(JSON.stringify(write))).toEqual(write);
+    for (const text of ['', '\0', '\ud800', 'a'.repeat(2049)]) {
+      expect(parseRemoteControlMessage(JSON.stringify({ ...write, text }))).toBeUndefined();
+    }
+    const result = { type: 'clipboard-result', id: ID, requestId: otherId, ok: true, text: clipboardSample };
+    expect(parseRemoteControlMessage(JSON.stringify(result))).toEqual(result);
+    expect(parseRemoteControlMessage(JSON.stringify({ ...result, ok: false }))).toBeUndefined();
+    expect(parseRemoteControlMessage(JSON.stringify({ ...result, requestId: 'unknown' }))).toBeUndefined();
+  });
 });
 
 describe('Windows host remote-control authorization', () => {
@@ -65,7 +79,7 @@ describe('Windows host remote-control authorization', () => {
   afterEach(() => vi.useRealTimers());
 
   function setup() {
-    let allow!: (result: { allowed: boolean }) => void;
+    let allow!: (result: { allowed: boolean; clipboard?: boolean }) => void;
     const request = vi.fn<(method: string, params?: Record<string, unknown>) => Promise<unknown>>(method => method === 'remoteControl.request'
       ? new Promise(resolve => { allow = resolve; }) : Promise.resolve({ ok: true }));
     const native = { platform: 'windows', request, subscribe: () => () => undefined } as unknown as ClientHost;
@@ -76,7 +90,7 @@ describe('Windows host remote-control authorization', () => {
       const dispose = host.attach(identity, channel as unknown as RTCDataChannel, pc, track);
       return { channel, pc, track, ice, dispose };
     }
-    return { host, request, attach, allow: (result: boolean) => allow({ allowed: result }) };
+    return { host, request, attach, allow: (result: boolean, clipboard?: boolean) => allow({ allowed: result, clipboard }) };
   }
 
   it('binds input to the approved request on the specific attendee channel', async () => {
@@ -129,7 +143,7 @@ describe('Windows host remote-control authorization', () => {
     dispose();
   });
 
-  it.each([false, true])('coalesces queued moves across a heartbeat without crossing a keyboard action (key: %s)', async withKey => {
+  it.each([false, true])('dispatches a heartbeat independently and keeps ordered input (key: %s)', async withKey => {
     const { request, attach, allow } = setup();
     const { channel, dispose } = attach('attendee-a');
     try {
@@ -152,22 +166,79 @@ describe('Windows host remote-control authorization', () => {
       input(intermediate);
       if (withKey) input(key);
       channel.receive({ type: 'pulse', id: ID });
+      channel.receive({ type: 'pulse', id: ID });
       input(newest);
       await vi.advanceTimersByTimeAsync(1250);
       expect(dispatched).toEqual(withKey ? [
         ['remoteControl.input', move, 0],
+        ['remoteControl.pulse', undefined, 0],
         ['remoteControl.input', intermediate, 250],
         ['remoteControl.input', key, 500],
-        ['remoteControl.pulse', undefined, 750],
-        ['remoteControl.input', newest, 1000]
+        ['remoteControl.input', newest, 750]
       ] : [
         ['remoteControl.input', move, 0],
-        ['remoteControl.pulse', undefined, 250],
-        ['remoteControl.input', newest, 500]
+        ['remoteControl.pulse', undefined, 0],
+        ['remoteControl.input', newest, 250]
       ]);
       expect(channel.sent.filter(message => (message as { type: string }).type === 'ack'))
         .toEqual([{ type: 'ack', id: ID }]);
     } finally { dispose(); }
+  });
+
+  it('delivers a click while the preceding native heartbeat is still in flight', async () => {
+    const { request, attach, allow } = setup();
+    const { channel, dispose } = attach('attendee-a');
+    try {
+      channel.receive({ type: 'request', id: ID });
+      allow(true);
+      await flushMessages();
+      request.mockImplementation(method => method === 'remoteControl.pulse'
+        ? new Promise(resolve => setTimeout(() => resolve({ ok: true }), 1000)) : Promise.resolve({ ok: true }));
+      const down = { kind: 'button', button: 0, down: true, x: 6000, y: 2048 };
+      channel.receive({ type: 'pulse', id: ID });
+      channel.receive({ type: 'input', id: ID, event: down });
+      channel.receive({ type: 'input', id: ID, event: { ...down, down: false } });
+      await flushMessages();
+      expect(request.mock.calls.filter(([method]) => method === 'remoteControl.input').map(([, params]) => params?.event))
+        .toEqual([down, { ...down, down: false }]);
+      expect(channel.sent).not.toContainEqual({ type: 'ack', id: ID });
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(channel.sent).toContainEqual({ type: 'ack', id: ID });
+    } finally { dispose(); }
+  });
+
+  it('exchanges clipboard text only on the approved channel and drops a late native reply', async () => {
+    const { request, attach, allow, host } = setup();
+    const a = attach('attendee-a'), b = attach('attendee-b');
+    try {
+      const read = { type: 'clipboard-read', id: ID, requestId: otherId };
+      a.channel.receive({ type: 'request', id: ID });
+      a.channel.receive(read);
+      expect(request.mock.calls.map(([method]) => method)).toEqual(['remoteControl.request']);
+      allow(true, true);
+      await flushMessages();
+      expect(a.channel.sent).toContainEqual({ type: 'clipboard-ready', id: ID });
+      const { sessionId } = request.mock.calls[0][1]!;
+      request.mockResolvedValueOnce({ ok: true, text: clipboardSample });
+      b.channel.receive(read);
+      a.channel.receive(read);
+      await flushMessages();
+      expect(request.mock.calls.slice(1).map(([method, params]) => [method, params]))
+        .toEqual([['remoteControl.clipboardRead', { sessionId }]]);
+      expect(a.channel.sent).toContainEqual({ type: 'clipboard-result', id: ID, requestId: otherId, ok: true, text: clipboardSample });
+      expect(b.channel.sent).toEqual([{ type: 'availability', available: true }]);
+
+      await vi.advanceTimersByTimeAsync(500);
+      let complete!: (value: unknown) => void;
+      request.mockImplementationOnce(() => new Promise(resolve => { complete = resolve; }));
+      const lateId = crypto.randomUUID();
+      a.channel.receive({ type: 'clipboard-write', id: ID, requestId: lateId, text: clipboardSample });
+      expect(request.mock.calls.at(-1)?.slice(0, 2)).toEqual(['remoteControl.clipboardWrite', { sessionId, text: clipboardSample }]);
+      host.stop();
+      complete({ ok: true });
+      await flushMessages();
+      expect(a.channel.sent).not.toContainEqual({ type: 'clipboard-result', id: ID, requestId: lateId, ok: true });
+    } finally { a.dispose(); b.dispose(); }
   });
 
   it('skips a queued hover bridge round trip when a click provides its own position', async () => {
@@ -224,7 +295,7 @@ describe('remote-control viewer lease', () => {
     channel.bufferWrites = true;
     const inputs = () => channel.sent.filter((message): message is { type: 'input'; event: unknown } =>
       (message as { type: string }).type === 'input').map(message => message.event);
-    return { channel, viewer, dispose, inputs };
+    return { channel, viewer, dispose, inputs, id };
   }
 
   it('keeps only the newest unsent position while the control channel is buffered', () => {
@@ -302,5 +373,23 @@ describe('remote-control viewer lease', () => {
     expect(channel.sent.at(-1)).toEqual({ type: 'cancel', id: request.id });
     expect(viewer.sendInput({ kind: 'release' })).toBe(false);
     dispose();
+  });
+
+  it('requires negotiated clipboard support and correlates replies to the latest request', async () => {
+    const { channel, viewer, dispose, id } = activeViewer();
+    try {
+      await expect(viewer.exchangeClipboard()).resolves.toBeUndefined();
+      expect(channel.sent).toEqual([]);
+      channel.receive({ type: 'clipboard-ready', id });
+      const received = viewer.exchangeClipboard();
+      const { requestId } = channel.sent.at(-1) as { requestId: string };
+      channel.receive({ type: 'clipboard-result', id, requestId: otherId, ok: true, text: 'stale' });
+      channel.receive({ type: 'clipboard-result', id, requestId, ok: true, text: clipboardSample });
+      await expect(received).resolves.toEqual({ ok: true, text: clipboardSample });
+      const writing = viewer.exchangeClipboard(clipboardSample);
+      expect(channel.sent.at(-1)).toMatchObject({ type: 'clipboard-write', id, text: clipboardSample });
+      viewer.stop();
+      await expect(writing).resolves.toBeUndefined();
+    } finally { dispose(); }
   });
 });

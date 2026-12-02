@@ -1,4 +1,4 @@
-import { NATIVE_RTP_PROTOCOL, ScreenShareRtpPacketizationSchema, ScreenShareRtpRateRecoverySchema,
+import { NATIVE_RTP_PROTOCOL, REMOTE_CONTROL_MESSAGE_LIMIT, ScreenShareRtpPacketizationSchema, ScreenShareRtpRateRecoverySchema,
   type NativeCaptureRawFrameRate, type NativeVideoCodec, type ScreenShareRtpPacketization,
   type ScreenShareRtpRateRecovery } from '@meeting/contracts';
 import { Value } from '@sinclair/typebox/value';
@@ -7,7 +7,7 @@ import type { RemoteCaptureCursorEvent, RemoteControlTransport } from './remote-
 import { hasRemoteCursor, isRemoteCursorShape } from './remote-control-protocol.js';
 
 const maxAudioBufferedBytes = 4096;
-const maxControlBufferedBytes = 16_384;
+const maxControlBufferedBytes = REMOTE_CONTROL_MESSAGE_LIMIT;
 const maxSignalBufferedBytes = 65_536;
 
 export interface NativeRtpSocket extends EventTarget {
@@ -288,7 +288,7 @@ export class NativeRtpPeer {
         this.refreshControl();
         break;
       case 'control':
-        if (this.control.available() && typeof message.message === 'string' && message.message.length <= 2048) {
+        if (this.control.available() && typeof message.message === 'string' && message.message.length <= REMOTE_CONTROL_MESSAGE_LIMIT) {
           for (const { message: listener } of this.controlListeners) listener(message.message);
         }
         break;

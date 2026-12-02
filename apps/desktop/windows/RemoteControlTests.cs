@@ -19,6 +19,10 @@ namespace Babagan {
     }
 
     public static void Main() {
+      Check(RemoteClipboard.ValidText("多行🙂\n第二行") && RemoteClipboard.ValidText(new String('测', 2048)),
+        "The Windows clipboard accepts bounded Unicode including surrogate pairs");
+      Check(!RemoteClipboard.ValidText(new String('x', 2049)) && !RemoteClipboard.ValidText("\ud800") && !RemoteClipboard.ValidText("a\0b"),
+        "The Windows clipboard rejects oversized text, unpaired surrogates and embedded terminators");
       long now = 100;
       bool desktop = true;
       int stopped = 0;
@@ -300,7 +304,7 @@ namespace Babagan {
     }
 
     static void TestRemoteCaptionButtons() {
-      const int Down = 0x00A1, Up = 0x00A2, ClientUp = 0x0202, Cancel = 0x001F;
+      const int Down = 0x00A1, Up = 0x00A2, DoubleDown = 0x00A3, ClientUp = 0x0202, Cancel = 0x001F;
       const int Caption = 2, Minimize = 8, Maximize = 9, Close = 20;
       var caption = new RemoteCaptionButtons();
       int action;
@@ -310,6 +314,9 @@ namespace Babagan {
         "An injected minimize release acts on its matching caption button");
       Check(caption.Handle(Down, Maximize, true, out action) && caption.Handle(Up, Maximize, true, out action) && action == Maximize,
         "An injected maximize/restore click uses the same down/up path");
+      Check(caption.Handle(DoubleDown, Maximize, true, out action) && action == 0
+        && caption.Handle(Up, Maximize, true, out action) && action == Maximize,
+        "A second caption press still avoids a modal loop after Windows classifies it as a double click");
       Check(caption.Handle(Down, Minimize, true, out action)
         && !caption.Handle(Up, Caption, true, out action) && action == 0
         && !caption.Handle(Up, Minimize, true, out action), "Dragging off the caption or releasing twice must not minimize");
@@ -333,9 +340,9 @@ namespace Babagan {
         && !caption.Handle(Cancel, 0, false, out action) && !caption.Handle(Up, Minimize, true, out action),
         "Cancelling window tracking clears the remote caption press");
       Check(!caption.Handle(Down, Minimize, false, out action) && !caption.Handle(Down, Close, true, out action) && action == 0,
-        "Real local caption actions and the close button retain Windows handling");
+        "Caption actions without a grant and the close button retain Windows handling");
       Check(caption.Handle(Down, Minimize, true, out action) && !caption.Handle(Up, Minimize, false, out action) && action == 0,
-        "An unauthorized or physical release must not complete a remote press");
+        "A release after revocation must not complete the caption press");
     }
 
     sealed class PumpInputBackend : IRemoteInputBackend, IDisposable {

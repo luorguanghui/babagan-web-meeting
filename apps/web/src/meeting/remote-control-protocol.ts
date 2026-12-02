@@ -1,9 +1,12 @@
+import { REMOTE_CONTROL_MESSAGE_LIMIT } from '@meeting/contracts';
+
 export const REMOTE_CONTROL_CHANNEL = 'babagan-remote-control-v1';
 export const REMOTE_CONTROL_CHANNEL_OPTIONS = { negotiated: true, id: 24, ordered: true } as const;
 const REMOTE_CONTROL_SDP_ATTRIBUTE = 'a=x-babagan-remote-control:1';
 const REMOTE_CURSOR_SDP_ATTRIBUTE = 'a=x-babagan-remote-cursor:1';
 const MAX_CURSOR_EPOCH = 0x7fff_ffff;
 export const REMOTE_TEXT_LIMIT = 256;
+export const REMOTE_CLIPBOARD_TEXT_LIMIT = 2_048;
 export const REMOTE_REQUEST_TIMEOUT_MS = 30_000;
 export const REMOTE_PULSE_INTERVAL_MS = 1_000;
 export const REMOTE_LEASE_TIMEOUT_MS = 5_000;
@@ -48,11 +51,17 @@ const cursorShapes = ['arrow', 'text', 'wait', 'crosshair', 'hand', 'ew-resize',
 export type RemoteCursorShape = typeof cursorShapes[number];
 interface CursorModeBoundary { type: 'cursor-mode'; id: string; epoch: number; rtpTimestamp: number; }
 export type RemoteCursorModeMessage = CursorModeBoundary & ({ mode: 'video' } | { mode: 'local'; shape: RemoteCursorShape });
+export type RemoteClipboardRequest =
+  | { type: 'clipboard-read'; id: string; requestId: string }
+  | { type: 'clipboard-write'; id: string; requestId: string; text: string };
+export type RemoteClipboardResult = { ok: true; text?: string } | { ok: false };
 export type RemoteControlMessage =
   | { type: 'availability'; available: boolean }
-  | { type: 'request' | 'cancel' | 'granted' | 'pulse' | 'ack' | 'cursor-ready'; id: string }
+  | { type: 'request' | 'cancel' | 'granted' | 'pulse' | 'ack' | 'cursor-ready' | 'clipboard-ready'; id: string }
   | { type: 'ended'; id: string; reason: RemoteEndReason }
   | { type: 'input'; id: string; event: RemoteInput }
+  | RemoteClipboardRequest
+  | ({ type: 'clipboard-result'; id: string; requestId: string } & RemoteClipboardResult)
   | RemoteCursorModeMessage
   | { type: 'cursor-reset' | 'cursor-reset-ack'; id: string; epoch: number }
   | { type: 'cursor-state'; id: string; epoch: number; shape: RemoteCursorShape };
@@ -66,6 +75,15 @@ function record(value: unknown): value is Record<string, unknown> {
 
 function integer(value: unknown, min: number, max: number): value is number {
   return typeof value === 'number' && Number.isInteger(value) && value >= min && value <= max;
+}
+
+function isId(value: unknown): value is string {
+  return typeof value === 'string' && /^[\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12}$/.test(value);
+}
+
+export function isRemoteClipboardText(value: unknown): value is string {
+  return typeof value === 'string' && value.length <= REMOTE_CLIPBOARD_TEXT_LIMIT
+    && !value.includes('\0') && !/[\uD800-\uDFFF]/u.test(value);
 }
 
 export function isRemoteCursorShape(value: unknown): value is RemoteCursorShape {
@@ -86,15 +104,29 @@ function parseInput(value: unknown): RemoteInput | undefined {
 }
 
 export function parseRemoteControlMessage(data: unknown): RemoteControlMessage | undefined {
-  if (typeof data !== 'string' || data.length > MAX_MESSAGE_LENGTH) return;
+  if (typeof data !== 'string' || data.length > REMOTE_CONTROL_MESSAGE_LIMIT) return;
   let value: unknown;
   try { value = JSON.parse(data); } catch { return; }
   if (!record(value)) return;
   const { type, id, available, reason } = value;
   const count = Object.keys(value).length;
+  if (type === 'clipboard-read' || type === 'clipboard-write' || type === 'clipboard-result') {
+    const { requestId, text, ok } = value;
+    if (!isId(id) || !isId(requestId)) return;
+    if (type === 'clipboard-read' && count === 3) return { type, id, requestId };
+    if (type === 'clipboard-write' && count === 4 && isRemoteClipboardText(text) && text.length) return { type, id, requestId, text };
+    if (type === 'clipboard-result') {
+      if (count === 4 && ok === false) return { type, id, requestId, ok };
+      if (ok === true && count === 4) return { type, id, requestId, ok };
+      if (ok === true && count === 5 && isRemoteClipboardText(text)) return { type, id, requestId, ok, text };
+    }
+    return;
+  }
+  if (data.length > MAX_MESSAGE_LENGTH) return;
   if (type === 'availability' && count === 2 && typeof available === 'boolean') return { type, available };
-  if (typeof id !== 'string' || !/^[\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12}$/.test(id)) return;
-  if (count === 2 && (type === 'request' || type === 'cancel' || type === 'granted' || type === 'pulse' || type === 'ack' || type === 'cursor-ready')) return { type, id };
+  if (!isId(id)) return;
+  if (count === 2 && (type === 'request' || type === 'cancel' || type === 'granted' || type === 'pulse' || type === 'ack'
+    || type === 'cursor-ready' || type === 'clipboard-ready')) return { type, id };
   if ((type === 'cursor-reset' || type === 'cursor-reset-ack') && count === 3 && integer(value.epoch, 1, MAX_CURSOR_EPOCH)) {
     return { type, id, epoch: value.epoch };
   }
@@ -114,7 +146,7 @@ export function parseRemoteControlMessage(data: unknown): RemoteControlMessage |
 }
 
 export function sendRemoteControlMessage(channel: RTCDataChannel, message: RemoteControlMessage): boolean {
-  if (channel.readyState !== 'open' || channel.bufferedAmount > 16_384) return false;
+  if (channel.readyState !== 'open' || channel.bufferedAmount > REMOTE_CONTROL_MESSAGE_LIMIT) return false;
   try { channel.send(JSON.stringify(message)); return true; }
   catch { return false; }
 }

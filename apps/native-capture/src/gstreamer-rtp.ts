@@ -1,6 +1,6 @@
 import { execFile, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { NATIVE_VIDEO_CODECS, P2P_MESSAGE_MAX_BYTES, screenVideoBitrateBudget,
+import { NATIVE_VIDEO_CODECS, P2P_MESSAGE_MAX_BYTES, REMOTE_CONTROL_MESSAGE_LIMIT, screenVideoBitrateBudget,
   type NativeCaptureFormat, type NativeCaptureGpuFormat, type NativeVideoCodec } from '@meeting/contracts';
 import { WebSocket, type RawData } from 'ws';
 import type { CaptureNvencStreams, NativeNvencSubscription } from './nvenc-http.js';
@@ -98,7 +98,7 @@ function command(value: unknown): NativeRtpCommand | undefined {
       if (fields === 2 && candidate(value.candidate)) return { type: 'candidate', candidate: value.candidate };
       break;
     case 'control':
-      if (fields === 2 && boundedText(value.message, 8192)) return { type: 'control', message: value.message };
+      if (fields === 2 && boundedText(value.message, REMOTE_CONTROL_MESSAGE_LIMIT)) return { type: 'control', message: value.message };
       break;
     case 'bitrate':
       if (fields === 2 && bitrate(value.maxBitrate)) return { type: 'bitrate', maxBitrate: value.maxBitrate };
@@ -361,7 +361,7 @@ function sidecarEvent(raw: Buffer): Json | undefined {
       if (candidate(value.candidate)) return { type: 'candidate', candidate: value.candidate };
       break;
     case 'control':
-      if (boundedText(value.message, 8192)) return { type: 'control', message: value.message };
+      if (boundedText(value.message, REMOTE_CONTROL_MESSAGE_LIMIT)) return { type: 'control', message: value.message };
       break;
     case 'keyframe':
       return { type: 'keyframe' };

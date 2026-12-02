@@ -532,7 +532,8 @@ export function ScreenStage({
       </button>
     </div>}
     {hasSource && remoteControl && !pipKind && !pipBusy && <RemoteControlBar key={remoteControl.status.phase}
-      viewer={remoteControl.viewer} status={remoteControl.status} touchMode={touchMode} onTouchMode={setTouchMode} stopRef={remoteStopRef} touchpad={remoteInput.touchpad} />}
+      viewer={remoteControl.viewer} status={remoteControl.status} touchMode={touchMode} onTouchMode={setTouchMode}
+      stopRef={remoteStopRef} touchpad={remoteInput.touchpad} fullscreen={isFullscreen} />}
     {displayMessage && <p className="screen-stage-display-message" role="status">{displayMessage}</p>}
     {hasSource && children}
   </section>;

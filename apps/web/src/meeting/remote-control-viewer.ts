@@ -1,5 +1,6 @@
-import { parseRemoteControlMessage, sendRemoteControlMessage, supersedesRemoteHover, REMOTE_LEASE_TIMEOUT_MS, REMOTE_PULSE_INTERVAL_MS,
-  REMOTE_REQUEST_TIMEOUT_MS, type RemoteCursorModeMessage, type RemoteEndReason, type RemoteInput } from './remote-control-protocol.js';
+import { isRemoteClipboardText, parseRemoteControlMessage, sendRemoteControlMessage, supersedesRemoteHover, REMOTE_LEASE_TIMEOUT_MS, REMOTE_PULSE_INTERVAL_MS,
+  REMOTE_REQUEST_TIMEOUT_MS, type RemoteClipboardRequest, type RemoteClipboardResult, type RemoteCursorModeMessage, type RemoteEndReason,
+  type RemoteInput } from './remote-control-protocol.js';
 
 interface ViewerLink {
   channel: RTCDataChannel;
@@ -13,6 +14,7 @@ interface ViewerLink {
 export interface RemoteControlViewerStatus {
   phase: 'unavailable' | 'ready' | 'requesting' | 'active';
   reason?: RemoteEndReason;
+  clipboard?: true;
 }
 
 export class RemoteControlViewer {
@@ -24,6 +26,7 @@ export class RemoteControlViewer {
   private timeout?: ReturnType<typeof setTimeout>;
   private pulse?: ReturnType<typeof setInterval>;
   private lastAck = 0;
+  private clipboard?: { requestId: string; reading: boolean; resolve: (result?: RemoteClipboardResult) => void; timer: ReturnType<typeof setTimeout> };
   private pendingMove?: Extract<RemoteInput, { kind: 'move' }>;
   private readonly pressedButtons = new Set<number>();
   private cursorStream?: MediaStream;
@@ -130,6 +133,14 @@ export class RemoteControlViewer {
       }
       if (message.type === 'ended') this.finish(message.reason, false);
       if (message.type === 'ack' && this.status?.phase === 'active') this.lastAck = Date.now();
+      if (message.type === 'clipboard-ready' && this.status?.phase === 'active') {
+        this.update({ ...this.status, clipboard: true });
+      }
+      if (message.type === 'clipboard-result' && this.clipboard?.requestId === message.requestId) {
+        if (!message.ok) this.finishClipboard({ ok: false });
+        else if (this.clipboard.reading && message.text !== undefined) this.finishClipboard({ ok: true, text: message.text });
+        else if (!this.clipboard.reading && message.text === undefined) this.finishClipboard({ ok: true });
+      }
       if (message.type === 'granted' && this.status?.phase === 'requesting') {
         clearTimeout(this.timeout);
         if (!this.available()) { this.finish('unavailable'); return; }
@@ -230,6 +241,29 @@ export class RemoteControlViewer {
 
   stop = (): void => { if (this.id) this.finish(); };
 
+  exchangeClipboard = (text?: string): Promise<RemoteClipboardResult | undefined> => {
+    const { id, link } = this;
+    if (!id || !link || this.status?.clipboard !== true || !this.available() || this.clipboard
+      || (text !== undefined && (!isRemoteClipboardText(text) || !text.length))) return Promise.resolve(undefined);
+    const requestId = crypto.randomUUID();
+    const request: RemoteClipboardRequest = text === undefined
+      ? { type: 'clipboard-read', id, requestId }
+      : { type: 'clipboard-write', id, requestId, text };
+    return new Promise(resolve => {
+      const timer = setTimeout(() => this.finishClipboard(), 3_000);
+      this.clipboard = { requestId, resolve, reading: text === undefined, timer };
+      if (!sendRemoteControlMessage(link.channel, request)) this.finishClipboard();
+    });
+  };
+
+  private finishClipboard(result?: RemoteClipboardResult): void {
+    const pending = this.clipboard;
+    if (!pending) return;
+    this.clipboard = undefined;
+    clearTimeout(pending.timer);
+    pending.resolve(result);
+  }
+
   private available(): boolean {
     return this.signalingAvailable && this.link?.advertised === true && this.link.pc.connectionState === 'connected'
       && this.link.channel.readyState === 'open';
@@ -246,6 +280,7 @@ export class RemoteControlViewer {
       this.formerCursorGrant = { id, link };
     }
     this.id = undefined;
+    this.finishClipboard();
     this.gameCursorOnly = false;
     this.pendingMove = undefined;
     this.pressedButtons.clear();
@@ -272,7 +307,7 @@ export class RemoteControlViewer {
   }
 
   private update(status?: RemoteControlViewerStatus): void {
-    if (this.status?.phase === status?.phase && this.status?.reason === status?.reason) return;
+    if (this.status?.phase === status?.phase && this.status?.reason === status?.reason && this.status?.clipboard === status?.clipboard) return;
     this.status = status;
     for (const listener of this.listeners) listener();
   }

@@ -1,4 +1,5 @@
 export const CLIENT_HOST_PROTOCOL = 1;
+export const REMOTE_CONTROL_MESSAGE_LIMIT = 16_384;
 export interface ClientHostInfo {
   platform: 'windows' | 'android';
   appVersion: string;
@@ -37,7 +38,8 @@ export interface ClientHostRequest {
   method: 'client.info' | 'meeting.state' | 'microphone.state' | 'update.check' | 'capture.start' | 'capture.signal' | 'capture.stop'
     | 'pictureInPicture.enter' | 'pictureInPicture.exit' | 'pictureInPicture.update'
     | 'audio.routes' | 'audio.select' | 'audio.bluetoothPermission'
-    | 'remoteControl.request' | 'remoteControl.input' | 'remoteControl.pulse' | 'remoteControl.stop';
+    | 'remoteControl.request' | 'remoteControl.input' | 'remoteControl.pulse' | 'remoteControl.stop'
+    | 'remoteControl.clipboardRead' | 'remoteControl.clipboardWrite';
   params?: Record<string, unknown>;
 }
 export interface ClientHostResponse {

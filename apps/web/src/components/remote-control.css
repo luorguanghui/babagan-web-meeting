@@ -13,19 +13,57 @@
 }
 .remote-control-bar { width: 100%; max-height: 55%; overflow-y: auto; overscroll-behavior: contain; }
 .remote-control-host { border: 1px solid var(--border); border-radius: 8px; }
-.remote-control-bar p { margin: 0; }
+:is(.remote-control-bar, .remote-control-floating) p { margin: 0; }
 .remote-control-actions { display: flex; align-items: center; flex-wrap: wrap; width: 100%; gap: 8px; }
-.remote-control-bar button,
+:is(.remote-control-bar, .remote-control-floating) button,
 .remote-control-host button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 36px; padding: 6px 11px; font-size: inherit; touch-action: manipulation; }
-.remote-control-bar button[aria-pressed="true"] { outline: 2px solid var(--accent); outline-offset: -2px; }
-.remote-control-bar .remote-control-touch { display: none; }
+:is(.remote-control-bar, .remote-control-floating) button[aria-pressed="true"] { outline: 2px solid var(--accent); outline-offset: -2px; }
+:is(.remote-control-bar, .remote-control-floating) .remote-control-touch { display: none; }
 .remote-control-active-label { font-weight: 600; margin-inline-end: auto; }
-.remote-control-keyboard { display: flex; flex: 1 1 100%; align-items: end; flex-wrap: wrap; gap: 8px; }
+.remote-control-panel { display: flex; flex: 1 1 100%; align-items: end; flex-wrap: wrap; gap: 8px; }
 .remote-control-text { display: flex; flex: 1; min-width: 12ch; flex-direction: column; gap: 4px; }
 .remote-control-text textarea { width: 100%; resize: vertical; max-height: 20dvh; font: inherit; padding: 6px 8px; border: 1px solid var(--border); border-radius: 8px; }
+.remote-control-floating {
+  --remote-control-top: max(10px, env(safe-area-inset-top));
+  --remote-control-right: calc(max(10px, env(safe-area-inset-right)) + 52px);
+  position: absolute;
+  inset: var(--remote-control-top) var(--remote-control-right) auto auto;
+  z-index: 4;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 8px;
+  max-width: calc(100% - var(--remote-control-right) - max(10px, env(safe-area-inset-left)));
+  color: var(--text);
+  font-size: .875rem;
+}
+.remote-control-floating > .remote-control-actions { gap: 5px; width: auto; justify-content: flex-end; }
+.remote-control-floating .remote-control-toolbar-button {
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border: 1px solid #ffffff55;
+  border-radius: 10px;
+  background: #171b19d6;
+  color: #fff;
+}
+.remote-control-floating .remote-control-toolbar-button:hover { background: #363e3cee; }
+.remote-control-floating .remote-control-toolbar-button.danger { background: #9e2831; border-color: #ffffff55; }
+.remote-control-floating .remote-control-toolbar-button span { display: none; }
+.remote-control-floating .remote-control-active-label { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); overflow: hidden; }
+.remote-control-floating > p,
+.remote-control-floating .remote-control-panel { padding: 9px 12px; border-radius: 10px; background: var(--surface); box-shadow: 0 2px 10px #0004; }
+.remote-control-floating .remote-control-panel {
+  flex: 0 1 390px;
+  max-width: 100%;
+  max-height: min(55dvh, 260px);
+  overflow: auto;
+  overscroll-behavior: contain;
+}
 .screen-stage-media:has(.remote-control-surface) { position: relative; }
 .remote-control-surface { position: absolute; inset: 0; user-select: none; cursor: var(--remote-control-direct-cursor, crosshair); }
-.remote-control-surface[data-direct-touch],
+.remote-control-surface[data-touchpad],
 .remote-control-touchpad { touch-action: none; -webkit-touch-callout: none; user-select: none; }
 .remote-control-surface[data-touch-mode="scroll"] { cursor: var(--remote-control-direct-cursor, ns-resize); }
 .remote-control-surface:focus-visible,
@@ -59,6 +97,7 @@
   .remote-control-surface:not([data-pointer]) .remote-control-cursor:not([hidden]) { display: block; }
 }
 @media (any-pointer: coarse) {
-  .remote-control-bar .remote-control-touch, .remote-control-touchpad { display: inline-flex; }
-  .remote-control-bar button { min-height: 44px; }
+  :is(.remote-control-bar, .remote-control-floating) .remote-control-touch, .remote-control-touchpad { display: inline-flex; }
+  :is(.remote-control-bar, .remote-control-floating) button { min-height: 44px; }
+  .remote-control-text textarea { font-size: max(1rem, 16px); }
 }

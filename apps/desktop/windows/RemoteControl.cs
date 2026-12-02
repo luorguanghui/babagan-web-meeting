@@ -14,24 +14,26 @@ using System.Windows.Forms;
 
 namespace Babagan {
   internal sealed class RemoteCaptionButtons {
-    internal const int Down = 0x00A1, Up = 0x00A2, ClientUp = 0x0202, Minimize = 8, Maximize = 9;
+    internal const int Up = 0x00A2, ClientUp = 0x0202, Minimize = 8, Maximize = 9;
     private int pressed;
     private Point? pressedPosition;
 
     internal bool IsPressed { get { return pressed != 0; } }
     internal void Reset() { pressed = 0; pressedPosition = null; }
 
-    internal bool Handle(int message, int hit, bool remoteInput, out int action, Point? ownedPosition = null) {
+    internal static bool IsDown(int message) { return message == 0x00A1 || message == 0x00A3; } // WM_NCLBUTTONDOWN/DBLCLK.
+
+    internal bool Handle(int message, int hit, bool hasGrant, out int action, Point? ownedPosition = null) {
       action = 0;
-      if (message == Down) {
-        pressed = remoteInput && (hit == Minimize || hit == Maximize) ? hit : 0;
+      if (IsDown(message)) {
+        pressed = hasGrant && (hit == Minimize || hit == Maximize) ? hit : 0;
         pressedPosition = pressed != 0 ? ownedPosition : null;
         return pressed != 0;
       }
       if (message == Up || message == ClientUp) {
         // The routed nonclient down can disagree with a later WM_NCHITTEST at the same point.
         bool samePoint = pressedPosition.HasValue && pressedPosition == ownedPosition;
-        if (remoteInput && pressed != 0 && (hit == pressed || samePoint)) action = pressed;
+        if (hasGrant && pressed != 0 && (hit == pressed || samePoint)) action = pressed;
         Reset();
         return action != 0;
       }
@@ -132,6 +134,7 @@ namespace Babagan {
     }
     internal bool Privileged { get; private set; }
     internal bool Busy { get { return !tail.IsCompleted; } }
+    internal bool IsRevoked { get { return Volatile.Read(ref authority) == Revoked; } }
 
     internal Task<bool> CheckReady() { return Enqueue(() => !backend.HasHeldInput && backend.IsDesktopEligible()); }
     internal Task<bool> CheckDesktop() { return Enqueue(backend.IsDesktopEligible); }
@@ -179,7 +182,7 @@ namespace Babagan {
     DesktopConsentNotice consent;
     DesktopActivityNotice activity;
     TaskCompletionSource<bool> approval;
-    bool approving, disposed;
+    bool approving, disposed, clipboardBusy;
 
     internal RemoteControl(Form meeting, Func<bool> sharing, Action<string> stopped, Func<IRemoteInputBackend> privilegedBackend = null) {
       this.meeting = meeting;
@@ -221,6 +224,7 @@ namespace Babagan {
         var detail = session.Privileged
           ? "请确认请求人身份。允许后，对方可用键盘和鼠标操作这台电脑（含管理员窗口与 UAC 弹窗），你可以随时停止控制。"
           : "请确认请求人身份。允许后，对方可用键盘和鼠标操作这台电脑，你可以随时停止控制。";
+        detail += "远控期间，对方也可按需交换普通桌面的纯文本剪贴板。";
         consent = new DesktopConsentNotice(meeting, "允许远程控制？", detail,
           "允许远程控制", "拒绝", () => Approve(id, name, decision), () => lease.Stop(id), "请求人  " + name, "Babagan · 远程协助");
         consent.Show();
@@ -255,6 +259,22 @@ namespace Babagan {
     }
 
     internal bool Pulse(string id) { return lease.Pulse(id); }
+    internal async Task<object> ExchangeClipboard(string id, string text = null) {
+      if (!lease.AcceptsInput(id) || clipboardBusy || !meeting.IsHandleCreated
+          || text != null && (!RemoteClipboard.ValidText(text) || text.Length == 0)) return new { ok = false };
+      var session = current;
+      var owner = meeting.Handle;
+      clipboardBusy = true;
+      try {
+        var response = await Task.Run<object>(() => {
+          if (!RemoteInput.IsOrdinaryDesktop() || session.IsRevoked) return new { ok = false };
+          if (text != null) return new { ok = RemoteClipboard.Write(owner, text) };
+          var received = RemoteClipboard.Read();
+          return new { ok = received != null, text = received };
+        });
+        return session == current && lease.AcceptsInput(id) ? response : new { ok = false };
+      } finally { clipboardBusy = false; }
+    }
     internal void Stop(string id = null) { lease.Stop(id); }
     internal bool HasActiveGrant() {
       lease.Check();

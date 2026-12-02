@@ -59,7 +59,7 @@ const click = (button: 0 | 2, point = center) => [
 const directCursor = (surface: HTMLElement) => surface.style.getPropertyValue('--remote-control-direct-cursor');
 
 describe('remote touchpad', () => {
-  beforeEach(() => vi.useFakeTimers());
+  beforeEach(() => vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'requestAnimationFrame', 'cancelAnimationFrame', 'performance'] }));
   afterEach(() => { cleanup(); vi.useRealTimers(); });
 
   it('only forwards phone touches from the separate pad in windowed mode', () => {
@@ -149,16 +149,16 @@ describe('remote touchpad', () => {
     expect(inputs()).toEqual([{ kind: 'move', x: 39_321, y: 38_593 }]);
   });
 
-  it('sends the first movement immediately and coalesces a burst to its latest position', () => {
+  it('sends the first movement immediately and sends the newest position without waiting for a paint', () => {
     const { touch, inputs } = setup();
     touch('down', 100, 140);
     touch('move', 120, 140);
     expect(inputs()).toEqual([{ kind: 'move', x: 36_044, y: 32_768 }]);
     touch('move', 130, 140);
     touch('move', 140, 140);
-    advance(35);
-    touch('up', 140, 140);
+    advance(15);
     expect(inputs()).toEqual([{ kind: 'move', x: 36_044, y: 32_768 }, { kind: 'move', x: 39_321, y: 32_768 }]);
+    touch('up', 140, 140);
   });
 
   it('sends consecutive clicks at the cursor during a rapid double tap', () => {
@@ -243,7 +243,7 @@ describe('remote touchpad', () => {
   });
 });
 
-describe('fullscreen direct touch', () => {
+describe('fullscreen touchpad', () => {
   beforeEach(() => vi.useFakeTimers());
   afterEach(() => { cleanup(); vi.useRealTimers(); });
 
@@ -342,36 +342,31 @@ describe('fullscreen direct touch', () => {
     } finally { act(dispose); }
   });
 
-  it('maps a swipe to the position on the rendered image without pressing a mouse button', () => {
+  it('adds the swipe delta to the current cursor without pressing a button', () => {
     const { touch, inputs } = setup(true);
     touch('down', 100, 140);
     touch('move', 160, 170);
     touch('up', 160, 170);
-    expect(inputs()).toEqual([{ kind: 'move', x: 16_384, y: 32_768 }]);
+    expect(inputs()).toEqual([{ kind: 'move', x: 42_598, y: 41_506 }]);
   });
 
-  it('clicks the image and aligns rapid nearby taps for Windows double-click recognition', () => {
+  it('clicks the cursor on rapid taps at different places on the screen', () => {
     const { touch, inputs } = setup(true);
     touch('down', 160, 170);
     touch('up', 161, 171);
     advance(80);
-    touch('down', 167, 172);
-    touch('up', 167, 172);
-    const point = { x: 16_384, y: 32_768 };
-    expect(inputs()).toEqual([...click(0, point), ...click(0, point)]);
+    touch('down', 400, 210);
+    touch('up', 400, 210);
+    expect(inputs()).toEqual([...click(0), ...click(0)]);
   });
 
-  it('ignores letterboxing and releases the held button when fullscreen ends', () => {
+  it('uses the letterbox as part of the pad and releases a long press on fullscreen exit', () => {
     const { touch, inputs, setFullscreen } = setup(true);
     touch('down', 160, 50);
-    advance(500);
-    touch('up', 160, 50);
-    expect(inputs()).toEqual([]);
-    touch('down', 160, 170);
     advance(420);
     setFullscreen(false);
     touch('up', 160, 170, screen.getByRole('application', { name: /^Remote desktop/ }));
-    expect(inputs()).toEqual([{ kind: 'button', x: 16_384, y: 32_768, button: 0, down: true }, { kind: 'release' }]);
+    expect(inputs()).toEqual([click(0)[0], { kind: 'release' }]);
   });
 });
 
@@ -389,13 +384,15 @@ it('sends a complete remote shortcut and commits composed text only on submissio
     ]);
     send.mockClear();
     const edit = screen.getByRole('textbox');
+    expect(document.activeElement).toBe(edit);
+    expect(edit.getAttribute('enterkeyhint')).toBe('send');
     fireEvent.compositionStart(edit);
     fireEvent.change(edit, { target: { value: 'ni' } });
     fireEvent.submit(edit.closest('form')!);
     expect(send).not.toHaveBeenCalled();
     fireEvent.compositionEnd(edit);
     fireEvent.change(edit, { target: { value: '你好' } });
-    fireEvent.keyDown(edit, { key: 'Enter', ctrlKey: true });
+    fireEvent.keyDown(edit, { key: 'Enter' });
     expect(send.mock.calls).toEqual([[{ kind: 'text', text: '你好' }]]);
   } finally { view.unmount(); }
 });

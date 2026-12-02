@@ -43,6 +43,7 @@ RTP_VIDEO_MTU = 1200
 COMPACT_IPV6_VIDEO_MTU = 1160
 DIRECT_CANDIDATES = frozenset(('host', 'srflx', 'prflx'))
 CONTROL_LABEL = 'babagan-remote-control-v1'
+MAX_REMOTE_CONTROL_MESSAGE_LENGTH = 16_384
 CURSOR_SDP_ATTRIBUTE = 'a=x-babagan-remote-cursor:1'
 TWCC_URI = 'http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01'
 _FAKE_IPV4_NET = ipaddress.IPv4Network('198.18.0.0/15')
@@ -1363,7 +1364,7 @@ class Sender:
             self.publish_estimate()
         elif kind == 'control':
             message = command['message']
-            if isinstance(message, str) and len(message) <= 2048 and self.can_send_control():
+            if isinstance(message, str) and len(message) <= MAX_REMOTE_CONTROL_MESSAGE_LENGTH and self.can_send_control():
                 self.channel.send_string_full(message)
         elif kind == 'cursor-mode':
             epoch, show_cursor = command.get('epoch'), command.get('showCursor')
@@ -2295,7 +2296,7 @@ class Sender:
 
     def receive_control(self, _, message):
         def publish():
-            if self.can_send_control() and len(message) <= 2048:
+            if self.can_send_control() and len(message) <= MAX_REMOTE_CONTROL_MESSAGE_LENGTH:
                 self.events.emit('control', message=message)
             return False
         self.glib.idle_add(publish)

@@ -120,6 +120,42 @@ it('forwards a cursor change only after the secure-capable GPU sidecar advertise
   }
 });
 
+it('carries bounded clipboard messages in both directions through the native RTP bridge', async () => {
+  const child = new EventEmitter();
+  const stdin = new PassThrough(), stdout = new PassThrough();
+  const kill = vi.fn(() => { queueMicrotask(() => child.emit('close')); return true; });
+  const writes: Buffer[] = [];
+  stdin.on('data', (chunk: Buffer) => writes.push(chunk));
+  vi.mocked(spawn).mockReturnValueOnce(Object.assign(child, { stdin, stdout, stderr: new PassThrough(), kill }) as unknown as ChildProcess);
+  const runtime = createGstreamerRtpRuntime({ BABAGAN_GSTREAMER_PYTHON: 'isolated-python' })!;
+  const sessions = new CaptureGstreamerRtpSessions(runtime,
+    { type: 'format', format: 'D3D11', width: 320, height: 180, frameRate: 60 }, ['av1'], { monitorHandle: '65537' });
+  const socket = Object.assign(new EventEmitter(), {
+    readyState: WebSocket.OPEN, bufferedAmount: 0, send: vi.fn(), close: vi.fn(), terminate: vi.fn()
+  }) as unknown as WebSocket;
+  const send = (message: object) => socket.emit('message', Buffer.from(JSON.stringify(message)), false);
+  sessions.accept(socket);
+  try {
+    send({ type: 'start', codec: 'av1', maxBitrate: 5_000_000, audio: false, remoteControl: true,
+      iceServers: [], iceTransportPolicy: 'all' });
+    const message = JSON.stringify({ type: 'clipboard-write', id: '3b907392-8626-4dc3-93c7-e24c8efe6f9c',
+      requestId: 'bbb4c2e2-e3fa-4ae4-8eb2-39364858a54d', text: '\u0001'.repeat(2_048) });
+    expect(Buffer.byteLength(message)).toBeGreaterThan(8192);
+    const command = { type: 'control', message };
+    writes.length = 0;
+    send(command);
+    const record = Buffer.concat(writes);
+    expect(record[4]).toBe('J'.charCodeAt(0));
+    expect(JSON.parse(record.subarray(5).toString('utf8'))).toEqual(command);
+    stdout.write(JSON.stringify(command) + '\n');
+    expect(socket.send).toHaveBeenLastCalledWith(JSON.stringify(command));
+    send({ type: 'control', message: 'a'.repeat(16_385) });
+    expect(socket.close).toHaveBeenCalled();
+  } finally {
+    await sessions.stop();
+  }
+});
+
 it('admits a codec replacement while the old sender is still retiring', async () => {
   const processes: { finish: () => void; stop: () => void }[] = [];
   const start = vi.fn<NativeRtpRuntime['start']>((_format, _options, onEvent) => {

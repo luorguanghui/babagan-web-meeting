@@ -1,6 +1,6 @@
 import type { ClientHost } from '../client/host-bridge.js';
-import { parseRemoteControlMessage, sendRemoteControlMessage, supersedesRemoteHover, REMOTE_LEASE_TIMEOUT_MS, REMOTE_REQUEST_TIMEOUT_MS,
-  type RemoteControlMessage, type RemoteCursorShape, type RemoteEndReason, type RemoteInput } from './remote-control-protocol.js';
+import { isRemoteClipboardText, parseRemoteControlMessage, sendRemoteControlMessage, supersedesRemoteHover, REMOTE_LEASE_TIMEOUT_MS, REMOTE_REQUEST_TIMEOUT_MS,
+  type RemoteClipboardRequest, type RemoteClipboardResult, type RemoteControlMessage, type RemoteCursorShape, type RemoteEndReason, type RemoteInput } from './remote-control-protocol.js';
 
 export type RemoteCaptureCursorEvent =
   | { type: 'cursor-mode-applied'; epoch: number; showCursor: false; rtpTimestamp: number; shape: RemoteCursorShape }
@@ -39,9 +39,14 @@ interface HostSession {
   nativeHost: ClientHost;
   unsubscribe: () => void;
   active: boolean;
-  pending: Array<RemoteInput | null>;
+  pending: RemoteInput[];
   pressedButtons: Set<number>;
   draining: boolean;
+  pulsePending: boolean;
+  clipboardSupported: boolean;
+  clipboardPending: boolean;
+  clipboardWindow: number;
+  clipboardCount: number;
   cursor?: { phase: 'pending' | 'local' | 'resetting' | 'restoring' | 'video'; epoch: number };
   cursorResetTimer?: ReturnType<typeof setTimeout>;
   rateWindow: number;
@@ -147,7 +152,12 @@ export class RemoteControlHost {
       if (!session || session.link !== link || session.id !== message.id) return;
       if (message.type === 'cancel') this.end(session, 'ended');
       else if (session.active) {
-        if (message.type === 'input' || message.type === 'pulse') this.enqueue(session, message.type === 'input' ? message.event : null);
+        if (message.type === 'input' || message.type === 'pulse') {
+          if (!this.acceptInputMessage(session)) return;
+          if (message.type === 'input') this.enqueue(session, message.event);
+          else void this.pulse(session);
+        }
+        else if (message.type === 'clipboard-read' || message.type === 'clipboard-write') void this.exchangeClipboard(session, message);
         else if (message.type === 'cursor-ready' && !session.cursor) this.startLocalCursor(session);
         else if (message.type === 'cursor-reset-ack') this.restoreAfterCursorReset(session, message.epoch);
       }
@@ -184,7 +194,8 @@ export class RemoteControlHost {
     this.nextPromptAt = Date.now() + 5_000;
     const nativeId = crypto.randomUUID();
     const session: HostSession = {
-      id, nativeId, link, nickname, nativeHost, active: false, pending: [], pressedButtons: new Set(), draining: false,
+      id, nativeId, link, nickname, nativeHost, active: false, pending: [], pressedButtons: new Set(), draining: false, pulsePending: false,
+      clipboardSupported: false, clipboardPending: false, clipboardWindow: Date.now(), clipboardCount: 0,
       rateWindow: Date.now(), messageCount: 0,
       unsubscribe: nativeHost.subscribe(event => {
         if (event.event === 'remoteControl.stopped' && event.sessionId === nativeId) this.end(session, 'ended', false);
@@ -194,8 +205,10 @@ export class RemoteControlHost {
     this.updateStatus();
     let allowed = false;
     try {
-      const result = await nativeHost.request<{ allowed: boolean }>('remoteControl.request', { sessionId: nativeId, nickname }, { timeoutMs: REMOTE_REQUEST_TIMEOUT_MS - 1_000 });
+      const result = await nativeHost.request<{ allowed: boolean; clipboard?: boolean }>('remoteControl.request',
+        { sessionId: nativeId, nickname }, { timeoutMs: REMOTE_REQUEST_TIMEOUT_MS - 1_000 });
       allowed = result?.allowed === true;
+      session.clipboardSupported = result?.clipboard === true;
     } catch {
       if (this.current === session) this.end(session, 'unavailable');
       return;
@@ -208,7 +221,32 @@ export class RemoteControlHost {
     }
     session.active = true;
     session.rateWindow = Date.now();
+    if (session.clipboardSupported) link.transport.send({ type: 'clipboard-ready', id });
     this.updateStatus();
+  }
+
+  private async exchangeClipboard(session: HostSession, message: RemoteClipboardRequest): Promise<void> {
+    if (!session.clipboardSupported) return;
+    const { id, nativeId: sessionId, link, nativeHost } = session;
+    const reply = (result: RemoteClipboardResult) =>
+      link.transport.send({ type: 'clipboard-result', id, requestId: message.requestId, ...result });
+    const now = Date.now();
+    if (now - session.clipboardWindow >= 1_000) { session.clipboardWindow = now; session.clipboardCount = 0; }
+    if (session.clipboardPending || session.clipboardCount >= 4) { reply({ ok: false }); return; }
+    session.clipboardCount++;
+    session.clipboardPending = true;
+    let response: RemoteClipboardResult = { ok: false };
+    try {
+      const writing = message.type === 'clipboard-write';
+      const result = await nativeHost.request<{ ok: boolean; text?: unknown }>(writing ? 'remoteControl.clipboardWrite' : 'remoteControl.clipboardRead',
+        writing ? { sessionId, text: message.text } : { sessionId }, { timeoutMs: 1_500 });
+      if (result?.ok === true) {
+        if (writing) response = { ok: true };
+        else if (isRemoteClipboardText(result.text)) response = { ok: true, text: result.text };
+      }
+    } catch { /* Clipboard access can fail while the input grant is still valid. */ }
+    finally { session.clipboardPending = false; }
+    if (this.current === session && link.isAvailable()) reply(response);
   }
 
   private startLocalCursor(session: HostSession): void {
@@ -272,37 +310,52 @@ export class RemoteControlHost {
     }
   }
 
-  private enqueue(session: HostSession, event: RemoteInput | null): void {
+  private acceptInputMessage(session: HostSession): boolean {
     const now = Date.now();
     if (now - session.rateWindow >= 1_000) { session.rateWindow = now; session.messageCount = 0; }
-    if (++session.messageCount > 240 || session.pending.length >= 48) {
+    if (++session.messageCount <= 240) return true;
+    this.end(session, 'unavailable');
+    return false;
+  }
+
+  private async pulse(session: HostSession): Promise<void> {
+    if (session.pulsePending) return;
+    session.pulsePending = true;
+    const { link, nativeHost, nativeId, id } = session;
+    try {
+      const result = await nativeHost.request<{ ok: boolean }>('remoteControl.pulse', { sessionId: nativeId }, { timeoutMs: 1_500 });
+      if (this.current === session && (result?.ok !== true || !link.transport.send({ type: 'ack', id }))) {
+        this.end(session, 'unavailable');
+      }
+    } catch { if (this.current === session) this.end(session, 'unavailable'); }
+    finally { session.pulsePending = false; }
+  }
+
+  private enqueue(session: HostSession, event: RemoteInput): void {
+    if (session.pending.at(-1)?.kind === 'move'
+      && (event.kind === 'move' || (session.pressedButtons.size === 0 && supersedesRemoteHover(event)))) session.pending.pop();
+    if (session.pending.length >= 48) {
       this.end(session, 'unavailable');
       return;
     }
-    if (event && (event.kind === 'move' || (session.pressedButtons.size === 0 && supersedesRemoteHover(event)))) {
-      // Heartbeats renew the lease without ordering cursor positions.
-      const lastInput = session.pending.findLastIndex(pending => pending !== null);
-      if (session.pending[lastInput]?.kind === 'move') session.pending.splice(lastInput, 1);
-    }
-    if (event?.kind === 'button') {
+    if (event.kind === 'button') {
       if (event.down) session.pressedButtons.add(event.button);
       else session.pressedButtons.delete(event.button);
-    } else if (event?.kind === 'release') session.pressedButtons.clear();
+    } else if (event.kind === 'release') session.pressedButtons.clear();
     session.pending.push(event);
     if (!session.draining) void this.drain(session);
   }
 
   private async drain(session: HostSession): Promise<void> {
     session.draining = true;
-    const { link, nativeHost, nativeId, id } = session;
+    const { link, nativeHost, nativeId } = session;
     try {
       while (this.current === session && session.pending.length) {
         if (!link.isAvailable()) { this.end(session, 'unavailable'); return; }
-        const event = session.pending.shift();
-        const params = { sessionId: nativeId, ...(event ? { event } : {}) };
-        const result = await nativeHost.request<{ ok: boolean }>(event ? 'remoteControl.input' : 'remoteControl.pulse', params, { timeoutMs: 1_500 });
+        const event = session.pending.shift()!;
+        const result = await nativeHost.request<{ ok: boolean }>('remoteControl.input', { sessionId: nativeId, event }, { timeoutMs: 1_500 });
         if (this.current !== session) return;
-        if (result?.ok !== true || (!event && !link.transport.send({ type: 'ack', id }))) {
+        if (result?.ok !== true) {
           this.end(session, 'unavailable');
           return;
         }

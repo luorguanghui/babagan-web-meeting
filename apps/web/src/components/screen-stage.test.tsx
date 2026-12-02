@@ -2,6 +2,7 @@ import '@testing-library/jest-dom/vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi, type Mock } from 'vitest';
 
+import { RemoteControlViewer } from '../meeting/remote-control-viewer.js';
 import { ScreenStage } from './screen-stage.js';
 
 type AttachDetach = (element: HTMLMediaElement) => HTMLMediaElement;
@@ -65,6 +66,23 @@ afterEach(() => {
   cleanup();
   vi.useRealTimers();
   vi.unstubAllGlobals();
+});
+
+it('offers a floating request in fullscreen and restores the normal controls on exit', async () => {
+  const viewer = new RemoteControlViewer();
+  const request = vi.spyOn(viewer, 'request');
+  render(<ScreenStage stream={makeStream()} remoteControl={{ viewer, status: { phase: 'ready' } }} />);
+  const stage = screen.getByRole('region', { name: 'Shared screen stage' });
+  Object.assign(stage, { requestFullscreen: undefined, showPopover: vi.fn(), hidePopover: vi.fn() });
+  expect(screen.getByRole('button', { name: 'Request remote control' }).closest('.remote-control-bar')).not.toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'View shared screen fullscreen' }));
+  const exit = await screen.findByRole('button', { name: 'Exit full screen' });
+  const floatingRequest = screen.getByRole('button', { name: 'Request remote control' });
+  expect(floatingRequest.closest('.remote-control-bar')).toBeNull();
+  fireEvent.click(floatingRequest);
+  expect(request).toHaveBeenCalledTimes(1);
+  fireEvent.click(exit);
+  expect(screen.getByRole('button', { name: 'Request remote control' }).closest('.remote-control-bar')).not.toBeNull();
 });
 
 describe('screen stage dual-source rendering', () => {
