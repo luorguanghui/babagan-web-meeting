@@ -40,6 +40,8 @@ export function RemoteControlBar({ viewer, status, touchMode, onTouchMode, stopR
   const [keyboard, setKeyboard] = useState(false);
   const [text, setText] = useState('');
   const [textSent, setTextSent] = useState(false);
+  const cursor = useSyncExternalStore(viewer.subscribe, viewer.getCursorSnapshot);
+  const gameCursorOnly = useSyncExternalStore(viewer.subscribe, viewer.getGameCursorOnly);
   const composing = useRef(false);
 
   if (status.phase === 'unavailable') return <div className="remote-control-bar">
@@ -57,6 +59,8 @@ export function RemoteControlBar({ viewer, status, touchMode, onTouchMode, stopR
   return <div className="remote-control-bar remote-control-active">
     <div className="remote-control-actions">
       <p role="status" className="remote-control-active-label">{t('remote.active')}</p>
+      {cursor && cursor !== 'video' && <button type="button" className="secondary" aria-pressed={gameCursorOnly}
+        onClick={() => viewer.setGameCursorOnly(!gameCursorOnly)}>{t('remote.gameCursorOnly')}</button>}
       <button type="button" className="secondary remote-control-touch" aria-pressed={touchMode === 'right'} onClick={() => onTouchMode(touchMode === 'right' ? 'pointer' : 'right')}><Pointer size={16} aria-hidden="true" />{t('remote.rightClick')}</button>
       <button type="button" className="secondary remote-control-touch" aria-pressed={touchMode === 'scroll'} onClick={() => onTouchMode(touchMode === 'scroll' ? 'pointer' : 'scroll')}><MoveVertical size={16} aria-hidden="true" />{t('remote.scroll')}</button>
       <button type="button" className="secondary" aria-expanded={keyboard} onClick={() => setKeyboard(current => !current)}><Keyboard size={17} aria-hidden="true" />{t('remote.keyboard')}</button>

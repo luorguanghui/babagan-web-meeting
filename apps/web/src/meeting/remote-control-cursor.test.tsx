@@ -111,6 +111,12 @@ describe('remote cursor metadata', () => {
       receive({ type: 'cursor-state', id, epoch: 1, shape: 'text' });
       viewer.observeVideoFrame(stream, 6);
       expect(viewer.getCursorSnapshot()).toBe('text');
+      viewer.setGameCursorOnly(true);
+      expect(viewer.getCursorSnapshot()).toBe('hidden');
+      receive({ type: 'cursor-state', id, epoch: 1, shape: 'hand' });
+      expect(viewer.getCursorSnapshot()).toBe('hidden');
+      viewer.setGameCursorOnly(false);
+      expect(viewer.getCursorSnapshot()).toBe('hand');
 
       receive({ type: 'cursor-state', id, epoch: 1, shape: 'hidden' });
       expect(viewer.getCursorSnapshot()).toBe('hidden');

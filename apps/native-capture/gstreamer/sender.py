@@ -24,6 +24,7 @@ if __name__ == '__main__' and sys.flags.isolated:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import gpu_video
+from cursor_bitmap import CursorBitmap
 
 MAX_RECORD = 2 * 1024 * 1024 + 9
 MAX_COMMAND_BYTES = 256 * 1024
@@ -491,6 +492,7 @@ def windows_cursor_shape_probe():
         load.restype = wintypes.HANDLE
         query.argtypes = (ctypes.POINTER(CursorInfo),)
         query.restype = wintypes.BOOL
+        bitmap = CursorBitmap(user)
     except (AttributeError, OSError):
         return None
     standard = ((32512, 'arrow'), (32513, 'text'), (32514, 'wait'), (32515, 'crosshair'), (32642, 'nwse-resize'),
@@ -501,18 +503,25 @@ def windows_cursor_shape_probe():
         handle = load(None, resource)
         if handle:
             handles[handle] = None if handle in handles else shape
-    if not any(handles.values()):
-        return None
+    last_handle, last_shape, checked_at = None, None, 0.0
 
     def sample():
+        nonlocal last_handle, last_shape, checked_at
         info = CursorInfo(size=ctypes.sizeof(CursorInfo))
         if not query(ctypes.byref(info)):
             return None
-        if info.flags in (0, 2):  # Hidden or suppressed by touch/pen.
+        if info.flags & 2:  # Touch/pen suppression does not signify an application-drawn cursor.
+            return handles.get(info.handle) or 'arrow'
+        if not (info.flags & 1) or not info.handle:
             return 'hidden'
-        if info.flags == 1:  # CURSOR_SHOWING
-            return handles.get(info.handle)
-        return None
+        now = time.monotonic()
+        if info.handle != last_handle or now - checked_at >= 1:
+            visible = bitmap.visible(info.handle)
+            if visible is None:
+                return None
+            last_handle, checked_at = info.handle, now
+            last_shape = (handles.get(info.handle) or 'arrow') if visible else 'hidden'
+        return last_shape
 
     return sample
 
@@ -1466,10 +1475,7 @@ class Sender:
             self.gpu_video.request_cursor_mode(True, self.cursor_epoch)
 
     def sample_cursor_shape(self):
-        shape = self.cursor_shape_probe() if self.cursor_shape_probe is not None else None
-        # Windows can hide its pointer while typing or suppress it during touch input.
-        # Retain a visible local pointer when a shape is hidden or cannot be mapped.
-        return None if shape == 'hidden' else shape
+        return self.cursor_shape_probe() if self.cursor_shape_probe is not None else None
 
     def publish_cursor_shape(self):
         if self.cursor_shape is not None:

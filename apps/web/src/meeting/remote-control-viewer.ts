@@ -35,13 +35,20 @@ export class RemoteControlViewer {
   private cursorMode?: RemoteCursorModeMessage;
   private presentedCursorMode?: RemoteCursorModeMessage;
   private lastVideoRtpTimestamp?: number;
+  private gameCursorOnly = false;
 
   getSnapshot = () => this.status;
   getCursorResetSnapshot = () => this.cursorResetEpoch;
+  getGameCursorOnly = () => this.gameCursorOnly;
+  setGameCursorOnly = (enabled: boolean) => {
+    if (this.status?.phase !== 'active' || enabled === this.gameCursorOnly) return;
+    this.gameCursorOnly = enabled;
+    for (const listener of this.listeners) listener();
+  };
   getCursorSnapshot = () => {
     if (this.status?.phase !== 'active') return undefined;
-    return this.link?.supportsLocalCursor && this.cursorStream === this.link.getStream() && this.presentedCursorMode?.mode === 'local'
-      ? this.presentedCursorMode.shape : 'video';
+    if (!this.link?.supportsLocalCursor || this.cursorStream !== this.link.getStream() || this.presentedCursorMode?.mode !== 'local') return 'video';
+    return this.gameCursorOnly ? 'hidden' : this.presentedCursorMode.shape;
   };
   subscribe = (listener: () => void) => { this.listeners.add(listener); return () => this.listeners.delete(listener); };
   isEngagedOn = (peer: RTCPeerConnection): boolean => this.link?.pc === peer && this.id !== undefined;
@@ -239,6 +246,7 @@ export class RemoteControlViewer {
       this.formerCursorGrant = { id, link };
     }
     this.id = undefined;
+    this.gameCursorOnly = false;
     this.pendingMove = undefined;
     this.pressedButtons.clear();
     this.cursorStream = undefined;

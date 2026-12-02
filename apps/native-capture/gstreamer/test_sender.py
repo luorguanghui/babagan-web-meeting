@@ -49,10 +49,15 @@ class SenderProtocolTest(unittest.TestCase):
         active.events.emit.reset_mock()
         active.cursor_shape_probe.return_value = None
         self.assertTrue(active.publish_cursor_shape())
+        active.events.emit.assert_not_called()
         active.cursor_shape_probe.return_value = 'hidden'
         self.assertTrue(active.publish_cursor_shape())
-        self.assertEqual(active.cursor_shape, (5, 'text'))
-        active.events.emit.assert_not_called()
+        self.assertTrue(active.publish_cursor_shape())
+        active.events.emit.assert_called_once_with('cursor-shape', epoch=5, shape='hidden')
+        active.cursor_shape_probe.return_value = 'arrow'
+        self.assertTrue(active.publish_cursor_shape())
+        self.assertEqual(active.events.emit.call_args, call('cursor-shape', epoch=5, shape='arrow'))
+        active.events.emit.reset_mock()
         active.gpu_video.cursor_separation_available = False
         self.assertFalse(active.publish_cursor_shape())
         active.events.emit.assert_called_once_with('cursor-unavailable', epoch=5)
@@ -159,18 +164,18 @@ class SenderProtocolTest(unittest.TestCase):
         active.gpu_video.request_cursor_mode.assert_called_once_with(True, 2)
         active.glib.timeout_add.assert_not_called()
 
-    def test_unrecognized_initial_cursor_uses_local_arrow(self):
+    def test_grant_inside_game_starts_hidden_at_first_clean_frame(self):
         active = sender.Sender((Mock(), Mock(), Mock(), Mock(), Mock()), Mock())
         active.pipeline = Mock()
         active.gpu_video = Mock()
         active.cursor_negotiated = True
         active.can_send_control = Mock(return_value=True)
-        active.cursor_shape_probe = Mock(return_value=None)
+        active.cursor_shape_probe = Mock(return_value='hidden')
         active.command({'type': 'cursor-mode', 'epoch': 8, 'showCursor': False})
         active.gpu_video.request_cursor_mode.assert_called_once_with(False, 1)
         active.gpu_video.take_cursor_mode_applied.return_value = {'epoch': 1, 'showCursor': False, 'rtpTimestamp': 9000}
         self.assertFalse(active.publish_cursor_mode())
-        active.events.emit.assert_called_once_with('cursor-mode-applied', epoch=8, showCursor=False, rtpTimestamp=9000, shape='arrow')
+        active.events.emit.assert_called_once_with('cursor-mode-applied', epoch=8, showCursor=False, rtpTimestamp=9000, shape='hidden')
 
     def test_accepts_binary_and_json_records(self):
         body = b'K' + struct.pack('>Q', 1790000000000000) + b'\x01\x02'

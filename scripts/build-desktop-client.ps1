@@ -63,7 +63,7 @@ const viteRequire = createRequire(require.resolve('vite/package.json'));
 const { build } = await import(pathToFileURL(viteRequire.resolve('esbuild')).href);
 await mkdir(resolve(output, 'apps/native-capture/dist'), { recursive: true });
 await mkdir(resolve(output, 'apps/native-capture/gstreamer'), { recursive: true });
-for (const name of ['sender.py', 'gpu_video.py']) {
+for (const name of ['sender.py', 'gpu_video.py', 'cursor_bitmap.py']) {
   await copyFile(resolve(root, 'apps/native-capture/gstreamer', name), resolve(output, 'apps/native-capture/gstreamer', name));
 }
 await build({ entryPoints: [resolve(root, 'apps/native-capture/src/desktop-host.ts')], outfile: resolve(output, 'apps/native-capture/dist/desktop-host.js'), bundle: true, platform: 'node', format: 'esm', target: 'node24', banner: { js: 'import { createRequire } from "node:module"; const require = createRequire(import.meta.url);' }, logLevel: 'warning' });
