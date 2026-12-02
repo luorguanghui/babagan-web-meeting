@@ -158,7 +158,7 @@ const iceAge = () => Type.Integer({ minimum: 0, maximum: SCREEN_SHARE_ICE_AGE_MA
 const icePolicy = textEnum('all', 'relay');
 const iceCandidate = textEnum('host', 'srflx', 'prflx', 'relay');
 const iceRetryReason = textEnum('manual', 'settings', 'direct-probe', 'media-stalled', 'media-quality',
-  'negotiation-timeout', 'description-error', 'ice-disconnected', 'ice-failed');
+  'ipv4-probe', 'ipv4-unreachable', 'negotiation-timeout', 'description-error', 'ice-disconnected', 'ice-failed');
 const iceAdapter = textEnum('wifi', 'ethernet', 'cellular', 'vpn', 'bluetooth');
 const IceEvidenceSchema = Type.Object({
   directChecksReceived: iceCounter(),
@@ -174,7 +174,7 @@ const IceEvidenceSchema = Type.Object({
 const IceQualitySchema = Type.Object({
   requestedPolicy: icePolicy,
   appliedPolicy: icePolicy,
-  policyReason: textEnum('default', 'viewer-turn', 'cloudflare-recovery'),
+  policyReason: textEnum('default', 'viewer-turn', 'cloudflare-recovery', 'ipv6-loss'),
   state: Type.Optional(textEnum('new', 'checking', 'connected', 'completed', 'disconnected', 'failed', 'closed')),
   gatheringState: Type.Optional(textEnum('new', 'gathering', 'complete')),
   ageMs: iceAge(),

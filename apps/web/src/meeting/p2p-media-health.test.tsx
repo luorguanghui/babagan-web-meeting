@@ -29,7 +29,7 @@ function report(
 describe('inspectP2pMediaHealth', () => {
   it('returns direct video counters for a non-relay selected pair', () => {
     expect(inspectP2pMediaHealth(report('srflx'))).toEqual({
-      path: 'direct',
+      path: 'direct', pairId: 'pair',
       bytesReceived: 1_200,
       framesDecoded: 3,
       packetsReceived: 80,

@@ -867,11 +867,12 @@ export function MeetingRoomPage({
         }
         void hybridShareRef.current?.setViewerScreenTransport(from, transport).catch(() => setNotice(t('room.shareFailed')));
       },
-      onRetry: (from, restartGeneration) => {
+      onRetry: (from, restartGeneration, route) => {
         // While we are the sharer, a retry request belongs to the share
         // session; as a viewer the request would be our own button's echo
         // (which the server forwards only to the sharer anyway).
-        if (restartGeneration === undefined) p2pShareRef.current?.handleRetry(from);
+        if (route && restartGeneration) p2pShareRef.current?.handleRetry(from, restartGeneration, route);
+        else if (restartGeneration === undefined) p2pShareRef.current?.handleRetry(from);
         else p2pShareRef.current?.handleRetry(from, restartGeneration);
       },
       onBye: (from, reason) => {

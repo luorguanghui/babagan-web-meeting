@@ -1,4 +1,4 @@
-import type { P2pTurnProvider } from '@meeting/contracts';
+import type { P2pRecoveryRoute, P2pTurnProvider } from '@meeting/contracts';
 
 import { iceCredentialsExpireSoon } from './ice-credentials.js';
 
@@ -32,6 +32,43 @@ export function hasIpv6FirstSdp(sdp: string): boolean {
 export function markIpv6FirstSdp(sdp: string): string {
   if (hasIpv6FirstSdp(sdp)) return sdp;
   return sdp.replace(/(\r?\n)(?=m=)/, `$1${IPV6_FIRST_ATTRIBUTE}$1`);
+}
+
+const RECOVERY_ROUTE_ATTRIBUTE = 'a=x-babagan-ice-route:';
+
+export function markRecoveryRoute(sdp: string, route: P2pRecoveryRoute | 'auto'): string {
+  return sdp.replace(/(\r?\n)(?=m=)/, `$1${RECOVERY_ROUTE_ATTRIBUTE}${route}$1`);
+}
+
+export function readRecoveryRoute(sdp: string): P2pRecoveryRoute | 'auto' | undefined {
+  const session = sdp.split(/\r?\nm=/, 1)[0].split(/\r?\n/);
+  return (['auto', 'ipv4-direct', 'turn'] as const).find(route => session.includes(RECOVERY_ROUTE_ATTRIBUTE + route));
+}
+
+/** Both peers omit TURN allocations and signal only literal IPv4 direct endpoints for this generation. */
+export function directIceServers(servers: RTCIceServer[]): RTCIceServer[] {
+  return servers.flatMap(server => {
+    const urls = (Array.isArray(server.urls) ? server.urls : [server.urls]).filter(url => /^stuns?:/i.test(url));
+    return urls.length ? [{ urls }] : [];
+  });
+}
+
+export function isIpv4DirectCandidate(candidate: string): boolean {
+  const parts = candidate.trim().split(/\s+/);
+  return parts.length >= 8 && parts[0].startsWith('candidate:') && parts[6] === 'typ'
+    && ['host', 'srflx', 'prflx'].includes(parts[7]) && /^(?:\d{1,3}\.){3}\d{1,3}$/.test(parts[4])
+    && parts[4].split('.').every(octet => Number(octet) <= 255);
+}
+
+export function allowsIpv4DirectTrickle(raw: string | null): boolean {
+  if (raw === null) return true;
+  const attribute = deserializeIceCandidate(raw).candidate;
+  return attribute === '' || (attribute !== undefined && isIpv4DirectCandidate(attribute));
+}
+
+export function ipv4DirectSdp(sdp: string): string {
+  return sdp.replace(/^a=(candidate:[^\r\n]*|remote-candidates:[^\r\n]*)(?:\r?\n|$)/gm,
+    (line, candidate: string) => isIpv4DirectCandidate(candidate) ? line : '');
 }
 
 function preferredIpv6Candidate(candidate: string): boolean {

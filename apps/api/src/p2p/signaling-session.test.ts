@@ -102,7 +102,7 @@ describe('P2pSignalingSession', () => {
     const harness = createHarness();
     const { session, socket } = createSession(harness, 'bob', 'Bob');
     session.handleMessage(JSON.stringify({ type: 'screen-transport', transport: 'sfu' }));
-    expect(socket.messages()).toEqual([{ type: 'welcome', iceRestart: true, screenSfu: null, peers: [] }]);
+    expect(socket.messages()).toEqual([{ type: 'welcome', iceRestart: true, routeRetry: true, screenSfu: null, peers: [] }]);
     expect(socket.closed).toBe(false);
   });
 
@@ -159,7 +159,7 @@ describe('P2pSignalingSession', () => {
 
     expect(adaSocket.messages()).toContainEqual({
       type: 'welcome',
-      iceRestart: true,
+      iceRestart: true, routeRetry: true,
       screenSfu: null,
       peers: [{ identity: 'bob', nickname: 'Bob' }]
     });
@@ -173,7 +173,7 @@ describe('P2pSignalingSession', () => {
     const harness = createHarness();
     const { socket } = createSession(harness, 'ada', 'Ada');
 
-    expect(socket.messages()).toContainEqual({ type: 'welcome', iceRestart: true, screenSfu: null, peers: [] });
+    expect(socket.messages()).toContainEqual({ type: 'welcome', iceRestart: true, routeRetry: true, screenSfu: null, peers: [] });
     expect(socket.messages().filter((message) => message.type === 'peer-joined')).toEqual([]);
   });
 
@@ -307,6 +307,8 @@ describe('P2pSignalingSession', () => {
     expect(adaSocket.messages()).toContainEqual({ type: 'retry', to: 'ada', from: 'bob' });
 
     bobSession.handleMessage(JSON.stringify({ type: 'retry', to: 'ada', iceRestartGeneration: 'generation-1' }));
+    bobSession.handleMessage(JSON.stringify({ type: 'retry', to: 'ada', iceRestartGeneration: 'generation-1', route: 'ipv4-direct' }));
+    expect(adaSocket.messages()).toContainEqual({ type: 'retry', to: 'ada', from: 'bob', iceRestartGeneration: 'generation-1', route: 'ipv4-direct' });
     expect(adaSocket.messages()).toContainEqual({
       type: 'retry', to: 'ada', from: 'bob', iceRestartGeneration: 'generation-1'
     });

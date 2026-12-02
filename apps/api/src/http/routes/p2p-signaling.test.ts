@@ -128,7 +128,7 @@ describe('P2P signaling websocket endpoint', () => {
     const inbox = collect(ws);
 
     expect(await inbox.waitFor((message) => message.type === 'welcome'))
-      .toEqual({ type: 'welcome', iceRestart: true, screenSfu: null, peers: [] });
+      .toEqual({ type: 'welcome', iceRestart: true, routeRetry: true, screenSfu: null, peers: [] });
 
     ws.send(JSON.stringify({ type: 'hello', participantIdentity: joined.identity }));
     ws.send(JSON.stringify({ type: 'ping' }));
@@ -204,7 +204,7 @@ describe('P2P signaling websocket endpoint', () => {
     expect(await inboxA.waitFor((message) => message.type === 'peer-joined'))
       .toEqual({ type: 'peer-joined', peer: { identity: bob.identity, nickname: 'Bob' } });
     expect(await inboxB.waitFor((message) => message.type === 'welcome'))
-      .toEqual({ type: 'welcome', iceRestart: true, screenSfu: null, peers: [{ identity: ada.identity, nickname: 'Ada' }] });
+      .toEqual({ type: 'welcome', iceRestart: true, routeRetry: true, screenSfu: null, peers: [{ identity: ada.identity, nickname: 'Ada' }] });
 
     wsB.close();
     expect(await inboxA.waitFor((message) => message.type === 'peer-left'))

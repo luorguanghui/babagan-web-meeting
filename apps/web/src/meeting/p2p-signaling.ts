@@ -1,4 +1,4 @@
-import { P2P_CLOSE_PARTICIPANT_SESSION, P2P_TURN_PROVIDERS, CloudflareSfuPublicationSchema, type CloudflareSfuPublication, type P2pTurnProvider } from '@meeting/contracts';
+import { P2P_CLOSE_PARTICIPANT_SESSION, P2P_TURN_PROVIDERS, CloudflareSfuPublicationSchema, type CloudflareSfuPublication, type P2pRecoveryRoute, type P2pTurnProvider } from '@meeting/contracts';
 import { Value } from '@sinclair/typebox/value';
 import type { P2pClientMessage } from '@meeting/contracts';
 import { deserializeIceCandidate } from './p2p-ice.js';
@@ -54,7 +54,7 @@ export interface P2pSignalingEvents {
   onIce(from: string, candidate: string | null, generation?: string): void;
   onMediaReady(from: string, generation?: string): void;
   /** A viewer asked the sharer to re-drive a fresh offer for them. */
-  onRetry(from: string, iceRestartGeneration?: string): void;
+  onRetry(from: string, iceRestartGeneration?: string, route?: P2pRecoveryRoute): void;
   /** A viewer requested a transport for the current screen share. */
   onScreenTransport?(from: string, transport: 'peer' | 'sfu'): void;
   onBye(from: string, reason?: string): void;
@@ -117,6 +117,7 @@ export class P2pSignalingClient {
   private socketOpen = false;
   private ready = false;
   private iceRestartSupported = false;
+  private routeRetrySupported = false;
   private closed = false;
   private connectPromise?: Promise<void>;
   private resolveConnect?: () => void;
@@ -199,6 +200,14 @@ export class P2pSignalingClient {
   sendIceRestart(to: string, generation: string): boolean {
     if (!this.iceRestartSupported || this.closed) return false;
     this.sendOrQueue({ type: 'retry', to, iceRestartGeneration: generation });
+    return true;
+  }
+
+  supportsRouteRetry(): boolean { return this.routeRetrySupported; }
+
+  sendRouteRetry(to: string, generation: string, route: P2pRecoveryRoute): boolean {
+    if (!this.ready || !this.routeRetrySupported || this.closed) return false;
+    this.sendOrQueue({ type: 'retry', to, iceRestartGeneration: generation, route });
     return true;
   }
 
@@ -328,6 +337,7 @@ export class P2pSignalingClient {
         this.backoff = 0;
         this.ready = true;
         this.iceRestartSupported = message.iceRestart === true;
+        this.routeRetrySupported = message.routeRetry === true;
         this.lastPongAt = Date.now();
         this.flushOutboundQueue();
         if (message.screenSfu === null || Value.Check(CloudflareSfuPublicationSchema, message.screenSfu)) this.events.onScreenSfu?.(message.screenSfu as CloudflareSfuPublication | null);
@@ -393,7 +403,9 @@ export class P2pSignalingClient {
         break;
       case 'retry':
         if (from !== undefined) {
-          if (typeof message.iceRestartGeneration === 'string') this.events.onRetry(from, message.iceRestartGeneration);
+          if ((message.route === 'ipv4-direct' || message.route === 'turn') && typeof message.iceRestartGeneration === 'string')
+            this.events.onRetry(from, message.iceRestartGeneration, message.route);
+          else if (typeof message.iceRestartGeneration === 'string') this.events.onRetry(from, message.iceRestartGeneration);
           else this.events.onRetry(from);
         }
         break;
@@ -464,6 +476,7 @@ export class P2pSignalingClient {
   private flushOutboundQueue(): void {
     while (this.ready && this.socket !== undefined && this.outboundQueue.length > 0) {
       const message = this.outboundQueue[0];
+      if ('route' in message && !this.routeRetrySupported) { this.outboundQueue.shift(); continue; }
       if (message.type === 'retry' && message.iceRestartGeneration !== undefined && !this.iceRestartSupported) {
         this.outboundQueue.shift();
         continue;

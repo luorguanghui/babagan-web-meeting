@@ -1,7 +1,11 @@
+import { selectedCandidateAddressFamily } from './webrtc-stats.js';
+
 export type P2pTransportPath = 'direct' | 'relay' | 'unknown';
 
 export interface P2pMediaHealth {
   path: P2pTransportPath;
+  addressFamily?: 'IPv4' | 'IPv6';
+  pairId?: string;
   bytesReceived: number;
   framesDecoded: number;
   packetsReceived: number;
@@ -34,7 +38,9 @@ type StatsRecord = RTCStats & Record<string, unknown>;
 
 export function inspectP2pMediaHealth(report: RTCStatsReport): P2pMediaHealth {
   let selectedPairId: string | undefined;
+  let videoTransportId: string | undefined;
   let fallbackPair: StatsRecord | undefined;
+  const nominatedByTransport = new Map<string, StatsRecord>();
   let bytesReceived = 0;
   let framesDecoded = 0;
   let packetsReceived = 0;
@@ -50,10 +56,12 @@ export function inspectP2pMediaHealth(report: RTCStatsReport): P2pMediaHealth {
       && stat.state === 'succeeded'
       && (stat.nominated === true || stat.selected === true)) {
       fallbackPair = stat;
+      if (typeof stat.transportId === 'string') nominatedByTransport.set(stat.transportId, stat);
     }
     if (stat.type === 'inbound-rtp'
       && stat.isRemote !== true
       && (stat.kind === 'video' || stat.mediaType === 'video')) {
+      if (typeof stat.transportId === 'string') videoTransportId = stat.transportId;
       if (typeof stat.bytesReceived === 'number') bytesReceived += stat.bytesReceived;
       if (typeof stat.framesDecoded === 'number') framesDecoded += stat.framesDecoded;
       if (typeof stat.packetsReceived === 'number') packetsReceived += stat.packetsReceived;
@@ -62,6 +70,11 @@ export function inspectP2pMediaHealth(report: RTCStatsReport): P2pMediaHealth {
     }
   });
 
+  if (videoTransportId) {
+    const videoPairId = (report.get(videoTransportId) as StatsRecord | undefined)?.selectedCandidatePairId;
+    selectedPairId = typeof videoPairId === 'string' ? videoPairId : undefined;
+    fallbackPair = nominatedByTransport.get(videoTransportId);
+  }
   const pair = (selectedPairId === undefined ? undefined : report.get(selectedPairId) as StatsRecord | undefined)
     ?? fallbackPair;
   const counters = { bytesReceived, framesDecoded, packetsReceived, packetsLost, freezeCount };
@@ -76,10 +89,11 @@ export function inspectP2pMediaHealth(report: RTCStatsReport): P2pMediaHealth {
   if (local === undefined || remote === undefined) {
     return { path: 'unknown', ...counters };
   }
-  const path: P2pTransportPath = local.candidateType === 'relay' || remote.candidateType === 'relay'
-    ? 'relay'
-    : 'direct';
-  return { path, ...counters };
+  let path: P2pTransportPath = 'unknown';
+  if (local.candidateType === 'relay' || remote.candidateType === 'relay') path = 'relay';
+  else if ([local, remote].every(candidate => candidate.candidateType === 'host' || candidate.candidateType === 'srflx'
+    || candidate.candidateType === 'prflx')) path = 'direct';
+  return { path, pairId: pair.id, addressFamily: selectedCandidateAddressFamily(local, remote), ...counters };
 }
 
 /**

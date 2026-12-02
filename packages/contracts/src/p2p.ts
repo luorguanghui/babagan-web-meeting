@@ -28,6 +28,9 @@ export type P2pScreenBitrate = typeof P2P_SCREEN_BITRATES[number];
 export const P2P_TURN_PROVIDERS = ['coturn'] as const;
 export type P2pTurnProvider = typeof P2P_TURN_PROVIDERS[number];
 
+const RecoveryRouteSchema = Type.Union([Type.Literal('ipv4-direct'), Type.Literal('turn')]);
+export type P2pRecoveryRoute = Static<typeof RecoveryRouteSchema>;
+
 const IdentitySchema = Type.String({ minLength: 1, maxLength: 256 });
 const ScreenTransportSchema = Type.Union([Type.Literal('peer'), Type.Literal('sfu')]);
 const GenerationSchema = Type.String({ minLength: 1, maxLength: 128 });
@@ -72,6 +75,9 @@ export const P2pClientMessageSchema = Type.Union([
     iceRestartGeneration: Type.Optional(GenerationSchema)
   }, { additionalProperties: false }),
   Type.Object({
+    type: Type.Literal('retry'), to: IdentitySchema, iceRestartGeneration: GenerationSchema, route: RecoveryRouteSchema
+  }, { additionalProperties: false }),
+  Type.Object({
     type: Type.Literal('bye'),
     to: IdentitySchema,
     reason: Type.Optional(Type.String({ minLength: 1, maxLength: 512 }))
@@ -95,6 +101,7 @@ export const P2pServerMessageSchema = Type.Union([
   Type.Object({
     type: Type.Literal('welcome'),
     iceRestart: Type.Optional(Type.Literal(true)),
+    routeRetry: Type.Optional(Type.Literal(true)),
     screenSfu: Type.Optional(Type.Union([CloudflareSfuPublicationSchema, Type.Null()])),
     peers: Type.Array(Type.Object({
       identity: IdentitySchema,

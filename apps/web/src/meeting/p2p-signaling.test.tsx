@@ -174,6 +174,21 @@ describe('p2p signaling client', () => {
     expect(FakeWebSocket.instances).toHaveLength(2);
   });
 
+  it('negotiates route retries and binds the IPv4 request to the current generation', async () => {
+    const events = eventHandlers();
+    const client = createClient(events);
+    expect(client.sendRouteRetry('sharer', 'generation', 'ipv4-direct')).toBe(false);
+    const connecting = client.connect();
+    const socket = lastSocket();
+    socket.open();
+    socket.message({ type: 'welcome', peers: [], iceRestart: true, routeRetry: true });
+    await connecting;
+    expect(client.sendRouteRetry('sharer', 'generation', 'ipv4-direct')).toBe(true);
+    expect(socket.sent).toContainEqual({ type: 'retry', to: 'sharer', iceRestartGeneration: 'generation', route: 'ipv4-direct' });
+    socket.message({ type: 'retry', from: 'viewer', iceRestartGeneration: 'generation', route: 'turn' });
+    expect(events.onRetry).toHaveBeenCalledExactlyOnceWith('viewer', 'generation', 'turn');
+  });
+
   it('sends a generation-bound ICE restart only to a compatible server', async () => {
     const events = eventHandlers();
     const client = createClient(events);

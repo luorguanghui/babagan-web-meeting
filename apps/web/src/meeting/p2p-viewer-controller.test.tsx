@@ -57,6 +57,7 @@ class FakeRTCPeerConnection {
   statsFrames = 3;
   statsPacketsReceived = 80;
   statsPacketsLost = 0;
+  statsAddress?: string;
   statsFreezeCount = 0;
   autoProgress = true;
   /** When true, getStats omits the transport/pair/candidate entries (path 'unknown'). */
@@ -89,7 +90,7 @@ class FakeRTCPeerConnection {
         packetsReceived: this.statsPacketsReceived,
         packetsLost: this.statsPacketsLost,
         freezeCount: this.statsFreezeCount
-      });
+      }, this.statsAddress);
     if (this.autoProgress) {
       this.statsBytes += 1_000;
       this.statsFrames += 1;
@@ -127,7 +128,7 @@ function statsReport(
   candidateType: RTCIceCandidateType,
   bytesReceived: number,
   framesDecoded: number,
-  counters: { packetsReceived: number; packetsLost: number; freezeCount: number }
+  counters: { packetsReceived: number; packetsLost: number; freezeCount: number }, address?: string
 ): RTCStatsReport {
   return new Map<string, RTCStats>([
     ['transport', { id: 'transport', type: 'transport', timestamp: 1, selectedCandidatePairId: 'pair' } as RTCStats],
@@ -135,8 +136,8 @@ function statsReport(
       id: 'pair', type: 'candidate-pair', timestamp: 1, state: 'succeeded',
       localCandidateId: 'local', remoteCandidateId: 'remote'
     } as RTCStats],
-    ['local', { id: 'local', type: 'local-candidate', timestamp: 1, candidateType } as RTCStats],
-    ['remote', { id: 'remote', type: 'remote-candidate', timestamp: 1, candidateType: 'host' } as RTCStats],
+    ['local', { id: 'local', type: 'local-candidate', timestamp: 1, candidateType, address } as RTCStats],
+    ['remote', { id: 'remote', type: 'remote-candidate', timestamp: 1, candidateType: 'host', address } as RTCStats],
     ['video', {
       id: 'video', type: 'inbound-rtp', timestamp: 1, kind: 'video', bytesReceived, framesDecoded,
       ...counters
@@ -175,8 +176,8 @@ function makeHarness(options: {
     attachRemoteControl: options.attachRemoteControl,
     isRemoteControlEngaged: options.isRemoteControlEngaged,
     getPlaybackElement: options.getPlaybackElement,
-    createPeerConnection: (servers) => {
-      const pc = new FakeRTCPeerConnection({ iceServers: servers });
+    createPeerConnection: (servers, policy) => {
+      const pc = new FakeRTCPeerConnection({ iceServers: servers, iceTransportPolicy: policy });
       options.onPcCreated?.(pc);
       return pc as unknown as RTCPeerConnection;
     },
@@ -408,6 +409,83 @@ describe('p2p viewer controller', () => {
     expect(FakeRTCPeerConnection.instances[0].closed).toBe(true);
     await vi.advanceTimersByTimeAsync(P2P_ICE_NEGOTIATION_MAX_MS);
     expect(signaling.sendRetry).not.toHaveBeenCalled();
+    controller.close();
+  });
+
+  const routeOffer = (route: string) => 'v=0\r\na=x-babagan-rtp-video-encoder:nvenc\r\n'
+    + 'a=x-babagan-ice-route:' + route + '\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\n';
+  const v4 = 'candidate:1 1 udp 1 192.0.2.8 5000 typ srflx';
+  const v6 = 'candidate:2 1 udp 1 2001:db8::8 5000 typ host';
+  const relay = 'candidate:3 1 udp 1 198.51.100.5 5000 typ relay';
+
+  it.each(['native', 'browser'])('probes IPv4 after sustained selected IPv6 loss (%s) and pins a working direct pair', async engine => {
+    const { controller, signaling, runHealthCheck } = makeHarness({ isRemoteControlEngaged: () => true });
+    signaling.sendRouteRetry = vi.fn(() => true);
+    const offer = (r: string) => engine === 'native' ? routeOffer(r) : routeOffer(r).replace('a=x-babagan-rtp-video-encoder:nvenc\r\n', '');
+    await controller.acceptOffer('host', offer('auto'), 'six');
+    const initial = FakeRTCPeerConnection.instances[0];
+    initial.statsAddress = '2001:db8::8';
+    initial.fireTrack('video', makeStream()).unmute();
+    await vi.advanceTimersByTimeAsync(0);
+    const sample = async (pc: FakeRTCPeerConnection, lost: number) => {
+      pc.statsPacketsReceived += 85; pc.statsPacketsLost += lost;
+      await vi.advanceTimersByTimeAsync(1000);
+      await runHealthCheck();
+    };
+    for (let i = 0; i < 7; i++) await sample(initial, 15);
+    await sample(initial, 0);
+    for (let i = 0; i < 7; i++) await sample(initial, 15);
+    expect(signaling.sendRouteRetry).not.toHaveBeenCalled();
+    await sample(initial, 15);
+    expect(signaling.sendRouteRetry).toHaveBeenCalledExactlyOnceWith('host', 'six', 'ipv4-direct');
+    await sample(initial, 15);
+    expect(signaling.sendRouteRetry).toHaveBeenCalledTimes(1);
+    expect(initial.closed).toBe(false);
+    controller.updateIceServers([{urls: ['stun:stun.test', 'turn:relay.test'], username: 'user', credential: 'secret'}]);
+    await controller.acceptOffer('host', offer('ipv4-direct') + [v4,v6,relay].map(c => 'a=' + c + '\r\n').join(''), 'four');
+    const direct = FakeRTCPeerConnection.instances[1];
+    expect(direct.config.iceServers).toEqual([{ urls: ['stun:stun.test'] }]);
+    expect(direct.remoteDescription?.sdp).toContain(v4);
+    expect(direct.remoteDescription?.sdp).not.toContain(v6);
+    expect(direct.remoteDescription?.sdp).not.toContain(relay);
+    for (const c of [v6, relay, v4]) {
+      await controller.handleIce('host', c, 'four');
+      direct.onicecandidate?.(makeCandidate(c));
+    }
+    expect(direct.addedIceCandidates.map(c => c?.candidate)).toEqual([v4]);
+    expect(vi.mocked(signaling.sendIce).mock.calls.map(call => JSON.parse(call[1]! as string).candidate)).toEqual([v4]);
+    controller.updateIceServers([{urls: ['turn:other.test', 'stun:other.test']}]);
+    expect(direct.setConfiguration).toHaveBeenLastCalledWith({iceServers:[{urls:['stun:other.test']}],iceTransportPolicy:'all'});
+    direct.statsAddress = '192.0.2.8';
+    direct.fireTrack('video', makeStream()).unmute();
+    await vi.advanceTimersByTimeAsync(0);
+    for (let i = 0; i < 35; i++) await sample(direct, 25);
+    expect(controller.getState()).toBe('p2p');
+    expect(signaling.sendRouteRetry).toHaveBeenCalledTimes(1);
+    expect(signaling.sendRetry).not.toHaveBeenCalled();
+    controller.setIceTransportPolicy('relay');
+    await controller.acceptOffer('host', offer('auto'), 'manual');
+    expect(FakeRTCPeerConnection.instances[2].config.iceTransportPolicy).toBe('relay');
+    controller.close();
+  });
+
+  it.each(['ICE failure', 'timeout'])('tries TURN when the IPv4 probe cannot connect (%s)', async failure => {
+    const {controller, signaling} = makeHarness();
+    signaling.sendRouteRetry = vi.fn(() => true);
+    await controller.acceptOffer('host', routeOffer('ipv4-direct'), 'four');
+    const pc = FakeRTCPeerConnection.instances[0];
+    if (failure === 'ICE failure') pc.setIceConnectionState('failed');
+    else await vi.advanceTimersByTimeAsync(P2P_ICE_NEGOTIATION_TIMEOUT_MS);
+    expect(signaling.sendRouteRetry).toHaveBeenCalledExactlyOnceWith('host','four','turn');
+    await controller.acceptOffer('host',routeOffer('turn'),'fallback');
+    const turn = FakeRTCPeerConnection.instances[1];
+    expect(turn.config.iceTransportPolicy).toBe('relay');
+    turn.statsCandidateType = 'relay';
+    turn.fireTrack('video',makeStream()).unmute();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(controller.getState()).toBe('turn');
+    expect(signaling.sendRouteRetry).toHaveBeenCalledTimes(1);
+    expect((await controller.getQualitySource())?.ice).toMatchObject({requestedPolicy:'all',appliedPolicy:'relay',policyReason:'ipv6-loss'});
     controller.close();
   });
 
@@ -720,7 +798,7 @@ describe('p2p viewer controller', () => {
     await controller.acceptOffer('sharer-1', 'offer-sdp');
 
     const pc = FakeRTCPeerConnection.instances[0];
-    expect(pc.config).toEqual({ iceServers });
+    expect(pc.config).toEqual({ iceServers, iceTransportPolicy: 'all' });
     expect(pc.remoteDescriptions).toEqual([{ type: 'offer', sdp: 'offer-sdp' }]);
     expect(pc.createAnswer).toHaveBeenCalledOnce();
     expect(pc.localDescriptions).toEqual([{ type: 'answer', sdp: 'answer-0' }]);
@@ -1757,7 +1835,7 @@ describe('p2p viewer controller', () => {
   it('uses freshly updated ICE servers for the next renegotiation', async () => {
     const { controller } = makeHarness();
     await controller.acceptOffer('sharer-1', 'offer-1');
-    expect(FakeRTCPeerConnection.instances[0].config).toEqual({ iceServers });
+    expect(FakeRTCPeerConnection.instances[0].config).toEqual({ iceServers, iceTransportPolicy: 'all' });
 
     const fresh: RTCIceServer[] = [
       { urls: ['turn:turn.example.test:3478'], username: '1785000000:sharer-1', credential: 'secret' }
@@ -1765,7 +1843,7 @@ describe('p2p viewer controller', () => {
     controller.updateIceServers(fresh);
     await controller.acceptOffer('sharer-1', 'offer-2');
 
-    expect(FakeRTCPeerConnection.instances[1].config).toEqual({ iceServers: fresh });
+    expect(FakeRTCPeerConnection.instances[1].config).toEqual({ iceServers: fresh, iceTransportPolicy: 'all' });
   });
 
   it('requests peer recovery when applying the remote offer fails', async () => {

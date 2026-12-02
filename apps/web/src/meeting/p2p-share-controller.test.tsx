@@ -492,6 +492,39 @@ describe('p2p share controller', () => {
     } finally { releaseFull(); await controller.stop(); binding.mockRestore(); }
   });
 
+  it('limits a generation-bound IPv4 retry to one native viewer and restores TURN for its next route', async () => {
+    const {controller, signaling} = makeHarness();
+    signaling.supportsRouteRetry = () => true;
+    const {sockets, binding} = mockNativeRtp();
+    try {
+      await controller.start(makeStream(true, false), nativeShareOptions, viewers.slice(0, 2));
+      for (const s of sockets) { s.open(); s.receive({type:'offer',sdp:mediaSdp}); }
+      const gen = vi.mocked(signaling.sendOffer).mock.calls[0][2]!;
+      const mixed = [{urls:['turn:relay.test','stun:stun.test'], username:'u', credential:'pw'}];
+      controller.refreshIceServers?.({iceServers:mixed,turnProvider:'coturn'});
+      controller.handleRetry(viewers[0].identity,'stale','ipv4-direct');
+      expect(sockets).toHaveLength(2);
+      controller.handleRetry(viewers[0].identity,gen,'ipv4-direct');
+      await vi.advanceTimersByTimeAsync(0);
+      const direct=sockets[2];
+      direct.open();
+      expect(direct.commands[0]).toMatchObject({iceServers:[{urls:['stun:stun.test']}], iceTransportPolicy:'all'});
+      expect(sockets[1].readyState).toBe(1);
+      direct.receive({type:'offer',sdp:mediaSdp+'a='+ipv6RtpCandidate.candidate+'\r\n'});
+      const [,sdp,newGen]=vi.mocked(signaling.sendOffer).mock.lastCall!;
+      expect(sdp).toContain('a=x-babagan-ice-route:ipv4-direct');
+      expect(sdp).not.toContain(ipv6RtpCandidate.candidate);
+      direct.receive({type:'candidate',candidate:ipv6RtpCandidate});
+      direct.receive({type:'candidate',candidate:rtpCandidate});
+      expect(vi.mocked(signaling.sendIce).mock.calls.map(call=>call[1])).toEqual([JSON.stringify(rtpCandidate)]);
+      controller.handleRetry(viewers[0].identity,newGen,'turn');
+      await vi.advanceTimersByTimeAsync(0);
+      sockets[3].open();
+      expect(sockets[3].commands[0]).toMatchObject({iceServers:mixed});
+      expect(sockets[1].readyState).toBe(1);
+    } finally { await controller.stop(); binding.mockRestore(); }
+  });
+
   it('gives IPv6 native RTP trickle candidates a head start after the offer', async () => {
     const { binding, sockets } = mockNativeRtp();
     const { controller, signaling } = makeHarness();

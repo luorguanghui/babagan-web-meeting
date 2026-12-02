@@ -6,6 +6,7 @@ import {
   P2P_ICE_NEGOTIATION_PROGRESS_TIMEOUT_MS,
   P2P_ICE_NEGOTIATION_TIMEOUT_MS,
   P2P_TOTAL_UPLINK_BUDGET_BPS,
+  type P2pRecoveryRoute,
   type P2pTurnProvider,
   type ScreenShareActualVideo,
   type ScreenShareCodec
@@ -19,7 +20,7 @@ import { computeResolutionScale } from './screen-resolution.js';
 export { computeResolutionScale } from './screen-resolution.js';
 import {
   belongsToIceGather,
-  deserializeIceCandidate,
+  deserializeIceCandidate, allowsIpv4DirectTrickle, directIceServers, ipv4DirectSdp, isIpv4DirectCandidate, markRecoveryRoute,
   iceConfigurationExpiresSoon,
   iceRestartGeneration,
   iceUsernameFragments,
@@ -90,7 +91,7 @@ export interface P2pShareController {
   handleMediaReady(from: string, generation?: string): void;
   handleViewerLeft(identity: string): void;
   /** A viewer asked (via the retry button) for a fresh offer: rebuild their session. */
-  handleRetry(from: string, restartGeneration?: string): void;
+  handleRetry(from: string, restartGeneration?: string, route?: P2pRecoveryRoute): void;
   /** The sharer asked to re-drive every viewer: fresh sessions for the whole roster. */
   retryAll(viewers: Peer[]): Promise<void>;
   stop(): Promise<void>;   // 关闭全部 PC，广播 bye
@@ -122,6 +123,7 @@ export interface P2pEncodingDiagnostics {
  */
 export interface P2pShareSignaling {
   supportsIceRestart?(): boolean;
+  supportsRouteRetry?(): boolean;
   sendOffer(to: string, sdp: string, generation?: string, turnProvider?: P2pTurnProvider): void;
   sendIce(to: string, candidate: string | null, generation?: string): void;
   sendBye(to: string, reason?: string): void;
@@ -170,6 +172,7 @@ interface IceRestartAttempt {
 }
 
 interface NativeRtpSession {
+  route?: P2pRecoveryRoute;
   identity: string;
   generation: string;
   track: MediaStreamTrack;
@@ -197,6 +200,7 @@ interface NativeRtpSession {
 }
 
 interface ViewerSession {
+  route?: P2pRecoveryRoute;
   iceRestartAttempt?: IceRestartAttempt;
   iceRestartAttempted?: boolean;
   localIceEnded?: boolean;
@@ -269,6 +273,7 @@ class P2pShareControllerImpl implements P2pShareController {
   private activeOptions?: P2pShareOptions;
   private nextGeneration = 0;
   private readonly diagnosticKeys = new Map<string, string>();
+  private readonly recoveryRoutes = new Map<string, P2pRecoveryRoute>();
   private nextRetryToken = 0;
   private readonly pendingRetryTokens = new Map<string, number>();
   private pendingRoster?: Set<string>;
@@ -345,7 +350,7 @@ class P2pShareControllerImpl implements P2pShareController {
         return;
       }
       native.answerSent = true;
-      if (!native.peer.answer(sdp)) { this.fallbackNative(native); return; }
+      if (!native.peer.answer(native.route === 'ipv4-direct' ? ipv4DirectSdp(sdp) : sdp)) { this.fallbackNative(native); return; }
       if (hasRemoteControl(sdp)) {
         try { native.detachControl = this.deps.attachNativeRemoteControl?.(from, native.peer.control, native.track); }
         catch { /* An unavailable input channel does not prevent viewing. */ }
@@ -365,6 +370,7 @@ class P2pShareControllerImpl implements P2pShareController {
     if (!session || session.state !== 'negotiating') return;
     if (generation !== undefined && generation !== session.generation) return;
     try {
+      if (session.route === 'ipv4-direct') sdp = ipv4DirectSdp(sdp);
       await session.pc.setRemoteDescription({ type: 'answer', sdp: session.options.nativeCapture
         ? withNativeScreenBitrateHints(sdp, session.options.maxBitrate) : sdp });
       const control = session.remoteControl;
@@ -386,6 +392,7 @@ class P2pShareControllerImpl implements P2pShareController {
     if (native && native.state !== 'closed') {
       if (native.replacing || generation !== native.generation) return;
       const init = candidate === null ? null : deserializeIceCandidate(candidate);
+      if (native.route === 'ipv4-direct' && init?.candidate && !isIpv4DirectCandidate(init.candidate)) return;
       if (!native.answerSent) {
         if (native.remoteCandidates.length < ICE_RESTART_MAX_QUEUED_CANDIDATES) native.remoteCandidates.push(init);
       } else if (!native.peer.candidate(init)) this.fallbackNative(native);
@@ -395,6 +402,7 @@ class P2pShareControllerImpl implements P2pShareController {
     if (!session || (session.state !== 'negotiating' && session.state !== 'p2p' && session.state !== 'turn')) return;
     if ((session.iceRestartAttempted || generation !== undefined) && generation !== session.generation) return;
     const init = candidate === null ? undefined : deserializeIceCandidate(candidate);
+    if (session.route === 'ipv4-direct' && init?.candidate && !isIpv4DirectCandidate(init.candidate)) return;
     if (session.queuedCandidates !== undefined) {
       if (session.iceRestartAttempt && session.queuedCandidates.length >= ICE_RESTART_MAX_QUEUED_CANDIDATES) return;
       session.queuedCandidates.push(init);
@@ -431,6 +439,7 @@ class P2pShareControllerImpl implements P2pShareController {
 
   handleViewerLeft(identity: string): void {
     this.pendingRoster?.delete(identity);
+    this.recoveryRoutes.delete(identity);
     this.diagnosticKeys.delete(identity);
     this.pendingRetryTokens.delete(identity);
     const native = this.nativeSessions.get(identity);
@@ -451,15 +460,25 @@ class P2pShareControllerImpl implements P2pShareController {
     }
   }
 
-  handleRetry(from: string, restartGeneration?: string): void {
+  handleRetry(from: string, restartGeneration?: string, route?: P2pRecoveryRoute): void {
     if (this.activeStream === undefined || this.activeOptions === undefined) return;
     const native = this.nativeSessions.get(from);
-    if (native && native.state !== 'closed') {
-      if (restartGeneration === undefined || restartGeneration === native.generation) this.recoverNativeSession(native);
+    const existing = this.sessions.get(from);
+    const activeNative = native && native.state !== 'closed' ? native : undefined;
+    if (route) {
+      if (!restartGeneration || (activeNative ?? existing)?.generation !== restartGeneration
+        || this.deps.iceTransportPolicy === 'relay') return;
+      this.recoveryRoutes.set(from, route);
+    } else if (restartGeneration === undefined) {
+      this.recoveryRoutes.delete(from);
+    }
+    if (activeNative) {
+      if (route || activeNative.route !== this.recoveryRoutes.get(from)) {
+        void this.replaceNativeSession(activeNative, [activeNative.codec, ...activeNative.remainingCodecs]);
+      } else if (restartGeneration === undefined || restartGeneration === activeNative.generation) this.recoverNativeSession(activeNative);
       return;
     }
-    const existing = this.sessions.get(from);
-    if (restartGeneration !== undefined) {
+    if (restartGeneration !== undefined && !route) {
       if (existing?.generation === restartGeneration) void this.restartActiveIce(existing);
       return;
     }
@@ -616,6 +635,7 @@ class P2pShareControllerImpl implements P2pShareController {
     const restoreRawRate = this.setExternalRawVideoDemand(true);
     if (this.iceRefreshTimer !== undefined) clearTimeout(this.iceRefreshTimer);
     this.iceRefreshTimer = undefined;
+    this.recoveryRoutes.clear();
     this.activeStream = undefined;
     this.activeOptions = undefined;
     this.pendingRoster = undefined;
@@ -699,7 +719,7 @@ class P2pShareControllerImpl implements P2pShareController {
       if (session.pcClosed) continue;
       if (session.state !== 'turn') session.turnProvider = configuration.turnProvider;
       try {
-        session.pc.setConfiguration({ iceServers: configuration.iceServers });
+        session.pc.setConfiguration({ iceServers: session.route === 'ipv4-direct' ? directIceServers(configuration.iceServers) : configuration.iceServers });
       } catch {
         // A session may be closing while credentials refresh; its next retry
         // will use the refreshed configuration.
@@ -728,7 +748,7 @@ class P2pShareControllerImpl implements P2pShareController {
         nativeRtpStats: session.peer.getVideoStats(),
         encoding: { maxBitrate: session.maxBitrate },
         turnProvider: session.state === 'turn' ? session.configuration.turnProvider : undefined,
-        ice: { requestedPolicy, appliedPolicy: requestedPolicy, policyReason,
+        ice: { requestedPolicy, appliedPolicy: requestedPolicy, policyReason: session.route ? 'ipv6-loss' : policyReason,
           state: session.connected?.iceConnectionState ?? 'new', gatheringState: session.connected?.iceGatheringState ?? 'new',
           ageMs: iceElapsedMs(this.nowMs(), session.startedAt), attemptReason: 'initial',
           selectedPair: session.connected && {
@@ -754,7 +774,7 @@ class P2pShareControllerImpl implements P2pShareController {
         ice: {
           requestedPolicy,
           appliedPolicy: session.pc.getConfiguration?.().iceTransportPolicy ?? requestedPolicy,
-          policyReason,
+          policyReason: session.route ? 'ipv6-loss' : policyReason,
           state: session.pc.iceConnectionState,
           gatheringState: session.pc.iceGatheringState,
           ageMs: iceElapsedMs(now, session.startedAt),
@@ -832,12 +852,14 @@ class P2pShareControllerImpl implements P2pShareController {
     this.diagnosticKeys.set(identity, key);
     const generation = `share-${key}-${++this.nextGeneration}`;
     const remoteControl = !!this.deps.attachNativeRemoteControl && track.getSettings?.().displaySurface === 'monitor';
+    const route = this.recoveryRoutes.get(identity);
     let session: NativeRtpSession;
     const ownsSession = () => this.nativeSessions.get(identity) === session && session.state !== 'closed' && !session.replacing;
     try {
       const peer = new NativeRtpPeer(source, {
         codec, maxBitrate: options.maxBitrate, audio: !!audioTrack, remoteControl,
-        iceServers: configuration.iceServers, iceTransportPolicy: this.deps.iceTransportPolicy ?? 'all'
+        iceServers: route === 'ipv4-direct' ? directIceServers(configuration.iceServers) : configuration.iceServers,
+        iceTransportPolicy: this.deps.iceTransportPolicy ?? 'all'
       }, {
         offer: sdp => {
           if (!ownsSession() || session.offerSent) return;
@@ -870,7 +892,7 @@ class P2pShareControllerImpl implements P2pShareController {
           } else this.fallbackNative(session);
         }
       });
-      session = { identity, generation, track, source, configuration, peer, codec, state: 'negotiating', ready: false, retried,
+      session = { identity, generation, route, track, source, configuration, peer, codec, state: 'negotiating', ready: false, retried,
         remainingCodecs: alternatives, startedAt: this.nowMs(), maxBitrate: options.maxBitrate,
         offerSent: false, answerSent: false, localCandidates: [], remoteCandidates: [] };
       this.nativeSessions.set(identity, session);
@@ -1004,11 +1026,12 @@ class P2pShareControllerImpl implements P2pShareController {
     iceConfiguration: P2pIceServerConfiguration,
     attemptReason: ScreenIceAttemptReason = 'initial'
   ): ViewerSession {
-    const pc = this.createPeerConnection(iceConfiguration.iceServers);
+    const route = this.recoveryRoutes.get(identity);
+    const pc = this.createPeerConnection(route === 'ipv4-direct' ? directIceServers(iceConfiguration.iceServers) : iceConfiguration.iceServers);
     const key = this.diagnosticKeys.get(identity) ?? crypto.randomUUID().replaceAll('-', '');
     this.diagnosticKeys.set(identity, key);
     const session: ViewerSession = {
-      identity,
+      identity, route,
       generation: `share-${key}-${++this.nextGeneration}`,
       pc,
       startedAt: this.nowMs(),
@@ -1132,6 +1155,9 @@ class P2pShareControllerImpl implements P2pShareController {
 
   private markIpv6FirstOffer(session: ViewerSession | NativeRtpSession, sdp: string): string {
     if (this.deps.iceTransportPolicy === 'relay') return sdp;
+    if (this.deps.signaling.supportsRouteRetry?.()) sdp = markRecoveryRoute(sdp, session.route ?? 'auto');
+    if (session.route === 'ipv4-direct') return ipv4DirectSdp(sdp);
+    if (session.route === 'turn') return sdp;
     const preferred = markIpv6FirstSdp(sdp);
     if (preferred !== sdp) {
       const generation = session.generation;
@@ -1143,6 +1169,7 @@ class P2pShareControllerImpl implements P2pShareController {
   }
 
   private sendLocalCandidate(session: ViewerSession | NativeRtpSession, candidate: string | null): void {
+    if (session.route === 'ipv4-direct' && !allowsIpv4DirectTrickle(candidate)) return;
     if (session.localIceTrickle) session.localIceTrickle.push(candidate);
     else this.signalLocalCandidate(session, candidate);
   }

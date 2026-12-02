@@ -25,6 +25,12 @@ describe('P2P signaling contract types', () => {
     expect(Value.Check(P2pServerMessageSchema, { type: 'screen-sfu', publication: null })).toBe(true);
     expect(Value.Check(P2pClientMessageSchema, { type: 'offer', to: 'viewer', sdp: 'sdp', turnProvider: 'cloudflare' })).toBe(false);
   });
+  it('requires a generation and a known route for directed retries', () => {
+    const retry = {type: 'retry', to: 'sharer', route: 'ipv4-direct'};
+    expect(Value.Check(P2pClientMessageSchema, retry)).toBe(false);
+    expect(Value.Check(P2pClientMessageSchema, {...retry, iceRestartGeneration: 'g'})).toBe(true);
+    expect(Value.Check(P2pClientMessageSchema, {...retry, iceRestartGeneration: 'g', route: 'unknown'})).toBe(false);
+  });
   it('exports the exact client-message discriminated union', () => {
     expectTypeOf<P2pClientMessage>().toEqualTypeOf<
       | { type: 'hello'; participantIdentity: string }
@@ -33,6 +39,7 @@ describe('P2P signaling contract types', () => {
       | { type: 'ice'; to: string; candidate: string | null; generation?: string } // null = end-of-candidates
       | { type: 'media-ready'; to: string; generation?: string }
       | { type: 'retry'; to: string; iceRestartGeneration?: string }
+      | { type: 'retry'; to: string; iceRestartGeneration: string; route: 'ipv4-direct' | 'turn' }
       | { type: 'screen-transport'; transport: 'peer' | 'sfu' }
       | { type: 'bye'; to: string; reason?: string }
       | { type: 'ping' }
@@ -41,7 +48,7 @@ describe('P2P signaling contract types', () => {
 
   it('exports the exact server-message discriminated union', () => {
     expectTypeOf<P2pServerMessage>().toEqualTypeOf<
-      | { type: 'welcome'; iceRestart?: true; peers: Array<{ identity: string; nickname: string }>; screenSfu?: import('./cloudflare-sfu.js').CloudflareSfuPublication | null }
+      | { type: 'welcome'; iceRestart?: true; routeRetry?: true; peers: Array<{ identity: string; nickname: string }>; screenSfu?: import('./cloudflare-sfu.js').CloudflareSfuPublication | null }
       | { type: 'screen-sfu'; publication: import('./cloudflare-sfu.js').CloudflareSfuPublication | null }
       | { type: 'peer-joined'; peer: { identity: string; nickname: string } }
       | { type: 'peer-left'; peer: { identity: string } }

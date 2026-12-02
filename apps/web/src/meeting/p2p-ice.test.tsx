@@ -1,6 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
+  allowsIpv4DirectTrickle,
+  directIceServers,
+  ipv4DirectSdp,
   iceCandidateMediaIndex,
   iceConfigurationExpiresSoon,
   hasIpv6FirstSdp,
@@ -8,6 +11,24 @@ import {
   markIpv6FirstSdp,
   normalizeP2pIceServerConfiguration
 } from './p2p-ice.js';
+
+describe('IPv4 direct negotiation', () => {
+  it('keeps IPv4 direct candidates and ICE completion markers in SDP and trickle', () => {
+    const direct = 'candidate:1 1 tcp 900 192.0.2.1 51000 typ host tcptype passive';
+    const rejected = [
+      'candidate:2 1 udp 800 2001:db8::1 51000 typ host',
+      'candidate:3 1 udp 700 192.0.2.4 51000 typ relay',
+      'candidate:4 1 udp 600 unresolved.local 51000 typ host'
+    ];
+    for (const candidate of rejected) expect(allowsIpv4DirectTrickle(JSON.stringify({candidate}))).toBe(false);
+    for (const candidate of [null, JSON.stringify({candidate: ''}), direct]) expect(allowsIpv4DirectTrickle(candidate)).toBe(true);
+    const preamble = 'v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\n';
+    const sdp = preamble + [...rejected, direct, 'end-of-candidates'].map(line => 'a=' + line + '\r\n').join('');
+    expect(ipv4DirectSdp(sdp)).toBe(preamble + 'a=' + direct + '\r\na=end-of-candidates\r\n');
+    expect(directIceServers([{urls: 'turns:relay.test'}, {urls: ['stun:stun.test', 'turn:relay.test']}]))
+      .toEqual([{urls: ['stun:stun.test']}]);
+  });
+});
 
 describe('IPv6-first trickle', () => {
   const ipv4 = 'candidate:1 1 udp 2130706431 192.0.2.1 51000 typ host';
