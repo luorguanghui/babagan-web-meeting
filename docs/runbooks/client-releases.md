@@ -147,7 +147,7 @@ sudo docker compose --env-file infra/.env.production "${compose_files[@]}" \
 
 1. 更新 `apps/desktop/windows/Package.cs` 的 `Version`，同步 `AssemblyInfo.cs` 的三个程序集版本字段。
 2. 提交源码并在干净检出中构建。读取 `windows-current/stable.json`，选择比线上更大的 `sequence`。再次发布前以线上清单为准。
-3. 在配置了现有 Windows 签名私钥的发布机运行。构建和签名使用同一个序号。Windows 安装器构建脚本生成更新 ZIP 和完整安装器。先按 GStreamer 运行手册编译带 DXGI 光标元数据的 D3D11 插件。 [插件构建步骤](gstreamer-native-rtp.md#构建-dxgi-光标插件)
+3. 在配置了现有 Windows 签名私钥的发布机运行。构建和签名使用同一个序号。Windows 安装器构建脚本生成更新 ZIP 和完整安装器。先按 GStreamer 运行手册编译带 DXGI 光标状态通知的 D3D11 插件。 [插件构建步骤](gstreamer-native-rtp.md#构建-dxgi-光标插件)
 
 ```powershell
 $releaseSequence = 37

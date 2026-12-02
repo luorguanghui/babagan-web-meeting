@@ -184,26 +184,21 @@ def probe(gst):
     return supported
 
 
-_CURSOR_PLANE_META = 'BabaganDxgiCursorMeta'
+_CURSOR_PLANE_SIGNAL = 'babagan-cursor-plane-changed'
 
 
-def _supports_cursor_control(gst, source):
+def _supports_cursor_control(source):
     if os.name != 'nt' or source.find_property('show-cursor') is None:
         return False
     factory = source.get_factory()
     plugin = factory.get_plugin() if factory is not None else None
-    # The stock plugin's show-cursor property controls its own draw step.
-    # Only the pinned patch can prove that DXGI supplied a separate plane.
-    return (plugin is not None and plugin.get_version() == '1.28.9'
-            and gst.Meta.get_info(_CURSOR_PLANE_META) is not None)
-
-
-def _cursor_frame_excluded(buffer):
-    meta = buffer.get_custom_meta(_CURSOR_PLANE_META)
-    if meta is None:
-        return None
-    valid, excluded = meta.get_structure().get_boolean('excluded')
-    return excluded if valid else None
+    if plugin is None or plugin.get_version() != '1.28.9':
+        return False
+    from gi.repository import GObject
+    signal_id = GObject.signal_lookup(_CURSOR_PLANE_SIGNAL, source.__gtype__)
+    signal = GObject.signal_query(signal_id) if signal_id else None
+    return (signal is not None and signal.return_type == GObject.TYPE_NONE
+            and tuple(signal.param_types) == (GObject.TYPE_BOOLEAN, GObject.TYPE_BOOLEAN))
 
 
 def create(gst, pipeline, *, codec, width, height, fps, bitrate_bps, monitor_handle, adapter_luid=None,
@@ -228,7 +223,7 @@ def create(gst, pipeline, *, codec, width, height, fps, bitrate_bps, monitor_han
     source.set_property('show-cursor', True)
     return _build(gst, pipeline, source, codec, width, height, fps, bitrate_bps, adapter_luid,
                   verify_dxgi=True, monitor_luid=monitor_luid, secure_capture=secure,
-                  cursor_separation_verified=_supports_cursor_control(gst, source))
+                  cursor_separation_verified=_supports_cursor_control(source))
 
 
 def _build(gst, pipeline, source, codec, width, height, fps, bitrate_bps, adapter_luid, *,
@@ -472,6 +467,9 @@ class GpuVideo:
         self._rtp_total_ns = 0
         self._cursor_separation_verified = cursor_separation_verified is True and verify_dxgi
         self._cursor_plane_available = False
+        self._cursor_frame_excluded = False
+        self._cursor_capture_blocked = False
+        self._cursor_signal = None
         self._cursor_request = None
         self._cursor_mode = None
         self._cursor_frames = {}
@@ -489,6 +487,8 @@ class GpuVideo:
                        'encodedFrames': 0, 'encodedBytes': 0, 'keyframes': 0,
                        'encoderKeyEvents': 0, 'captureToRtpMatchedFrames': 0,
                        'secureDesktopFrames': 0}
+        if self._cursor_separation_verified:
+            self._cursor_signal = self.source.connect(_CURSOR_PLANE_SIGNAL, self._cursor_plane_changed)
         for pad, stage in ((self.source.get_static_pad('src'), 'capture'),
                            (converted.get_static_pad('src'), 'convert'),
                            (self.encoder.get_static_pad('sink'), 'encoder')):
@@ -511,6 +511,9 @@ class GpuVideo:
         with self._lock:
             self._stopped = True
             pipe = self._secure_pipe
+            signal, self._cursor_signal = self._cursor_signal, None
+        if signal is not None:
+            self.source.disconnect(signal)
         if pipe is not None:
             pipe.close()
         thread = self._secure_thread
@@ -631,7 +634,7 @@ class GpuVideo:
                 and self.source.get_property('capture-api').value_nick == 'dxgi')
 
     def _cursor_separation_on_dxgi(self):
-        return (self.cursor_separation_supported and self._cursor_plane_available
+        return (self.cursor_separation_supported and self._cursor_plane_available and not self._cursor_capture_blocked
                 and self._secure_desktop is False and not self._secure_selected)
 
     @property
@@ -649,6 +652,8 @@ class GpuVideo:
                     or (self._cursor_request and epoch <= self._cursor_request[0])):
                 return False
             self._cursor_request = (epoch, show_cursor)
+            self._cursor_capture_blocked = False
+            self._cursor_frames.clear()
             self._cursor_mode_applied = None
             return True
 
@@ -660,26 +665,29 @@ class GpuVideo:
                 return None
             return result if result['showCursor'] or self._cursor_separation_on_dxgi() else None
 
-    def _capture_cursor_mode(self, pts, excluded):
+    def _cursor_plane_changed(self, _source, pointer_separate, excluded):
+        # The source emits before pushing the first buffer with the changed state.
         with self._lock:
-            request, mode = self._cursor_request, self._cursor_mode
+            mode, request = self._cursor_mode, self._cursor_request
             hidden = mode is not None and not mode[1]
-            self._cursor_plane_available = excluded is not None and (not hidden or excluded)
-            if request is None or self._stopped or self._failed:
-                return False
-            if not request[1] and not self._cursor_plane_available:
-                # A frame of unknown provenance must not get ahead of the
-                # viewer's layout-confirmed reset while its local cursor may be shown.
-                return True
-            frame_has_mode = excluded is not True if request[1] else excluded is True
-            if (mode == request and frame_has_mode and mode != self._cursor_reported
-                    and pts != self.gst.CLOCK_TIME_NONE):
+            self._cursor_frame_excluded = pointer_separate and excluded
+            self._cursor_plane_available = pointer_separate
+            # Hold frames that may include the remote cursor until the viewer clears its local cursor.
+            self._cursor_capture_blocked = (request is not None and not request[1]
+                                            and (not pointer_separate or (hidden and not excluded)))
+
+    def _advance_cursor_mode(self, pts):
+        # Called under the existing capture lock only while a switch is outstanding.
+        request, mode = self._cursor_request, self._cursor_mode
+        if request is None or self._stopped or self._failed:
+            return
+        if mode == request:
+            if request[1] != self._cursor_frame_excluded and pts != self.gst.CLOCK_TIME_NONE:
                 self._remember(self._cursor_frames, pts, mode)
-            if mode != request:
-                # The buffer at this probe was already captured. The following source buffer uses the new setting.
-                self.source.set_property('show-cursor', request[1])
-                self._cursor_mode = request
-            return False
+        else:
+            # The buffer at this probe was already captured. The next one uses the new setting.
+            self.source.set_property('show-cursor', request[1])
+            self._cursor_mode = request
 
     def set_bitrate(self, bitrate_bps, *, reset_rate_control=False):
         # Regular bitrate updates preserve VBV. A caller that has confirmed
@@ -777,10 +785,12 @@ class GpuVideo:
 
         now = time.perf_counter_ns()
         pts = self._running_pts(pad, buffer)
-        if (stage == 'capture' and self._cursor_separation_verified
-                and self._capture_cursor_mode(pts, _cursor_frame_excluded(buffer))):
-            return self.gst.PadProbeReturn.DROP
         with self._lock:
+            if stage == 'capture' and self._cursor_separation_verified:
+                if self._cursor_capture_blocked:
+                    return self.gst.PadProbeReturn.DROP
+                if self._cursor_request != self._cursor_mode or self._cursor_request != self._cursor_reported:
+                    self._advance_cursor_mode(pts)
             stat_stage = 'capture' if stage == 'secure_capture' else stage
             self._stats[stat_stage + 'Memory'] = self.d3d11.D3D11_MEMORY_NAME
             if stage == 'capture' and self.verify_dxgi:
@@ -876,7 +886,7 @@ class GpuVideo:
                     self._rtp_total_ns += elapsed
                     self._rtp_window.append(elapsed)
                     self._stats['captureToRtpMatchedFrames'] += 1
-                if self._cursor_separation_verified:
+                if self._cursor_frames:
                     mode = self._cursor_frames.pop(pts, None)
                     if mode is not None and mode == self._cursor_request and mode != self._cursor_reported:
                         header = buffer.extract_dup(0, 8)
@@ -885,4 +895,5 @@ class GpuVideo:
                             timestamp, = struct.unpack_from('>I', header, 4)
                             self._cursor_mode_applied = {'epoch': epoch, 'showCursor': show_cursor, 'rtpTimestamp': timestamp}
                             self._cursor_reported = mode
+                            self._cursor_frames.clear()
         return self.gst.PadProbeReturn.OK

@@ -135,8 +135,8 @@ if ($GStreamerRuntime) {
   $bundledPython = Join-Path $runtime 'gstreamer/python.exe'
   & $bundledPython -I -B -c 'from pathlib import Path; import sys; path = Path(sys.argv[1]); sys.path.insert(0, str(path.parent)); from sender import load_gstreamer; _, gst, *_ = load_gstreamer(); assert gst.version()[:3] == (1, 28, 9); assert gst.Plugin.load_file(str(path)); assert gst.ElementFactory.find("babaganadapterbridge")' $bridgeDll
   if ($LASTEXITCODE -ne 0) { throw 'The packaged GStreamer runtime could not load the adapter bridge.' }
-  & $bundledPython -I -B -c 'from pathlib import Path; import sys; sys.path.insert(0, str(Path(sys.argv[1]).parent)); import gpu_video; from sender import load_gstreamer; _, gst, *_ = load_gstreamer(); source = gst.ElementFactory.make("d3d11screencapturesrc"); assert source is not None and gpu_video._supports_cursor_control(gst, source), "DXGI cursor metadata is missing"' $bridgeDll
-  if ($LASTEXITCODE -ne 0) { throw 'Use the project GStreamer D3D11 plug-in with DXGI cursor metadata.' }
+  & $bundledPython -I -B -c 'from pathlib import Path; import sys; sys.path.insert(0, str(Path(sys.argv[1]).parent)); import gpu_video; from sender import load_gstreamer; _, gst, *_ = load_gstreamer(); source = gst.ElementFactory.make("d3d11screencapturesrc"); assert source is not None and gpu_video._supports_cursor_control(source), "DXGI cursor state notification is missing"' $bridgeDll
+  if ($LASTEXITCODE -ne 0) { throw 'Use the project GStreamer D3D11 plug-in with DXGI cursor state notifications.' }
   $gstSourceNotice = Join-Path $payload 'licenses/GStreamer-D3D11'
   New-Item -ItemType Directory -Path $gstSourceNotice -Force | Out-Null
   Copy-Item -LiteralPath @((Join-Path $bridgeSource 'gstd3d11-cursor-plane.patch'), (Join-Path $bridgeSource 'build-cursor-plane-plugin.ps1')) -Destination $gstSourceNotice

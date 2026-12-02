@@ -80,8 +80,8 @@ try {
     throw 'Could not build the patched Direct3D11 GStreamer plugin.'
   }
   $compiledPlugin = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($dll))
-  if (-not $compiledPlugin.Contains('BabaganDxgiCursorMeta')) {
-    throw 'The compiled Direct3D11 plugin does not contain the cursor-plane metadata.'
+  if (-not $compiledPlugin.Contains('babagan-cursor-plane-changed')) {
+    throw 'The compiled Direct3D11 plugin does not expose the cursor-plane signal.'
   }
 } finally {
   foreach ($name in $savedEnvironment.Keys) {

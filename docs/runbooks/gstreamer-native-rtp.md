@@ -51,7 +51,7 @@ node apps/native-capture/diagnostics/cold-nvenc.mjs --gstreamer-rtp --routes=dir
 
 ## 构建 DXGI 光标插件
 
-Windows 安装包使用 GStreamer 1.28.9 的 D3D11 插件。项目补丁会把 DXGI 对硬件光标是否独立的判断随采集帧传下去。发送端用这个判断决定是否可以显示虚拟光标。插件构建需要 GStreamer 1.28.9 MSVC x64 SDK，以及 Visual Studio C++ 工具链的 `vcvars64.bat`。 [上游源码](https://github.com/GStreamer/gstreamer/tree/1.28.9) · [项目补丁](../../apps/native-capture/gstreamer/gstd3d11-cursor-plane.patch)
+Windows 安装包使用 GStreamer 1.28.9 的 D3D11 插件。项目补丁在 DXGI 光标可分离状态或采集光标设置变化时发出通知。发送端用最新通知决定是否可以显示虚拟光标。普通箭头、文本等形状变化沿用已有的控制通道。插件构建需要 GStreamer 1.28.9 MSVC x64 SDK，以及 Visual Studio C++ 工具链的 `vcvars64.bat`。 [上游源码](https://github.com/GStreamer/gstreamer/tree/1.28.9) · [项目补丁](../../apps/native-capture/gstreamer/gstd3d11-cursor-plane.patch)
 
 以下命令中的 `$gstSdk` 和 `$vcVars` 指向本机的 SDK 目录和编译器环境脚本。构建脚本会核对 GStreamer 源码提交与 SDK 版本。正式发布前，从稳定清单读取当前序号并选择下一序号。
 
@@ -66,7 +66,7 @@ $releaseSequence = 37
   -GStreamerCursorPlugin $cursorPlugin
 ```
 
-安装包构建会加载插件并检查 DXGI 光标元数据。签名沿用构建时的同一序号。 [签名发布流程](client-releases.md#构建和签名-windows-下一版本)
+安装包构建会加载插件并检查 DXGI 光标状态通知接口。签名沿用构建时的同一序号。 [签名发布流程](client-releases.md#构建和签名-windows-下一版本)
 
 ## 当前版本与实测证据
 
