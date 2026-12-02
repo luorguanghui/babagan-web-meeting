@@ -145,7 +145,12 @@ services:
     cap_add:
       - NET_BIND_SERVICE
     healthcheck:
-      test: ["CMD-SHELL", "test -s /tmp/turnserver.pid && kill -0 $$(cat /tmp/turnserver.pid)"]
+      test:
+        - CMD-SHELL
+        - >-
+          test "$$(cat /proc/1/comm)" = turnserver &&
+          kill -0 1 &&
+          timeout 4 turnutils_stunclient -p 3478 127.0.0.1 2>&1 | grep -Fq 'UDP reflexive addr:'
       interval: 15s
       timeout: 5s
       retries: 5
