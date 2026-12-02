@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import struct
+import sys
 import threading
 import time
 from uuid import UUID
@@ -185,11 +186,12 @@ def probe(gst):
 
 
 def _supports_cursor_control(source):
-    if os.name != 'nt' or source.find_property('show-cursor') is None:
+    if (os.name != 'nt' or sys.getwindowsversion().build < 19041
+            or source.find_property('show-cursor') is None or source.find_property('capture-api') is None):
         return False
     factory = source.get_factory()
     plugin = factory.get_plugin() if factory is not None else None
-    # The bundled DXGI source samples show-cursor on its capture thread.
+    # This WGC implementation disables OS cursor capture before StartCapture.
     return plugin is not None and plugin.get_version() == '1.28.9'
 
 
@@ -351,9 +353,81 @@ def _build(gst, pipeline, source, codec, width, height, fps, bitrate_bps, adapte
         context = d3d11.d3d11_context_new(capture_device)
         for element in capture_context_elements:
             element.set_context(context)
+    clean_capture = None
+    if cursor_separation_verified:
+        clean_capture = CursorFreeMonitor(gst, d3d11, capture_device, source.get_property('monitor-handle'), fps)
     return GpuVideo(gst, glib, d3d11, video, device, source, converted, encoder, elements, bitrate_bps, verify_dxgi,
                     monitor_luid=monitor_luid, adapter_bridge=bridge, secure_bridge=secure_bridge,
-                    cursor_separation_verified=cursor_separation_verified)
+                    clean_capture=clean_capture)
+
+
+class CursorFreeMonitor:
+    """WGC supplies cursor-free textures even while WebView2 captures the same monitor."""
+    def __init__(self, gst, d3d11, device, monitor, fps):
+        self.gst, self.d3d11, self.device = gst, d3d11, device
+        self.monitor, self.fps = monitor, fps
+        self.pipeline = self.sink = self.sample = self.bus = None
+        self.failed = False
+
+    def start(self):
+        if self.pipeline is not None:
+            return not self.failed
+        gst = self.gst
+        try:
+            self.pipeline = gst.Pipeline.new(None)
+            source = _make(gst, 'd3d11screencapturesrc')
+            gst.util_set_object_arg(source, 'capture-api', 'wgc')
+            if source.get_property('capture-api').value_nick != 'wgc':
+                raise ValueError('WGC monitor capture unavailable')
+            source.set_property('monitor-handle', self.monitor)
+            source.set_property('adapter', self.device.get_property('adapter'))
+            source.set_property('show-cursor', False)
+            self.sink = _make(gst, 'appsink')
+            self.sink.set_property('caps', gst.Caps.from_string(
+                f'video/x-raw({_D3D11}),format=BGRA,framerate={self.fps}/1,pixel-aspect-ratio=1/1'))
+            for name, value in (('sync', False), ('async', False), ('drop', True), ('max-buffers', 1),
+                                ('enable-last-sample', False), ('wait-on-eos', False)):
+                self.sink.set_property(name, value)
+            self.pipeline.add(source)
+            self.pipeline.add(self.sink)
+            self.pipeline.set_context(self.d3d11.d3d11_context_new(self.device))
+            self.bus = self.pipeline.get_bus()
+            if not source.link(self.sink) or self.pipeline.set_state(gst.State.PLAYING) == gst.StateChangeReturn.FAILURE:
+                raise ValueError('WGC monitor capture could not start')
+            return True
+        except (ValueError, RuntimeError, TypeError):
+            self.failed = True
+            self.stop()
+            return False
+
+    def stop(self):
+        if self.pipeline is not None:
+            self.pipeline.set_state(self.gst.State.NULL)
+        self.pipeline = self.sink = self.sample = self.bus = None
+
+    def frame(self, caps, timing):
+        gst = self.gst
+        if self.failed or self.sink is None:
+            return None
+        if self.bus.pop_filtered(gst.MessageType.ERROR | gst.MessageType.EOS):
+            self.failed = True
+            return None
+        new_sample = self.sink.emit('try-pull-sample', 0)
+        if new_sample is not None:
+            self.sample = new_sample
+        if self.sample is None:
+            return None
+        if caps is None or not self.sample.get_caps().can_intersect(caps):
+            self.sample = None
+            return None
+        # WGC is change-driven. A static desktop reuses its last clean GPU texture
+        # at the DXGI clock rate. Never reuse a texture across grants or a resize.
+        clean = self.sample.get_buffer()
+        out = clean.copy_region(gst.BufferCopyFlags.MEMORY | gst.BufferCopyFlags.META, 0, clean.get_size())
+        out.pts, out.dts, out.duration = timing.pts, timing.dts, timing.duration
+        out.offset, out.offset_end = timing.offset, timing.offset_end
+        out.set_flags(timing.get_flags())
+        return out
 
 
 class _WinPipeClient:
@@ -435,7 +509,7 @@ class _WinPipeClient:
 
 class GpuVideo:
     def __init__(self, gst, glib, d3d11, video, device, source, converted, encoder, elements, bitrate_bps, verify_dxgi,
-                 monitor_luid=None, adapter_bridge=None, secure_bridge=None, cursor_separation_verified=False):
+                 monitor_luid=None, adapter_bridge=None, secure_bridge=None, clean_capture=None):
         self.gst, self.glib, self.d3d11, self.video = gst, glib, d3d11, video
         self.device = device
         self.elements = elements
@@ -457,9 +531,9 @@ class GpuVideo:
         self._rtp_capture = {}
         self._rtp_window = deque(maxlen=240)
         self._rtp_total_ns = 0
-        self._cursor_separation_verified = cursor_separation_verified is True and verify_dxgi
+        self._clean_capture = clean_capture
+        self._cursor_separation_verified = clean_capture is not None and verify_dxgi
         self._cursor_request = None
-        self._cursor_mode = None
         self._cursor_frames = {}
         self._cursor_reported = None
         self._cursor_mode_applied = None
@@ -497,6 +571,8 @@ class GpuVideo:
         with self._lock:
             self._stopped = True
             pipe = self._secure_pipe
+            if self._clean_capture is not None:
+                self._clean_capture.stop()
         if pipe is not None:
             pipe.close()
         thread = self._secure_thread
@@ -617,7 +693,8 @@ class GpuVideo:
                 and self.source.get_property('capture-api').value_nick == 'dxgi')
 
     def _cursor_separation_on_dxgi(self):
-        return self.cursor_separation_supported and self._secure_desktop is not True and not self._secure_selected
+        return (self.cursor_separation_supported and not self._clean_capture.failed
+                and self._secure_desktop is not True and not self._secure_selected)
 
     @property
     def cursor_separation_available(self):
@@ -625,13 +702,17 @@ class GpuVideo:
             return self._cursor_separation_on_dxgi()
 
     def request_cursor_mode(self, show_cursor, epoch):
-        """Queue the verified capture's cursor setting for its own streaming thread."""
+        """Select the source for this peer only, after its grant or reset handshake."""
         if type(show_cursor) is not bool or type(epoch) is not int or not 0 < epoch <= 0xffffffff:
             return False
         with self._desktop_lock, self._lock:
             if (not self._cursor_separation_verified or self._stopped or self._failed
                     or (not show_cursor and not self._cursor_separation_on_dxgi())
                     or (self._cursor_request and epoch <= self._cursor_request[0])):
+                return False
+            if show_cursor:
+                self._clean_capture.stop()
+            elif not self._clean_capture.start():
                 return False
             self._cursor_request = (epoch, show_cursor)
             self._cursor_frames.clear()
@@ -645,19 +726,6 @@ class GpuVideo:
             if result is None or not self.cursor_separation_supported:
                 return None
             return result if result['showCursor'] or self._cursor_separation_on_dxgi() else None
-
-    def _advance_cursor_mode(self, pts):
-        # Called under the existing capture lock only while a switch is outstanding.
-        request, mode = self._cursor_request, self._cursor_mode
-        if request is None or self._stopped or self._failed:
-            return
-        if mode == request:
-            if request != self._cursor_reported and pts != self.gst.CLOCK_TIME_NONE:
-                self._remember(self._cursor_frames, pts, mode)
-        else:
-            # The buffer at this probe was already captured. The next one uses the new setting.
-            self.source.set_property('show-cursor', request[1])
-            self._cursor_mode = request
 
     def set_bitrate(self, bitrate_bps, *, reset_rate_control=False):
         # Regular bitrate updates preserve VBV. A caller that has confirmed
@@ -740,6 +808,25 @@ class GpuVideo:
             return self.gst.PadProbeReturn.OK
         if self.verify_dxgi and self.source.get_property('capture-api').value_nick != 'dxgi':
             return self._error('The authorized monitor could not be captured using DXGI')
+        capture_api = 'dxgi'
+        pts = self._running_pts(pad, buffer)
+        if stage == 'capture' and self._cursor_separation_verified:
+            with self._lock:
+                request = self._cursor_request
+                if request and not request[1]:
+                    # DXGI can contain an OS cursor in its pixels even with show-cursor off.
+                    # Only pass WGC pixels for the entire local-cursor epoch.
+                    try:
+                        buffer = self._clean_capture.frame(pad.get_current_caps(), buffer)
+                        if buffer is None:
+                            return self.gst.PadProbeReturn.DROP
+                        info.set_buffer(buffer)
+                        capture_api = 'wgc'
+                    except Exception:
+                        self._clean_capture.failed = True
+                        return self.gst.PadProbeReturn.DROP
+                if request is not None and request != self._cursor_reported and pts != self.gst.CLOCK_TIME_NONE:
+                    self._remember(self._cursor_frames, pts, request)
         if not buffer.n_memory():
             return self._error('GPU video did not produce a Direct3D11 texture')
         expected_luid = self._capture_luid if stage == 'capture' else self._luid
@@ -754,15 +841,11 @@ class GpuVideo:
                 return self._error('GPU video received a texture from an unexpected Direct3D11 adapter')
 
         now = time.perf_counter_ns()
-        pts = self._running_pts(pad, buffer)
         with self._lock:
-            if stage == 'capture' and self._cursor_separation_verified:
-                if self._cursor_request != self._cursor_mode or self._cursor_request != self._cursor_reported:
-                    self._advance_cursor_mode(pts)
             stat_stage = 'capture' if stage == 'secure_capture' else stage
             self._stats[stat_stage + 'Memory'] = self.d3d11.D3D11_MEMORY_NAME
             if stage == 'capture' and self.verify_dxgi:
-                self._stats['captureApi'] = 'dxgi'
+                self._stats['captureApi'] = capture_api
             self._stats[stat_stage + 'SharedDevice'] = device == self.device
             if stage in ('capture', 'secure_capture'):
                 self._stats['capturedFrames'] += 1

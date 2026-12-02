@@ -20,7 +20,7 @@ class GpuVideoSettingsTest(unittest.TestCase):
         source, device = Mock(), Mock()
         source.get_property.return_value.value_nick = 'dxgi'
         gpu = gpu_video.GpuVideo(gst, None, None, None, device, source, Mock(), Mock(), (), 1_000_000, dxgi,
-                                 cursor_separation_verified=verified, secure_bridge=secure_bridge)
+                                 clean_capture=Mock(failed=False) if verified else None, secure_bridge=secure_bridge)
         gpu._running_pts = lambda _pad, frame: frame.pts
         return gpu
 
@@ -28,7 +28,8 @@ class GpuVideoSettingsTest(unittest.TestCase):
         gpu.d3d11 = Mock(D3D11_MEMORY_NAME='D3D11Memory')
         memory = SimpleNamespace(allocator=SimpleNamespace(device=gpu.device))
         frame = Mock(pts=pts, n_memory=Mock(return_value=1), peek_memory=Mock(return_value=memory))
-        return gpu._raw_frame(None, SimpleNamespace(get_buffer=lambda: frame), 'capture')
+        self.info = Mock(get_buffer=lambda: frame)
+        return gpu._raw_frame(Mock(), self.info, 'capture')
 
     def test_cursor_switch_is_off_by_default_and_excludes_non_dxgi_sources(self):
         for gpu in (self.cursor_source(verified=False), self.cursor_source(dxgi=False)):
@@ -37,11 +38,15 @@ class GpuVideoSettingsTest(unittest.TestCase):
             self.assertIsNone(gpu.take_cursor_mode_applied())
             gpu.source.set_property.assert_not_called()
 
-    def test_supported_stock_dxgi_can_disable_its_cursor(self):
+    def test_local_cursor_requires_a_windows_version_with_wgc_cursor_exclusion(self):
         source = Mock()
         plugin = source.get_factory.return_value.get_plugin.return_value
-        with patch.object(gpu_video.os, 'name', 'nt'):
+        with (patch.object(gpu_video.os, 'name', 'nt'),
+              patch.object(gpu_video.sys, 'getwindowsversion', create=True) as version):
             plugin.get_version.return_value = '1.28.9'
+            version.return_value.build = 18363
+            self.assertFalse(gpu_video._supports_cursor_control(source))
+            version.return_value.build = 19041
             self.assertTrue(gpu_video._supports_cursor_control(source))
             source.find_property.return_value = None
             self.assertFalse(gpu_video._supports_cursor_control(source))
@@ -88,6 +93,19 @@ class GpuVideoSettingsTest(unittest.TestCase):
         self.assertEqual(gpu._select_desktop_input(bridge['secure_pad'], info, True), 'ok')
         bridge['selector'].set_property.assert_called_once_with('active-pad', bridge['secure_pad'])
 
+    def test_failed_clean_frame_never_substitutes_the_embedded_dxgi_frame(self):
+        gpu = self.cursor_source()
+        self.assertTrue(gpu.request_cursor_mode(False, 1))
+        gpu._clean_capture.frame.side_effect = RuntimeError('lost capture')
+        self.assertEqual(self.capture_frame(gpu, 100), 'drop')
+        self.info.set_buffer.assert_not_called()
+        self.assertFalse(gpu.cursor_separation_available)
+        self.assertIsNone(gpu.take_cursor_mode_applied())
+        self.assertFalse(gpu.request_cursor_mode(False, 2))
+        self.assertTrue(gpu.request_cursor_mode(True, 3))
+        self.assertEqual(self.capture_frame(gpu, 120), 'ok')
+        self.info.set_buffer.assert_not_called()
+
     def test_cursor_switch_reports_first_matching_rtp_frame_and_skips_superseded_epochs(self):
         gpu = self.cursor_source()
 
@@ -101,16 +119,22 @@ class GpuVideoSettingsTest(unittest.TestCase):
         self.assertFalse(gpu.request_cursor_mode(False, 0))
         self.assertTrue(gpu.request_cursor_mode(False, 1))
         self.assertFalse(gpu.request_cursor_mode(True, 1))
-        self.capture_frame(gpu, 100)
-        gpu.source.set_property.assert_called_once_with('show-cursor', False)
+        gpu._clean_capture.frame.return_value = None
+        self.assertEqual(self.capture_frame(gpu, 100), 'drop')
+        self.info.set_buffer.assert_not_called()
         rtp(100, 1600)
         self.assertIsNone(gpu.take_cursor_mode_applied())
-        self.capture_frame(gpu, 120)
+        clean = Mock(n_memory=lambda: 1)
+        clean.peek_memory.return_value.allocator.device = gpu.device
+        gpu._clean_capture.frame.return_value = clean
+        self.assertEqual(self.capture_frame(gpu, 120), 'ok')
+        self.info.set_buffer.assert_called_once_with(clean)
         rtp(120, 3200)
         self.assertEqual(gpu.take_cursor_mode_applied(), {'epoch': 1, 'showCursor': False, 'rtpTimestamp': 3200})
         self.assertIsNone(gpu.take_cursor_mode_applied())
 
         self.assertTrue(gpu.request_cursor_mode(True, 2))
+        gpu._clean_capture.stop.assert_called_once()
         self.capture_frame(gpu, 140)
         self.capture_frame(gpu, 160)
         self.assertTrue(gpu.request_cursor_mode(False, 3))
@@ -118,6 +142,7 @@ class GpuVideoSettingsTest(unittest.TestCase):
         self.assertIsNone(gpu.take_cursor_mode_applied())
         self.capture_frame(gpu, 180)
         self.capture_frame(gpu, 200)
+        self.info.set_buffer.assert_called_once_with(clean)
         rtp(200, 6400)
         self.assertEqual(gpu.take_cursor_mode_applied(), {'epoch': 3, 'showCursor': False, 'rtpTimestamp': 6400})
         gpu.stop()
@@ -126,15 +151,16 @@ class GpuVideoSettingsTest(unittest.TestCase):
     def test_capture_backend_change_rejects_the_frame_before_updating_cursor(self):
         gpu = self.cursor_source()
         self.assertTrue(gpu.request_cursor_mode(False, 1))
+        gpu._clean_capture.frame.return_value = None
         self.capture_frame(gpu, 100)
-        gpu.source.set_property.assert_called_once_with('show-cursor', False)
+        gpu._clean_capture.start.assert_called_once()
 
         gpu.source.get_property.return_value.value_nick = 'wgc'
         gpu._error = Mock(return_value='drop')
         info = SimpleNamespace(get_buffer=lambda: Mock())
         self.assertEqual(gpu._raw_frame(None, info, 'capture'), 'drop')
         gpu._error.assert_called_once()
-        gpu.source.set_property.assert_called_once_with('show-cursor', False)
+        gpu.source.set_property.assert_not_called()
         self.assertFalse(gpu.cursor_separation_available)
         self.assertFalse(gpu.request_cursor_mode(False, 2))
 
