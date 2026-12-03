@@ -22,6 +22,10 @@ afterEach(() => {
 });
 
 function renderAt(path: string) {
+  const request = fetch;
+  vi.stubGlobal('fetch', (input: RequestInfo | URL, options?: RequestInit) => String(input) === '/api/v1/account/session'
+    ? Promise.resolve(new Response(null, { status: 404 }))
+    : request(input, options));
   return render(<MemoryRouter initialEntries={[path]}><App /></MemoryRouter>);
 }
 
@@ -45,7 +49,7 @@ describe('meeting creation', () => {
     renderAt('/create');
 
     expect(await screen.findByRole('complementary')).toHaveTextContent('short-lived room');
-    expect(screen.getByRole('form', { name: 'Create meeting' })).toBeVisible();
+    expect(await screen.findByRole('form', { name: 'Create meeting' })).toBeVisible();
   });
 
   it('follows a Chinese browser language and can switch back to English', async () => {
@@ -66,7 +70,7 @@ describe('meeting creation', () => {
     vi.stubGlobal('fetch', fetchMock);
     renderAt('/create');
 
-    await userEvent.click(screen.getByRole('button', { name: 'Create meeting' }));
+    await userEvent.click(await screen.findByRole('button', { name: 'Create meeting' }));
 
     expect(screen.getByText('Meeting name is required.')).toBeVisible();
     expect(screen.getByLabelText('Meeting name')).toHaveFocus();
@@ -84,7 +88,7 @@ describe('meeting creation', () => {
       : success({ slug, joinUrl: `https://meet.example/m/${slug}` }, 201)));
     renderAt('/create');
 
-    await userEvent.type(screen.getByLabelText('Meeting name'), 'Design review');
+    await userEvent.type(await screen.findByLabelText('Meeting name'), 'Design review');
     await userEvent.type(screen.getByLabelText('Admin password'), 'host-secret');
     await userEvent.click(screen.getByRole('button', { name: 'Create meeting' }));
 
@@ -108,7 +112,7 @@ describe('meeting creation', () => {
       }, 401)));
     renderAt('/create');
 
-    await userEvent.type(screen.getByLabelText('Meeting name'), 'Design review');
+    await userEvent.type(await screen.findByLabelText('Meeting name'), 'Design review');
     await userEvent.type(screen.getByLabelText('Admin password'), 'host-secret');
     await userEvent.click(screen.getByRole('button', { name: 'Create meeting' }));
 

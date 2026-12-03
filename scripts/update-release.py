@@ -660,7 +660,7 @@ def candidate_override(images):
         for name in ('APP_ID', 'APP_SECRET', 'GATEWAY_URL'):
             key = 'CLOUDFLARE_SFU_' + name
             environment[key] = '${' + key + ':-}'
-        for key in ('CLOUDFLARE_MOQ_ACCOUNT_ID', 'CLOUDFLARE_MOQ_API_TOKEN'):
+        for key in ('CLOUDFLARE_MOQ_ACCOUNT_ID', 'CLOUDFLARE_MOQ_API_TOKEN', 'ACCOUNT_ADMIN_PASSWORD_HASH'):
             environment[key] = '${' + key + ':-}'
         services['api']['environment'] = environment
     return json.dumps({'services': services}, indent=2) + '\n'

@@ -28,6 +28,15 @@ export function adminPasswordRateLimit(overrides: RateLimitOverrides = {}) {
   };
 }
 
+export function accountAuthenticationRateLimit() {
+  return {
+    max: 10,
+    timeWindow: 15 * 60_000,
+    keyGenerator: (request: FastifyRequest) => request.ip,
+    errorResponseBuilder: rateLimitErrorResponse
+  };
+}
+
 export function meetingPasswordRateLimit(overrides: RateLimitOverrides = {}) {
   return {
     max: 5,

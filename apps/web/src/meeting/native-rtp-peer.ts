@@ -30,6 +30,8 @@ export interface NativeRtpSettings {
   maxBitrate: number;
   audio: boolean;
   remoteControl: boolean;
+  /** Only account-owned sessions may use a selected relay for remote input. */
+  allowRelayedControl?: boolean;
   iceServers: RTCIceServer[];
   iceTransportPolicy: RTCIceTransportPolicy;
 }
@@ -140,7 +142,9 @@ export class NativeRtpPeer {
     key: this,
     available: () => this.controlOpen && !this.closed && this.state?.connectionState === 'connected'
       && (this.state.iceConnectionState === 'connected' || this.state.iceConnectionState === 'completed')
-      && this.state.direct && this.state.localCandidateType !== 'relay' && this.state.remoteCandidateType !== 'relay',
+      && ((this.state.direct && this.state.localCandidateType !== 'relay' && this.state.remoteCandidateType !== 'relay')
+        || (this.settings.allowRelayedControl === true && !!this.state.localCandidateType && !!this.state.remoteCandidateType
+          && (this.state.localCandidateType === 'relay' || this.state.remoteCandidateType === 'relay'))),
     send: message => this.controlOpen && this.send({ type: 'control', message: JSON.stringify(message) }, maxControlBufferedBytes),
     subscribe: (message, refresh) => {
       const listener = { message, refresh };
@@ -219,7 +223,9 @@ export class NativeRtpPeer {
   }
 
   private open = (): void => {
-    if (this.socket.protocol !== NATIVE_RTP_PROTOCOL || !this.send({ type: 'start', ...this.settings })) {
+    const { codec, maxBitrate, audio, remoteControl, iceServers, iceTransportPolicy } = this.settings;
+    if (this.socket.protocol !== NATIVE_RTP_PROTOCOL
+      || !this.send({ type: 'start', codec, maxBitrate, audio, remoteControl, iceServers, iceTransportPolicy })) {
       this.interrupted();
       return;
     }

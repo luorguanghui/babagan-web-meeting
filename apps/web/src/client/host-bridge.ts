@@ -108,5 +108,7 @@ export function validClientInfo(value: unknown, platform: ClientHostInfo['platfo
     && (value.maxScreenFrameRate === undefined || value.maxScreenFrameRate === 30 || value.maxScreenFrameRate === 60)
     && (value.pictureInPicture === undefined || typeof value.pictureInPicture === 'boolean')
     && (value.audioRouting === undefined || typeof value.audioRouting === 'boolean')
-    && (value.remoteControl === undefined || typeof value.remoteControl === 'boolean');
+    && (value.remoteControl === undefined || typeof value.remoteControl === 'boolean')
+    && (value.personalDevices === undefined || typeof value.personalDevices === 'boolean')
+    && (value.deviceName === undefined || typeof value.deviceName === 'string' && value.deviceName.length <= 80);
 }

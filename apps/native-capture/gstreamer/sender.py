@@ -42,6 +42,7 @@ VIDEO_PAYLOAD = 96
 RTP_VIDEO_MTU = 1200
 COMPACT_IPV6_VIDEO_MTU = 1160
 DIRECT_CANDIDATES = frozenset(('host', 'srflx', 'prflx'))
+CONTROL_CANDIDATES_WITH_RELAY = DIRECT_CANDIDATES | {'relay'}
 CONTROL_LABEL = 'babagan-remote-control-v1'
 MAX_REMOTE_CONTROL_MESSAGE_LENGTH = 16_384
 MOTION_LABEL = 'babagan-remote-motion-v1'
@@ -1236,6 +1237,7 @@ class Sender:
         self.motion_channel = None
         self.motion_negotiated = False
         self.control_state = 'closed'
+        self.allow_relay_control = False
         self.cursor_offered = False
         self.cursor_negotiated = False
         self.cursor_epoch = 0
@@ -1525,6 +1527,7 @@ class Sender:
         self.peer = self.make('webrtcbin')
         self.peer.set_property('bundle-policy', self.webrtc.WebRTCBundlePolicy.MAX_BUNDLE)
         policy = options.get('iceTransportPolicy', 'all')
+        self.allow_relay_control = options.get('allowRelayControl') is True
         if policy not in ('all', 'relay'):
             raise ValueError('Unsupported ICE transport policy')
         self.initial_wire_bitrate = min(self.requested_bitrate,
@@ -1596,7 +1599,7 @@ class Sender:
             raise ValueError('GStreamer capture pipeline could not start')
         if self.gpu_video is not None:
             self.gpu_video.start_secure_bridge()
-        if options.get('remoteControl') is True and policy == 'all':
+        if options.get('remoteControl') is True and (policy == 'all' or self.allow_relay_control):
             channel_options = gst.Structure.new_empty('application/data-channel')
             for key, value in (('negotiated', True), ('ordered', True), ('id', 24)):
                 channel_options.set_value(key, value)
@@ -2293,16 +2296,21 @@ class Sender:
         self.update_channel()
         return False
 
+    def control_pair_allowed(self, local, remote):
+        allowed = CONTROL_CANDIDATES_WITH_RELAY if self.allow_relay_control else DIRECT_CANDIDATES
+        return local in allowed and remote in allowed
+
     def can_send_control(self):
         return (self.control_state == 'open'
                 and self.peer.get_property('connection-state').value_nick == 'connected'
-                and is_direct_pair(*self.refresh_selected_pair()))
+                and self.peer.get_property('ice-connection-state').value_nick in ('connected', 'completed')
+                and self.control_pair_allowed(*self.refresh_selected_pair()))
 
     def update_channel(self):
         if self.channel is None:
             return False
         ready = self.channel.get_property('ready-state') == self.webrtc.WebRTCDataChannelState.OPEN
-        state = 'open' if ready and self.direct else 'closed'
+        state = 'open' if ready and self.control_pair_allowed(*self.ice_types) else 'closed'
         if state != self.control_state:
             self.control_state = state
             if state == 'closed':
@@ -2322,7 +2330,7 @@ class Sender:
                 self.events.emit('control-motion' if motion else 'control', message=message)
             return False
 
-        # Keep the direct-pair check on the main context, without waiting for media events to go idle.
+        # Check the selected pair on the main context without waiting for media events to go idle.
         self.glib.idle_add(publish, priority=self.glib.PRIORITY_DEFAULT)
 
     def run(self):

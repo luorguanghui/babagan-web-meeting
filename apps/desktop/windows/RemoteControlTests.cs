@@ -268,6 +268,18 @@ namespace Babagan {
           "Revocation discards queued input and ignores the old acknowledgement");
       }
       using (var backend = new PumpInputBackend(owner)) {
+        int authorized = 1;
+        var dispatch = new RemoteControlDispatch(backend, () => Volatile.Read(ref authorized) == 1);
+        var active = dispatch.Apply(new Dictionary<string, object>(), true);
+        Action reply;
+        Check(backend.Replies.TryTake(out reply, 1000), "Personal input reaches the worker during server authorization.");
+        var queued = dispatch.Apply(new Dictionary<string, object>(), true);
+        Volatile.Write(ref authorized, 0);
+        reply();
+        Check(active.Wait(1000) && queued.Wait(1000) && !active.Result && !queued.Result && backend.ApplyCount == 1,
+          "Native worker drops queued input and stale acknowledgements after server authorization expires.");
+      }
+      using (var backend = new PumpInputBackend(owner)) {
         backend.Eligible = false;
         var dispatch = new RemoteControlDispatch(backend);
         var staleClick = dispatch.Apply(new Dictionary<string, object>(), true);

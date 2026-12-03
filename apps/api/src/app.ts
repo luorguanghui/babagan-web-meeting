@@ -16,6 +16,8 @@ import { registerScreenShareQualityRoutes } from './http/routes/screen-share-qua
 import type { AppConfig } from './config.js';
 import { registerErrorHandler } from './http/error-handler.js';
 import { registerStrictOriginValidation } from './http/origin.js';
+import { registerAccountRoutes } from './http/routes/accounts.js';
+import { registerPersonalDeviceRoutes } from './http/routes/personal-devices.js';
 import { registerHealthRoutes } from './http/routes/health.js';
 import { registerIceServersRoutes } from './http/routes/ice-servers.js';
 import { registerLiveKitWebhookRoute } from './http/routes/livekit-webhook.js';
@@ -27,6 +29,8 @@ import type { MediaService } from './livekit/media-service.js';
 import type { WebhookHandler } from './livekit/webhook-handler.js';
 import type { MoqRelayJournal } from './repositories/sqlite-moq-relay-journal.js';
 import { P2pRoomRegistry } from './p2p/room-registry.js';
+import { PersonalSignalingRegistry } from './personal/signaling-registry.js';
+import type { AccountService } from './services/account-service.js';
 import type { HostApplicationService } from './services/host-application-service.js';
 import type { MeetingService } from './services/meeting-service.js';
 import type { ParticipantApplicationService } from './services/participant-application-service.js';
@@ -35,6 +39,7 @@ export interface AppDependencies {
   config: AppConfig;
   meetings: MeetingService;
   hosts: HostApplicationService;
+  accounts?: AccountService;
   participants: ParticipantApplicationService;
   media: MediaService;
   webhooks: WebhookHandler;
@@ -65,6 +70,19 @@ export async function buildApp(dependencies: AppDependencies): Promise<FastifyIn
     dependencies.config.publicBaseUrl,
     new Set(['/internal/livekit/webhook'])
   );
+  if (dependencies.accounts) {
+    const signaling = new PersonalSignalingRegistry(dependencies.accounts, dependencies.config, app.log);
+    app.addHook('onClose', async () => signaling.close());
+    app.addHook('onSend', async (request, reply, payload) => {
+      const route = request.routeOptions.url;
+      if (route?.startsWith('/api/v1/account/') || route?.startsWith('/api/v1/personal/')) {
+        reply.header('Cache-Control', 'no-store');
+      }
+      return payload;
+    });
+    registerAccountRoutes(app, dependencies.accounts, signaling);
+    registerPersonalDeviceRoutes(app, dependencies.accounts, signaling, dependencies.config);
+  }
   const p2p = dependencies.p2p ?? new P2pRoomRegistry();
   const screenSfu = dependencies.screenSfu ?? new CloudflareSfuService({
     participants: dependencies.participants, registry: p2p,

@@ -5,7 +5,9 @@ import {
   type CreateMeetingResponse
 } from '@meeting/contracts';
 import { type FormEvent, useEffect, useId, useRef, useState } from 'react';
+import { Link } from 'react-router-dom';
 
+import { useAccount } from '../account/account-context.js';
 import { ApiRequestError, apiNoContent, apiRequest } from '../api/client.js';
 import { CurrentMeetingCard } from '../components/current-meeting-card.js';
 import { TaskPageLayout } from '../components/task-page-layout.js';
@@ -18,6 +20,8 @@ const meetingPasswordMin = CreateMeetingRequestSchema.properties.meetingPassword
 
 export function CreateMeetingPage() {
   const { t } = useI18n();
+  const { state: account } = useAccount();
+  const legacy = account.kind === 'legacy';
   const fieldId = useId();
   const invitationRef = useRef<HTMLElement>(null);
   const [name, setName] = useState('');
@@ -62,10 +66,11 @@ export function CreateMeetingPage() {
       if (input instanceof HTMLInputElement) input.focus();
     }
     if (!name.trim()) return flagField('name', 'create.nameRequired');
-    if (!adminPassword) return flagField('adminPassword', 'create.adminRequired');
+    if (legacy && !adminPassword) return flagField('adminPassword', 'create.adminRequired');
     if (meetingPassword && [...meetingPassword].length < meetingPasswordMin) return flagField('meetingPassword', 'create.passwordLength');
     setFieldError(undefined);
-    const body: CreateMeetingRequest = { name: name.trim(), adminPassword, ...(meetingPassword ? { meetingPassword } : {}) };
+    const body: CreateMeetingRequest = { name: name.trim(), ...(legacy ? { adminPassword } : {}),
+      ...(meetingPassword ? { meetingPassword } : {}) };
     setIsSubmitting(true);
     try {
       const response = await apiRequest<CreateMeetingResponse>('/meetings', CreateMeetingResponseSchema, { method: 'POST', body: JSON.stringify(body) });
@@ -123,7 +128,9 @@ export function CreateMeetingPage() {
     context={<a className="open-meetings-jump" href="#open-meetings">{t('open.view')}</a>}
     supplement={openMeetings}
   >
-    <form aria-label={t('create.submit')} onSubmit={createMeeting} noValidate>
+    {account.kind === 'loading' ? <p role="status">{t('account.loading')}</p> : !legacy && !account.account
+      ? <div><p>{t('account.createHint')}</p><Link className="host-link" to="/account">{t('account.signIn')}</Link></div>
+      : <form aria-label={t('create.submit')} onSubmit={createMeeting} noValidate>
       <label>
         <span>{t('create.name')}</span>
         <input aria-label={t('create.name')} {...fieldAttributes('name')} value={name} onChange={(event) => {
@@ -132,14 +139,14 @@ export function CreateMeetingPage() {
         }} required maxLength={80} autoComplete="off" />
         {fieldFeedback('name')}
       </label>
-      <label>
+      {legacy && <label>
         <span>{t('create.adminPassword')}</span>
         <input aria-label={t('create.adminPassword')} {...fieldAttributes('adminPassword')} type="password" value={adminPassword} onChange={(event) => {
           setAdminPassword(event.target.value);
           if (fieldError?.field === 'adminPassword') setFieldError(undefined);
         }} required maxLength={256} autoComplete="new-password" />
         {fieldFeedback('adminPassword', t('create.adminHint'))}
-      </label>
+      </label>}
       <label>
         <span className="meeting-password-label">{t('create.meetingPassword')} <span className="optional">{t('common.optional')}</span></span>
         <input aria-label={t('create.meetingPassword')} {...fieldAttributes('meetingPassword')} type="password" value={meetingPassword} onChange={(event) => {
@@ -151,7 +158,7 @@ export function CreateMeetingPage() {
       {error && <p className="message error" role="alert">{error}</p>}
       {open.atCapacity && <p className="message notice" role="status">{t('error.MEETING_LIMIT_REACHED')}</p>}
       <button type="submit" disabled={isSubmitting || open.atCapacity}>{isSubmitting ? t('create.submitting') : t('create.submit')}</button>
-    </form>
+    </form>}
     {created && <section ref={invitationRef} tabIndex={-1} className="created-link" aria-label={t('create.linkRegion')}>
       <h2>{t('create.linkRegion')}</h2>
       <output>{created.joinUrl}</output>

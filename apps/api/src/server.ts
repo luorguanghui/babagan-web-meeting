@@ -14,9 +14,11 @@ import { LiveKitMediaService } from './livekit/livekit-media-service.js';
 import type { MediaService as LiveKitMediaPort } from './livekit/media-service.js';
 import { LiveKitWebhookHandler } from './livekit/webhook-handler.js';
 import { P2pRoomRegistry } from './p2p/room-registry.js';
+import { SqliteAccountRepository } from './repositories/sqlite-account-repository.js';
 import { SqliteMoqRelayJournal } from './repositories/sqlite-moq-relay-journal.js';
 import { SqliteMeetingRepository } from './repositories/sqlite-meeting-repository.js';
 import { Argon2PasswordHasher } from './security/password-hasher.js';
+import { AccountService } from './services/account-service.js';
 import { HostApplicationService } from './services/host-application-service.js';
 import { KeyedMutex } from './services/keyed-mutex.js';
 import { MeetingService, type IdGenerator, type MediaService as MeetingMediaPort } from './services/meeting-service.js';
@@ -103,6 +105,8 @@ export async function startServer(options: { port?: number } = {}): Promise<{ ap
     const ids = new SecureIds();
     const mutex = new KeyedMutex();
     const passwords = new Argon2PasswordHasher();
+    const accounts = new AccountService(new SqliteAccountRepository(database), passwords, clock);
+    accounts.bootstrapAdmin(config.accountAdminPasswordHash ?? config.adminPasswordHash);
     const meetings = new MeetingService({
       repository,
       media: legacyMeetingMediaBridge(media),
@@ -131,7 +135,7 @@ export async function startServer(options: { port?: number } = {}): Promise<{ ap
     const screenMoqJournal = config.cloudflareMoqAccountId && config.cloudflareMoqApiToken
       ? new SqliteMoqRelayJournal(database, config.cloudflareMoqAccountId)
       : undefined;
-    const app = await buildApp({ config, meetings, hosts, participants, media, webhooks, p2p, screenSfu, screenMoqJournal });
+    const app = await buildApp({ config, meetings, hosts, accounts, participants, media, webhooks, p2p, screenSfu, screenMoqJournal });
     const managed = await startManagedServer({
       port: options.port,
       app,

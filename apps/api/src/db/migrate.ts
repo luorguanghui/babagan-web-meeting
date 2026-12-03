@@ -18,6 +18,10 @@ const migrations = [
   {
     name: '004_screen_moq.sql',
     sql: readFileSync(new URL('./migrations/004_screen_moq.sql', import.meta.url), 'utf8')
+  },
+  {
+    name: '005_accounts_and_personal_devices.sql',
+    sql: readFileSync(new URL('./migrations/005_accounts_and_personal_devices.sql', import.meta.url), 'utf8')
   }
 ] as const;
 

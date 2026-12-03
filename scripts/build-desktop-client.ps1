@@ -142,6 +142,7 @@ $remoteControl = @((Join-Path $source 'RemoteControl.cs'), (Join-Path $source 'R
 $displayPicker = Join-Path $source 'DisplayPicker.cs'
 $pickerResource = "/resource:$(Join-Path $source 'display-picker.js'),display-picker.js"
 $shellIdentity = Join-Path $source 'ShellIdentity.cs'
+$personalDevices = Join-Path $source 'PersonalDevices.cs'
 $secureCaptureSrc = Join-Path $source 'native/Babagan.SecureCapture.cpp'
 $secureCaptureObj = Join-Path $buildRoot 'Babagan.SecureCapture.obj'
 $secureCaptureExe = Join-Path $payload 'Babagan.SecureCapture.exe'
@@ -153,7 +154,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Desktop privileged service build failed.' }
 if ($LASTEXITCODE -ne 0) { throw 'Desktop privileged agent build failed.' }
 & $compiler @options "/out:$(Join-Path $payload 'Babagan.exe')" @minimal (Join-Path $source 'Bootstrap.cs')
 if ($LASTEXITCODE -ne 0) { throw 'Desktop bootstrap build failed.' }
-& $compiler @options "/out:$(Join-Path $payload 'Babagan.Client.exe')" "/reference:$(Join-Path $payload 'Microsoft.Web.WebView2.Core.dll')" "/reference:$(Join-Path $payload 'Microsoft.Web.WebView2.WinForms.dll')" "/resource:$key,update-key.json" "/resource:$(Join-Path $source 'runtime-artifacts.json'),webview-runtime.json" $pickerResource @common @remoteControl $displayPicker $shellIdentity (Join-Path $source 'Helper.cs') (Join-Path $source 'Client.cs')
+& $compiler @options "/out:$(Join-Path $payload 'Babagan.Client.exe')" "/reference:$(Join-Path $payload 'Microsoft.Web.WebView2.Core.dll')" "/reference:$(Join-Path $payload 'Microsoft.Web.WebView2.WinForms.dll')" "/resource:$key,update-key.json" "/resource:$(Join-Path $source 'runtime-artifacts.json'),webview-runtime.json" $pickerResource @common @remoteControl $displayPicker $shellIdentity $personalDevices (Join-Path $source 'PersonalDeviceWindow.cs') (Join-Path $source 'Helper.cs') (Join-Path $source 'Client.cs')
 if ($LASTEXITCODE -ne 0) { throw 'Desktop client build failed.' }
 if (-not $SkipTests) {
   $captureSelfTest = & $secureCaptureExe --self-test | ConvertFrom-Json
@@ -168,6 +169,11 @@ if (-not $SkipTests) {
   if ($LASTEXITCODE -ne 0) { throw 'Desktop helper tests compilation failed.' }
   & $test (Join-Path $buildRoot ('helper-test-' + [guid]::NewGuid().ToString('N'))) (Get-Command node.exe).Source
   if ($LASTEXITCODE -ne 0) { throw 'Desktop helper tests failed.' }
+  $test = Join-Path $buildRoot 'PersonalDevicesTests.exe'
+  & $compiler /nologo /target:exe /platform:x64 /utf8output /reference:System.Web.Extensions.dll /reference:System.IO.Compression.dll /reference:System.Net.Http.dll "/out:$test" (Join-Path $source 'Package.cs') $displayPicker $personalDevices (Join-Path $source 'PersonalDevicesTests.cs')
+  if ($LASTEXITCODE -ne 0) { throw 'Personal device tests did not compile.' }
+  & $test $buildRoot
+  if ($LASTEXITCODE -ne 0) { throw 'Personal device tests failed.' }
   $test = Join-Path $buildRoot 'RemoteControlTests.exe'
   & $compiler /nologo /target:exe /platform:x64 /utf8output /main:Babagan.RemoteControlTests /reference:System.Core.dll /reference:System.ServiceProcess.dll /reference:System.Web.Extensions.dll /reference:System.IO.Compression.dll /reference:System.Windows.Forms.dll /reference:System.Drawing.dll "/out:$test" (Join-Path $source 'Package.cs') @remoteControl (Join-Path $source 'Agent.cs') (Join-Path $source 'RemoteControlTests.cs')
   if ($LASTEXITCODE -ne 0) { throw 'Remote control tests compilation failed.' }

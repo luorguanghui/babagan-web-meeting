@@ -14,4 +14,4 @@
 .meeting-client-status { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; margin: 12px 24px; }
 .meeting-client-status > p { color: var(--muted); font-size: .8rem; line-height: 1.6; margin: 0; }
 @media (max-width: 800px) { .app-bar-actions > .client-update-status > span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; } }
-@media (max-width: 480px) { .app-bar-actions:has(.client-update-status) > a { display: none; } }
+@media (max-width: 480px) { .app-bar-actions:has(.client-update-status) > .app-workspace-link { display: none; } }

@@ -28,7 +28,7 @@ it('upgrades the existing two-migration database without losing rooms or session
   migrate(db); migrate(db);
   expect(repo.findBySlug(original.slug)).toEqual({ ...original, shareGrantGeneration: 0 });
   expect(repo.findHostSessionByTokenHash('hash', 2_000)?.meetingId).toBe(original.id);
-  expect(db.prepare('SELECT count(*) AS count FROM schema_migrations').get()).toEqual({ count: 4 });
+  expect(db.prepare('SELECT count(*) AS count FROM schema_migrations').get()).toEqual({ count: 5 });
   repo.createMeeting(meeting('two')); repo.createMeeting(meeting('three'));
   expect(() => repo.createMeeting(meeting('four'))).toThrow('MEETING_LIMIT_REACHED');
 });

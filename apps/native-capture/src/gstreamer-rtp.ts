@@ -34,6 +34,7 @@ export type NativeRtpCommand = NativeRtpStart | { type: 'answer'; sdp: string }
   | { type: 'candidate'; candidate: NativeCandidate | null } | { type: 'control'; message: string }
   | { type: 'bitrate'; maxBitrate: number }
   | { type: 'cursor-mode'; epoch: number; showCursor: boolean };
+type SidecarStart = NativeRtpStart & { allowRelayControl?: true };
 type SidecarCommand = Exclude<NativeRtpCommand, NativeRtpStart>;
 type RtpFormat = NativeCaptureFormat | NativeCaptureGpuFormat;
 interface GpuRtpOptions { monitorHandle: string; secureCapture?: SecureCaptureConfig }
@@ -46,7 +47,7 @@ export interface NativeRtpPeer {
 }
 export interface NativeRtpRuntime {
   probe(signal: AbortSignal): Promise<{ codecs: readonly NativeVideoCodec[]; gpuCodecs: readonly NativeVideoCodec[] }>;
-  start(format: RtpFormat, command: NativeRtpStart, onEvent: (event: Json) => void, gpu?: GpuRtpOptions): NativeRtpPeer;
+  start(format: RtpFormat, command: SidecarStart, onEvent: (event: Json) => void, gpu?: GpuRtpOptions): NativeRtpPeer;
 }
 
 function record(value: unknown): value is Json {
@@ -143,7 +144,9 @@ export class CaptureGstreamerRtpSessions {
   private closed = false;
   constructor(private readonly runtime: NativeRtpRuntime, private readonly format: RtpFormat,
     private readonly codecs: readonly NativeVideoCodec[],
-    private readonly input: { encoders: CaptureNvencStreams } | { monitorHandle: string; getSecureCapture?: () => SecureCaptureConfig | undefined }) {}
+    private readonly input: { allowRelayControl?: boolean } & (
+      { encoders: CaptureNvencStreams } | { monitorHandle: string; getSecureCapture?: () => SecureCaptureConfig | undefined }
+    )) {}
 
   get hasRoom(): boolean { return !this.closed && this.clients.size < maxPeers; }
   accept(socket: WebSocket): void {
@@ -215,7 +218,9 @@ export class CaptureGstreamerRtpSessions {
     const gpu = 'monitorHandle' in this.input
       ? { monitorHandle: this.input.monitorHandle, ...(secureCapture ? { secureCapture } : {}) }
       : undefined;
-    const peer = this.runtime.start(this.format, settings, event => {
+    // The browser start envelope has no field that upgrades an attended capture.
+    const sidecarStart: SidecarStart = this.input.allowRelayControl ? { ...settings, allowRelayControl: true } : settings;
+    const peer = this.runtime.start(this.format, sidecarStart, event => {
       if (!this.clients.has(client)) return;
       if (event.type === 'offer') {
         clearTimeout(client.timer);

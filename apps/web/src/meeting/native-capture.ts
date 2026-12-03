@@ -1,6 +1,6 @@
 import { NATIVE_CAPTURE_HEADER_BYTES, NATIVE_CAPTURE_MAX_PIXELS, NATIVE_CAPTURE_PACKET_MAGIC,
   NATIVE_CAPTURE_PROTOCOL, NATIVE_CAPTURE_RAW_PREVIEW_LEASE_MS, NATIVE_RTP_PROTOCOL, NATIVE_VIDEO_CODECS, type NativeVideoCodec, type NativeCaptureCounters, type NativeCaptureFormat, type NativeCaptureSourceProof,
-  type NativeCaptureGpuFormat, type NativeCaptureRawFrameRate, type NativeCaptureSourcePolicy, type NativeCaptureStart } from '@meeting/contracts';
+  type NativeCaptureGpuFormat, type NativeCaptureRawFrameRate, type NativeCaptureSourcePolicy, type NativeCaptureStart, type VerifyPersonalHost } from '@meeting/contracts';
 import { ClientHostError, type ClientHost } from '../client/host-bridge.js';
 import { abortableCapture, captureAborted, stopCaptureStream } from './capture-abort.js';
 import { NativeWorkerPacer, localNativePacer, type NativePacer } from './worker-pacer.js';
@@ -562,9 +562,17 @@ export async function captureWindowsScreen(host: ClientHost, constraints: Displa
   catch (error) { track.stop(); throw error; }
 }
 
+/** The Windows helper verifies the account session ticket and its local enrollment before granting capture. */
+export async function capturePersonalWindowsScreen(host: ClientHost, grant: VerifyPersonalHost, signal: AbortSignal): Promise<MediaStream> {
+  const track = await openWindowsTrack(host, grant.sessionId, 60, 12_000, { signal, personalGrant: grant });
+  if (!track) throw new NativeCaptureError('unavailable', 'The personal device could not start capture.');
+  try { return new MediaStream([track]); }
+  catch (error) { track.stop(); throw error; }
+}
+
 async function openWindowsTrack(host: ClientHost, sessionId: string, frameRate: 30 | 60,
   consentTimeoutMs: number, deps: { signal?: AbortSignal; open?: typeof openNativeVideoTrack;
-    browserVideo?: { track: MediaStreamTrack; constraints: MediaTrackConstraints } }): Promise<MediaStreamTrack | undefined> {
+    browserVideo?: { track: MediaStreamTrack; constraints: MediaTrackConstraints }; personalGrant?: VerifyPersonalHost }): Promise<MediaStreamTrack | undefined> {
   if (deps.signal?.aborted) throw captureAborted();
   const abort = new AbortController();
   const stop = () => abort.abort();
@@ -580,11 +588,12 @@ async function openWindowsTrack(host: ClientHost, sessionId: string, frameRate: 
     unsubscribe();
     deps.signal?.removeEventListener('abort', stop);
     window.removeEventListener('pagehide', stop);
-    if (notifyHost) void host.request('capture.stop', { sessionId }, { timeoutMs: 3_000 }).catch(() => undefined);
+    if (notifyHost) void host.request(deps.personalGrant ? 'personal.stop' : 'capture.stop', { sessionId }, { timeoutMs: 3_000 }).catch(() => undefined);
   };
   let native: MediaStreamTrack | undefined;
   try {
-    const selection = await abortableCapture(() => host.request<{ sessionId: string; mode: string }>('capture.start', { sessionId }, {
+    const selection = await abortableCapture(() => host.request<{ sessionId: string; mode: string }>(
+      deps.personalGrant ? 'personal.capture' : 'capture.start', deps.personalGrant ? { ...deps.personalGrant } : { sessionId }, {
       signal: abort.signal, timeoutMs: consentTimeoutMs
     }), abort.signal);
     if (abort.signal.aborted) throw captureAborted();

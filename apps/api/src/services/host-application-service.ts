@@ -42,7 +42,13 @@ export class HostApplicationService {
       input.adminPassword
     );
     if (!valid) throw domainError('ADMIN_AUTH_FAILED');
+    return this.createAuthorizedMeeting(input);
+  }
 
+  async createAuthorizedMeeting(input: {
+    name: string;
+    meetingPassword?: string;
+  }): Promise<{ meeting: MeetingRecord; rawHostToken: string }> {
     const now = this.dependencies.clock.now();
     const rawHostToken = this.dependencies.ids.token();
     const meeting = await this.dependencies.meetings.createMeeting({

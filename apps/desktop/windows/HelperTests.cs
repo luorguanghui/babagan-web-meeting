@@ -12,6 +12,7 @@ import('node:readline').then(({ createInterface }) => {
   const sessionId = '__SESSION_ID__';
   const origin = process.argv[process.argv.indexOf('--origin') + 1];
   let next = 'capture-grant';
+  let personal = false;
   const send = message => process.stdout.write(JSON.stringify({ v: 1, ...message }) + '\n');
   const fail = () => { process.exitCode = 1; input.close(); process.stdin.destroy(); };
   input.on('line', line => {
@@ -22,7 +23,9 @@ import('node:readline').then(({ createInterface }) => {
       next = 'eof';
       return;
     }
-    if (Object.keys(command).length !== 3 || command.sessionId !== sessionId) return fail();
+    const privateGrant = personal && command.type === 'capture-grant';
+    if (Object.keys(command).length !== (privateGrant ? 4 : 3) || command.sessionId !== sessionId) return fail();
+    if (privateGrant && command.allowRelayControl !== true) return fail();
     if (command.type === 'capture-grant') {
       send({ type: 'capture-grant', sessionId: sessionId.toUpperCase(), port: 12346, token: 'B'.repeat(43) });
       send({ type: 'capture-grant', sessionId, port: 12345, token: 'A'.repeat(43) });
@@ -30,7 +33,8 @@ import('node:readline').then(({ createInterface }) => {
       next = 'capture-revoke';
     } else {
       send({ type: 'activity', sessionId, captureActive: false });
-      next = 'stop';
+      next = personal ? 'stop' : 'capture-grant';
+      personal = true;
     }
   });
   input.on('close', () => { if (next !== 'eof') process.exitCode = 1; });
@@ -70,6 +74,14 @@ import('node:readline').then(({ createInterface }) => {
         Check(started.WaitOne(3000) && helper.CaptureActive, "The helper did not report the active capture session.");
         helper.RevokeCapture(SessionId);
         Check(stopped.WaitOne(3000) && !helper.CaptureActive, "The helper did not report the revoked capture session.");
+        started.Reset();
+        stopped.Reset();
+        grant = helper.GrantCapture(SessionId, true).GetAwaiter().GetResult();
+        Check(grant != null && started.WaitOne(3000) && helper.CaptureActiveFor(SessionId),
+          "Only the personal-device grant should opt in to relay control.");
+        Check(!helper.CaptureActiveFor(SessionId.ToUpperInvariant()), "Capture activity must match the exact session.");
+        helper.RevokeCapture(SessionId);
+        Check(stopped.WaitOne(3000) && !helper.CaptureActiveFor(SessionId), "Revocation clears activity for the private session.");
         Check(helper.Stop(), "The helper did not exit after stop and parent EOF.");
       }
     }

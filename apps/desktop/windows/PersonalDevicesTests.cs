@@ -1,0 +1,162 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Net;
+using System.Net.Http;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace Babagan {
+  internal static class PersonalDevicesTests {
+    const string Account = "68fd0679-a65f-43bc-a1c3-17ef26cf1e87";
+    const string Device = "7e2ce90e-73bb-4b20-87fe-e4b7566d50dc";
+    const string Session = "3f54c949-2283-4948-a2ec-ae01ce48d092";
+    static readonly string Ticket = new string('a', 43);
+    static int assertions;
+
+    static void Check(bool condition, string message) {
+      if (!condition) throw new Exception(message);
+      assertions++;
+    }
+
+    static int Main(string[] args) {
+      var root = Path.Combine(Path.GetFullPath(args[0]), Guid.NewGuid().ToString("N"));
+      var devices = new PersonalDeviceApprovals(root);
+      Check(!devices.Contains(Account, Device), "New account/device pairs require approval.");
+      devices.Approve(Account, Device);
+      Check(new PersonalDeviceApprovals(root).Contains(Account, Device), "Approval persists across a client restart.");
+      Check(!devices.Contains(Device, Account) && !devices.Contains(Account.ToUpperInvariant(), Device),
+        "Approval is tied to the exact account and device.");
+      devices.Approve(Account, Session);
+      devices.Forget(Account, Device);
+      Check(!devices.Contains(Account, Device) && devices.Contains(Account, Session), "Forgetting revokes only that pair.");
+      devices.Forget(Account, Device);
+
+      var verification = new VerifyHostHandler(HttpStatusCode.NoContent);
+      Check(Verify(verification), "Only explicit server verification authorizes capture.");
+      Check(verification.Calls == 1, "The one-use ticket is sent once.");
+      Check(!Verify(new VerifyHostHandler(HttpStatusCode.OK)) && !Verify(new VerifyHostHandler(HttpStatusCode.Redirect))
+        && !Verify(new VerifyHostHandler(HttpStatusCode.Forbidden)), "Success pages, redirects, and refused tickets cannot grant capture.");
+      using (var cancelled = new CancellationTokenSource()) {
+        cancelled.Cancel();
+        Check(!Verify(new VerifyHostHandler(HttpStatusCode.NoContent), cancelled.Token), "An abandoned capture is never authorized.");
+      }
+      var malformed = new VerifyHostHandler(HttpStatusCode.NoContent);
+      Check(!Verify(malformed, ticket: Ticket + "\n") && !Verify(malformed, deviceId: Device.ToUpperInvariant()) && malformed.Calls == 0,
+        "Invalid ticket and UUID syntax is rejected before making a request.");
+      CheckRenewals();
+      Console.WriteLine("Personal device enrollment, verification, and renewal passed (" + assertions + " assertions).");
+      return 0;
+    }
+
+    static bool Verify(VerifyHostHandler handler, CancellationToken cancellation = default(CancellationToken),
+        string ticket = null, string deviceId = Device) {
+      return PersonalDeviceVerification.VerifyHost(Account, deviceId, Session, ticket ?? Ticket, cancellation, handler).GetAwaiter().GetResult();
+    }
+
+    static void CheckRenewals() {
+      long now = 0;
+      int requests = 0;
+      var status = HttpStatusCode.NoContent;
+      using (var lease = new PersonalHostLease(() => now, Ticket, (renewal, proof, cancellation) => {
+        requests++;
+        return renewal
+          ? PersonalDeviceVerification.RenewHost(Account, Device, Session, proof, cancellation, new VerifyHostHandler(status, renewal: true))
+          : PersonalDeviceVerification.VerifyHost(Account, Device, Session, proof, cancellation, new VerifyHostHandler(status));
+      })) {
+        Check(!lease.Active && lease.RenewIfDue().GetAwaiter().GetResult() && requests == 0,
+          "An unverified session does not renew or authorize input.");
+        Check(lease.Verify().GetAwaiter().GetResult() && lease.Active, "A verified session starts with a bounded lease.");
+        now = 2999;
+        Check(lease.RenewIfDue().GetAwaiter().GetResult() && requests == 1, "The lease waits until renewal is due.");
+        now = 3000;
+        Check(lease.RenewIfDue().GetAwaiter().GetResult() && requests == 2, "Renewal uses the same proof at the fixed endpoint.");
+        now = 6500;
+        status = HttpStatusCode.Forbidden;
+        Check(!lease.RenewIfDue().GetAwaiter().GetResult() && !lease.Active,
+          "Explicit server revocation immediately ends the locally authorized session.");
+        status = HttpStatusCode.NoContent;
+        Check(!lease.RenewIfDue().GetAwaiter().GetResult() && requests == 3, "Revocation discards the proof and never retries.");
+      }
+
+      now = 0;
+      requests = 0;
+      var delayed = new TaskCompletionSource<bool>();
+      CancellationToken holding = CancellationToken.None;
+      using (var lease = new PersonalHostLease(() => now, Ticket, (renewal, _, cancellation) => {
+        requests++;
+        if (!renewal) return Task.FromResult(true);
+        holding = cancellation;
+        return delayed.Task;
+      })) {
+        Check(lease.Verify().GetAwaiter().GetResult(), "The original ticket authorized the test session.");
+        now = 3000;
+        var pending = lease.RenewIfDue();
+        Check(!pending.IsCompleted && lease.RenewIfDue().GetAwaiter().GetResult() && requests == 2,
+          "A stalled server reply cannot start overlapping renewals.");
+        now = 6999;
+        Check(lease.Active, "The current lease survives a pending check until its deadline.");
+        now = 7000;
+        Check(!lease.Active && !lease.RenewIfDue().GetAwaiter().GetResult() && holding.IsCancellationRequested,
+          "The monotonic deadline fences off a half-open connection and cancels renewal.");
+        delayed.SetResult(true);
+        Check(!pending.GetAwaiter().GetResult() && !lease.Active, "A late reply cannot resurrect a stopped session.");
+      }
+
+      now = 0;
+      delayed = new TaskCompletionSource<bool>();
+      using (var lease = new PersonalHostLease(() => now, Ticket,
+          (renewal, _, __) => renewal ? delayed.Task : Task.FromResult(true))) {
+        Check(lease.Verify().GetAwaiter().GetResult(), "Initial verifier response succeeds.");
+        now = 3000;
+        var pending = lease.RenewIfDue();
+        now = 5900;
+        delayed.SetResult(true);
+        Check(pending.GetAwaiter().GetResult(), "A successful renewal arriving before expiration is accepted.");
+        now = 9999;
+        Check(lease.Active, "Renewal advances the expiry.");
+        now = 10000;
+        Check(!lease.Active, "Network delivery delay cannot extend the hard deadline.");
+      }
+
+      now = 0;
+      using (var lease = new PersonalHostLease(() => now, Ticket, (renewal, proof, cancellation) => renewal
+          ? PersonalDeviceVerification.RenewHost(Account, Device, Session, proof, cancellation, new UnreachableHostHandler())
+          : Task.FromResult(true))) {
+        Check(lease.Verify().GetAwaiter().GetResult(), "A network-loss test starts with a valid lease.");
+        now = 3000;
+        Check(!lease.RenewIfDue().GetAwaiter().GetResult() && !lease.Active, "A failed HTTPS check revokes the session.");
+      }
+    }
+
+    sealed class UnreachableHostHandler : HttpMessageHandler {
+      protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellation) {
+        throw new HttpRequestException("Test network failure.");
+      }
+    }
+
+    sealed class VerifyHostHandler : HttpMessageHandler {
+      readonly HttpStatusCode status;
+      readonly string endpoint;
+      internal int Calls;
+      internal VerifyHostHandler(HttpStatusCode status, bool renewal = false) {
+        this.status = status;
+        endpoint = renewal ? "renew-host" : "verify-host";
+      }
+
+      protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellation) {
+        cancellation.ThrowIfCancellationRequested();
+        Calls++;
+        Check(request.Method == HttpMethod.Post && request.RequestUri.AbsoluteUri == Package.Origin + "/api/v1/personal/" + endpoint,
+          "The ticket goes only to the fixed HTTPS verification endpoint.");
+        Check(String.Join("", request.Headers.GetValues("Origin")) == Package.Origin && request.Headers.Authorization == null
+          && !request.Headers.Contains("Cookie") && request.Content.Headers.ContentType.MediaType == "application/json",
+          "Verification sends a fixed origin and needs no browser cookies or authorization headers.");
+        var body = Package.Json().Deserialize<Dictionary<string, string>>(await request.Content.ReadAsStringAsync());
+        Check(body.Count == 4 && body["accountId"] == Account && body["deviceId"] == Device && body["sessionId"] == Session
+          && body["ticket"] == Ticket, "Verification is bound to the exact capture and locally approved pair.");
+        return new HttpResponseMessage(status);
+      }
+    }
+  }
+}

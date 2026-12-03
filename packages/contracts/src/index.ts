@@ -7,3 +7,4 @@ export * from './client-host.js';
 export * from './screen-share-quality.js';
 export * from './screen-moq.js';
 export * from './frame-cadence.js';
+export * from './personal-devices.js';

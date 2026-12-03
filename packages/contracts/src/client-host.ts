@@ -19,6 +19,9 @@ export interface ClientHostInfo {
   audioRouting?: boolean;
   /** The Windows client can present a local consent prompt and apply remote input. */
   remoteControl?: boolean;
+  /** This Windows client supports local enrollment and verified personal-device capture. */
+  personalDevices?: boolean;
+  deviceName?: string;
 }
 export type ClientAudioDeviceType = 'default' | 'speaker' | 'earpiece' | 'bluetooth' | 'wired' | 'usb';
 export interface ClientAudioDevice { id: string; label: string; type: ClientAudioDeviceType; }
@@ -40,7 +43,8 @@ export interface ClientHostRequest {
     | 'pictureInPicture.enter' | 'pictureInPicture.exit' | 'pictureInPicture.update'
     | 'audio.routes' | 'audio.select' | 'audio.bluetoothPermission'
     | 'remoteControl.request' | 'remoteControl.input' | 'remoteControl.pulse' | 'remoteControl.stop'
-    | 'remoteControl.clipboardRead' | 'remoteControl.clipboardWrite';
+    | 'remoteControl.clipboardRead' | 'remoteControl.clipboardWrite'
+    | 'personal.status' | 'personal.enroll' | 'personal.cancelEnrollment' | 'personal.capture' | 'personal.request' | 'personal.stop' | 'personal.forget';
   params?: Record<string, unknown>;
 }
 export interface ClientHostResponse {

@@ -15,9 +15,13 @@ namespace Babagan {
   internal sealed class DesktopHelper : IDisposable {
     Process process; readonly TaskCompletionSource<string> ready = new TaskCompletionSource<string>();
     readonly object activityLock = new object(); bool exited, captureActive;
-    string pendingSession;
+    string pendingSession, activeSession;
     TaskCompletionSource<DesktopCaptureGrant> pendingGrant;
-    internal bool CaptureActive { get { lock(activityLock) return captureActive; } set { lock(activityLock) captureActive = value; } }
+    internal bool Available { get { lock(activityLock) return !exited && ready.Task.Status == TaskStatus.RanToCompletion; } }
+    internal bool CaptureActive { get { lock(activityLock) return captureActive; } }
+    internal bool CaptureActiveFor(string sessionId) {
+      lock(activityLock) return captureActive && activeSession == sessionId;
+    }
     internal event Action<string, bool> ActivityChanged;
     internal event Action Failed;
     internal async Task<string> Start(string directory) {
@@ -38,7 +42,10 @@ namespace Babagan {
       // Never put the capability-bearing stdout pipe in a file or diagnostic log.
       process.ErrorDataReceived += (_, e) => { /* Parent-owned helper sanitizes diagnostics; no content is persisted here. */ };
       process.Exited += (_, e) => {
-        lock(activityLock) { exited = true; captureActive = false; if (pendingGrant != null) pendingGrant.TrySetResult(null); }
+        lock(activityLock) {
+          exited = true; captureActive = false; activeSession = null;
+          if (pendingGrant != null) pendingGrant.TrySetResult(null);
+        }
         var activity = ActivityChanged; if (activity != null) activity(null, false);
         ready.TrySetException(new IOException("本机采集组件提前退出。")); var handler = Failed; if (handler != null) handler();
       };
@@ -70,12 +77,15 @@ namespace Babagan {
           var active = (bool)message["captureActive"];
           object sessionId;
           message.TryGetValue("sessionId", out sessionId);
-          lock(activityLock) { if (exited) return; captureActive = active; }
+          lock(activityLock) {
+            if (exited) return;
+            captureActive = active; activeSession = active ? sessionId as string : null;
+          }
           var handler = ActivityChanged; if (handler != null) handler(sessionId as string, active);
         } else if (type == "error") { ready.TrySetException(new IOException("本机采集组件初始化失败。")); }
       } catch { ready.TrySetException(new InvalidDataException("本机采集组件响应无效。")); }
     }
-    internal async Task<DesktopCaptureGrant> GrantCapture(string sessionId) {
+    internal async Task<DesktopCaptureGrant> GrantCapture(string sessionId, bool allowRelayControl = false) {
       var completion = new TaskCompletionSource<DesktopCaptureGrant>(TaskCreationOptions.RunContinuationsAsynchronously);
       lock(activityLock) {
         if (exited || pendingGrant != null || captureActive) return null;
@@ -83,7 +93,7 @@ namespace Babagan {
         pendingGrant = completion;
       }
       try {
-        if (!CaptureCommand("capture-grant", sessionId)) return null;
+        if (!CaptureCommand("capture-grant", sessionId, allowRelayControl)) return null;
         return await Task.WhenAny(completion.Task, Task.Delay(3000)) == completion.Task ? await completion.Task : null;
       } finally {
         lock(activityLock) {
@@ -108,11 +118,14 @@ namespace Babagan {
       } catch (IOException) { return false; }
       catch (InvalidOperationException) { return false; }
     }
-    bool CaptureCommand(string type, string sessionId) {
+    bool CaptureCommand(string type, string sessionId, bool allowRelayControl = false) {
       try {
         var child = process;
         if (child == null || child.HasExited) return false;
-        child.StandardInput.WriteLine(Package.Json().Serialize(new { v = 1, type = type, sessionId = sessionId }));
+        object payload = allowRelayControl
+          ? (object)new { v = 1, type, sessionId, allowRelayControl = true }
+          : new { v = 1, type, sessionId };
+        child.StandardInput.WriteLine(Package.Json().Serialize(payload));
         child.StandardInput.Flush();
         return true;
       } catch (IOException) { return false; }
@@ -121,6 +134,10 @@ namespace Babagan {
     internal bool Stop(bool eofOnly = false) {
       if (process == null) return true;
       var child = process; process = null;
+      lock(activityLock) {
+        exited = true; captureActive = false; activeSession = null;
+        if (pendingGrant != null) pendingGrant.TrySetResult(null);
+      }
       try {
         if (!child.HasExited) {
           if (!eofOnly) child.StandardInput.WriteLine("{\"v\":1,\"type\":\"stop\"}");

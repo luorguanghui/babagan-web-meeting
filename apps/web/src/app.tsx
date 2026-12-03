@@ -9,6 +9,10 @@ import { NativeDownloadPage } from './pages/native-download-page.js';
 import { HomePage } from './pages/home-page.js';
 import { ClientWorkspacePage } from './pages/client-workspace-page.js';
 import { useClientHost } from './client/client-host.js';
+import { AccountProvider } from './account/account-context.js';
+import { PersonalDevicesProvider } from './personal/personal-devices-context.js';
+import { PersonalDevicesPage } from './pages/personal-devices-page.js';
+import { AccountPage } from './pages/account-page.js';
 
 function MeetingLobbyRoute() {
   const { slug } = useParams();
@@ -19,13 +23,15 @@ export function App() {
   const { host } = useClientHost();
   const { pathname } = useLocation();
   const start = host ? '/client' : '/create';
-  return <LanguageProvider><AppShell showClientUpdate={pathname !== '/client'}><MeetingErrorBoundary><Routes>
+  return <LanguageProvider><AccountProvider><PersonalDevicesProvider><AppShell showClientUpdate={pathname !== '/client'}><MeetingErrorBoundary><Routes>
     <Route path="/" element={host ? <Navigate to="/client" replace /> : <HomePage />} />
     <Route path="/client" element={<ClientWorkspacePage />} />
     <Route path="/native" element={host ? <Navigate to="/client" replace /> : <NativeDownloadPage />} />
     <Route path="/create" element={<CreateMeetingPage />} />
+    <Route path="/account" element={<AccountPage />} />
+    <Route path="/devices" element={<PersonalDevicesPage />} />
     <Route path="/m/:slug" element={<MeetingLobbyRoute />} />
     <Route path="/meetings/:slug" element={<MeetingLobbyRoute />} />
     <Route path="*" element={<Navigate to={start} replace />} />
-  </Routes></MeetingErrorBoundary></AppShell></LanguageProvider>;
+  </Routes></MeetingErrorBoundary></AppShell></PersonalDevicesProvider></AccountProvider></LanguageProvider>;
 }

@@ -59,10 +59,11 @@ interface HostSession {
 
 export interface RemoteControlHostStatus { phase: 'requesting' | 'active'; nickname: string; }
 
-function directConnection(pc: RTCPeerConnection): boolean {
+function eligibleConnection(pc: RTCPeerConnection, allowRelay: boolean): boolean {
   if (pc.connectionState !== 'connected') return false;
   const pair = pc.sctp?.transport.iceTransport.getSelectedCandidatePair?.();
-  return !!pair && [pair.local.type, pair.remote.type].every(type => type === 'host' || type === 'srflx' || type === 'prflx');
+  return !!pair && [pair.local.type, pair.remote.type].every(type => type === 'host' || type === 'srflx'
+    || type === 'prflx' || (allowRelay && type === 'relay'));
 }
 
 /** Each grant belongs to a single authenticated attendee's current screen peer connection. */
@@ -76,7 +77,8 @@ export class RemoteControlHost {
   private nextCursorEpoch = 0;
 
   constructor(private readonly getNativeHost: () => ClientHost | undefined,
-    private readonly getNickname: (identity: string) => string | undefined) {}
+    private readonly getNickname: (identity: string) => string | undefined,
+    private readonly allowRelay = false) {}
 
   getSnapshot = () => this.status;
   isEngagedOn = (peer: object): boolean => this.current?.link.transport.key === peer;
@@ -91,7 +93,7 @@ export class RemoteControlHost {
     let usable = true;
     return this.attachTransport(identity, {
       key: pc,
-      available: () => usable && channel.readyState === 'open' && directConnection(pc),
+      available: () => usable && channel.readyState === 'open' && eligibleConnection(pc, this.allowRelay),
       send: message => sendRemoteControlMessage(channel, message),
       subscribe: (message, refresh) => {
         let iceTransport: RTCIceTransport | undefined;

@@ -1,0 +1,33 @@
+.account-tools, .account-invites, .account-invite-output { display: grid; gap: 1rem; justify-items: start; }
+.account-invites { width: 100%; padding-top: 1rem; border-top: 1px solid #ddd3c5; }
+.account-invite-output { width: 100%; }
+.account-invite-output output { max-width: 100%; overflow-wrap: anywhere; padding: .75rem; border-radius: .45rem; background: #f2ede4; }
+.personal-devices-page { width: min(100% - 2rem, 68rem); margin: 0 auto; padding: 2rem 0; display: grid; gap: 1.25rem; }
+.personal-heading, .personal-section-header, .personal-enrollment { display: flex; align-items: center; justify-content: space-between; gap: 1rem; flex-wrap: wrap; }
+.personal-heading h1, .personal-section-header h2, .personal-enrollment h2, .personal-device h3 { margin: 0; }
+.personal-heading p, .personal-section-header p, .personal-enrollment p, .personal-device p { margin: .35rem 0 0; }
+.personal-list, .personal-session, .personal-enrollment { padding: 1rem; border: 1px solid #ddd3c5; border-radius: .85rem; background: #fffaf2; }
+.personal-list, .personal-session { display: grid; gap: 1rem; }
+.personal-device { display: flex; gap: .9rem; align-items: center; border-top: 1px solid #e4dbce; padding: .9rem 0 0; }
+.personal-device-info { flex: 1; min-width: 0; }
+.personal-device-info h3 { overflow-wrap: anywhere; }
+.personal-device-info p, .personal-actions { display: flex; gap: .65rem; align-items: center; flex-wrap: wrap; }
+.personal-device-info p { color: #62594d; font-size: .875rem; }
+.personal-presence { display: inline-flex; gap: .35rem; align-items: center; }
+.personal-presence::before { content: ''; width: .5rem; height: .5rem; background: #8c8174; border-radius: 50%; }
+.personal-presence[data-online="true"]::before { background: #487b4d; }
+.personal-relay-toggle { display: inline-flex; align-items: center; gap: .5rem; }
+.personal-relay-toggle input { width: auto; }
+.personal-session .screen-stage { min-height: clamp(18rem, 50vh, 38rem); }
+.personal-session .screen-stage-media { height: auto; }
+.personal-session .screen-stage:not([data-fullscreen]) .screen-stage-media video { max-height: 62vh; }
+.app-personal-active { font-size: .9rem; align-self: center; }
+@media (max-width: 620px) {
+  .app-bar:has(.app-account-link) { flex-wrap: wrap; gap: .5rem 1rem; }
+  .app-bar:has(.app-account-link) .app-bar-actions { flex-wrap: wrap; gap: .4rem .7rem; }
+  .personal-devices-page { width: calc(100% - 1.2rem); padding: 1rem 0; }
+  .personal-device { display: grid; grid-template-columns: auto minmax(0, 1fr); }
+  .personal-device .personal-actions { grid-column: 2; }
+  .personal-session { padding: .6rem; }
+  .personal-session .screen-stage { min-height: 16rem; }
+}

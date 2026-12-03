@@ -1,6 +1,7 @@
 import {
   AdminEndMeetingRequestSchema,
   CreateMeetingRequestSchema,
+  type CreateMeetingRequest,
   CreateMeetingResponseSchema,
   CurrentMeetingResponseSchema,
   OpenMeetingsResponseSchema,
@@ -15,12 +16,14 @@ import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type { CloudflareMoqService } from '../../services/cloudflare-moq.js';
 import type { CloudflareSfuService } from '../../services/cloudflare-sfu.js';
 import type { AppConfig } from '../../config.js';
+import { domainError } from '../../domain/errors.js';
 import type { P2pRoomRegistry } from '../../p2p/room-registry.js';
+import type { AccountService } from '../../services/account-service.js';
 import type { HostApplicationService } from '../../services/host-application-service.js';
 import type { MeetingService } from '../../services/meeting-service.js';
 import type { ParticipantApplicationService } from '../../services/participant-application-service.js';
 import { clearMeetingSessionCookie, hostCookie, participantCookie, readMeetingSessionCookie, setHostSessionCookie } from '../../security/session-token.js';
-import { SessionAuthenticationError } from '../auth.js';
+import { requireAccountSession, SessionAuthenticationError } from '../auth.js';
 import { adminPasswordRateLimit, generalApiRateLimit } from '../rate-limit.js';
 
 const SlugParamsSchema = Type.Object({ slug: Type.String({ minLength: 22, maxLength: 256 }) });
@@ -29,6 +32,7 @@ export function registerMeetingRoutes(app: FastifyInstance, dependencies: {
   config: AppConfig;
   meetings: MeetingService;
   hosts: HostApplicationService;
+  accounts?: AccountService;
   participants: ParticipantApplicationService;
   p2p: P2pRoomRegistry;
   screenSfu: CloudflareSfuService;
@@ -36,10 +40,17 @@ export function registerMeetingRoutes(app: FastifyInstance, dependencies: {
 }): void {
   app.post('/api/v1/meetings', {
     schema: { body: CreateMeetingRequestSchema, response: { 201: CreateMeetingResponseSchema } },
-    preHandler: app.rateLimit(adminPasswordRateLimit())
+    preHandler: app.rateLimit(dependencies.accounts ? generalApiRateLimit() : adminPasswordRateLimit())
   }, async (request, reply) => {
-    const body = request.body as { adminPassword: string; name: string; meetingPassword?: string };
-    const result = await dependencies.hosts.createMeeting(body);
+    const body = request.body as CreateMeetingRequest;
+    let result;
+    if (dependencies.accounts) {
+      requireAccountSession(request, dependencies.accounts);
+      result = await dependencies.hosts.createAuthorizedMeeting(body);
+    } else {
+      if (!body.adminPassword) throw domainError('UNSUPPORTED_CLIENT');
+      result = await dependencies.hosts.createMeeting({ ...body, adminPassword: body.adminPassword });
+    }
     setHostSessionCookie(reply, result.rawHostToken, result.meeting.slug, result.meeting.expiresAt);
     return reply.status(201).send({
       slug: result.meeting.slug,

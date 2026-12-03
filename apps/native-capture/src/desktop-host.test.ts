@@ -52,6 +52,32 @@ it('grants and revokes desktop capture over the parent pipe and reports its sess
   }
   expect(messages().at(-1)).toEqual({ v: 1, type: 'stopped' });
 });
+it('passes a relay-control grant only when the parent explicitly opts in', async () => {
+  const input = new PassThrough(), output = new PassThrough();
+  let text = '';
+  output.on('data', chunk => { text += chunk; });
+  const sessionId = 'dd23d8fc-5a41-43b3-8fc9-c45bb4a2e22a';
+  const grantCapture = vi.fn(() => 'A'.repeat(43));
+  const { promise: closed, resolve } = Promise.withResolvers<void>();
+  const run = runDesktopHost([], { input, output, verify: async () => {},
+    createServer: async () => ({ port: 6851, origin: 'https://meet.babagan.cloud', launchUrl: 'https://meet.babagan.cloud/',
+      closed, close: async () => resolve(), grantCapture, revokeCapture: vi.fn(), setSecureCaptureConfig: vi.fn() })
+  });
+  try {
+    await vi.waitFor(() => expect(text).toContain('"type":"ready"'));
+    const message = { v: 1, type: 'capture-grant', sessionId };
+    for (const value of [
+      { ...message, allowRelayControl: 'true' }, { ...message, allowRelayControl: true, unknown: true },
+      { ...message, allowRelayControl: true }, message
+    ]) input.write(JSON.stringify(value) + '\n');
+    await vi.waitFor(() => {
+      expect(grantCapture.mock.calls).toEqual([[sessionId, true], [sessionId, false]]);
+    });
+  } finally {
+    input.end(); await run;
+  }
+});
+
 it('does not create a helper if the parent closes during executable validation', async () => {
   const input = new PassThrough(), output = new PassThrough(); let verified!: () => void;
   const gate = new Promise<void>(resolve => { verified = resolve; }), createServer = vi.fn();

@@ -39,7 +39,7 @@ export interface NativeCaptureServer {
   launchUrl: string;
   closed: Promise<void>;
   close(): Promise<void>;
-  grantCapture(sessionId: string): string | undefined;
+  grantCapture(sessionId: string, allowRelayControl?: boolean): string | undefined;
   revokeCapture(sessionId: string): void;
   setSecureCaptureConfig(config: SecureCaptureConfig | undefined): void;
 }
@@ -63,7 +63,7 @@ function matchesCapability(supplied: Buffer, expected: Buffer | undefined): bool
 }
 
 interface DesktopCaptureAuthorization { sessionId: string; bearer: Buffer }
-interface PendingDesktopGrant extends DesktopCaptureAuthorization { deadline: number; expiry: ReturnType<typeof setTimeout> }
+interface PendingDesktopGrant extends DesktopCaptureAuthorization { allowRelayControl: boolean; deadline: number; expiry: ReturnType<typeof setTimeout> }
 
 export async function createNativeCaptureServer(options: NativeCaptureServerOptions = {}): Promise<NativeCaptureServer> {
   const origin = validateOrigin(options.origin ?? 'https://meet.babagan.cloud');
@@ -193,7 +193,8 @@ export async function createNativeCaptureServer(options: NativeCaptureServerOpti
             source: { kind: 'sole-active-monitor', activeDisplayCount: 1, outputIndex: 0 }, nativeRtpCodecs };
           const rtp = new CaptureGstreamerRtpSessions(gstreamer, format, nativeRtpCodecs, {
             monitorHandle: monitor.handle,
-            getSecureCapture: () => secureCaptureConfig
+            getSecureCapture: () => secureCaptureConfig,
+            allowRelayControl: grant.allowRelayControl
           });
           const { promise: done, resolve } = Promise.withResolvers<void>();
           const session: CaptureSession = { done, stop: () => { response.destroy(); resolve(); } };
@@ -220,7 +221,7 @@ export async function createNativeCaptureServer(options: NativeCaptureServerOpti
           onFormat: (format) => {
             if (encoders) encoders.format = format;
             if (grant && format.source && gstreamer && encoders && nativeRtpCodecs.length) {
-              httpStats.rtp = new CaptureGstreamerRtpSessions(gstreamer, format, nativeRtpCodecs, { encoders });
+              httpStats.rtp = new CaptureGstreamerRtpSessions(gstreamer, format, nativeRtpCodecs, { encoders, allowRelayControl: grant.allowRelayControl });
             }
             writeHttpFormat(response, { ...format, statsId: id, rawFrameRateControl: true, ...(encoders ? { nativeCodecs } : {}),
               ...(httpStats.rtp ? { nativeRtpCodecs } : {}),
@@ -259,13 +260,13 @@ export async function createNativeCaptureServer(options: NativeCaptureServerOpti
   let owner: { connection: WebSocket | ServerResponse; session: CaptureSession; desktopAuthorization?: DesktopCaptureAuthorization;
     httpStats?: { id: string; response: ServerResponse; sender?: FrameSender; encoders?: CaptureNvencStreams; rtp?: CaptureGstreamerRtpSessions } } | undefined;
   let closing = false;
-  const grantCapture = (sessionId: string): string | undefined => {
+  const grantCapture = (sessionId: string, allowRelayControl = false): string | undefined => {
     if (!requireDesktopGrant || closing || owner || currentGrant() || !isDesktopCaptureSessionId(sessionId)) return;
     const token = randomBytes(32).toString('base64url');
     const timeoutMs = options.startupTimeoutMs ?? 15_000;
     const expiry = setTimeout(clearGrant, timeoutMs);
     expiry.unref();
-    pendingDesktopGrant = { sessionId, bearer: Buffer.from(`Bearer ${token}`), deadline: performance.now() + timeoutMs, expiry };
+    pendingDesktopGrant = { sessionId, allowRelayControl: allowRelayControl === true, bearer: Buffer.from(`Bearer ${token}`), deadline: performance.now() + timeoutMs, expiry };
     return token;
   };
   const revokeCapture = (sessionId: string) => {

@@ -194,6 +194,47 @@ class SenderProtocolTest(unittest.TestCase):
         self.assertFalse(recheck())
         self.assertEqual(active.events.emit.call_args_list[-1], call('cursor-available', epoch=6))
 
+    def test_relay_only_creates_control_channels_for_personal_capture(self):
+        for allowed in (False, True):
+            with self.subTest(allow_relay_control=allowed):
+                active = sender.Sender((Mock(), Mock(), Mock(), Mock(), Mock()), Mock())
+                peer = Mock()
+                active.make = Mock(side_effect=lambda name: peer if name == 'webrtcbin' else Mock())
+                active.attach_track = Mock()
+                active.create_offer = Mock()
+                with patch.object(sender, '_discover_windows_physical_ips', return_value=((), (), ())):
+                    active.start({'width': 160, 'height': 90, 'frameRate': 60, 'codec': 'h264',
+                                  'maxBitrate': 8_000_000, 'remoteControl': True,
+                                  'iceTransportPolicy': 'relay', 'allowRelayControl': allowed})
+
+                emitted = [action.args[1] for action in peer.emit.call_args_list if action.args[0] == 'create-data-channel']
+                self.assertEqual(emitted, [sender.CONTROL_LABEL, sender.MOTION_LABEL] if allowed else [])
+
+    def test_only_approved_personal_capture_uses_a_selected_relay_for_control(self):
+        for allowed in (False, True):
+            with self.subTest(allow_relay_control=allowed):
+                active = sender.Sender((Mock(), Mock(), Mock(), Mock(), Mock()), Mock())
+                active.peer = Mock()
+                active.peer.get_property.return_value = SimpleNamespace(value_nick='connected')
+                active.channel = Mock()
+                active.channel.get_property.return_value = active.webrtc.WebRTCDataChannelState.OPEN
+                active.allow_relay_control = allowed
+                active.ice_types = ('relay', 'host')
+                active.refresh_selected_pair = Mock(return_value=active.ice_types)
+
+                active.update_channel()
+                self.assertEqual(active.control_state, 'open' if allowed else 'closed')
+                self.assertEqual(active.can_send_control(), allowed)
+                self.assertFalse(active.direct)
+
+                active.refresh_selected_pair.return_value = ('relay', None)
+                self.assertFalse(active.can_send_control())
+
+                active.ice_types = ('host', 'srflx')
+                active.refresh_selected_pair.return_value = active.ice_types
+                active.update_channel()
+                self.assertTrue(active.can_send_control())
+
     def test_direct_loss_retires_existing_viewer_only_after_local_cursor_publication(self):
         for published in (False, True):
             active = sender.Sender((Mock(), Mock(), Mock(), Mock(), Mock()), Mock())

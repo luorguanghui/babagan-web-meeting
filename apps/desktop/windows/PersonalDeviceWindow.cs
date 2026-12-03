@@ -1,0 +1,236 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Threading.Tasks;
+using System.Windows.Forms;
+
+namespace Babagan {
+  internal sealed partial class MeetingWindow {
+    readonly PersonalDeviceApprovals personalApprovals = new PersonalDeviceApprovals(Package.Root);
+    readonly Stopwatch personalClock = Stopwatch.StartNew();
+    ulong personalDocumentEpoch;
+    PersonalCapture personalCapture;
+    DesktopConsentNotice personalConsent;
+    TaskCompletionSource<bool> personalDecision;
+    PersonalEnrollment personalEnrollment;
+
+    sealed class PersonalEnrollment {
+      internal readonly string AccountId, DeviceId;
+      internal volatile bool Cancelled;
+
+      internal PersonalEnrollment(string accountId, string deviceId) {
+        AccountId = accountId; DeviceId = deviceId;
+      }
+    }
+
+    sealed class PersonalCapture {
+      internal readonly string AccountId, DeviceId, SessionId;
+      internal readonly Screen Monitor;
+      internal readonly PersonalHostLease Authorization;
+      internal bool GrantRequested;
+      internal DesktopActivityNotice Notice;
+
+      internal PersonalCapture(string accountId, string deviceId, string sessionId, Screen monitor, PersonalHostLease authorization) {
+        AccountId = accountId; DeviceId = deviceId; SessionId = sessionId; Monitor = monitor; Authorization = authorization;
+      }
+
+      internal bool Matches(string accountId, string deviceId) {
+        return AccountId == accountId && DeviceId == deviceId;
+      }
+    }
+
+    static string PersonalParameter(Dictionary<string, object> values, string key) {
+      object value;
+      return values.TryGetValue(key, out value) ? value as string : null;
+    }
+
+    async Task<object> PersonalRequest(string method, Dictionary<string, object> values) {
+      if (values == null) throw new InvalidDataException();
+      if (!captureDocumentReady && method != "personal.status" && method != "personal.cancelEnrollment") throw new InvalidOperationException();
+      if (method == "personal.stop" || method == "personal.request") {
+        var sessionId = PersonalParameter(values, "sessionId");
+        if (!DisplayPicker.ValidId(sessionId)) throw new InvalidDataException();
+        if (method == "personal.stop" && values.Count == 1) {
+          StopPersonalCapture(sessionId);
+          return new { ok = true };
+        }
+        var captureId = PersonalParameter(values, "personalSessionId");
+        var nickname = PersonalParameter(values, "nickname");
+        if (method != "personal.request" || values.Count != 3 || !DisplayPicker.ValidId(captureId) || nickname == null)
+          throw new InvalidDataException();
+        var active = personalCapture;
+        var allowed = active != null && active.SessionId == captureId && PersonalSharing()
+          && await remoteControl.RequestPersonal(sessionId, nickname, active.Notice, () => active.Authorization.Active);
+        return new { allowed, clipboard = allowed };
+      }
+
+      var accountId = PersonalParameter(values, "accountId");
+      var deviceId = PersonalParameter(values, "deviceId");
+      if (!DisplayPicker.ValidId(accountId) || !DisplayPicker.ValidId(deviceId)) throw new InvalidDataException();
+      if (method == "personal.status" && values.Count == 2) return PersonalStatus(accountId, deviceId);
+      if (method == "personal.enroll" && values.Count == 3) {
+        var username = PersonalParameter(values, "username");
+        if (String.IsNullOrWhiteSpace(username) || username.Length > 40) throw new InvalidDataException();
+        username = RemoteControl.SanitizeDisplayName(username);
+        if (username.Length == 0) throw new InvalidDataException();
+        return await EnrollPersonalDevice(accountId, deviceId, username);
+      }
+      if (method == "personal.capture" && values.Count == 4) {
+        var sessionId = PersonalParameter(values, "sessionId");
+        var ticket = PersonalParameter(values, "ticket");
+        if (!DisplayPicker.ValidId(sessionId) || !PersonalDeviceVerification.ValidTicket(ticket)) throw new InvalidDataException();
+        return await RequestPersonalCapture(accountId, deviceId, sessionId, ticket);
+      }
+      if (method == "personal.cancelEnrollment" && values.Count == 2) {
+        CancelPersonalEnrollment(accountId, deviceId);
+        return new { ok = true };
+      }
+      if (method == "personal.forget" && values.Count == 2) {
+        CancelPersonalEnrollment(accountId, deviceId);
+        if (personalCapture != null && personalCapture.Matches(accountId, deviceId)) StopPersonalCapture();
+        personalApprovals.Forget(accountId, deviceId);
+        return new { ok = true };
+      }
+      throw new InvalidDataException();
+    }
+
+    static Screen PersonalMonitor() {
+      return Environment.UserInteractive && SystemInformation.ScreenOrientation == ScreenOrientation.Angle0 ? SoleMonitor() : null;
+    }
+
+    bool PersonalEnvironmentReady() {
+      return !closing && captureDocumentReady && !joined && !enablingService && helper.Available;
+    }
+
+    object PersonalStatus(string accountId, string deviceId) {
+      var enrolled = personalApprovals.Contains(accountId, deviceId);
+      return new {
+        enrolled,
+        ready = enrolled && PersonalEnvironmentReady() && PersonalMonitor() != null
+          && (personalCapture != null ? personalCapture.Matches(accountId, deviceId) : !helper.CaptureActive),
+        privileged = privilegedHost.Connected
+      };
+    }
+
+    async Task<object> EnrollPersonalDevice(string accountId, string deviceId, string username) {
+      if (closing || joined || personalEnrollment != null || personalCapture != null || helper.CaptureActive)
+        return PersonalStatus(accountId, deviceId);
+      var enrollment = personalEnrollment = new PersonalEnrollment(accountId, deviceId);
+      var epoch = personalDocumentEpoch;
+      try {
+        if (!personalApprovals.Contains(accountId, deviceId)) {
+          if (!await ConfirmPersonalDevice(username) || closing || joined || epoch != personalDocumentEpoch || enrollment.Cancelled)
+            return PersonalStatus(accountId, deviceId);
+          personalApprovals.Approve(accountId, deviceId);
+        }
+        if (!privilegedHost.Connected && PrivilegedHost.HasServiceBinaries(AppDomain.CurrentDomain.BaseDirectory))
+          await EnablePrivilegedServiceAsync(enrollment);
+        return PersonalStatus(accountId, deviceId);
+      } finally {
+        personalEnrollment = null;
+      }
+    }
+
+    Task<bool> ConfirmPersonalDevice(string username) {
+      var pending = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+      personalDecision = pending;
+      try {
+        personalConsent = new DesktopConsentNotice(this, "启用个人设备连接？",
+          "当前客户端打开并登录此账号时，同账号已授权设备可连接查看和操作屏幕，并交换纯文本剪贴板。连接时本机会显示停止按钮和可用快捷键。Windows 将单独确认管理员远控安装。",
+          "允许个人设备连接", "取消", () => FinishPersonalConsent(true), () => FinishPersonalConsent(false),
+          "账号  " + username, "Babagan · 个人设备");
+        personalConsent.Show();
+      } catch {
+        FinishPersonalConsent(false);
+      }
+      return pending.Task;
+    }
+
+    void CancelPersonalEnrollment(string accountId = null, string deviceId = null) {
+      var enrollment = personalEnrollment;
+      if (enrollment == null || accountId != null && (enrollment.AccountId != accountId || enrollment.DeviceId != deviceId)) return;
+      enrollment.Cancelled = true;
+      FinishPersonalConsent(false);
+    }
+
+    void FinishPersonalConsent(bool approved) {
+      var notice = personalConsent;
+      var pending = personalDecision;
+      personalConsent = null;
+      personalDecision = null;
+      if (notice != null) notice.Dismiss();
+      if (pending != null) pending.TrySetResult(approved);
+    }
+
+    async Task<object> RequestPersonalCapture(string accountId, string deviceId, string sessionId, string ticket) {
+      var monitor = PersonalMonitor();
+      if (!PersonalEnvironmentReady() || monitor == null || personalEnrollment != null || personalCapture != null
+          || helper.CaptureActive || !RemoteInput.IsOrdinaryDesktop() || !personalApprovals.Contains(accountId, deviceId))
+        throw new InvalidOperationException();
+
+      var authorization = new PersonalHostLease(() => personalClock.ElapsedMilliseconds, ticket, (renewal, proof, cancellation) => renewal
+        ? PersonalDeviceVerification.RenewHost(accountId, deviceId, sessionId, proof, cancellation)
+        : PersonalDeviceVerification.VerifyHost(accountId, deviceId, sessionId, proof, cancellation));
+      var active = personalCapture = new PersonalCapture(accountId, deviceId, sessionId, monitor, authorization);
+      var granted = false;
+      try {
+        if (!await authorization.Verify() || !IsCurrentPersonalCapture(active) || !RemoteInput.IsOrdinaryDesktop())
+          throw new InvalidOperationException();
+
+        active.Notice = new DesktopActivityNotice(this);
+        active.Notice.Present("同账号已授权设备", () => StopPersonalCapture(sessionId), personalDevice: true);
+        if (personalCapture != active || !active.Notice.Visible || !authorization.Active) throw new InvalidOperationException();
+
+        active.GrantRequested = true;
+        var grant = await helper.GrantCapture(sessionId, allowRelayControl: true);
+        if (grant == null || !IsCurrentPersonalCapture(active) || !authorization.Active) throw new InvalidOperationException();
+        captureStartup.Start();
+        updater.ActivityChanged();
+        granted = true;
+        return new { sessionId, mode = "native", port = grant.Port, token = grant.Token };
+      } finally {
+        if (!granted && personalCapture == active) StopPersonalCapture();
+      }
+    }
+
+    bool IsCurrentPersonalCapture(PersonalCapture active) {
+      return personalCapture == active && PersonalEnvironmentReady() && SameMonitor(active.Monitor, PersonalMonitor())
+        && personalApprovals.Contains(active.AccountId, active.DeviceId);
+    }
+
+    bool PersonalSharing() {
+      var active = personalCapture;
+      return !closing && !joined && captureDocumentReady && active != null && active.Authorization.Active
+        && active.Notice != null && active.Notice.Visible && helper.CaptureActiveFor(active.SessionId);
+    }
+
+    async void CheckPersonalCapture() {
+      var active = personalCapture;
+      if (active == null) return;
+      try {
+        if (IsCurrentPersonalCapture(active) && await active.Authorization.RenewIfDue()) return;
+      } catch { /* A failed renewal closes the capture. */ }
+      if (personalCapture == active) StopPersonalCapture();
+    }
+
+    void StopPersonalCapture(string sessionId = null) {
+      var active = personalCapture;
+      if (active == null || sessionId != null && active.SessionId != sessionId) return;
+      personalCapture = null;
+      captureStartup.Stop();
+      active.Authorization.Dispose();
+      remoteControl.Stop();
+      if (active.Notice != null) active.Notice.Dispose();
+      if (active.GrantRequested) helper.RevokeCapture(active.SessionId);
+      updater.ActivityChanged();
+      Reply(new { v = 1, @event = "capture.ended", sessionId = active.SessionId });
+    }
+
+    void InvalidatePersonalDocument() {
+      personalDocumentEpoch++;
+      CancelPersonalEnrollment();
+      StopPersonalCapture();
+    }
+  }
+}

@@ -1,0 +1,108 @@
+import { Monitor, Smartphone, Globe2 } from 'lucide-react';
+import { useState } from 'react';
+import { Link } from 'react-router-dom';
+import type { PersonalDevice } from '@meeting/contracts';
+
+import { useAccount } from '../account/account-context.js';
+import { useClientHost } from '../client/client-host.js';
+import { ScreenStage } from '../components/screen-stage.js';
+import { useI18n } from '../i18n/i18n.js';
+import { usePersonalDevices } from '../personal/personal-devices-context.js';
+import './personal-devices-page.css';
+
+export function PersonalDevicesPage() {
+  const { t } = useI18n();
+  const { state } = useAccount();
+  const { host } = useClientHost();
+  const { directory, snapshot } = usePersonalDevices();
+  const [relayOnly, setRelayOnly] = useState(false);
+  const [removing, setRemoving] = useState<string>();
+  const [removeError, setRemoveError] = useState(false);
+
+  async function remove(device: PersonalDevice) {
+    setRemoving(device.id);
+    setRemoveError(false);
+    try { await directory?.remove(device.id); }
+    catch { setRemoveError(true); }
+    finally { setRemoving(undefined); }
+  }
+
+  const current = snapshot.current;
+  const readiness = snapshot.nativeStatus;
+  const active = snapshot.active;
+  const viewer = active?.viewer;
+  const control = viewer?.control;
+
+  return <main className="personal-devices-page" aria-labelledby="device-library-heading">
+    <header className="personal-heading">
+      <div><h1 id="device-library-heading">{t('personal.heading')}</h1>
+        <p>{state.account ? t('personal.intro') : t('personal.signInHint')}</p></div>
+      {state.account && <Link to="/account" className="host-link">{state.account.username}</Link>}
+    </header>
+    {state.kind === 'loading' ? <p role="status">{t('account.loading')}</p>
+      : !state.account ? <Link className="host-link" to="/account">{t('account.signIn')}</Link>
+      : <>
+        {active && <section className="personal-session" aria-label={t('personal.session')}>
+          <div className="personal-section-header">
+            <div><h2>{active.peer.label}</h2><p role="status">{active.role === 'host' ? t('personal.isControlled')
+              : control?.phase === 'active'
+                ? t(viewer?.transport === 'turn' ? 'personal.connectedRelay' : viewer?.transport === 'p2p' ? 'personal.connectedDirect' : 'personal.connected')
+                : t('personal.connecting')}</p></div>
+            <button className="secondary" type="button" onClick={() => directory?.stop()}>{t('personal.stop')}</button>
+          </div>
+          {active.role === 'viewer' && <ScreenStage stream={viewer?.stream} shareIdentity={active.peer.id}
+            sharerName={active.peer.label} muted={true} sourcePending={!viewer?.stream}
+            remoteControl={viewer && control?.phase === 'active' ? { viewer: viewer.controller, status: control } : undefined} />}
+        </section>}
+        {!active && <section className="personal-list" aria-label={t('personal.heading')}>
+          <div className="personal-section-header">
+            <h2>{t('personal.devices')}</h2>
+            <label className="personal-relay-toggle">
+              <input type="checkbox" checked={relayOnly} onChange={event => setRelayOnly(event.target.checked)} />
+              {t('personal.forceRelay')}
+            </label>
+          </div>
+          {!snapshot.devices.length && !snapshot.error && <p role="status">{t(current ? 'personal.empty' : 'personal.registering')}</p>}
+          {snapshot.devices.map(device => {
+            const isCurrent = device.id === current?.id;
+            const Icon = device.platform === 'windows' ? Monitor : device.platform === 'android' ? Smartphone : Globe2;
+            const canConnect = !isCurrent && device.platform === 'windows';
+            return <article key={device.id} className="personal-device" aria-label={device.label}>
+              <Icon size={22} aria-hidden="true" />
+              <div className="personal-device-info"><h3>{device.label}</h3>
+                <p><span className="personal-presence" data-online={device.online}>{t(device.online ? 'personal.online' : 'personal.offline')}</span>
+                  <span>{device.id.slice(-6)}</span>{isCurrent && <span>{t('personal.thisDevice')}</span>}</p></div>
+              <div className="personal-actions">
+                {canConnect && <button type="button" disabled={!snapshot.online || !device.online || !device.acceptsControl || snapshot.connecting}
+                  onClick={() => directory?.connect(device.id, relayOnly)}>{t('personal.connect')}</button>}
+                <button className="secondary" type="button" disabled={removing !== undefined}
+                  aria-label={t('personal.removeLabel', { name: device.label })}
+                  onClick={() => void remove(device)}>{t('personal.remove')}</button>
+              </div>
+            </article>;
+          })}
+        </section>}
+        {snapshot.connecting && <p role="status" className="message notice">{t('personal.connecting')}</p>}
+        {current && host?.platform === 'windows' && !active && <section className="personal-enrollment">
+          <div><h2>{t('personal.thisDevice')}</h2>
+            <p>{t(!snapshot.nativeSupported ? 'personal.upgradeHost'
+              : readiness?.ready && readiness.privileged ? 'personal.elevatedReady'
+              : readiness?.ready ? 'personal.ready'
+              : readiness?.enrolled ? 'personal.enrolledWaiting' : 'personal.enrollHint')}</p></div>
+          {snapshot.nativeSupported && (!readiness?.enrolled || !readiness.privileged) && <button className="secondary" type="button"
+            disabled={snapshot.enrolling} onClick={() => void directory?.enroll()}>
+            {t(snapshot.enrolling ? 'personal.enrolling' : readiness?.enrolled ? 'personal.finishSetup' : 'personal.enroll')}
+          </button>}
+        </section>}
+        {snapshot.error && <div className="message error" role="alert">
+          <p>{t(`personal.error.${snapshot.error}`)}</p>
+          {snapshot.error === 'revoked' ? <button className="secondary" type="button"
+            onClick={() => directory?.registerAgain()}>{t('personal.registerAgain')}</button>
+            : !snapshot.online && snapshot.error !== 'auth' ? <button className="secondary" type="button"
+              onClick={() => directory?.retry()}>{t('current.retry')}</button>
+            : snapshot.error === 'auth' && <Link to="/account" className="host-link">{t('account.signIn')}</Link>}
+        </div>}
+        {removeError && <p className="message error" role="alert">{t('personal.removeFailed')}</p>}
+      </>}
+  </main>;
+}

@@ -39,6 +39,8 @@ import { KeyedMutex } from '../src/services/keyed-mutex.js';
 import { MeetingService } from '../src/services/meeting-service.js';
 import { ParticipantApplicationService } from '../src/services/participant-application-service.js';
 import { SqliteMeetingRepository } from '../src/repositories/sqlite-meeting-repository.js';
+import { SqliteAccountRepository } from '../src/repositories/sqlite-account-repository.js';
+import { AccountService } from '../src/services/account-service.js';
 import { FakeMediaService } from './fakes/fake-media-service.js';
 
 const API_PORT = Number(process.env.E2E_API_PORT ?? 3000);
@@ -87,7 +89,7 @@ async function main(): Promise<void> {
     COOKIE_SECRET: 'local-e2e-cookie-secret-0123456789abcdef',
     DATABASE_PATH: databasePath,
     P2P_STUN_URLS: 'stun:stun.example.test:3478',
-    P2P_TURN_URLS: 'turn:turn.example.test:3478',
+    P2P_TURN_URLS: process.env.E2E_TURN_URL ?? 'turn:turn.example.test:3478',
     P2P_TURN_SECRET: 'local-e2e-turn-secret-0123456789abcdef',
     P2P_TURN_TTL_SECONDS: '600'
   });
@@ -119,7 +121,9 @@ async function main(): Promise<void> {
   // The webhook route (/internal/livekit/webhook) is not exercised locally.
   const webhooks = { handle: async () => ({}) } as unknown as import('../src/livekit/webhook-handler.js').WebhookHandler;
 
-  const app = await buildApp({ config, meetings, hosts, participants, media, webhooks });
+  const accounts = process.env.E2E_ACCOUNTS === '1' ? new AccountService(new SqliteAccountRepository(database), passwords, clock) : undefined;
+  accounts?.bootstrapAdmin(adminPasswordHash);
+  const app = await buildApp({ config, meetings, hosts, participants, media, webhooks, accounts });
   await app.listen({ host: API_HOST, port: API_PORT });
   app.log.info({ databasePath, adminPassword }, 'local E2E API listening');
 

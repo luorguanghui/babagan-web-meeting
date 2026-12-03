@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import type {} from '@fastify/cookie';
 import type { FastifyReply, FastifyRequest } from 'fastify';
 
+export const accountCookie = '__Host-wm_account';
 export const hostCookie = 'wm_host';
 export const participantCookie = 'wm_participant';
 
@@ -25,6 +26,14 @@ export type SessionCookieKind = typeof hostCookie | typeof participantCookie;
 /** Hashing a slug gives a bounded cookie-safe name, including for invalid input. */
 export function meetingSessionCookieName(kind: SessionCookieKind, slug: string): string {
   return `__Host-${kind}_${createHash('sha256').update(slug, 'utf8').digest('hex').slice(0, 32)}`;
+}
+
+export function setAccountSessionCookie(reply: FastifyReply, rawToken: string, expiresAt: number): void {
+  reply.setCookie(accountCookie, rawToken, { ...sessionCookieOptions, expires: new Date(expiresAt) });
+}
+
+export function clearAccountSessionCookie(reply: FastifyReply): void {
+  reply.clearCookie(accountCookie, sessionCookieOptions);
 }
 
 export function setHostSessionCookie(reply: FastifyReply, rawToken: string, slug: string, expiresAt: number): FastifyReply {

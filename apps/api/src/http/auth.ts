@@ -1,8 +1,11 @@
 import type {} from '@fastify/cookie';
 import type { FastifyRequest } from 'fastify';
 
+import { domainError } from '../domain/errors.js';
+import type { AccountSession } from '../repositories/sqlite-account-repository.js';
+import type { AccountService } from '../services/account-service.js';
 import type { HostSession, ParticipantSession } from '../repositories/models.js';
-import { hashSessionToken, hostCookie, participantCookie, readMeetingSessionCookie, type SessionCookieKind } from '../security/session-token.js';
+import { accountCookie, hashSessionToken, hostCookie, participantCookie, readMeetingSessionCookie, readSignedSessionCookie, type SessionCookieKind } from '../security/session-token.js';
 
 export interface SessionRepository {
   findHostSessionByTokenHash(tokenHash: string, now: number): HostSession | null;
@@ -16,6 +19,17 @@ export class SessionAuthenticationError extends Error {
     super('Unauthorized session');
     this.name = 'SessionAuthenticationError';
   }
+}
+
+export function readAccountSession(request: FastifyRequest, accounts: AccountService): AccountSession | undefined {
+  const token = readSignedSessionCookie(request, accountCookie);
+  return token ? accounts.authenticate(token) : undefined;
+}
+
+export function requireAccountSession(request: FastifyRequest, accounts: AccountService): AccountSession {
+  const session = readAccountSession(request, accounts);
+  if (!session) throw domainError('ACCOUNT_AUTH_FAILED');
+  return session;
 }
 
 export function requireHostSession(

@@ -39,7 +39,7 @@ describe('desktop capture authorization', () => {
   const otherSessionId = '39609ffd-3810-4480-874e-f92a2d03a409';
   const source = '{"frameRate":60,"sourcePolicy":"single-active-monitor"}';
 
-  it('authorizes a D3D11 RTP lease without starting a raw capture or FFmpeg encoder', async () => {
+  it.each([false, true])('keeps the D3D11 TURN control decision in the parent grant (personal: %s)', async allowRelayControl => {
     const spawnProcess = vi.fn(), probeNvenc = vi.fn(), video = vi.fn(), control = vi.fn();
     const stop = vi.fn();
     const runtime: NativeRtpRuntime = {
@@ -54,7 +54,7 @@ describe('desktop capture authorization', () => {
       getGpuMonitor: async () => ({ handle: '65537', width: 2560, height: 1440 }) });
     const body = '{"frameRate":60,"sourcePolicy":"single-active-monitor","gpuRtp":true}';
     expect((await call(server, { body })).status).toBe(403);
-    const token = server.grantCapture(sessionId)!;
+    const token = server.grantCapture(sessionId, allowRelayControl)!;
     const lease = await startStreaming(server, token, body);
     const parts: Buffer[] = [];
     lease.on('error', () => {});
@@ -67,17 +67,28 @@ describe('desktop capture authorization', () => {
     });
     expect(format).toMatchObject({ format: 'D3D11', width: 1920, height: 1080, frameRate: 60, nativeRtpCodecs: ['av1'] });
     expect(format).not.toHaveProperty('rawFrameRateControl');
-    const socket = new WebSocket(`ws://127.0.0.1:${server.port}/rtp/${format.statsId}`,
-      [NATIVE_RTP_PROTOCOL, `auth.${token}`], { origin: server.origin });
-    clients.push(socket);
+    const openRtp = () => {
+      const socket = new WebSocket(`ws://127.0.0.1:${server.port}/rtp/${format.statsId}`,
+        [NATIVE_RTP_PROTOCOL, `auth.${token}`], { origin: server.origin });
+      clients.push(socket);
+      return socket;
+    };
+    const start = { type: 'start', codec: 'av1', maxBitrate: 10_000_000, audio: false,
+      remoteControl: true, iceServers: [], iceTransportPolicy: 'relay' };
+    const forged = openRtp();
+    await once(forged, 'open');
+    const refusal = once(forged, 'message');
+    forged.send(JSON.stringify({ ...start, allowRelayControl: true }));
+    expect(JSON.parse((await refusal)[0].toString()).type).toBe('error');
+    expect(runtime.start).not.toHaveBeenCalled();
+    const socket = openRtp();
     await once(socket, 'open');
     const offer = once(socket, 'message');
-    socket.send(JSON.stringify({ type: 'start', codec: 'av1', maxBitrate: 10_000_000, audio: false,
-      remoteControl: false, iceServers: [], iceTransportPolicy: 'all' }));
+    socket.send(JSON.stringify(start));
     expect(JSON.parse((await offer)[0].toString()).type).toBe('offer');
     expect(runtime.start).toHaveBeenCalledOnce();
-    expect(runtime.start).toHaveBeenLastCalledWith(format, expect.anything(), expect.any(Function),
-      { monitorHandle: '65537' });
+    expect(runtime.start).toHaveBeenLastCalledWith(format, allowRelayControl ? { ...start, allowRelayControl: true } : start,
+      expect.any(Function), { monitorHandle: '65537' });
     socket.send(JSON.stringify({ type: 'bitrate', maxBitrate: 4_000_000 }));
     await vi.waitFor(() => expect(control).toHaveBeenCalledWith({ type: 'bitrate', maxBitrate: 4_000_000 }));
     expect(runtime.start).toHaveBeenCalledOnce();
@@ -105,7 +116,10 @@ describe('desktop capture authorization', () => {
     expect(runtime.start).not.toHaveBeenCalled();
   });
 
-  it.each([false, true])('gates GStreamer RTP and reserves the selected wire budget (audio: %s)', async sharingAudio => {
+  it.each([
+    { sharingAudio: false, allowRelayControl: false },
+    { sharingAudio: true, allowRelayControl: true }
+  ])('gates legacy GStreamer RTP and preserves its wire budget (%o)', async ({ sharingAudio, allowRelayControl }) => {
     const video = vi.fn(), audio = vi.fn(), control = vi.fn(), stop = vi.fn();
     const initialVideoBps = sharingAudio ? 4_336_285 : 4_464_285;
     const congestedVideoBps = sharingAudio ? 2_996_999 : 3_124_999;
@@ -116,6 +130,7 @@ describe('desktop capture authorization', () => {
       start: vi.fn((format, options, onEvent) => {
         expect(format).toMatchObject({ width: 4, height: 2, frameRate: 60 });
         expect(options).toMatchObject({ codec: 'h264', maxBitrate: 5_000_000, audio: sharingAudio, remoteControl: true });
+        expect(options.allowRelayControl).toBe(allowRelayControl ? true : undefined);
         const { promise: done, resolve } = Promise.withResolvers<void>();
         sidecarEvent = onEvent;
         queueMicrotask(() => onEvent({ type: 'offer', sdp: 'v=0\r\n' }));
@@ -136,7 +151,7 @@ describe('desktop capture authorization', () => {
     const server = await helper({ requireDesktopGrant: true, gstreamerRtp: runtime, createEncoder: encoder,
       probeNvenc: async (_ffmpeg, _signal, codec) => codec === 'h264',
       spawnProcess: () => spawn(process.execPath, ['-e', validStream + 'setInterval(()=>{},1000);'], { windowsHide: true }) });
-    const token = server.grantCapture(sessionId)!;
+    const token = server.grantCapture(sessionId, allowRelayControl)!;
     const raw = await startStreaming(server, token, source);
     const rawParts: Buffer[] = [];
     raw.on('error', () => {}); raw.on('data', chunk => rawParts.push(chunk));

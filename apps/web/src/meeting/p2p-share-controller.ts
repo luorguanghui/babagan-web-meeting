@@ -135,6 +135,7 @@ export interface P2pShareControllerDependencies {
     motion?: RTCDataChannel) => () => void;
   attachNativeRemoteControl?: (identity: string, control: RemoteControlTransport, track: MediaStreamTrack) => () => void;
   isRemoteControlEngaged?: (peer: RTCPeerConnection) => boolean;
+  allowRelayedControl?: boolean;
   slug: string;
   signaling: P2pShareSignaling;
   /** PC factory; defaults to `window.RTCPeerConnection` with the fetched ICE servers. */
@@ -867,7 +868,7 @@ class P2pShareControllerImpl implements P2pShareController {
     const ownsSession = () => this.nativeSessions.get(identity) === session && session.state !== 'closed' && !session.replacing;
     try {
       const peer = new NativeRtpPeer(source, {
-        codec, maxBitrate: options.maxBitrate, audio: !!audioTrack, remoteControl,
+        codec, maxBitrate: options.maxBitrate, audio: !!audioTrack, remoteControl, allowRelayedControl: this.deps.allowRelayedControl,
         iceServers: route === 'ipv4-direct' ? directIceServers(configuration.iceServers) : configuration.iceServers,
         iceTransportPolicy: this.deps.iceTransportPolicy ?? 'all'
       }, {

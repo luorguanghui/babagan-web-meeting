@@ -25,7 +25,7 @@ export async function runDesktopHost(args: string[], deps: {
       const line = pending.slice(0, newline).trim(); pending = pending.slice(newline + 1);
       if (line === 'stop') { stop(); continue; }
       try {
-        const message = JSON.parse(line) as { v?: number; type?: string; sessionId?: unknown; pipe?: unknown; token?: unknown };
+        const message = JSON.parse(line) as { v?: number; type?: string; sessionId?: unknown; pipe?: unknown; token?: unknown; allowRelayControl?: unknown };
         if (message.v !== 1) continue;
         if (message.type === 'stop') { stop(); continue; }
         if (message.type === 'secure-capture-config' && Object.keys(message).length === 4) {
@@ -38,10 +38,12 @@ export async function runDesktopHost(args: string[], deps: {
           continue;
         }
         const { type, sessionId } = message;
-        if (!helper || Object.keys(message).length !== 3 || !isDesktopCaptureSessionId(sessionId)) continue;
-        if (type === 'capture-revoke') helper.revokeCapture(sessionId);
-        if (type === 'capture-grant') {
-          const token = helper.grantCapture(sessionId);
+        if (!helper || !isDesktopCaptureSessionId(sessionId)) continue;
+        const fields = Object.keys(message).length;
+        const allowRelayControl = fields === 4 && message.allowRelayControl === true;
+        if (type === 'capture-revoke' && fields === 3) helper.revokeCapture(sessionId);
+        if (type === 'capture-grant' && (fields === 3 || allowRelayControl)) {
+          const token = helper.grantCapture(sessionId, allowRelayControl);
           emit({ type, sessionId, ...(token ? { port: helper.port, token } : {}) });
         }
       } catch { stop(); }

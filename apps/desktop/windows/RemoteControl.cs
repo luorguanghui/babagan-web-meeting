@@ -125,27 +125,31 @@ namespace Babagan {
   internal sealed class RemoteControlDispatch {
     const int Ready = 0, Submitting = 1, Revoked = 2;
     readonly IRemoteInputBackend backend;
+    readonly Func<bool> authorized;
     Task<bool> tail = Task.FromResult(true);
     int authority;
 
-    internal RemoteControlDispatch(IRemoteInputBackend backend) {
+    internal RemoteControlDispatch(IRemoteInputBackend backend, Func<bool> authorized = null) {
       this.backend = backend;
+      this.authorized = authorized;
       Privileged = backend.SupportsSecureDesktop;
     }
     internal bool Privileged { get; private set; }
     internal bool Busy { get { return !tail.IsCompleted; } }
-    internal bool IsRevoked { get { return Volatile.Read(ref authority) == Revoked; } }
+    internal bool AuthorizedForInput { get { return !IsRevoked && (authorized == null || authorized()); } }
+    bool IsRevoked { get { return Volatile.Read(ref authority) == Revoked; } }
 
     internal Task<bool> CheckReady() { return Enqueue(() => !backend.HasHeldInput && backend.IsDesktopEligible()); }
     internal Task<bool> CheckDesktop() { return Enqueue(backend.IsDesktopEligible); }
 
     internal Task<bool> Apply(Dictionary<string, object> command, bool protectStopHotkey) {
       return Enqueue(() => {
-        if (!backend.IsDesktopEligible() || Interlocked.CompareExchange(ref authority, Submitting, Ready) != Ready) return false;
+        if (!backend.IsDesktopEligible() || !AuthorizedForInput
+            || Interlocked.CompareExchange(ref authority, Submitting, Ready) != Ready) return false;
         try {
           var result = backend.Apply(command, protectStopHotkey);
           // Only a privileged backend may report a transient Default/Winlogon transition.
-          return (result.Accepted || Privileged && result.TransientFailure) && Volatile.Read(ref authority) != Revoked;
+          return (result.Accepted || Privileged && result.TransientFailure) && AuthorizedForInput;
         } finally {
           Interlocked.CompareExchange(ref authority, Ready, Submitting);
         }
@@ -180,7 +184,7 @@ namespace Babagan {
     RemoteControlDispatch current, releasing;
     Task<bool> releaseTask;
     DesktopConsentNotice consent;
-    DesktopActivityNotice activity;
+    DesktopActivityNotice activity, personalActivity;
     TaskCompletionSource<bool> approval;
     bool approving, disposed, clipboardBusy;
 
@@ -205,11 +209,19 @@ namespace Babagan {
       };
     }
 
-    internal async Task<bool> Request(string id, string nickname) {
+    internal Task<bool> Request(string id, string nickname) {
+      return Request(id, nickname, null);
+    }
+
+    internal Task<bool> RequestPersonal(string id, string nickname, DesktopActivityNotice notice, Func<bool> authorized) {
+      return notice != null && notice.Visible ? Request(id, nickname, notice, authorized) : Task.FromResult(false);
+    }
+
+    async Task<bool> Request(string id, string nickname, DesktopActivityNotice personalNotice, Func<bool> authorized = null) {
       if (disposed || current != null || releasing != null || nickname == null || nickname.Length == 0 || nickname.Length > 80)
         return false;
       var backend = getPrivilegedBackend != null ? getPrivilegedBackend() : null;
-      var session = new RemoteControlDispatch(backend ?? localBackend);
+      var session = new RemoteControlDispatch(backend ?? localBackend, authorized);
       if ((!session.Privileged && !normalUser) || !lease.Request(id)) return false;
       current = session;
       var decision = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -220,7 +232,14 @@ namespace Babagan {
         if (await Task.WhenAny(ready, decision.Task) == decision.Task) return await decision.Task;
         if (session != current || !lease.IsCurrent(id)) return false;
         if (!await ready) { lease.Stop(id); return false; }
-        var name = DisplayName(nickname);
+        if (personalNotice != null) {
+          if (!personalNotice.Visible || !lease.Approve(id)) { lease.Stop(id); return false; }
+          personalActivity = personalNotice;
+          approval = null;
+          return true;
+        }
+        var name = SanitizeDisplayName(nickname);
+        if (name.Length == 0) name = "参会者";
         var detail = session.Privileged
           ? "请确认请求人身份。允许后，对方可用键盘和鼠标操作这台电脑（含管理员窗口与 UAC 弹窗），你可以随时停止控制。"
           : "请确认请求人身份。允许后，对方可用键盘和鼠标操作这台电脑，你可以随时停止控制。";
@@ -252,7 +271,8 @@ namespace Babagan {
     internal async Task<bool> Apply(string id, Dictionary<string, object> command) {
       if (!lease.AcceptsInput(id)) return false;
       var session = current;
-      var accepted = await session.Apply(command, activity != null && activity.HasStopHotkey);
+      var notice = personalActivity ?? activity;
+      var accepted = await session.Apply(command, notice != null && notice.HasStopHotkey);
       if (session != current || !lease.AcceptsInput(id)) return false;
       if (!accepted) lease.Stop(id);
       return accepted;
@@ -267,7 +287,7 @@ namespace Babagan {
       clipboardBusy = true;
       try {
         var response = await Task.Run<object>(() => {
-          if (!RemoteInput.IsOrdinaryDesktop() || session.IsRevoked) return new { ok = false };
+          if (!RemoteInput.IsOrdinaryDesktop() || !session.AuthorizedForInput) return new { ok = false };
           if (text != null) return new { ok = RemoteClipboard.Write(owner, text) };
           var received = RemoteClipboard.Read();
           return new { ok = received != null, text = received };
@@ -314,6 +334,7 @@ namespace Babagan {
       DismissConsent();
       var notice = activity;
       activity = null;
+      personalActivity = null;
       if (notice != null) notice.Dispose();
       var pending = approval;
       approval = null;
@@ -321,7 +342,7 @@ namespace Babagan {
       else stopped(id);
     }
 
-    static string DisplayName(string nickname) {
+    internal static string SanitizeDisplayName(string nickname) {
       var name = new StringBuilder(nickname.Length);
       for (var i = 0; i < nickname.Length;) {
         var length = Char.IsSurrogatePair(nickname, i) ? 2 : 1;
@@ -330,8 +351,7 @@ namespace Babagan {
             && category != UnicodeCategory.LineSeparator && category != UnicodeCategory.ParagraphSeparator) name.Append(nickname, i, length);
         i += length;
       }
-      var result = name.ToString().Trim();
-      return result.Length == 0 ? "参会者" : result;
+      return name.ToString().Trim();
     }
 
     static bool IsStandardUser() {
@@ -490,19 +510,19 @@ namespace Babagan {
 
     internal bool HasStopHotkey { get { return hotkeyWindow != IntPtr.Zero; } }
 
-    internal void Present(string nickname, Action stop) {
+    internal void Present(string nickname, Action stop, bool personalDevice = false) {
       var workArea = Screen.FromControl(meeting).WorkingArea;
       if (!IsHandleCreated) Location = workArea.Location;
       // MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_F11.
       if (!HasStopHotkey && RegisterHotKey(Handle, StopHotkeyId, 0x4003, 0x7A)) hotkeyWindow = Handle;
       this.stop = stop;
-      Text = "Babagan · 远程控制中";
+      status.Text = personalDevice ? "个人设备连接中" : "远程控制中";
+      Text = "Babagan · " + status.Text;
       AccessibleName = Text;
-      status.Text = "远程控制中";
       detail.Text = nickname;
       detail.AccessibleName = nickname;
       shortcut.Visible = HasStopHotkey;
-      stopButton.Text = "停止远程控制";
+      stopButton.Text = personalDevice ? "停止连接" : "停止远程控制";
       stopButton.AccessibleDescription = HasStopHotkey ? "快捷键 " + Shortcut : null;
       LayoutContents(workArea);
       if (!Visible) Show();

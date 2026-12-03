@@ -13,7 +13,13 @@ export const ApiErrorCodeSchema = Type.Union([
   Type.Literal('RATE_LIMITED'),
   Type.Literal('MEDIA_SERVICE_UNAVAILABLE'),
   Type.Literal('P2P_FORBIDDEN'),
-  Type.Literal('P2P_PEER_NOT_FOUND')
+  Type.Literal('P2P_PEER_NOT_FOUND'),
+  Type.Literal('ACCOUNT_AUTH_FAILED'),
+  Type.Literal('INVALID_INVITE_CODE'),
+  Type.Literal('ACCOUNT_USERNAME_TAKEN'),
+  Type.Literal('PERSONAL_DEVICE_NOT_FOUND'),
+  Type.Literal('PERSONAL_DEVICE_REVOKED'),
+  Type.Literal('PERSONAL_HOST_TICKET_INVALID')
 ]);
 
 export type ApiErrorCode = Static<typeof ApiErrorCodeSchema>;

@@ -39,7 +39,7 @@ namespace Babagan {
       } catch { MessageBox.Show("无法启动 Babagan 客户端。请重新运行安装器修复，或使用普通网页。", "Babagan", MessageBoxButtons.OK, MessageBoxIcon.Error); return 1; }
     }
   }
-  internal sealed class MeetingWindow : Form {
+  internal sealed partial class MeetingWindow : Form {
     readonly WebView2 web = new WebView2(); readonly DesktopHelper helper = new DesktopHelper(); readonly PrivilegedHost privilegedHost = new PrivilegedHost(); readonly CancellationTokenSource cancel = new CancellationTokenSource();
     readonly ClientUpdater updater; readonly RemoteControl remoteControl; readonly string health;
     readonly RemoteCaptionButtons remoteCaption = new RemoteCaptionButtons();
@@ -67,18 +67,25 @@ namespace Babagan {
       footer.BackColor = BackColor; footer.Controls.Add(status); footer.Controls.Add(serviceAction);
       Controls.Add(web); Controls.Add(footer);
       open = new EventWaitHandle(false, EventResetMode.AutoReset, Package.MutexName + ".open");
-      updater = new ClientUpdater(Package.Root, AppDomain.CurrentDomain.BaseDirectory, () => joined || helper.CaptureActive, UpdateChanged);
+      updater = new ClientUpdater(Package.Root, AppDomain.CurrentDomain.BaseDirectory,
+        () => joined || helper.CaptureActive || personalCapture != null || personalEnrollment != null || enablingService, UpdateChanged);
       var clock = Stopwatch.StartNew();
       displayPicker = new DisplayPicker(() => clock.ElapsedMilliseconds, RevokeDesktopCapture);
-      remoteControl = new RemoteControl(this, () => !closing && joined && displayPicker.Capturing && helper.CaptureActive,
-        id => { ResetRemoteCaption(); Reply(new { v = 1, @event = "remoteControl.stopped", sessionId = id }); },
+      remoteControl = new RemoteControl(this, () => MeetingSharing() || PersonalSharing(),
+        id => {
+          ResetRemoteCaption();
+          Reply(new { v = 1, @event = "remoteControl.stopped", sessionId = id });
+          if (personalCapture != null) StopPersonalCapture();
+        },
         () => privilegedHost.Connected ? (IRemoteInputBackend)privilegedHost : null);
       privilegedHost.StateChanged += () => Ui(SyncPrivilegedState);
       SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
       SystemEvents.SessionSwitch += OnSessionSwitch;
       helper.ActivityChanged += (sessionId, capturing) => {
         Ui(async () => {
-          if (displayPicker.HasCapture(sessionId)) {
+          if (personalCapture != null && personalCapture.SessionId == sessionId) {
+            if (capturing) captureStartup.Stop(); else StopPersonalCapture(sessionId);
+          } else if (displayPicker.HasCapture(sessionId)) {
             if (capturing) captureStartup.Stop(); else displayPicker.Release(sessionId);
           }
           updater.ActivityChanged();
@@ -86,14 +93,16 @@ namespace Babagan {
         });
       };
       helper.Failed += () => Ui(() => {
+        StopPersonalCapture();
         displayPicker.Release();
         status.Text = "本机采集组件已退出；重新打开客户端可恢复高质量共享。";
       });
-      captureStartup.Tick += (_, e) => displayPicker.Release();
+      captureStartup.Tick += (_, e) => { if (personalCapture != null) StopPersonalCapture(); else displayPicker.Release(); };
       poll = new System.Windows.Forms.Timer { Interval = 500 };
       var nextCheck = DateTime.UtcNow.AddMinutes(30);
       poll.Tick += async (_, e) => {
         displayPicker.Check();
+        CheckPersonalCapture();
         if (open.WaitOne(0)) { if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal; Show(); Activate(); }
         if (initialized && DateTime.UtcNow >= nextCheck) { nextCheck = DateTime.UtcNow.AddMinutes(30); await updater.Check(cancel.Token); }
       };
@@ -101,7 +110,9 @@ namespace Babagan {
       FormClosing += async (_, e) => {
         if (closeReady) return;
         if (closing) { e.Cancel = true; return; }
-        if ((joined || helper.CaptureActive) && MessageBox.Show("关闭客户端会离开会议并停止本机共享。是否继续？", "Babagan", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) { e.Cancel = true; return; }
+        var closeMessage = personalCapture != null ? "关闭客户端会停止个人设备连接。是否继续？" : "关闭客户端会离开会议并停止本机共享。是否继续？";
+        if ((joined || helper.CaptureActive || personalCapture != null) && MessageBox.Show(closeMessage, "Babagan", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) { e.Cancel = true; return; }
+        InvalidatePersonalDocument();
         displayPicker.RotateEpoch(false); remoteControl.Stop(); closing = true; cancel.Cancel(); poll.Stop();
         var release = remoteControl.PendingLocalRelease();
         if (!release.IsCompleted) {
@@ -111,7 +122,7 @@ namespace Babagan {
           if (IsDisposed) return;
         }
         // Stop capture and close the privileged connection before permitting an update.
-        helper.Dispose(); privilegedHost.Dispose(); joined = false; helper.CaptureActive = false; updater.TryActivate();
+        helper.Dispose(); privilegedHost.Dispose(); joined = false; updater.TryActivate();
         closeReady = true;
         if (e.Cancel) Close();
       };
@@ -188,6 +199,7 @@ namespace Babagan {
         web.CoreWebView2.Settings.IsPasswordAutosaveEnabled = false;
         web.CoreWebView2.Settings.IsGeneralAutofillEnabled = false;
         web.CoreWebView2.NavigationStarting += (_, e) => {
+          InvalidatePersonalDocument();
           var trusted = Package.TrustedUrl(e.Uri);
           if (trusted) {
             joined = false;
@@ -213,7 +225,9 @@ namespace Babagan {
           e.State = decision;
         };
         web.CoreWebView2.WebMessageReceived += OnMessage;
+        web.CoreWebView2.WindowCloseRequested += (_, e) => InvalidatePersonalDocument();
         web.CoreWebView2.ProcessFailed += (_, e) => {
+          InvalidatePersonalDocument();
           captureDocumentReady = false;
           RefreshPickerEpoch();
           remoteControl.Stop();
@@ -235,9 +249,15 @@ namespace Babagan {
     string DefaultStatusText() {
       return "Babagan · Windows 客户端 " + Package.Version + (privilegedHost.Connected ? " · 高权限远控已就绪" : "");
     }
+    Task<bool> privilegedConnection;
+    Task<bool> ConnectPrivilegedService(int timeout) {
+      if (closing) return Task.FromResult(false);
+      if (privilegedConnection == null || privilegedConnection.IsCompleted)
+        privilegedConnection = Task.Run(() => privilegedHost.TryConnect(timeout));
+      return privilegedConnection;
+    }
     void StartPrivilegedConnect() {
-      if (closing) return;
-      Task.Run(() => privilegedHost.TryConnect(1500)).ContinueWith(t => Ui(SyncPrivilegedState), TaskScheduler.Default);
+      ConnectPrivilegedService(1500).ContinueWith(t => Ui(SyncPrivilegedState), TaskScheduler.Default);
     }
     void SyncPrivilegedState() {
       if (closing || IsDisposed) return;
@@ -257,19 +277,19 @@ namespace Babagan {
       }
       if (captureDocumentReady && !enablingService) status.Text = DefaultStatusText();
     }
-    async Task EnablePrivilegedServiceAsync() {
-      if (closing || enablingService) return;
+    async Task EnablePrivilegedServiceAsync(PersonalEnrollment enrollment = null) {
+      if (closing || enablingService || privilegedHost.Connected) return;
       enablingService = true;
       serviceAction.Enabled = false;
       status.Text = "正在启用 UAC / 管理员远控服务（请在系统弹窗中确认）…";
       try {
-        bool installed = await Task.Run(() => PrivilegedHost.InstallOrUpgradeServiceElevated(AppDomain.CurrentDomain.BaseDirectory));
-        if (installed && !closing) {
-          await Task.Run(() => privilegedHost.TryConnect(3000));
-        }
+        if (await ConnectPrivilegedService(1000) || closing || enrollment != null && enrollment.Cancelled) return;
+        bool installed = await Task.Run(() => (enrollment == null || !enrollment.Cancelled)
+          && PrivilegedHost.InstallOrUpgradeServiceElevated(AppDomain.CurrentDomain.BaseDirectory));
+        if (installed) await ConnectPrivilegedService(3000);
       } finally {
         enablingService = false;
-        Ui(SyncPrivilegedState);
+        SyncPrivilegedState();
       }
     }
     void External(string value) {
@@ -278,6 +298,8 @@ namespace Babagan {
     }
     async void OnMessage(object sender, CoreWebView2WebMessageReceivedEventArgs e) {
       object id = null;
+      bool personal = false;
+      var documentEpoch = personalDocumentEpoch;
       try {
         if (!Package.TrustedUrl(e.Source) || !Package.TrustedUrl(web.CoreWebView2.Source)) return;
         var json = e.WebMessageAsJson;
@@ -293,16 +315,28 @@ namespace Babagan {
         id = request["id"]; if (!(id is string) || ((string)id).Length > 128) throw new InvalidDataException();
         var method = Convert.ToString(request["method"]); object result;
         if (json.Length > 8192 && method != "remoteControl.clipboardWrite") throw new InvalidDataException();
-        if (method == "client.info") result = new { protocol = 1, platform = "windows", appVersion = Package.Version, screenCapture = true, systemAudio = false, nativeDisplayPicker = displayPicker.Registered, remoteControl = true, autoUpdate = true, updateState = updater.State };
-        else if (method == "meeting.state") {
+        if (method == "client.info") {
+          var machineName = Environment.MachineName;
+          var deviceName = RemoteControl.SanitizeDisplayName(machineName.Length > 80 ? machineName.Substring(0, 80) : machineName);
+          result = new { protocol = 1, platform = "windows", appVersion = Package.Version, screenCapture = true, systemAudio = false,
+            nativeDisplayPicker = displayPicker.Registered, remoteControl = true, personalDevices = true, deviceName, autoUpdate = true, updateState = updater.State };
+        } else if (method.StartsWith("personal.", StringComparison.Ordinal)) {
+          personal = true;
+          if (closing || !String.Equals(e.Source, web.CoreWebView2.Source, StringComparison.Ordinal)) return;
+          result = await PersonalRequest(method, request.ContainsKey("params") ? request["params"] as Dictionary<string, object> : null);
+        } else if (method == "meeting.state") {
           var parameters = request.ContainsKey("params") ? request["params"] as Dictionary<string, object> : null;
           if (parameters == null || parameters.Count != 1 || !parameters.ContainsKey("joined") || !(parameters["joined"] is bool)) throw new InvalidDataException();
           var nextJoined = (bool)parameters["joined"];
           if (joined != nextJoined) {
             joined = nextJoined;
+            if (joined) {
+              CancelPersonalEnrollment();
+              StopPersonalCapture();
+            }
             RefreshPickerEpoch();
           }
-          if (!joined) remoteControl.Stop();
+          if (!joined && personalCapture == null) remoteControl.Stop();
           updater.ActivityChanged(); if (!joined && !helper.CaptureActive && updateState == "available") await updater.Check(cancel.Token); result = new { joined = joined };
         } else if (method == "update.check") { await updater.Check(cancel.Token); result = updater.State; }
         else if (method == "capture.start" || method == "capture.stop") {
@@ -320,7 +354,7 @@ namespace Babagan {
           Guid parsed;
           if (!Guid.TryParseExact(sessionId, "D", out parsed)) throw new InvalidDataException();
           if (method == "remoteControl.request" && parameters.Count == 2 && parameters.ContainsKey("nickname")) {
-            var allowed = await remoteControl.Request(sessionId, parameters["nickname"] as string);
+            var allowed = MeetingSharing() && await remoteControl.Request(sessionId, parameters["nickname"] as string);
             result = new { allowed, clipboard = allowed };
           } else if (method == "remoteControl.input" && parameters.Count == 2 && parameters.ContainsKey("event")) {
             result = new { ok = await remoteControl.Apply(sessionId, parameters["event"] as Dictionary<string, object>) };
@@ -335,9 +369,20 @@ namespace Babagan {
           } else throw new InvalidDataException();
         }
         else throw new InvalidDataException();
-        Reply(new { v = 1, id = id, ok = true, result = result });
-      } catch { if (id != null) Reply(new { v = 1, id = id, ok = false, error = new { code = "unsupported_request", message = "客户端不支持此请求。" } }); }
+        if (!personal || documentEpoch == personalDocumentEpoch) Reply(new { v = 1, id = id, ok = true, result = result });
+      } catch {
+        if (id != null && (!personal || documentEpoch == personalDocumentEpoch)) {
+          var error = personal ? new { code = "personal_unavailable", message = "此个人设备暂时无法连接。" }
+            : new { code = "unsupported_request", message = "客户端不支持此请求。" };
+          Reply(new { v = 1, id = id, ok = false, error });
+        }
+      }
     }
+
+    bool MeetingSharing() {
+      return !closing && joined && displayPicker.Capturing && helper.CaptureActive;
+    }
+
     static Screen SoleMonitor() {
       return Screen.AllScreens.Length == 1 ? Screen.PrimaryScreen : null;
     }
@@ -354,7 +399,7 @@ namespace Babagan {
     async Task<object> RequestDesktopCapture(string id) {
       var browser = new { sessionId = id, mode = "browser" };
       var monitor = pickerMonitor;
-      if (closing || !joined || !captureDocumentReady || helper.CaptureActive || !SameMonitor(monitor, SoleMonitor())) return browser;
+      if (closing || !joined || !captureDocumentReady || personalCapture != null || helper.CaptureActive || !SameMonitor(monitor, SoleMonitor())) return browser;
       var selection = displayPicker.Consume(id);
       if (selection == null) return browser;
       var ready = false;
@@ -385,8 +430,12 @@ namespace Babagan {
         if (core != null && Package.TrustedUrl(core.Source)) core.PostWebMessageAsJson(Package.Json().Serialize(value));
       } catch (InvalidOperationException) {} catch (COMException) { /* The renderer may have stopped. */ }
     }
-    void OnDisplaySettingsChanged(object sender, EventArgs e) { Ui(() => { RefreshPickerEpoch(); remoteControl.Stop(); }); }
-    void OnSessionSwitch(object sender, SessionSwitchEventArgs e) { Ui(() => { RefreshPickerEpoch(); remoteControl.Stop(); }); }
+    void OnDisplaySettingsChanged(object sender, EventArgs e) {
+      Ui(() => { StopPersonalCapture(); RefreshPickerEpoch(); remoteControl.Stop(); });
+    }
+    void OnSessionSwitch(object sender, SessionSwitchEventArgs e) {
+      Ui(() => { StopPersonalCapture(); RefreshPickerEpoch(); remoteControl.Stop(); });
+    }
     void UpdateChanged(string state, string text) {
       updateState = state; if (closing || IsDisposed) return; status.Text = text;
       var current = updater.State;
@@ -394,7 +443,14 @@ namespace Babagan {
         downloadedBytes = current.downloadedBytes, totalBytes = current.totalBytes, updateRevision = current.updateRevision });
     }
     protected override void Dispose(bool disposing) {
-      if (disposing && !resourcesDisposed) { resourcesDisposed = true; closing = true; SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged; SystemEvents.SessionSwitch -= OnSessionSwitch; displayPicker.Stop(null, false); captureStartup.Dispose(); remoteControl.Dispose(); cancel.Cancel(); helper.Dispose(); privilegedHost.Dispose(); poll.Dispose(); open.Dispose(); web.Dispose(); cancel.Dispose(); }
+      if (disposing && !resourcesDisposed) {
+        resourcesDisposed = true;
+        InvalidatePersonalDocument();
+        closing = true;
+        SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged; SystemEvents.SessionSwitch -= OnSessionSwitch;
+        displayPicker.Stop(null, false); captureStartup.Dispose(); remoteControl.Dispose(); cancel.Cancel();
+        helper.Dispose(); privilegedHost.Dispose(); poll.Dispose(); open.Dispose(); web.Dispose(); cancel.Dispose();
+      }
       base.Dispose(disposing);
     }
   }

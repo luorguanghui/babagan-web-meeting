@@ -11,6 +11,9 @@ interface NativeTestState {
   inputs: Record<string, unknown>[];
   clipboard: string;
   stops: number;
+  enrolled?: boolean;
+  privateCaptures?: number;
+  privateGrants?: number;
   decide(allow: boolean): void;
   allowCapture(): void;
   stopCapture(): void;
@@ -20,8 +23,8 @@ type HostPage = Window & { remoteControlTest: NativeTestState };
 
 // Substitute the two native boundaries. The meeting, ICE, frame pacing,
 // WebRTC data channel, and the controlling UI all run as they do in the app.
-async function installWindowsHost(context: BrowserContext) {
-  await context.addInitScript(() => {
+async function installWindowsHost(context: BrowserContext, personal = false) {
+  await context.addInitScript(enablePersonal => {
     const target = window as unknown as HostPage;
     const token = 'A'.repeat(43);
     Object.defineProperty(navigator.mediaDevices, 'getDisplayMedia', { configurable: true, value: async () => {
@@ -79,7 +82,27 @@ async function installWindowsHost(context: BrowserContext) {
     Object.defineProperty(chrome, 'webview', { value: Object.assign(channel, { postMessage: (request: NativeTestRequest) => {
       queueMicrotask(() => {
         const id = request.params?.sessionId;
-        if (request.method === 'client.info') respond(request.id, { protocol: 1, platform: 'windows', appVersion: '0.1.9', screenCapture: true, nativeDisplayPicker: true, remoteControl: true });
+        if (request.method === 'client.info') respond(request.id, { protocol: 1, platform: 'windows', appVersion: '0.1.9', screenCapture: true, nativeDisplayPicker: true, remoteControl: true,
+          ...(enablePersonal ? { personalDevices: true, deviceName: 'Office Windows' } : {}) });
+        else if (request.method === 'personal.enroll' || request.method === 'personal.status') {
+          if (request.method === 'personal.enroll') state.enrolled = true;
+          respond(request.id, { enrolled: !!state.enrolled, ready: !!state.enrolled, privileged: !!state.enrolled });
+        } else if (request.method === 'personal.capture' && enablePersonal && state.enrolled && typeof id === 'string') {
+          void fetch('/api/v1/personal/verify-host', { method: 'POST', credentials: 'omit',
+            headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(request.params) }).then(response => {
+            if (!response.ok) { respond(request.id, { sessionId: id, mode: 'cancel' }); return; }
+            captureId = id;
+            state.privateCaptures = (state.privateCaptures ?? 0) + 1;
+            respond(request.id, { sessionId: id, mode: 'native', port: 65431, token });
+          });
+        } else if (request.method === 'personal.request' && enablePersonal) {
+          const allowed = !!captureId && captureId === request.params?.personalSessionId;
+          if (allowed) { sessionId = id; state.privateGrants = (state.privateGrants ?? 0) + 1; }
+          respond(request.id, { allowed, clipboard: allowed });
+        } else if (request.method === 'personal.stop' && enablePersonal) {
+          if (captureId === id) captureId = undefined;
+          respond(request.id, { ok: true });
+        }
         else if (request.method === 'capture.start') {
           state.captureStarts++;
           if (id && id === captureId && chooserVideo?.readyState === 'live') respond(request.id, { sessionId: id, mode: 'native', port: 65431, token });
@@ -137,13 +160,13 @@ async function installWindowsHost(context: BrowserContext) {
       }, cancel() { clearInterval(timer); } });
       return new Response(source);
     };
-  });
+  }, personal);
 }
 
 type TouchPage = Window & { impairedQualitySince?: number; sentMotion?: number };
 
-async function installAndroidViewer(context: BrowserContext) {
-  await context.addInitScript(() => {
+async function installAndroidViewer(context: BrowserContext, hideSelectedPair = false) {
+  await context.addInitScript(omitIceReport => {
     const target = window as TouchPage;
     const bridge = { onmessage: undefined as ((event: { data: string }) => void) | undefined, postMessage(body: string) {
       const { id, method } = JSON.parse(body) as { id: string; method: string };
@@ -169,6 +192,10 @@ async function installAndroidViewer(context: BrowserContext) {
       }
       override async getStats(selector?: MediaStreamTrack | null) {
         const report = await super.getStats(selector);
+        if (omitIceReport) {
+          const entries = [...report].filter(([, item]) => item.type !== 'candidate-pair' && item.type !== 'transport');
+          return new Map(entries) as unknown as RTCStatsReport;
+        }
         if (target.impairedQualitySince === undefined) return report;
         const rows = new Map<string, RTCStats>();
         for (const [key, row] of report) {
@@ -179,6 +206,25 @@ async function installAndroidViewer(context: BrowserContext) {
           } else rows.set(key, row);
         }
         return rows as unknown as RTCStatsReport;
+      }
+    };
+  }, hideSelectedPair);
+}
+
+async function recordPersonalIce(context: BrowserContext) {
+  await context.addInitScript(() => {
+    const log: string[] = [];
+    Object.assign(window, { personalIceTest: log });
+    const Peer = window.RTCPeerConnection;
+    window.RTCPeerConnection = class extends Peer {
+      constructor(configuration?: RTCConfiguration) {
+        super(configuration);
+        log.push(`policy ${configuration?.iceTransportPolicy ?? 'all'}`);
+        this.addEventListener('icecandidateerror', event => {
+          log.push(`ICE error ${event.url} ${event.errorCode} ${event.errorText}`);
+        });
+        this.addEventListener('iceconnectionstatechange', () => log.push(`connection ${this.iceConnectionState}`));
+        this.addEventListener('icegatheringstatechange', () => log.push(`gathering ${this.iceGatheringState}`));
       }
     };
   });
@@ -204,6 +250,126 @@ async function sharingAction(page: Page, name: string) {
 }
 
 const readNativeInputs = (host: Page) => host.evaluate(() => (window as unknown as HostPage).remoteControlTest.inputs);
+
+test('invite-only account can control its enrolled Windows device', async ({ browser, page }) => {
+  test.skip(!localE2eMode || process.env.E2E_ACCOUNTS !== '1', 'Requires the account-enabled local API and simulated clients.');
+  test.setTimeout(85_000);
+  const forceRelay = !!process.env.E2E_TURN_URL;
+  const hideSelectedPair = process.env.E2E_HIDE_PERSONAL_PAIR === '1';
+  const desktopController = process.env.E2E_PERSONAL_PC === '1';
+  const desktopContext = await browser.newContext({ baseURL: e2eOrigin });
+  const viewerContext = await browser.newContext(desktopController ? { baseURL: e2eOrigin }
+    : { baseURL: e2eOrigin, hasTouch: true, isMobile: true, viewport: { width: 390, height: 844 } });
+  await installWindowsHost(desktopContext, true);
+  await recordPersonalIce(desktopContext);
+  await recordPersonalIce(viewerContext);
+  if (desktopController) await installWindowsHost(viewerContext);
+  else await installAndroidViewer(viewerContext, hideSelectedPair);
+  const desktop = await desktopContext.newPage();
+  const viewer = await viewerContext.newPage();
+  const diagnostic: string[] = [];
+  for (const [name, client] of [['host', desktop], ['viewer', viewer]] as const) {
+    client.on('websocket', socket => {
+      if (!socket.url().endsWith('/personal/signal')) return;
+      const observe = (direction: string) => ({ payload }: { payload: string | Buffer }) => {
+        let signal: { type?: string; candidate?: string; code?: string; iceServers?: { urls: string[] }[] };
+        try { signal = JSON.parse(payload.toString()); } catch { return; }
+        const detail = signal.type === 'ice' ? signal.candidate?.match(/\btyp (host|srflx|prflx|relay)/)?.[1] ?? 'end'
+          : signal.type === 'session' ? signal.iceServers?.flatMap(server => server.urls).join(', ') : signal.code;
+        diagnostic.push([name, direction, signal.type, detail].filter(Boolean).join(' '));
+      };
+      socket.on('framesent', observe('sent'));
+      socket.on('framereceived', observe('received'));
+    });
+  }
+  const username = `owner-${Date.now()}`;
+  const password = 'local-owner-test-password';
+  const origin = new URL(e2eOrigin).origin;
+  try {
+    await desktop.goto('/create');
+    await expect(desktop.getByText('Sign in to create a meeting.')).toBeVisible();
+    expect((await page.request.post('/api/v1/account/login', {
+      headers: { origin }, data: { username: 'yzt', password: requireE2EConfiguration() }
+    })).ok()).toBe(true);
+    await page.goto('/account');
+    await page.getByRole('button', { name: 'Generate a single-use invite' }).click();
+    const invite = await page.getByLabel('Invitation code').innerText();
+
+    await desktop.goto('/account');
+    await desktop.getByRole('button', { name: 'Register with an invite' }).click();
+    await desktop.getByLabel('Username').fill(username);
+    await desktop.getByLabel('Password', { exact: true }).fill(password);
+    await desktop.getByLabel('Invitation code').fill(invite);
+    await desktop.getByRole('form', { name: 'Register with an invite' }).getByRole('button', { name: 'Register with an invite' }).click();
+    await expect(desktop.getByRole('heading', { name: username })).toBeVisible();
+    await desktop.getByRole('link', { name: 'Create meeting', exact: true }).click();
+    await desktop.getByLabel('Meeting name').fill('Account-hosted meeting');
+    await expect(desktop.getByRole('form', { name: 'Create meeting' }).getByLabel('Admin password', { exact: true })).toHaveCount(0);
+    await desktop.getByRole('button', { name: 'Create meeting' }).click();
+    await expect(desktop.getByRole('link', { name: 'Enter as host' })).toBeVisible();
+    await desktop.getByRole('link', { name: 'My devices', exact: true }).click();
+    await expect(desktop.getByRole('article', { name: 'Office Windows' }).getByText('Online')).toBeVisible();
+    await expect(desktop.getByText('This Windows computer can receive remote control. Elevated control is ready.')).toBeVisible();
+
+    const reused = await page.request.post('/api/v1/account/register', {
+      headers: { origin }, data: { username: `${username}-other`, password, inviteCode: invite }
+    });
+    expect(reused.status()).toBe(400);
+    expect((await reused.json()).error.code).toBe('INVALID_INVITE_CODE');
+
+    await viewer.goto('/client');
+    await viewer.getByRole('link', { name: 'Sign in', exact: true }).click();
+    await viewer.getByLabel('Username').fill(username);
+    await viewer.getByLabel('Password', { exact: true }).fill(password);
+    await viewer.getByRole('button', { name: 'Sign in', exact: true }).click();
+    await expect(viewer.getByRole('heading', { name: username })).toBeVisible();
+    await viewer.getByRole('banner').getByRole('link', { name: 'My devices' }).click();
+    const hostCard = viewer.getByRole('article', { name: 'Office Windows' });
+    await expect(viewer.getByRole('article', { name: desktopController ? 'Windows' : 'Android', exact: true }).getByText('Online')).toBeVisible();
+    if (forceRelay) await viewer.getByLabel('Use TURN relay').check();
+    await hostCard.getByRole('button', { name: 'Connect' }).click();
+    const expectedPath = forceRelay ? 'Connected through TURN' : hideSelectedPair ? 'Connected' : 'Connected directly';
+    await expect(viewer.getByText(expectedPath, { exact: true })).toBeVisible({ timeout: 22_000 });
+    await expect.poll(() => desktop.evaluate(() => (window as unknown as HostPage).remoteControlTest.privateGrants)).toBe(1);
+    expect(await desktop.evaluate(() => (window as unknown as HostPage).remoteControlTest.lastRequestedAt)).toBe(0);
+    if (desktopController) await viewer.getByRole('application', { name: /Remote desktop/ }).click();
+    else await viewer.getByRole('application', { name: 'Touchpad' }).tap();
+    await expect.poll(async () => (await readNativeInputs(desktop)).length).toBeGreaterThan(0);
+
+    const status = await viewer.evaluate(async () => {
+      const response = await fetch('/api/v1/personal/devices');
+      if (!response.ok) return response.status;
+      const data = await response.json() as { devices: Array<{ id: string; label: string }> };
+      const host = data.devices.find(device => device.label === 'Office Windows');
+      if (!host) throw new Error('Missing the enrolled device');
+      return (await fetch(`/api/v1/personal/devices/${host.id}`, { method: 'DELETE' })).status;
+    });
+    expect(status).toBe(204);
+    await expect(viewer.getByRole('application', { name: /Remote desktop/ })).toHaveCount(0);
+    await expect(desktop.getByText('This device was removed from your account.')).toBeVisible();
+
+    let failSignOut = true;
+    await viewer.route('**/api/v1/account/logout', route => failSignOut ? route.abort() : route.continue());
+    await viewer.getByRole('banner').getByRole('link', { name: 'Account' }).click();
+    await viewer.getByRole('button', { name: 'Sign out' }).click();
+    await expect(viewer.getByText('Waiting for the server to complete sign-out.')).toBeVisible();
+    await viewer.reload();
+    await expect(viewer.getByText('Waiting for the server to complete sign-out.')).toBeVisible();
+    failSignOut = false;
+    await viewer.getByRole('button', { name: 'Sign out' }).click();
+    await expect(viewer.getByRole('form', { name: 'Sign in' })).toBeVisible();
+  } catch (error) {
+    for (const client of [desktop, viewer]) {
+      const events = await client.evaluate(() => (window as unknown as { personalIceTest?: string[] }).personalIceTest ?? [])
+        .catch(() => []);
+      diagnostic.push(...events);
+    }
+    await test.info().attach('personal signaling summary', { body: diagnostic.join('\n'), contentType: 'text/plain' });
+    throw error;
+  } finally {
+    await Promise.all([desktopContext.close(), viewerContext.close()]);
+  }
+});
 
 async function emulateLegacyViewer(context: BrowserContext) {
   await context.addInitScript(() => {

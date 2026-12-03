@@ -10,6 +10,7 @@ export interface AppConfig {
   livekitApiKey: string;
   livekitApiSecret: string;
   adminPasswordHash: string;
+  accountAdminPasswordHash?: string;
   cookieSecret: string;
   databasePath: string;
   p2pStunUrls: string[];
@@ -145,6 +146,10 @@ export function loadConfig(env: Environment): AppConfig {
     throw new Error('P2P_TURN_SECRET must be at least 32 bytes');
   }
 
+  const accountAdminPasswordHash = env.ACCOUNT_ADMIN_PASSWORD_HASH?.trim() || undefined;
+  if (accountAdminPasswordHash && !accountAdminPasswordHash.startsWith('$argon2id$')) {
+    throw new Error('ACCOUNT_ADMIN_PASSWORD_HASH must be an Argon2id hash');
+  }
   const p2pTurnProvider = parseTurnProvider(env);
   const cloudflareMoqAccountId = env.CLOUDFLARE_MOQ_ACCOUNT_ID?.trim() || undefined;
   const cloudflareMoqApiToken = env.CLOUDFLARE_MOQ_API_TOKEN?.trim() || undefined;
@@ -165,6 +170,7 @@ export function loadConfig(env: Environment): AppConfig {
     livekitApiKey: requireValue(env, 'LIVEKIT_API_KEY'),
     livekitApiSecret: requireValue(env, 'LIVEKIT_API_SECRET'),
     adminPasswordHash: requireValue(env, 'ADMIN_PASSWORD_HASH'),
+    accountAdminPasswordHash,
     cookieSecret,
     databasePath: requireValue(env, 'DATABASE_PATH'),
     p2pStunUrls: parseStunUrls(env),

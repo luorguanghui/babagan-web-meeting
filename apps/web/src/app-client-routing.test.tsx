@@ -19,11 +19,13 @@ function open(path: string) { return render(<MemoryRouter initialEntries={[path]
 beforeEach(() => {
   bridge.platform = undefined;
   localStorage.setItem('babagan.locale', 'en');
-  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ schema: 1, releases: {} })));
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => String(input) === '/api/v1/account/session'
+    ? Response.json({ account: null })
+    : Response.json({ schema: 1, releases: {} })));
 });
 afterEach(() => { cleanup(); localStorage.clear(); vi.unstubAllGlobals(); });
 
-it.each(['windows', 'android'] as const)('starts the %s app in its workspace before host info arrives', platform => {
+it.each(['windows', 'android'] as const)('starts the %s app in its workspace before host info arrives', async platform => {
   bridge.platform = platform;
   open('/');
   expect(screen.getByRole('heading', { name: 'Meeting workspace' })).toBeVisible();
@@ -31,7 +33,8 @@ it.each(['windows', 'android'] as const)('starts the %s app in its workspace bef
   expect(screen.queryByRole('link', { name: 'Downloads' })).not.toBeInTheDocument();
   expect(screen.queryByRole('link', { name: 'Windows sharing' })).not.toBeInTheDocument();
   expect(screen.getByRole('link', { name: 'Babagan Workspace' })).toHaveAttribute('href', '/client');
-  expect(fetch).not.toHaveBeenCalled();
+  expect(await screen.findByRole('link', { name: 'Sign in' })).toBeVisible();
+  expect(fetch).toHaveBeenCalledExactlyOnceWith('/api/v1/account/session', expect.objectContaining({ cache: 'no-store' }));
 });
 
 it('keeps the public homepage and downloads available to browser visitors', async () => {

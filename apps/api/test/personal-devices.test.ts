@@ -1,0 +1,434 @@
+import { randomBytes, randomUUID } from 'node:crypto';
+import type { AddressInfo } from 'node:net';
+
+import type { PersonalAccount, PersonalDevice, PersonalServerMessage } from '@meeting/contracts';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { WebSocket } from 'ws';
+
+import { buildApp } from '../src/app.js';
+import { loadConfig } from '../src/config.js';
+import { createDatabase } from '../src/db/database.js';
+import { migrate } from '../src/db/migrate.js';
+import { SqliteAccountRepository } from '../src/repositories/sqlite-account-repository.js';
+import { SqliteMeetingRepository } from '../src/repositories/sqlite-meeting-repository.js';
+import type { PasswordHasher } from '../src/security/password-hasher.js';
+import { legacyMeetingMediaBridge } from '../src/server.js';
+import { AccountService } from '../src/services/account-service.js';
+import { HostApplicationService } from '../src/services/host-application-service.js';
+import { KeyedMutex } from '../src/services/keyed-mutex.js';
+import { MeetingService } from '../src/services/meeting-service.js';
+import { ParticipantApplicationService } from '../src/services/participant-application-service.js';
+import { FakeClock } from './fakes/fake-clock.js';
+import { FakeMediaService } from './fakes/fake-media-service.js';
+
+const origin = 'https://meet.example.test';
+const adminId = '00000000-0000-4000-8000-000000000001';
+const config = loadConfig({
+  NODE_ENV: 'test', PUBLIC_BASE_URL: origin, LIVEKIT_URL: 'wss://rtc.example.test',
+  LIVEKIT_INTERNAL_URL: 'ws://livekit:7880', LIVEKIT_API_KEY: 'test-key', LIVEKIT_API_SECRET: 'test-secret',
+  ADMIN_PASSWORD_HASH: 'hash:legacy-test-password', COOKIE_SECRET: 'c'.repeat(32), DATABASE_PATH: ':memory:',
+  P2P_STUN_URLS: 'stun:example.test:3478', P2P_TURN_URLS: 'turn:example.test:3478?transport=udp',
+  P2P_TURN_SECRET: 't'.repeat(32), P2P_TURN_TTL_SECONDS: '600'
+});
+const adminCredentials = { username: 'yzt', password: 'fixture-admin-password' };
+const memberPassword = 'fixture-member-password';
+const devicePath = '/api/v1/personal/devices';
+const verifyPath = '/api/v1/personal/verify-host';
+const renewPath = '/api/v1/personal/renew-host';
+const initialTime = Date.parse('2026-06-01T12:00:00Z');
+const day = 86_400_000;
+
+describe('account HTTP API', () => {
+  it('allows a registered member to create a meeting and a guest to join it', async () => {
+    expect((await fixture.request('GET', '/api/v1/account/session')).json()).toEqual({ account: null });
+    const anonymous = await fixture.request('POST', '/api/v1/meetings', {
+      name: 'Guest meeting', adminPassword: 'legacy-test-password'
+    });
+    expect(anonymous.statusCode).toBe(401);
+
+    const admin = await fixture.login();
+    expect(admin.account).toEqual({ id: adminId, username: 'yzt', role: 'admin' });
+    const member = await fixture.register(admin, 'member-one');
+    expect(member.account).toMatchObject({ username: 'member-one', role: 'member' });
+    const session = await fixture.request('GET', '/api/v1/account/session', undefined, member.cookie);
+    expect(session.json()).toEqual({ account: member.account });
+    expect(session.headers['cache-control']).toBe('no-store');
+    expect((await fixture.request('POST', '/api/v1/account/invitations', undefined, member.cookie)).statusCode).toBe(403);
+
+    const meeting = await fixture.request('POST', '/api/v1/meetings', { name: 'Guest meeting' }, member.cookie);
+    expect(meeting.statusCode, meeting.body).toBe(201);
+    expect(cookiePair(meeting.headers['set-cookie'])).toMatch(/^__Host-wm_host_/);
+    const guest = await fixture.request('POST', '/api/v1/meetings/' + meeting.json().slug + '/join', { nickname: 'Guest' });
+    expect(guest.statusCode, guest.body).toBe(200);
+  });
+
+  it('consumes a code only once across concurrent registrations', async () => {
+    const admin = await fixture.login();
+    const inviteCode = (await fixture.invite(admin)).code;
+    const candidates = ['race-first', 'race-second'];
+    const attempts = await Promise.all(candidates.map(username => fixture.request('POST', '/api/v1/account/register', {
+      username, password: memberPassword, inviteCode
+    })));
+    expect(attempts.map(result => result.statusCode).sort()).toEqual([200, 400]);
+    const rejected = attempts.findIndex(result => result.statusCode === 400);
+    expect(attempts[rejected].json().error.code).toBe('INVALID_INVITE_CODE');
+    expect((await fixture.request('POST', '/api/v1/account/login', {
+      username: candidates[rejected], password: memberPassword
+    })).statusCode).toBe(401);
+  });
+
+  it('preserves a valid invitation after a case-insensitive username conflict and rejects expired invitations', async () => {
+    const admin = await fixture.login();
+    await fixture.register(admin, 'member-one');
+    const firstInvite = await fixture.invite(admin);
+    const nameConflict = await fixture.request('POST', '/api/v1/account/register', {
+      username: 'MEMBER-ONE', password: memberPassword, inviteCode: firstInvite.code
+    });
+    expect(nameConflict.statusCode).toBe(409);
+    expect(nameConflict.json().error.code).toBe('ACCOUNT_USERNAME_TAKEN');
+    const retry = await fixture.request('POST', '/api/v1/account/register', {
+      username: 'member-two', password: memberPassword, inviteCode: firstInvite.code
+    });
+    expect(retry.statusCode, retry.body).toBe(200);
+
+    const secondInvite = await fixture.invite(admin);
+    fixture.clock.set(secondInvite.expiresAt);
+    expect((await fixture.request('POST', '/api/v1/account/register', {
+      username: 'member-three', password: memberPassword, inviteCode: secondInvite.code
+    })).statusCode).toBe(400);
+  });
+
+  it('sets a signed, expiring host-only session cookie and invalidates it on logout', async () => {
+    const login = await fixture.request('POST', '/api/v1/account/login', adminCredentials);
+    expect(login.statusCode, login.body).toBe(200);
+    const setCookie = login.headers['set-cookie'];
+    expect(setCookie).toEqual(expect.stringMatching(/^__Host-wm_account=/));
+    for (const attribute of ['Path=/', 'HttpOnly', 'Secure', 'SameSite=Strict', 'Expires=']) {
+      expect(setCookie).toContain(attribute);
+    }
+    expect(login.body).not.toContain(adminCredentials.password);
+
+    const cookie = cookiePair(setCookie);
+    const logout = await fixture.request('POST', '/api/v1/account/logout', undefined, cookie);
+    expect(logout.statusCode).toBe(204);
+    expect((await fixture.request('GET', '/api/v1/account/session', undefined, cookie)).json()).toEqual({ account: null });
+
+    const signedIn = await fixture.login();
+    fixture.clock.set(initialTime + 15 * day);
+    expect((await fixture.request('GET', '/api/v1/account/session', undefined, signedIn.cookie)).json()).toEqual({ account: null });
+  });
+
+  it('enforces the Origin and shares a per-IP limit across both authentication routes', async () => {
+    const crossSite = await fixture.app.inject({
+      method: 'POST', url: '/api/v1/account/login', headers: { origin: 'https://other.example.test' },
+      payload: adminCredentials
+    });
+    expect(crossSite.statusCode).toBe(403);
+    for (let attempt = 0; attempt < 10; attempt++) {
+      const failure = await fixture.request('POST', '/api/v1/account/login', { username: 'wrong-user', password: 'bad' });
+      expect(failure.statusCode).toBe(401);
+    }
+    expect((await fixture.request('POST', '/api/v1/account/register', {
+      username: 'new-user', password: memberPassword, inviteCode: deviceKey()
+    })).statusCode).toBe(429);
+    expect((await fixture.app.inject({
+      method: 'POST', url: '/api/v1/account/login', headers: { origin },
+      payload: adminCredentials, remoteAddress: '192.0.2.10'
+    })).statusCode).toBe(200);
+  });
+});
+
+describe('personal device API and signaling', () => {
+  it('scopes device keys and records to the owner and retains revoked keys', async () => {
+    const admin = await fixture.login();
+    const member = await fixture.register(admin, 'member-one');
+    const key = deviceKey();
+    const own = await fixture.device(admin, 'windows', key);
+    const foreign = await fixture.device(member, 'windows', key);
+    expect(own.id).not.toBe(foreign.id);
+    expect((await fixture.device(admin, 'windows', key)).id).toBe(own.id);
+    const devices = await fixture.request('GET', devicePath, undefined, admin.cookie);
+    expect(devices.json().devices).toEqual([own]);
+    expect(devices.body).not.toContain(key);
+    const staleTab = { 'x-babagan-account': member.account.id };
+    expect((await fixture.request('GET', devicePath, undefined, admin.cookie, staleTab)).statusCode).toBe(401);
+    expect((await fixture.request('DELETE', devicePath + '/' + own.id, undefined, admin.cookie, staleTab)).statusCode).toBe(401);
+    expect((await fixture.request('DELETE', devicePath + '/' + foreign.id, undefined, admin.cookie)).statusCode).toBe(404);
+    expect((await fixture.request('DELETE', devicePath + '/' + own.id, undefined, admin.cookie)).statusCode).toBe(204);
+    const retry = await fixture.request('PUT', devicePath + '/current', {
+      key, platform: 'windows', label: 'Retried device'
+    }, admin.cookie);
+    expect(retry.statusCode).toBe(410);
+    expect((await fixture.request('GET', devicePath, undefined, admin.cookie)).json()).toEqual({ devices: [] });
+    expect((await fixture.request('GET', devicePath, undefined, member.cookie)).json()).toEqual({ devices: [foreign] });
+  });
+
+  it('requires a signed-in, same-origin socket and denies a cross-account device connection', async () => {
+    const admin = await fixture.login();
+    const member = await fixture.register(admin, 'member-one');
+    const viewer = await fixture.connect(admin, 'browser');
+    const host = await fixture.connect(member, 'windows');
+    await expect(fixture.open()).rejects.toThrow('Unexpected server response: 401');
+    await expect(fixture.open(admin.cookie, null)).rejects.toThrow('Unexpected server response: 403');
+
+    viewer.send({ type: 'connect', targetId: host.device.id, relayOnly: false });
+    expect(await viewer.next('error')).toEqual({ type: 'error', code: 'forbidden' });
+    expect(host.messages.some(message => message.type === 'session')).toBe(false);
+    const wrongOwner = await fixture.open(admin.cookie);
+    wrongOwner.send({ type: 'hello', deviceId: host.device.id, key: host.key, acceptsControl: true });
+    expect(await wrongOwner.next('error')).toEqual({ type: 'error', code: 'forbidden' });
+    expect(await wrongOwner.closed).toBe(4003);
+  });
+
+  it('pairs only with ready Windows devices and relays only authorized messages to the peer', async () => {
+    const admin = await fixture.login();
+    const host = await fixture.connect(admin, 'windows', false);
+    const viewer = await fixture.connect(admin, 'android');
+    viewer.send({ type: 'connect', targetId: host.device.id, relayOnly: true });
+    expect(await viewer.next('error')).toEqual({ type: 'error', code: 'unavailable' });
+
+    const third = await fixture.connect(admin, 'browser');
+    host.messages.length = 0;
+    viewer.messages.length = 0;
+    host.send({ type: 'availability', acceptsControl: true });
+    await vi.waitFor(async () => {
+      const response = await fixture.request('GET', devicePath, undefined, admin.cookie);
+      const target = (response.json().devices as PersonalDevice[]).find(device => device.id === host.device.id);
+      expect(target?.acceptsControl).toBe(true);
+    });
+    const session = await startPersonalSession(host, viewer);
+    expect(session.host.peer).toMatchObject({ id: viewer.device.id, platform: 'android', online: true });
+    expect(session.viewer.peer).toMatchObject({ id: host.device.id, platform: 'windows', online: true, acceptsControl: true });
+    expect(session.viewer).not.toHaveProperty('ticket');
+    expect(session.host.relayOnly).toBe(true);
+    expect(session.host.iceServers[1].username).not.toBe(session.viewer.iceServers[1].username);
+
+    third.send({ type: 'connect', targetId: host.device.id, relayOnly: false });
+    expect(await third.next('error')).toEqual({ type: 'error', code: 'busy' });
+    expect(third.messages.some(message => message.type === 'session')).toBe(false);
+    third.send({ type: 'retry', sessionId: session.host.sessionId });
+    expect(await third.next('error')).toEqual({ type: 'error', code: 'forbidden' });
+
+    const offer = { type: 'offer', sessionId: session.host.sessionId, sdp: 'offer-sdp', generation: 'test-1' };
+    viewer.send(offer);
+    expect(await viewer.next('error')).toEqual({ type: 'error', code: 'forbidden' });
+    host.send(offer);
+    expect(await viewer.next('offer')).toEqual(offer);
+    const answer = { type: 'answer', sessionId: session.host.sessionId, sdp: 'answer-sdp', generation: 'test-1' };
+    viewer.send(answer);
+    expect(await host.next('answer')).toEqual(answer);
+
+    viewer.send({ type: 'end', sessionId: session.host.sessionId, reason: 'stopped' });
+    expect(await host.next('ended')).toEqual({ type: 'ended', sessionId: session.host.sessionId, reason: 'stopped' });
+  });
+
+  it('consumes a host ticket once for the active host and controller session', async () => {
+    const admin = await fixture.login();
+    const member = await fixture.register(admin, 'member-one');
+    const host = await fixture.connect(admin, 'windows');
+    const viewer = await fixture.connect(admin, 'browser');
+    const session = await startPersonalSession(host, viewer);
+    const payload = {
+      accountId: admin.account.id, deviceId: host.device.id,
+      sessionId: session.host.sessionId, ticket: session.host.ticket
+    };
+    expect((await fixture.request('POST', verifyPath, { ...payload, accountId: member.account.id })).statusCode).toBe(403);
+    expect((await fixture.request('POST', verifyPath, { ...payload, deviceId: viewer.device.id })).statusCode).toBe(403);
+    const crossSite = await fixture.app.inject({
+      method: 'POST', url: verifyPath, headers: { origin: 'https://other.example.test' }, payload
+    });
+    expect(crossSite.statusCode).toBe(403);
+    const attempts = await Promise.all([fixture.request('POST', verifyPath, payload), fixture.request('POST', verifyPath, payload)]);
+    expect(attempts.map(result => result.statusCode).sort()).toEqual([204, 403]);
+    expect(attempts.every(result => result.headers['cache-control'] === 'no-store')).toBe(true);
+  });
+
+  it('renews only a verified live host lease and denies renewal after revocation', async () => {
+    const admin = await fixture.login();
+    const host = await fixture.connect(admin, 'windows');
+    const viewer = await fixture.connect(admin, 'browser');
+    const session = await startPersonalSession(host, viewer);
+    const proof = {
+      accountId: admin.account.id, deviceId: host.device.id,
+      sessionId: session.host.sessionId, ticket: session.host.ticket
+    };
+
+    expect((await fixture.request('POST', renewPath, proof)).statusCode).toBe(403);
+    expect((await fixture.request('POST', verifyPath, proof)).statusCode).toBe(204);
+    expect((await fixture.request('POST', verifyPath, proof)).statusCode).toBe(403);
+    const renewed = await fixture.request('POST', renewPath, proof);
+    expect(renewed.statusCode, renewed.body).toBe(204);
+    expect(renewed.headers['cache-control']).toBe('no-store');
+
+    const crossSite = await fixture.app.inject({
+      method: 'POST', url: renewPath, headers: { origin: 'https://other.example.test' }, payload: proof
+    });
+    expect(crossSite.statusCode).toBe(403);
+    expect((await fixture.request('POST', renewPath, { ...proof, deviceId: viewer.device.id })).statusCode).toBe(403);
+    fixture.clock.set(initialTime + 60_001);
+    expect((await fixture.request('POST', renewPath, proof)).statusCode).toBe(204);
+
+    expect((await fixture.request('DELETE', devicePath + '/' + viewer.device.id, undefined, admin.cookie)).statusCode).toBe(204);
+    const denied = await fixture.request('POST', renewPath, proof);
+    expect(denied.statusCode).toBe(403);
+    expect(denied.json().error.code).toBe('PERSONAL_HOST_TICKET_INVALID');
+    const devices = await fixture.request('GET', devicePath, undefined, admin.cookie);
+    expect(devices.json().devices).toMatchObject([{ id: host.device.id, online: true }]);
+  });
+
+  it.each(['logout', 'revocation', 'replacement', 'expiry'] as const)(
+    'ends a paired session on %s and rejects its unused host ticket', async (action) => {
+      const admin = await fixture.login();
+      const host = await fixture.connect(admin, 'windows');
+      fixture.clock.set(initialTime + day);
+      const secondLogin = await fixture.login();
+      const viewer = await fixture.connect(secondLogin, 'browser');
+      const session = await startPersonalSession(host, viewer);
+      if (action === 'logout') {
+        expect((await fixture.request('POST', '/api/v1/account/logout', undefined, secondLogin.cookie)).statusCode).toBe(204);
+      } else if (action === 'revocation') {
+        expect((await fixture.request('DELETE', devicePath + '/' + viewer.device.id, undefined, admin.cookie)).statusCode).toBe(204);
+      } else if (action === 'replacement') {
+        await fixture.connect(secondLogin, 'browser', false, viewer.key);
+      } else {
+        // The earlier sign-in (host) expires first and its live session closes.
+        fixture.clock.set(initialTime + 14 * day);
+        await fixture.request('GET', devicePath, undefined, secondLogin.cookie);
+      }
+      const expired = action === 'expiry';
+      const peer = expired ? viewer : host;
+      const disconnected = expired ? host : viewer;
+      const code = { logout: 4003, revocation: 4004, replacement: 4009, expiry: 4003 }[action];
+      expect(await peer.next('ended')).toEqual({ type: 'ended', sessionId: session.host.sessionId, reason: 'offline' });
+      expect(await disconnected.closed).toBe(code);
+      expect((await fixture.request('POST', verifyPath, {
+        accountId: admin.account.id, deviceId: host.device.id, sessionId: session.host.sessionId, ticket: session.host.ticket
+      })).statusCode).toBe(403);
+    }
+  );
+
+  it('expires an unused ticket while both account sockets remain connected', async () => {
+    const admin = await fixture.login();
+    const host = await fixture.connect(admin, 'windows');
+    const viewer = await fixture.connect(admin, 'browser');
+    const session = await startPersonalSession(host, viewer);
+    fixture.clock.set(initialTime + 60_001);
+    expect((await fixture.request('POST', verifyPath, {
+      accountId: admin.account.id, deviceId: host.device.id, sessionId: session.host.sessionId, ticket: session.host.ticket
+    })).statusCode).toBe(403);
+    expect(host.messages.some(message => message.type === 'ended')).toBe(false);
+  });
+});
+
+let fixture: Awaited<ReturnType<typeof createFixture>>;
+beforeEach(async () => { fixture = await createFixture(); });
+afterEach(async () => { await fixture.close(); });
+
+async function createFixture() {
+  const db = createDatabase(':memory:');
+  migrate(db);
+  const repository = new SqliteMeetingRepository(db);
+  const clock = new FakeClock(initialTime);
+  const ids = { uuid: randomUUID, slug: deviceKey, token: deviceKey, participantIdentity: randomUUID };
+  const media = new FakeMediaService();
+  const passwords: PasswordHasher = {
+    async hash(password) { return 'hash:' + password; },
+    async verify(hash, password) { return hash === 'hash:' + password; }
+  };
+  const mutex = new KeyedMutex();
+  const meetings = new MeetingService({ repository, media: legacyMeetingMediaBridge(media), passwords, clock, ids, config, mutex });
+  const hosts = new HostApplicationService({ repository, meetings, media, passwords, clock, ids, config, mutex });
+  const participants = new ParticipantApplicationService({ repository, media, clock, ids, config });
+  const accounts = new AccountService(new SqliteAccountRepository(db), passwords, clock);
+  accounts.bootstrapAdmin('hash:' + adminCredentials.password);
+  const app = await buildApp({ config, meetings, hosts, accounts, participants, media, webhooks: { async handle() {} } });
+  await app.listen({ host: '127.0.0.1', port: 0 });
+  const port = (app.server.address() as AddressInfo).port;
+  const sockets: WebSocket[] = [];
+
+  function request(method: 'GET' | 'POST' | 'PUT' | 'DELETE', url: string, payload?: object, cookie?: string, headers?: Record<string, string>) {
+    return app.inject({ method, url, payload, headers: { origin, ...(cookie && { cookie }), ...headers } });
+  }
+
+  async function invite(admin: SignedIn): Promise<{ code: string; expiresAt: number }> {
+    const response = await request('POST', '/api/v1/account/invitations', undefined, admin.cookie);
+    expect(response.statusCode, response.body).toBe(200);
+    return response.json();
+  }
+
+  async function device(owner: SignedIn, platform: PersonalDevice['platform'], key: string): Promise<PersonalDevice> {
+    const response = await request('PUT', devicePath + '/current', { key, platform, label: platform + ' device' }, owner.cookie);
+    expect(response.statusCode, response.body).toBe(200);
+    return response.json().device;
+  }
+
+  async function open(cookie?: string, requestOrigin: string | null = origin) {
+    const messages: PersonalServerMessage[] = [];
+    const socket = new WebSocket('ws://127.0.0.1:' + port + '/api/v1/personal/signal', {
+      headers: { ...(requestOrigin && { origin: requestOrigin }), ...(cookie && { cookie }) }
+    });
+    sockets.push(socket);
+    socket.on('message', raw => messages.push(JSON.parse(String(raw))));
+    const closed = new Promise<number>(resolve => socket.once('close', resolve));
+    await new Promise<void>((resolve, reject) => {
+      socket.once('open', resolve);
+      socket.once('error', reject);
+    });
+    return {
+      closed,
+      messages,
+      send(message: object) { socket.send(JSON.stringify(message)); },
+      next: <T extends PersonalServerMessage['type']>(type: T) => vi.waitFor(() => {
+        const index = messages.findIndex(message => message.type === type);
+        expect(index, 'websocket frame ' + type).toBeGreaterThanOrEqual(0);
+        return messages.splice(index, 1)[0] as Extract<PersonalServerMessage, { type: T }>;
+      })
+    };
+  }
+
+  return {
+    app, clock, request, invite, device, open,
+    async login(): Promise<SignedIn> {
+      const response = await request('POST', '/api/v1/account/login', adminCredentials);
+      expect(response.statusCode, response.body).toBe(200);
+      return { account: response.json().account, cookie: cookiePair(response.headers['set-cookie']) };
+    },
+    async register(admin: SignedIn, username: string): Promise<SignedIn> {
+      const inviteCode = (await invite(admin)).code;
+      const response = await request('POST', '/api/v1/account/register', { inviteCode, username, password: memberPassword });
+      expect(response.statusCode, response.body).toBe(200);
+      return { account: response.json().account, cookie: cookiePair(response.headers['set-cookie']) };
+    },
+    async connect(owner: SignedIn, platform: PersonalDevice['platform'], acceptsControl = platform === 'windows', key = deviceKey()) {
+      const enrolled = await device(owner, platform, key);
+      const connection = await open(owner.cookie);
+      connection.send({ type: 'hello', deviceId: enrolled.id, key, acceptsControl });
+      await connection.next('ready');
+      return { ...connection, device: enrolled, key };
+    },
+    async close() {
+      for (const socket of sockets) socket.terminate();
+      await app.close();
+      db.close();
+    }
+  };
+}
+
+interface SignedIn { account: PersonalAccount; cookie: string }
+type TestDevice = Awaited<ReturnType<Awaited<ReturnType<typeof createFixture>>['connect']>>;
+
+function deviceKey(): string { return randomBytes(32).toString('base64url'); }
+
+function cookiePair(setCookie: string | string[] | undefined): string {
+  const header = Array.isArray(setCookie) ? setCookie[0] : setCookie;
+  if (!header) throw new Error('Expected Set-Cookie header');
+  return header.split(';', 1)[0];
+}
+
+async function startPersonalSession(host: TestDevice, viewer: TestDevice) {
+  viewer.send({ type: 'connect', targetId: host.device.id, relayOnly: true });
+  const [hostMessage, viewerMessage] = await Promise.all([host.next('session'), viewer.next('session')]);
+  if (hostMessage.role !== 'host' || viewerMessage.role !== 'viewer') throw new Error('Wrong signaling roles');
+  expect(hostMessage.sessionId).toBe(viewerMessage.sessionId);
+  return { host: hostMessage, viewer: viewerMessage };
+}

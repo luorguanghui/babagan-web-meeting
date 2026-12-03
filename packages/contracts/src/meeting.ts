@@ -4,7 +4,7 @@ import { ApiErrorCodeSchema } from './errors.js';
 
 export const CreateMeetingRequestSchema = Type.Object({
   name: Type.String({ minLength: 1, maxLength: 80 }),
-  adminPassword: Type.String({ minLength: 1, maxLength: 256 }),
+  adminPassword: Type.Optional(Type.String({ minLength: 1, maxLength: 256 })),
   meetingPassword: Type.Optional(Type.String({ minLength: 6, maxLength: 128 }))
 }, { additionalProperties: false });
 
