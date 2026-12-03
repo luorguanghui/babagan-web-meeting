@@ -40,14 +40,17 @@ namespace Babagan {
   }
   internal sealed class InstalledVersion { public string current; public string previous; public string version; public long sequence; public bool pendingHealth; }
   internal static class VersionStore {
+    internal static bool IsVersionDirectory(string relative) {
+      return relative != null && Regex.IsMatch(relative, @"\Aversions/[0-9]+\.[0-9]+\.[0-9]+-[a-f0-9]{8}\z");
+    }
     internal static InstalledVersion Read(string root) {
       var path = Package.Child(root, "current.json"); if (!File.Exists(path)) return null;
       var value = Package.Json().Deserialize<InstalledVersion>(File.ReadAllText(path));
       Validate(root, value); return value;
     }
     internal static void Validate(string root, InstalledVersion value) {
-      if (value == null || value.current == null || !Regex.IsMatch(value.current, @"^versions/[0-9]+\.[0-9]+\.[0-9]+-[a-f0-9]{8}$") || !File.Exists(Package.Child(root, value.current + "/Babagan.Client.exe"))) throw new InvalidDataException("客户端版本指针无效。");
-      if (value.previous != null && (!Regex.IsMatch(value.previous, @"^versions/[0-9]+\.[0-9]+\.[0-9]+-[a-f0-9]{8}$") || value.previous == value.current)) throw new InvalidDataException("客户端恢复指针无效。");
+      if (value == null || !IsVersionDirectory(value.current) || !File.Exists(Package.Child(root, value.current + "/Babagan.Client.exe"))) throw new InvalidDataException("客户端版本指针无效。");
+      if (value.previous != null && (!IsVersionDirectory(value.previous) || value.previous == value.current)) throw new InvalidDataException("客户端恢复指针无效。");
     }
     internal static bool CanActivate(bool joined, bool capturing) { return !joined && !capturing; }
     internal static void Activate(string root, string relative, string version, long sequence, bool joined, bool capturing) {

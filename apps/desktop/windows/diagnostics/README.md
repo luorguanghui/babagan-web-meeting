@@ -1,6 +1,6 @@
 # Real Windows update acceptance
 
-This separate diagnostic compiles the production `ClientUpdater`, `ReleaseVerifier`, download code and version store, with only a copied `Package.Version` fixed to the baseline version. Production source is not modified. It uses the real pinned `https://meet.babagan.cloud/downloads/clients/windows/stable.json` feed and unchanged artifact allowlist. No local feed override or diagnostic API is added to the application.
+This separate diagnostic compiles the production `ClientUpdater`, `ReleaseVerifier`, download code and version store, with only a copied `Package.Version` fixed to the baseline version. It uses the pinned `https://meet.babagan.cloud/downloads/clients/windows-current/stable.json` feed and the production artifact allowlist.
 
 Prepare the diagnostic without making network requests or installing anything:
 
@@ -27,7 +27,7 @@ Assertions use the actual production updater:
 1. Fetch and verify the public RSA-signed feed; require the exact expected newer release.
 2. With host activity busy, `Check` returns `available`, never enters `downloading`, creates no artifact/stage, and leaves the baseline pointer unchanged.
 3. With activity idle, `Check` downloads the real server artifact, verifies SHA-256/size, checks its embedded version and sequence, runs the real candidate helper smoke test, verifies its reported executable version, and activates the new current pointer while retaining the preceding directory.
-4. Record the downloaded artifact hash and both phases in `<test-root>/result.json`.
+4. Verify that staging consumed the downloaded archive and record its signed hash and both phases in `<test-root>/result.json`.
 
 The candidate smoke starts and stops only the native helper; it does not request any screen frames or open the meeting window. Full GUI startup health remains explicitly pending for the normal bootstrap on its next launch. This test proves automatic download and version activation, not an uninterrupted running-process hot swap.
 

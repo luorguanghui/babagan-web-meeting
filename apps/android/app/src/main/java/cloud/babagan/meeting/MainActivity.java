@@ -49,7 +49,13 @@ public final class MainActivity extends Activity implements ScreenCaptureService
     private android.window.OnBackInvokedCallback backCallback;
     private static java.lang.ref.WeakReference<MainActivity> active=new java.lang.ref.WeakReference<>(null);
     static void servicesChanged(){MainActivity activity=active.get();if(activity!=null)activity.runOnUiThread(activity::updateBusyState);}
-    static boolean receiveInstallResult(Intent confirmation){MainActivity activity=active.get();if(activity==null||activity.updater==null)return false;if(confirmation!=null)activity.updater.confirmation(confirmation);else activity.updater.installFinished();return true;}
+    static boolean receiveInstallResult(Intent confirmation, boolean installed) {
+        MainActivity activity = active.get();
+        if (activity == null || activity.updater == null) return false;
+        if (confirmation != null) activity.updater.confirmation(confirmation);
+        else activity.updater.installFinished(installed);
+        return true;
+    }
     private final ServiceConnection connection=new ServiceConnection(){
         public void onServiceConnected(ComponentName name,IBinder binder){
             ScreenCaptureService service=((ScreenCaptureService.LocalBinder)binder).service();

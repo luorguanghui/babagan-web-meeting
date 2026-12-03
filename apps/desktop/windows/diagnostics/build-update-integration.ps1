@@ -17,7 +17,7 @@ if (-not $destinationRoot.StartsWith($output + [IO.Path]::DirectorySeparatorChar
 New-Item -ItemType Directory -Path $destinationRoot -Force | Out-Null
 $source = Join-Path $repo 'apps/desktop/windows'
 $native = Join-Path $repo 'apps/native-capture/windows'
-$key = Join-Path $repo 'scripts/client-update-public-key.json'
+$key = Join-Path $repo 'scripts/windows-update-public-key.json'
 if (-not (Test-Path -LiteralPath $key)) { throw 'Pinned public update key is required.' }
 $package = Get-Content -LiteralPath (Join-Path $source 'Package.cs') -Raw
 $pattern = 'internal const string Version = "[0-9.]+";'

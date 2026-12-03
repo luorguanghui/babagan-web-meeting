@@ -127,7 +127,63 @@ namespace Babagan {
       Check(VersionStore.Read(root).current == first && VersionStore.Read(root).sequence == 2, "Rollback lost monotonic sequence");
       Reject(() => VersionStore.Activate(root, second, "0.2.0", 2, false, false), "Failed release retried");
       Reject(() => VersionStore.Validate(root, new InstalledVersion { current = "versions/../other" }), "Malformed pointer accepted");
+      CheckInstallationCleanup(root);
       Console.WriteLine("PASS: " + count + " update signature, origin, path, activity, replay and rollback checks"); return 0;
+    }
+
+    static void CheckInstallationCleanup(string root) {
+      var install = Package.Child(root, "cleanup-install");
+      var old = "versions/0.1.0-aaaaaaaa";
+      var dependency = "versions/0.1.1-bbbbbbbb";
+      var current = "versions/0.2.0-cccccccc";
+      var staged = "versions/0.3.0-dddddddd";
+      WriteTestVersion(install, old, "0.1.0", 1);
+      WriteTestVersion(install, dependency, "0.1.1", 2);
+      WriteTestVersion(install, current, "0.2.0", 3);
+      WriteTestVersion(install, staged, "0.3.0", 4);
+      var currentDirectory = Package.Child(install, current);
+      var runtime = Package.Child(install, dependency + "/node.exe");
+      var ffmpeg = Package.Child(install, current + "/ffmpeg.exe");
+      File.WriteAllText(runtime, "shared dependency"); File.WriteAllText(ffmpeg, "current dependency");
+      RuntimeDependencies.Save(currentDirectory, new RuntimePaths { node = runtime, ffmpeg = ffmpeg });
+      var unrelated = Package.Child(install, "versions/user-data");
+      Directory.CreateDirectory(unrelated);
+      VersionStore.Activate(install, old, "0.1.0", 1, false, false);
+      VersionStore.Activate(install, current, "0.2.0", 3, false, false);
+      Check(!InstallationCleanup.PruneVersions(install, currentDirectory, CancellationToken.None)
+        && Directory.Exists(Package.Child(install, old)), "An unconfirmed launch must keep its rollback version");
+      VersionStore.Healthy(install, VersionStore.Read(install));
+      File.WriteAllText(Package.Child(install, "pending.json"), "{}");
+      InstallationCleanup.PruneVersions(install, currentDirectory, CancellationToken.None);
+      Check(Directory.Exists(Package.Child(install, old)), "A staged update was not left alone");
+      File.Delete(Package.Child(install, "pending.json"));
+      InstallationCleanup.PruneVersions(install, currentDirectory, CancellationToken.None);
+      Check(!Directory.Exists(Package.Child(install, old)), "A confirmed launch left an obsolete version on disk");
+      Check(VersionStore.Read(install).previous == null, "Pruning left a stale fallback pointer");
+      Check(File.Exists(runtime) && File.Exists(ffmpeg) && Directory.Exists(Package.Child(install, staged))
+        && Directory.Exists(unrelated), "Pruning removed a dependency, staged version or unrelated directory");
+
+      var downloads = Package.Child(install, "downloads"); Directory.CreateDirectory(downloads);
+      var oldArchive = Path.Combine(downloads, new string('a', 64) + ".bin");
+      var neededArchive = Path.Combine(downloads, new string('b', 64) + ".bin");
+      var interrupted = Path.Combine(downloads, new string('c', 64) + "." + new string('1', 32) + ".part");
+      var manualFile = Path.Combine(downloads, "manual-installer.exe");
+      foreach (var path in new[] { oldArchive, neededArchive, interrupted, manualFile }) File.WriteAllText(path, "fixture");
+      var offer = new ClientRelease { version = "0.3.0", sequence = 4, artifact = new UpdateArtifact { sha256 = new string('b', 64) } };
+      using (File.Open(oldArchive, FileMode.Open, FileAccess.Read, FileShare.None)) {
+        InstallationCleanup.PruneDownloads(install, currentDirectory, offer, CancellationToken.None);
+        Check(File.Exists(oldArchive) && File.Exists(neededArchive) && File.Exists(manualFile) && !File.Exists(interrupted),
+          "Cleanup did not preserve a cached newer update or skip an archive in use");
+      }
+      InstallationCleanup.PruneDownloads(install, currentDirectory, offer, CancellationToken.None);
+      Check(!File.Exists(oldArchive) && File.Exists(neededArchive) && File.Exists(manualFile),
+        "A stale archive was not removed on retry or unrelated downloads were touched");
+    }
+
+    static void WriteTestVersion(string root, string relative, string version, long sequence) {
+      Directory.CreateDirectory(Package.Child(root, relative));
+      File.WriteAllText(Package.Child(root, relative + "/Babagan.Client.exe"), "fixture");
+      Package.AtomicJson(Package.Child(root, relative + "/release.json"), new InstalledReceipt { version = version, sequence = sequence });
     }
   }
 }

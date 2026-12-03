@@ -87,13 +87,13 @@ namespace Babagan {
         ClientUpdater.ValidateReceipt(Package.Child(root, after.current), targetVersion, targetSequence);
         Require(after.pendingHealth, "The next full application launch must still perform its bootstrap health check.");
         var artifact = Package.Child(root, "downloads/" + release.artifact.sha256 + ".bin");
-        Require(File.Exists(artifact) && new FileInfo(artifact).Length == release.artifact.bytes && Package.Hash(artifact) == release.artifact.sha256, "Downloaded artifact does not match the signed release.");
+        Require(!File.Exists(artifact), "The verified update archive remained after the candidate was staged.");
         Require(!File.Exists(Package.Child(root, "pending.json")) && Directory.GetDirectories(root, "stage-*").Length == 0, "Update left uncommitted staging state.");
         Package.AtomicJson(Path.Combine(root, "result.json"), new {
           passed = true, completedAt = DateTime.UtcNow.ToString("o"), feed = Package.FeedUrl, publicKeyId = key.keyId,
           baselineVersion = Package.Version, baselineSequence = baselineSequence, targetVersion = targetVersion, targetSequence = targetSequence,
           busyCheck = new { passed = true, completedAt = busyPassedAt, downloadedPayloadFiles = 0, activeVersionUnchanged = true },
-          idleCheck = new { downloadedFrom = release.artifact.url, sha256 = release.artifact.sha256, bytes = release.artifact.bytes, signatureVerified = true, receiptVerified = true, actualExecutableVersionVerified = true, helperSmokePassed = true, pointerActivated = true, previousRetained = true },
+          idleCheck = new { downloadedFrom = release.artifact.url, sha256 = release.artifact.sha256, bytes = release.artifact.bytes, signatureVerified = true, receiptVerified = true, actualExecutableVersionVerified = true, helperSmokePassed = true, pointerActivated = true, previousRetained = true, archiveRemoved = true },
           fullUiHealthPending = after.pendingHealth, desktopCaptured = false, defaultInstallationChanged = false, current = after, states = states
         });
         Console.WriteLine("PASS: real signed-feed busy deferral, artifact verification, actual-version smoke, and idle activation.");

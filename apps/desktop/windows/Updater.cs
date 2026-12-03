@@ -1,7 +1,9 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Reflection;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -26,9 +28,11 @@ namespace Babagan {
       if (checking) return; checking = true;
       try {
         token.ThrowIfCancellationRequested(); Change("checking", "正在检查更新…"); UpdateKey key;
+        await PruneAfterLaunch(token);
         using (var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream("update-key.json")) using (var reader = new StreamReader(stream)) key = Package.Json().Deserialize<UpdateKey>(reader.ReadToEnd());
         var release = ReleaseVerifier.Verify(await Downloads.Manifest(Package.FeedUrl, token), key);
         token.ThrowIfCancellationRequested();
+        await Task.Run(() => InstallationCleanup.PruneDownloads(root, currentDirectory, release, token), token);
         var installed = VersionStore.Read(root); long sequence = installed == null ? 1 : installed.sequence;
         if (release.sequence <= sequence || System.Version.Parse(release.version) <= System.Version.Parse(Package.Version)) { Change("current", "已是最新版本"); return; }
         if (busy()) { Change("available", "新版本可用，将在会议结束后下载。"); return; }
@@ -50,12 +54,20 @@ namespace Babagan {
           var relative = "versions/" + release.version + "-" + Guid.NewGuid().ToString("N").Substring(0, 8);
           Directory.CreateDirectory(Package.Child(root, "versions")); Directory.Move(stage, Package.Child(root, relative));
           Package.AtomicJson(Package.Child(root, "pending.json"), new PendingUpdate { relative = relative, version = release.version, sequence = release.sequence });
+          InstallationCleanup.DiscardArchive(root, release.artifact.sha256);
           TryActivate();
         } finally { Package.RemoveStage(stage, root); }
       } catch (OperationCanceledException) { if (!token.IsCancellationRequested) Change("available", "新版本可用，将在会议结束后下载。"); }
       catch (PhysicalUpdateUnavailable error) { if (!token.IsCancellationRequested) Change("error", error.Message); }
       catch { if (!token.IsCancellationRequested) Change("error", "暂时无法更新，稍后会自动重试。"); }
       finally { if (downloading != null) { downloading.Dispose(); downloading = null; } checking = false; }
+    }
+    async Task PruneAfterLaunch(CancellationToken token) {
+      // The installed launcher records health just after the running client signals readiness.
+      for (int attempt = 0; attempt < 15; attempt++) {
+        if (await Task.Run(() => InstallationCleanup.PruneVersions(root, currentDirectory, token), token)) return;
+        await Task.Delay(100, token);
+      }
     }
     internal void ActivityChanged() { if (busy() && downloading != null) { downloading.Cancel(); Change("available", "新版本可用，将在会议结束后下载。"); } TryActivate(); }
     internal void TryActivate() {
@@ -103,6 +115,128 @@ namespace Babagan {
           }
         }
       } finally { if (File.Exists(report)) File.Delete(report); }
+    }
+  }
+
+  internal static class InstallationCleanup {
+    const string Retired = "retired";
+    static readonly Regex DownloadName = new Regex(@"\A[a-f0-9]{64}(?:\.bin|\.[a-f0-9]{32}\.part)\z");
+
+    internal static bool PruneVersions(string root, string runningDirectory, CancellationToken token) {
+      return WithHealthyInstall(root, runningDirectory, installed => {
+        token.ThrowIfCancellationRequested();
+        var runtime = RuntimeDependencies.Load(runningDirectory);
+        var retired = Package.Child(root, Retired);
+        if (Directory.Exists(retired)) RemoveRetired(retired, token);
+        var versions = Package.Child(root, "versions");
+        foreach (var directory in Directory.EnumerateDirectories(versions)) {
+          token.ThrowIfCancellationRequested();
+          string name = Path.GetFileName(directory), relative = "versions/" + name;
+          if (!VersionStore.IsVersionDirectory(relative) || relative == installed.current
+            || IsWithin(directory, runtime.node) || IsWithin(directory, runtime.ffmpeg)) continue;
+          TryMaintenance(() => {
+            var path = Package.Child(root, relative);
+            var receiptPath = Package.Child(path, "release.json");
+            if (!File.Exists(Package.Child(path, "Babagan.Client.exe")) || !File.Exists(receiptPath)
+              || new FileInfo(receiptPath).Length > 4096) return;
+            var receipt = Package.Json().Deserialize<InstalledReceipt>(File.ReadAllText(receiptPath));
+            if (receipt == null || receipt.sequence < 1 || receipt.sequence > installed.sequence
+              || receipt.version != name.Substring(0, name.LastIndexOf('-')) || !IsOrdinaryTree(path, token)) return;
+            Directory.CreateDirectory(retired);
+            var retiredPath = Package.Child(retired, name);
+            Directory.Move(path, retiredPath);
+            RemoveVersionTree(retiredPath, token);
+          });
+        }
+        if (installed.previous != null && !Directory.Exists(Package.Child(root, installed.previous))) {
+          installed.previous = null;
+          Package.AtomicJson(Package.Child(root, "current.json"), installed);
+        }
+      });
+    }
+
+    internal static void PruneDownloads(string root, string runningDirectory, ClientRelease release, CancellationToken token) {
+      WithHealthyInstall(root, runningDirectory, installed => {
+        var downloads = Package.Child(root, "downloads");
+        if (!Directory.Exists(downloads)) return;
+        var keep = release.sequence > installed.sequence && Version.Parse(release.version) > Version.Parse(installed.version)
+          ? release.artifact.sha256 + ".bin" : null;
+        foreach (var file in Directory.EnumerateFiles(downloads)) {
+          token.ThrowIfCancellationRequested();
+          var name = Path.GetFileName(file);
+          if (name != keep && DownloadName.IsMatch(name)) TryMaintenance(() => DeleteRegularFile(downloads, name));
+        }
+      });
+    }
+
+    internal static void DiscardArchive(string root, string sha256) {
+      var name = sha256 + ".bin";
+      if (DownloadName.IsMatch(name)) TryMaintenance(() => DeleteRegularFile(Package.Child(root, "downloads"), name));
+    }
+
+    static bool WithHealthyInstall(string root, string runningDirectory, Action<InstalledVersion> work) {
+      var ready = true;
+      TryMaintenance(() => {
+        // Use the same gate as the installer so its verified cache and payload can
+        // never be pruned while it is setting up an installation.
+        using (var gate = new Mutex(false, Package.MutexName + ".install")) {
+          bool acquired;
+          try { acquired = gate.WaitOne(0); } catch (AbandonedMutexException) { acquired = true; }
+          if (!acquired) return;
+          try {
+            var installed = VersionStore.Read(root);
+            if (installed == null || !String.Equals(Package.Child(root, installed.current),
+              Path.GetFullPath(runningDirectory).TrimEnd(Path.DirectorySeparatorChar), StringComparison.OrdinalIgnoreCase)) return;
+            if (installed.pendingHealth) { ready = false; return; }
+            if (!File.Exists(Package.Child(root, "pending.json"))) work(installed);
+          } finally { gate.ReleaseMutex(); }
+        }
+      });
+      return ready;
+    }
+
+    static void RemoveRetired(string directory, CancellationToken token) {
+      foreach (var candidate in Directory.EnumerateDirectories(directory)) {
+        var name = Path.GetFileName(candidate);
+        if (VersionStore.IsVersionDirectory("versions/" + name))
+          TryMaintenance(() => RemoveVersionTree(Package.Child(directory, name), token));
+      }
+    }
+
+    static bool IsWithin(string directory, string file) {
+      return Path.GetFullPath(file).StartsWith(Path.GetFullPath(directory) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+    }
+
+    static bool IsOrdinaryTree(string directory, CancellationToken token) {
+      var paths = new Stack<string>(); paths.Push(directory);
+      while (paths.Count != 0) {
+        token.ThrowIfCancellationRequested();
+        var path = paths.Pop();
+        var attributes = File.GetAttributes(path);
+        if ((attributes & FileAttributes.ReparsePoint) != 0) return false;
+        if ((attributes & FileAttributes.Directory) != 0)
+          foreach (var child in Directory.EnumerateFileSystemEntries(path)) paths.Push(child);
+      }
+      return true;
+    }
+
+    static void RemoveVersionTree(string path, CancellationToken token) {
+      if (IsOrdinaryTree(path, token)) Directory.Delete(path, true);
+    }
+
+    static void DeleteRegularFile(string directory, string name) {
+      var path = Package.Child(directory, name);
+      if ((File.GetAttributes(path) & (FileAttributes.Directory | FileAttributes.ReparsePoint)) == 0) File.Delete(path);
+    }
+
+    static void TryMaintenance(Action action) {
+      try { action(); }
+      catch (IOException) { }
+      catch (InvalidDataException) { }
+      catch (UnauthorizedAccessException) { }
+      catch (ArgumentException) { }
+      catch (InvalidOperationException) { }
+      catch (FormatException) { }
     }
   }
 }

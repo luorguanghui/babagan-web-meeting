@@ -34,7 +34,20 @@ final class UpdateManager {
     private UpdateVerifier.Release pending;
     private File pendingApk;
     private Intent installConfirmation;
-    UpdateManager(Activity activity,AppNetwork appNetwork,BooleanSupplier busy,Consumer<JSONObject> events){this.activity=activity;this.appNetwork=appNetwork;this.busy=busy;this.events=events;preferences=activity.getSharedPreferences("updates",Context.MODE_PRIVATE);downloads.setBusy(busy.getAsBoolean());}
+    UpdateManager(Activity activity,AppNetwork appNetwork,BooleanSupplier busy,Consumer<JSONObject> events){
+        this.activity=activity;this.appNetwork=appNetwork;this.busy=busy;this.events=events;
+        preferences=activity.getSharedPreferences("updates",Context.MODE_PRIVATE);downloads.setBusy(busy.getAsBoolean());
+        worker.execute(()->removeInstalledDownloads(activity));
+    }
+
+    static void removeInstalledDownloads(Context context) {
+        try {
+            PackageInfo installed = context.getPackageManager().getPackageInfo(context.getPackageName(), 0);
+            UpdateCache.removeInstalled(context.getFilesDir(), installed.versionName);
+        } catch (PackageManager.NameNotFoundException ignored) {
+            // Keep downloads until Android can confirm the installed version.
+        }
+    }
 
     private JSONObject updateState(String value, String version, String message) {
         if(!value.equals("downloading"))progress.invalidate();
@@ -99,7 +112,7 @@ final class UpdateManager {
         worker.execute(()->{
             try {
                 File file=downloads.run(ticket->{
-                    File directory=new File(activity.getFilesDir(),"updates");if(!directory.isDirectory()&&!directory.mkdirs())throw new IOException("Cannot create update directory");
+                    File directory=UpdateCache.directory(activity.getFilesDir());if(!directory.isDirectory()&&!directory.mkdirs())throw new IOException("Cannot create update directory");
                     File destination=new File(directory,"Babagan-"+release.version()+".apk");ticket.check();
                     boolean cached=destination.isFile()&&destination.length()==release.bytes();
                     if(cached)postProgress(progress.verifying(run.generation()),release.version());
@@ -176,7 +189,10 @@ final class UpdateManager {
         }catch(Exception error){if(sessionId>=0)installer.abandonSession(sessionId);main.post(()->{installing=false;if(!closed)android.widget.Toast.makeText(activity,"Could not install the update",android.widget.Toast.LENGTH_LONG).show();});}
     }
     void confirmation(Intent intent){installConfirmation=intent;if(busy.getAsBoolean())updateState("deferred",pending!=null?pending.version():null,null);installWhenIdle();}
-    void installFinished(){installing=false;pending=null;pendingApk=null;updateState("idle",null,null);}
+    void installFinished(boolean installed){
+        installing=false;pending=null;pendingApk=null;updateState("idle",null,null);
+        if(installed&&!closed)worker.execute(()->removeInstalledDownloads(activity));
+    }
 
     private void verifyPackage(File apk,UpdateVerifier.Release release)throws Exception{
         PackageManager pm=activity.getPackageManager();int flags=Build.VERSION.SDK_INT>=28?PackageManager.GET_SIGNING_CERTIFICATES:PackageManager.GET_SIGNATURES;
