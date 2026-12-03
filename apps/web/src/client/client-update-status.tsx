@@ -10,6 +10,7 @@ export function ClientUpdateStatus() {
   if (!client.host) return null;
   const status = client.joined && ['available', 'ready', 'downloading'].includes(client.update) ? t('client.update.deferred')
     : client.host.platform === 'android' && client.update === 'ready' ? t('client.update.readyAndroid')
+    : client.updateIssue === 'physical-network' ? t('client.update.physicalNetwork')
     : client.updateProgress?.phase === 'verifying' ? t('client.update.verifying') : t(`client.update.${client.update}`);
   return <div className="client-update-status">
     <span role="status">{status}{client.info && <span className="client-version"> v{client.info.appVersion}</span>}</span>

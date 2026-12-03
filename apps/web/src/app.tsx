@@ -25,6 +25,7 @@ export function App() {
   const start = host ? '/client' : '/create';
   return <LanguageProvider><AccountProvider><PersonalDevicesProvider><AppShell showClientUpdate={pathname !== '/client'}><MeetingErrorBoundary><Routes>
     <Route path="/" element={host ? <Navigate to="/client" replace /> : <HomePage />} />
+    <Route path="/download" element={<HomePage downloadsOnly />} />
     <Route path="/client" element={<ClientWorkspacePage />} />
     <Route path="/native" element={host ? <Navigate to="/client" replace /> : <NativeDownloadPage />} />
     <Route path="/create" element={<CreateMeetingPage />} />

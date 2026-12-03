@@ -85,8 +85,10 @@ export function ClientWorkspacePage() {
     capabilityDetail = !info.screenCapture ? text.unavailableDetail : platform === 'windows' ? text.windowsCaptureDetail : info.systemAudio ? t('client.androidDeviceAudioHint') : text.androidCaptureDetail;
   }
   const updateBusy = client.joined || ['checking', 'downloading', 'installing'].includes(client.update);
+  const updateNeedsPhysicalNetwork = platform === 'windows' && client.updateIssue === 'physical-network';
   const updateLabel = client.joined && ['available', 'ready', 'downloading'].includes(client.update) ? t('client.update.deferred')
-    : platform === 'android' && client.update === 'ready' ? t('client.update.readyAndroid') : t(`client.update.${client.update}`);
+    : platform === 'android' && client.update === 'ready' ? t('client.update.readyAndroid')
+    : updateNeedsPhysicalNetwork ? t('client.update.physicalNetwork') : t(`client.update.${client.update}`);
 
   const currentMeetings = <section className="client-workspace-current" aria-labelledby="client-current-heading" aria-busy={open.loading}>
         <div className="client-workspace-panel-heading"><div><h2 id="client-current-heading">{text.current}</h2>{open.loaded && <p className="client-workspace-capacity">{t('open.capacity', { count: open.meetings.length, max: open.maxOpenMeetings })}</p>}</div>
@@ -112,7 +114,10 @@ export function ClientWorkspacePage() {
         <ClientUpdateProgress />
         <span className="client-workspace-platform"><DeviceIcon size={16} aria-hidden="true" />{platformLabel}</span>
         {client.host && <div className="client-workspace-update-summary">
-          <div className="client-workspace-update-text"><span>{info ? `${text.version} ${info.appVersion}` : text.versionPending}</span><p role="status">{updateLabel}</p></div>
+          <div className="client-workspace-update-text">
+            <span>{info ? `${text.version} ${info.appVersion}` : text.versionPending}</span><p role="status">{updateLabel}</p>
+            {updateNeedsPhysicalNetwork && !client.joined && <Link className="host-link" to="/download">{t('client.update.manualDownload')}</Link>}
+          </div>
           <button type="button" className="secondary" disabled={updateBusy} aria-busy={client.update === 'checking'} aria-describedby="client-update-policy" onClick={() => void checkClientUpdate()}><RefreshCw size={15} aria-hidden="true" />{text.checkUpdate}</button>
         </div>}
       </div>

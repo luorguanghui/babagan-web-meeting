@@ -45,6 +45,17 @@ it('keeps the public homepage and downloads available to browser visitors', asyn
   expect(await screen.findAllByText('Not released yet')).toHaveLength(2);
 });
 
+it('opens the official downloads in the Windows client even though its home route redirects', async () => {
+  bridge.platform = 'windows';
+  const installer = '/downloads/clients/windows/0.1.44/BabaganClientSetup-0.1.44.exe';
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => String(input) === '/api/v1/account/session'
+    ? Response.json({ account: null })
+    : Response.json({ schema: 1, releases: { windows: { available: true, version: '0.1.44', url: installer, sha256: 'a'.repeat(64), bytes: 100 } } })));
+  open('/download');
+  expect(await screen.findByRole('link', { name: 'Download for Windows' })).toHaveAttribute('href', installer);
+  expect(screen.getByTestId('location')).toHaveTextContent('/download');
+});
+
 it('does not redirect a native invitation away from its selected meeting', () => {
   bridge.platform = 'windows';
   open('/m/invited-room?from=invitation');

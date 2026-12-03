@@ -114,6 +114,14 @@ it('reports Android limits from host info and runs an explicit update check', as
   await waitFor(() => expect(client.check).toHaveBeenCalledOnce());
 });
 
+it('explains the Windows physical-network error and links to the official manual download', async () => {
+  client.snapshot = { host: host('windows'), joined: false, update: 'error', updateIssue: 'physical-network' };
+  show('zh-CN'); await screen.findByText('目前没有开放的会议');
+  expect(screen.getByRole('status')).toHaveTextContent('当前无法通过物理网卡检查更新');
+  expect(screen.getByRole('link', { name: '从官网下载客户端' })).toHaveAttribute('href', '/download');
+  expect(screen.getByRole('button', { name: '检查更新' })).toBeEnabled();
+});
+
 it('labels an ordinary web session as browser capture without native or client-update claims', async () => {
   vi.stubGlobal('navigator', { ...navigator, mediaDevices: { getDisplayMedia: vi.fn() } });
   show(); await screen.findByText('No meeting is open right now');

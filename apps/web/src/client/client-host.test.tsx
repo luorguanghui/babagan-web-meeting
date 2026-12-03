@@ -71,6 +71,27 @@ it('accepts Android deferred, downloaded and installing update states', async ()
   }
 });
 
+it('retains the physical-network error sent by older Windows clients and clears it on retry', async () => {
+  vi.resetModules();
+  const client = await import('./client-host.js');
+  let listener: ((event: MessageEvent) => void) | undefined;
+  const webview = {
+    postMessage: vi.fn(),
+    addEventListener: (_type: string, receive: (event: MessageEvent) => void) => { listener = receive; },
+    removeEventListener: () => { listener = undefined; }
+  };
+  const target = Object.assign(new EventTarget(), { chrome: { webview } }) as unknown as ClientHostWindow;
+  bridges.push(client.initializeClientHost(target) as NativeClientBridge);
+  const update = (state: string, updateRevision: number, message?: string) =>
+    listener?.(new MessageEvent('message', { data: { v: 1, event: 'update.state', state, updateRevision, message } }));
+  update('error', 1, 'Windows 未为更新服务器提供可用的物理网络路由。');
+  expect(client.getClientSnapshot()).toMatchObject({ update: 'error', updateIssue: 'physical-network' });
+  update('checking', 2);
+  expect(client.getClientSnapshot().updateIssue).toBeUndefined();
+  update('error', 3, '暂时无法更新，稍后会自动重试。');
+  expect(client.getClientSnapshot().updateIssue).toBeUndefined();
+});
+
 it('retains real bytes and verification phase from native update events', async () => {
   const h = await harness();
   h.android.onmessage?.({ data: JSON.stringify({ v: 1, event: 'update.state', state: 'downloading', phase: 'downloading', downloadedBytes: 25, totalBytes: 100, updateRevision: 1 }) });

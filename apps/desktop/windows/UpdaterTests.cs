@@ -33,7 +33,10 @@ namespace Babagan {
       Check(PhysicalUpdateConnection.Authorize(connect.Replace(":443", ":444") + "Proxy-Authorization: " + credentials + "\r\n\r\n", credentials) == 403, "Update relay accepted a different port");
       Check(PhysicalUpdateConnection.Authorize(connect.Replace("meet.babagan.cloud", "example.com") + "Proxy-Authorization: " + credentials + "\r\n\r\n", credentials) == 403, "Update relay accepted a different host");
       Check(PhysicalUpdateConnection.Authorize(connect + "Proxy-Authorization: " + credentials + "\r\nProxy-Authorization: Basic other\r\n\r\n", credentials) == 403, "Update relay accepted an ambiguous authorization header");
-      Check(PhysicalUpdateConnection.PhysicalInterface(IPAddress.Loopback) == 0, "Loopback was treated as physical egress");
+      foreach (var address in new[] { "127.0.0.1", "198.18.0.146", "198.19.255.254", "fdfe:dcba:9876::1", "fe80::1", "::1", "64:ff9b::c612:92" })
+        Check(!PhysicalUpdateConnection.IsUpdateAddress(IPAddress.Parse(address)), "Invalid physical update destination accepted: " + address);
+      foreach (var address in new[] { "47.110.43.33", "2001:4860::1", "64:ff9b::2f6e:2b21" })
+        Check(PhysicalUpdateConnection.IsUpdateAddress(IPAddress.Parse(address)), "Unicast update destination incorrectly rejected: " + address);
       var launcher = Path.GetFullPath(Environment.GetCommandLineArgs()[0]);
       ShellIdentity.WriteShortcut(launcher, root);
       var shortcut = Path.Combine(root, ShellIdentity.ShortcutName);
