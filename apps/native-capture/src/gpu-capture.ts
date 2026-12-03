@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { NATIVE_CAPTURE_MAX_PIXELS } from '@meeting/contracts';
+import { NATIVE_CAPTURE_MAX_PIXELS, type NativeCaptureVideoHeight } from '@meeting/contracts';
 
 export interface GpuMonitor { handle: string; width: number; height: number }
 
@@ -46,8 +46,10 @@ public static class BabaganCaptureMonitor {
   });
 }
 
-export function gpuOutputSize({ width, height }: GpuMonitor): { width: number; height: number } | undefined {
-  const ratio = Math.min(1, 1080 / Math.min(width, height), 4096 / Math.max(width, height),
+export function captureOutputSize({ width, height }: Pick<GpuMonitor, 'width' | 'height'>,
+  maxVideoHeight: NativeCaptureVideoHeight = 1080): { width: number; height: number } | undefined {
+  if (!Number.isSafeInteger(width) || !Number.isSafeInteger(height) || width < 192 || height < 128) return undefined;
+  const ratio = Math.min(1, maxVideoHeight / Math.min(width, height), 4096 / Math.max(width, height),
     Math.sqrt(NATIVE_CAPTURE_MAX_PIXELS / (width * height)));
   const output = { width: Math.floor(width * ratio / 2) * 2, height: Math.floor(height * ratio / 2) * 2 };
   return output.width >= 192 && output.height >= 128 ? output : undefined;

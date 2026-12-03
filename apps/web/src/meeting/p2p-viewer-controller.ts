@@ -26,6 +26,14 @@ import { CONTROL_LABEL, MEDIA_LABEL } from './software-media/protocol.js';
 
 export type ViewerP2pState = 'idle' | 'negotiating' | 'p2p' | 'turn' | 'livekit';
 
+export interface P2pViewerVideoStatsSource extends Pick<ScreenQualitySource, 'key' | 'rtpVideoEncoder'> {
+  track: MediaStreamTrack;
+  generation?: string;
+  transport: 'p2p' | 'turn' | 'negotiating';
+  turnProvider?: P2pTurnProvider;
+  getReport(): Promise<RTCStatsReport | undefined>;
+}
+
 const P2P_QUALITY_MIN_INTERVAL_PACKETS = 20;
 const P2P_QUALITY_LOSS_THRESHOLD = 0.15;
 const P2P_QUALITY_BAD_SAMPLE_LIMIT = 8;
@@ -115,6 +123,7 @@ interface ViewerPcSession {
   recoveringPeer?: boolean;
   stream?: MediaStream;
   videoTrack?: MediaStreamTrack;
+  videoReceiver?: RTCRtpReceiver;
   stopHealthMonitor?: () => void;
   lastBytesReceived: number;
   lastFramesDecoded: number;
@@ -477,6 +486,29 @@ export class P2pViewerController {
     return session.pc.getStats();
   }
 
+  getVideoStatsSource(): P2pViewerVideoStatsSource | undefined {
+    const session = this.session;
+    const track = session?.videoTrack;
+    const receiver = session?.videoReceiver;
+    const stream = session?.stream;
+    if (!session || !track || receiver?.track !== track || !stream?.getVideoTracks().includes(track)) return;
+    const { generation } = session;
+    // During handover getStream() can still be displaying the previous peer's last frame.
+    const isCurrent = () => this.ownsSession(session) && !session.fallbackPending
+      && this.stream === stream && session.stream === stream && session.videoReceiver === receiver
+      && session.videoTrack === track && track.readyState !== 'ended' && session.generation === generation;
+    if (!isCurrent()) return;
+    return {
+      key: session.pc, track, generation, rtpVideoEncoder: session.rtpVideoEncoder, turnProvider: session.turnProvider,
+      transport: this.state === 'p2p' || this.state === 'turn' ? this.state : 'negotiating',
+      getReport: async () => {
+        if (!isCurrent()) return;
+        const report = await (receiver.getStats?.() ?? session.pc.getStats(track));
+        if (isCurrent()) return report;
+      }
+    };
+  }
+
   async getQualitySource(): Promise<ScreenQualitySource | undefined> {
     const session = this.session;
     if (!session || session.pcClosed || this.closed) return undefined;
@@ -662,7 +694,10 @@ export class P2pViewerController {
       session.stream.addTrack(track);
     }
     if (this.stream === null || session.mediaReadySent) this.stream = session.stream;
-    if (track.kind === 'video') this.watchVideoMedia(session, track);
+    if (track.kind === 'video') {
+      session.videoReceiver = event.receiver;
+      this.watchVideoMedia(session, track);
+    }
   }
 
   /**

@@ -19,10 +19,17 @@ export type NativeCaptureSourcePolicy = 'single-active-monitor';
 export interface NativeCaptureSourceProof {
   kind: 'sole-active-monitor'; activeDisplayCount: 1; outputIndex: 0;
 }
-export interface NativeCaptureStart { frameRate: 30 | 60; sourcePolicy?: NativeCaptureSourcePolicy; gpuRtp?: true; }
+export type NativeCaptureVideoHeight = 1080 | 2160;
+export interface NativeCaptureStart {
+  frameRate: 30 | 60; sourcePolicy?: NativeCaptureSourcePolicy; gpuRtp?: true;
+  /** The requested short-edge limit for an authorized personal capture. */
+  captureHeight?: NativeCaptureVideoHeight;
+}
 export interface NativeCaptureFormat {
   type: 'format'; format: 'I420'; width: number; height: number; frameRate: 30 | 60;
   source?: NativeCaptureSourceProof;
+  /** The short-edge limit accepted for an authorized personal capture. */
+  maxVideoHeight?: NativeCaptureVideoHeight;
   /** Present only when the helper serves per-capture HTTP diagnostics. */
   statsId?: string;
   /** Allows an authenticated PUT to /capture-raw-rate/{statsId}?fps=15 or ?fps=full. The preview limit requires renewal. */

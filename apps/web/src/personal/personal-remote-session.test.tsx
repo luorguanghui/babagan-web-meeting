@@ -2,13 +2,13 @@ import type { PersonalAccount, PersonalDevice, PersonalSession } from '@meeting/
 import { afterEach, expect, it, vi } from 'vitest';
 
 import type { ClientHost } from '../client/host-bridge.js';
-import { capturePersonalWindowsScreen } from '../meeting/native-capture.js';
+import { capturePersonalWindowsScreen, getNativeCaptureVideoHeight } from '../meeting/native-capture.js';
 import { createP2pShareController, type P2pShareController } from '../meeting/p2p-share-controller.js';
 import type { RemoteControlTransport } from '../meeting/remote-control-host.js';
 import type { RemoteControlMessage } from '../meeting/remote-control-protocol.js';
 import { PersonalRemoteSession } from './personal-remote-session.js';
 
-vi.mock('../meeting/native-capture.js', () => ({ capturePersonalWindowsScreen: vi.fn() }));
+vi.mock('../meeting/native-capture.js', () => ({ capturePersonalWindowsScreen: vi.fn(), getNativeCaptureVideoHeight: vi.fn() }));
 vi.mock('../meeting/p2p-share-controller.js', () => ({ createP2pShareController: vi.fn() }));
 
 const sessionId = '85e03161-5d31-4639-a271-a07f7044ce7a';
@@ -39,6 +39,40 @@ function controlLink() {
 }
 
 afterEach(() => { vi.useRealTimers(); vi.resetAllMocks(); });
+
+it('starts with NVENC priority and applies a viewer resolution change to the same capture', async () => {
+  vi.useFakeTimers();
+  const track = Object.assign(new EventTarget(), { readyState: 'live', stop: vi.fn() }) as unknown as MediaStreamTrack;
+  const stream = { getTracks: () => [track], getVideoTracks: () => [track] } as MediaStream;
+  vi.mocked(capturePersonalWindowsScreen).mockResolvedValue(stream);
+  vi.mocked(getNativeCaptureVideoHeight).mockReturnValue(2160);
+  const share = { start: vi.fn(async () => undefined), stop: vi.fn(async () => undefined),
+    setPersonalVideoHeight: vi.fn(async () => true) };
+  vi.mocked(createP2pShareController).mockReturnValue(share as unknown as P2pShareController);
+  const host: ClientHost = { platform: 'windows', request: vi.fn(), subscribe: () => () => undefined };
+  const send = vi.fn(() => true);
+  const session = new PersonalRemoteSession(attachment, { account: user, device: windows, host, send,
+    ended: vi.fn(), changed: vi.fn() });
+  try {
+    session.start();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(share.start).toHaveBeenCalledWith(stream, expect.objectContaining({
+      encodingEngine: 'native-auto', nativeCapture: true, maxVideoHeight: 1080
+    }), expect.any(Array));
+    expect(send).toHaveBeenCalledWith({ type: 'video-resolution-state', sessionId, videoHeight: 1080, maxVideoHeight: 2160 });
+    const link = controlLink();
+    const dependencies = vi.mocked(createP2pShareController).mock.lastCall![0];
+    dependencies.attachNativeRemoteControl!(viewer.id, link.transport, track);
+    vi.mocked(host.request).mockResolvedValue({ allowed: true });
+    link.receive({ type: 'request', id: firstGrant });
+    await vi.advanceTimersByTimeAsync(0);
+    await session.receive({ type: 'video-resolution', sessionId, videoHeight: 2160 });
+    expect(share.setPersonalVideoHeight).toHaveBeenCalledExactlyOnceWith(viewer.id, 2160);
+    expect(send).toHaveBeenLastCalledWith({ type: 'video-resolution-state', sessionId, videoHeight: 2160, maxVideoHeight: 2160 });
+    expect(capturePersonalWindowsScreen).toHaveBeenCalledTimes(1);
+    expect(share.stop).not.toHaveBeenCalled();
+  } finally { session.close(); }
+});
 
 it('releases the previous native grant and waits for release before granting control on the replacement route', async () => {
   vi.useFakeTimers();

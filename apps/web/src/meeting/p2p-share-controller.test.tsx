@@ -284,6 +284,7 @@ function makeHarness(options: {
   turnProvider?: 'coturn';
   turnCredentialsExpiresAt?: number;
   isRemoteControlEngaged?: (peer: RTCPeerConnection) => boolean;
+  allowRelayedControl?: boolean;
 } = {}) {
   const signaling: P2pShareSignaling = { sendOffer: vi.fn(), sendIce: vi.fn(), sendBye: vi.fn() };
   const onViewerFallback = vi.fn();
@@ -302,6 +303,7 @@ function makeHarness(options: {
     slug: 'meeting-slug',
     signaling,
     iceTransportPolicy: options.iceTransportPolicy,
+    allowRelayedControl: options.allowRelayedControl,
     createPeerConnection: (servers) => {
       const pc = new FakeRTCPeerConnection({ iceServers: servers });
       options.onPcCreated?.(pc);
@@ -344,10 +346,10 @@ class FakeNativeRtpSocket extends EventTarget {
   finishClose(): void { this.readyState = 3; this.dispatchEvent(new Event('close')); }
 }
 
-function mockNativeRtp(setRawFrameRate?: (rate: 15 | 'full') => Promise<void>) {
+function mockNativeRtp(setRawFrameRate?: (rate: 15 | 'full') => Promise<void>, maxVideoHeight?: 1080 | 2160) {
   const sockets: FakeNativeRtpSocket[] = [];
   const binding = vi.spyOn(nativeCapture, 'getNativeRtpSource').mockReturnValue({
-    codecs: ['h264', 'h265', 'av1'], signal: new AbortController().signal, setRawFrameRate,
+    codecs: ['h264', 'h265', 'av1'], signal: new AbortController().signal, setRawFrameRate, maxVideoHeight,
     open: () => { const socket = new FakeNativeRtpSocket(); sockets.push(socket); return socket; }
   });
   return { sockets, binding };
@@ -372,6 +374,26 @@ afterEach(() => {
 });
 
 describe('p2p share controller', () => {
+  it('changes the authenticated personal output height by opening a new native peer on the same capture', async () => {
+    const { controller, signaling } = makeHarness({ allowRelayedControl: true });
+    const { sockets, binding } = mockNativeRtp(undefined, 2160);
+    const [{ identity }] = viewers;
+    try {
+      await controller.start(makeStream(true, false), { ...nativeShareOptions, maxVideoHeight: 1080 }, [viewers[0]]);
+      sockets[0].open();
+      expect(sockets[0].commands[0]).toMatchObject({ type: 'start', codec: 'av1', maxVideoHeight: 1080 });
+      sockets[0].receive({ type: 'offer', sdp: mediaSdp });
+
+      await expect(controller.setPersonalVideoHeight!(identity, 2160)).resolves.toBe(true);
+      expect(sockets[0].readyState).toBe(3);
+      expect(sockets).toHaveLength(2);
+      sockets[1].open();
+      expect(sockets[1].commands[0]).toMatchObject({ type: 'start', codec: 'av1', maxVideoHeight: 2160 });
+      expect(FakeRTCPeerConnection.instances).toHaveLength(0);
+      expect(signaling.sendBye).not.toHaveBeenCalled();
+    } finally { await controller.stop(); binding.mockRestore(); }
+  });
+
   it('exposes the native encoder target and wire estimate through the normal loopback session', async () => {
     const { controller } = makeHarness();
     const { sockets, binding } = mockNativeRtp();

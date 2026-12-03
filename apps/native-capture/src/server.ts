@@ -11,7 +11,7 @@ import { HttpCaptureError, httpFrameTransport, readHttpStart, writeHttpError, wr
 import { CaptureNvencStreams, probeNvencCodecs, type probeNvenc } from './nvenc-http.js';
 import type { createNvencEncoder } from './nvenc.js';
 import { CaptureGstreamerRtpSessions, createGstreamerRtpRuntime, type NativeRtpRuntime } from './gstreamer-rtp.js';
-import { getWindowsGpuMonitor, gpuOutputSize, type GpuMonitor } from './gpu-capture.js';
+import { captureOutputSize, getWindowsGpuMonitor, type GpuMonitor } from './gpu-capture.js';
 
 export const PREFERRED_NATIVE_CAPTURE_PORT = 6851;
 
@@ -79,6 +79,10 @@ export async function createNativeCaptureServer(options: NativeCaptureServerOpti
   const probeController = new AbortController();
   const gstreamer = requireDesktopGrant ? options.gstreamerRtp ?? createGstreamerRtpRuntime() : undefined;
   const getGpuMonitor = options.getGpuMonitor ?? getWindowsGpuMonitor;
+  const countSelectedMonitor = async (monitor: GpuMonitor) => {
+    const current = await getGpuMonitor();
+    return current?.handle === monitor.handle && current.width === monitor.width && current.height === monitor.height ? 1 : 0;
+  };
   const rtpCapability = Promise.resolve().then(() => gstreamer?.probe(probeController.signal)).catch(() => undefined);
   let nvencCapability: Promise<NativeVideoCodec[]> | undefined;
   let pendingDesktopGrant: PendingDesktopGrant | undefined;
@@ -164,15 +168,18 @@ export async function createNativeCaptureServer(options: NativeCaptureServerOpti
     }
     void (async () => {
       try {
-        const { frameRate, sourcePolicy, gpuRtp } = await readHttpStart(request);
+        const { frameRate, sourcePolicy, gpuRtp, captureHeight } = await readHttpStart(request);
         if (response.destroyed || closing) return;
+        if (captureHeight !== undefined && !grant?.allowRelayControl) {
+          rejectRequest(403, 'unauthorized', 'Only a personal capture can select its resolution.'); return;
+        }
         // Concurrent starts share one bounded synthetic probe. Check the grant
         // again below because revocation and expiry can occur during the probe.
         if (!gpuRtp) nvencCapability ??= probeNvencCodecs(ffmpeg, probeController.signal, options.probeNvenc);
         const [nativeCodecs, rtpCodecs, monitor] = await Promise.all([
           gpuRtp ? [] as NativeVideoCodec[] : nvencCapability!,
           rtpCapability,
-          gpuRtp && grant && gstreamer ? getGpuMonitor() : undefined
+          grant && (captureHeight !== undefined || gpuRtp && gstreamer) ? getGpuMonitor() : undefined
         ]);
         if (response.destroyed || closing) return;
         if (requireDesktopGrant) {
@@ -186,18 +193,19 @@ export async function createNativeCaptureServer(options: NativeCaptureServerOpti
         }
         if (owner) { rejectRequest(409, 'capture_busy', 'A capture is already active. Stop it before starting another.'); return; }
         const id = randomBytes(16).toString('hex');
+        const outputSize = monitor && captureOutputSize(monitor, captureHeight);
+        const videoCapability = captureHeight === undefined ? {} : { maxVideoHeight: captureHeight };
         if (gpuRtp) {
           const nativeRtpCodecs = rtpCodecs?.gpuCodecs.slice();
           if (!grant || !gstreamer || !nativeRtpCodecs?.length) {
             rejectRequest(503, 'gpu_rtp_unavailable', 'D3D11 NVENC RTP is unavailable.'); return;
           }
-          const size = monitor && gpuOutputSize(monitor);
-          if (!monitor || !size) {
+          if (!monitor || !outputSize) {
             rejectRequest(422, 'UNSUPPORTED_SOURCE', 'D3D11 capture requires one active primary display.'); return;
           }
           clearGrant();
-          const format: NativeCaptureGpuFormat = { type: 'format', format: 'D3D11', ...size, frameRate, statsId: id,
-            source: { kind: 'sole-active-monitor', activeDisplayCount: 1, outputIndex: 0 }, nativeRtpCodecs };
+          const format: NativeCaptureGpuFormat = { type: 'format', format: 'D3D11', ...outputSize, frameRate, statsId: id,
+            source: { kind: 'sole-active-monitor', activeDisplayCount: 1, outputIndex: 0 }, nativeRtpCodecs, ...videoCapability };
           const rtp = new CaptureGstreamerRtpSessions(gstreamer, format, nativeRtpCodecs, {
             monitorHandle: monitor.handle,
             getSecureCapture: () => secureCaptureConfig,
@@ -227,19 +235,20 @@ export async function createNativeCaptureServer(options: NativeCaptureServerOpti
                   writeHttpError(output, 403, 'unauthorized', 'The personal capture has ended.'); return;
                 }
                 if (preview) { writeHttpError(output, 409, 'capture_busy', 'A fallback preview is already active.'); return; }
-                if (requested.gpuRtp || requested.sourcePolicy !== 'single-active-monitor' || requested.frameRate !== frameRate) {
+                const previewHeight = requested.captureHeight;
+                if (requested.gpuRtp || requested.sourcePolicy !== 'single-active-monitor' || requested.frameRate !== frameRate
+                  || (previewHeight !== undefined && previewHeight > (captureHeight ?? 1080))) {
                   writeHttpError(output, 400, 'invalid_control', 'Fallback preview must use the authorized screen format.'); return;
                 }
                 const sender = new FrameSender(httpFrameTransport(output));
                 const raw = createCaptureSession({ ffmpeg, frameRate, sourcePolicy, secureCapture: secureCaptureConfig,
+                  outputSize: previewHeight === undefined ? undefined : captureOutputSize(format, previewHeight),
                   spawnProcess: options.spawnProcess, startupTimeoutMs: options.startupTimeoutMs,
-                  getActiveDisplayCount: async () => {
-                    const current = await getGpuMonitor();
-                    return current?.handle === monitor.handle && current.width === monitor.width && current.height === monitor.height ? 1 : 0;
-                  },
+                  getActiveDisplayCount: () => countSelectedMonitor(monitor),
                   getDesktopAvailability: options.getDesktopAvailability,
                   onDiagnostic: options.onDiagnostic, onInterrupted: () => sender.discardPending(),
-                  onFormat: format => writeHttpFormat(output, format),
+                  onFormat: format => writeHttpFormat(output, { ...format,
+                    ...(previewHeight === undefined ? {} : { maxVideoHeight: previewHeight }) }),
                   onCaptureFrame: stage => sender.observeCaptureFrame(stage), onFrame: frame => sender.send(frame),
                   onError: (code, message) => writeHttpError(output, code === 'UNSUPPORTED_SOURCE' ? 422 : 502, code, message)
                 });
@@ -263,14 +272,18 @@ export async function createNativeCaptureServer(options: NativeCaptureServerOpti
           writeHttpFormat(response, format);
           return;
         }
+        if (captureHeight !== undefined && !outputSize) {
+          rejectRequest(422, 'UNSUPPORTED_SOURCE', 'Personal capture resolution requires one active primary display.'); return;
+        }
         if (grant) clearGrant();
         const sender = new FrameSender(httpFrameTransport(response));
         const encoders = nativeCodecs.length ? new CaptureNvencStreams(ffmpeg, nativeCodecs, options.createEncoder) : undefined;
         const nativeRtpCodecs = nativeCodecs.filter(codec => rtpCodecs?.codecs.includes(codec));
         const httpStats = { id, response, sender, encoders, rtp: undefined as CaptureGstreamerRtpSessions | undefined };
         const session = createCaptureSession({ ffmpeg, frameRate, sourcePolicy, spawnProcess: options.spawnProcess,
-          secureCapture: secureCaptureConfig,
-          startupTimeoutMs: options.startupTimeoutMs, getActiveDisplayCount: options.getActiveDisplayCount,
+          secureCapture: secureCaptureConfig, outputSize,
+          startupTimeoutMs: options.startupTimeoutMs,
+          getActiveDisplayCount: monitor ? () => countSelectedMonitor(monitor) : options.getActiveDisplayCount,
           getDesktopAvailability: options.getDesktopAvailability, onDiagnostic: options.onDiagnostic,
           onInterrupted: () => { sender.discardPending(); encoders?.clearLatest(); },
           onFormat: (format) => {
@@ -278,7 +291,7 @@ export async function createNativeCaptureServer(options: NativeCaptureServerOpti
             if (grant && format.source && gstreamer && encoders && nativeRtpCodecs.length) {
               httpStats.rtp = new CaptureGstreamerRtpSessions(gstreamer, format, nativeRtpCodecs, { encoders, allowRelayControl: grant.allowRelayControl });
             }
-            writeHttpFormat(response, { ...format, statsId: id, rawFrameRateControl: true, ...(encoders ? { nativeCodecs } : {}),
+            writeHttpFormat(response, { ...format, ...videoCapability, statsId: id, rawFrameRateControl: true, ...(encoders ? { nativeCodecs } : {}),
               ...(httpStats.rtp ? { nativeRtpCodecs } : {}),
               ...(nativeCodecs.includes('h264') ? { nativeEncoder: 'h264_nvenc' } : {}) });
           },

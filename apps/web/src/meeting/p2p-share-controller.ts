@@ -1,5 +1,6 @@
 import {
   NATIVE_VIDEO_CODECS,
+  type NativeCaptureVideoHeight,
   type NativeVideoCodec,
   P2P_ICE_DISCONNECT_TIMEOUT_MS,
   P2P_ICE_NEGOTIATION_MAX_MS,
@@ -68,6 +69,8 @@ export interface P2pShareOptions {
   encodingPreference?: 'hardware' | 'compatible';
   encodingEngine?: ScreenEncodingEngine;
   maxBitrate: number;
+  /** The authorized personal capture may negotiate a different per-viewer height. */
+  maxVideoHeight?: NativeCaptureVideoHeight;
   frameRate: number;
   degradationPreference: RTCDegradationPreference;
   codec: ScreenShareCodec;
@@ -92,6 +95,7 @@ export interface P2pShareController {
   /** A viewer asked (via the retry button) for a fresh offer: rebuild their session. */
   handleRetry(from: string, restartGeneration?: string, route?: P2pRecoveryRoute): void;
   recoverControlLink?(identity: string): void;
+  setPersonalVideoHeight?(identity: string, height: NativeCaptureVideoHeight): Promise<boolean>;
   /** The sharer asked to re-drive every viewer: fresh sessions for the whole roster. */
   retryAll(viewers: Peer[]): Promise<void>;
   stop(): Promise<void>;   // 关闭全部 PC，广播 bye
@@ -519,6 +523,28 @@ class P2pShareControllerImpl implements P2pShareController {
     }
   }
 
+  async setPersonalVideoHeight(identity: string, height: NativeCaptureVideoHeight): Promise<boolean> {
+    const options = this.activeOptions;
+    const stream = this.activeStream;
+    const track = stream?.getVideoTracks()[0];
+    const source = track && getNativeRtpSource(track);
+    if (!this.deps.allowRelayedControl || options?.maxVideoHeight === undefined || !source?.maxVideoHeight
+      || source.signal.aborted || height > source.maxVideoHeight) return false;
+    if (options.maxVideoHeight === height) return true;
+    const native = this.nativeSessions.get(identity);
+    const browser = this.sessions.get(identity);
+    if (native && native.state !== 'closed') {
+      this.activeOptions = { ...options, maxVideoHeight: height };
+      // Change the sender's geometry under the same capture and personal grant.
+      // An ongoing route rebuild reads the latest options when it creates its peer.
+      if (!native.replacing) await this.replaceNativeSession(native, [native.codec, ...native.remainingCodecs], native.retried);
+    } else if (browser && !browser.pcClosed) {
+      this.activeOptions = { ...options, maxVideoHeight: height };
+      await this.rebalanceBitrates();
+    } else return false;
+    return this.activeStream === stream && this.activeOptions?.maxVideoHeight === height;
+  }
+
   private async restartActiveIce(session: ViewerSession): Promise<void> {
     const { pc } = session;
     if (session.state !== 'turn' || !session.mediaReadyConfirmed || session.pcClosed || session.iceRestartAttempted
@@ -725,7 +751,7 @@ class P2pShareControllerImpl implements P2pShareController {
     }
     for (const [identity, session] of this.sessions) {
       if (session.pcClosed || session.state === 'closed' || session.state === 'livekit-fallback') continue;
-      const sourceScale = computeResolutionScale(session.videoSender?.track?.getSettings?.() ?? {}) ?? 1;
+      const sourceScale = computeResolutionScale(session.videoSender?.track?.getSettings?.() ?? {}, session.options.maxVideoHeight) ?? 1;
       const source = sampled?.find(item => item.key === session.pc);
       const report = source?.report;
       snapshot.set(identity, {
@@ -879,12 +905,14 @@ class P2pShareControllerImpl implements P2pShareController {
     this.diagnosticKeys.set(identity, key);
     const generation = `share-${key}-${++this.nextGeneration}`;
     const remoteControl = !!this.deps.attachNativeRemoteControl && track.getSettings?.().displaySurface === 'monitor';
+    const maxVideoHeight = this.deps.allowRelayedControl && source.maxVideoHeight && options.maxVideoHeight
+      ? (options.maxVideoHeight === 2160 && source.maxVideoHeight === 2160 ? 2160 : 1080) : undefined;
     const route = this.recoveryRoutes.get(identity);
     let session: NativeRtpSession;
     const ownsSession = () => this.nativeSessions.get(identity) === session && session.state !== 'closed' && !session.replacing;
     try {
       const peer = new NativeRtpPeer(source, {
-        codec, maxBitrate: options.maxBitrate, audio: !!audioTrack, remoteControl, allowRelayedControl: this.deps.allowRelayedControl,
+        codec, maxBitrate: options.maxBitrate, maxVideoHeight, audio: !!audioTrack, remoteControl, allowRelayedControl: this.deps.allowRelayedControl,
         iceServers: route === 'ipv4-direct' ? directIceServers(configuration.iceServers) : configuration.iceServers,
         iceTransportPolicy: this.deps.iceTransportPolicy ?? 'all'
       }, {
@@ -1351,7 +1379,7 @@ class P2pShareControllerImpl implements P2pShareController {
       // or limitation label, before considering a bounded encoder re-drive.
       const parameters = session.videoSender?.getParameters();
       const encoding = parameters?.encodings[0];
-      const sourceScale = computeResolutionScale(session.videoSender?.track?.getSettings?.() ?? {}) ?? 1;
+      const sourceScale = computeResolutionScale(session.videoSender?.track?.getSettings?.() ?? {}, session.options.maxVideoHeight) ?? 1;
       const collapsed = this.hasCollapsedResolution(session, sender);
       const needsRepair = session.senderParametersPending
         || parameters?.degradationPreference !== 'maintain-resolution'
@@ -1385,7 +1413,7 @@ class P2pShareControllerImpl implements P2pShareController {
     // Repair rejected or externally changed parameters without creating another connection.
     const parameters = session.videoSender?.getParameters();
     const encoding = parameters?.encodings[0];
-    const sourceScale = computeResolutionScale(session.videoSender?.track?.getSettings?.() ?? {}) ?? 1;
+    const sourceScale = computeResolutionScale(session.videoSender?.track?.getSettings?.() ?? {}, session.options.maxVideoHeight) ?? 1;
     if (session.senderParametersPending || parameters?.degradationPreference !== 'maintain-resolution'
       || encoding?.scaleResolutionDownBy !== sourceScale || encoding?.maxBitrate !== session.options.maxBitrate
       || encoding?.maxFramerate !== session.options.frameRate) await this.applySenderParameters(session);
@@ -1401,7 +1429,7 @@ class P2pShareControllerImpl implements P2pShareController {
       || outputWidth === undefined || outputHeight === undefined
       || sourceWidth <= 0 || sourceHeight <= 0 || outputWidth <= 0 || outputHeight <= 0) return false;
     const direct = session.state === 'p2p';
-    const minimumSourceShortSide = Math.min(direct ? 1080 : 720, Math.min(sourceWidth, sourceHeight));
+    const minimumSourceShortSide = Math.min(direct ? session.options.maxVideoHeight ?? 1080 : 720, Math.min(sourceWidth, sourceHeight));
     return Math.min(outputWidth, outputHeight) < minimumSourceShortSide * (direct ? 0.95 : 0.8);
   }
 
@@ -1458,7 +1486,7 @@ class P2pShareControllerImpl implements P2pShareController {
       if (session.videoSender === undefined || session.pcClosed) return;
       try {
         const { options } = session;
-        const scale = computeResolutionScale(session.videoSender.track?.getSettings?.() ?? {}) ?? 1;
+        const scale = computeResolutionScale(session.videoSender.track?.getSettings?.() ?? {}, options.maxVideoHeight) ?? 1;
         await setScreenVideoEncoding(session.videoSender, {
           maxBitrate: options.maxBitrate, maxFramerate: options.frameRate, scaleResolutionDownBy: scale
         }, session.pc.remoteDescription?.type === 'answer' ? session.codecSelection : undefined);

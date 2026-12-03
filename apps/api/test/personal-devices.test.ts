@@ -260,6 +260,24 @@ describe('personal device API and signaling', () => {
     expect(viewer.messages.some(message => message.type === 'retry')).toBe(false);
   });
 
+  it('relays resolution changes and applied settings only between the authorized viewer and host', async () => {
+    const account = await fixture.login();
+    const host = await fixture.connect(account, 'windows');
+    const viewer = await fixture.connect(account, 'android');
+    const { host: attachment } = await startPersonalSession(host, viewer);
+    const request = { type: 'video-resolution', sessionId: attachment.sessionId, videoHeight: 2160 };
+    const applied = { type: 'video-resolution-state', sessionId: attachment.sessionId, videoHeight: 2160, maxVideoHeight: 2160 };
+
+    host.send(request);
+    expect(await host.next('error')).toEqual({ type: 'error', code: 'forbidden' });
+    viewer.send(applied);
+    expect(await viewer.next('error')).toEqual({ type: 'error', code: 'forbidden' });
+    viewer.send(request);
+    expect(await host.next('video-resolution')).toEqual(request);
+    host.send(applied);
+    expect(await viewer.next('video-resolution-state')).toEqual(applied);
+  });
+
   it('renews TURN credentials only for the requesting device in its active attachment', async () => {
     const admin = await fixture.login();
     const host = await fixture.connect(admin, 'windows');

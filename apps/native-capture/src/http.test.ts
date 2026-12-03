@@ -3,7 +3,7 @@ import { once } from 'node:events';
 import { request, type IncomingMessage } from 'node:http';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { WebSocket } from 'ws';
-import { NATIVE_RTP_PROTOCOL, type NativeVideoCodec } from '@meeting/contracts';
+import { NATIVE_RTP_PROTOCOL, type NativeCaptureGpuFormat, type NativeVideoCodec } from '@meeting/contracts';
 import { createNativeCaptureServer, type NativeCaptureServer, type NativeCaptureServerOptions } from './server.js';
 import type { createNvencEncoder } from './nvenc.js';
 import type { NativeRtpRuntime } from './gstreamer-rtp.js';
@@ -35,10 +35,31 @@ async function startStreaming(server: NativeCaptureServer, token = server.token,
   });
 }
 
+async function readGpuLease(response: IncomingMessage): Promise<NativeCaptureGpuFormat> {
+  expect(response.statusCode).toBe(200);
+  const parts: Buffer[] = [];
+  response.on('error', () => {});
+  response.on('data', chunk => parts.push(chunk));
+  return vi.waitFor(() => {
+    const data = Buffer.concat(parts);
+    expect(data.length).toBeGreaterThan(4);
+    expect(data.length).toBe(4 + data.readUInt32BE());
+    return JSON.parse(data.subarray(4).toString());
+  });
+}
+
+function rawFrame(width: number, height: number): string {
+  const header = `YUV4MPEG2 W${width} H${height} F60:1 Ip C420mpeg2\nFRAME\n`;
+  const timestamp = '[Parsed_showinfo_1 @ 1] n:0 pts:0 pts_time:0 pos:-1\n';
+  return `process.stderr.write(${JSON.stringify(timestamp)}); process.stdout.write(${JSON.stringify(header)});
+    process.stdout.write(Buffer.alloc(${width * height * 3 / 2}, 73));`;
+}
+
 describe('desktop capture authorization', () => {
   const sessionId = '210b2be3-8836-4e1a-bdac-3cfc19937220';
   const otherSessionId = '39609ffd-3810-4480-874e-f92a2d03a409';
-  const source = '{"frameRate":60,"sourcePolicy":"single-active-monitor"}';
+  const sourceStart = { frameRate: 60, sourcePolicy: 'single-active-monitor' } as const;
+  const source = JSON.stringify(sourceStart);
 
   it.each([false, true])('keeps the D3D11 TURN control decision in the parent grant (personal: %s)', async allowRelayControl => {
     const spawnProcess = vi.fn(), probeNvenc = vi.fn(), video = vi.fn(), control = vi.fn();
@@ -57,17 +78,10 @@ describe('desktop capture authorization', () => {
     expect((await call(server, { body })).status).toBe(403);
     const token = server.grantCapture(sessionId, allowRelayControl)!;
     const lease = await startStreaming(server, token, body);
-    const parts: Buffer[] = [];
-    lease.on('error', () => {});
-    lease.on('data', chunk => parts.push(chunk));
-    const format = await vi.waitFor(() => {
-      const data = Buffer.concat(parts);
-      expect(data.length).toBeGreaterThan(4);
-      expect(data.length).toBe(4 + data.readUInt32BE());
-      return JSON.parse(data.subarray(4).toString());
-    });
+    const format = await readGpuLease(lease);
     expect(format).toMatchObject({ format: 'D3D11', width: 1920, height: 1080, frameRate: 60, nativeRtpCodecs: ['av1'] });
     expect(format).not.toHaveProperty('rawFrameRateControl');
+    expect(format).not.toHaveProperty('maxVideoHeight');
     if (!allowRelayControl) {
       expect((await call(server, { path: `/capture-preview/${format.statsId}`, body: source,
         headers: headers(server, token) })).status).toBe(403);
@@ -80,11 +94,13 @@ describe('desktop capture authorization', () => {
     };
     const start = { type: 'start', codec: 'av1', maxBitrate: 10_000_000, audio: false,
       remoteControl: true, iceServers: [], iceTransportPolicy: 'relay' };
-    const forged = openRtp();
-    await once(forged, 'open');
-    const refusal = once(forged, 'message');
-    forged.send(JSON.stringify({ ...start, allowRelayControl: true }));
-    expect(JSON.parse((await refusal)[0].toString()).type).toBe('error');
+    for (const fields of [{ allowRelayControl: true }, { maxVideoHeight: 2160 }]) {
+      const forged = openRtp();
+      await once(forged, 'open');
+      const refusal = once(forged, 'message');
+      forged.send(JSON.stringify({ ...start, ...fields }));
+      expect(JSON.parse((await refusal)[0].toString()).type).toBe('error');
+    }
     expect(runtime.start).not.toHaveBeenCalled();
     const socket = openRtp();
     await once(socket, 'open');
@@ -104,6 +120,126 @@ describe('desktop capture authorization', () => {
     server.revokeCapture(sessionId);
     await closed;
     expect(stop).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    { width: 3840, height: 2160, captureHeight: 2160, captureSize: [3840, 2160], previewSize: [1920, 1080] },
+    { width: 3840, height: 2160, captureHeight: 1080, captureSize: [1920, 1080], previewSize: [1920, 1080] },
+    { width: 1441, height: 2561, captureHeight: 2160, captureSize: [1440, 2560], previewSize: [1080, 1920] },
+    { width: 5120, height: 1440, captureHeight: 2160, captureSize: [4096, 1152], previewSize: [3840, 1080] },
+    { width: 4096, height: 2160, captureHeight: 2160, captureSize: [3964, 2090], previewSize: [2048, 1080] },
+    { width: 1601, height: 901, captureHeight: 2160, captureSize: [1600, 900], previewSize: [1600, 900] }
+  ])('bounds the personal D3D11 lease and each peer to its source ($width x $height, cap $captureHeight)', async fixture => {
+    const runtime: NativeRtpRuntime = {
+      probe: async () => ({ codecs: [], gpuCodecs: ['av1'] }),
+      start: vi.fn((_format, _options, onEvent) => {
+        const { promise: done, resolve } = Promise.withResolvers<void>();
+        queueMicrotask(() => onEvent({ type: 'offer', sdp: 'v=0\r\n' }));
+        return { done, stop: resolve, video() {}, audio() {}, control() {} };
+      })
+    };
+    const server = await helper({ requireDesktopGrant: true, gstreamerRtp: runtime,
+      getGpuMonitor: async () => ({ handle: '65537', width: fixture.width, height: fixture.height }) });
+    const token = server.grantCapture(sessionId, true)!;
+    const body = JSON.stringify({ ...sourceStart, gpuRtp: true, captureHeight: fixture.captureHeight });
+    const lease = await startStreaming(server, token, body);
+    const format = await readGpuLease(lease);
+    expect(format).toMatchObject({ format: 'D3D11', width: fixture.captureSize[0], height: fixture.captureSize[1],
+      maxVideoHeight: fixture.captureHeight });
+
+    const start = { type: 'start', codec: 'av1', maxBitrate: 10_000_000, audio: false, remoteControl: true,
+      iceServers: [], iceTransportPolicy: 'relay' };
+    const sendStart = async (fields: Record<string, unknown>) => {
+      const socket = new WebSocket(`ws://127.0.0.1:${server.port}/rtp/${format.statsId}`,
+        [NATIVE_RTP_PROTOCOL, `auth.${token}`], { origin: server.origin });
+      clients.push(socket);
+      await once(socket, 'open');
+      const reply = once(socket, 'message');
+      socket.send(JSON.stringify({ ...start, ...fields }));
+      return JSON.parse((await reply)[0].toString());
+    };
+    expect(await sendStart({ maxVideoHeight: '2160' })).toMatchObject({ type: 'error' });
+    expect(runtime.start).not.toHaveBeenCalled();
+    expect(await sendStart({ maxVideoHeight: 1080 })).toMatchObject({ type: 'offer' });
+    expect(runtime.start).toHaveBeenLastCalledWith({ ...format, width: fixture.previewSize[0], height: fixture.previewSize[1] },
+      { ...start, allowRelayControl: true }, expect.any(Function), { monitorHandle: '65537' });
+    expect(await sendStart({ maxVideoHeight: 2160 })).toMatchObject({ type: 'offer' });
+    expect(await sendStart({})).toMatchObject({ type: 'offer' });
+    for (const callIndex of [2, 3]) {
+      expect(runtime.start).toHaveBeenNthCalledWith(callIndex, format, { ...start, allowRelayControl: true },
+        expect.any(Function), { monitorHandle: '65537' });
+    }
+  });
+
+  it.each([false, true])('rejects a resolution opt-in without a personal grant (GPU: %s)', async gpuRtp => {
+    const getGpuMonitor = vi.fn();
+    const server = await helper({ requireDesktopGrant: true, getGpuMonitor });
+    const body = JSON.stringify({ ...sourceStart, ...(gpuRtp ? { gpuRtp: true } : {}), captureHeight: 2160 });
+    expect((await call(server, { body })).status).toBe(403);
+    const token = server.grantCapture(sessionId)!;
+    expect((await call(server, { body, headers: headers(server, token) })).status).toBe(403);
+    expect(getGpuMonitor).not.toHaveBeenCalled();
+    const standalone = await helper({ getGpuMonitor });
+    expect((await call(standalone, { body })).status).toBe(403);
+  });
+
+  it.each([1440, '2160', null])('rejects an invalid resolution tier %j without spending the grant', async captureHeight => {
+    const runtime: NativeRtpRuntime = { probe: async () => ({ codecs: [], gpuCodecs: ['av1'] }), start: vi.fn() };
+    const server = await helper({ requireDesktopGrant: true, gstreamerRtp: runtime,
+      getGpuMonitor: async () => ({ handle: '65537', width: 3840, height: 2160 }) });
+    const token = server.grantCapture(sessionId, true)!;
+    const start = { ...sourceStart, gpuRtp: true };
+    expect((await call(server, { headers: headers(server, token), body: JSON.stringify({ ...start, captureHeight }) })).status).toBe(400);
+    const format = await readGpuLease(await startStreaming(server, token, JSON.stringify(start)));
+    expect(format).toMatchObject({ width: 1920, height: 1080 });
+    expect(format).not.toHaveProperty('maxVideoHeight');
+    const path = `/capture-preview/${format.statsId}`;
+    expect((await call(server, { path, headers: headers(server, token),
+      body: JSON.stringify({ ...sourceStart, captureHeight: 2160 }) })).status).toBe(400);
+  });
+
+  it.each([
+    { usePreview: false, captureHeight: 2160, width: 3840, height: 2160, bytes: 12_441_600 },
+    { usePreview: true, captureHeight: 2160, width: 3840, height: 2160, bytes: 12_441_600 },
+    { usePreview: true, captureHeight: 1080, width: 1920, height: 1080, bytes: 3_110_400 }
+  ])('streams bounded I420 for a personal capture (cap $captureHeight, lazy preview: $usePreview)', async fixture => {
+    const runtime: NativeRtpRuntime = { probe: async () => ({ codecs: [], gpuCodecs: ['av1'] }), start: vi.fn() };
+    const capture = vi.fn((_executable: string, args: string[]) => {
+      const scale = args[args.indexOf('-vf') + 1]!;
+      const size = /pad=(\d+):(\d+):/.exec(scale);
+      const output = size ? rawFrame(Number(size[1]), Number(size[2])) : validStream;
+      return spawn(process.execPath, ['-e', output], { windowsHide: true });
+    });
+    const server = await helper({ requireDesktopGrant: true, gstreamerRtp: runtime, spawnProcess: capture,
+      getGpuMonitor: async () => ({ handle: '65537', width: 3840, height: 2160 }) });
+    const token = server.grantCapture(sessionId, true)!;
+    const start = { ...sourceStart, captureHeight: fixture.captureHeight };
+    let path = '/frames-http';
+    if (fixture.usePreview) {
+      const lease = await startStreaming(server, token, JSON.stringify({ ...sourceStart, captureHeight: 2160, gpuRtp: true }));
+      const format = await readGpuLease(lease);
+      path = `/capture-preview/${format.statsId}`;
+      expect((await call(server, { path, headers: headers(server, 'invalid'), body: JSON.stringify(start) })).status).toBe(403);
+      expect(capture).not.toHaveBeenCalled();
+    }
+    const raw = await call(server, { path, headers: headers(server, token), body: JSON.stringify(start) });
+    expect(raw.status).toBe(200);
+    const end = 4 + raw.body.readUInt32BE();
+    expect(JSON.parse(raw.body.subarray(4, end).toString())).toMatchObject({ format: 'I420', width: fixture.width, height: fixture.height,
+      source: { outputIndex: 0 }, maxVideoHeight: fixture.captureHeight });
+    expect(raw.body.subarray(end + 16).length).toBe(fixture.bytes);
+    expect(raw.body.at(-1)).toBe(73);
+  });
+
+  it('rejects I420 from an explicit personal capture if the producer changes the authorized dimensions', async () => {
+    const server = await helper({ requireDesktopGrant: true,
+      getGpuMonitor: async () => ({ handle: '65537', width: 3840, height: 2160 }),
+      spawnProcess: () => spawn(process.execPath, ['-e', validStream], { windowsHide: true }) });
+    const token = server.grantCapture(sessionId, true)!;
+    const result = await call(server, { headers: headers(server, token),
+      body: JSON.stringify({ ...sourceStart, captureHeight: 2160 }) });
+    expect(result.status).toBe(502);
+    expect(JSON.parse(result.body.toString())).toMatchObject({ type: 'error', code: 'capture_stream' });
   });
 
   it('retains the one-use grant when the D3D11 encoder is unavailable', async () => {

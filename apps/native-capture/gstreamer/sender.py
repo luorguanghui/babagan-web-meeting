@@ -1455,7 +1455,7 @@ class Sender:
     def publish_cursor_available(self):
         epoch = self.cursor_recheck_epoch
         if epoch is not None and self.can_send_control():
-            if not self.gpu_video.cursor_separation_available:
+            if not self.gpu_video.prepare_cursor_separation():
                 self.cursor_recheck_since = None
                 return True
             now = time.monotonic()

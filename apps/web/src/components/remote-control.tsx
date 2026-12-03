@@ -41,7 +41,7 @@ function RemoteControlFeedback({ reason, fullscreen }: { reason: RemoteEndReason
   return fullscreen && expired ? null : <p className="remote-control-feedback" role="status">{t(reasonLabels[reason])}</p>;
 }
 
-export function RemoteControlBar({ viewer, status, touchMode, onTouchMode, stopRef, toolsRef, touchpad, fullscreen = false, touchControls = false }: {
+export function RemoteControlBar({ viewer, status, touchMode, onTouchMode, stopRef, toolsRef, touchpad, extraActions, fullscreen = false, touchControls = false }: {
   viewer: RemoteControlViewer;
   status: RemoteControlViewerStatus;
   touchMode: RemoteTouchMode;
@@ -49,6 +49,7 @@ export function RemoteControlBar({ viewer, status, touchMode, onTouchMode, stopR
   stopRef: RefObject<HTMLButtonElement | null>;
   toolsRef?: RefObject<HTMLButtonElement | null>;
   touchpad?: ReactNode;
+  extraActions?: ReactNode;
   fullscreen?: boolean;
   touchControls?: boolean;
 }) {
@@ -120,6 +121,7 @@ export function RemoteControlBar({ viewer, status, touchMode, onTouchMode, stopR
       {status.clipboard && <button type="button" className="secondary remote-control-toolbar-button" aria-expanded={panel === 'clipboard'}
         aria-label={t('remote.clipboard')} title={t('remote.clipboard')} onClick={() => setPanel(current => current === 'clipboard' ? undefined : 'clipboard')}>
         <Clipboard size={18} aria-hidden="true" /><span>{t('remote.clipboard')}</span></button>}
+      {extraActions}
       <button ref={stopRef} type="button" className="danger remote-control-toolbar-button" onClick={viewer.stop}
         aria-label={t('remote.stop')} title={t('remote.stop')}><Square size={18} aria-hidden="true" /><span>{t('remote.stop')}</span></button>
     </div>

@@ -106,13 +106,14 @@ export function createRecoveringCaptureSession(options: CaptureOptions & {
   const start = () => {
     if (stopped || finished) return;
     let failure: { code: string; message: string } | undefined;
+    const outputSize = format ?? options.outputSize;
     diagnostic({ event: 'starting', attempt: attempts });
-    const session = createCaptureSession({ ...options, outputSize: format,
+    const session = createCaptureSession({ ...options, outputSize,
       onFormat(next) {
-        if (!format) { format = next; options.onFormat(next); }
-        else if (next.width !== format.width || next.height !== format.height) {
-          fail('capture_stream', 'Native capture changed the authorized stream format.');
+        if (outputSize && (next.width !== outputSize.width || next.height !== outputSize.height)) {
+          fail('capture_stream', 'Native capture changed the authorized stream format.'); return;
         }
+        if (!format) { format = next; options.onFormat(next); }
       },
       onFrame(frame) {
         if (stopped) return;

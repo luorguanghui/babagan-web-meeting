@@ -413,7 +413,7 @@ class CursorFreeMonitor:
             self.pipeline.set_state(self.gst.State.NULL)
         self.pipeline = self.sink = self.sample = self.bus = None
 
-    def frame(self, caps, timing):
+    def pull_sample(self, caps):
         gst = self.gst
         if self.failed or self.sink is None:
             return None
@@ -427,11 +427,17 @@ class CursorFreeMonitor:
             return None
         if caps is None or not self.sample.get_caps().can_intersect(caps):
             self.sample = None
+        return self.sample
+
+    def frame(self, caps, timing):
+        sample = self.pull_sample(caps)
+        if sample is None:
             return None
         # WGC is change-driven. A static desktop reuses its last clean GPU texture
         # at the DXGI clock rate. Never reuse a texture across grants or a resize.
-        clean = self.sample.get_buffer()
-        out = clean.copy_region(gst.BufferCopyFlags.MEMORY | gst.BufferCopyFlags.META, 0, clean.get_size())
+        clean = sample.get_buffer()
+        flags = self.gst.BufferCopyFlags
+        out = clean.copy_region(flags.MEMORY | flags.META, 0, clean.get_size())
         out.pts, out.dts, out.duration = timing.pts, timing.dts, timing.duration
         out.offset, out.offset_end = timing.offset, timing.offset_end
         out.set_flags(timing.get_flags())
@@ -547,10 +553,14 @@ class GpuVideo:
         self._desktop_lock = threading.Lock()
         self._secure_desktop = False if secure_bridge is None else None
         self._secure_selected = False
+        self._pending_secure_frame = None
+        self._ordinary_frame_ready = False
+        self._restart_clean_capture = False
         self._last_desktop_pts = -1
         self._secure_pipe = None
         self._secure_thread = None
         self._last_secure_pts = -1
+        self._previous_secure_pts = -1
         self._stats = {'capturedFrames': 0, 'convertedFrames': 0, 'encoderInputFrames': 0,
                        'encodedFrames': 0, 'encodedBytes': 0, 'keyframes': 0,
                        'encoderKeyEvents': 0, 'captureToRtpMatchedFrames': 0,
@@ -593,6 +603,8 @@ class GpuVideo:
         with self._desktop_lock:
             if self._stopped or self._failed or (self._secure_desktop is True) != use_secure:
                 return self.gst.PadProbeReturn.DROP
+            if use_secure and (pts == self.gst.CLOCK_TIME_NONE or pts <= self._previous_secure_pts):
+                return self.gst.PadProbeReturn.DROP
             if pts != self.gst.CLOCK_TIME_NONE and pts <= self._last_desktop_pts:
                 return self.gst.PadProbeReturn.DROP
             if use_secure and self._cursor_separation_verified:
@@ -614,7 +626,39 @@ class GpuVideo:
                 self.request_keyframe(pts)
                 self._secure_bridge['selector'].set_property('active-pad', pad)
                 self._secure_selected = use_secure
+            if not use_secure:
+                self._ordinary_frame_ready = True
         return self.gst.PadProbeReturn.OK
+
+    def _set_secure_desktop(self, secure):
+        with self._desktop_lock:
+            if self._secure_desktop == secure:
+                return
+            self._secure_desktop = secure
+            self._pending_secure_frame = None
+            if secure:
+                # An upload queued on the previous secure desktop may still be in flight.
+                self._previous_secure_pts = self._last_secure_pts
+                self._ordinary_frame_ready = False
+                with self._lock:
+                    self._restart_clean_capture = self._cursor_separation_verified
+
+    def _push_secure_frame(self, payload):
+        # Serialize appsrc submissions and desktop changes under the desktop lock.
+        bridge = self._secure_bridge
+        if self._stopped or self._failed:
+            return
+        clock = bridge['pipeline'].get_clock()
+        if clock is None:
+            return
+        running_time = clock.get_time() - bridge['pipeline'].get_base_time()
+        pts = max(running_time, self._last_secure_pts + 1, self._last_desktop_pts + 1)
+        self._last_secure_pts = pts
+        buf = self.gst.Buffer.new_allocate(None, len(payload), None)
+        buf.fill(0, payload)
+        buf.pts = buf.dts = pts
+        buf.duration = self.gst.SECOND // bridge['fps']
+        bridge['secure_src'].emit('push-buffer', buf)
 
     def _run_secure_reader(self):
         bridge = self._secure_bridge
@@ -652,34 +696,23 @@ class GpuVideo:
                 if payload is None:
                     break
                 if pkt_type == _SECURE_STATE and payload and payload[0] in (0, 1):
-                    with self._desktop_lock:
-                        self._secure_desktop = payload[0] == 1
+                    self._set_secure_desktop(payload[0] == 1)
                 elif pkt_type == _SECURE_BGRA_FRAME:
                     if pkt_w != width or pkt_h != height or len(payload) != expected_bytes:
                         continue
                     with self._desktop_lock:
-                        if not self._secure_desktop:
+                        if self._secure_desktop is not True:
                             continue
-                    clock = bridge['pipeline'].get_clock()
-                    if clock is None:
-                        continue
-                    running_time = clock.get_time() - bridge['pipeline'].get_base_time()
-                    if running_time < 0:
-                        running_time = 0
-                    pts = max(running_time, self._last_secure_pts + 1)
-                    self._last_secure_pts = pts
-                    buf = self.gst.Buffer.new_allocate(None, expected_bytes, None)
-                    buf.fill(0, payload)
-                    buf.pts = pts
-                    buf.dts = pts
-                    buf.duration = self.gst.SECOND // secure_fps
-                    bridge['secure_src'].emit('push-buffer', buf)
+                        if self._cursor_request is not None and not self._cursor_request[1]:
+                            # A static prompt may not send another frame after the reset ACK.
+                            self._pending_secure_frame = payload
+                        else:
+                            self._push_secure_frame(payload)
         except OSError:
             # Secure desktop bridge is optional; never tear down the active DXGI pipeline.
             pass
         finally:
-            with self._desktop_lock:
-                self._secure_desktop = None
+            self._set_secure_desktop(None)
             with self._lock:
                 self._secure_pipe = None
             if pipe is not None:
@@ -699,30 +732,54 @@ class GpuVideo:
                 and self.source.get_property('capture-api').value_nick == 'dxgi')
 
     def _cursor_separation_on_dxgi(self):
-        return (self.cursor_separation_supported and not self._clean_capture.failed
-                and self._secure_desktop is not True and not self._secure_selected)
+        if not self.cursor_separation_supported or self._secure_desktop is True or self._secure_selected:
+            return False
+        if self._restart_clean_capture:
+            # If the secure desktop ended before the reset, still discard the
+            # old WGC session once an ordinary frame has passed the selector.
+            return self._ordinary_frame_ready and (self._cursor_request is None or self._cursor_request[1])
+        return not self._clean_capture.failed
 
     @property
     def cursor_separation_available(self):
         with self._desktop_lock, self._lock:
             return self._cursor_separation_on_dxgi()
 
+    def _start_clean_capture(self):
+        if self._restart_clean_capture:
+            self._clean_capture.stop()
+            self._clean_capture.failed = False
+            self._restart_clean_capture = False
+        return self._clean_capture.start()
+
+    def prepare_cursor_separation(self):
+        """Warm up WGC while the peer is still sending embedded cursor video."""
+        with self._desktop_lock, self._lock:
+            if not self._cursor_separation_on_dxgi() or not self._start_clean_capture():
+                return False
+            caps = self.source.get_static_pad('src').get_current_caps()
+            return self._clean_capture.pull_sample(caps) is not None
+
     def request_cursor_mode(self, show_cursor, epoch):
         """Select the source for this peer only, after its grant or reset handshake."""
         if type(show_cursor) is not bool or type(epoch) is not int or not 0 < epoch <= 0xffffffff:
             return False
-        with self._desktop_lock, self._lock:
-            if (not self._cursor_separation_verified or self._stopped or self._failed
-                    or (not show_cursor and not self._cursor_separation_on_dxgi())
-                    or (self._cursor_request and epoch <= self._cursor_request[0])):
-                return False
-            if show_cursor:
-                self._clean_capture.stop()
-            elif not self._clean_capture.start():
-                return False
-            self._cursor_request = (epoch, show_cursor)
-            self._cursor_frames.clear()
-            self._cursor_mode_applied = None
+        with self._desktop_lock:
+            with self._lock:
+                if (not self._cursor_separation_verified or self._stopped or self._failed
+                        or (not show_cursor and not self._cursor_separation_on_dxgi())
+                        or (self._cursor_request and epoch <= self._cursor_request[0])):
+                    return False
+                if show_cursor:
+                    self._clean_capture.stop()
+                elif not self._start_clean_capture():
+                    return False
+                self._cursor_request = (epoch, show_cursor)
+                self._cursor_frames.clear()
+                self._cursor_mode_applied = None
+            if show_cursor and self._pending_secure_frame is not None:
+                self._push_secure_frame(self._pending_secure_frame)
+                self._pending_secure_frame = None
             return True
 
     def take_cursor_mode_applied(self):
@@ -820,6 +877,8 @@ class GpuVideo:
             with self._lock:
                 request = self._cursor_request
                 if request and not request[1]:
+                    if self._restart_clean_capture:
+                        return self.gst.PadProbeReturn.DROP
                     # DXGI can contain an OS cursor in its pixels even with show-cursor off.
                     # Only pass WGC pixels for the entire local-cursor epoch.
                     try:

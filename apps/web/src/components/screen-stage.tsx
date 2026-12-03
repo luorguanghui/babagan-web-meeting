@@ -103,7 +103,7 @@ export function ScreenStage({
   sharedAudioVolume?: number;
   /** Receivers use an audio-only player so background video suspension cannot pause sound. */
   independentAudio?: boolean;
-  remoteControl?: { viewer: RemoteControlViewer; status: RemoteControlViewerStatus };
+  remoteControl?: { viewer: RemoteControlViewer; status: RemoteControlViewerStatus; extraActions?: ReactNode };
   children?: ReactNode;
 }) {
   const { t } = useI18n();
@@ -536,7 +536,8 @@ export function ScreenStage({
     </div>}
     {hasSource && remoteControl && !pipKind && !pipBusy && <RemoteControlBar key={remoteControl.status.phase}
       viewer={remoteControl.viewer} status={remoteControl.status} touchMode={touchMode} onTouchMode={setTouchMode}
-      stopRef={remoteStopRef} toolsRef={remoteToolsRef} touchpad={remoteInput.touchpad} fullscreen={isFullscreen} touchControls={touchControls} />}
+      stopRef={remoteStopRef} toolsRef={remoteToolsRef} touchpad={remoteInput.touchpad} extraActions={remoteControl.extraActions}
+      fullscreen={isFullscreen} touchControls={touchControls} />}
     {displayMessage && <p className="screen-stage-display-message" role="status">{displayMessage}</p>}
     {hasSource && children}
   </section>;

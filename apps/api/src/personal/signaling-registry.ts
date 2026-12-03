@@ -302,8 +302,8 @@ export class PersonalSignalingRegistry {
       this.end(session, message.reason);
       return;
     }
-    if ((message.type === 'offer' && !isHost)
-      || (isHost && (message.type === 'answer' || message.type === 'media-ready' || message.type === 'retry'))
+    if ((!isHost && (message.type === 'offer' || message.type === 'video-resolution-state'))
+      || (isHost && (message.type === 'answer' || message.type === 'media-ready' || message.type === 'retry' || message.type === 'video-resolution'))
       || (session.relayOnly && message.type === 'retry' && 'route' in message && message.route === 'ipv4-direct')) {
       this.error(sender, 'forbidden');
       return;

@@ -47,11 +47,15 @@ const GenerationSchema = Type.String({ minLength: 1, maxLength: 128 });
 const generation = Type.Optional(GenerationSchema);
 const sdp = Type.String({ minLength: 1, maxLength: 64 * 1024 });
 const CandidatesSchema = Type.Union([Type.String({ minLength: 1, maxLength: 8192 }), Type.Null()]);
+const PersonalVideoHeightSchema = Type.Union([Type.Literal(1080), Type.Literal(2160)]);
 export const PersonalSignalSchema = Type.Union([
   Type.Object({ type: Type.Literal('offer'), ...session, sdp, generation }, exact),
   Type.Object({ type: Type.Literal('answer'), ...session, sdp, generation }, exact),
   Type.Object({ type: Type.Literal('ice'), ...session, candidate: CandidatesSchema, generation }, exact),
   Type.Object({ type: Type.Literal('media-ready'), ...session, generation }, exact),
+  Type.Object({ type: Type.Literal('video-resolution'), ...session, videoHeight: PersonalVideoHeightSchema }, exact),
+  Type.Object({ type: Type.Literal('video-resolution-state'), ...session, videoHeight: Type.Literal(1080), maxVideoHeight: Type.Literal(1080) }, exact),
+  Type.Object({ type: Type.Literal('video-resolution-state'), ...session, videoHeight: PersonalVideoHeightSchema, maxVideoHeight: Type.Literal(2160) }, exact),
   Type.Object({ type: Type.Literal('retry'), ...session, iceRestartGeneration: Type.Optional(GenerationSchema) }, exact),
   Type.Object({ type: Type.Literal('retry'), ...session, iceRestartGeneration: GenerationSchema, route: P2pRecoveryRouteSchema }, exact)
 ]);

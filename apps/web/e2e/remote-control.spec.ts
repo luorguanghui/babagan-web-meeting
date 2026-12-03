@@ -398,6 +398,15 @@ test('invite-only account can control its enrolled Windows device', async ({ bro
     await expect.poll(() => desktop.evaluate(() => (window as unknown as HostPage).remoteControlTest.privateGrants)).toBe(1);
     expect(await desktop.evaluate(() => (window as unknown as HostPage).remoteControlTest.privateGpuAttempts)).toBe(1);
     expect(await desktop.evaluate(() => (window as unknown as HostPage).remoteControlTest.lastRequestedAt)).toBe(0);
+    await test.step('reports the decoder output and the actual fallback encoder', async () => {
+      await viewer.getByRole('button', { name: 'Video quality and connection' }).click();
+      const settings = viewer.getByRole('dialog', { name: 'Video quality and connection' });
+      await expect(settings.getByText('Browser encoding', { exact: true })).toBeVisible();
+      await expect(settings.getByText('320×180', { exact: true })).toBeVisible();
+      await expect(settings.getByLabel('Remote resolution')).toHaveValue('1080');
+      await expect(settings.getByLabel('Remote resolution')).toBeDisabled();
+      await settings.getByRole('button', { name: 'Close panel' }).click();
+    });
     await test.step('fits the remote screen and exposes its controls across viewports', async () => {
       await expectPersonalScreenLayout(viewer, !desktopController);
       if (desktopController) return;
@@ -422,6 +431,10 @@ test('invite-only account can control its enrolled Windows device', async ({ bro
       await expectFullscreenVideo();
       await stage.getByRole('button', { name: 'Remote control tools' }).tap();
       await expect(stage.getByRole('button', { name: 'Stop remote control' })).toBeVisible();
+      await stage.getByRole('button', { name: 'Video quality and connection' }).tap();
+      const settings = stage.getByRole('dialog', { name: 'Video quality and connection' });
+      await expect(settings).toBeInViewport();
+      await settings.getByRole('button', { name: 'Close panel' }).tap();
       await exit.tap();
       await viewer.setViewportSize({ width: 390, height: 844 });
       await stage.evaluate(element => Object.defineProperty(element, 'requestFullscreen', { value: undefined, configurable: true }));

@@ -1,10 +1,10 @@
-import type { ClientHostRequest, PersonalAccount, PersonalClientMessage, PersonalDevice, PersonalServerMessage, PersonalSession, PersonalSignal } from '@meeting/contracts';
+import type { ClientHostRequest, NativeCaptureVideoHeight, PersonalAccount, PersonalClientMessage, PersonalDevice, PersonalServerMessage, PersonalSession, PersonalSignal } from '@meeting/contracts';
 
 import type { ClientHost, HostRequestOptions } from '../client/host-bridge.js';
 import { iceCredentialsExpireSoon, turnCredentialsExpirySeconds } from '../meeting/ice-credentials.js';
-import { capturePersonalWindowsScreen } from '../meeting/native-capture.js';
+import { capturePersonalWindowsScreen, getNativeCaptureVideoHeight } from '../meeting/native-capture.js';
 import { createP2pShareController, type P2pShareController } from '../meeting/p2p-share-controller.js';
-import { P2pViewerController, type ViewerP2pState } from '../meeting/p2p-viewer-controller.js';
+import { P2pViewerController, type P2pViewerVideoStatsSource, type ViewerP2pState } from '../meeting/p2p-viewer-controller.js';
 import { RemoteControlHost } from '../meeting/remote-control-host.js';
 import { RemoteControlViewer, type RemoteControlViewerStatus } from '../meeting/remote-control-viewer.js';
 import { readScreenBitrate } from '../meeting/screen-bitrate-preference.js';
@@ -15,12 +15,19 @@ const CONNECTION_TIMEOUT_MS = 60_000;
 const CONTROL_RETRY_DELAY_MS = 2_000;
 const CONTROL_RECOVERY_TIMEOUT_MS = 30_000;
 const ICE_REFRESH_TIMEOUT_MS = 2_000;
+const VIDEO_RESOLUTION_TIMEOUT_MS = 12_000;
 
 export interface PersonalViewerSnapshot {
   controller: RemoteControlViewer;
   transport: ViewerP2pState;
   stream?: MediaStream;
   control?: RemoteControlViewerStatus;
+  videoHeight: NativeCaptureVideoHeight;
+  maxVideoHeight: NativeCaptureVideoHeight;
+  pendingVideoHeight?: NativeCaptureVideoHeight;
+  videoHeightFailed: boolean;
+  setVideoHeight(height: NativeCaptureVideoHeight): void;
+  getVideoStatsSource(): P2pViewerVideoStatsSource | undefined;
   confirmPlayback(stream: MediaStream): void;
 }
 
@@ -47,6 +54,12 @@ export class PersonalRemoteSession {
   private iceServers: RTCIceServer[];
   private iceRefreshTimer?: ReturnType<typeof setTimeout>;
   private iceRefresh?: { result: Promise<RTCIceServer[]>; finish(servers?: RTCIceServer[]): void };
+  private videoHeight: NativeCaptureVideoHeight = 1080;
+  private maxVideoHeight: NativeCaptureVideoHeight = 1080;
+  private pendingVideoHeight?: NativeCaptureVideoHeight;
+  private videoHeightFailed = false;
+  private videoHeightTimer?: ReturnType<typeof setTimeout>;
+  private applyingVideoHeight = false;
 
   constructor(private readonly attachment: PersonalSession, private readonly options: {
     account: PersonalAccount;
@@ -73,7 +86,9 @@ export class PersonalRemoteSession {
   getPlayback(): PersonalViewerSnapshot | undefined {
     if (!this.viewer || !this.remoteViewer || !this.confirmPlayback) return undefined;
     return { controller: this.remoteViewer, transport: this.viewer.getState(),
-      stream: this.viewer.getStream() ?? undefined, control: this.remoteViewer.getSnapshot(), confirmPlayback: this.confirmPlayback };
+      stream: this.viewer.getStream() ?? undefined, control: this.remoteViewer.getSnapshot(), confirmPlayback: this.confirmPlayback,
+      videoHeight: this.videoHeight, maxVideoHeight: this.maxVideoHeight, pendingVideoHeight: this.pendingVideoHeight,
+      videoHeightFailed: this.videoHeightFailed, setVideoHeight: this.setVideoHeight, getVideoStatsSource: this.getVideoStatsSource };
   }
 
   async receive(message: PersonalSignal | PersonalIceServers): Promise<void> {
@@ -91,6 +106,19 @@ export class PersonalRemoteSession {
           break;
         case 'media-ready': this.share?.handleMediaReady(from, message.generation); break;
         case 'retry': this.share?.handleRetry(from, message.iceRestartGeneration, 'route' in message ? message.route : undefined); break;
+        case 'video-resolution':
+          if (this.role === 'host') await this.applyVideoHeight(message.videoHeight);
+          break;
+        case 'video-resolution-state':
+          if (this.role === 'viewer') {
+            clearTimeout(this.videoHeightTimer);
+            this.videoHeightFailed = this.pendingVideoHeight !== undefined && this.pendingVideoHeight !== message.videoHeight;
+            this.pendingVideoHeight = undefined;
+            this.videoHeight = message.videoHeight;
+            this.maxVideoHeight = message.maxVideoHeight;
+            this.options.changed();
+          }
+          break;
         case 'ice-servers':
           this.iceServers = message.iceServers;
           this.viewer?.updateIceServers(this.iceServers);
@@ -108,6 +136,7 @@ export class PersonalRemoteSession {
     clearTimeout(this.deadline);
     clearTimeout(this.controlRetryTimer);
     clearTimeout(this.iceRefreshTimer);
+    clearTimeout(this.videoHeightTimer);
     this.iceRefresh?.finish();
     for (const stop of this.unsubscribe.splice(0)) stop();
     this.remoteViewer?.setSignalingAvailable(false);
@@ -130,6 +159,40 @@ export class PersonalRemoteSession {
 
   private end(reason: 'stopped' | 'unavailable'): void {
     if (!this.lifetime.signal.aborted) this.options.ended(reason);
+  }
+
+  private getVideoStatsSource = () => this.viewer?.getVideoStatsSource();
+
+  private setVideoHeight = (height: NativeCaptureVideoHeight): void => {
+    if (this.role !== 'viewer' || this.lifetime.signal.aborted || this.remoteViewer?.getSnapshot()?.phase !== 'active'
+      || height === this.videoHeight || height > this.maxVideoHeight || this.pendingVideoHeight !== undefined) return;
+    if (!this.send({ type: 'video-resolution', sessionId: this.id, videoHeight: height })) return;
+    this.pendingVideoHeight = height;
+    this.videoHeightFailed = false;
+    this.options.changed();
+    this.videoHeightTimer = setTimeout(() => {
+      this.pendingVideoHeight = undefined;
+      this.videoHeightFailed = true;
+      this.options.changed();
+    }, VIDEO_RESOLUTION_TIMEOUT_MS);
+  };
+
+  private sendVideoHeight(): void {
+    if (this.maxVideoHeight === 2160) {
+      this.send({ type: 'video-resolution-state', sessionId: this.id, videoHeight: this.videoHeight, maxVideoHeight: 2160 });
+    } else this.send({ type: 'video-resolution-state', sessionId: this.id, videoHeight: 1080, maxVideoHeight: 1080 });
+  }
+
+  private async applyVideoHeight(height: NativeCaptureVideoHeight): Promise<void> {
+    if (this.applyingVideoHeight) return;
+    if (height !== this.videoHeight && height <= this.maxVideoHeight && this.remoteHost?.getSnapshot()?.phase === 'active') {
+      this.applyingVideoHeight = true;
+      try {
+        if (await this.share?.setPersonalVideoHeight?.(this.peer.id, height)) this.videoHeight = height;
+      } catch { /* Report the previous setting and keep the session open. */ }
+      finally { this.applyingVideoHeight = false; }
+    }
+    this.sendVideoHeight();
   }
 
   private get iceTransportPolicy(): RTCIceTransportPolicy {
@@ -249,7 +312,9 @@ export class PersonalRemoteSession {
       }, { video: { frameRate: profile.frameRate } }, this.lifetime.signal);
       if (this.lifetime.signal.aborted) { stream.getTracks().forEach(track => track.stop()); return; }
       this.stream = stream;
-      stream.getVideoTracks()[0].contentHint = profile.contentHint;
+      const track = stream.getVideoTracks()[0];
+      track.contentHint = profile.contentHint;
+      this.maxVideoHeight = getNativeCaptureVideoHeight(track) ?? 1080;
       let controlRelease: Promise<void> | undefined;
       const controlHost: ClientHost = {
         platform: host.platform,
@@ -280,7 +345,7 @@ export class PersonalRemoteSession {
         } else if (this.controlled && !this.recovering && !remote.getSnapshot()) this.end('stopped');
       }));
       this.screenEnded = () => this.end('stopped');
-      stream.getVideoTracks()[0].addEventListener('ended', this.screenEnded, { once: true });
+      track.addEventListener('ended', this.screenEnded, { once: true });
       remote.setSignalingAvailable(true);
       this.share = createP2pShareController({
         slug: sessionId,
@@ -305,8 +370,10 @@ export class PersonalRemoteSession {
       if (this.lifetime.signal.aborted) return;
       await this.share.start(stream, {
         codec: 'auto', encodingEngine: 'native-auto', nativeCapture: true,
-        frameRate: profile.frameRate, maxBitrate: readScreenBitrate(), degradationPreference: profile.degradationPreference
+        frameRate: profile.frameRate, maxBitrate: readScreenBitrate(), maxVideoHeight: this.videoHeight,
+        degradationPreference: profile.degradationPreference
       }, [{ identity: this.peer.id, nickname: this.peer.label }]);
+      this.sendVideoHeight();
     } catch { this.end('unavailable'); }
   }
 }

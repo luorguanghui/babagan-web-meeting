@@ -121,6 +121,100 @@ class GpuVideoSettingsTest(unittest.TestCase):
         self.assertEqual(gpu._select_desktop_input(bridge['secure_pad'], info, True), 'ok')
         bridge['selector'].set_property.assert_called_once_with('active-pad', bridge['secure_pad'])
 
+    @staticmethod
+    def secure_packet(kind, width, height, data):
+        return (gpu_video._SECURE_HEADER.pack(gpu_video._SECURE_MAGIC, kind, width, height, 0, len(data)), data)
+
+    def secure_pipe_bridge(self):
+        bridge = {key: Mock() for key in ('secure_bgra', 'dxgi_pad', 'secure_pad', 'selector', 'pipeline', 'secure_src')}
+        bridge.update(config={'pipe': 'test pipe', 'token': 'test token'}, width=2, height=2, fps=60)
+        clock = bridge['pipeline'].get_clock.return_value
+        clock.get_time.return_value = 200
+        bridge['pipeline'].get_base_time.return_value = 100
+        gpu = self.cursor_source(secure_bridge=bridge)
+        gpu.gst.SECOND = 1_000_000_000
+        gpu.gst.Buffer = Mock()
+        return gpu, bridge, clock
+
+    def read_secure_packets(self, gpu, packets):
+        with patch.object(gpu_video, '_WinPipeClient') as pipe:
+            pipe.return_value.read_exact.side_effect = lambda _size: next(packets, None)
+            gpu._run_secure_reader()
+
+    def test_secure_pipe_keeps_the_latest_frame_until_the_viewer_resets_its_cursor(self):
+        gpu, bridge, clock = self.secure_pipe_bridge()
+        self.assertTrue(gpu.request_cursor_mode(False, 1))
+
+        def packets():
+            yield from self.secure_packet(1, 0, 0, b'\x01Winlogon')
+            yield from self.secure_packet(2, 2, 2, b'\x01' * 16)
+            yield from self.secure_packet(2, 2, 2, b'\x02' * 16)
+            bridge['secure_src'].emit.assert_not_called()
+
+            clock.get_time.return_value = 300
+            self.assertTrue(gpu.request_cursor_mode(True, 2))
+            frame = gpu.gst.Buffer.new_allocate.return_value
+            bridge['secure_src'].emit.assert_called_once_with('push-buffer', frame)
+            frame.fill.assert_called_once_with(0, b'\x02' * 16)
+            self.assertEqual(frame.pts, 200)
+
+        self.read_secure_packets(gpu, packets())
+
+    def test_late_cursor_reset_does_not_release_a_frame_after_secure_desktop_ends(self):
+        gpu, bridge, _clock = self.secure_pipe_bridge()
+        self.assertTrue(gpu.request_cursor_mode(False, 1))
+
+        def packets():
+            yield from self.secure_packet(1, 0, 0, b'\x01Winlogon')
+            yield from self.secure_packet(2, 2, 2, b'\x01' * 16)
+            yield from self.secure_packet(1, 0, 0, b'\x00Default')
+            self.assertFalse(gpu.cursor_separation_available)
+            self.assertTrue(gpu.request_cursor_mode(True, 2))
+            bridge['secure_src'].emit.assert_not_called()
+
+        self.read_secure_packets(gpu, packets())
+
+    def test_selector_rejects_a_queued_frame_from_an_earlier_secure_desktop(self):
+        gpu, bridge, _clock = self.secure_pipe_bridge()
+        gpu.request_keyframe = Mock()
+
+        def packets():
+            yield from self.secure_packet(1, 0, 0, b'\x01Winlogon')
+            yield from self.secure_packet(2, 2, 2, b'\x01' * 16)
+            previous_frame = bridge['secure_src'].emit.call_args.args[1]
+            yield from self.secure_packet(1, 0, 0, b'\x00Default')
+            yield from self.secure_packet(1, 0, 0, b'\x01Winlogon')
+            info = SimpleNamespace(get_buffer=lambda: previous_frame)
+            self.assertEqual(gpu._select_desktop_input(bridge['secure_pad'], info, True), 'drop')
+
+        self.read_secure_packets(gpu, packets())
+
+    def test_secure_capture_recovery_waits_for_a_fresh_cursor_free_sample(self):
+        gpu, bridge, _clock = self.secure_pipe_bridge()
+        gpu.request_keyframe = Mock()
+        self.assertTrue(gpu.request_cursor_mode(False, 1))
+        gpu._clean_capture.frame.side_effect = RuntimeError('lost capture')
+        self.assertEqual(self.capture_frame(gpu, 100), 'drop')
+        gpu._clean_capture.frame.side_effect = None
+
+        def packets():
+            yield from self.secure_packet(1, 0, 0, b'\x01Winlogon')
+            self.assertFalse(gpu.cursor_separation_available)
+            self.assertTrue(gpu.request_cursor_mode(True, 2))
+            yield from self.secure_packet(1, 0, 0, b'\x00Default')
+            self.assertFalse(gpu.prepare_cursor_separation())
+
+        self.read_secure_packets(gpu, packets())
+
+        self.assertFalse(gpu.prepare_cursor_separation())
+        self.assertEqual(self.capture_frame(gpu, 120), 'ok')
+        self.assertEqual(gpu._select_desktop_input(bridge['dxgi_pad'], self.info, False), 'ok')
+        gpu._clean_capture.pull_sample.return_value = None
+        self.assertFalse(gpu.prepare_cursor_separation())
+        gpu._clean_capture.pull_sample.return_value = Mock()
+        self.assertTrue(gpu.prepare_cursor_separation())
+        self.assertTrue(gpu.request_cursor_mode(False, 3))
+
     def test_failed_clean_frame_never_substitutes_the_embedded_dxgi_frame(self):
         gpu = self.cursor_source()
         self.assertTrue(gpu.request_cursor_mode(False, 1))
@@ -373,6 +467,12 @@ class GpuVideoRecoveryTest(unittest.TestCase):
 @unittest.skipUnless(os.name == 'nt', 'Direct3D11 needs Windows')
 class SecureDesktopHandoffTest(unittest.TestCase):
     def test_decodes_a_single_secure_frame_without_running_the_signaling_loop(self):
+        self._check_secure_handoff(1920, 1080)
+
+    def test_keeps_2160p_during_secure_capture_handoff(self):
+        self._check_secure_handoff(3840, 2160)
+
+    def _check_secure_handoff(self, width, height):
         try:
             from gstreamer_libs import setup_python_environment
         except ImportError:
@@ -387,8 +487,8 @@ class SecureDesktopHandoffTest(unittest.TestCase):
         if not all(Gst.ElementFactory.find(name) for name in factories) or 'h265' not in gpu_video.probe(Gst):
             self.skipTest('The Direct3D11 H.265 NVENC and RTP test requirements are unavailable')
 
-        width, height = 1920, 1080
         ordinary_seen, secure_seen, ordinary_resumed, resume = (Event() for _ in range(4))
+        secure_sizes = set()
         ordinary_source = Gst.ElementFactory.make('d3d11testsrc')
         ordinary_source.set_property('is-live', True)
         Gst.util_set_object_arg(ordinary_source, 'pattern', 'black')
@@ -420,6 +520,8 @@ class SecureDesktopHandoffTest(unittest.TestCase):
             buffer = sample.get_buffer()
             pixel = buffer.extract_dup((height // 2 * width + width // 2) * 3, 3)
             if pixel[1] > 180 and max(pixel[0], pixel[2]) < 50:
+                geometry = sample.get_caps().get_structure(0)
+                secure_sizes.add((geometry.get_value('width'), geometry.get_value('height')))
                 secure_seen.set()
             elif secure_seen.is_set():
                 ordinary_resumed.set()
@@ -462,6 +564,7 @@ class SecureDesktopHandoffTest(unittest.TestCase):
                 reader.start()
                 self.assertTrue(ordinary_seen.wait(5), 'The ordinary desktop frame never decoded')
                 self.assertTrue(secure_seen.wait(5), 'The only secure desktop frame was lost')
+                self.assertEqual(secure_sizes, {(width, height)})
                 self.assertEqual(capture_profile, [(1356, 762, 60)])
                 secure_stats = capture.stats()
                 self.assertEqual(secure_stats['lastKeyEventOutputPtsNs'], secure_stats['lastKeyEventRequestedPtsNs'])

@@ -71,6 +71,11 @@
   border-radius: .85rem;
 }
 .personal-session .remote-control-bar .remote-control-active-label { display: none; }
+.personal-session-settings { --panel-width: 26rem; --mobile-status-height: 0px; }
+.personal-session-settings .meeting-drawer { width: min(100%, var(--panel-width)); }
+.personal-resolution-settings { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .5rem 1rem; align-items: center; padding: 0 24px 1rem; }
+.personal-resolution-settings select { min-height: 44px; }
+.personal-resolution-settings p { grid-column: 1 / -1; margin: 0; color: var(--muted); font-size: .8rem; }
 @media (min-width: 621px) and (max-height: 500px) and (orientation: landscape) {
   .personal-session .screen-stage:has(> .remote-control-bar[data-touch-controls]):not(:fullscreen, [data-fullscreen]) {
     grid-template-columns: minmax(0, 1fr) auto min(36%, 20rem);
@@ -91,4 +96,6 @@
   .personal-device { display: grid; grid-template-columns: auto minmax(0, 1fr); }
   .personal-device .personal-actions { grid-column: 2; }
   .personal-session { padding: .6rem; }
+  .personal-session-settings .meeting-drawer { bottom: env(safe-area-inset-bottom); max-height: 85dvh; width: 100%; }
+  .personal-resolution-settings { padding-inline: 20px; }
 }

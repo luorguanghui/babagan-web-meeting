@@ -170,6 +170,7 @@ class SenderProtocolTest(unittest.TestCase):
         active = sender.Sender((Mock(), Mock(), Mock(), Mock(), Mock()), Mock())
         active.pipeline = Mock()
         active.gpu_video = Mock(cursor_separation_available=False)
+        active.gpu_video.prepare_cursor_separation.side_effect = lambda: active.gpu_video.cursor_separation_available
         active.cursor_shape_probe = Mock(return_value='arrow')
         active.cursor_negotiated = True
         active.can_send_control = Mock(return_value=True)
@@ -193,6 +194,25 @@ class SenderProtocolTest(unittest.TestCase):
             self.assertFalse(recheck())
         self.assertFalse(recheck())
         self.assertEqual(active.events.emit.call_args_list[-1], call('cursor-available', epoch=6))
+
+    def test_cursor_recovery_keeps_video_mode_while_wgc_is_starting(self):
+        active = sender.Sender((Mock(), Mock(), Mock(), Mock(), Mock()), Mock())
+        active.pipeline = Mock()
+        active.gpu_video = Mock(cursor_separation_available=True)
+        active.gpu_video.prepare_cursor_separation.return_value = False
+        active.cursor_negotiated = True
+        active.can_send_control = Mock(return_value=True)
+        active.cursor_unavailable(5)
+        active.command({'type': 'cursor-mode', 'epoch': 6, 'showCursor': True})
+        active.gpu_video.take_cursor_mode_applied.return_value = {'epoch': 1, 'showCursor': True, 'rtpTimestamp': 3200}
+        self.assertFalse(active.publish_cursor_mode())
+
+        _, recheck = active.glib.timeout_add.call_args.args
+        with patch.object(sender.time, 'monotonic', side_effect=(1.0, 1.25)):
+            self.assertTrue(recheck())
+            self.assertTrue(recheck())
+        self.assertEqual(active.events.emit.call_args_list[-1],
+                         call('cursor-mode-applied', epoch=6, showCursor=True, rtpTimestamp=3200))
 
     def test_relay_only_creates_control_channels_for_personal_capture(self):
         for allowed in (False, True):

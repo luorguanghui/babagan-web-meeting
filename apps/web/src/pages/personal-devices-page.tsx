@@ -1,13 +1,17 @@
-import { Monitor, Smartphone, Globe2 } from 'lucide-react';
+import { Monitor, Smartphone, Globe2, Settings2 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import type { PersonalDevice } from '@meeting/contracts';
 
 import { useAccount } from '../account/account-context.js';
 import { useClientHost } from '../client/client-host.js';
+import { MeetingDrawer } from '../components/meeting-drawer.js';
 import { ScreenStage } from '../components/screen-stage.js';
+import { WebRtcStatsPanel } from '../components/webrtc-stats-panel.js';
 import { useI18n } from '../i18n/i18n.js';
 import { usePersonalDevices } from '../personal/personal-devices-context.js';
+import type { PersonalViewerSnapshot } from '../personal/personal-remote-session.js';
+import { usePersonalRtcStats } from '../personal/use-personal-rtc-stats.js';
 import './personal-devices-page.css';
 
 export function PersonalDevicesPage() {
@@ -18,6 +22,8 @@ export function PersonalDevicesPage() {
   const [relayOnly, setRelayOnly] = useState(false);
   const [removing, setRemoving] = useState<string>();
   const [removeError, setRemoveError] = useState(false);
+  const [settingsFor, setSettingsFor] = useState<PersonalViewerSnapshot['controller']>();
+  const settingsButton = useRef<HTMLButtonElement>(null);
 
   async function remove(device: PersonalDevice) {
     setRemoving(device.id);
@@ -31,11 +37,19 @@ export function PersonalDevicesPage() {
   const readiness = snapshot.nativeStatus;
   const active = snapshot.active;
   const viewer = active?.viewer;
+  const settingsOpen = viewer !== undefined && settingsFor === viewer.controller && viewer.stream !== undefined;
+  const { snapshot: rtcStats, actualVideo, mode, turnProvider } = usePersonalRtcStats(settingsOpen, viewer?.getVideoStatsSource);
+  const rtcMode = mode ?? (viewer?.transport === 'p2p' || viewer?.transport === 'turn' ? viewer.transport : 'negotiating');
   const control = viewer?.control;
   const hasControlBar = viewer?.stream && control?.phase === 'active';
   const playbackRef = useRef<HTMLVideoElement>(null);
   const stream = viewer?.stream;
   const confirmPlayback = viewer?.confirmPlayback;
+  const settingsAction = viewer?.stream && <button ref={settingsButton} type="button" className="secondary remote-control-toolbar-button"
+    aria-label={t('personal.videoSettings')} aria-haspopup="dialog" title={t('personal.videoSettings')}
+    onClick={() => setSettingsFor(viewer.controller)}>
+    <Settings2 size={18} aria-hidden="true" /><span>{t('personal.videoSettings')}</span>
+  </button>;
 
   useEffect(() => {
     const video = playbackRef.current;
@@ -67,11 +81,35 @@ export function PersonalDevicesPage() {
               : control?.phase === 'active'
                 ? t(viewer?.transport === 'turn' ? 'personal.connectedRelay' : viewer?.transport === 'p2p' ? 'personal.connectedDirect' : 'personal.connected')
                 : t('personal.connecting')}</p></div>
-            {!hasControlBar && <button className="secondary" type="button" onClick={() => directory?.stop()}>{t('personal.stop')}</button>}
+            {!hasControlBar && <div className="personal-actions">
+              {settingsAction}
+              <button className="secondary" type="button" onClick={() => directory?.stop()}>{t('personal.stop')}</button>
+            </div>}
           </div>
           {active.role === 'viewer' && <ScreenStage stream={viewer?.stream} shareIdentity={active.peer.id}
             sharerName={active.peer.label} muted={true} sourcePending={!viewer?.stream} playbackRef={playbackRef} waitForVideoFrame
-            remoteControl={hasControlBar ? { viewer: viewer.controller, status: control } : undefined} />}
+            remoteControl={hasControlBar ? { viewer: viewer.controller, status: control, extraActions: settingsAction } : undefined}>
+            {settingsOpen && <div className="personal-session-settings">
+              <MeetingDrawer title={t('personal.videoSettings')} closeLabel={t('controls.closePanel')}
+                onClose={() => setSettingsFor(undefined)} returnFocusRef={settingsButton}>
+                <div className="personal-resolution-settings">
+                  <label htmlFor="personal-video-height">{t('personal.videoHeight')}</label>
+                  <select id="personal-video-height" value={viewer.pendingVideoHeight ?? viewer.videoHeight}
+                    disabled={control?.phase !== 'active' || viewer.maxVideoHeight === 1080 || viewer.pendingVideoHeight !== undefined}
+                    onChange={event => viewer.setVideoHeight(event.target.value === '2160' ? 2160 : 1080)}>
+                    <option value={1080}>1080p</option>
+                    <option value={2160} disabled={viewer.maxVideoHeight === 1080}>2160p</option>
+                  </select>
+                  {viewer.pendingVideoHeight !== undefined ? <p role="status">{t('personal.videoHeightChanging')}</p>
+                    : viewer.videoHeightFailed ? <p role="status">{t('personal.videoHeightFailed')}</p>
+                    : viewer.maxVideoHeight === 1080 ? <p>{t('personal.videoHeightLimited')}</p>
+                    : <p>{t('personal.videoHeightHint')}</p>}
+                </div>
+                <WebRtcStatsPanel embedded requestedCodec="auto" snapshot={rtcStats} actualVideo={actualVideo}
+                  mode={rtcMode} turnProvider={turnProvider} />
+              </MeetingDrawer>
+            </div>}
+          </ScreenStage>}
         </section>}
         {!active && <section className="personal-list" aria-label={t('personal.heading')}>
           <div className="personal-section-header">

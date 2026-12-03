@@ -1,11 +1,12 @@
 import { execFile, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { NATIVE_VIDEO_CODECS, P2P_MESSAGE_MAX_BYTES, REMOTE_CONTROL_MESSAGE_LIMIT, REMOTE_MOTION_MESSAGE_LIMIT, screenVideoBitrateBudget,
-  type NativeCaptureFormat, type NativeCaptureGpuFormat, type NativeVideoCodec } from '@meeting/contracts';
+  type NativeCaptureFormat, type NativeCaptureGpuFormat, type NativeCaptureVideoHeight, type NativeVideoCodec } from '@meeting/contracts';
 import { WebSocket, type RawData } from 'ws';
 import type { CaptureNvencStreams, NativeNvencSubscription } from './nvenc-http.js';
 import type { NvencFrame } from './nvenc.js';
 import type { SecureCaptureConfig } from './capture.js';
+import { captureOutputSize } from './gpu-capture.js';
 
 const maxPeers = 4;
 const maxAudioBytes = 4096;
@@ -29,12 +30,13 @@ export interface NativeRtpStart {
   remoteControl: boolean;
   iceServers: NativeIceServer[];
   iceTransportPolicy: 'all' | 'relay';
+  maxVideoHeight?: NativeCaptureVideoHeight;
 }
 export type NativeRtpCommand = NativeRtpStart | { type: 'answer'; sdp: string }
   | { type: 'candidate'; candidate: NativeCandidate | null } | { type: 'control'; message: string }
   | { type: 'bitrate'; maxBitrate: number }
   | { type: 'cursor-mode'; epoch: number; showCursor: boolean };
-type SidecarStart = NativeRtpStart & { allowRelayControl?: true };
+type SidecarStart = Omit<NativeRtpStart, 'maxVideoHeight'> & { allowRelayControl?: true };
 type SidecarCommand = Exclude<NativeRtpCommand, NativeRtpStart>;
 type RtpFormat = NativeCaptureFormat | NativeCaptureGpuFormat;
 interface GpuRtpOptions { monitorHandle: string; secureCapture?: SecureCaptureConfig }
@@ -83,15 +85,19 @@ function command(value: unknown): NativeRtpCommand | undefined {
   if (!record(value)) return undefined;
   const fields = Object.keys(value).length;
   switch (value.type) {
-    case 'start':
-      if (fields === 7 && NATIVE_VIDEO_CODECS.some(codec => codec === value.codec) && bitrate(value.maxBitrate)
+    case 'start': {
+      const maxVideoHeight = value.maxVideoHeight;
+      if (maxVideoHeight !== undefined && maxVideoHeight !== 1080 && maxVideoHeight !== 2160) break;
+      if (fields === 7 + Number(maxVideoHeight !== undefined) && NATIVE_VIDEO_CODECS.some(codec => codec === value.codec) && bitrate(value.maxBitrate)
         && typeof value.audio === 'boolean' && typeof value.remoteControl === 'boolean'
         && (value.iceTransportPolicy === 'all' || value.iceTransportPolicy === 'relay')
         && Array.isArray(value.iceServers) && value.iceServers.length <= 8 && value.iceServers.every(iceServer)) {
         return { type: 'start', codec: value.codec as NativeVideoCodec, maxBitrate: value.maxBitrate, audio: value.audio,
-          remoteControl: value.remoteControl, iceServers: value.iceServers, iceTransportPolicy: value.iceTransportPolicy };
+          remoteControl: value.remoteControl, iceServers: value.iceServers, iceTransportPolicy: value.iceTransportPolicy,
+          ...(maxVideoHeight === undefined ? {} : { maxVideoHeight }) };
       }
       break;
+    }
     case 'answer':
       if (fields === 2 && boundedText(value.sdp, maxControlBytes) && /^v=0\r?\n/.test(value.sdp)) return { type: 'answer', sdp: value.sdp };
       break;
@@ -184,6 +190,8 @@ export class CaptureGstreamerRtpSessions {
     if (!next) throw new Error('Invalid control');
     if (next.type === 'start') {
       if (client.settings || !this.codecs.includes(next.codec)) throw new Error('Unavailable encoder');
+      if (next.maxVideoHeight !== undefined && (!this.input.allowRelayControl || this.format.format !== 'D3D11'
+        || this.format.maxVideoHeight === undefined)) throw new Error('Unauthorized peer resolution');
       if (videoBudget(next) < minimumVideoBitrate) {
         this.fail(client, 'The selected wire bitrate is too low for native RTP.'); return;
       }
@@ -218,9 +226,13 @@ export class CaptureGstreamerRtpSessions {
     const gpu = 'monitorHandle' in this.input
       ? { monitorHandle: this.input.monitorHandle, ...(secureCapture ? { secureCapture } : {}) }
       : undefined;
+    const { maxVideoHeight, ...peerSettings } = settings;
+    const size = maxVideoHeight === undefined ? undefined : captureOutputSize(this.format, maxVideoHeight);
+    if (maxVideoHeight !== undefined && !size) throw new Error('Unsupported native RTP geometry');
+    const format = size ? { ...this.format, ...size } : this.format;
     // The browser start envelope has no field that upgrades an attended capture.
-    const sidecarStart: SidecarStart = this.input.allowRelayControl ? { ...settings, allowRelayControl: true } : settings;
-    const peer = this.runtime.start(this.format, sidecarStart, event => {
+    const sidecarStart: SidecarStart = this.input.allowRelayControl ? { ...peerSettings, allowRelayControl: true } : peerSettings;
+    const peer = this.runtime.start(format, sidecarStart, event => {
       if (!this.clients.has(client)) return;
       if (event.type === 'offer') {
         clearTimeout(client.timer);

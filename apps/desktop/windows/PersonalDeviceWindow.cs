@@ -194,7 +194,8 @@ namespace Babagan {
         captureStartup.Start();
         updater.ActivityChanged();
         granted = true;
-        return new { sessionId, mode = "native", port = grant.Port, token = grant.Token, personalGpuPreview = true };
+        return new { sessionId, mode = "native", port = grant.Port, token = grant.Token,
+          personalGpuPreview = true, personalVideoResolution = true };
       } finally {
         if (!granted && personalCapture == active) StopPersonalCapture();
       }

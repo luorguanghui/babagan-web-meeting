@@ -1,6 +1,7 @@
 import { NATIVE_CAPTURE_HEADER_BYTES, NATIVE_CAPTURE_MAX_PIXELS, NATIVE_CAPTURE_PACKET_MAGIC,
   NATIVE_CAPTURE_PROTOCOL, NATIVE_CAPTURE_RAW_PREVIEW_LEASE_MS, NATIVE_RTP_PROTOCOL, NATIVE_VIDEO_CODECS, type NativeVideoCodec, type NativeCaptureCounters, type NativeCaptureFormat, type NativeCaptureSourceProof,
-  type NativeCaptureGpuFormat, type NativeCaptureRawFrameRate, type NativeCaptureSourcePolicy, type NativeCaptureStart, type VerifyPersonalHost } from '@meeting/contracts';
+  type NativeCaptureGpuFormat, type NativeCaptureRawFrameRate, type NativeCaptureSourcePolicy, type NativeCaptureStart,
+  type NativeCaptureVideoHeight, type VerifyPersonalHost } from '@meeting/contracts';
 import { ClientHostError, type ClientHost } from '../client/host-bridge.js';
 import { abortableCapture, captureAborted, stopCaptureStream } from './capture-abort.js';
 import { NativeWorkerPacer, localNativePacer, type NativePacer } from './worker-pacer.js';
@@ -15,6 +16,10 @@ const nativeTracks = new WeakSet<MediaStreamTrack>();
 const nativePacing = new WeakMap<MediaStreamTrack, { pacer: NativePacer; channel?: NativeHttpChannel }>();
 const nativeSources = new WeakMap<MediaStreamTrack, NativeCaptureSourceProof>();
 const nativeRtpSources = new WeakMap<MediaStreamTrack, NativeRtpSource>();
+const nativeVideoHeights = new WeakMap<MediaStreamTrack, NativeCaptureVideoHeight>();
+export function getNativeCaptureVideoHeight(track: MediaStreamTrack): NativeCaptureVideoHeight | undefined {
+  return track.readyState === 'ended' ? undefined : nativeVideoHeights.get(track);
+}
 export function getNativeRtpSource(track: MediaStreamTrack): NativeRtpSource | undefined {
   return track.readyState === 'ended' ? undefined : nativeRtpSources.get(track);
 }
@@ -86,6 +91,7 @@ interface NativeVideoDependencies {
   signal?: AbortSignal;
   sourcePolicy?: NativeCaptureSourcePolicy;
   previewId?: string;
+  captureHeight?: NativeCaptureVideoHeight;
 }
 function createNativeGenerator(): MediaStreamTrack & { writable: WritableStream<VideoFrame> } {
   const Generator = (globalThis as unknown as {
@@ -117,8 +123,14 @@ function parseFormat(message: Record<string, unknown>, frameRate: number,
   const nativeCodecs = statsId && Array.isArray(advertised) ? NATIVE_VIDEO_CODECS.filter(codec => advertised.includes(codec)) : undefined;
   const advertisedRtp = message.nativeRtpCodecs;
   const nativeRtpCodecs = statsId && Array.isArray(advertisedRtp) ? NATIVE_VIDEO_CODECS.filter(codec => advertisedRtp.includes(codec)) : undefined;
+  const maxVideoHeight = message.maxVideoHeight;
+  if (maxVideoHeight !== undefined && (maxVideoHeight !== 1080 && maxVideoHeight !== 2160
+    || !source || Math.min(width, height) > maxVideoHeight)) {
+    throw new NativeCaptureError('protocol', 'Native capture returned an invalid video height limit.');
+  }
   return { type: 'format', format: expected, width, height, frameRate: frameRate as 30 | 60,
     ...(source ? { source } : {}), ...(statsId ? { statsId } : {}),
+    ...(maxVideoHeight ? { maxVideoHeight } : {}),
     ...(statsId && message.rawFrameRateControl === true ? { rawFrameRateControl: true as const } : {}),
     ...(nativeCodecs ? { nativeCodecs } : {}),
     ...(nativeRtpCodecs?.length ? { nativeRtpCodecs } : {}),
@@ -280,12 +292,13 @@ class NativeHttpChannel extends EventTarget implements NativeFrameChannel {
     }
     return buffer;
   }
-  private async receive({ frameRate, sourcePolicy, gpuRtp }: NativeCaptureStart): Promise<void> {
+  private async receive({ frameRate, sourcePolicy, gpuRtp, captureHeight }: NativeCaptureStart): Promise<void> {
     const path = this.previewId ? `/capture-preview/${this.previewId}` : '/frames-http';
     const response = await this.request(`http://127.0.0.1:${this.connection.port}${path}`, {
       method: 'POST', mode: 'cors', credentials: 'omit', cache: 'no-store', signal: this.abort.signal,
       headers: { Authorization: `Bearer ${this.connection.token}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ frameRate, ...(sourcePolicy ? { sourcePolicy } : {}), ...(gpuRtp ? { gpuRtp } : {}) })
+      body: JSON.stringify({ frameRate, ...(sourcePolicy ? { sourcePolicy } : {}), ...(gpuRtp ? { gpuRtp } : {}),
+        ...(captureHeight ? { captureHeight } : {}) })
     });
     if (!response.ok || !response.body) {
       void response.body?.cancel().catch(() => undefined);
@@ -316,7 +329,8 @@ class NativeHttpChannel extends EventTarget implements NativeFrameChannel {
 
 /** Bind native RTP to the already-consented browser screen, with no raw frame delivery. */
 function openGpuRtpTrack(connection: NativeCaptureConnection, frameRate: 30 | 60,
-  track: MediaStreamTrack, signal: AbortSignal, preview: { constraints: MediaTrackConstraints } | { onDemand: true }): Promise<MediaStreamTrack> {
+  track: MediaStreamTrack, signal: AbortSignal,
+  preview: { constraints: MediaTrackConstraints } | { onDemand: true; captureHeight?: NativeCaptureVideoHeight }): Promise<MediaStreamTrack> {
   return new Promise((resolve, reject) => {
     const channel = new NativeHttpChannel(connection, globalThis.fetch.bind(globalThis));
     const lifetime = new AbortController();
@@ -326,6 +340,7 @@ function openGpuRtpTrack(connection: NativeCaptureConnection, frameRate: 30 | 60
     let requestedRate: NativeCaptureRawFrameRate | undefined;
     let ratePending: Promise<void> | undefined;
     const constraints = 'constraints' in preview ? preview.constraints : undefined;
+    const captureHeight = 'onDemand' in preview ? preview.captureHeight : undefined;
     const setRawFrameRate = (rate: NativeCaptureRawFrameRate): Promise<void> => {
       requestedRate = rate;
       if (ratePending) return ratePending;
@@ -351,6 +366,7 @@ function openGpuRtpTrack(connection: NativeCaptureConnection, frameRate: 30 | 60
       channel.close();
       if (ready) {
         nativeRtpSources.delete(track);
+        nativeVideoHeights.delete(track);
         nativeSources.delete(track);
         nativeTracks.delete(track);
         originalStop();
@@ -364,7 +380,7 @@ function openGpuRtpTrack(connection: NativeCaptureConnection, frameRate: 30 | 60
     signal.addEventListener('abort', abort, { once: true });
     track.addEventListener('ended', ended, { once: true });
     channel.addEventListener('open', () => channel.send(JSON.stringify({
-      type: 'start', frameRate, sourcePolicy: 'single-active-monitor', gpuRtp: true
+      type: 'start', frameRate, sourcePolicy: 'single-active-monitor', gpuRtp: true, ...(captureHeight ? { captureHeight } : {})
     })));
     channel.addEventListener('error', event => {
       const error = (event as CustomEvent).detail;
@@ -381,9 +397,11 @@ function openGpuRtpTrack(connection: NativeCaptureConnection, frameRate: 30 | 60
         if (lifetime.signal.aborted) return;
         const statsId = format.statsId;
         const endpoint = `ws://127.0.0.1:${connection.port}/rtp/${statsId}`;
+        const maxVideoHeight = captureHeight && format.maxVideoHeight && format.maxVideoHeight <= captureHeight
+          ? format.maxVideoHeight : undefined;
         let rawVideo: Promise<MediaStreamTrack> | undefined;
         const openBrowserVideo = () => rawVideo ??= openNativeVideoTrack(connection, frameRate, {
-          signal: lifetime.signal, sourcePolicy: 'single-active-monitor', previewId: statsId
+          signal: lifetime.signal, sourcePolicy: 'single-active-monitor', previewId: statsId, captureHeight: maxVideoHeight
         }).then(raw => {
           const settings = raw.getSettings.bind(raw);
           raw.getSettings = () => ({ ...settings(), displaySurface: 'monitor' });
@@ -392,7 +410,9 @@ function openGpuRtpTrack(connection: NativeCaptureConnection, frameRate: 30 | 60
           return raw;
         });
         nativeSources.set(track, format.source);
+        if (maxVideoHeight) nativeVideoHeights.set(track, maxVideoHeight);
         nativeRtpSources.set(track, { codecs: format.nativeRtpCodecs, signal: lifetime.signal,
+          maxVideoHeight,
           ...(constraints ? { setRawFrameRate } : { openBrowserVideo }),
           open: () => new WebSocket(endpoint, [NATIVE_RTP_PROTOCOL, `auth.${connection.token}`]) });
         if (!constraints) {
@@ -448,7 +468,8 @@ export function openNativeVideoTrack(connection: NativeCaptureConnection, frameR
         nativePacing.set(track, { pacer: pacer!, channel: socket instanceof NativeHttpChannel ? socket : undefined });
         socket.binaryType = 'arraybuffer';
         socket.addEventListener('open', () => { if (!closed) socket!.send(JSON.stringify({ type: 'start', frameRate,
-          ...(deps.sourcePolicy ? { sourcePolicy: deps.sourcePolicy } : {}) })); });
+          ...(deps.sourcePolicy ? { sourcePolicy: deps.sourcePolicy } : {}),
+          ...(deps.captureHeight ? { captureHeight: deps.captureHeight } : {}) })); });
         socket.addEventListener('error', event => cleanup(event instanceof CustomEvent && event.detail instanceof NativeCaptureError
           ? event.detail : unavailable(), true));
         socket.addEventListener('close', () => cleanup(unavailable(), true));
@@ -613,7 +634,9 @@ async function openWindowsTrack(host: ClientHost, sessionId: string, frameRate: 
   };
   let native: MediaStreamTrack | undefined;
   try {
-    const selection = await abortableCapture(() => host.request<{ sessionId: string; mode: string; personalGpuPreview?: boolean }>(
+    const selection = await abortableCapture(() => host.request<{
+      sessionId: string; mode: string; personalGpuPreview?: boolean; personalVideoResolution?: boolean
+    }>(
       deps.personalGrant ? 'personal.capture' : 'capture.start', deps.personalGrant ? { ...deps.personalGrant } : { sessionId }, {
       signal: abort.signal, timeoutMs: consentTimeoutMs
     }), abort.signal);
@@ -640,7 +663,9 @@ async function openWindowsTrack(host: ClientHost, sessionId: string, frameRate: 
         // Native RTP produces desktop frames. A browser track is opened only if
         // the sender needs fallback; this carrier never supplies a visible frame.
         carrier = createNativeGenerator();
-        native = await openGpuRtpTrack({ port, token }, frameRate, carrier, abort.signal, { onDemand: true });
+        native = await openGpuRtpTrack({ port, token }, frameRate, carrier, abort.signal, {
+          onDemand: true, captureHeight: selection.personalVideoResolution === true ? 2160 : undefined
+        });
       } catch (error) {
         carrier?.stop();
         if (abort.signal.aborted || !(error instanceof NativeCaptureError) || error.code === 'protocol') throw error;
