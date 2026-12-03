@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.IO;
 using System.Net;
 using System.Net.Http;
+using System.Net.Sockets;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -48,6 +50,7 @@ namespace Babagan {
       Check(!Verify(malformed, ticket: Ticket + "\n") && !Verify(malformed, deviceId: Device.ToUpperInvariant()) && malformed.Calls == 0,
         "Invalid ticket and UUID syntax is rejected before making a request.");
       CheckRenewals();
+      CheckConfiguredProxy();
       Console.WriteLine("Personal device enrollment, verification, and renewal passed (" + assertions + " assertions).");
       return 0;
     }
@@ -56,6 +59,32 @@ namespace Babagan {
         string ticket = null, string deviceId = Device) {
       return PersonalDeviceVerification.VerifyHost(Account, deviceId, Session, ticket ?? Ticket, cancellation, handler)
         .GetAwaiter().GetResult() == PersonalHostCheck.Accepted;
+    }
+
+    static void CheckConfiguredProxy() {
+      var savedProxy = WebRequest.DefaultWebProxy;
+      var listener = new TcpListener(IPAddress.Loopback, 0);
+      try {
+        listener.Start();
+        WebRequest.DefaultWebProxy = new WebProxy("http://" + listener.LocalEndpoint);
+        var incoming = listener.AcceptTcpClientAsync();
+        var renewal = PersonalDeviceVerification.RenewHost(Account, Device, Session, Ticket, CancellationToken.None);
+        Check(Task.WhenAny(incoming, renewal).GetAwaiter().GetResult() == incoming,
+          "A configured proxy is used when a direct authorization route is unavailable.");
+        using (var socket = incoming.GetAwaiter().GetResult())
+        using (var network = socket.GetStream())
+        using (var reader = new StreamReader(network, Encoding.ASCII)) {
+          network.ReadTimeout = 2000;
+          Check(reader.ReadLine() == "CONNECT " + new Uri(Package.Origin).Host + ":443 HTTP/1.1",
+            "The configured proxy sees only a CONNECT to the trusted HTTPS origin before TLS.");
+          var response = Encoding.ASCII.GetBytes("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+          network.Write(response, 0, response.Length);
+        }
+        Check(renewal.GetAwaiter().GetResult() == PersonalHostCheck.Retry, "A failed proxy does not renew the lease.");
+      } finally {
+        WebRequest.DefaultWebProxy = savedProxy;
+        listener.Stop();
+      }
     }
 
     static void CheckRenewals() {

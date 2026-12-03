@@ -64,25 +64,41 @@ namespace Babagan {
 
     static async Task<PersonalHostCheck> CheckHost(string accountId, string deviceId, string sessionId, string ticket,
         bool renewal, CancellationToken cancellation, HttpMessageHandler transport) {
-      if (!DisplayPicker.ValidId(accountId) || !DisplayPicker.ValidId(deviceId) || !DisplayPicker.ValidId(sessionId) || !ValidTicket(ticket))
+      if (cancellation.IsCancellationRequested || !DisplayPicker.ValidId(accountId) || !DisplayPicker.ValidId(deviceId)
+          || !DisplayPicker.ValidId(sessionId) || !ValidTicket(ticket))
         return PersonalHostCheck.Denied;
       var endpoint = renewal ? "/api/v1/personal/renew-host" : "/api/v1/personal/verify-host";
+      var target = new Uri(Package.Origin + endpoint);
       try {
-        using (var client = new HttpClient(transport ?? new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false }) {
-          Timeout = TimeSpan.FromSeconds(renewal ? 3 : 5)
-        })
-        using (var request = new HttpRequestMessage(HttpMethod.Post, Package.Origin + endpoint)) {
-          request.Headers.Add("Origin", Package.Origin);
-          request.Content = new StringContent(Package.Json().Serialize(new { accountId, deviceId, sessionId, ticket }), Encoding.UTF8, "application/json");
-          using (var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellation).ConfigureAwait(false)) {
-            if (cancellation.IsCancellationRequested) return PersonalHostCheck.Denied;
-            if (response.StatusCode == HttpStatusCode.NoContent) return PersonalHostCheck.Accepted;
-            int status = (int)response.StatusCode;
-            return status == 408 || status == 429 || status >= 500 ? PersonalHostCheck.Retry : PersonalHostCheck.Denied;
+        using (var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellation)) {
+          timeout.CancelAfter(TimeSpan.FromSeconds(renewal ? 3 : 5));
+          using (var route = transport == null ? await OpenAuthorizationRoute(target, timeout.Token).ConfigureAwait(false) : null)
+          using (var client = new HttpClient(transport ?? new HttpClientHandler {
+            AllowAutoRedirect = false, UseCookies = false, Proxy = route == null ? null : route.Proxy
+          }) { Timeout = Timeout.InfiniteTimeSpan })
+          using (var request = new HttpRequestMessage(HttpMethod.Post, target)) {
+            timeout.Token.ThrowIfCancellationRequested();
+            request.Headers.Add("Origin", Package.Origin);
+            request.Content = new StringContent(Package.Json().Serialize(new { accountId, deviceId, sessionId, ticket }), Encoding.UTF8, "application/json");
+            using (var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token).ConfigureAwait(false)) {
+              if (cancellation.IsCancellationRequested) return PersonalHostCheck.Denied;
+              if (response.StatusCode == HttpStatusCode.NoContent)
+                return timeout.IsCancellationRequested ? PersonalHostCheck.Retry : PersonalHostCheck.Accepted;
+              int status = (int)response.StatusCode;
+              return status == 408 || status == 429 || status >= 500 ? PersonalHostCheck.Retry : PersonalHostCheck.Denied;
+            }
           }
         }
       } catch (HttpRequestException) { return cancellation.IsCancellationRequested ? PersonalHostCheck.Denied : PersonalHostCheck.Retry; }
       catch (OperationCanceledException) { return cancellation.IsCancellationRequested ? PersonalHostCheck.Denied : PersonalHostCheck.Retry; }
+    }
+
+    static async Task<PhysicalUpdateConnection> OpenAuthorizationRoute(Uri target, CancellationToken cancellation) {
+      ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
+      try {
+        // Pick the route before sending the one-use proof, within the same request budget.
+        return await PhysicalUpdateConnection.Open(target, cancellation, TimeSpan.FromSeconds(1)).ConfigureAwait(false);
+      } catch (PhysicalUpdateUnavailable) { return null; }
     }
   }
 

@@ -170,7 +170,7 @@ if (-not $SkipTests) {
   & $test (Join-Path $buildRoot ('helper-test-' + [guid]::NewGuid().ToString('N'))) (Get-Command node.exe).Source
   if ($LASTEXITCODE -ne 0) { throw 'Desktop helper tests failed.' }
   $test = Join-Path $buildRoot 'PersonalDevicesTests.exe'
-  & $compiler /nologo /target:exe /platform:x64 /utf8output /reference:System.Web.Extensions.dll /reference:System.IO.Compression.dll /reference:System.Net.Http.dll "/out:$test" (Join-Path $source 'Package.cs') $displayPicker $personalDevices (Join-Path $source 'PersonalDevicesTests.cs')
+  & $compiler /nologo /target:exe /platform:x64 /utf8output /reference:System.Web.Extensions.dll /reference:System.IO.Compression.dll /reference:System.Net.Http.dll "/out:$test" (Join-Path $source 'Package.cs') $displayPicker $personalDevices (Join-Path $source 'PhysicalUpdateConnection.cs') (Join-Path $source 'PersonalDevicesTests.cs')
   if ($LASTEXITCODE -ne 0) { throw 'Personal device tests did not compile.' }
   & $test $buildRoot
   if ($LASTEXITCODE -ne 0) { throw 'Personal device tests failed.' }

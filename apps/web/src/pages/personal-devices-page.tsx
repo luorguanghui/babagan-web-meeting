@@ -6,6 +6,7 @@ import type { PersonalDevice } from '@meeting/contracts';
 import { useAccount } from '../account/account-context.js';
 import { useClientHost } from '../client/client-host.js';
 import { MeetingDrawer } from '../components/meeting-drawer.js';
+import { useRemoteCursorResetAck } from '../components/remote-control.js';
 import { ScreenStage } from '../components/screen-stage.js';
 import { WebRtcStatsPanel } from '../components/webrtc-stats-panel.js';
 import { useI18n } from '../i18n/i18n.js';
@@ -37,6 +38,7 @@ export function PersonalDevicesPage() {
   const readiness = snapshot.nativeStatus;
   const active = snapshot.active;
   const viewer = active?.viewer;
+  useRemoteCursorResetAck(viewer?.controller);
   const settingsOpen = viewer !== undefined && settingsFor === viewer.controller && viewer.stream !== undefined;
   const { snapshot: rtcStats, actualVideo, mode, turnProvider } = usePersonalRtcStats(settingsOpen, viewer?.getVideoStatsSource);
   const rtcMode = mode ?? (viewer?.transport === 'p2p' || viewer?.transport === 'turn' ? viewer.transport : 'negotiating');

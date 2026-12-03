@@ -17,7 +17,7 @@ namespace Babagan {
   }
 
   // One private CONNECT connection lets .NET Framework keep its normal HTTPS stack while
-  // the updater owns its upstream socket. The relay never chooses an upstream from client input.
+  // Babagan owns its upstream socket. The relay never chooses an upstream from client input.
   internal sealed class PhysicalUpdateConnection : IDisposable {
     const string NoRoute = "Windows 未为更新服务器提供可用的物理网络路由。";
     const SocketOptionName UnicastInterface = (SocketOptionName)31;
@@ -47,10 +47,10 @@ namespace Babagan {
       ObserveFailure(Task.Run(() => Relay(lifetime)));
     }
 
-    internal static async Task<PhysicalUpdateConnection> Open(Uri target, CancellationToken token) {
+    internal static async Task<PhysicalUpdateConnection> Open(Uri target, CancellationToken token, TimeSpan? connectionTimeout = null) {
       if (!Package.TrustedUrl(target.AbsoluteUri)) throw new InvalidDataException("更新地址无效。");
       using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(token)) {
-        deadline.CancelAfter(TimeSpan.FromSeconds(15));
+        deadline.CancelAfter(connectionTimeout ?? TimeSpan.FromSeconds(15));
         try {
           var direct = await BeforeDeadline(Task.Run(() => {
             var appProxy = WebRequest.DefaultWebProxy;

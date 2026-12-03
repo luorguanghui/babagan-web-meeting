@@ -291,10 +291,10 @@ const readNoCursor = () => undefined;
 const subscribeToNoCursor = () => () => undefined;
 
 /** The screen owner remains mounted when the input overlay is dismissed. */
-export function useRemoteCursorResetAck(viewer: RemoteControlViewer): void {
-  const cursorReset = useSyncExternalStore(viewer.subscribe, viewer.getCursorResetSnapshot);
+export function useRemoteCursorResetAck(viewer?: RemoteControlViewer): void {
+  const cursorReset = useSyncExternalStore(viewer?.subscribe ?? subscribeToNoCursor, viewer?.getCursorResetSnapshot ?? readNoCursor);
   useLayoutEffect(() => {
-    if (cursorReset !== undefined) viewer.acknowledgeCursorReset(cursorReset);
+    if (cursorReset !== undefined) viewer?.acknowledgeCursorReset(cursorReset);
   }, [cursorReset, viewer]);
 }
 
