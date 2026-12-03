@@ -47,6 +47,8 @@ export class RemoteControlViewer {
   private lastVideoRtpTimestamp?: number;
   private gameCursorOnly = false;
 
+  constructor(private readonly onTransportLost?: () => void) {}
+
   getSnapshot = () => this.status;
   getCursorResetSnapshot = () => this.cursorResetEpoch;
   getGameCursorOnly = () => this.gameCursorOnly;
@@ -75,7 +77,8 @@ export class RemoteControlViewer {
     this.link?.dispose();
     const dispose = () => {
       if (this.link !== link) return;
-      this.finish();
+      if (this.status?.phase === 'active') this.onTransportLost?.();
+      this.finish(undefined, this.onTransportLost === undefined);
       this.link = undefined;
       this.formerCursorGrant = undefined;
       this.clearCursorReset();
@@ -92,7 +95,10 @@ export class RemoteControlViewer {
     };
     const refresh = () => {
       if (this.link !== link) return;
-      if (!this.available() && this.id) this.finish('unavailable');
+      if (!this.available() && this.id) {
+        if (this.status?.phase === 'active') this.onTransportLost?.();
+        this.finish('unavailable', this.onTransportLost === undefined);
+      }
       else if (!this.id) this.updateIdle(this.status?.reason);
     };
     const flushMove = () => {

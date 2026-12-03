@@ -78,7 +78,8 @@ export class RemoteControlHost {
 
   constructor(private readonly getNativeHost: () => ClientHost | undefined,
     private readonly getNickname: (identity: string) => string | undefined,
-    private readonly allowRelay = false) {}
+    private readonly allowRelay = false,
+    private readonly onTransportLost?: () => void) {}
 
   getSnapshot = () => this.status;
   isEngagedOn = (peer: object): boolean => this.current?.link.transport.key === peer;
@@ -139,13 +140,22 @@ export class RemoteControlHost {
     let advertised: boolean | undefined;
     let disposed = false;
     const canClearCursor = () => !disposed && track.readyState === 'live' && transport.available();
+    const stopUnavailable = () => {
+      const current = this.current;
+      if (!current || current.link !== link) return;
+      if (current.active && this.signalingAvailable && track.readyState === 'live' && this.onTransportLost) {
+        this.nextPromptAt = 0;
+        this.onTransportLost();
+      }
+      this.end(current, 'unavailable');
+    };
     const link: HostLink = {
       transport,
       isAvailable: () => this.signalingAvailable && canClearCursor(),
       canClearCursor,
       refresh: () => {
         const available = link.isAvailable();
-        if (!available && this.current?.link === link) this.end(this.current, 'unavailable');
+        if (!available) stopUnavailable();
         if (link.cursorCleanup && !link.canClearCursor()) this.finishCursorCleanup(link, false);
         if (advertised !== available && transport.send({ type: 'availability', available })) advertised = available;
       }
@@ -198,7 +208,7 @@ export class RemoteControlHost {
       if (disposed) return;
       disposed = true;
       this.links.delete(link);
-      if (this.current?.link === link) this.end(this.current, 'unavailable');
+      stopUnavailable();
       clearTimeout(link.cursorCleanup?.timer);
       link.cursorCleanup = undefined;
       unsubscribe();

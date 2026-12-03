@@ -8,6 +8,7 @@ import android.media.projection.MediaProjectionManager;
 import android.net.Uri;
 import android.os.*;
 import android.webkit.*;
+import android.widget.TextView;
 import android.widget.Toast;
 import androidx.webkit.*;
 import org.json.JSONObject;
@@ -16,6 +17,11 @@ import java.util.*;
 public final class MainActivity extends Activity implements ScreenCaptureService.Listener {
     static final String ORIGIN=UpdateVerifier.ORIGIN;
     private WebView web;
+    private AppNetwork appNetwork;
+    private TextView networkStatus;
+    private final Runnable networkListener=this::networkChanged;
+    private String pendingPage,failedNetworkPage,loadingPage;
+    private long loadingNetworkRevision;
     private WebViewFullscreen fullscreen;
     private WebViewPictureInPicture pictureInPicture;
     private CommunicationAudioRouter audioRoutes;
@@ -39,7 +45,7 @@ public final class MainActivity extends Activity implements ScreenCaptureService
     private final Object notificationPermissionOwner=new Object();
     private UpdateManager updater;
     private final Handler updateTimer=new Handler(Looper.getMainLooper());
-    private final Runnable periodicUpdate=new Runnable(){public void run(){if(!visible||updater==null)return;updater.check(null);updateTimer.postDelayed(this,30*60*1000L);}};
+    private final Runnable periodicUpdate=new Runnable(){public void run(){if(!visible||updater==null)return;if(appNetwork.available())updater.check(null);updateTimer.postDelayed(this,30*60*1000L);}};
     private android.window.OnBackInvokedCallback backCallback;
     private static java.lang.ref.WeakReference<MainActivity> active=new java.lang.ref.WeakReference<>(null);
     static void servicesChanged(){MainActivity activity=active.get();if(activity!=null)activity.runOnUiThread(activity::updateBusyState);}
@@ -60,12 +66,21 @@ public final class MainActivity extends Activity implements ScreenCaptureService
         ownsActivity=true;
         active=new java.lang.ref.WeakReference<>(this);
         if(Build.VERSION.SDK_INT>=33){backCallback=this::handleBack;getOnBackInvokedDispatcher().registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT,backCallback);}
+        appNetwork=AppNetwork.get(this);
         web=new WebView(this);
         web.setBackgroundColor(0xfffaf9f6);
         android.widget.FrameLayout content=new android.widget.FrameLayout(this);
         android.widget.FrameLayout viewport=new android.widget.FrameLayout(this);
         content.setBackgroundColor(0xfffffcf8);
         viewport.addView(web,new android.widget.FrameLayout.LayoutParams(android.view.ViewGroup.LayoutParams.MATCH_PARENT,android.view.ViewGroup.LayoutParams.MATCH_PARENT));
+        networkStatus=new TextView(this);
+        networkStatus.setGravity(android.view.Gravity.CENTER);
+        networkStatus.setBackgroundColor(0xfffaf9f6);
+        networkStatus.setText(AppNetwork.UNAVAILABLE);
+        networkStatus.setAccessibilityLiveRegion(android.view.View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        networkStatus.setClickable(true);
+        networkStatus.setVisibility(android.view.View.GONE);
+        viewport.addView(networkStatus,new android.widget.FrameLayout.LayoutParams(android.view.ViewGroup.LayoutParams.MATCH_PARENT,android.view.ViewGroup.LayoutParams.MATCH_PARENT));
         content.addView(viewport,new android.widget.FrameLayout.LayoutParams(android.view.ViewGroup.LayoutParams.MATCH_PARENT,android.view.ViewGroup.LayoutParams.MATCH_PARENT));
         if(Build.VERSION.SDK_INT>=30)getWindow().setDecorFitsSystemWindows(false);
         else getWindow().getDecorView().setSystemUiVisibility(android.view.View.SYSTEM_UI_FLAG_LAYOUT_STABLE|android.view.View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN|android.view.View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
@@ -113,7 +128,19 @@ public final class MainActivity extends Activity implements ScreenCaptureService
                 if(request.hasGesture()&&("https".equals(scheme)||"mailto".equals(scheme)))try{startActivity(new Intent(Intent.ACTION_VIEW,request.getUrl()));}catch(ActivityNotFoundException ignored){}
                 return true;
             }
-            @Override public void onPageStarted(WebView view,String url,android.graphics.Bitmap icon){if(pictureInPicture!=null)pictureInPicture.release("navigation");if(fullscreen!=null)fullscreen.exit();joined=false;cancelMeetingPermissions("navigation");microphoneState(false);reply=null;updateBusyState();}
+            @Override public void onPageStarted(WebView view,String url,android.graphics.Bitmap icon){
+                loadingPage=url;loadingNetworkRevision=appNetwork.revision();failedNetworkPage=null;
+                if(pictureInPicture!=null)pictureInPicture.release("navigation");if(fullscreen!=null)fullscreen.exit();joined=false;cancelMeetingPermissions("navigation");microphoneState(false);reply=null;updateBusyState();
+            }
+            @Override public void onReceivedError(WebView view,WebResourceRequest request,WebResourceError error){
+                if(!request.isForMainFrame()||!"GET".equals(request.getMethod()))return;
+                String target=request.getUrl().toString();
+                if(!trusted(target)||!target.equals(loadingPage))return;
+                int code=error.getErrorCode();
+                if(code!=ERROR_HOST_LOOKUP&&code!=ERROR_CONNECT&&code!=ERROR_IO&&code!=ERROR_TIMEOUT&&code!=ERROR_UNKNOWN)return;
+                failedNetworkPage=target;
+                if(!appNetwork.available()||loadingNetworkRevision!=appNetwork.revision())view.post(MainActivity.this::advanceNetworkNavigation);
+            }
             @Override public void onReceivedSslError(WebView view,SslErrorHandler handler,android.net.http.SslError error){handler.cancel();}
         });
         web.setWebChromeClient(new WebChromeClient(){
@@ -142,11 +169,11 @@ public final class MainActivity extends Activity implements ScreenCaptureService
             @Override public void onPermissionRequestCanceled(PermissionRequest request){runOnUiThread(()->{if(microphoneRequest==request)microphoneRequest=null;runtimePermissions.cancel(request);});}
         });
         bound=bindService(new Intent(this,ScreenCaptureService.class),connection,BIND_AUTO_CREATE);
-        updater=new UpdateManager(this,()->!visible||meetingBusy(),this::send);
-        updater.check(null);
+        updater=new UpdateManager(this,appNetwork,()->!visible||meetingBusy(),this::send);
+        appNetwork.addListener(networkListener);
         String target=getIntent().getDataString();
         if(BuildConfig.DEBUG&&getIntent().getBooleanExtra("bridge-test",false))target=ORIGIN+"/__android_bridge_test__?mode="+(getIntent().getBooleanExtra("projection-test",false)?"projection":"synthetic");
-        web.loadUrl(entryUrl(target));
+        navigateWhenConnected(entryUrl(target));
         if(Build.VERSION.SDK_INT>=33&&checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)!=PackageManager.PERMISSION_GRANTED)runtimePermissions.request(Manifest.permission.POST_NOTIFICATIONS,notificationPermissionOwner,result->{});
     }
 
@@ -157,13 +184,33 @@ public final class MainActivity extends Activity implements ScreenCaptureService
     static String entryUrl(String target){return trusted(target)?target:ORIGIN+"/client?clientVersion="+BuildConfig.VERSION_NAME;}
     private boolean meetingBusy(){return ClientActivityPolicy.busy(joined,gate.current()!=null,ScreenCaptureService.hasActiveCapture())||MicrophoneService.isActive()||(pictureInPicture!=null&&pictureInPicture.occupiesWindow());}
     private void updateBusyState(){if(updater!=null)updater.busyChanged();}
+    private void navigateWhenConnected(String target){
+        pendingPage=target;
+        failedNetworkPage=null;
+        advanceNetworkNavigation();
+    }
+    private void networkChanged(){
+        advanceNetworkNavigation();
+        if(visible&&!isFinishing()&&updater!=null&&appNetwork.available())updater.check(null);
+    }
+    private void advanceNetworkNavigation(){
+        if(web==null||isFinishing()||isDestroyed())return;
+        String target=pendingPage;
+        if(target==null&&!meetingBusy())target=failedNetworkPage;
+        boolean available=appNetwork.available();
+        networkStatus.setVisibility(target!=null&&!available?android.view.View.VISIBLE:android.view.View.GONE);
+        if(target==null||!available)return;
+        pendingPage=null;
+        failedNetworkPage=null;
+        web.loadUrl(target);
+    }
     @Override protected void onNewIntent(Intent intent){super.onNewIntent(intent);handleIncoming(intent);}
     private void handleIncoming(Intent intent){
         if(pictureInPicture!=null&&pictureInPicture.handleReturn(intent))return;
         String target=intent.getDataString();
         if(!trusted(target)||web==null||target.equals(web.getUrl()))return;
         if(meetingBusy()){Toast.makeText(this,"Leave the current meeting before opening another room",Toast.LENGTH_LONG).show();return;}
-        setIntent(intent);web.loadUrl(target);
+        setIntent(intent);navigateWhenConnected(target);
     }
     private void microphoneState(boolean enabled){
         microphoneEnabled=enabled;
@@ -349,5 +396,5 @@ public final class MainActivity extends Activity implements ScreenCaptureService
     private void handleBack(){if(fullscreen!=null&&fullscreen.exit())return;if(web!=null&&web.canGoBack())web.goBack();else if(joined)new AlertDialog.Builder(this).setMessage("Leave the meeting and close Babagan?").setPositiveButton("Leave",(dialog,which)->finish()).setNegativeButton("Stay",null).show();else finish();}
     // API 33+ uses the registered predictive-back callback above; retain this only for API 26–32.
     @android.annotation.SuppressLint("GestureBackNavigation") @Override public void onBackPressed(){handleBack();}
-    @Override protected void onDestroy(){updateTimer.removeCallbacks(periodicUpdate);runtimePermissions.close();if(!ownsActivity){super.onDestroy();return;}cancelWebMicrophonePermission();releaseAudioRouting();if(audioRoutes!=null)audioRoutes.close();if(pictureInPicture!=null)pictureInPicture.destroy();if(fullscreen!=null)fullscreen.destroy();if(Build.VERSION.SDK_INT>=33&&backCallback!=null)getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(backCallback);if(active.get()==this)active.clear();MicrophoneService.disable(this);cancelCapture("app-closed");if(capture!=null)capture.detachListener(this);if(bound)unbindService(connection);if(updater!=null)updater.close();if(web!=null){web.stopLoading();web.destroy();web=null;}super.onDestroy();}
+    @Override protected void onDestroy(){updateTimer.removeCallbacks(periodicUpdate);runtimePermissions.close();if(!ownsActivity){super.onDestroy();return;}if(appNetwork!=null)appNetwork.removeListener(networkListener);cancelWebMicrophonePermission();releaseAudioRouting();if(audioRoutes!=null)audioRoutes.close();if(pictureInPicture!=null)pictureInPicture.destroy();if(fullscreen!=null)fullscreen.destroy();if(Build.VERSION.SDK_INT>=33&&backCallback!=null)getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(backCallback);if(active.get()==this)active.clear();MicrophoneService.disable(this);cancelCapture("app-closed");if(capture!=null)capture.detachListener(this);if(bound)unbindService(connection);if(updater!=null)updater.close();if(web!=null){web.stopLoading();web.destroy();web=null;}super.onDestroy();}
 }

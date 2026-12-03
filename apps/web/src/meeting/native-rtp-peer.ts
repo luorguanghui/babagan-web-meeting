@@ -22,6 +22,8 @@ export interface NativeRtpSource {
   readonly codecs: readonly NativeVideoCodec[];
   readonly signal: AbortSignal;
   setRawFrameRate?(rate: NativeCaptureRawFrameRate): Promise<void>;
+  /** Opens the authorized raw video only if a browser sender is needed. */
+  openBrowserVideo?(): Promise<MediaStreamTrack>;
   open(): NativeRtpSocket;
 }
 

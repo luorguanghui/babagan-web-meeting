@@ -45,12 +45,12 @@ namespace Babagan {
   internal sealed class RemoteControlLease {
     readonly Func<bool> eligible;
     readonly Func<long> now;
-    readonly Action<string> stopped;
+    readonly Action<string, bool> stopped;
     string session;
     long deadline;
     internal bool Active { get; private set; }
 
-    internal RemoteControlLease(Func<bool> eligible, Func<long> now, Action<string> stopped) {
+    internal RemoteControlLease(Func<bool> eligible, Func<long> now, Action<string, bool> stopped) {
       this.eligible = eligible;
       this.now = now;
       this.stopped = stopped;
@@ -85,12 +85,20 @@ namespace Babagan {
       return true;
     }
     internal void Check() { if (session != null && (now() >= deadline || !eligible())) Stop(); }
-    internal void Stop(string id = null) {
+    internal bool StopForTransportRecovery(string id) {
+      if (!AcceptsInput(id)) return false;
+      End(id, true);
+      return true;
+    }
+
+    internal void Stop(string id = null) { End(id, false); }
+
+    void End(string id, bool transportRecovery) {
       if (session == null || id != null && session != id) return;
       var former = session;
       session = null;
       Active = false;
-      stopped(former);
+      stopped(former, transportRecovery);
     }
   }
 
@@ -179,7 +187,7 @@ namespace Babagan {
     readonly LocalRemoteInputBackend localBackend = new LocalRemoteInputBackend();
     readonly Func<IRemoteInputBackend> getPrivilegedBackend;
     readonly Timer watchdog = new Timer { Interval = 250 };
-    readonly Action<string> stopped;
+    readonly Action<string, bool> stopped;
     readonly bool normalUser;
     RemoteControlDispatch current, releasing;
     Task<bool> releaseTask;
@@ -188,7 +196,7 @@ namespace Babagan {
     TaskCompletionSource<bool> approval;
     bool approving, disposed, clipboardBusy;
 
-    internal RemoteControl(Form meeting, Func<bool> sharing, Action<string> stopped, Func<IRemoteInputBackend> privilegedBackend = null) {
+    internal RemoteControl(Form meeting, Func<bool> sharing, Action<string, bool> stopped, Func<IRemoteInputBackend> privilegedBackend = null) {
       this.meeting = meeting;
       this.stopped = stopped;
       getPrivilegedBackend = privilegedBackend;
@@ -296,6 +304,11 @@ namespace Babagan {
       } finally { clipboardBusy = false; }
     }
     internal void Stop(string id = null) { lease.Stop(id); }
+    internal async Task<bool> ReleasePersonalControl(string id, DesktopActivityNotice notice) {
+      if (notice == null || !notice.Visible || personalActivity != notice || !lease.StopForTransportRecovery(id)) return false;
+      var pending = releaseTask;
+      return pending == null ? releasing == null : await pending;
+    }
     internal bool HasActiveGrant() {
       lease.Check();
       return lease.Active;
@@ -322,7 +335,7 @@ namespace Babagan {
       if (released) releasing = null;
     }
 
-    void OnStopped(string id) {
+    void OnStopped(string id, bool transportRecovery) {
       var session = current;
       current = null;
       approving = false;
@@ -339,7 +352,7 @@ namespace Babagan {
       var pending = approval;
       approval = null;
       if (pending != null) pending.TrySetResult(false);
-      else stopped(id);
+      else stopped(id, transportRecovery);
     }
 
     internal static string SanitizeDisplayName(string nickname) {

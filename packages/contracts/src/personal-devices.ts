@@ -1,4 +1,5 @@
 import { Static, Type } from '@sinclair/typebox';
+import { P2pRecoveryRouteSchema } from './p2p.js';
 
 const exact = { additionalProperties: false } as const;
 export const PersonalIdSchema = Type.String({ pattern: '^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$' });
@@ -42,7 +43,8 @@ export const VerifyPersonalHostSchema = Type.Object({
 export type VerifyPersonalHost = Static<typeof VerifyPersonalHostSchema>;
 
 const session = { sessionId: PersonalIdSchema };
-const generation = Type.Optional(Type.String({ minLength: 1, maxLength: 128 }));
+const GenerationSchema = Type.String({ minLength: 1, maxLength: 128 });
+const generation = Type.Optional(GenerationSchema);
 const sdp = Type.String({ minLength: 1, maxLength: 64 * 1024 });
 const CandidatesSchema = Type.Union([Type.String({ minLength: 1, maxLength: 8192 }), Type.Null()]);
 export const PersonalSignalSchema = Type.Union([
@@ -50,7 +52,8 @@ export const PersonalSignalSchema = Type.Union([
   Type.Object({ type: Type.Literal('answer'), ...session, sdp, generation }, exact),
   Type.Object({ type: Type.Literal('ice'), ...session, candidate: CandidatesSchema, generation }, exact),
   Type.Object({ type: Type.Literal('media-ready'), ...session, generation }, exact),
-  Type.Object({ type: Type.Literal('retry'), ...session }, exact)
+  Type.Object({ type: Type.Literal('retry'), ...session, iceRestartGeneration: Type.Optional(GenerationSchema) }, exact),
+  Type.Object({ type: Type.Literal('retry'), ...session, iceRestartGeneration: GenerationSchema, route: P2pRecoveryRouteSchema }, exact)
 ]);
 export type PersonalSignal = Static<typeof PersonalSignalSchema>;
 
@@ -59,6 +62,7 @@ export const PersonalClientMessageSchema = Type.Union([
   Type.Object({ type: Type.Literal('hello'), deviceId: PersonalIdSchema, key: PersonalKeySchema, acceptsControl: Type.Boolean() }, exact),
   Type.Object({ type: Type.Literal('availability'), acceptsControl: Type.Boolean() }, exact),
   Type.Object({ type: Type.Literal('connect'), targetId: PersonalIdSchema, relayOnly: Type.Boolean() }, exact),
+  Type.Object({ type: Type.Literal('ice-servers'), ...session }, exact),
   Type.Object({ type: Type.Literal('end'), ...session, reason: Type.Union([Type.Literal('stopped'), Type.Literal('unavailable')]) }, exact),
   PersonalSignalSchema
 ]);
@@ -80,6 +84,7 @@ export const PersonalServerMessageSchema = Type.Union([
   Type.Object({ type: Type.Literal('devices-changed') }, exact),
   PersonalSessionSchema,
   PersonalSignalSchema,
+  Type.Object({ type: Type.Literal('ice-servers'), ...session, iceServers: IceServersSchema }, exact),
   Type.Object({ type: Type.Literal('ended'), ...session, reason: EndReasonSchema }, exact),
   Type.Object({ type: Type.Literal('error'), code: Type.Union([
     Type.Literal('offline'), Type.Literal('busy'), Type.Literal('unavailable'), Type.Literal('forbidden')

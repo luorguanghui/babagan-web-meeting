@@ -1,5 +1,5 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
-import { createServer, type ServerResponse } from 'node:http';
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { WebSocket, WebSocketServer } from 'ws';
 import { NATIVE_CAPTURE_PROTOCOL, NATIVE_RTP_PROTOCOL, P2P_MESSAGE_MAX_BYTES,
   type NativeCaptureGpuFormat, type NativeVideoCodec } from '@meeting/contracts';
@@ -78,6 +78,7 @@ export async function createNativeCaptureServer(options: NativeCaptureServerOpti
   const legacyBearer = token ? Buffer.from(`Bearer ${token}`) : undefined;
   const probeController = new AbortController();
   const gstreamer = requireDesktopGrant ? options.gstreamerRtp ?? createGstreamerRtpRuntime() : undefined;
+  const getGpuMonitor = options.getGpuMonitor ?? getWindowsGpuMonitor;
   const rtpCapability = Promise.resolve().then(() => gstreamer?.probe(probeController.signal)).catch(() => undefined);
   let nvencCapability: Promise<NativeVideoCodec[]> | undefined;
   let pendingDesktopGrant: PendingDesktopGrant | undefined;
@@ -101,14 +102,15 @@ export async function createNativeCaptureServer(options: NativeCaptureServerOpti
     const statsId = /^\/capture-stats\/([a-f0-9]{32})$/.exec(request.url ?? '')?.[1];
     const nvenc = /^\/nvenc\/([a-f0-9]{32})\?bitrate=([0-9]{1,8})(?:&codec=(av1|h265|h264))?$/.exec(request.url ?? '');
     const rawRate = /^\/capture-raw-rate\/([a-f0-9]{32})\?fps=(15|full)$/.exec(request.url ?? '');
-    const captureId = statsId ?? nvenc?.[1] ?? rawRate?.[1];
+    const previewId = /^\/capture-preview\/([a-f0-9]{32})$/.exec(request.url ?? '')?.[1];
+    const captureId = statsId ?? nvenc?.[1] ?? rawRate?.[1] ?? previewId;
     if (closing || (request.url !== '/frames-http' && !captureId) || request.headers.origin !== origin) {
       rejectRequest(403, 'unauthorized', 'Native capture request is not authorized.'); return;
     }
     response.setHeader('Access-Control-Allow-Origin', origin);
     response.setHeader('Vary', 'Origin');
-    const method = rawRate ? 'PUT' : captureId ? 'GET' : 'POST';
-    const allowedHeaders = captureId ? 'authorization' : 'authorization,content-type';
+    const method = rawRate ? 'PUT' : captureId && !previewId ? 'GET' : 'POST';
+    const allowedHeaders = method === 'POST' ? 'authorization,content-type' : 'authorization';
     if (request.method === 'OPTIONS') {
       const headers = (request.headers['access-control-request-headers'] ?? '').toLowerCase().split(',').map((header) => header.trim()).sort();
       if (request.headers['access-control-request-method'] !== method || headers.join(',') !== allowedHeaders) {
@@ -124,10 +126,18 @@ export async function createNativeCaptureServer(options: NativeCaptureServerOpti
     if (request.method !== method || !matchesCapability(supplied, bearer)) {
       rejectRequest(403, 'unauthorized', 'Native capture request is not authorized.'); return;
     }
+    if (method === 'POST' && !/^application\/json(?:;\s*charset=utf-8)?$/i.test(request.headers['content-type'] ?? '')) {
+      rejectRequest(415, 'invalid_control', 'Native capture requires application/json.'); return;
+    }
     if (captureId) {
       const stats = owner?.httpStats;
       if (stats?.id !== captureId || stats.response.destroyed || stats.response.writableEnded) {
         writeHttpError(response, 404, 'capture_inactive', 'Native capture is no longer available.'); return;
+      }
+      if (previewId) {
+        if (owner?.openPreview) void owner.openPreview(request, response);
+        else rejectRequest(403, 'unauthorized', 'This capture does not authorize a fallback preview.');
+        return;
       }
       if (!stats.sender) {
         writeHttpError(response, 404, 'raw_capture_inactive', 'This capture does not expose raw video.'); return;
@@ -152,9 +162,6 @@ export async function createNativeCaptureServer(options: NativeCaptureServerOpti
       response.end(JSON.stringify({ ...stats.sender.stats(), captureCadence: stats.encoders?.captureCadence(), at: performance.now() }));
       return;
     }
-    if (!/^application\/json(?:;\s*charset=utf-8)?$/i.test(request.headers['content-type'] ?? '')) {
-      rejectRequest(415, 'invalid_control', 'Native capture requires application/json.'); return;
-    }
     void (async () => {
       try {
         const { frameRate, sourcePolicy, gpuRtp } = await readHttpStart(request);
@@ -165,7 +172,7 @@ export async function createNativeCaptureServer(options: NativeCaptureServerOpti
         const [nativeCodecs, rtpCodecs, monitor] = await Promise.all([
           gpuRtp ? [] as NativeVideoCodec[] : nvencCapability!,
           rtpCapability,
-          gpuRtp && grant && gstreamer ? (options.getGpuMonitor ?? getWindowsGpuMonitor)() : undefined
+          gpuRtp && grant && gstreamer ? getGpuMonitor() : undefined
         ]);
         if (response.destroyed || closing) return;
         if (requireDesktopGrant) {
@@ -197,11 +204,59 @@ export async function createNativeCaptureServer(options: NativeCaptureServerOpti
             allowRelayControl: grant.allowRelayControl
           });
           const { promise: done, resolve } = Promise.withResolvers<void>();
-          const session: CaptureSession = { done, stop: () => { response.destroy(); resolve(); } };
+          let preview: { capture: CaptureSession; connection: ServerResponse } | undefined;
+          let stopping = false;
+          const session: CaptureSession = { done, stop: () => {
+            if (stopping) return;
+            stopping = true;
+            preview?.connection.destroy();
+            preview?.capture.stop();
+            const teardown = Promise.allSettled([rtp.stop(), preview?.capture.done]);
+            response.destroy();
+            void teardown.then(() => resolve());
+          } };
           response.once('close', session.stop);
-          owner = { connection: response, session, httpStats: { id, response, rtp }, desktopAuthorization: grant };
-          void done.then(async () => {
-            await rtp.stop();
+          owner = { connection: response, session, httpStats: { id, response, rtp }, desktopAuthorization: grant,
+            // Only an already authenticated personal capture can open a secondary
+            // frame reader. The parent capability and monitor proof remain required.
+            ...(grant.allowRelayControl ? { openPreview: async (incoming: IncomingMessage, output: ServerResponse) => {
+              try {
+                const requested = await readHttpStart(incoming);
+                if (output.destroyed) return;
+                if (closing || response.destroyed || owner?.session !== session || owner.desktopAuthorization !== grant) {
+                  writeHttpError(output, 403, 'unauthorized', 'The personal capture has ended.'); return;
+                }
+                if (preview) { writeHttpError(output, 409, 'capture_busy', 'A fallback preview is already active.'); return; }
+                if (requested.gpuRtp || requested.sourcePolicy !== 'single-active-monitor' || requested.frameRate !== frameRate) {
+                  writeHttpError(output, 400, 'invalid_control', 'Fallback preview must use the authorized screen format.'); return;
+                }
+                const sender = new FrameSender(httpFrameTransport(output));
+                const raw = createCaptureSession({ ffmpeg, frameRate, sourcePolicy, secureCapture: secureCaptureConfig,
+                  spawnProcess: options.spawnProcess, startupTimeoutMs: options.startupTimeoutMs,
+                  getActiveDisplayCount: async () => {
+                    const current = await getGpuMonitor();
+                    return current?.handle === monitor.handle && current.width === monitor.width && current.height === monitor.height ? 1 : 0;
+                  },
+                  getDesktopAvailability: options.getDesktopAvailability,
+                  onDiagnostic: options.onDiagnostic, onInterrupted: () => sender.discardPending(),
+                  onFormat: format => writeHttpFormat(output, format),
+                  onCaptureFrame: stage => sender.observeCaptureFrame(stage), onFrame: frame => sender.send(frame),
+                  onError: (code, message) => writeHttpError(output, code === 'UNSUPPORTED_SOURCE' ? 422 : 502, code, message)
+                });
+                preview = { capture: raw, connection: output };
+                const stopPreview = () => { sender.discardPending(); raw.stop(); };
+                output.once('close', stopPreview);
+                output.once('error', stopPreview);
+                await raw.done;
+                sender.discardPending();
+                if (preview?.capture === raw) preview = undefined;
+                if (!output.destroyed && !output.writableEnded) output.end();
+              } catch (error) {
+                if (error instanceof HttpCaptureError) writeHttpError(output, error.status, error.code, error.message);
+                else writeHttpError(output, 502, 'capture_unavailable', 'Fallback capture could not start.');
+              }
+            } } : {}) };
+          void done.then(() => {
             if (owner?.session === session) { owner = undefined; options.onActivity?.(false, grant.sessionId); }
           });
           options.onActivity?.(true, grant.sessionId);
@@ -258,6 +313,7 @@ export async function createNativeCaptureServer(options: NativeCaptureServerOpti
   const rtpWss = new WebSocketServer({ noServer: true, maxPayload: P2P_MESSAGE_MAX_BYTES, perMessageDeflate: false,
     handleProtocols: () => NATIVE_RTP_PROTOCOL });
   let owner: { connection: WebSocket | ServerResponse; session: CaptureSession; desktopAuthorization?: DesktopCaptureAuthorization;
+    openPreview?(request: IncomingMessage, response: ServerResponse): Promise<void>;
     httpStats?: { id: string; response: ServerResponse; sender?: FrameSender; encoders?: CaptureNvencStreams; rtp?: CaptureGstreamerRtpSessions } } | undefined;
   let closing = false;
   const grantCapture = (sessionId: string, allowRelayControl = false): string | undefined => {
@@ -274,9 +330,9 @@ export async function createNativeCaptureServer(options: NativeCaptureServerOpti
     if (!owner || owner.desktopAuthorization?.sessionId !== sessionId) return;
     owner.desktopAuthorization = undefined;
     owner.httpStats?.sender?.discardPending();
+    owner.session.stop();
     void owner.httpStats?.rtp?.stop();
     void owner.httpStats?.encoders?.stop();
-    owner.session.stop();
     owner.httpStats?.response.destroy();
   };
   let resolveClosed!: () => void;

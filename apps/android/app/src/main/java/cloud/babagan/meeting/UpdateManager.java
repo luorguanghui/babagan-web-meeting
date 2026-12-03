@@ -18,6 +18,7 @@ import javax.net.ssl.HttpsURLConnection;
 
 final class UpdateManager {
     private final Activity activity;
+    private final AppNetwork appNetwork;
     private final BooleanSupplier busy;
     private final Consumer<JSONObject> events;
     private final UpdateDownloadGate downloads = new UpdateDownloadGate();
@@ -33,7 +34,7 @@ final class UpdateManager {
     private UpdateVerifier.Release pending;
     private File pendingApk;
     private Intent installConfirmation;
-    UpdateManager(Activity activity,BooleanSupplier busy,Consumer<JSONObject> events){this.activity=activity;this.busy=busy;this.events=events;preferences=activity.getSharedPreferences("updates",Context.MODE_PRIVATE);downloads.setBusy(busy.getAsBoolean());}
+    UpdateManager(Activity activity,AppNetwork appNetwork,BooleanSupplier busy,Consumer<JSONObject> events){this.activity=activity;this.appNetwork=appNetwork;this.busy=busy;this.events=events;preferences=activity.getSharedPreferences("updates",Context.MODE_PRIVATE);downloads.setBusy(busy.getAsBoolean());}
 
     private JSONObject updateState(String value, String version, String message) {
         if(!value.equals("downloading"))progress.invalidate();
@@ -186,16 +187,23 @@ final class UpdateManager {
         android.content.pm.Signature[] a=Build.VERSION.SDK_INT>=28?incoming.signingInfo.getApkContentsSigners():incoming.signatures,b=Build.VERSION.SDK_INT>=28?current.signingInfo.getApkContentsSigners():current.signatures;
         if(a==null||b==null||!new HashSet<>(Arrays.asList(a)).equals(new HashSet<>(Arrays.asList(b))))throw new SecurityException("Android update signer does not match this installation");
     }
-    private static HttpsURLConnection connect(String url)throws Exception{
-        HttpsURLConnection connection=(HttpsURLConnection)new URL(url).openConnection();connection.setInstanceFollowRedirects(false);connection.setConnectTimeout(15000);connection.setReadTimeout(30000);connection.setRequestProperty("Accept-Encoding","identity");
-        if(connection.getResponseCode()!=200){int status=connection.getResponseCode();connection.disconnect();throw new IOException("Update server returned HTTP "+status);}return connection;
+    private HttpsURLConnection connection(String url)throws IOException{
+        HttpsURLConnection connection=appNetwork.openHttps(new URL(url));
+        connection.setInstanceFollowRedirects(false);connection.setConnectTimeout(15000);connection.setReadTimeout(30000);connection.setRequestProperty("Accept-Encoding","identity");
+        return connection;
     }
-    private static byte[] downloadSmall(String url,int maximum)throws Exception{HttpsURLConnection connection=connect(url);try(InputStream input=connection.getInputStream()){return readBounded(input,maximum);}finally{connection.disconnect();}}
+    private byte[] downloadSmall(String url,int maximum)throws IOException{
+        HttpsURLConnection connection=connection(url);
+        try{
+            int status=connection.getResponseCode();
+            if(status!=200)throw new IOException("Update server returned HTTP "+status);
+            try(InputStream input=connection.getInputStream()){return readBounded(input,maximum);}
+        }finally{connection.disconnect();}
+    }
     private static byte[] readBounded(InputStream input,int maximum)throws IOException{ByteArrayOutputStream output=new ByteArrayOutputStream();byte[] buffer=new byte[8192];int count;while((count=input.read(buffer))!=-1){if(output.size()+count>maximum)throw new IOException("Response is too large");output.write(buffer,0,count);}return output.toByteArray();}
     private void downloadApk(File file,UpdateVerifier.Release release,UpdateDownloadGate.Ticket ticket,long generation)throws Exception{
         ticket.check();
-        HttpsURLConnection connection=(HttpsURLConnection)new URL(release.url()).openConnection();
-        connection.setInstanceFollowRedirects(false);connection.setConnectTimeout(15000);connection.setReadTimeout(30000);connection.setRequestProperty("Accept-Encoding","identity");
+        HttpsURLConnection connection=connection(release.url());
         ticket.onCancel(connection::disconnect);File part=new File(file.getParentFile(),file.getName()+".part");
         try{
             ticket.check();

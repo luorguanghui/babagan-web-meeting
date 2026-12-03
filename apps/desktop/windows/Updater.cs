@@ -38,7 +38,7 @@ namespace Babagan {
           downloadToken.ThrowIfCancellationRequested();
           if (busy()) { downloading.Cancel(); downloadToken.ThrowIfCancellationRequested(); }
           Change("downloading", progress.phase == "verifying" ? "正在验证更新…" : "发现新版本，正在后台下载…", progress);
-        });
+        }, physicalOnly: true);
         downloadToken.ThrowIfCancellationRequested();
         var stage = Package.Child(root, "stage-" + Guid.NewGuid().ToString("N")); Directory.CreateDirectory(stage);
         try {
@@ -53,6 +53,7 @@ namespace Babagan {
           TryActivate();
         } finally { Package.RemoveStage(stage, root); }
       } catch (OperationCanceledException) { if (!token.IsCancellationRequested) Change("available", "新版本可用，将在会议结束后下载。"); }
+      catch (PhysicalUpdateUnavailable error) { if (!token.IsCancellationRequested) Change("error", error.Message); }
       catch { if (!token.IsCancellationRequested) Change("error", "暂时无法更新，稍后会自动重试。"); }
       finally { if (downloading != null) { downloading.Dispose(); downloading = null; } checking = false; }
     }

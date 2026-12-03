@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useMatch } from 'react-router-dom';
 
 import { useAccount } from '../account/account-context.js';
 import { usePersonalDevices } from '../personal/personal-devices-context.js';
@@ -15,6 +15,7 @@ export function AppShell({ children, showClientUpdate = true }: { children: Reac
   const { host } = useClientHost();
   const { state } = useAccount();
   const { directory, snapshot } = usePersonalDevices();
+  const onDevicesPage = useMatch('/devices') !== null;
   const workspaceLabel = locale === 'zh-CN' ? '工作台' : 'Workspace';
   const clientLabel = host?.platform === 'android' ? (locale === 'zh-CN' ? 'Android 客户端' : 'Android app')
     : (locale === 'zh-CN' ? 'Windows 客户端' : 'Windows app');
@@ -32,7 +33,7 @@ export function AppShell({ children, showClientUpdate = true }: { children: Reac
         {state.account && <Link className="app-account-link" to="/devices">{t('personal.heading')}</Link>}
         {(state.kind === 'ready' || state.kind === 'sign-out-pending')
           && <Link className="app-account-link" to="/account">{t(state.account || state.kind === 'sign-out-pending' ? 'account.heading' : 'account.signIn')}</Link>}
-        {snapshot.active && <button type="button" className="secondary app-personal-active" onClick={() => directory?.stop()}>{t('personal.stop')}</button>}
+        {snapshot.active && !onDevicesPage && <button type="button" className="secondary app-personal-active" onClick={() => directory?.stop()}>{t('personal.stop')}</button>}
         <LanguageSelector />
       </div>
     </header>

@@ -1,5 +1,5 @@
 import { Monitor, Smartphone, Globe2 } from 'lucide-react';
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import type { PersonalDevice } from '@meeting/contracts';
 
@@ -32,27 +32,46 @@ export function PersonalDevicesPage() {
   const active = snapshot.active;
   const viewer = active?.viewer;
   const control = viewer?.control;
+  const hasControlBar = viewer?.stream && control?.phase === 'active';
+  const playbackRef = useRef<HTMLVideoElement>(null);
+  const stream = viewer?.stream;
+  const confirmPlayback = viewer?.confirmPlayback;
+
+  useEffect(() => {
+    const video = playbackRef.current;
+    if (!video || !stream || !confirmPlayback) return;
+    const ready = () => {
+      if (video.srcObject === stream && !video.paused && video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) confirmPlayback(stream);
+    };
+    video.addEventListener('loadeddata', ready);
+    video.addEventListener('playing', ready);
+    ready();
+    return () => {
+      video.removeEventListener('loadeddata', ready);
+      video.removeEventListener('playing', ready);
+    };
+  }, [confirmPlayback, stream]);
 
   return <main className="personal-devices-page" aria-labelledby="device-library-heading">
-    <header className="personal-heading">
+    {!active && <header className="personal-heading">
       <div><h1 id="device-library-heading">{t('personal.heading')}</h1>
         <p>{state.account ? t('personal.intro') : t('personal.signInHint')}</p></div>
       {state.account && <Link to="/account" className="host-link">{state.account.username}</Link>}
-    </header>
+    </header>}
     {state.kind === 'loading' ? <p role="status">{t('account.loading')}</p>
       : !state.account ? <Link className="host-link" to="/account">{t('account.signIn')}</Link>
       : <>
         {active && <section className="personal-session" aria-label={t('personal.session')}>
           <div className="personal-section-header">
-            <div><h2>{active.peer.label}</h2><p role="status">{active.role === 'host' ? t('personal.isControlled')
+            <div><h1 id="device-library-heading">{active.peer.label}</h1><p role="status">{active.role === 'host' ? t('personal.isControlled')
               : control?.phase === 'active'
                 ? t(viewer?.transport === 'turn' ? 'personal.connectedRelay' : viewer?.transport === 'p2p' ? 'personal.connectedDirect' : 'personal.connected')
                 : t('personal.connecting')}</p></div>
-            <button className="secondary" type="button" onClick={() => directory?.stop()}>{t('personal.stop')}</button>
+            {!hasControlBar && <button className="secondary" type="button" onClick={() => directory?.stop()}>{t('personal.stop')}</button>}
           </div>
           {active.role === 'viewer' && <ScreenStage stream={viewer?.stream} shareIdentity={active.peer.id}
-            sharerName={active.peer.label} muted={true} sourcePending={!viewer?.stream}
-            remoteControl={viewer && control?.phase === 'active' ? { viewer: viewer.controller, status: control } : undefined} />}
+            sharerName={active.peer.label} muted={true} sourcePending={!viewer?.stream} playbackRef={playbackRef} waitForVideoFrame
+            remoteControl={hasControlBar ? { viewer: viewer.controller, status: control } : undefined} />}
         </section>}
         {!active && <section className="personal-list" aria-label={t('personal.heading')}>
           <div className="personal-section-header">

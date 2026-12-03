@@ -48,7 +48,7 @@ namespace Babagan {
     async Task<object> PersonalRequest(string method, Dictionary<string, object> values) {
       if (values == null) throw new InvalidDataException();
       if (!captureDocumentReady && method != "personal.status" && method != "personal.cancelEnrollment") throw new InvalidOperationException();
-      if (method == "personal.stop" || method == "personal.request") {
+      if (method == "personal.stop" || method == "personal.request" || method == "personal.releaseControl") {
         var sessionId = PersonalParameter(values, "sessionId");
         if (!DisplayPicker.ValidId(sessionId)) throw new InvalidDataException();
         if (method == "personal.stop" && values.Count == 1) {
@@ -56,10 +56,16 @@ namespace Babagan {
           return new { ok = true };
         }
         var captureId = PersonalParameter(values, "personalSessionId");
-        var nickname = PersonalParameter(values, "nickname");
-        if (method != "personal.request" || values.Count != 3 || !DisplayPicker.ValidId(captureId) || nickname == null)
-          throw new InvalidDataException();
+        if (!DisplayPicker.ValidId(captureId)) throw new InvalidDataException();
         var active = personalCapture;
+        if (method == "personal.releaseControl" && values.Count == 2) {
+          var released = active != null && active.SessionId == captureId && PersonalSharing()
+            && await remoteControl.ReleasePersonalControl(sessionId, active.Notice);
+          return new { ok = released && IsCurrentPersonalCapture(active) && PersonalSharing() };
+        }
+        var nickname = PersonalParameter(values, "nickname");
+        if (method != "personal.request" || values.Count != 3 || nickname == null)
+          throw new InvalidDataException();
         var allowed = active != null && active.SessionId == captureId && PersonalSharing()
           && await remoteControl.RequestPersonal(sessionId, nickname, active.Notice, () => active.Authorization.Active);
         return new { allowed, clipboard = allowed };
@@ -188,7 +194,7 @@ namespace Babagan {
         captureStartup.Start();
         updater.ActivityChanged();
         granted = true;
-        return new { sessionId, mode = "native", port = grant.Port, token = grant.Token };
+        return new { sessionId, mode = "native", port = grant.Port, token = grant.Token, personalGpuPreview = true };
       } finally {
         if (!granted && personalCapture == active) StopPersonalCapture();
       }

@@ -35,7 +35,7 @@ namespace Babagan {
     }
   }
   internal static class Downloads {
-    internal static async Task<string> Get(string url, string hash, long expectedBytes, string cache, IProgress<string> progress, CancellationToken token, Action<DownloadProgress> byteProgress = null) {
+    internal static async Task<string> Get(string url, string hash, long expectedBytes, string cache, IProgress<string> progress, CancellationToken token, Action<DownloadProgress> byteProgress = null, bool physicalOnly = false) {
       token.ThrowIfCancellationRequested();
       if (!Package.TrustedUrl(url) || hash == null || !System.Text.RegularExpressions.Regex.IsMatch(hash, "^[a-f0-9]{64}$")) throw new InvalidDataException("下载地址或校验值无效。");
       Directory.CreateDirectory(cache); var target = Package.Child(cache, hash + ".bin");
@@ -47,7 +47,8 @@ namespace Babagan {
       var part = Package.Child(cache, hash + "." + Guid.NewGuid().ToString("N") + ".part");
       try {
         ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
-        using (var handler = new HttpClientHandler { AllowAutoRedirect = false })
+        using (var route = physicalOnly ? await PhysicalUpdateConnection.Open(new Uri(url), token) : null)
+        using (var handler = new HttpClientHandler { AllowAutoRedirect = false, Proxy = route == null ? null : route.Proxy })
         using (var client = new HttpClient(handler) { Timeout = TimeSpan.FromMinutes(20) })
         using (var response = await client.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, token)) {
           response.EnsureSuccessStatusCode();
@@ -86,7 +87,8 @@ namespace Babagan {
     internal static async Task<string> Manifest(string url, CancellationToken token) {
       if (!Package.TrustedUrl(url)) throw new InvalidDataException("更新地址无效。");
       ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
-      using (var handler = new HttpClientHandler { AllowAutoRedirect = false })
+      using (var route = await PhysicalUpdateConnection.Open(new Uri(url), token))
+      using (var handler = new HttpClientHandler { AllowAutoRedirect = false, Proxy = route.Proxy })
       using (var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(20), MaxResponseContentBufferSize = 131072 }) {
         client.DefaultRequestHeaders.CacheControl = new System.Net.Http.Headers.CacheControlHeaderValue { NoCache = true };
         using (var response = await client.GetAsync(url, token)) { response.EnsureSuccessStatusCode(); return await response.Content.ReadAsStringAsync(); }

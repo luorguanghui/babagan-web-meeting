@@ -1,0 +1,92 @@
+import type { PersonalAccount, PersonalDevice, PersonalSession } from '@meeting/contracts';
+import { afterEach, expect, it, vi } from 'vitest';
+
+import type { ClientHost } from '../client/host-bridge.js';
+import { capturePersonalWindowsScreen } from '../meeting/native-capture.js';
+import { createP2pShareController, type P2pShareController } from '../meeting/p2p-share-controller.js';
+import type { RemoteControlTransport } from '../meeting/remote-control-host.js';
+import type { RemoteControlMessage } from '../meeting/remote-control-protocol.js';
+import { PersonalRemoteSession } from './personal-remote-session.js';
+
+vi.mock('../meeting/native-capture.js', () => ({ capturePersonalWindowsScreen: vi.fn() }));
+vi.mock('../meeting/p2p-share-controller.js', () => ({ createP2pShareController: vi.fn() }));
+
+const sessionId = '85e03161-5d31-4639-a271-a07f7044ce7a';
+const firstGrant = '3b907392-8626-4dc3-93c7-e24c8efe6f9c';
+const nextGrant = 'bbb4c2e2-e3fa-4ae4-8eb2-39364858a54d';
+const user: PersonalAccount = { id: 'ae827aaa-a18a-4708-9f2b-99352f2749cc', username: 'tester', role: 'member' };
+const viewer: PersonalDevice = { id: '71ca2bfa-6209-45d4-8fbd-cd3e0e704304', platform: 'android', label: 'Viewer',
+  online: true, acceptsControl: false, lastSeenAt: 0 };
+const windows: PersonalDevice = { ...viewer, id: '406dbe66-a294-4d27-a86c-2c2616adb8c9', platform: 'windows', label: 'Host' };
+const attachment: PersonalSession = { type: 'session', sessionId, role: 'host', peer: viewer, relayOnly: false, iceServers: [], ticket: 't'.repeat(43) };
+
+function controlLink() {
+  let available = true;
+  let receive: ((message: unknown) => void) | undefined;
+  let refresh: (() => void) | undefined;
+  const messages: RemoteControlMessage[] = [];
+  const transport: RemoteControlTransport = {
+    key: {}, available: () => available,
+    send(message) { messages.push(message); return available; },
+    subscribe(callback, changed) { receive = callback; refresh = changed; return () => { receive = undefined; }; },
+    close() { available = false; }
+  };
+  return {
+    transport, messages,
+    receive(message: RemoteControlMessage) { receive?.(JSON.stringify(message)); },
+    disconnect() { available = false; refresh?.(); }
+  };
+}
+
+afterEach(() => { vi.useRealTimers(); vi.resetAllMocks(); });
+
+it('releases the previous native grant and waits for release before granting control on the replacement route', async () => {
+  vi.useFakeTimers();
+  const track = Object.assign(new EventTarget(), { readyState: 'live', stop: vi.fn() }) as unknown as MediaStreamTrack;
+  vi.mocked(capturePersonalWindowsScreen).mockResolvedValue({ getTracks: () => [track], getVideoTracks: () => [track] } as MediaStream);
+  const share = { start: vi.fn(async () => undefined), stop: vi.fn(async () => undefined), handleRetry: vi.fn(), recoverControlLink: vi.fn() };
+  vi.mocked(createP2pShareController).mockReturnValue(share as unknown as P2pShareController);
+  let release!: (result: { ok: boolean }) => void;
+  const request = vi.fn<(method: string, params?: Record<string, unknown>) => Promise<unknown>>(async method => {
+    if (method === 'personal.request') return { allowed: true };
+    if (method === 'personal.releaseControl') return new Promise(resolve => { release = resolve; });
+    return { ok: true };
+  });
+  const host = { platform: 'windows', request, subscribe: () => () => undefined } as unknown as ClientHost;
+  const ended = vi.fn();
+  const session = new PersonalRemoteSession(attachment, { account: user, device: windows, host, ended, changed: vi.fn(), send: () => true });
+  try {
+    session.start();
+    await vi.advanceTimersByTimeAsync(0);
+    const dependencies = vi.mocked(createP2pShareController).mock.lastCall![0];
+    const oldLink = controlLink();
+    dependencies.attachNativeRemoteControl!(viewer.id, oldLink.transport, track);
+    oldLink.receive({ type: 'request', id: firstGrant });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(oldLink.messages).toContainEqual({ type: 'granted', id: firstGrant });
+    const nativeGrant = request.mock.calls[0][1]?.sessionId;
+
+    await session.receive({ type: 'retry', sessionId, iceRestartGeneration: 'four', route: 'turn' });
+    expect(share.handleRetry).toHaveBeenCalledExactlyOnceWith(viewer.id, 'four', 'turn');
+    oldLink.disconnect();
+    oldLink.receive({ type: 'input', id: firstGrant, event: { kind: 'move', x: 1, y: 1 } });
+    expect(request.mock.calls.map(([method]) => method)).toEqual(['personal.request', 'personal.releaseControl']);
+    expect(request.mock.calls[1][1]).toEqual({ sessionId: nativeGrant, personalSessionId: sessionId });
+    expect(ended).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(share.recoverControlLink).toHaveBeenCalledExactlyOnceWith(viewer.id);
+
+    const newLink = controlLink();
+    dependencies.attachNativeRemoteControl!(viewer.id, newLink.transport, track);
+    newLink.receive({ type: 'request', id: nextGrant });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(newLink.messages).not.toContainEqual({ type: 'granted', id: nextGrant });
+    expect(request).toHaveBeenCalledTimes(2);
+    release({ ok: true });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(newLink.messages).toContainEqual({ type: 'granted', id: nextGrant });
+    expect(request.mock.calls[2][0]).toBe('personal.request');
+    expect(request.mock.calls[2][1]?.sessionId).not.toBe(nativeGrant);
+    expect(ended).not.toHaveBeenCalled();
+  } finally { session.close(); }
+});

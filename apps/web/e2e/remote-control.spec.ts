@@ -14,6 +14,8 @@ interface NativeTestState {
   enrolled?: boolean;
   privateCaptures?: number;
   privateGrants?: number;
+  privateGpuAttempts?: number;
+  privateReleases?: number;
   decide(allow: boolean): void;
   allowCapture(): void;
   stopCapture(): void;
@@ -33,6 +35,7 @@ async function installWindowsHost(context: BrowserContext, personal = false) {
 
     const channel = new EventTarget();
     let sessionId: unknown, captureId: string | undefined;
+    let personalCaptureId: string | undefined;
     let pendingPicker: { id: string; resolve: (stream: MediaStream) => void } | undefined;
     let chooserVideo: MediaStreamTrack | undefined;
     const respond = (id: string, result: unknown) => channel.dispatchEvent(new MessageEvent('message', { data: { v: 1, id, ok: true, result } }));
@@ -92,15 +95,21 @@ async function installWindowsHost(context: BrowserContext, personal = false) {
             headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(request.params) }).then(response => {
             if (!response.ok) { respond(request.id, { sessionId: id, mode: 'cancel' }); return; }
             captureId = id;
+            personalCaptureId = id;
             state.privateCaptures = (state.privateCaptures ?? 0) + 1;
-            respond(request.id, { sessionId: id, mode: 'native', port: 65431, token });
+            respond(request.id, { sessionId: id, mode: 'native', port: 65431, token, personalGpuPreview: true });
           });
         } else if (request.method === 'personal.request' && enablePersonal) {
           const allowed = !!captureId && captureId === request.params?.personalSessionId;
           if (allowed) { sessionId = id; state.privateGrants = (state.privateGrants ?? 0) + 1; }
           respond(request.id, { allowed, clipboard: allowed });
+        } else if (request.method === 'personal.releaseControl' && enablePersonal) {
+          const ok = !!sessionId && id === sessionId && request.params?.personalSessionId === personalCaptureId;
+          if (ok) { sessionId = undefined; state.privateReleases = (state.privateReleases ?? 0) + 1; }
+          respond(request.id, { ok });
         } else if (request.method === 'personal.stop' && enablePersonal) {
           if (captureId === id) captureId = undefined;
+          if (personalCaptureId === id) personalCaptureId = undefined;
           respond(request.id, { ok: true });
         }
         else if (request.method === 'capture.start') {
@@ -140,7 +149,10 @@ async function installWindowsHost(context: BrowserContext, personal = false) {
       }
       const { frameRate, gpuRtp } = JSON.parse(String(options?.body));
       // This fixture supplies raw monitor frames. The real picker falls back after a rejected GPU lease.
-      if (gpuRtp) return new Response(null, { status: 422 });
+      if (gpuRtp) {
+        if (captureId === personalCaptureId) state.privateGpuAttempts = (state.privateGpuAttempts ?? 0) + 1;
+        return new Response(null, { status: 422 });
+      }
       const metadata = new TextEncoder().encode(JSON.stringify({ type: 'format', format: 'I420', width: 320, height: 180, frameRate,
         source: { kind: 'sole-active-monitor', activeDisplayCount: 1, outputIndex: 0 } }));
       let timer: ReturnType<typeof setInterval>;
@@ -214,7 +226,12 @@ async function installAndroidViewer(context: BrowserContext, hideSelectedPair = 
 async function recordPersonalIce(context: BrowserContext) {
   await context.addInitScript(() => {
     const log: string[] = [];
-    Object.assign(window, { personalIceTest: log });
+    const controlChannels: RTCDataChannel[] = [];
+    Object.assign(window, { personalIceTest: log, closePersonalTestControl: () => {
+      const active = controlChannels.find(channel => channel.readyState === 'open');
+      active?.close();
+      return active !== undefined;
+    } });
     const Peer = window.RTCPeerConnection;
     window.RTCPeerConnection = class extends Peer {
       constructor(configuration?: RTCConfiguration) {
@@ -225,6 +242,11 @@ async function recordPersonalIce(context: BrowserContext) {
         });
         this.addEventListener('iceconnectionstatechange', () => log.push(`connection ${this.iceConnectionState}`));
         this.addEventListener('icegatheringstatechange', () => log.push(`gathering ${this.iceGatheringState}`));
+      }
+      override createDataChannel(label: string, options?: RTCDataChannelInit): RTCDataChannel {
+        const channel = super.createDataChannel(label, options);
+        if (label === 'babagan-remote-control-v1') controlChannels.push(channel);
+        return channel;
       }
     };
   });
@@ -250,6 +272,49 @@ async function sharingAction(page: Page, name: string) {
 }
 
 const readNativeInputs = (host: Page) => host.evaluate(() => (window as unknown as HostPage).remoteControlTest.inputs);
+
+async function expectPersonalScreenLayout(viewer: Page, touch: boolean) {
+  const stage = viewer.getByRole('region', { name: 'Shared screen stage' });
+  const video = stage.locator('video');
+  await expect(video).toBeVisible();
+  await expect(video).toHaveCSS('object-fit', 'contain');
+  await expect.poll(() => video.evaluate(element => element.videoWidth, undefined, { timeout: 2_000 })).toBeGreaterThan(0);
+  const geometry = await video.evaluate(element => {
+    const stageBox = element.closest('section')!.getBoundingClientRect();
+    const videoBox = element.getBoundingClientRect();
+    const sourceAspect = element.videoWidth / element.videoHeight;
+    return {
+      displayedHeight: Math.min(videoBox.height, videoBox.width / sourceAspect),
+      availableHeight: Math.min(stageBox.width / sourceAspect, window.innerHeight * .55),
+      overflow: document.documentElement.scrollWidth - window.innerWidth
+    };
+  }, undefined, { timeout: 2_000 });
+  expect(geometry.displayedHeight, 'visible frame fills the available space').toBeGreaterThan(geometry.availableHeight * .9);
+  expect(geometry.overflow, 'page fits the viewport horizontally').toBeLessThanOrEqual(1);
+  const stop = viewer.getByRole('button', { name: 'Stop remote control' });
+  await expect(stop).toHaveCount(1);
+
+  if (touch) {
+    const touchpad = stage.getByRole('application', { name: 'Touchpad' });
+    await touchpad.scrollIntoViewIfNeeded();
+    await expect(touchpad).toBeInViewport({ ratio: .95 });
+    const touchpadBox = (await touchpad.boundingBox())!;
+    const videoBox = (await video.boundingBox())!;
+    const belowVideo = touchpadBox.y >= videoBox.y + videoBox.height - 1;
+    const besideVideo = touchpadBox.x >= videoBox.x + videoBox.width - 1;
+    expect(belowVideo || besideVideo, 'touchpad is clear of the screen').toBe(true);
+    const viewport = viewer.viewportSize()!;
+    if (viewport.width > viewport.height) await expect(video).toBeInViewport({ ratio: .9 });
+    for (const name of ['Right click', 'Scroll', 'Keyboard', 'Clipboard', 'Stop remote control']) {
+      const button = stage.getByRole('button', { name, exact: true });
+      await button.tap({ trial: true });
+      expect((await button.boundingBox())?.height).toBeGreaterThanOrEqual(44);
+    }
+  } else {
+    await expect(stage.getByRole('application', { name: 'Touchpad' })).toHaveCount(0);
+    await expect(stop).toBeInViewport({ ratio: .95 });
+  }
+}
 
 test('invite-only account can control its enrolled Windows device', async ({ browser, page }) => {
   test.skip(!localE2eMode || process.env.E2E_ACCOUNTS !== '1', 'Requires the account-enabled local API and simulated clients.');
@@ -331,10 +396,57 @@ test('invite-only account can control its enrolled Windows device', async ({ bro
     const expectedPath = forceRelay ? 'Connected through TURN' : hideSelectedPair ? 'Connected' : 'Connected directly';
     await expect(viewer.getByText(expectedPath, { exact: true })).toBeVisible({ timeout: 22_000 });
     await expect.poll(() => desktop.evaluate(() => (window as unknown as HostPage).remoteControlTest.privateGrants)).toBe(1);
+    expect(await desktop.evaluate(() => (window as unknown as HostPage).remoteControlTest.privateGpuAttempts)).toBe(1);
     expect(await desktop.evaluate(() => (window as unknown as HostPage).remoteControlTest.lastRequestedAt)).toBe(0);
+    await test.step('fits the remote screen and exposes its controls across viewports', async () => {
+      await expectPersonalScreenLayout(viewer, !desktopController);
+      if (desktopController) return;
+
+      await viewer.setViewportSize({ width: 320, height: 640 });
+      await expectPersonalScreenLayout(viewer, true);
+      await viewer.setViewportSize({ width: 844, height: 390 });
+      await expectPersonalScreenLayout(viewer, true);
+
+      const stage = viewer.getByRole('region', { name: 'Shared screen stage' });
+      const fullscreen = stage.getByRole('button', { name: 'View shared screen fullscreen' });
+      const exit = stage.getByRole('button', { name: 'Exit full screen' });
+      const expectFullscreenVideo = async () => {
+        await expect(exit).toBeVisible();
+        await expect(stage.getByRole('application', { name: 'Touchpad' })).toHaveCount(0);
+        const video = (await stage.locator('video').boundingBox())!;
+        const viewport = viewer.viewportSize()!;
+        expect(video.width).toBeGreaterThanOrEqual(viewport.width - 1);
+        expect(video.height).toBeGreaterThanOrEqual(viewport.height - 1);
+      };
+      await fullscreen.tap();
+      await expectFullscreenVideo();
+      await stage.getByRole('button', { name: 'Remote control tools' }).tap();
+      await expect(stage.getByRole('button', { name: 'Stop remote control' })).toBeVisible();
+      await exit.tap();
+      await viewer.setViewportSize({ width: 390, height: 844 });
+      await stage.evaluate(element => Object.defineProperty(element, 'requestFullscreen', { value: undefined, configurable: true }));
+      await fullscreen.tap();
+      await expect(stage).toHaveAttribute('data-viewport-fullscreen', 'true');
+      await expectFullscreenVideo();
+      await exit.tap();
+    });
     if (desktopController) await viewer.getByRole('application', { name: /Remote desktop/ }).click();
     else await viewer.getByRole('application', { name: 'Touchpad' }).tap();
     await expect.poll(async () => (await readNativeInputs(desktop)).length).toBeGreaterThan(0);
+
+    if (process.env.E2E_RECONNECT_PERSONAL === '1') {
+      expect(await viewer.evaluate(() => (window as unknown as { closePersonalTestControl(): boolean }).closePersonalTestControl())).toBe(true);
+      const native = () => desktop.evaluate(() => {
+        const state = (window as unknown as HostPage).remoteControlTest;
+        return { captures: state.privateCaptures, grants: state.privateGrants, releases: state.privateReleases };
+      });
+      await expect.poll(native, { timeout: 20_000 }).toEqual({ captures: 1, grants: 2, releases: 1 });
+      await expect(viewer.getByText(expectedPath, { exact: true })).toBeVisible();
+      const lastInputCount = (await readNativeInputs(desktop)).length;
+      if (desktopController) await viewer.getByRole('application', { name: /Remote desktop/ }).click();
+      else await viewer.getByRole('application', { name: 'Touchpad' }).tap();
+      await expect.poll(async () => (await readNativeInputs(desktop)).length).toBeGreaterThan(lastInputCount);
+    }
 
     const status = await viewer.evaluate(async () => {
       const response = await fetch('/api/v1/personal/devices');

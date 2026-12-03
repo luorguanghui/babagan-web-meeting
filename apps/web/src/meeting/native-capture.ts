@@ -85,6 +85,7 @@ interface NativeVideoDependencies {
   timeOrigin?: number;
   signal?: AbortSignal;
   sourcePolicy?: NativeCaptureSourcePolicy;
+  previewId?: string;
 }
 function createNativeGenerator(): MediaStreamTrack & { writable: WritableStream<VideoFrame> } {
   const Generator = (globalThis as unknown as {
@@ -161,7 +162,8 @@ class NativeHttpChannel extends EventTarget implements NativeFrameChannel {
   private statsRequestedAt = -Infinity;
   private freshAt = -Infinity;
   private diagnostics?: { at: number; counters: NativeCaptureCounters };
-  constructor(private readonly connection: NativeCaptureConnection, private readonly request: typeof fetch) {
+  constructor(private readonly connection: NativeCaptureConnection, private readonly request: typeof fetch,
+    private readonly previewId?: string) {
     super();
     queueMicrotask(() => { if (this.readyState === 0) { this.readyState = 1; this.dispatchEvent(new Event('open')); } });
   }
@@ -279,7 +281,8 @@ class NativeHttpChannel extends EventTarget implements NativeFrameChannel {
     return buffer;
   }
   private async receive({ frameRate, sourcePolicy, gpuRtp }: NativeCaptureStart): Promise<void> {
-    const response = await this.request(`http://127.0.0.1:${this.connection.port}/frames-http`, {
+    const path = this.previewId ? `/capture-preview/${this.previewId}` : '/frames-http';
+    const response = await this.request(`http://127.0.0.1:${this.connection.port}${path}`, {
       method: 'POST', mode: 'cors', credentials: 'omit', cache: 'no-store', signal: this.abort.signal,
       headers: { Authorization: `Bearer ${this.connection.token}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({ frameRate, ...(sourcePolicy ? { sourcePolicy } : {}), ...(gpuRtp ? { gpuRtp } : {}) })
@@ -313,7 +316,7 @@ class NativeHttpChannel extends EventTarget implements NativeFrameChannel {
 
 /** Bind native RTP to the already-consented browser screen, with no raw frame delivery. */
 function openGpuRtpTrack(connection: NativeCaptureConnection, frameRate: 30 | 60,
-  track: MediaStreamTrack, constraints: MediaTrackConstraints, signal: AbortSignal): Promise<MediaStreamTrack> {
+  track: MediaStreamTrack, signal: AbortSignal, preview: { constraints: MediaTrackConstraints } | { onDemand: true }): Promise<MediaStreamTrack> {
   return new Promise((resolve, reject) => {
     const channel = new NativeHttpChannel(connection, globalThis.fetch.bind(globalThis));
     const lifetime = new AbortController();
@@ -322,6 +325,7 @@ function openGpuRtpTrack(connection: NativeCaptureConnection, frameRate: 30 | 60
     let appliedRate: NativeCaptureRawFrameRate | undefined;
     let requestedRate: NativeCaptureRawFrameRate | undefined;
     let ratePending: Promise<void> | undefined;
+    const constraints = 'constraints' in preview ? preview.constraints : undefined;
     const setRawFrameRate = (rate: NativeCaptureRawFrameRate): Promise<void> => {
       requestedRate = rate;
       if (ratePending) return ratePending;
@@ -373,12 +377,28 @@ function openGpuRtpTrack(connection: NativeCaptureConnection, frameRate: 30 | 60
         if (!format.source || !format.statsId || !format.nativeRtpCodecs?.length) {
           throw new NativeCaptureError('protocol', 'D3D11 capture lease is missing its authorized source or codec.');
         }
-        await setRawFrameRate('full');
+        if (constraints) await setRawFrameRate('full');
         if (lifetime.signal.aborted) return;
-        const endpoint = `ws://127.0.0.1:${connection.port}/rtp/${format.statsId}`;
+        const statsId = format.statsId;
+        const endpoint = `ws://127.0.0.1:${connection.port}/rtp/${statsId}`;
+        let rawVideo: Promise<MediaStreamTrack> | undefined;
+        const openBrowserVideo = () => rawVideo ??= openNativeVideoTrack(connection, frameRate, {
+          signal: lifetime.signal, sourcePolicy: 'single-active-monitor', previewId: statsId
+        }).then(raw => {
+          const settings = raw.getSettings.bind(raw);
+          raw.getSettings = () => ({ ...settings(), displaySurface: 'monitor' });
+          raw.contentHint = track.contentHint;
+          raw.addEventListener('ended', () => close(undefined, true), { once: true });
+          return raw;
+        });
         nativeSources.set(track, format.source);
-        nativeRtpSources.set(track, { codecs: format.nativeRtpCodecs, signal: lifetime.signal, setRawFrameRate,
+        nativeRtpSources.set(track, { codecs: format.nativeRtpCodecs, signal: lifetime.signal,
+          ...(constraints ? { setRawFrameRate } : { openBrowserVideo }),
           open: () => new WebSocket(endpoint, [NATIVE_RTP_PROTOCOL, `auth.${connection.token}`]) });
+        if (!constraints) {
+          const settings = track.getSettings.bind(track);
+          track.getSettings = () => ({ ...settings(), width: format.width, height: format.height, frameRate });
+        }
         nativeTracks.add(track);
         track.stop = () => close();
         ready = true;
@@ -424,7 +444,7 @@ export function openNativeVideoTrack(connection: NativeCaptureConnection, frameR
       try {
         socket = deps.createSocket
           ? deps.createSocket(`ws://127.0.0.1:${connection.port}/frames`, [NATIVE_CAPTURE_PROTOCOL, `auth.${connection.token}`])
-          : new NativeHttpChannel(connection, deps.fetch ?? ((input, init) => globalThis.fetch(input, init)));
+          : new NativeHttpChannel(connection, deps.fetch ?? ((input, init) => globalThis.fetch(input, init)), deps.previewId);
         nativePacing.set(track, { pacer: pacer!, channel: socket instanceof NativeHttpChannel ? socket : undefined });
         socket.binaryType = 'arraybuffer';
         socket.addEventListener('open', () => { if (!closed) socket!.send(JSON.stringify({ type: 'start', frameRate,
@@ -563,8 +583,9 @@ export async function captureWindowsScreen(host: ClientHost, constraints: Displa
 }
 
 /** The Windows helper verifies the account session ticket and its local enrollment before granting capture. */
-export async function capturePersonalWindowsScreen(host: ClientHost, grant: VerifyPersonalHost, signal: AbortSignal): Promise<MediaStream> {
-  const track = await openWindowsTrack(host, grant.sessionId, 60, 12_000, { signal, personalGrant: grant });
+export async function capturePersonalWindowsScreen(host: ClientHost, grant: VerifyPersonalHost,
+  constraints: DisplayMediaStreamOptions, signal: AbortSignal): Promise<MediaStream> {
+  const track = await openWindowsTrack(host, grant.sessionId, nativeFrameRate(constraints), 12_000, { signal, personalGrant: grant });
   if (!track) throw new NativeCaptureError('unavailable', 'The personal device could not start capture.');
   try { return new MediaStream([track]); }
   catch (error) { track.stop(); throw error; }
@@ -592,7 +613,7 @@ async function openWindowsTrack(host: ClientHost, sessionId: string, frameRate: 
   };
   let native: MediaStreamTrack | undefined;
   try {
-    const selection = await abortableCapture(() => host.request<{ sessionId: string; mode: string }>(
+    const selection = await abortableCapture(() => host.request<{ sessionId: string; mode: string; personalGpuPreview?: boolean }>(
       deps.personalGrant ? 'personal.capture' : 'capture.start', deps.personalGrant ? { ...deps.personalGrant } : { sessionId }, {
       signal: abort.signal, timeoutMs: consentTimeoutMs
     }), abort.signal);
@@ -609,8 +630,19 @@ async function openWindowsTrack(host: ClientHost, sessionId: string, frameRate: 
     const { port, token } = selection;
     if (deps.browserVideo && !deps.open) {
       const { track, constraints } = deps.browserVideo;
-      try { native = await openGpuRtpTrack({ port, token }, frameRate, track, constraints, abort.signal); }
+      try { native = await openGpuRtpTrack({ port, token }, frameRate, track, abort.signal, { constraints }); }
       catch (error) {
+        if (abort.signal.aborted || !(error instanceof NativeCaptureError) || error.code === 'protocol') throw error;
+      }
+    } else if (deps.personalGrant && selection.personalGpuPreview === true) {
+      let carrier: MediaStreamTrack | undefined;
+      try {
+        // Native RTP produces desktop frames. A browser track is opened only if
+        // the sender needs fallback; this carrier never supplies a visible frame.
+        carrier = createNativeGenerator();
+        native = await openGpuRtpTrack({ port, token }, frameRate, carrier, abort.signal, { onDemand: true });
+      } catch (error) {
+        carrier?.stop();
         if (abort.signal.aborted || !(error instanceof NativeCaptureError) || error.code === 'protocol') throw error;
       }
     }

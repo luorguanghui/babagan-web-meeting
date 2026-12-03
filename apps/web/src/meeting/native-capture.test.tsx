@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { NATIVE_CAPTURE_PACKET_MAGIC, NATIVE_RTP_PROTOCOL } from '@meeting/contracts';
 import type { ClientHost } from '../client/host-bridge.js';
-import { initializeNativeCaptureConnection, readNativeCaptureConnection, openNativeVideoTrack, captureNativeScreen, captureWindowsScreen, captureWindowsPickerScreen, getNativePacingStats, readNativeDeliveryCounters, NativeCaptureError, canUseNativeNvenc, getNativeNvencSource, getNativeRtpSource, registerNativeCaptureTrack } from './native-capture.js';
+import { initializeNativeCaptureConnection, readNativeCaptureConnection, openNativeVideoTrack, captureNativeScreen, capturePersonalWindowsScreen, captureWindowsScreen, captureWindowsPickerScreen, getNativePacingStats, readNativeDeliveryCounters, NativeCaptureError, canUseNativeNvenc, getNativeNvencSource, getNativeRtpSource, registerNativeCaptureTrack } from './native-capture.js';
 import { createScreenShareController } from './screen-share.js';
 
 const token = 'a'.repeat(43);
@@ -253,6 +253,60 @@ function httpStream(parts: Uint8Array[]) {
   }, cancel });
   return { response: new Response(stream), cancel };
 }
+describe('personal Windows capture', () => {
+  it('prefers the same metadata-only D3D11 lease and starts native raw frames only for a browser fallback', async () => {
+    const carrier = nativeHarness();
+    const raw = nativeHarness();
+    const generate = vi.fn()
+      .mockImplementationOnce(() => carrier.track)
+      .mockImplementationOnce(() => Object.assign(raw.track, { writable: { getWriter: () => raw.writer } }));
+    vi.stubGlobal('MediaStreamTrackGenerator', function () { return generate(); });
+    vi.stubGlobal('MediaStream', class { constructor(private tracks: MediaStreamTrack[]) {} getVideoTracks() { return this.tracks; } });
+    vi.stubGlobal('VideoFrame', class extends FakeVideoFrame {
+      constructor(_bytes: BufferSource, init: VideoFrameBufferInit) { super(init.timestamp); }
+    });
+    function metadata(value: object): Uint8Array {
+      const json = new TextEncoder().encode(JSON.stringify(value));
+      const bytes = new Uint8Array(4 + json.length);
+      new DataView(bytes.buffer).setUint32(0, json.length);
+      bytes.set(json, 4);
+      return bytes;
+    }
+    const statsId = 'b'.repeat(32);
+    const gpu = httpStream([metadata({ ...JSON.parse(attestedFormat), format: 'D3D11',
+      width: 1920, height: 1080, statsId, nativeRtpCodecs: ['av1', 'h264'] })]);
+    const preview = httpStream([metadata(JSON.parse(attestedFormat)),
+      new Uint8Array(packet(1, Math.floor(Date.now() * 1_000)))]);
+    const request = vi.fn<typeof fetch>().mockResolvedValueOnce(gpu.response).mockResolvedValueOnce(preview.response);
+    vi.stubGlobal('fetch', request);
+    const grant = { accountId: 'account', deviceId: 'device', ticket: token, sessionId: 'personal' };
+    const call = vi.fn(async () => ({ ...connection, mode: 'native', sessionId: grant.sessionId, personalGpuPreview: true }));
+    const host = { platform: 'windows', request: call, subscribe: () => () => {} } as unknown as ClientHost;
+    const abort = new AbortController();
+    const stream = await capturePersonalWindowsScreen(host, grant, { video: { frameRate: 60 } }, abort.signal);
+    const track = stream.getVideoTracks()[0];
+    try {
+      const binding = getNativeRtpSource(track)!;
+      expect(binding.codecs).toEqual(['av1', 'h264']);
+      expect(track.getSettings()).toMatchObject({ width: 1920, height: 1080, frameRate: 60, displaySurface: 'monitor' });
+      expect(request).toHaveBeenCalledExactlyOnceWith('http://127.0.0.1:25191/frames-http', expect.objectContaining({
+        body: '{"frameRate":60,"sourcePolicy":"single-active-monitor","gpuRtp":true}'
+      }));
+      const fallback = binding.openBrowserVideo?.();
+      expect(binding.openBrowserVideo?.()).toBe(fallback);
+      expect(await fallback).toBe(raw.track);
+      expect(raw.writer.write).toHaveBeenCalledOnce();
+      expect(request).toHaveBeenLastCalledWith(`http://127.0.0.1:25191/capture-preview/${statsId}`, expect.objectContaining({
+        body: '{"frameRate":60,"sourcePolicy":"single-active-monitor"}'
+      }));
+      // Chromium may discard a frame written before the browser sender is connected.
+      await vi.waitFor(() => expect(raw.writer.write).toHaveBeenCalledTimes(2), { timeout: 3000 });
+    } finally { track.stop(); }
+    expect(raw.stop).toHaveBeenCalledOnce();
+    expect(call).toHaveBeenLastCalledWith('personal.stop', { sessionId: 'personal' }, expect.any(Object));
+  });
+});
+
 describe('native HTTP frame channel', () => {
   it('binds native RTP to the authenticated live capture capability', async () => {
     const h = nativeHarness(), statsId = '8'.repeat(32);

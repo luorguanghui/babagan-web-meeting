@@ -2,6 +2,8 @@
 
 Android 8.0+ (API 26), targeting API 36. Version 0.1.4 opens `https://meet.babagan.cloud/client?clientVersion=0.1.4` by default; trusted meeting deep links keep their original URL. The app opens only the trusted meeting origin in its embedded WebView. AndroidX WebKit exposes the `BabaganAndroid` bridge only to that exact origin; native handlers additionally require the main frame. Meeting UI, cookies, microphone, viewing and existing network transports remain in the web application.
 
+Babagan binds its Android app process to a validated physical network that Android permits. It prefers the system's physical default and can switch to another available Ethernet, Wi-Fi, or cellular network. The embedded WebView uses that binding for new connections, and signed update requests use the selected `Network` directly. If direct access is unavailable, the startup page waits and the updater reports the connection error. An active meeting keeps its current page and can reconnect as a permitted network becomes available. Android enforces its VPN and lockdown policy on the binding. [Android network binding](https://developer.android.com/reference/android/net/ConnectivityManager#bindProcessToNetwork(android.net.Network)) · [Android VPN policy](https://developer.android.com/develop/connectivity/vpn#bypass_vpn) · [Chromium WebView architecture](https://chromium.googlesource.com/chromium/src/+/show/main/android_webview/docs/architecture.md)
+
 ## Build
 
 From the repository root in PowerShell 7:

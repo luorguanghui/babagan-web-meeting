@@ -72,10 +72,10 @@ namespace Babagan {
       var clock = Stopwatch.StartNew();
       displayPicker = new DisplayPicker(() => clock.ElapsedMilliseconds, RevokeDesktopCapture);
       remoteControl = new RemoteControl(this, () => MeetingSharing() || PersonalSharing(),
-        id => {
+        (id, transportRecovery) => {
           ResetRemoteCaption();
           Reply(new { v = 1, @event = "remoteControl.stopped", sessionId = id });
-          if (personalCapture != null) StopPersonalCapture();
+          if (personalCapture != null && !transportRecovery) StopPersonalCapture();
         },
         () => privilegedHost.Connected ? (IRemoteInputBackend)privilegedHost : null);
       privilegedHost.StateChanged += () => Ui(SyncPrivilegedState);

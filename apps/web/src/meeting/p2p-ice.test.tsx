@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { describe, expect, it } from 'vitest';
 
 import {
   allowsIpv4DirectTrickle,
@@ -6,9 +6,6 @@ import {
   ipv4DirectSdp,
   iceCandidateMediaIndex,
   iceConfigurationExpiresSoon,
-  hasIpv6FirstSdp,
-  Ipv6FirstTrickle,
-  markIpv6FirstSdp,
   normalizeP2pIceServerConfiguration
 } from './p2p-ice.js';
 
@@ -25,67 +22,8 @@ describe('IPv4 direct negotiation', () => {
     const preamble = 'v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\n';
     const sdp = preamble + [...rejected, direct, 'end-of-candidates'].map(line => 'a=' + line + '\r\n').join('');
     expect(ipv4DirectSdp(sdp)).toBe(preamble + 'a=' + direct + '\r\na=end-of-candidates\r\n');
-    expect(directIceServers([{urls: 'turns:relay.test'}, {urls: ['stun:stun.test', 'turn:relay.test']}]))
+    expect(directIceServers([{urls: 'turns:relay.test'}, {urls: ['stun:stun.test', 'stun:[2001:db8::1]:3478', 'turn:relay.test']}]))
       .toEqual([{urls: ['stun:stun.test']}]);
-  });
-});
-
-describe('IPv6-first trickle', () => {
-  const ipv4 = 'candidate:1 1 udp 2130706431 192.0.2.1 51000 typ host';
-  const ipv6 = 'candidate:2 1 UDP 2130706430 2001:db8::1 51001 typ host';
-  const relay = 'candidate:3 1 udp 1 2001:db8::2 51002 typ relay';
-  const linkLocal = 'candidate:4 1 udp 2130706430 fe80::1 51003 typ host';
-
-  afterEach(() => vi.useRealTimers());
-
-  it('marks IPv6-first support at SDP session scope', () => {
-    const sdp = 'v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\n';
-    const marked = markIpv6FirstSdp(sdp);
-    expect(marked).toBe('v=0\r\na=x-babagan-ipv6-first:1\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\n');
-    expect(hasIpv6FirstSdp(marked)).toBe(true);
-    expect(hasIpv6FirstSdp(sdp + 'a=x-babagan-ipv6-first:1\r\n')).toBe(false);
-  });
-
-  it('delivers a direct IPv6 candidate before IPv4, relay, and the end marker', async () => {
-    vi.useFakeTimers();
-    const sent = vi.fn();
-    const queue = new Ipv6FirstTrickle(sent);
-    queue.push(ipv4);
-    queue.push(relay);
-    queue.push(linkLocal);
-    const serialized = JSON.stringify({ candidate: ipv6, sdpMid: '0' });
-    queue.push(serialized);
-    queue.push(null);
-    expect(sent.mock.calls).toEqual([[serialized]]);
-
-    await vi.advanceTimersByTimeAsync(750);
-    expect(sent.mock.calls).toEqual([[serialized], [ipv4], [relay], [linkLocal], [null]]);
-  });
-
-  it('releases IPv4 immediately when gathering ends without a usable IPv6 candidate', () => {
-    vi.useFakeTimers();
-    const sent = vi.fn();
-    const queue = new Ipv6FirstTrickle(sent);
-    queue.push(ipv4);
-    queue.push(relay);
-    queue.push(null);
-    expect(sent.mock.calls).toEqual([[ipv4], [relay], [null]]);
-  });
-
-  it('discards pending candidates on close and never delays IPv4 beyond the deadline', async () => {
-    vi.useFakeTimers();
-    const sent = vi.fn();
-    const stopped = new Ipv6FirstTrickle(sent);
-    stopped.push(ipv4);
-    stopped.close();
-    await vi.advanceTimersByTimeAsync(750);
-    expect(sent).not.toHaveBeenCalled();
-
-    const current = new Ipv6FirstTrickle(sent);
-    current.push(ipv4);
-    await vi.advanceTimersByTimeAsync(750);
-    current.push(ipv6);
-    expect(sent.mock.calls).toEqual([[ipv4], [ipv6]]);
   });
 });
 

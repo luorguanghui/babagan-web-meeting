@@ -31,6 +31,7 @@ interface LiveSession {
   id: string;
   host: Connection;
   viewer: Connection;
+  relayOnly: boolean;
   ticket?: { hash: Buffer; expiresAt: number };
   leaseProof?: Buffer;
 }
@@ -254,35 +255,37 @@ export class PersonalSignalingRegistry {
     const sessionId = randomUUID();
     const now = this.accounts.clock.now();
     const session: LiveSession = {
-      id: sessionId, host, viewer,
+      id: sessionId, host, viewer, relayOnly,
       ticket: { hash: Buffer.from(hashSessionToken(rawTicket), 'hex'), expiresAt: now + ticketTtlMs }
     };
     this.sessions.set(sessionId, session);
     host.session = session;
     viewer.session = session;
 
-    const stunUrls = configuredStunUrls(this.config);
-    const iceServers = (deviceId: string) => [
-      { urls: stunUrls },
-      { urls: this.config.p2pTurnUrls, ...createTurnCredentials({
-        secret: this.config.p2pTurnSecret, participantIdentity: 'personal-' + sessionId + '-' + deviceId,
-        ttlSeconds: this.config.p2pTurnTtlSeconds, nowSeconds: now / 1000
-      }) }
-    ];
     const sentHost = this.send(host, {
       type: 'session', sessionId, role: 'host', peer: this.deviceStatus(viewerRecord), relayOnly,
-      iceServers: iceServers(targetId), ticket: rawTicket
+      iceServers: this.iceServers(sessionId, targetId), ticket: rawTicket
     });
     const sentViewer = this.send(viewer, {
       type: 'session', sessionId, role: 'viewer', peer: this.deviceStatus(target), relayOnly,
-      iceServers: iceServers(viewerId)
+      iceServers: this.iceServers(sessionId, viewerId)
     });
     if (!sentHost || !sentViewer) this.end(session, 'offline');
   }
 
+  private iceServers(sessionId: string, deviceId: string): Extract<PersonalServerMessage, { type: 'ice-servers' }>['iceServers'] {
+    return [
+      { urls: configuredStunUrls(this.config) },
+      { urls: this.config.p2pTurnUrls, ...createTurnCredentials({
+        secret: this.config.p2pTurnSecret, participantIdentity: 'personal-' + sessionId + '-' + deviceId,
+        ttlSeconds: this.config.p2pTurnTtlSeconds, nowSeconds: this.accounts.clock.now() / 1_000
+      }) }
+    ];
+  }
+
   private relay(sender: Connection, message: Exclude<PersonalClientMessage, { type: 'hello' | 'availability' | 'connect' }>): void {
     const session = sender.session;
-    if (!session || message.sessionId !== session.id) {
+    if (!session || message.sessionId !== session.id || !sender.device) {
       this.error(sender, 'forbidden');
       return;
     }
@@ -290,12 +293,18 @@ export class PersonalSignalingRegistry {
     const peer = isHost ? session.viewer : session.host;
     if (!this.isLive(peer)) return;
 
+    if (message.type === 'ice-servers') {
+      this.send(sender, { type: 'ice-servers', sessionId: session.id, iceServers: this.iceServers(session.id, sender.device.id) });
+      return;
+    }
+
     if (message.type === 'end') {
       this.end(session, message.reason);
       return;
     }
     if ((message.type === 'offer' && !isHost)
-      || (isHost && (message.type === 'answer' || message.type === 'media-ready' || message.type === 'retry'))) {
+      || (isHost && (message.type === 'answer' || message.type === 'media-ready' || message.type === 'retry'))
+      || (session.relayOnly && message.type === 'retry' && 'route' in message && message.route === 'ipv4-direct')) {
       this.error(sender, 'forbidden');
       return;
     }

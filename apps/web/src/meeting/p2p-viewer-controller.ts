@@ -12,9 +12,9 @@ import type { ProjectStats } from './software-media/encoder.js';
 import { inspectP2pMediaHealth, type P2pMediaHealth } from './p2p-media-health.js';
 import { hasActiveMedia, readRtpVideoEncoder, supportsNativeRtpRetry, withIndependentNativeScreenAudio } from './native-screen-sdp.js';
 import {
-  belongsToIceGather, deserializeIceCandidate, hasIceRestartSdp, hasIpv6FirstSdp, iceRestartGeneration,
+  belongsToIceGather, deserializeIceCandidate, hasIceRestartSdp, iceRestartGeneration,
   allowsIpv4DirectTrickle, directIceServers, ipv4DirectSdp, isIpv4DirectCandidate, readRecoveryRoute,
-  iceUsernameFragments, Ipv6FirstTrickle, markIpv6FirstSdp, serializeIceCandidate, withDefaultIceMediaLine
+  iceUsernameFragments, serializeIceCandidate, withDefaultIceMediaLine
 } from './p2p-ice.js';
 import { viewerLinkKey, type ScreenQualitySource } from './screen-share-quality.js';
 import { iceElapsedMs, incrementIceCounter, type ScreenIceAttemptReason,
@@ -30,6 +30,8 @@ const P2P_QUALITY_MIN_INTERVAL_PACKETS = 20;
 const P2P_QUALITY_LOSS_THRESHOLD = 0.15;
 const P2P_QUALITY_BAD_SAMPLE_LIMIT = 8;
 const P2P_EARLY_ICE_MAX_CANDIDATES = 32;
+const P2P_RECENT_OFFER_LIMIT = 64;
+const P2P_ROUTE_RETRY_INTERVAL_MS = 2_000;
 const P2P_AUTO_RETRY_DELAYS_MS = [2_000, 30_000, 60_000] as const;
 
 /**
@@ -63,6 +65,8 @@ export interface P2pViewerControllerDependencies {
   onFallback?: () => void;
   /** Requests the LiveKit handover; invoke `complete` only after its first frame is rendered. */
   onFallbackRequested?: (complete: () => void) => void;
+  /** Called before replacing an accepted peer connection or requesting recovery. */
+  onPeerRecovery?: () => void;
   healthSampleIntervalMs?: number;
   now?: () => number;
   scheduleHealthChecks?: (check: () => Promise<void>, intervalMs: number) => () => void;
@@ -70,11 +74,11 @@ export interface P2pViewerControllerDependencies {
 
 interface ViewerPcSession {
   route?: P2pRecoveryRoute | 'auto';
-  requestedRoute?: P2pRecoveryRoute;
+  requestedRoute?: { route: P2pRecoveryRoute; generation: string };
   routeRecoveryCancelled?: boolean;
   routeTimer?: ReturnType<typeof setTimeout>;
   probeDeadlineTimer?: ReturnType<typeof setTimeout>;
-  ipv4Connected?: boolean;
+  ipv4DeliveredVideo?: boolean;
   lastQualityAt?: number;
   lastIpv6Pair?: string;
   ipv6LossSince?: number;
@@ -101,7 +105,7 @@ interface ViewerPcSession {
   iceRestartApplying?: boolean;
   localIceEnded?: boolean;
   restartLocalIceFragments?: Set<string>;
-  localIpv6First?: { trickle: Ipv6FirstTrickle; beforeAnswer?: Array<string | null> };
+  queuedLocalCandidates?: Array<string | null>;
   pcClosed: boolean;
   detachRemoteControl?: () => void;
   queuedCandidates: Array<RTCIceCandidateInit | undefined>;
@@ -157,6 +161,7 @@ export class P2pViewerController {
   private turnProvider: P2pTurnProvider;
   private readonly onFallback?: () => void;
   private readonly onFallbackRequested?: (complete: () => void) => void;
+  private readonly onPeerRecovery?: () => void;
   private readonly healthSampleIntervalMs: number;
   private readonly now: () => number;
   private readonly scheduleHealthChecks: (check: () => Promise<void>, intervalMs: number) => () => void;
@@ -173,6 +178,8 @@ export class P2pViewerController {
   private directStableSince?: number;
   private desiredRoute?: P2pRecoveryRoute;
   private ipv4Deadline?: number;
+  private readonly recentOffers = new Set<string>();
+  private latestOfferGeneration?: string;
   private explicitSfu = false;
   private closed = false;
 
@@ -193,6 +200,7 @@ export class P2pViewerController {
     this.attachRemoteControl = dependencies.attachRemoteControl;
     this.isRemoteControlEngaged = dependencies.isRemoteControlEngaged;
     this.onFallbackRequested = dependencies.onFallbackRequested;
+    this.onPeerRecovery = dependencies.onPeerRecovery;
     this.healthSampleIntervalMs = dependencies.healthSampleIntervalMs ?? 1_000;
     this.now = dependencies.now ?? Date.now;
     this.scheduleHealthChecks = dependencies.scheduleHealthChecks ?? ((check, intervalMs) => {
@@ -220,27 +228,46 @@ export class P2pViewerController {
       }
       return;
     }
+    if (generation !== undefined && !this.recordNewOffer(generation)) return;
+    const advertisedRoute = readRecoveryRoute(sdp);
+    const precedingSession = this.session;
+    const requestedRoute = this.desiredRoute;
+    const followingIpv4 = requestedRoute === 'ipv4-direct'
+      || (precedingSession?.route === 'ipv4-direct' && !precedingSession.routeRecoveryCancelled);
+    // A TURN offer can complete an IPv4 recovery initiated by either endpoint.
+    // A delayed incompatible offer never replaces the receiving peer.
+    if (this.iceTransportPolicy === 'all' && precedingSession && requestedRoute && requestedRoute !== advertisedRoute
+      && !(requestedRoute === 'ipv4-direct' && advertisedRoute === 'turn')) {
+      if (generation !== undefined) {
+        this.latestOfferGeneration = generation;
+        this.requestRecoveryRoute(precedingSession, requestedRoute);
+      }
+      return;
+    }
+    if (this.iceTransportPolicy === 'all' && advertisedRoute === 'turn' && requestedRoute !== 'turn' && !followingIpv4) return;
+    const route = this.iceTransportPolicy === 'all' ? advertisedRoute : undefined;
+    this.latestOfferGeneration = generation;
+    if (route === 'turn') {
+      this.desiredRoute = 'turn';
+      this.ipv4Deadline = undefined;
+    }
     this.clearAutoRetry();
     const attemptReason = this.session === undefined ? 'initial' : 'remote-offer';
     const recoveryReason = this.session?.recoveringPeer ? this.session.recoveryReason : undefined;
     const recoveringPeer = this.session?.recoveringPeer === true;
     const previousStream = this.stream;
+    if (precedingSession) this.onPeerRecovery?.();
     this.teardownSession();
     this.stream = previousStream;
-    const advertisedRoute = readRecoveryRoute(sdp);
-    // A delayed TURN offer cannot override this viewer's newer Auto/IPv4 choice.
-    const route = this.iceTransportPolicy === 'all'
-      ? this.desiredRoute ?? (advertisedRoute === 'turn' ? 'auto' : advertisedRoute) : undefined;
     const session = this.createSession(attemptReason, generation, route);
     if (session.route === 'ipv4-direct') sdp = ipv4DirectSdp(sdp);
     session.rtpVideoEncoder = readRtpVideoEncoder(sdp);
     session.supportsNativeRtpRetry = session.rtpVideoEncoder === 'nvenc' && supportsNativeRtpRetry(sdp);
     session.supportsIceRestart = hasIceRestartSdp(sdp, '1');
-    this.prepareLocalIpv6First(session, sdp);
     session.recoveringPeer = recoveringPeer;
     session.recoveryReason = recoveryReason;
-    if (this.earlyIce?.from === from
-      && (generation === undefined || this.earlyIce.generation === undefined || this.earlyIce.generation === generation)) {
+    if (this.earlyIce?.from === from && (this.earlyIce.generation === generation
+      || (route === undefined && (generation === undefined || this.earlyIce.generation === undefined)))) {
       session.queuedCandidates.push(...this.earlyIce.candidates.map((candidate) =>
         candidate === null ? undefined : deserializeIceCandidate(candidate)
       ));
@@ -248,13 +275,11 @@ export class P2pViewerController {
     this.earlyIce = undefined;
     this.session = session;
     this.transition('negotiating');
-    if (this.desiredRoute && advertisedRoute !== this.desiredRoute && this.iceTransportPolicy === 'all') {
-      this.requestRecoveryRoute(session, this.desiredRoute);
-    } else if (route === 'ipv4-direct') {
-      this.ipv4Deadline ??= this.now() + P2P_ICE_NEGOTIATION_MAX_MS;
+    if (route === 'ipv4-direct') {
+      this.desiredRoute = 'ipv4-direct';
+      this.ipv4Deadline ??= this.now() + P2P_ICE_NEGOTIATION_TIMEOUT_MS;
       session.probeDeadlineTimer = setTimeout(() => {
-        if (this.ownsSession(session) && !session.ipv4Connected && session.pc.iceConnectionState !== 'connected'
-          && session.pc.iceConnectionState !== 'completed') this.requestRecoveryRoute(session, 'turn');
+        if (!session.ipv4DeliveredVideo) this.recoverPeer(session, 'negotiation-timeout');
       }, Math.max(0, this.ipv4Deadline - this.now()));
     }
     const supportsLocalCursor = hasRemoteCursor(sdp)
@@ -299,12 +324,21 @@ export class P2pViewerController {
       if (!this.ownsSession(session)) return;
       this.armMediaTimer(session);
       this.armHealthMonitor(session);
-    } catch {
-      if (this.ownsSession(session)) {
-        this.clearLocalIpv6First(session);
-        this.recoverPeer(session, 'description-error');
-      }
+    } catch { this.recoverPeer(session, 'description-error'); }
+  }
+
+  private recordNewOffer(generation: string): boolean {
+    const latest = this.latestOfferGeneration;
+    if (generation === this.session?.generation || this.recentOffers.has(generation)) return false;
+    const key = viewerLinkKey(generation);
+    if (latest && key && viewerLinkKey(latest) === key
+      && Number(generation.split('-')[2]) <= Number(latest.split('-')[2])) return false;
+    if (this.recentOffers.size >= P2P_RECENT_OFFER_LIMIT) {
+      const oldest = this.recentOffers.values().next().value;
+      if (oldest !== undefined) this.recentOffers.delete(oldest);
     }
+    this.recentOffers.add(generation);
+    return true;
   }
 
   private async applyIceRestartOffer(session: ViewerPcSession, sdp: string, generation: string): Promise<void> {
@@ -315,7 +349,7 @@ export class P2pViewerController {
     session.generation = generation;
     session.localIceEnded = false;
     session.iceRestartApplying = true;
-    this.prepareLocalIpv6First(session, sdp);
+    session.queuedLocalCandidates = [];
     try {
       await pc.setRemoteDescription({
         type: 'offer',
@@ -330,11 +364,12 @@ export class P2pViewerController {
       await pc.setLocalDescription({ type: 'answer', sdp: answerSdp });
       if (!this.ownsSession(session) || this.sharerIdentity === undefined) return;
       this.publishAnswer(session, answerSdp);
+      this.latestOfferGeneration = generation;
       session.iceRestartApplying = false;
       await this.flushCandidates(session);
     } catch {
       if (!this.ownsSession(session)) return;
-      this.clearLocalIpv6First(session);
+      session.queuedLocalCandidates = undefined;
       session.generation = previousGeneration;
       session.localIceEnded = previousLocalIceEnded;
       session.restartLocalIceFragments = undefined;
@@ -362,7 +397,7 @@ export class P2pViewerController {
     if (from !== this.sharerIdentity) return;
     const session = this.session;
     if (session === undefined || session.pcClosed) return;
-    if ((session.iceRestartRequested || (generation !== undefined && session.generation !== undefined))
+    if ((session.route !== undefined || session.iceRestartRequested || (generation !== undefined && session.generation !== undefined))
       && generation !== session.generation) return;
     if (session.iceRestartApplying || session.pc.remoteDescription === null) {
       session.queuedCandidates.push(candidate === null ? undefined : deserializeIceCandidate(candidate));
@@ -481,6 +516,15 @@ export class P2pViewerController {
     return this.state === 'turn' ? this.session?.turnProvider : undefined;
   }
 
+  /** Rebuild a failed private control channel when its media peer still delivers. */
+  recoverControlLink(): void {
+    const session = this.session;
+    if (!session || !this.ownsSession(session) || session.requestedRoute || session.recoveringPeer
+      || (this.state !== 'p2p' && this.state !== 'turn')) return;
+    if (session.route && session.route !== 'auto' && this.requestRecoveryRoute(session, session.route)) return;
+    this.requestRetry('ice-disconnected');
+  }
+
   /**
    * Asks the sharer (via the retry button) to re-drive a fresh offer for this
    * viewer. The sharer rebuilds the session with a new PC and ICE, and this
@@ -493,8 +537,7 @@ export class P2pViewerController {
     const session = this.session;
     if (session && this.iceTransportPolicy === 'all' && !this.explicitSfu && reason === 'manual') {
       if (session.route === 'ipv4-direct') {
-        this.requestRecoveryRoute(session, 'ipv4-direct');
-        return;
+        if (this.requestRecoveryRoute(session, 'ipv4-direct')) return;
       }
       if (session.route === 'turn' || session.requestedRoute) {
         this.cancelRouteRecovery();
@@ -529,6 +572,7 @@ export class P2pViewerController {
     this.teardownSession();
     this.sharerIdentity = undefined;
     this.earlyIce = undefined;
+    this.recentOffers.clear();
     this.transition('idle');
   }
 
@@ -547,6 +591,7 @@ export class P2pViewerController {
       generation,
       pcClosed: false,
       queuedCandidates: [],
+      queuedLocalCandidates: [],
       lastBytesReceived: 0,
       lastFramesDecoded: 0,
       lastProgressAt: startedAt,
@@ -684,9 +729,12 @@ export class P2pViewerController {
         && !session.videoTrack.muted
         && health.bytesReceived > 0
         && health.framesDecoded > 0;
-      if (session.route === 'ipv4-direct' && !session.ipv4Connected && health.path !== 'relay' && health.addressFamily !== 'IPv6'
-        && (hasDecodedVideo || session.pc.iceConnectionState === 'connected' || session.pc.iceConnectionState === 'completed')) {
-        session.ipv4Connected = true;
+      if (session.route === 'ipv4-direct' && (health.path === 'relay' || health.addressFamily === 'IPv6')) {
+        this.recoverPeer(session, 'ipv4-unreachable');
+        return;
+      }
+      if (session.route === 'ipv4-direct' && !session.ipv4DeliveredVideo && hasDecodedVideo) {
+        session.ipv4DeliveredVideo = true;
         this.ipv4Deadline = undefined;
         clearTimeout(session.probeDeadlineTimer);
       }
@@ -707,24 +755,20 @@ export class P2pViewerController {
         // selected candidate-pair metadata.
         if (health.path === 'relay'
           || (health.path === 'unknown' && session.iceTransportPolicy === 'relay')) this.transition('turn');
-        else if (health.path === 'direct' || session.ipv4Connected) this.transition('p2p');
+        else if (health.path === 'direct' || session.ipv4DeliveredVideo) this.transition('p2p');
       } else if ((this.state === 'p2p' || this.state === 'turn') && health.path !== 'unknown') {
         const classifiedState: ViewerP2pState = health.path === 'relay' ? 'turn' : 'p2p';
         if (classifiedState !== this.state) this.transition(classifiedState);
       }
       if (session.requestedRoute) return;
-      if (qualityRetry === 'ipv4-probe' && this.state === 'p2p') {
-        this.requestRecoveryRoute(session, 'ipv4-direct');
-        return;
-      }
+      if (qualityRetry === 'ipv4-probe' && this.state === 'p2p' && this.requestRecoveryRoute(session, 'ipv4-direct')) return;
       if (poorQuality && this.state === 'p2p') {
         this.recoverPeer(session, 'media-quality');
         return;
       }
       const stallEligible = this.state === 'p2p' || this.state === 'turn'
         || (this.state === 'negotiating' && session.mediaReadySent);
-      if (stallEligible && !session.ipv6LossSamples
-        && this.now() - session.lastProgressAt >= P2P_RTP_STALL_TIMEOUT_MS) {
+      if (stallEligible && this.now() - session.lastProgressAt >= P2P_RTP_STALL_TIMEOUT_MS) {
         this.recoverPeer(session, 'media-stalled');
       }
     } catch {
@@ -821,21 +865,33 @@ export class P2pViewerController {
     if (session.poorQualitySamples >= P2P_QUALITY_BAD_SAMPLE_LIMIT) return 'media-quality';
   }
 
-  private requestRecoveryRoute(session: ViewerPcSession, route: P2pRecoveryRoute): void {
+  private requestRecoveryRoute(session: ViewerPcSession, route: P2pRecoveryRoute): boolean {
+    const generation = this.latestOfferGeneration ?? session.generation;
     if (!this.ownsSession(session) || session.routeRecoveryCancelled || this.explicitSfu || this.iceTransportPolicy !== 'all'
-      || !this.sharerIdentity || !session.generation || !this.signaling.sendRouteRetry) return;
-    if (session.requestedRoute === route && session.routeTimer !== undefined) return;
-    this.desiredRoute = session.requestedRoute = route;
+      || !this.sharerIdentity || !generation || !this.signaling.sendRouteRetry) return false;
+    if (session.requestedRoute?.route === route && session.requestedRoute.generation === generation
+      && session.routeTimer !== undefined) return true;
+    if (route === 'ipv4-direct') {
+      this.ipv4Deadline ??= this.now() + P2P_ICE_NEGOTIATION_TIMEOUT_MS;
+      if (this.now() >= this.ipv4Deadline) return this.requestRecoveryRoute(session, 'turn');
+    } else this.ipv4Deadline = undefined;
+    this.desiredRoute = route;
+    session.requestedRoute = { route, generation };
     this.clearRecoveryTimer(session);
     this.clearAutoRetry();
     clearTimeout(session.routeTimer);
     this.lastIceRetry = { reason: route === 'ipv4-direct' ? 'ipv4-probe' : 'ipv4-unreachable', at: this.now() };
     this.signaling.resumeConnection?.();
-    this.signaling.sendRouteRetry(this.sharerIdentity, session.generation, route);
+    this.onPeerRecovery?.();
+    const sent = this.signaling.sendRouteRetry(this.sharerIdentity, generation, route);
+    const untilIpv4Deadline = route === 'ipv4-direct' && this.ipv4Deadline !== undefined ? this.ipv4Deadline - this.now() : undefined;
+    const interval = untilIpv4Deadline === undefined ? P2P_ROUTE_RETRY_INTERVAL_MS
+      : sent ? untilIpv4Deadline : Math.min(untilIpv4Deadline, P2P_ROUTE_RETRY_INTERVAL_MS);
     session.routeTimer = setTimeout(() => {
       session.routeTimer = undefined;
       this.requestRecoveryRoute(session, route);
-    }, P2P_ICE_NEGOTIATION_MAX_MS);
+    }, interval);
+    return true;
   }
 
   private cancelRouteRecovery(): void {
@@ -853,37 +909,18 @@ export class P2pViewerController {
     if (session.iceRestartRequested && !belongsToIceGather(session.pc, event, session.restartLocalIceFragments)) return;
     const candidate = event.candidate ? serializeIceCandidate(event.candidate) : null;
     if (session.route === 'ipv4-direct' && !allowsIpv4DirectTrickle(candidate)) return;
-    const preferred = session.localIpv6First;
-    if (preferred?.beforeAnswer) preferred.beforeAnswer.push(candidate);
-    else if (preferred) preferred.trickle.push(candidate);
+    if (session.queuedLocalCandidates) session.queuedLocalCandidates.push(candidate);
     else this.publishLocalCandidate(session, candidate);
-  }
-
-  private prepareLocalIpv6First(session: ViewerPcSession, offer: string): void {
-    this.clearLocalIpv6First(session);
-    if (session.route === 'ipv4-direct' || session.iceTransportPolicy !== 'all' || !hasIpv6FirstSdp(offer)) return;
-    const generation = session.generation;
-    session.localIpv6First = { beforeAnswer: [], trickle: new Ipv6FirstTrickle(candidate => {
-      if (session.generation === generation) this.publishLocalCandidate(session, candidate);
-    }) };
-  }
-
-  private clearLocalIpv6First(session: ViewerPcSession): void {
-    session.localIpv6First?.trickle.close();
-    session.localIpv6First = undefined;
   }
 
   private publishAnswer(session: ViewerPcSession, sdp: string): void {
     if (this.sharerIdentity === undefined) return;
-    const preferred = session.nativeVideoRejected ? undefined : session.localIpv6First;
-    const answer = session.route === 'ipv4-direct' ? ipv4DirectSdp(sdp) : preferred ? markIpv6FirstSdp(sdp) : sdp;
+    const answer = session.route === 'ipv4-direct' ? ipv4DirectSdp(sdp) : sdp;
     if (session.generation === undefined) this.signaling.sendAnswer(this.sharerIdentity, answer);
     else this.signaling.sendAnswer(this.sharerIdentity, answer, session.generation);
-    if (preferred?.beforeAnswer) {
-      const queued = preferred.beforeAnswer;
-      preferred.beforeAnswer = undefined;
-      for (const candidate of queued) preferred.trickle.push(candidate);
-    }
+    const queued = session.queuedLocalCandidates;
+    session.queuedLocalCandidates = undefined;
+    for (const candidate of queued ?? []) this.publishLocalCandidate(session, candidate);
   }
 
   private publishLocalCandidate(session: ViewerPcSession, candidate: string | null): void {
@@ -966,11 +1003,9 @@ export class P2pViewerController {
       || this.closed
       || (this.state !== 'negotiating' && this.state !== 'p2p' && this.state !== 'turn')) return;
     if (session.requestedRoute) return;
-    if (session.route === 'ipv4-direct') {
-      const connected = session.ipv4Connected || session.pc.iceConnectionState === 'connected' || session.pc.iceConnectionState === 'completed';
-      this.requestRecoveryRoute(session, connected ? 'ipv4-direct' : 'turn');
-      return;
-    }
+    if ((session.route === 'ipv4-direct' || session.route === 'turn') && this.requestRecoveryRoute(session, 'turn')) return;
+    if (session.lastIpv6Pair && this.requestRecoveryRoute(session, 'ipv4-direct')) return;
+    if (!session.recoveringPeer && reason !== 'media-quality') this.onPeerRecovery?.();
     session.recoveringPeer = true;
     session.recoveryReason = reason;
     this.clearMediaTimer(session);
@@ -1059,7 +1094,7 @@ export class P2pViewerController {
     session.pcClosed = true;
     clearTimeout(session.routeTimer);
     clearTimeout(session.probeDeadlineTimer);
-    this.clearLocalIpv6First(session);
+    session.queuedLocalCandidates = undefined;
     session.detachRemoteControl?.();
     try {
       session.pc.close();

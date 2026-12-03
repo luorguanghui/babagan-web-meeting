@@ -28,8 +28,8 @@ export type P2pScreenBitrate = typeof P2P_SCREEN_BITRATES[number];
 export const P2P_TURN_PROVIDERS = ['coturn'] as const;
 export type P2pTurnProvider = typeof P2P_TURN_PROVIDERS[number];
 
-const RecoveryRouteSchema = Type.Union([Type.Literal('ipv4-direct'), Type.Literal('turn')]);
-export type P2pRecoveryRoute = Static<typeof RecoveryRouteSchema>;
+export const P2pRecoveryRouteSchema = Type.Union([Type.Literal('ipv4-direct'), Type.Literal('turn')]);
+export type P2pRecoveryRoute = Static<typeof P2pRecoveryRouteSchema>;
 
 const IdentitySchema = Type.String({ minLength: 1, maxLength: 256 });
 const ScreenTransportSchema = Type.Union([Type.Literal('peer'), Type.Literal('sfu')]);
@@ -75,7 +75,7 @@ export const P2pClientMessageSchema = Type.Union([
     iceRestartGeneration: Type.Optional(GenerationSchema)
   }, { additionalProperties: false }),
   Type.Object({
-    type: Type.Literal('retry'), to: IdentitySchema, iceRestartGeneration: GenerationSchema, route: RecoveryRouteSchema
+    type: Type.Literal('retry'), to: IdentitySchema, iceRestartGeneration: GenerationSchema, route: P2pRecoveryRouteSchema
   }, { additionalProperties: false }),
   Type.Object({
     type: Type.Literal('bye'),

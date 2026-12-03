@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Net;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
@@ -24,6 +25,15 @@ namespace Babagan {
     }
     [STAThread] static int Main(string[] args) {
       var root = Path.GetFullPath(args[0]); Directory.CreateDirectory(root);
+      const string connect = "CONNECT meet.babagan.cloud:443 HTTP/1.1\r\n";
+      const string credentials = "Basic dGVzdDpzZWNyZXQ=";
+      Check(PhysicalUpdateConnection.Authorize(connect + "\r\n", credentials) == 407, "Update relay accepted a connection without authorization");
+      Check(PhysicalUpdateConnection.Authorize(connect + "Proxy-Authorization: " + credentials + "\r\n\r\n", credentials) == 200, "Authorized update tunnel was rejected");
+      Check(PhysicalUpdateConnection.Authorize(connect + "Proxy-Authorization: Basic other\r\n\r\n", credentials) == 407, "Update relay accepted incorrect credentials");
+      Check(PhysicalUpdateConnection.Authorize(connect.Replace(":443", ":444") + "Proxy-Authorization: " + credentials + "\r\n\r\n", credentials) == 403, "Update relay accepted a different port");
+      Check(PhysicalUpdateConnection.Authorize(connect.Replace("meet.babagan.cloud", "example.com") + "Proxy-Authorization: " + credentials + "\r\n\r\n", credentials) == 403, "Update relay accepted a different host");
+      Check(PhysicalUpdateConnection.Authorize(connect + "Proxy-Authorization: " + credentials + "\r\nProxy-Authorization: Basic other\r\n\r\n", credentials) == 403, "Update relay accepted an ambiguous authorization header");
+      Check(PhysicalUpdateConnection.PhysicalInterface(IPAddress.Loopback) == 0, "Loopback was treated as physical egress");
       var launcher = Path.GetFullPath(Environment.GetCommandLineArgs()[0]);
       ShellIdentity.WriteShortcut(launcher, root);
       var shortcut = Path.Combine(root, ShellIdentity.ShortcutName);

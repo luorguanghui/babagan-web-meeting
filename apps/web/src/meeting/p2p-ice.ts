@@ -3,9 +3,6 @@ import type { P2pRecoveryRoute, P2pTurnProvider } from '@meeting/contracts';
 import { iceCredentialsExpireSoon } from './ice-credentials.js';
 
 const ICE_RESTART_ATTRIBUTE = 'a=x-babagan-ice-restart:';
-const IPV6_FIRST_ATTRIBUTE = 'a=x-babagan-ipv6-first:1';
-const IPV6_FIRST_GRACE_MS = 750;
-const IPV6_FIRST_MAX_PENDING = 120;
 
 /** Preserve the media ID and index across the string-only signaling envelope. */
 export function serializeIceCandidate(candidate: RTCIceCandidate): string {
@@ -25,15 +22,6 @@ export function deserializeIceCandidate(raw: string): RTCIceCandidateInit {
   return { candidate: raw };
 }
 
-export function hasIpv6FirstSdp(sdp: string): boolean {
-  return sdp.split(/\r?\nm=/, 1)[0].split(/\r?\n/).includes(IPV6_FIRST_ATTRIBUTE);
-}
-
-export function markIpv6FirstSdp(sdp: string): string {
-  if (hasIpv6FirstSdp(sdp)) return sdp;
-  return sdp.replace(/(\r?\n)(?=m=)/, `$1${IPV6_FIRST_ATTRIBUTE}$1`);
-}
-
 const RECOVERY_ROUTE_ATTRIBUTE = 'a=x-babagan-ice-route:';
 
 export function markRecoveryRoute(sdp: string, route: P2pRecoveryRoute | 'auto'): string {
@@ -48,7 +36,7 @@ export function readRecoveryRoute(sdp: string): P2pRecoveryRoute | 'auto' | unde
 /** Both peers omit TURN allocations and signal only literal IPv4 direct endpoints for this generation. */
 export function directIceServers(servers: RTCIceServer[]): RTCIceServer[] {
   return servers.flatMap(server => {
-    const urls = (Array.isArray(server.urls) ? server.urls : [server.urls]).filter(url => /^stuns?:/i.test(url));
+    const urls = (Array.isArray(server.urls) ? server.urls : [server.urls]).filter(url => /^stuns?:(?:\/\/)?[a-z0-9]/i.test(url));
     return urls.length ? [{ urls }] : [];
   });
 }
@@ -69,57 +57,6 @@ export function allowsIpv4DirectTrickle(raw: string | null): boolean {
 export function ipv4DirectSdp(sdp: string): string {
   return sdp.replace(/^a=(candidate:[^\r\n]*|remote-candidates:[^\r\n]*)(?:\r?\n|$)/gm,
     (line, candidate: string) => isIpv4DirectCandidate(candidate) ? line : '');
-}
-
-function preferredIpv6Candidate(candidate: string): boolean {
-  const parts = deserializeIceCandidate(candidate).candidate?.trim().split(/\s+/);
-  if (!parts || parts.length < 8 || !parts[0].startsWith('candidate:') || parts[2].toLowerCase() !== 'udp'
-    || parts[6] !== 'typ' || (parts[7] !== 'host' && parts[7] !== 'srflx' && parts[7] !== 'prflx')) return false;
-  // Global and unique-local addresses can make direct IPv6 pairs.
-  return /^(?:[23][a-f0-9]{3}|f[cd][a-f0-9]{2}):[a-f0-9:]+$/i.test(parts[4]);
-}
-
-/** Gives direct IPv6 checks a bounded head start within a single ICE generation. */
-export class Ipv6FirstTrickle {
-  private readonly pending: Array<string | null> = [];
-  private timer?: ReturnType<typeof setTimeout>;
-  private prefersIpv6 = false;
-  private released = false;
-  private closed = false;
-
-  constructor(private readonly send: (candidate: string | null) => void) {}
-
-  push(candidate: string | null): void {
-    if (this.closed) return;
-    if (this.released) {
-      this.send(candidate);
-      return;
-    }
-    if (candidate !== null && preferredIpv6Candidate(candidate)) {
-      this.prefersIpv6 = true;
-      this.timer ??= setTimeout(() => this.release(), IPV6_FIRST_GRACE_MS);
-      this.send(candidate);
-      return;
-    }
-    this.pending.push(candidate);
-    if ((candidate === null && !this.prefersIpv6) || this.pending.length >= IPV6_FIRST_MAX_PENDING) this.release();
-    else this.timer ??= setTimeout(() => this.release(), IPV6_FIRST_GRACE_MS);
-  }
-
-  close(): void {
-    this.closed = true;
-    clearTimeout(this.timer);
-    this.pending.length = 0;
-  }
-
-  private release(): void {
-    clearTimeout(this.timer);
-    this.released = true;
-    for (const candidate of this.pending.splice(0)) {
-      if (this.closed) break;
-      this.send(candidate);
-    }
-  }
 }
 
 export function iceCandidateMediaIndex(init: RTCIceCandidateInit, sdp?: string): number | undefined {

@@ -26,7 +26,8 @@ namespace Babagan {
       long now = 100;
       bool desktop = true;
       int stopped = 0;
-      var lease = new RemoteControlLease(() => desktop, () => now, id => stopped++);
+      bool recovering = false;
+      var lease = new RemoteControlLease(() => desktop, () => now, (id, transportRecovery) => { stopped++; recovering = transportRecovery; });
       Check(lease.Request(First), "May request an eligible desktop");
       Check(!lease.AcceptsInput(First) && !lease.Pulse(First), "Pending consent never admits input");
       Check(!lease.Request(Second) && !lease.Approve(Second), "A second session cannot reuse consent");
@@ -45,6 +46,14 @@ namespace Babagan {
       Check(lease.Request(First), "May request after returning to the desktop");
       now += 25001;
       Check(!lease.Approve(First) && stopped == 3, "An expired prompt cannot be approved");
+
+      Check(lease.Request(First) && lease.Approve(First), "A new grant is active before transport replacement");
+      Check(!lease.StopForTransportRecovery(Second) && lease.AcceptsInput(First), "A different grant cannot release active input");
+      Check(lease.StopForTransportRecovery(First) && recovering && !lease.AcceptsInput(First),
+        "A transport replacement revokes the exact grant and signals a recoverable release");
+      Check(lease.Request(Second) && !lease.AcceptsInput(Second) && lease.Approve(Second), "The new transport requires a new grant");
+      now += 5001;
+      Check(!lease.StopForTransportRecovery(Second) && !recovering, "A timed-out grant reports a terminal stop even if recovery arrives late");
 
       var injected = new List<RemoteInput.NativeInput>();
       var input = new RemoteInput(events => { injected.AddRange(events); return (uint)events.Length; });
@@ -112,7 +121,7 @@ namespace Babagan {
       Check(localBackend.IsDesktopEligible(), "Local backend allows Default desktop");
 
       var mockPrivileged = new MockPrivilegedBackend();
-      var privLease = new RemoteControlLease(() => mockPrivileged.IsDesktopEligible(), () => now, id => stopped++);
+      var privLease = new RemoteControlLease(() => mockPrivileged.IsDesktopEligible(), () => now, (id, _) => stopped++);
       Check(privLease.Request(First) && privLease.Approve(First), "Privileged backend grants lease");
       mockPrivileged.OnSecureDesktop = true;
       privLease.Check();
@@ -256,7 +265,7 @@ namespace Babagan {
         Check(backend.Replies.TryTake(out reply, 1000), "First remote click is in flight");
         var queued = dispatch.Apply(new Dictionary<string, object>(), true);
         bool revoked = false;
-        var lease = new RemoteControlLease(() => true, () => 0, _ => { dispatch.Revoke(); revoked = true; });
+        var lease = new RemoteControlLease(() => true, () => 0, (_, recovering) => { dispatch.Revoke(); revoked = true; });
         Check(lease.Request(First) && lease.Approve(First), "Current lease authorizes remote input");
         lease.Stop(First);
         Check(revoked && !lease.AcceptsInput(First), "The local stop invalidates consent while backend still waits");

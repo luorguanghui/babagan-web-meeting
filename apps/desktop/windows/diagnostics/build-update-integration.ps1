@@ -30,7 +30,7 @@ $pathsFile = Join-Path $destinationRoot 'DiagnosticPaths.cs'
 [IO.File]::WriteAllText($pathsFile, $paths, [Text.UTF8Encoding]::new($false))
 $compiler = Join-Path $env:WINDIR 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
 $exe = Join-Path $destinationRoot 'UpdateIntegration.exe'
-& $compiler /nologo /target:exe /platform:x64 /optimize+ /utf8output /reference:System.Web.Extensions.dll /reference:System.IO.Compression.dll /reference:System.IO.Compression.FileSystem.dll /reference:System.Net.Http.dll "/resource:$key,update-key.json" "/out:$exe" $packagePath $pathsFile (Join-Path $source 'Release.cs') (Join-Path $source 'Downloads.cs') (Join-Path $source 'Updater.cs') (Join-Path $native 'RuntimeDependencies.cs') (Join-Path $PSScriptRoot 'UpdateIntegration.cs')
+& $compiler /nologo /target:exe /platform:x64 /optimize+ /utf8output /reference:System.Web.Extensions.dll /reference:System.IO.Compression.dll /reference:System.IO.Compression.FileSystem.dll /reference:System.Net.Http.dll "/resource:$key,update-key.json" "/out:$exe" $packagePath $pathsFile (Join-Path $source 'Release.cs') (Join-Path $source 'Downloads.cs') (Join-Path $source 'PhysicalUpdateConnection.cs') (Join-Path $source 'Updater.cs') (Join-Path $native 'RuntimeDependencies.cs') (Join-Path $PSScriptRoot 'UpdateIntegration.cs')
 if ($LASTEXITCODE -ne 0) { throw 'Update integration harness build failed.' }
 Write-Output "Prepared real-feed diagnostic: $exe (baseline $BaselineVersion). No update test has run yet."
 if ($Run) {

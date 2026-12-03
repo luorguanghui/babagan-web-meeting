@@ -1,17 +1,27 @@
-import type { PersonalAccount, PersonalClientMessage, PersonalDevice, PersonalSession, PersonalSignal } from '@meeting/contracts';
+import type { ClientHostRequest, PersonalAccount, PersonalClientMessage, PersonalDevice, PersonalServerMessage, PersonalSession, PersonalSignal } from '@meeting/contracts';
 
-import type { ClientHost } from '../client/host-bridge.js';
+import type { ClientHost, HostRequestOptions } from '../client/host-bridge.js';
+import { iceCredentialsExpireSoon, turnCredentialsExpirySeconds } from '../meeting/ice-credentials.js';
 import { capturePersonalWindowsScreen } from '../meeting/native-capture.js';
 import { createP2pShareController, type P2pShareController } from '../meeting/p2p-share-controller.js';
 import { P2pViewerController, type ViewerP2pState } from '../meeting/p2p-viewer-controller.js';
 import { RemoteControlHost } from '../meeting/remote-control-host.js';
 import { RemoteControlViewer, type RemoteControlViewerStatus } from '../meeting/remote-control-viewer.js';
+import { readScreenBitrate } from '../meeting/screen-bitrate-preference.js';
+import { screenShareQualityPresets } from '../meeting/screen-share.js';
+
+type PersonalIceServers = Extract<PersonalServerMessage, { type: 'ice-servers' }>;
+const CONNECTION_TIMEOUT_MS = 60_000;
+const CONTROL_RETRY_DELAY_MS = 2_000;
+const CONTROL_RECOVERY_TIMEOUT_MS = 30_000;
+const ICE_REFRESH_TIMEOUT_MS = 2_000;
 
 export interface PersonalViewerSnapshot {
   controller: RemoteControlViewer;
   transport: ViewerP2pState;
   stream?: MediaStream;
   control?: RemoteControlViewerStatus;
+  confirmPlayback(stream: MediaStream): void;
 }
 
 export class PersonalRemoteSession {
@@ -28,8 +38,15 @@ export class PersonalRemoteSession {
   private unsubscribe: Array<() => void> = [];
   private requested = false;
   private mediaReady = false;
+  private presentedStream?: MediaStream;
+  private confirmPlayback?: (stream: MediaStream) => void;
   private controlled = false;
-  private readonly deadline: ReturnType<typeof setTimeout>;
+  private recovering = false;
+  private deadline: ReturnType<typeof setTimeout>;
+  private controlRetryTimer?: ReturnType<typeof setTimeout>;
+  private iceServers: RTCIceServer[];
+  private iceRefreshTimer?: ReturnType<typeof setTimeout>;
+  private iceRefresh?: { result: Promise<RTCIceServer[]>; finish(servers?: RTCIceServer[]): void };
 
   constructor(private readonly attachment: PersonalSession, private readonly options: {
     account: PersonalAccount;
@@ -42,28 +59,29 @@ export class PersonalRemoteSession {
     this.id = attachment.sessionId;
     this.role = attachment.role;
     this.peer = attachment.peer;
-    this.deadline = setTimeout(() => this.end('unavailable'), 60_000);
+    this.iceServers = attachment.iceServers;
+    this.deadline = setTimeout(() => this.end('unavailable'), CONNECTION_TIMEOUT_MS);
   }
 
   start(): void {
     const attachment = this.attachment;
     if (attachment.role === 'host') void this.startHost(attachment);
     else this.startViewer();
+    this.scheduleIceRefresh();
   }
 
   getPlayback(): PersonalViewerSnapshot | undefined {
-    if (!this.viewer || !this.remoteViewer) return undefined;
+    if (!this.viewer || !this.remoteViewer || !this.confirmPlayback) return undefined;
     return { controller: this.remoteViewer, transport: this.viewer.getState(),
-      stream: this.viewer.getStream() ?? undefined, control: this.remoteViewer.getSnapshot() };
+      stream: this.viewer.getStream() ?? undefined, control: this.remoteViewer.getSnapshot(), confirmPlayback: this.confirmPlayback };
   }
 
-  async receive(message: PersonalSignal): Promise<void> {
+  async receive(message: PersonalSignal | PersonalIceServers): Promise<void> {
     if (this.lifetime.signal.aborted || message.sessionId !== this.id) return;
     try {
       const from = this.peer.id;
       switch (message.type) {
         case 'offer':
-          this.mediaReady = false;
           await this.viewer?.acceptOffer(from, message.sdp, message.generation);
           break;
         case 'answer': await this.share?.handleAnswer(from, message.sdp, message.generation); break;
@@ -72,7 +90,14 @@ export class PersonalRemoteSession {
           else await this.share?.handleIce(from, message.candidate, message.generation);
           break;
         case 'media-ready': this.share?.handleMediaReady(from, message.generation); break;
-        case 'retry': this.share?.handleRetry(from); break;
+        case 'retry': this.share?.handleRetry(from, message.iceRestartGeneration, 'route' in message ? message.route : undefined); break;
+        case 'ice-servers':
+          this.iceServers = message.iceServers;
+          this.viewer?.updateIceServers(this.iceServers);
+          this.share?.refreshIceServers?.({ iceServers: this.iceServers, turnProvider: 'coturn' });
+          this.iceRefresh?.finish(this.iceServers);
+          this.scheduleIceRefresh();
+          break;
       }
     } catch { this.end('unavailable'); }
   }
@@ -81,6 +106,9 @@ export class PersonalRemoteSession {
     if (this.lifetime.signal.aborted) return;
     this.lifetime.abort();
     clearTimeout(this.deadline);
+    clearTimeout(this.controlRetryTimer);
+    clearTimeout(this.iceRefreshTimer);
+    this.iceRefresh?.finish();
     for (const stop of this.unsubscribe.splice(0)) stop();
     this.remoteViewer?.setSignalingAvailable(false);
     this.remoteHost?.setSignalingAvailable(false);
@@ -93,8 +121,11 @@ export class PersonalRemoteSession {
     this.stream = undefined;
   }
 
-  private send(message: PersonalSignal): void {
-    if (!this.lifetime.signal.aborted && !this.options.send(message)) this.end('unavailable');
+  private send(message: PersonalSignal): boolean {
+    if (this.lifetime.signal.aborted) return false;
+    const sent = this.options.send(message);
+    if (!sent) this.end('unavailable');
+    return sent;
   }
 
   private end(reason: 'stopped' | 'unavailable'): void {
@@ -105,9 +136,56 @@ export class PersonalRemoteSession {
     return this.attachment.relayOnly ? 'relay' : 'all';
   }
 
+  private markTransportLoss = (): void => {
+    if (this.lifetime.signal.aborted || !this.controlled || this.recovering) return;
+    this.recovering = true;
+    this.requested = false;
+    this.deadline = setTimeout(() => this.end('unavailable'), CONTROL_RECOVERY_TIMEOUT_MS);
+    this.controlRetryTimer = setTimeout(() => {
+      if (this.viewer) this.viewer.recoverControlLink();
+      else this.share?.recoverControlLink?.(this.peer.id);
+    }, CONTROL_RETRY_DELAY_MS);
+  };
+
+  private markControlActive(): void {
+    this.controlled = true;
+    this.recovering = false;
+    clearTimeout(this.deadline);
+    clearTimeout(this.controlRetryTimer);
+  }
+
+  private scheduleIceRefresh(delayMs?: number): void {
+    clearTimeout(this.iceRefreshTimer);
+    const expiry = turnCredentialsExpirySeconds(this.iceServers);
+    if (this.lifetime.signal.aborted || expiry === undefined) return;
+    const remaining = expiry * 1_000 - Date.now();
+    const delay = delayMs ?? Math.max(1_000, remaining - Math.min(60_000, remaining / 2));
+    this.iceRefreshTimer = setTimeout(() => {
+      void this.refreshIceServers().catch(() => this.scheduleIceRefresh(5_000));
+    }, delay);
+  }
+
+  private refreshIceServers(): Promise<RTCIceServer[]> {
+    if (this.iceRefresh) return this.iceRefresh.result;
+    let finish!: (servers?: RTCIceServer[]) => void;
+    const result = new Promise<RTCIceServer[]>((resolve, reject) => {
+      const timer = setTimeout(() => finish(), ICE_REFRESH_TIMEOUT_MS);
+      finish = servers => {
+        if (this.iceRefresh?.finish !== finish) return;
+        this.iceRefresh = undefined;
+        clearTimeout(timer);
+        if (servers) resolve(servers);
+        else reject(new Error('Personal TURN credentials could not be refreshed'));
+      };
+    });
+    this.iceRefresh = { result, finish };
+    if (this.lifetime.signal.aborted || !this.options.send({ type: 'ice-servers', sessionId: this.id })) finish();
+    return result;
+  }
+
   private startViewer(): void {
     const sessionId = this.id;
-    const remote = this.remoteViewer = new RemoteControlViewer();
+    const remote = this.remoteViewer = new RemoteControlViewer(this.markTransportLoss);
     this.viewer = new P2pViewerController({
       sendAnswer: (_to, sdp, generation) => this.send({ type: 'answer', sessionId, sdp, generation }),
       sendIce: (_to, candidate, generation) => this.send({ type: 'ice', sessionId, candidate, generation }),
@@ -117,28 +195,43 @@ export class PersonalRemoteSession {
         queueMicrotask(update);
       },
       sendRetry: () => this.send({ type: 'retry', sessionId }),
+      sendRouteRetry: (_to, iceRestartGeneration, route) => this.send({ type: 'retry', sessionId, iceRestartGeneration, route }),
+      sendIceRestart: (_to, iceRestartGeneration) => this.send({ type: 'retry', sessionId, iceRestartGeneration }),
       sendBye: () => this.end('unavailable')
-    }, this.attachment.iceServers, {
+    }, this.iceServers, {
       iceTransportPolicy: this.iceTransportPolicy,
       attachRemoteControl: (channel, pc, getStream, options) => remote.attach(channel, pc, getStream, options),
       isRemoteControlEngaged: remote.isEngagedOn,
+      onPeerRecovery: () => {
+        this.mediaReady = false;
+        this.presentedStream = undefined;
+        this.markTransportLoss();
+      },
       onFallback: () => this.end('unavailable')
     });
     const update = () => {
       if (this.lifetime.signal.aborted) return;
       const view = this.getPlayback();
       if (view?.control?.phase === 'active') {
-        this.controlled = true;
-        clearTimeout(this.deadline);
-      } else if (this.controlled || (this.requested && view?.control?.reason)) {
+        if (!this.recovering || this.requested) this.markControlActive();
+      } else if (this.controlled && !this.recovering && view?.control?.reason === 'unavailable') {
+        this.markTransportLoss();
+        this.mediaReady = false;
+      } else if ((!this.recovering && this.controlled) || (this.requested && view?.control?.reason)) {
         this.end(view?.control?.reason ? 'unavailable' : 'stopped');
         return;
       }
-      if (!this.requested && this.mediaReady && view?.control?.phase === 'ready' && view.stream) {
+      if (!this.requested && this.mediaReady && view?.control?.phase === 'ready' && view.stream && view.stream === this.presentedStream) {
         this.requested = true;
         remote.request();
       }
       this.options.changed();
+    };
+    this.confirmPlayback = stream => {
+      if (this.lifetime.signal.aborted || this.viewer?.getStream() !== stream || !remote.matchesStream(stream)
+        || this.presentedStream === stream) return;
+      this.presentedStream = stream;
+      update();
     };
     this.unsubscribe.push(remote.subscribe(update), this.viewer.subscribe(update));
     remote.setSignalingAvailable(true);
@@ -150,26 +243,41 @@ export class PersonalRemoteSession {
     if (host?.platform !== 'windows') { this.end('unavailable'); return; }
     const sessionId = this.id;
     try {
+      const profile = screenShareQualityPresets.motion;
       const stream = await capturePersonalWindowsScreen(host, {
         accountId: account.id, deviceId: device.id, sessionId, ticket: attachment.ticket
-      }, this.lifetime.signal);
+      }, { video: { frameRate: profile.frameRate } }, this.lifetime.signal);
       if (this.lifetime.signal.aborted) { stream.getTracks().forEach(track => track.stop()); return; }
       this.stream = stream;
+      stream.getVideoTracks()[0].contentHint = profile.contentHint;
+      let controlRelease: Promise<void> | undefined;
       const controlHost: ClientHost = {
         platform: host.platform,
-        request: (method, params, options) => method === 'remoteControl.request'
-          ? host.request('personal.request', { ...params, personalSessionId: sessionId }, options)
-          : host.request(method, params, options),
+        request: async <T>(method: ClientHostRequest['method'], params?: Record<string, unknown>, options?: HostRequestOptions): Promise<T> => {
+          if (method === 'remoteControl.request') {
+            await controlRelease;
+            if (this.lifetime.signal.aborted) throw new DOMException('Personal session ended', 'AbortError');
+            return host.request<T>('personal.request', { ...params, personalSessionId: sessionId }, { ...options, signal: this.lifetime.signal });
+          }
+          if (method !== 'remoteControl.stop' || !this.recovering || this.lifetime.signal.aborted) {
+            return host.request<T>(method, params, options);
+          }
+          const released = host.request<{ ok?: boolean }>('personal.releaseControl', { ...params, personalSessionId: sessionId }, options);
+          controlRelease = released.then(result => {
+            if (!result.ok) throw new Error('The previous control grant could not be released');
+          });
+          void controlRelease.catch(() => this.end('unavailable'));
+          return await released as T;
+        },
         subscribe: listener => host.subscribe(listener)
       };
       const remote = this.remoteHost = new RemoteControlHost(
-        () => controlHost, identity => identity === this.peer.id ? this.peer.label : undefined, true
+        () => controlHost, identity => identity === this.peer.id ? this.peer.label : undefined, true, this.markTransportLoss
       );
       this.unsubscribe.push(remote.subscribe(() => {
         if (remote.getSnapshot()?.phase === 'active') {
-          this.controlled = true;
-          clearTimeout(this.deadline);
-        } else if (this.controlled && !remote.getSnapshot()) this.end('stopped');
+          this.markControlActive();
+        } else if (this.controlled && !this.recovering && !remote.getSnapshot()) this.end('stopped');
       }));
       this.screenEnded = () => this.end('stopped');
       stream.getVideoTracks()[0].addEventListener('ended', this.screenEnded, { once: true });
@@ -178,8 +286,10 @@ export class PersonalRemoteSession {
         slug: sessionId,
         // The viewer's relay-only policy guarantees a TURN hop. The host can use
         // its direct leg to the relay, which also works with the native RTP sender.
-        fetchIceServers: async () => attachment.iceServers,
+        fetchIceServers: async () => iceCredentialsExpireSoon(this.iceServers) ? this.refreshIceServers() : this.iceServers,
         signaling: {
+          supportsRouteRetry: () => !attachment.relayOnly,
+          supportsIceRestart: () => true,
           sendOffer: (_to, sdp, generation) => this.send({ type: 'offer', sessionId, sdp, generation }),
           sendIce: (_to, candidate, generation) => this.send({ type: 'ice', sessionId, candidate, generation }),
           sendBye: () => this.end('stopped')
@@ -188,11 +298,14 @@ export class PersonalRemoteSession {
         attachNativeRemoteControl: (...args) => remote.attachTransport(...args),
         isRemoteControlEngaged: remote.isEngagedOn,
         allowRelayedControl: true,
+        onPeerRecovery: this.markTransportLoss,
         onViewerFallback: () => this.end('unavailable')
       });
+      await this.share.setExternalRawVideoDemand?.(false);
+      if (this.lifetime.signal.aborted) return;
       await this.share.start(stream, {
         codec: 'auto', encodingEngine: 'native-auto', nativeCapture: true,
-        frameRate: 60, maxBitrate: 8_000_000, degradationPreference: 'maintain-framerate'
+        frameRate: profile.frameRate, maxBitrate: readScreenBitrate(), degradationPreference: profile.degradationPreference
       }, [{ identity: this.peer.id, nickname: this.peer.label }]);
     } catch { this.end('unavailable'); }
   }

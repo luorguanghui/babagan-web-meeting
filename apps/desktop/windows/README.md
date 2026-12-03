@@ -2,6 +2,8 @@
 
 The client uses a native WinForms window with Microsoft WebView2. The meeting UI loads from `https://meet.babagan.cloud`. It uses an authenticated local capture helper and supports NVENC screen sharing over GStreamer WebRTC RTP. The public website also provides a separate native capture component for Edge.
 
+The native updater uses HTTPS over a physical adapter when Windows selects one for the update server. The updater reports a connection error if the effective route is virtual or if Windows requires a proxy for the request. Windows retains control of DNS resolution and VPN policy. In-app home, API, and signaling connections still follow WebView2's Windows routing. A permitted split-tunnel route configured in the VPN is needed for those connections to use a physical adapter while the VPN is active. [Windows VPN routing](https://learn.microsoft.com/en-us/windows/security/operating-system-security/network-security/vpn/vpn-routing) · [WebView2 network proxy flags](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/webview-features-flags)
+
 Build from the repository root with PowerShell 7. This example reproduces the Windows 0.1.33 package. For a new release, choose a sequence above the current signed feed.
 
 ```powershell

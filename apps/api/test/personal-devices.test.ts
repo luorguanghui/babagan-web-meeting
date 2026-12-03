@@ -243,6 +243,42 @@ describe('personal device API and signaling', () => {
     expect(attempts.every(result => result.headers['cache-control'] === 'no-store')).toBe(true);
   });
 
+  it('forwards generation-bound route retries only from the attached viewer', async () => {
+    const admin = await fixture.login();
+    const host = await fixture.connect(admin, 'windows');
+    const viewer = await fixture.connect(admin, 'browser');
+    const third = await fixture.connect(admin, 'browser');
+    viewer.send({ type: 'connect', targetId: host.device.id, relayOnly: false });
+    const attachment = await host.next('session');
+    const request = { type: 'retry', sessionId: attachment.sessionId, iceRestartGeneration: 'share-2', route: 'turn' };
+    third.send(request);
+    expect(await third.next('error')).toEqual({ type: 'error', code: 'forbidden' });
+    host.send(request);
+    expect(await host.next('error')).toEqual({ type: 'error', code: 'forbidden' });
+    viewer.send(request);
+    expect(await host.next('retry')).toEqual(request);
+    expect(viewer.messages.some(message => message.type === 'retry')).toBe(false);
+  });
+
+  it('renews TURN credentials only for the requesting device in its active attachment', async () => {
+    const admin = await fixture.login();
+    const host = await fixture.connect(admin, 'windows');
+    const viewer = await fixture.connect(admin, 'browser');
+    const third = await fixture.connect(admin, 'browser');
+    const { viewer: attachment } = await startPersonalSession(host, viewer);
+    const request = { type: 'ice-servers', sessionId: attachment.sessionId };
+    fixture.clock.set(initialTime + 300_000);
+    third.send(request);
+    expect(await third.next('error')).toEqual({ type: 'error', code: 'forbidden' });
+    viewer.send(request);
+    const response = await viewer.next('ice-servers');
+    expect(response).toMatchObject({ sessionId: attachment.sessionId, iceServers: [
+      attachment.iceServers[0],
+      { username: `${(initialTime + 900_000) / 1000}:personal-${attachment.sessionId}-${viewer.device.id}` }
+    ] });
+    expect(host.messages.some(message => message.type === 'ice-servers')).toBe(false);
+  });
+
   it('renews only a verified live host lease and denies renewal after revocation', async () => {
     const admin = await fixture.login();
     const host = await fixture.connect(admin, 'windows');

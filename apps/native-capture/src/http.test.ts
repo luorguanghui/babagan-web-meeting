@@ -27,9 +27,10 @@ async function call(server: NativeCaptureServer, options: { method?: string; pat
     req.on('error', reject); req.end(options.body ?? '{"frameRate":60}');
   });
 }
-async function startStreaming(server: NativeCaptureServer, token = server.token, body = '{"frameRate":60}'): Promise<IncomingMessage> {
+async function startStreaming(server: NativeCaptureServer, token = server.token,
+  body = '{"frameRate":60}', path = '/frames-http'): Promise<IncomingMessage> {
   return new Promise((resolve, reject) => {
-    const req = request({ hostname: '127.0.0.1', port: server.port, path: '/frames-http', method: 'POST', headers: headers(server, token) }, resolve);
+    const req = request({ hostname: '127.0.0.1', port: server.port, path, method: 'POST', headers: headers(server, token) }, resolve);
     req.on('error', reject); req.end(body);
   });
 }
@@ -67,6 +68,10 @@ describe('desktop capture authorization', () => {
     });
     expect(format).toMatchObject({ format: 'D3D11', width: 1920, height: 1080, frameRate: 60, nativeRtpCodecs: ['av1'] });
     expect(format).not.toHaveProperty('rawFrameRateControl');
+    if (!allowRelayControl) {
+      expect((await call(server, { path: `/capture-preview/${format.statsId}`, body: source,
+        headers: headers(server, token) })).status).toBe(403);
+    }
     const openRtp = () => {
       const socket = new WebSocket(`ws://127.0.0.1:${server.port}/rtp/${format.statsId}`,
         [NATIVE_RTP_PROTOCOL, `auth.${token}`], { origin: server.origin });
@@ -114,6 +119,73 @@ describe('desktop capture authorization', () => {
     raw.resume();
     await once(raw, 'end');
     expect(runtime.start).not.toHaveBeenCalled();
+  });
+
+  it('starts a real I420 fallback only on demand and only for the current personal D3D11 capture', async () => {
+    const runtime: NativeRtpRuntime = { probe: async () => ({ codecs: [], gpuCodecs: ['av1'] }), start: vi.fn() };
+    const capture = vi.fn(() => spawn(process.execPath, ['-e', validStream + 'setInterval(()=>{},1000);'], { windowsHide: true }));
+    const activity = vi.fn();
+    const server = await helper({ requireDesktopGrant: true, gstreamerRtp: runtime, spawnProcess: capture,
+      onActivity: activity, getGpuMonitor: async () => ({ handle: '65537', width: 1920, height: 1080 }) });
+    const token = server.grantCapture(sessionId, true)!;
+    const lease = await startStreaming(server, token, '{"frameRate":60,"sourcePolicy":"single-active-monitor","gpuRtp":true}');
+    lease.on('error', () => {});
+    const chunks: Buffer[] = [];
+    lease.on('data', chunk => chunks.push(chunk));
+    const id = await vi.waitFor(() => {
+      const data = Buffer.concat(chunks);
+      expect(data.length).toBeGreaterThan(4);
+      expect(data.length).toBe(4 + data.readUInt32BE());
+      return JSON.parse(data.subarray(4).toString()).statsId;
+    });
+    const path = `/capture-preview/${id}`;
+    expect((await call(server, { path, body: source, headers: headers(server, 'invalid') })).status).toBe(403);
+    expect(capture).not.toHaveBeenCalled();
+
+    const preview = await startStreaming(server, token, source, path);
+    expect(preview.statusCode).toBe(200);
+    const previewChunks: Buffer[] = [];
+    preview.on('error', () => {});
+    preview.on('data', chunk => previewChunks.push(chunk));
+    await vi.waitFor(() => {
+      const data = Buffer.concat(previewChunks);
+      expect(data.length).toBeGreaterThan(4);
+      const end = 4 + data.readUInt32BE();
+      expect(JSON.parse(data.subarray(4, end).toString())).toMatchObject({ format: 'I420', source: { outputIndex: 0 } });
+      expect(data.subarray(end + 16).toString()).toBe('abcdefghijkl');
+    });
+    expect((await call(server, { path, body: source, headers: headers(server, token) })).status).toBe(409);
+    expect(activity.mock.calls).toEqual([[true, sessionId]]);
+    expect(runtime.start).not.toHaveBeenCalled();
+
+    const exited = once(capture.mock.results[0].value, 'exit');
+    server.revokeCapture(sessionId);
+    await exited;
+    expect((await call(server, { path, body: source, headers: headers(server, token) })).status).toBe(403);
+    await vi.waitFor(() => expect(activity).toHaveBeenLastCalledWith(false, sessionId));
+  });
+
+  it('does not open raw fallback on another sole monitor after D3D11 selection', async () => {
+    let handle = '65537';
+    const spawnProcess = vi.fn();
+    const runtime: NativeRtpRuntime = { probe: async () => ({ codecs: [], gpuCodecs: ['av1'] }), start: vi.fn() };
+    const server = await helper({ requireDesktopGrant: true, gstreamerRtp: runtime, spawnProcess,
+      getGpuMonitor: async () => ({ handle, width: 1920, height: 1080 }) });
+    const token = server.grantCapture(sessionId, true)!;
+    const gpu = await startStreaming(server, token, '{"frameRate":60,"sourcePolicy":"single-active-monitor","gpuRtp":true}');
+    gpu.on('error', () => {});
+    const chunks: Buffer[] = [];
+    gpu.on('data', chunk => chunks.push(chunk));
+    const id = await vi.waitFor(() => {
+      const bytes = Buffer.concat(chunks);
+      expect(bytes.length).toBeGreaterThan(4);
+      expect(bytes.length).toBe(4 + bytes.readUInt32BE());
+      return JSON.parse(bytes.subarray(4).toString()).statsId;
+    });
+    handle = '65538';
+    const preview = await call(server, { path: `/capture-preview/${id}`, body: source, headers: headers(server, token) });
+    expect(preview.status).toBe(422);
+    expect(spawnProcess).not.toHaveBeenCalled();
   });
 
   it.each([
