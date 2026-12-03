@@ -552,7 +552,7 @@ export class P2pViewerController {
   recoverControlLink(): void {
     const session = this.session;
     if (!session || !this.ownsSession(session) || session.requestedRoute || session.recoveringPeer
-      || (this.state !== 'p2p' && this.state !== 'turn')) return;
+      || (this.state !== 'p2p' && this.state !== 'turn' && !session.mediaReadySent)) return;
     if (session.route && session.route !== 'auto' && this.requestRecoveryRoute(session, session.route)) return;
     this.requestRetry('ice-disconnected');
   }

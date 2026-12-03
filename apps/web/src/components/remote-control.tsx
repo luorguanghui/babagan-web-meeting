@@ -409,7 +409,7 @@ export function useRemoteControlInput({ videoRef, viewer, touchMode, touchContro
     element?.focus({ preventScroll: true });
     window.addEventListener('blur', release);
     const playbackEvents = ['pause', 'emptied', 'ended'];
-    for (const event of playbackEvents) video?.addEventListener(event, viewer.stop);
+    for (const event of playbackEvents) video?.addEventListener(event, viewer.playbackInterrupted);
     let frameCallback: number | undefined;
     let timer: ReturnType<typeof setInterval> | undefined;
     if (video && typeof video.requestVideoFrameCallback === 'function') {
@@ -423,7 +423,7 @@ export function useRemoteControlInput({ videoRef, viewer, touchMode, touchContro
         });
       };
       watchFrame();
-      timer = setInterval(() => { if (performance.now() - latestFrameAt >= 5_000) viewer.stop(); }, 1_000);
+      timer = setInterval(() => { if (performance.now() - latestFrameAt >= 5_000) viewer.playbackInterrupted(); }, 1_000);
     }
     return () => {
       element?.removeEventListener('wheel', wheel);
@@ -431,7 +431,7 @@ export function useRemoteControlInput({ videoRef, viewer, touchMode, touchContro
       window.removeEventListener('resize', refreshCursor);
       for (const event of cursorEvents) video?.removeEventListener(event, refreshCursor);
       resizeObserver?.disconnect();
-      for (const event of playbackEvents) video?.removeEventListener(event, viewer.stop);
+      for (const event of playbackEvents) video?.removeEventListener(event, viewer.playbackInterrupted);
       if (frameCallback !== undefined) video?.cancelVideoFrameCallback(frameCallback);
       clearInterval(timer);
     };

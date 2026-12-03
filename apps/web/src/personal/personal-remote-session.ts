@@ -11,6 +11,11 @@ import { readScreenBitrate } from '../meeting/screen-bitrate-preference.js';
 import { screenShareQualityPresets } from '../meeting/screen-share.js';
 
 type PersonalIceServers = Extract<PersonalServerMessage, { type: 'ice-servers' }>;
+interface NativeControlGrant {
+  nativeId: unknown;
+  result: Promise<{ allowed?: boolean }>;
+  allowed?: boolean;
+}
 const CONNECTION_TIMEOUT_MS = 60_000;
 const CONTROL_RETRY_DELAY_MS = 2_000;
 const CONTROL_RECOVERY_TIMEOUT_MS = 30_000;
@@ -22,6 +27,8 @@ export interface PersonalViewerSnapshot {
   transport: ViewerP2pState;
   stream?: MediaStream;
   control?: RemoteControlViewerStatus;
+  controlBlocked: boolean;
+  retryControl(): void;
   videoHeight: NativeCaptureVideoHeight;
   maxVideoHeight: NativeCaptureVideoHeight;
   pendingVideoHeight?: NativeCaptureVideoHeight;
@@ -48,6 +55,7 @@ export class PersonalRemoteSession {
   private presentedStream?: MediaStream;
   private confirmPlayback?: (stream: MediaStream) => void;
   private controlled = false;
+  private controlBlocked = false;
   private recovering = false;
   private deadline: ReturnType<typeof setTimeout>;
   private controlRetryTimer?: ReturnType<typeof setTimeout>;
@@ -87,6 +95,7 @@ export class PersonalRemoteSession {
     if (!this.viewer || !this.remoteViewer || !this.confirmPlayback) return undefined;
     return { controller: this.remoteViewer, transport: this.viewer.getState(),
       stream: this.viewer.getStream() ?? undefined, control: this.remoteViewer.getSnapshot(), confirmPlayback: this.confirmPlayback,
+      controlBlocked: this.controlBlocked, retryControl: this.retryControl,
       videoHeight: this.videoHeight, maxVideoHeight: this.maxVideoHeight, pendingVideoHeight: this.pendingVideoHeight,
       videoHeightFailed: this.videoHeightFailed, setVideoHeight: this.setVideoHeight, getVideoStatsSource: this.getVideoStatsSource };
   }
@@ -200,14 +209,34 @@ export class PersonalRemoteSession {
   }
 
   private markTransportLoss = (): void => {
-    if (this.lifetime.signal.aborted || !this.controlled || this.recovering) return;
-    this.recovering = true;
+    const hostGrant = this.role === 'host' && this.remoteHost?.getSnapshot() !== undefined;
+    if (this.lifetime.signal.aborted || this.controlBlocked
+      || (!this.requested && !this.controlled && !this.recovering && !hostGrant)) return;
+    if (!this.recovering) {
+      this.recovering = true;
+      clearTimeout(this.deadline);
+      this.deadline = setTimeout(() => this.end('unavailable'), CONTROL_RECOVERY_TIMEOUT_MS);
+    }
     this.requested = false;
-    this.deadline = setTimeout(() => this.end('unavailable'), CONTROL_RECOVERY_TIMEOUT_MS);
+    this.mediaReady = false;
+    this.presentedStream = undefined;
+    if (this.controlRetryTimer !== undefined) return;
     this.controlRetryTimer = setTimeout(() => {
+      this.controlRetryTimer = undefined;
       if (this.viewer) this.viewer.recoverControlLink();
       else this.share?.recoverControlLink?.(this.peer.id);
     }, CONTROL_RETRY_DELAY_MS);
+  };
+
+  private retryControl = (): void => {
+    const view = this.getPlayback();
+    if (!view || !this.controlBlocked || this.lifetime.signal.aborted) return;
+    this.controlBlocked = false;
+    this.requested = true;
+    if (this.mediaReady && view.control?.phase === 'ready' && view.stream === this.presentedStream && view.stream) {
+      view.controller.request();
+    } else this.markTransportLoss();
+    this.options.changed();
   };
 
   private markControlActive(): void {
@@ -215,6 +244,7 @@ export class PersonalRemoteSession {
     this.recovering = false;
     clearTimeout(this.deadline);
     clearTimeout(this.controlRetryTimer);
+    this.controlRetryTimer = undefined;
   }
 
   private scheduleIceRefresh(delayMs?: number): void {
@@ -277,14 +307,23 @@ export class PersonalRemoteSession {
       const view = this.getPlayback();
       if (view?.control?.phase === 'active') {
         if (!this.recovering || this.requested) this.markControlActive();
-      } else if (this.controlled && !this.recovering && view?.control?.reason === 'unavailable') {
-        this.markTransportLoss();
-        this.mediaReady = false;
-      } else if ((!this.recovering && this.controlled) || (this.requested && view?.control?.reason)) {
-        this.end(view?.control?.reason ? 'unavailable' : 'stopped');
-        return;
+      } else if (this.requested || (this.controlled && !this.recovering && !this.controlBlocked)) {
+        const reason = view?.control?.reason;
+        if (reason === 'declined') {
+          // Screen viewing is separately authorized. Keep it visible without
+          // re-requesting Windows input unless the viewer explicitly retries.
+          this.requested = false;
+          this.controlBlocked = true;
+          clearTimeout(this.controlRetryTimer);
+          this.controlRetryTimer = undefined;
+        } else if (reason === 'unavailable' || reason === 'busy' || reason === 'timeout') {
+          this.markTransportLoss();
+        } else if (reason === 'ended' || (this.controlled && !this.recovering && view?.control?.phase !== 'requesting')) {
+          this.end('stopped');
+          return;
+        }
       }
-      if (!this.requested && this.mediaReady && view?.control?.phase === 'ready' && view.stream && view.stream === this.presentedStream) {
+      if (!this.requested && !this.controlBlocked && this.mediaReady && view?.control?.phase === 'ready' && view.stream && view.stream === this.presentedStream) {
         this.requested = true;
         remote.request();
       }
@@ -316,18 +355,34 @@ export class PersonalRemoteSession {
       track.contentHint = profile.contentHint;
       this.maxVideoHeight = getNativeCaptureVideoHeight(track) ?? 1080;
       let controlRelease: Promise<void> | undefined;
+      let lastGrant: NativeControlGrant | undefined;
       const controlHost: ClientHost = {
         platform: host.platform,
         request: async <T>(method: ClientHostRequest['method'], params?: Record<string, unknown>, options?: HostRequestOptions): Promise<T> => {
           if (method === 'remoteControl.request') {
-            await controlRelease;
-            if (this.lifetime.signal.aborted) throw new DOMException('Personal session ended', 'AbortError');
-            return host.request<T>('personal.request', { ...params, personalSessionId: sessionId }, { ...options, signal: this.lifetime.signal });
+            const previousRelease = controlRelease;
+            const result = (async () => {
+              await previousRelease;
+              if (this.lifetime.signal.aborted) throw new DOMException('Personal session ended', 'AbortError');
+              return host.request<{ allowed?: boolean }>('personal.request', { ...params, personalSessionId: sessionId },
+                { ...options, signal: this.lifetime.signal });
+            })();
+            const grant: NativeControlGrant = { nativeId: params?.sessionId, result };
+            lastGrant = grant;
+            const authorization = await result;
+            grant.allowed = authorization?.allowed;
+            return authorization as T;
           }
           if (method !== 'remoteControl.stop' || !this.recovering || this.lifetime.signal.aborted) {
             return host.request<T>(method, params, options);
           }
-          const released = host.request<{ ok?: boolean }>('personal.releaseControl', { ...params, personalSessionId: sessionId }, options);
+          const grant = lastGrant?.nativeId === params?.sessionId ? lastGrant : undefined;
+          const release = () => host.request<{ ok?: boolean }>('personal.releaseControl', { ...params, personalSessionId: sessionId }, options);
+          const released = !grant || grant.allowed === true ? release() : (async () => {
+            const authorization = await grant.result.catch(() => undefined);
+            if (authorization?.allowed === false || this.lifetime.signal.aborted) return { ok: true };
+            return release();
+          })();
           controlRelease = released.then(result => {
             if (!result.ok) throw new Error('The previous control grant could not be released');
           });

@@ -1,0 +1,187 @@
+import type { PersonalAccount, PersonalClientMessage, PersonalDevice } from '@meeting/contracts';
+import { afterEach, expect, it, vi } from 'vitest';
+
+import { advertiseRtpVideoEncoder } from '../meeting/native-screen-sdp.js';
+import { advertiseRemoteControl, parseRemoteControlMessage, type RemoteControlMessage } from '../meeting/remote-control-protocol.js';
+import { PersonalRemoteSession } from './personal-remote-session.js';
+
+const sessionId = '85e03161-5d31-4639-a271-a07f7044ce7a';
+const account: PersonalAccount = { id: 'ae827aaa-a18a-4708-9f2b-99352f2749cc', username: 'tester', role: 'member' };
+const android: PersonalDevice = {
+  id: '71ca2bfa-6209-45d4-8fbd-cd3e0e704304', platform: 'android', label: 'Phone',
+  online: true, acceptsControl: false, lastSeenAt: 0
+};
+const windows: PersonalDevice = { ...android, id: '406dbe66-a296-4d27-a86c-2c2616adb8c9', platform: 'windows', label: 'Host PC' };
+const videoSdp = 'v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=rtpmap:96 H264/90000\r\n';
+const nativeOffer = advertiseRemoteControl(advertiseRtpVideoEncoder(videoSdp, 'nvenc'));
+
+class ControlChannel extends EventTarget {
+  readyState: RTCDataChannelState = 'open';
+  bufferedAmount = 0;
+  readonly requests: { id: string }[] = [];
+
+  send(payload: string): void {
+    const message = parseRemoteControlMessage(payload);
+    if (message?.type === 'request') this.requests.push({ id: message.id });
+  }
+
+  receive(message: RemoteControlMessage): void {
+    this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(message) }));
+  }
+
+  close(): void { this.readyState = 'closed'; }
+}
+
+class VideoPeer extends EventTarget {
+  connectionState: RTCPeerConnectionState = 'connected';
+  iceConnectionState: RTCIceConnectionState = 'connected';
+  remoteDescription: RTCSessionDescriptionInit | null = null;
+  ontrack?: (event: RTCTrackEvent) => void;
+  readonly control = new ControlChannel();
+  private framesDecoded = 0;
+
+  createDataChannel(): ControlChannel { return this.control; }
+  async createAnswer(): Promise<RTCSessionDescriptionInit> { return { type: 'answer', sdp: videoSdp }; }
+  async setRemoteDescription(description: RTCSessionDescriptionInit): Promise<void> { this.remoteDescription = description; }
+  async setLocalDescription(): Promise<void> {}
+  close(): void { this.connectionState = 'closed'; }
+
+  async getStats(): Promise<RTCStatsReport> {
+    const framesDecoded = ++this.framesDecoded;
+    return new Map<string, object>([
+      ['screen', { id: 'screen', type: 'inbound-rtp', kind: 'video', transportId: 'transport', bytesReceived: framesDecoded * 1_000, framesDecoded }],
+      ['transport', { id: 'transport', type: 'transport', selectedCandidatePairId: 'pair' }],
+      ['pair', { id: 'pair', type: 'candidate-pair', localCandidateId: 'local', remoteCandidateId: 'remote' }],
+      ['local', { id: 'local', type: 'local-candidate', candidateType: 'host' }],
+      ['remote', { id: 'remote', type: 'remote-candidate', candidateType: 'host' }]
+    ]) as unknown as RTCStatsReport;
+  }
+
+  deliverTrack(): MediaStream {
+    const track = { kind: 'video', muted: false, readyState: 'live' } as MediaStreamTrack;
+    const stream = { getVideoTracks: () => [track] } as MediaStream;
+    const receiver = { track, getStats: () => this.getStats() };
+    this.ontrack?.({ track, receiver, streams: [stream] } as unknown as RTCTrackEvent);
+    return stream;
+  }
+}
+
+function viewerSession() {
+  vi.useFakeTimers();
+  const peers: VideoPeer[] = [];
+  vi.stubGlobal('RTCPeerConnection', class extends VideoPeer {
+    constructor() { super(); peers.push(this); }
+  });
+  const ended = vi.fn<(reason: 'stopped' | 'unavailable') => void>();
+  const send = vi.fn<(message: PersonalClientMessage) => boolean>().mockReturnValue(true);
+  const session = new PersonalRemoteSession({
+    type: 'session', sessionId, role: 'viewer', peer: windows, relayOnly: false, iceServers: []
+  }, { account, device: android, changed: vi.fn(), ended, send });
+  ended.mockImplementation(() => session.close());
+  session.start();
+
+  async function offer(generation: string): Promise<VideoPeer> {
+    await session.receive({ type: 'offer', sessionId, generation, sdp: nativeOffer });
+    const peer = peers.at(-1)!;
+    peer.control.receive({ type: 'availability', available: true });
+    return peer;
+  }
+
+  async function present(peer: VideoPeer, generation: string): Promise<MediaStream> {
+    const stream = peer.deliverTrack();
+    await vi.advanceTimersByTimeAsync(0);
+    const view = session.getPlayback();
+    expect(view?.stream).toBe(stream);
+    expect(send).toHaveBeenCalledWith({ type: 'media-ready', sessionId, generation });
+    view?.confirmPlayback(stream);
+    return stream;
+  }
+
+  return { session, offer, present, ended };
+}
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+});
+
+it.each(['availability lost', 'peer replaced'] as const)('requests control once on the replacement stream when the first grant is pending and %s', async interruption => {
+  const { session, offer, present, ended } = viewerSession();
+  try {
+    const original = await offer('first');
+    const oldStream = await present(original, 'first');
+    expect(original.control.requests).toHaveLength(1);
+    expect(session.getPlayback()?.control?.phase).toBe('requesting');
+
+    if (interruption === 'availability lost') original.control.receive({ type: 'availability', available: false });
+    expect(ended).not.toHaveBeenCalled();
+
+    const replacement = await offer('second');
+    expect(replacement).not.toBe(original);
+    expect(session.getPlayback()?.stream).toBe(oldStream);
+    session.getPlayback()?.confirmPlayback(oldStream);
+    expect(replacement.control.requests).toHaveLength(0);
+
+    const newStream = await present(replacement, 'second');
+    expect(newStream).not.toBe(oldStream);
+    expect(replacement.control.requests).toHaveLength(1);
+    replacement.control.receive({ type: 'availability', available: true });
+    session.getPlayback()?.confirmPlayback(newStream);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(replacement.control.requests).toHaveLength(1);
+
+    replacement.control.receive({ type: 'granted', id: replacement.control.requests[0].id });
+    expect(session.getPlayback()?.control?.phase).toBe('active');
+    expect(ended).not.toHaveBeenCalled();
+  } finally { session.close(); }
+});
+
+it('preserves the picture and exposes a manual retry when the first input grant is declined', async () => {
+  const { session, offer, present, ended } = viewerSession();
+  try {
+    const peer = await offer('first');
+    const stream = await present(peer, 'first');
+    expect(peer.control.requests).toHaveLength(1);
+
+    peer.control.receive({ type: 'ended', id: peer.control.requests[0].id, reason: 'declined' });
+    peer.control.receive({ type: 'availability', available: true });
+    await vi.advanceTimersByTimeAsync(5_000);
+
+    expect(ended).not.toHaveBeenCalled();
+    expect(session.getPlayback()?.stream).toBe(stream);
+    expect(session.getPlayback()?.control?.reason).toBe('declined');
+    expect(session.getPlayback()?.retryControl).toBeTypeOf('function');
+    expect(peer.control.requests).toHaveLength(1);
+  } finally { session.close(); }
+});
+
+it('ends an unrecovered first grant only when the 30-second recovery limit expires', async () => {
+  const { session, offer, present, ended } = viewerSession();
+  try {
+    const peer = await offer('first');
+    await present(peer, 'first');
+    expect(peer.control.requests).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(4_000);
+    expect(session.getPlayback()?.control?.phase).toBe('requesting');
+    peer.control.receive({ type: 'availability', available: false });
+
+    await vi.advanceTimersByTimeAsync(29_999);
+    expect(ended).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(ended).toHaveBeenCalledExactlyOnceWith('unavailable');
+  } finally { session.close(); }
+});
+
+it('ends an explicitly stopped active session immediately', async () => {
+  const { session, offer, present, ended } = viewerSession();
+  try {
+    const peer = await offer('first');
+    await present(peer, 'first');
+    peer.control.receive({ type: 'granted', id: peer.control.requests[0].id });
+    expect(session.getPlayback()?.control?.phase).toBe('active');
+
+    session.getPlayback()?.controller.stop();
+
+    expect(ended).toHaveBeenCalledExactlyOnceWith('stopped');
+  } finally { session.close(); }
+});

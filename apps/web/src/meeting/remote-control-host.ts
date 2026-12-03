@@ -143,11 +143,8 @@ export class RemoteControlHost {
     const stopUnavailable = () => {
       const current = this.current;
       if (!current || current.link !== link) return;
-      if (current.active && this.signalingAvailable && track.readyState === 'live' && this.onTransportLost) {
-        this.nextPromptAt = 0;
-        this.onTransportLost();
-      }
-      this.end(current, 'unavailable');
+      if (track.readyState === 'live') this.interrupt(current);
+      else this.end(current, 'unavailable');
     };
     const link: HostLink = {
       transport,
@@ -236,25 +233,29 @@ export class RemoteControlHost {
       clipboardSupported: false, clipboardPending: false, clipboardWindow: Date.now(), clipboardCount: 0,
       rateWindow: Date.now(), messageCount: 0,
       unsubscribe: nativeHost.subscribe(event => {
-        if (event.event === 'remoteControl.stopped' && event.sessionId === nativeId) this.end(session, 'ended', false);
+        if (event.event !== 'remoteControl.stopped' || event.sessionId !== nativeId) return;
+        if (event.recoverable === true && this.onTransportLost) this.interrupt(session);
+        else this.end(session, 'ended', false);
       })
     };
     this.current = session;
     this.updateStatus();
     let allowed = false;
+    let retryable = false;
     try {
-      const result = await nativeHost.request<{ allowed: boolean; clipboard?: boolean }>('remoteControl.request',
+      const result = await nativeHost.request<{ allowed: boolean; clipboard?: boolean; retryable?: boolean }>('remoteControl.request',
         { sessionId: nativeId, nickname }, { timeoutMs: REMOTE_REQUEST_TIMEOUT_MS - 1_000 });
       allowed = result?.allowed === true;
+      retryable = result?.retryable === true;
       session.clipboardSupported = result?.clipboard === true;
     } catch {
-      if (this.current === session) this.end(session, 'unavailable');
+      if (this.current === session) this.interrupt(session);
       return;
     }
     if (this.current !== session) return;
-    if (!allowed) { this.end(session, 'declined', false); return; }
+    if (!allowed) { this.end(session, retryable ? 'busy' : 'declined', false); return; }
     if (!link.isAvailable() || !link.transport.send({ type: 'granted', id })) {
-      this.end(session, 'unavailable');
+      this.interrupt(session);
       return;
     }
     session.active = true;
@@ -315,18 +316,18 @@ export class RemoteControlHost {
       message = { type: 'cursor-state', id, epoch, shape: event.shape };
     } else if (event.type === 'cursor-unavailable') {
       if (cursor.phase === 'pending' || cursor.phase === 'local') this.clearLocalCursor(session);
-      else if (cursor.phase === 'restoring') this.end(session, 'unavailable', true, 'reset-failed');
+      else if (cursor.phase === 'restoring') this.interrupt(session, 'reset-failed');
     } else if (event.type === 'cursor-available' && cursor.phase === 'video') {
       this.startLocalCursor(session);
     }
-    if (message && !link.transport.send(message)) this.end(session, 'unavailable');
+    if (message && !link.transport.send(message)) this.interrupt(session);
   }
 
   private clearLocalCursor(session: HostSession): void {
     const epoch = ++this.nextCursorEpoch;
     session.cursor = { phase: 'resetting', epoch };
-    session.cursorResetTimer = setTimeout(() => this.end(session, 'unavailable', true, 'reset-failed'), REMOTE_LEASE_TIMEOUT_MS);
-    if (!session.link.transport.send({ type: 'cursor-reset', id: session.id, epoch })) this.end(session, 'unavailable', true, 'reset-failed');
+    session.cursorResetTimer = setTimeout(() => this.interrupt(session, 'reset-failed'), REMOTE_LEASE_TIMEOUT_MS);
+    if (!session.link.transport.send({ type: 'cursor-reset', id: session.id, epoch })) this.interrupt(session, 'reset-failed');
   }
 
   private restoreAfterCursorReset(session: HostSession, epoch: number): void {
@@ -334,7 +335,7 @@ export class RemoteControlHost {
     if (cursor?.phase !== 'resetting' || cursor.epoch !== epoch) return;
     clearTimeout(session.cursorResetTimer);
     cursor.phase = 'restoring';
-    if (!session.link.transport.cursor?.requestMode(true, epoch)) this.end(session, 'unavailable', true, 'reset-failed');
+    if (!session.link.transport.cursor?.requestMode(true, epoch)) this.interrupt(session, 'reset-failed');
   }
 
   private finishCursorCleanup(link: HostLink, acknowledged: boolean): void {
@@ -378,9 +379,9 @@ export class RemoteControlHost {
     try {
       const result = await nativeHost.request<{ ok: boolean }>('remoteControl.pulse', { sessionId: nativeId }, { timeoutMs: 1_500 });
       if (this.current === session && (result?.ok !== true || !link.transport.send({ type: 'ack', id }))) {
-        this.end(session, 'unavailable');
+        this.interrupt(session);
       }
-    } catch { if (this.current === session) this.end(session, 'unavailable'); }
+    } catch { if (this.current === session) this.interrupt(session); }
     finally { session.pulsePending = false; }
   }
 
@@ -404,7 +405,7 @@ export class RemoteControlHost {
     const { link, nativeHost, nativeId } = session;
     try {
       while (this.current === session && session.pending.length) {
-        if (!link.isAvailable()) { this.end(session, 'unavailable'); return; }
+        if (!link.isAvailable()) { this.interrupt(session); return; }
         const event = session.pending.shift()!;
         const result = await nativeHost.request<{ ok: boolean }>('remoteControl.input', { sessionId: nativeId, event }, { timeoutMs: 1_500 });
         if (this.current !== session) return;
@@ -413,8 +414,17 @@ export class RemoteControlHost {
           return;
         }
       }
-    } catch { if (this.current === session) this.end(session, 'unavailable'); }
+    } catch { if (this.current === session) this.interrupt(session); }
     finally { session.draining = false; }
+  }
+
+  private interrupt(session: HostSession, cursorEnd?: 'reset-failed'): void {
+    if (this.current !== session) return;
+    if (this.signalingAvailable && this.onTransportLost) {
+      this.nextPromptAt = 0;
+      this.onTransportLost();
+    }
+    this.end(session, 'unavailable', true, cursorEnd);
   }
 
   private end(session: HostSession, reason: RemoteEndReason, stopNative = true,

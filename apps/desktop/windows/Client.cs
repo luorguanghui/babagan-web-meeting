@@ -76,7 +76,7 @@ namespace Babagan {
       remoteControl = new RemoteControl(this, () => MeetingSharing() || PersonalSharing(),
         (id, transportRecovery) => {
           ResetRemoteCaption();
-          Reply(new { v = 1, @event = "remoteControl.stopped", sessionId = id });
+          Reply(new { v = 1, @event = "remoteControl.stopped", sessionId = id, recoverable = transportRecovery });
           if (personalCapture != null && !transportRecovery) StopPersonalCapture();
         },
         () => privilegedHost.Connected ? (IRemoteInputBackend)privilegedHost : null);

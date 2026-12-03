@@ -80,9 +80,12 @@ export function PersonalDevicesPage() {
             <div><h1 id="device-library-heading">{active.peer.label}</h1><p role="status">{active.role === 'host' ? t('personal.isControlled')
               : control?.phase === 'active'
                 ? t(viewer?.transport === 'turn' ? 'personal.connectedRelay' : viewer?.transport === 'p2p' ? 'personal.connectedDirect' : 'personal.connected')
-                : t('personal.connecting')}</p></div>
+                : t(viewer?.controlBlocked ? 'personal.controlNotGranted' : 'personal.connecting')}</p></div>
             {!hasControlBar && <div className="personal-actions">
               {settingsAction}
+              {viewer?.controlBlocked && <button className="secondary" type="button" onClick={viewer.retryControl}>
+                {t('personal.retryControl')}
+              </button>}
               <button className="secondary" type="button" onClick={() => directory?.stop()}>{t('personal.stop')}</button>
             </div>}
           </div>

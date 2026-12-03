@@ -48,6 +48,7 @@ namespace Babagan {
     readonly Action<string, bool> stopped;
     string session;
     long deadline;
+    bool recoverInputOnLoss;
     internal bool Active { get; private set; }
 
     internal RemoteControlLease(Func<bool> eligible, Func<long> now, Action<string, bool> stopped) {
@@ -55,11 +56,12 @@ namespace Babagan {
       this.now = now;
       this.stopped = stopped;
     }
-    internal bool Request(string id) {
+    internal bool Request(string id, bool recoverOnLoss = false) {
       Check();
       Guid parsed;
       if (session != null || !Guid.TryParseExact(id, "D", out parsed) || !eligible()) return false;
       session = id;
+      recoverInputOnLoss = recoverOnLoss;
       deadline = now() + 25000;
       return true;
     }
@@ -84,20 +86,22 @@ namespace Babagan {
       deadline = now() + 5000;
       return true;
     }
-    internal void Check() { if (session != null && (now() >= deadline || !eligible())) Stop(); }
+    internal void Check() { if (session != null && (now() >= deadline || !eligible())) StopUnavailable(); }
     internal bool StopForTransportRecovery(string id) {
-      if (!AcceptsInput(id)) return false;
+      if (!IsCurrent(id) || (!Active && !recoverInputOnLoss)) return false;
       End(id, true);
       return true;
     }
 
     internal void Stop(string id = null) { End(id, false); }
+    internal void StopUnavailable(string id = null) { End(id, recoverInputOnLoss); }
 
     void End(string id, bool transportRecovery) {
       if (session == null || id != null && session != id) return;
       var former = session;
       session = null;
       Active = false;
+      recoverInputOnLoss = false;
       stopped(former, transportRecovery);
     }
   }
@@ -193,6 +197,8 @@ namespace Babagan {
     Task<bool> releaseTask;
     DesktopConsentNotice consent;
     DesktopActivityNotice activity, personalActivity;
+    DesktopActivityNotice releasedPersonalActivity;
+    string releasedPersonalId;
     TaskCompletionSource<bool> approval;
     bool approving, disposed, clipboardBusy;
 
@@ -210,7 +216,7 @@ namespace Babagan {
         var session = current;
         if (session != null && !session.Busy) {
           var available = await session.CheckDesktop();
-          if (session == current && !available) lease.Stop();
+          if (session == current && !available) lease.StopUnavailable();
         }
         if (releasing != null && releaseTask == null) StartRelease(releasing, true);
         if (!disposed && current == null && releasing == null) watchdog.Stop();
@@ -230,8 +236,9 @@ namespace Babagan {
         return false;
       var backend = getPrivilegedBackend != null ? getPrivilegedBackend() : null;
       var session = new RemoteControlDispatch(backend ?? localBackend, authorized);
-      if ((!session.Privileged && !normalUser) || !lease.Request(id)) return false;
+      if ((!session.Privileged && !normalUser) || !lease.Request(id, recoverOnLoss: personalNotice != null)) return false;
       current = session;
+      personalActivity = personalNotice;
       var decision = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
       approval = decision;
       watchdog.Start();
@@ -239,10 +246,9 @@ namespace Babagan {
         var ready = session.CheckReady();
         if (await Task.WhenAny(ready, decision.Task) == decision.Task) return await decision.Task;
         if (session != current || !lease.IsCurrent(id)) return false;
-        if (!await ready) { lease.Stop(id); return false; }
+        if (!await ready) { lease.StopUnavailable(id); return false; }
         if (personalNotice != null) {
           if (!personalNotice.Visible || !lease.Approve(id)) { lease.Stop(id); return false; }
-          personalActivity = personalNotice;
           approval = null;
           return true;
         }
@@ -255,7 +261,7 @@ namespace Babagan {
         consent = new DesktopConsentNotice(meeting, "允许远程控制？", detail,
           "允许远程控制", "拒绝", () => Approve(id, name, decision), () => lease.Stop(id), "请求人  " + name, "Babagan · 远程协助");
         consent.Show();
-      } catch { if (session == current) lease.Stop(id); }
+      } catch { if (session == current) lease.StopUnavailable(id); }
       return await decision.Task;
     }
 
@@ -282,7 +288,7 @@ namespace Babagan {
       var notice = personalActivity ?? activity;
       var accepted = await session.Apply(command, notice != null && notice.HasStopHotkey);
       if (session != current || !lease.AcceptsInput(id)) return false;
-      if (!accepted) lease.Stop(id);
+      if (!accepted) lease.StopUnavailable(id);
       return accepted;
     }
 
@@ -304,8 +310,14 @@ namespace Babagan {
       } finally { clipboardBusy = false; }
     }
     internal void Stop(string id = null) { lease.Stop(id); }
+    internal bool IsReleasePending { get { return releasing != null; } }
+    internal bool WasPersonalGrantInterrupted(string id, DesktopActivityNotice notice) {
+      return notice != null && releasedPersonalActivity == notice && releasedPersonalId == id;
+    }
     internal async Task<bool> ReleasePersonalControl(string id, DesktopActivityNotice notice) {
-      if (notice == null || !notice.Visible || personalActivity != notice || !lease.StopForTransportRecovery(id)) return false;
+      if (notice == null || !notice.Visible) return false;
+      if ((personalActivity != notice || !lease.StopForTransportRecovery(id))
+          && (current != null || !WasPersonalGrantInterrupted(id, notice))) return false;
       var pending = releaseTask;
       return pending == null ? releasing == null : await pending;
     }
@@ -347,6 +359,8 @@ namespace Babagan {
       DismissConsent();
       var notice = activity;
       activity = null;
+      releasedPersonalActivity = transportRecovery ? personalActivity : null;
+      releasedPersonalId = releasedPersonalActivity != null ? id : null;
       personalActivity = null;
       if (notice != null) notice.Dispose();
       var pending = approval;

@@ -16,6 +16,7 @@ interface NativeTestState {
   privateGrants?: number;
   privateGpuAttempts?: number;
   privateReleases?: number;
+  failedPersonalPulses?: number;
   decide(allow: boolean): void;
   allowCapture(): void;
   stopCapture(): void;
@@ -25,8 +26,8 @@ type HostPage = Window & { remoteControlTest: NativeTestState };
 
 // Substitute the two native boundaries. The meeting, ICE, frame pacing,
 // WebRTC data channel, and the controlling UI all run as they do in the app.
-async function installWindowsHost(context: BrowserContext, personal = false) {
-  await context.addInitScript(enablePersonal => {
+async function installWindowsHost(context: BrowserContext, personal = false, failFirstPersonalPulse = false) {
+  await context.addInitScript(({ enablePersonal, failFirstPersonalPulse }) => {
     const target = window as unknown as HostPage;
     const token = 'A'.repeat(43);
     Object.defineProperty(navigator.mediaDevices, 'getDisplayMedia', { configurable: true, value: async () => {
@@ -123,7 +124,13 @@ async function installWindowsHost(context: BrowserContext, personal = false) {
         } else if (request.method === 'remoteControl.input') {
           if (id && id === sessionId) state.inputs.push(request.params?.event as Record<string, unknown>);
           respond(request.id, { ok: Boolean(id && id === sessionId) });
-        } else if (request.method === 'remoteControl.pulse') respond(request.id, { ok: Boolean(id && id === sessionId) });
+        } else if (request.method === 'remoteControl.pulse') {
+          const active = Boolean(id && id === sessionId);
+          if (active && personalCaptureId && failFirstPersonalPulse && !state.failedPersonalPulses) {
+            state.failedPersonalPulses = 1;
+            respond(request.id, { ok: false });
+          } else respond(request.id, { ok: active });
+        }
         else if (request.method === 'remoteControl.clipboardWrite') {
           const text = request.params?.text;
           const ok = Boolean(id && id === sessionId && typeof text === 'string');
@@ -172,7 +179,7 @@ async function installWindowsHost(context: BrowserContext, personal = false) {
       }, cancel() { clearInterval(timer); } });
       return new Response(source);
     };
-  }, personal);
+  }, { enablePersonal: personal, failFirstPersonalPulse });
 }
 
 type TouchPage = Window & { impairedQualitySince?: number; sentMotion?: number };
@@ -322,10 +329,11 @@ test('invite-only account can control its enrolled Windows device', async ({ bro
   const forceRelay = !!process.env.E2E_TURN_URL;
   const hideSelectedPair = process.env.E2E_HIDE_PERSONAL_PAIR === '1';
   const desktopController = process.env.E2E_PERSONAL_PC === '1';
+  const failFirstPersonalPulse = process.env.E2E_FIRST_PERSONAL_PULSE === '1';
   const desktopContext = await browser.newContext({ baseURL: e2eOrigin });
   const viewerContext = await browser.newContext(desktopController ? { baseURL: e2eOrigin }
     : { baseURL: e2eOrigin, hasTouch: true, isMobile: true, viewport: { width: 390, height: 844 } });
-  await installWindowsHost(desktopContext, true);
+  await installWindowsHost(desktopContext, true, failFirstPersonalPulse);
   await recordPersonalIce(desktopContext);
   await recordPersonalIce(viewerContext);
   if (desktopController) await installWindowsHost(viewerContext);
@@ -394,8 +402,17 @@ test('invite-only account can control its enrolled Windows device', async ({ bro
     if (forceRelay) await viewer.getByLabel('Use TURN relay').check();
     await hostCard.getByRole('button', { name: 'Connect' }).click();
     const expectedPath = forceRelay ? 'Connected through TURN' : hideSelectedPair ? 'Connected' : 'Connected directly';
+    const grantCounts = () => desktop.evaluate(() => {
+      const state = (window as unknown as HostPage).remoteControlTest;
+      return { captures: state.privateCaptures, grants: state.privateGrants,
+        releases: state.privateReleases ?? 0, failedPulses: state.failedPersonalPulses ?? 0 };
+    });
+    const initialGrants = failFirstPersonalPulse ? 2 : 1;
+    const initialReleases = initialGrants - 1;
+    await expect.poll(grantCounts, { timeout: 25_000 }).toEqual({
+      captures: 1, grants: initialGrants, releases: initialReleases, failedPulses: initialReleases
+    });
     await expect(viewer.getByText(expectedPath, { exact: true })).toBeVisible({ timeout: 22_000 });
-    await expect.poll(() => desktop.evaluate(() => (window as unknown as HostPage).remoteControlTest.privateGrants)).toBe(1);
     expect(await desktop.evaluate(() => (window as unknown as HostPage).remoteControlTest.privateGpuAttempts)).toBe(1);
     expect(await desktop.evaluate(() => (window as unknown as HostPage).remoteControlTest.lastRequestedAt)).toBe(0);
     await test.step('reports the decoder output and the actual fallback encoder', async () => {
@@ -449,11 +466,9 @@ test('invite-only account can control its enrolled Windows device', async ({ bro
 
     if (process.env.E2E_RECONNECT_PERSONAL === '1') {
       expect(await viewer.evaluate(() => (window as unknown as { closePersonalTestControl(): boolean }).closePersonalTestControl())).toBe(true);
-      const native = () => desktop.evaluate(() => {
-        const state = (window as unknown as HostPage).remoteControlTest;
-        return { captures: state.privateCaptures, grants: state.privateGrants, releases: state.privateReleases };
+      await expect.poll(grantCounts, { timeout: 20_000 }).toEqual({
+        captures: 1, grants: initialGrants + 1, releases: initialReleases + 1, failedPulses: initialReleases
       });
-      await expect.poll(native, { timeout: 20_000 }).toEqual({ captures: 1, grants: 2, releases: 1 });
       await expect(viewer.getByText(expectedPath, { exact: true })).toBeVisible();
       const lastInputCount = (await readNativeInputs(desktop)).length;
       if (desktopController) await viewer.getByRole('application', { name: /Remote desktop/ }).click();

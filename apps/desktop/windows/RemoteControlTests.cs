@@ -55,6 +55,16 @@ namespace Babagan {
       now += 5001;
       Check(!lease.StopForTransportRecovery(Second) && !recovering, "A timed-out grant reports a terminal stop even if recovery arrives late");
 
+      Check(lease.Request(First, recoverOnLoss: true) && !lease.AcceptsInput(First), "A pending personal grant has no input authority");
+      Check(!lease.StopForTransportRecovery(Second) && lease.StopForTransportRecovery(First) && recovering,
+        "Only the matching pending personal grant can be released for recovery");
+      Check(lease.Request(Second, recoverOnLoss: true) && lease.Approve(Second), "The replacement personal peer must authorize its own input");
+      now += 5001;
+      Check(!lease.Pulse(Second) && recovering, "An expired personal input heartbeat releases input without an explicit session stop");
+      Check(lease.Request(First, recoverOnLoss: true) && lease.Approve(First), "A fresh grant is required after a missed heartbeat");
+      lease.Stop(First);
+      Check(!lease.AcceptsInput(First) && !recovering, "An explicit local stop stays terminal for personal control");
+
       var injected = new List<RemoteInput.NativeInput>();
       var input = new RemoteInput(events => { injected.AddRange(events); return (uint)events.Length; });
       Check(Marshal.SizeOf(typeof(RemoteInput.NativeInput)) == 40, "Win32 INPUT is 40 bytes on x64");

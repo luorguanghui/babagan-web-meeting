@@ -66,9 +66,14 @@ namespace Babagan {
         var nickname = PersonalParameter(values, "nickname");
         if (method != "personal.request" || values.Count != 3 || nickname == null)
           throw new InvalidDataException();
-        var allowed = active != null && active.SessionId == captureId && PersonalSharing()
-          && await remoteControl.RequestPersonal(sessionId, nickname, active.Notice, () => active.Authorization.Active);
-        return new { allowed, clipboard = allowed };
+        if (active == null || active.SessionId != captureId || !active.Authorization.Active
+            || !IsCurrentPersonalCapture(active) || active.Notice == null || !active.Notice.Visible)
+          return new { allowed = false, clipboard = false };
+        if (!PersonalSharing() || remoteControl.IsReleasePending)
+          return new { allowed = false, clipboard = false, retryable = true };
+        var allowed = await remoteControl.RequestPersonal(sessionId, nickname, active.Notice, () => active.Authorization.Active);
+        var retryable = !allowed && remoteControl.WasPersonalGrantInterrupted(sessionId, active.Notice) && PersonalSharing();
+        return new { allowed, clipboard = allowed, retryable };
       }
 
       var accountId = PersonalParameter(values, "accountId");

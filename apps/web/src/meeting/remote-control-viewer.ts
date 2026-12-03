@@ -77,8 +77,8 @@ export class RemoteControlViewer {
     this.link?.dispose();
     const dispose = () => {
       if (this.link !== link) return;
-      if (this.status?.phase === 'active') this.onTransportLost?.();
-      this.finish(undefined, this.onTransportLost === undefined);
+      if (this.id && this.onTransportLost) this.interrupt();
+      else this.finish(undefined, this.onTransportLost === undefined);
       this.link = undefined;
       this.formerCursorGrant = undefined;
       this.clearCursorReset();
@@ -95,10 +95,7 @@ export class RemoteControlViewer {
     };
     const refresh = () => {
       if (this.link !== link) return;
-      if (!this.available() && this.id) {
-        if (this.status?.phase === 'active') this.onTransportLost?.();
-        this.finish('unavailable', this.onTransportLost === undefined);
-      }
+      if (!this.available() && this.id) this.interrupt();
       else if (!this.id) this.updateIdle(this.status?.reason);
     };
     const flushMove = () => {
@@ -165,7 +162,7 @@ export class RemoteControlViewer {
       }
       if (message.type === 'granted' && this.status?.phase === 'requesting') {
         clearTimeout(this.timeout);
-        if (!this.available()) { this.finish('unavailable'); return; }
+        if (!this.available()) { this.interrupt(); return; }
         this.lastAck = Date.now();
         this.update({ phase: 'active' });
         this.pulse = setInterval(() => this.sendPulse(), REMOTE_PULSE_INTERVAL_MS);
@@ -237,16 +234,16 @@ export class RemoteControlViewer {
     const link = this.link;
     if (this.id || this.formerCursorGrant || !link || !this.available() || !link.getStream()) return;
     const id = crypto.randomUUID();
-    if (!sendRemoteControlMessage(link.channel, { type: 'request', id })) { this.updateIdle('unavailable'); return; }
+    if (!sendRemoteControlMessage(link.channel, { type: 'request', id })) { this.interrupt(); return; }
     this.id = id;
     this.update({ phase: 'requesting' });
-    this.timeout = setTimeout(() => this.finish('timeout'), REMOTE_REQUEST_TIMEOUT_MS);
+    this.timeout = setTimeout(() => this.interrupt('timeout'), REMOTE_REQUEST_TIMEOUT_MS);
   };
 
   sendInput = (event: RemoteInput): boolean => {
     const { id, link } = this;
     if (this.status?.phase !== 'active' || !id || !link) return false;
-    if (!this.available()) { this.finish('unavailable'); return false; }
+    if (!this.available()) { this.interrupt(); return false; }
     const pending = this.pendingMove;
     this.pendingMove = undefined;
     const motion = link.motionChannel;
@@ -273,7 +270,7 @@ export class RemoteControlViewer {
     this.motionSettle = undefined;
     if (event.kind !== 'move' && preceding && (this.pressedButtons.size > 0 || !supersedesRemoteHover(event))
       && !this.sendReliableInput(link, id, preceding)) {
-      this.finish('unavailable'); return false;
+      this.interrupt(); return false;
     }
     if (this.sendReliableInput(link, id, event)) {
       if (event.kind === 'button') {
@@ -282,7 +279,7 @@ export class RemoteControlViewer {
       } else if (event.kind === 'release') this.pressedButtons.clear();
       return true;
     }
-    if (event.kind !== 'move') this.finish('unavailable');
+    if (event.kind !== 'move') this.interrupt();
     return false;
   };
 
@@ -300,6 +297,12 @@ export class RemoteControlViewer {
   }
 
   stop = (): void => { if (this.id) this.finish(); };
+
+  playbackInterrupted = (): void => {
+    if (!this.id) return;
+    if (this.onTransportLost) this.interrupt();
+    else this.stop();
+  };
 
   exchangeClipboard = (text?: string): Promise<RemoteClipboardResult | undefined> => {
     const { id, link } = this;
@@ -331,7 +334,14 @@ export class RemoteControlViewer {
 
   private sendPulse(): void {
     if (!this.link || !this.id || !this.available() || Date.now() - this.lastAck >= REMOTE_LEASE_TIMEOUT_MS
-      || !sendRemoteControlMessage(this.link.channel, { type: 'pulse', id: this.id })) this.finish('unavailable');
+      || !sendRemoteControlMessage(this.link.channel, { type: 'pulse', id: this.id })) this.interrupt();
+  }
+
+  private interrupt(reason: RemoteEndReason = 'unavailable'): void {
+    this.onTransportLost?.();
+    // A failed transport should not send the explicit Stop command to a
+    // personal host. The replacement peer releases the previous grant.
+    this.finish(reason, this.onTransportLost === undefined);
   }
 
   private finish(reason?: RemoteEndReason, notify = true): void {
