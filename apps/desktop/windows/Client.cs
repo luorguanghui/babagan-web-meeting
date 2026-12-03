@@ -54,6 +54,8 @@ namespace Babagan {
     bool captureDocumentReady;
     Screen pickerMonitor;
     bool joined, closing, closeReady, initialized, resourcesDisposed, enablingService; string updateState = "current";
+    bool recoveringHelper;
+    DateTime nextHelperAttempt;
     internal MeetingWindow(string healthFile) {
       health = healthFile; Text = "Babagan · 会议"; Width = 1240; Height = 840; MinimumSize = new Size(860, 620); StartPosition = FormStartPosition.CenterScreen;
       Icon = System.Drawing.Icon.ExtractAssociatedIcon(Application.ExecutablePath); BackColor = ColorTranslator.FromHtml("#fff7ed");
@@ -93,9 +95,10 @@ namespace Babagan {
         });
       };
       helper.Failed += () => Ui(() => {
+        if (helper.Available) return;
         StopPersonalCapture();
         displayPicker.Release();
-        status.Text = "本机采集组件已退出；重新打开客户端可恢复高质量共享。";
+        status.Text = "本机采集组件已退出，正在尝试恢复…";
       });
       captureStartup.Tick += (_, e) => { if (personalCapture != null) StopPersonalCapture(); else displayPicker.Release(); };
       poll = new System.Windows.Forms.Timer { Interval = 500 };
@@ -103,6 +106,7 @@ namespace Babagan {
       poll.Tick += async (_, e) => {
         displayPicker.Check();
         CheckPersonalCapture();
+        if (initialized && !helper.Available) RecoverCaptureHelper();
         if (open.WaitOne(0)) { if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal; Show(); Activate(); }
         if (initialized && DateTime.UtcNow >= nextCheck) { nextCheck = DateTime.UtcNow.AddMinutes(30); await updater.Check(cancel.Token); }
       };
@@ -184,6 +188,20 @@ namespace Babagan {
     [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(Point point);
 
     void Ui(Action action) { if (closing || IsDisposed || !IsHandleCreated) return; try { BeginInvoke(action); } catch (InvalidOperationException) {} }
+    async void RecoverCaptureHelper() {
+      if (closing || recoveringHelper || DateTime.UtcNow < nextHelperAttempt) return;
+      recoveringHelper = true;
+      try {
+        await helper.Start(AppDomain.CurrentDomain.BaseDirectory);
+        if (!closing && helper.Available) SyncPrivilegedState();
+      } catch {
+        if (!closing) status.Text = "本机采集组件暂不可用，稍后自动重试。";
+      } finally {
+        nextHelperAttempt = DateTime.UtcNow.AddSeconds(5);
+        recoveringHelper = false;
+      }
+    }
+
     async Task Initialize() {
       try {
         if (!Package.SupportedWebView(CoreWebView2Environment.GetAvailableBrowserVersionString())) throw new IOException("WebView2 运行时过旧。");

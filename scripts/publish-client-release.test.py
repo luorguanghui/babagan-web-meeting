@@ -22,6 +22,8 @@ if not OPENSSL and Path("C:/Program Files/Git/usr/bin/openssl.exe").is_file():
 
 WINDOWS_METADATA = ("windows-current/release-manifest.json", "windows-current/release-proof.json",
                     "windows-current/stable.json", "windows-current/catalog.json")
+ANDROID_METADATA = ("android-current/release-manifest.json", "android-current/release-proof.json",
+                    "android-current/stable.json", "android-current/catalog.json")
 
 
 @unittest.skipUnless(OPENSSL, "OpenSSL required for real RSA signature tests")
@@ -56,12 +58,13 @@ class PublisherTests(unittest.TestCase):
         return {"schema": 1, "keyId": self.key["keyId"], "payloadBase64": base64.b64encode(payload).decode(), "signatureBase64": base64.b64encode(signature).decode()}
 
     def stage(self, sequence=1, version="1.0.0", content=b"first", name=None, mutate_manifest=None, mutate_feed=None,
-              windows_only=False):
+              windows_only=False, android_only=False):
         source = self.root / (name or f"stage-{sequence}")
         source.mkdir()
-        metadata_dir = source / "windows-current" if windows_only else source
+        channel = "windows" if windows_only else "android" if android_only else None
+        metadata_dir = source / (channel + "-current") if channel else source
         metadata_dir.mkdir(exist_ok=True)
-        platforms = ("windows",) if windows_only else ("windows", "android")
+        platforms = (channel,) if channel else ("windows", "android")
         manifest = {"schema": 1, "product": "babagan-client-release", "sequence": sequence, "source": "a" * 40, "releases": {}}
         catalog, envelopes = {"schema": 1, "releases": {}}, {}
         for platform in platforms:
@@ -81,7 +84,7 @@ class PublisherTests(unittest.TestCase):
             if mutate_feed:
                 mutate_feed(feed)
             envelope = self.sign(feed)
-            feed_dir = metadata_dir if windows_only else source / platform
+            feed_dir = metadata_dir if channel else source / platform
             (feed_dir / "stable.json").write_bytes(publisher.encoded(envelope))
             envelopes[platform] = envelope
             catalog["releases"][platform] = {"available": True, "version": version, "url": "/downloads/clients/" + artifacts[-1]["path"],
@@ -100,6 +103,26 @@ class PublisherTests(unittest.TestCase):
 
     def metadata(self):
         return {p: (self.downloads / "clients" / p).read_bytes() for p in publisher.METADATA}
+
+    def test_android_only_publish_preserves_the_legacy_and_windows_channels(self):
+        self.publish(self.stage(7, "0.1.6"))
+        self.publish(self.stage(34, "0.1.33", windows_only=True), windows_only=True)
+        clients = self.downloads / "clients"
+        legacy_android = "android/0.1.6/Babagan.apk"
+        paths = (*publisher.METADATA, *WINDOWS_METADATA, legacy_android)
+        prior = {p: (clients / p).read_bytes() for p in paths}
+        android = self.stage(8, "0.1.7", android_only=True)
+
+        self.assertEqual(self.publish(android, dry_run=True, android_only=True),
+                         {"dryRun": True, "sequence": 8, "artifacts": 1})
+        with publisher.publication_lock(self.state), publisher.publication_lock(self.windows_state):
+            self.assertEqual(self.publish(android, android_only=True),
+                             {"published": True, "sequence": 8, "versions": {"android": "0.1.7"}})
+
+        for path in (*ANDROID_METADATA, "android/0.1.7/Babagan.apk"):
+            self.assertEqual((clients / path).read_bytes(), (android / path).read_bytes())
+        self.assertEqual({p: (clients / p).read_bytes() for p in paths}, prior)
+        self.assertEqual(len(list((self.root / ".downloads-android-client-publisher" / "history").glob("*.json"))), 1)
 
     def test_windows_only_publish_uses_its_own_metadata_and_state(self):
         self.publish(self.stage(10))

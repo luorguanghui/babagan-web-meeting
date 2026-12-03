@@ -78,8 +78,8 @@ final class UpdateManager {
         worker.execute(()->{
             try{
                 String key;
-                try(InputStream input=activity.getAssets().open("client-update-public-key.json")){key=new String(readBounded(input,8192),StandardCharsets.UTF_8);}
-                byte[] manifest=downloadSmall(UpdateVerifier.ORIGIN+"/downloads/clients/android/stable.json",65536);
+                try(InputStream input=activity.getAssets().open("android-update-public-key.json")){key=new String(readBounded(input,8192),StandardCharsets.UTF_8);}
+                byte[] manifest=downloadSmall(UpdateVerifier.ORIGIN+"/downloads/clients/android-current/stable.json",65536);
                 UpdateVerifier.Release release=UpdateVerifier.verify(new String(manifest,StandardCharsets.UTF_8),key,preferences.getLong("sequence",0));
                 preferences.edit().putLong("sequence",release.sequence()).apply();
                 main.post(()->{

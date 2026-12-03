@@ -42,7 +42,10 @@ import('node:readline').then(({ createInterface }) => {
 });";
 
     static void Check(bool condition, string message) {
-      if (!condition) throw new Exception(message);
+      if (!condition) {
+        Console.Error.WriteLine(message);
+        throw new Exception(message);
+      }
     }
 
     static int Main(string[] args) {
@@ -57,7 +60,9 @@ import('node:readline').then(({ createInterface }) => {
       File.WriteAllText(entry, "process.stdout.write(JSON.stringify({v:1,type:'ready',launchUrl:'" + Package.Origin + "/',port:12345})+'\\n'+"
         + "JSON.stringify({v:1,type:'activity',sessionId:'" + SessionId + "',captureActive:true})+'\\n');");
       CheckExitRaces(root);
-      Console.WriteLine("Desktop helper IPC and 12 real-process exit races passed.");
+      CheckRestart(root, entry);
+      CheckStalledCleanup(root, entry);
+      Console.WriteLine("Desktop helper IPC, restart, and 12 real-process exit races passed.");
       return 0;
     }
 
@@ -100,6 +105,42 @@ import('node:readline').then(({ createInterface }) => {
           Thread.Sleep(60);
           Check(!helper.CaptureActive, "Late activity revived a dead helper.");
         }
+      }
+    }
+
+    static void CheckRestart(string root, string entry) {
+      using (var ended = new ManualResetEvent(false)) using (var helper = new DesktopHelper()) {
+        helper.Failed += () => ended.Set();
+        try { helper.Start(root).GetAwaiter().GetResult(); }
+        catch (IOException) { /* The simulated crash can beat readiness. */ }
+        Check(ended.WaitOne(3000) && !helper.Available, "The original helper must have exited.");
+        File.WriteAllText(entry, PipeFixture.Replace("__SESSION_ID__", SessionId));
+        string launch = null;
+        try { launch = helper.Start(root).GetAwaiter().GetResult(); }
+        catch (IOException error) { Console.Error.WriteLine(error.Message); }
+        Check(launch == Package.Origin + "/" && helper.Available,
+          "A replacement helper must deliver fresh readiness after the first process exited.");
+        var grant = helper.GrantCapture(SessionId).GetAwaiter().GetResult();
+        Check(grant != null && grant.Port == Port, "The replacement helper must take a fresh capture grant.");
+      }
+    }
+
+    static void CheckStalledCleanup(string root, string entry) {
+      using (var active = new ManualResetEvent(false)) using (var helper = new DesktopHelper()) {
+        File.WriteAllText(entry, PipeFixture.Replace("__SESSION_ID__", SessionId)
+          .Replace("send({ type: 'activity', sessionId, captureActive: false });", "// Ignore revocation in this fixture."));
+        helper.ActivityChanged += (id, capturing) => { if (id == SessionId && capturing) active.Set(); };
+        helper.Start(root).GetAwaiter().GetResult();
+        Check(helper.GrantCapture(SessionId).GetAwaiter().GetResult() != null && active.WaitOne(3000),
+          "The fixture must hold a capture before cleanup.");
+        helper.RevokeCapture(SessionId);
+        helper.Stop(eofOnly: true, expectedCapture: SessionId.ToUpperInvariant());
+        Check(helper.CaptureActiveFor(SessionId), "A delayed cleanup must not restart a different capture.");
+        helper.Stop(eofOnly: true, expectedCapture: SessionId);
+        Check(!helper.Available && !helper.CaptureActive, "A stuck revoked capture must be retired.");
+        File.WriteAllText(entry, PipeFixture.Replace("__SESSION_ID__", SessionId));
+        helper.Start(root).GetAwaiter().GetResult();
+        Check(helper.GrantCapture(SessionId).GetAwaiter().GetResult() != null, "New grants can proceed after stalled cleanup.");
       }
     }
   }

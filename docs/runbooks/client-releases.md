@@ -73,7 +73,7 @@ Android 0.1.6 用户可退出会议并重新打开客户端，载入支持 NVENC
 
 当前版与最近回滚版的本地签名归档、离线验签命令和生产构建记录集中在交接页。 [当前发布交接](babagan-handoff.md#签名材料与本地留存)
 
-以 `/downloads/clients/` 为公共根目录。Windows 0.1.7 起使用 `windows-current/stable.json`。旧 Windows 读取 `windows/stable.json`，Android 读取 `android/stable.json`。主页分别从 `windows-current/catalog.json` 与 `catalog.json` 读取 Windows 和 Android 下载信息。
+以 `/downloads/clients/` 为公共根目录。Windows 和 Android 均从 0.1.7 起使用各自的 `windows-current/stable.json` 和 `android-current/stable.json`。旧版分别读取 `windows/stable.json` 和 `android/stable.json`。主页优先使用两个独立渠道下的 `catalog.json`，各平台尚无独立下载索引时回退到根目录的历史索引。
 
 `node scripts/prepare-client-release.mjs --windows-only` 生成以下目录。每次上传完整目录。
 
@@ -101,6 +101,8 @@ Android 0.1.6 用户可退出会议并重新打开客户端，载入支持 NVENC
 Windows 发布器和安装器使用可信检出中的 `scripts/windows-update-public-key.json`。对应私钥在发布机的受限目录使用和备份。默认文件为 `%LOCALAPPDATA%/Babagan/signing/windows-update-private.pem`，也可用 `BABAGAN_WINDOWS_UPDATE_KEY` 指定已有文件。`node scripts/client-release-tools.mjs --init-key --windows-only` 用于首次建立签名身份。已有公钥时，发布机沿用与其配对的原私钥，初始化工具会拒绝替换身份。
 
 历史联合发布材料使用 `scripts/client-update-public-key.json`，其 Windows、Android 稳定清单和 APK 保留在原地址。Android APK 的安装签名证书和 Android 更新清单使用不同的签名身份。继续发布历史渠道需要与其中各已安装客户端匹配的密钥和构建产物。
+
+`node scripts/prepare-client-release.mjs --android-only` 将 APK 放在 `android/<版本>/Babagan.apk`，将四份元数据放在 `android-current/`。当前渠道使用 `scripts/android-update-public-key.json` 验签，默认私钥为 `%LOCALAPPDATA%/Babagan/signing/android-update-private.pem`，也可用 `BABAGAN_ANDROID_UPDATE_KEY` 指定已有私钥。首次建立签名身份时运行 `node scripts/client-release-tools.mjs --init-key --android-only`。后续版本沿用与已固定公钥配对的私钥和 0.1.7 的 APK 签名证书。
 
 ## 首次启用持久下载目录
 
@@ -158,6 +160,22 @@ node scripts/prepare-client-release.mjs --windows-only --sequence $releaseSequen
 ```
 
 `output/client-releases/windows-<序号>` 是上传目录。`release.json` 记录 Windows 构建使用的公钥身份，签名工具在生成清单前核对该身份和两份软件包的哈希。已发布的版本文件保持不可变，有内容变更时发布更高版本和序号。涉及宿主桥接、权限或原生行为的变更使用新的客户端版本，网页改动沿用网页发布流程。
+
+## 构建和签名 Android 下一版本
+
+在 `apps/android/app/build.gradle` 增加 `versionName` 和 `versionCode`，提交后从干净检出构建。从 `android-current/stable.json` 读取线上发布序号，并选用更大的序号。0.1.7 使用发布序号 8。以下命令示例在 Android 签名机运行。
+
+```powershell
+$releaseSequence = 8
+$signingRoot = Join-Path $env:LOCALAPPDATA 'Babagan/signing'
+./scripts/build-android-client.ps1 -Configuration Release `
+  -SigningStore (Join-Path $signingRoot 'babagan-release.p12') `
+  -SigningPasswordFile (Join-Path $signingRoot 'store-password.txt')
+node scripts/prepare-client-release.mjs --android-only --sequence $releaseSequence `
+  --destination "output/client-releases/android-$releaseSequence"
+```
+
+上传完整暂存目录。使用同一可信版本的服务器发布器，指定 `--android-only` 和 `scripts/android-update-public-key.json`。先执行 `--dry-run`，再正式发布。发布器通过 `.downloads-android-client-publisher/` 保存事务，恢复时使用 `--recover-only --android-only`。发布后验签 `android-current/stable.json` 和 `release-manifest.json`，核对 APK 的 HTTP 长度，并检查主页下载和 `.well-known/assetlinks.json` 中的证书。0.1.6 或更早版本用户需一次性卸载重装，卸载会清除应用本地数据。
 
 ## 服务器验证与发布
 

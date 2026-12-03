@@ -39,6 +39,8 @@ LEGACY_PATHS = PublicationPaths("release-manifest.json", "release-proof.json",
                                 {"windows": "windows/stable.json", "android": "android/stable.json"}, "catalog.json")
 WINDOWS_PATHS = PublicationPaths("windows-current/release-manifest.json", "windows-current/release-proof.json",
                                  {"windows": "windows-current/stable.json"}, "windows-current/catalog.json")
+ANDROID_PATHS = PublicationPaths("android-current/release-manifest.json", "android-current/release-proof.json",
+                                 {"android": "android-current/stable.json"}, "android-current/catalog.json")
 METADATA = LEGACY_PATHS.metadata
 
 
@@ -425,9 +427,14 @@ def copy_immutable(source, target, metadata):
             checked_path(temporary).unlink()
 
 
-def publish(source, downloads_root, key_path, openssl="openssl", dry_run=False, recover_only=False, windows_only=False):
-    paths = WINDOWS_PATHS if windows_only else LEGACY_PATHS
-    publisher_name = "windows-client-publisher" if windows_only else "client-publisher"
+def publish(source, downloads_root, key_path, openssl="openssl", dry_run=False, recover_only=False, windows_only=False,
+            android_only=False):
+    require(not (windows_only and android_only), "Choose exactly one platform to publish independently")
+    paths, publisher_name, recovery_flags = LEGACY_PATHS, "client-publisher", "--recover-only"
+    if windows_only:
+        paths, publisher_name, recovery_flags = WINDOWS_PATHS, "windows-client-publisher", "--recover-only --windows-only"
+    elif android_only:
+        paths, publisher_name, recovery_flags = ANDROID_PATHS, "android-client-publisher", "--recover-only --android-only"
     downloads = checked_path(downloads_root)
     clients = child(downloads, "clients")
     state = checked_path(downloads.parent / ("." + downloads.name + "-" + publisher_name))
@@ -446,7 +453,6 @@ def publish(source, downloads_root, key_path, openssl="openssl", dry_run=False, 
     verifier = Verifier(key_path, openssl)
     release = prepare(source, verifier, paths)
     if dry_run:
-        recovery_flags = "--recover-only --windows-only" if windows_only else "--recover-only"
         require(not child(state, "pending.json").exists(), f"Interrupted publication exists; run {recovery_flags} first")
         check_destination(clients, release, verifier, paths)
         return {"dryRun": True, "sequence": release["manifest"]["sequence"], "artifacts": len(release["artifacts"])}
@@ -482,13 +488,17 @@ def main():
     parser.add_argument("--openssl", default="openssl")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--recover-only", action="store_true")
-    parser.add_argument("--windows-only", action="store_true", help="publish or recover the Windows-current release")
+    current = parser.add_mutually_exclusive_group()
+    current.add_argument("--windows-only", action="store_true", help="publish or recover the Windows-current release")
+    current.add_argument("--android-only", action="store_true", help="publish or recover the Android-current release")
     args = parser.parse_args()
     key_name = "windows-update-public-key.json" if args.windows_only else "client-update-public-key.json"
+    if args.android_only:
+        key_name = "android-update-public-key.json"
     key_path = args.public_key if args.public_key is not None else Path(__file__).with_name(key_name)
     try:
         result = publish(args.prepared_clients, args.downloads_root, key_path, args.openssl, args.dry_run, args.recover_only,
-                         windows_only=args.windows_only)
+                         windows_only=args.windows_only, android_only=args.android_only)
     except (ReleaseError, OSError, subprocess.SubprocessError) as error:
         print("Client publication failed: " + str(error), file=sys.stderr)
         return 1

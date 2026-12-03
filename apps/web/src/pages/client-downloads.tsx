@@ -7,6 +7,7 @@ import { homeCopy } from './home-copy.js';
 type Platform = 'windows' | 'android';
 interface ClientRelease { available: true; version: string; url: string; bytes: number; sha256: string; }
 type Catalog = Record<Platform, ClientRelease | undefined>;
+type DownloadCatalog = Catalog & { androidReinstall: boolean };
 const mobileWidth = '(max-width: 767px)';
 
 function useAndroidFirst(): boolean {
@@ -61,7 +62,7 @@ async function loadClientCatalog(path: string, signal: AbortSignal): Promise<Cat
 export function ClientDownloads() {
   const { locale } = useI18n();
   const copy = homeCopy[locale];
-  const [catalog, setCatalog] = useState<Catalog>();
+  const [catalog, setCatalog] = useState<DownloadCatalog>();
   const [failed, setFailed] = useState(false);
   const [attempt, setAttempt] = useState(0);
   const androidFirst = useAndroidFirst();
@@ -70,13 +71,15 @@ export function ClientDownloads() {
     const controller = new AbortController();
     void Promise.allSettled([
       loadClientCatalog('/downloads/clients/catalog.json', controller.signal),
-      loadClientCatalog('/downloads/clients/windows-current/catalog.json', controller.signal)
-    ]).then(([legacy, current]) => {
+      loadClientCatalog('/downloads/clients/windows-current/catalog.json', controller.signal),
+      loadClientCatalog('/downloads/clients/android-current/catalog.json', controller.signal)
+    ]).then(([legacy, currentWindows, currentAndroid]) => {
       if (controller.signal.aborted) return;
-      if (legacy.status === 'rejected' && current.status === 'rejected') { setFailed(true); return; }
+      if (legacy.status === 'rejected' && currentWindows.status === 'rejected' && currentAndroid.status === 'rejected') { setFailed(true); return; }
       const legacyCatalog = legacy.status === 'fulfilled' ? legacy.value : undefined;
-      const windows = current.status === 'fulfilled' ? current.value.windows : undefined;
-      setCatalog({ android: legacyCatalog?.android, windows: windows ?? legacyCatalog?.windows });
+      const windows = currentWindows.status === 'fulfilled' ? currentWindows.value.windows : undefined;
+      const android = currentAndroid.status === 'fulfilled' ? currentAndroid.value.android : undefined;
+      setCatalog({ android: android ?? legacyCatalog?.android, windows: windows ?? legacyCatalog?.windows, androidReinstall: !!android });
     });
     return () => controller.abort();
   }, [attempt]);
@@ -91,6 +94,7 @@ export function ClientDownloads() {
         <div className="client-release-content">
           <h3 id={`client-${platform}-title`}>{copy[platform]}</h3>
           <p>{platform === 'windows' ? copy.windowsDetail : copy.androidDetail}</p>
+          {platform === 'android' && catalog?.androidReinstall && <p>{copy.androidReinstall}</p>}
           {release && <p className="client-release-meta">v{release.version} · {(release.bytes / 1024 / 1024).toFixed(1)} {copy.bytes}</p>}
         </div>
         {release ? <a className="client-download-action" href={release.url} download><Download size={16} aria-hidden="true" />{action}</a>

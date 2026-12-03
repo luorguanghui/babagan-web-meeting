@@ -45,25 +45,27 @@ namespace Babagan {
     }
   }
 
+  internal enum PersonalHostCheck { Accepted, Denied, Retry }
+
   internal static class PersonalDeviceVerification {
     internal static bool ValidTicket(string ticket) {
       return ticket != null && Regex.IsMatch(ticket, @"\A[A-Za-z0-9_-]{43}\z");
     }
 
-    internal static Task<bool> VerifyHost(string accountId, string deviceId, string sessionId, string ticket,
+    internal static Task<PersonalHostCheck> VerifyHost(string accountId, string deviceId, string sessionId, string ticket,
         CancellationToken cancellation, HttpMessageHandler transport = null) {
       return CheckHost(accountId, deviceId, sessionId, ticket, renewal: false, cancellation: cancellation, transport: transport);
     }
 
-    internal static Task<bool> RenewHost(string accountId, string deviceId, string sessionId, string ticket,
+    internal static Task<PersonalHostCheck> RenewHost(string accountId, string deviceId, string sessionId, string ticket,
         CancellationToken cancellation, HttpMessageHandler transport = null) {
       return CheckHost(accountId, deviceId, sessionId, ticket, renewal: true, cancellation: cancellation, transport: transport);
     }
 
-    static async Task<bool> CheckHost(string accountId, string deviceId, string sessionId, string ticket,
+    static async Task<PersonalHostCheck> CheckHost(string accountId, string deviceId, string sessionId, string ticket,
         bool renewal, CancellationToken cancellation, HttpMessageHandler transport) {
       if (!DisplayPicker.ValidId(accountId) || !DisplayPicker.ValidId(deviceId) || !DisplayPicker.ValidId(sessionId) || !ValidTicket(ticket))
-        return false;
+        return PersonalHostCheck.Denied;
       var endpoint = renewal ? "/api/v1/personal/renew-host" : "/api/v1/personal/verify-host";
       try {
         using (var client = new HttpClient(transport ?? new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false }) {
@@ -72,25 +74,30 @@ namespace Babagan {
         using (var request = new HttpRequestMessage(HttpMethod.Post, Package.Origin + endpoint)) {
           request.Headers.Add("Origin", Package.Origin);
           request.Content = new StringContent(Package.Json().Serialize(new { accountId, deviceId, sessionId, ticket }), Encoding.UTF8, "application/json");
-          using (var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellation).ConfigureAwait(false))
-            return !cancellation.IsCancellationRequested && response.StatusCode == HttpStatusCode.NoContent;
+          using (var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellation).ConfigureAwait(false)) {
+            if (cancellation.IsCancellationRequested) return PersonalHostCheck.Denied;
+            if (response.StatusCode == HttpStatusCode.NoContent) return PersonalHostCheck.Accepted;
+            int status = (int)response.StatusCode;
+            return status == 408 || status == 429 || status >= 500 ? PersonalHostCheck.Retry : PersonalHostCheck.Denied;
+          }
         }
-      } catch (HttpRequestException) { return false; }
-      catch (OperationCanceledException) { return false; }
+      } catch (HttpRequestException) { return cancellation.IsCancellationRequested ? PersonalHostCheck.Denied : PersonalHostCheck.Retry; }
+      catch (OperationCanceledException) { return cancellation.IsCancellationRequested ? PersonalHostCheck.Denied : PersonalHostCheck.Retry; }
     }
   }
 
   // The window owns the lease. Dispatch workers may read Active before submitting input.
   internal sealed class PersonalHostLease : IDisposable {
-    const long LifetimeMs = 7000, RenewalIntervalMs = 3000;
+    const long LifetimeMs = 7000, RenewalIntervalMs = 3000, RetryIntervalMs = 500;
     readonly Func<long> clock;
-    readonly Func<bool, string, CancellationToken, Task<bool>> verify;
+    readonly Func<bool, string, CancellationToken, Task<PersonalHostCheck>> verify;
     readonly CancellationTokenSource cancellation = new CancellationTokenSource();
     string ticket;
     long deadline;
+    long nextRenewal;
     bool checking;
 
-    internal PersonalHostLease(Func<long> clock, string ticket, Func<bool, string, CancellationToken, Task<bool>> verify) {
+    internal PersonalHostLease(Func<long> clock, string ticket, Func<bool, string, CancellationToken, Task<PersonalHostCheck>> verify) {
       this.clock = clock;
       this.ticket = ticket;
       this.verify = verify;
@@ -112,22 +119,30 @@ namespace Babagan {
         Dispose();
         return Task.FromResult(false);
       }
-      return !checking && now >= deadline - LifetimeMs + RenewalIntervalMs ? Check(true) : Task.FromResult(true);
+      return !checking && now >= nextRenewal ? Check(true) : Task.FromResult(true);
     }
 
     async Task<bool> Check(bool renew) {
       checking = true;
       var started = clock();
-      var accepted = false;
+      var keepLease = false;
       try {
-        if (!await verify(renew, ticket, cancellation.Token) || ticket == null
-            || clock() >= started + LifetimeMs || renew && !Active) return false;
+        var result = await verify(renew, ticket, cancellation.Token);
+        var now = clock();
+        if (ticket == null || now >= started + LifetimeMs || renew && !Active) return false;
+        if (renew && result == PersonalHostCheck.Retry) {
+          nextRenewal = now + RetryIntervalMs;
+          keepLease = true;
+          return true;
+        }
+        if (result != PersonalHostCheck.Accepted) return false;
         // Time spent in transit cannot extend the time authorized by a server check.
         Interlocked.Exchange(ref deadline, started + LifetimeMs);
-        accepted = true;
+        nextRenewal = started + RenewalIntervalMs;
+        keepLease = true;
         return true;
       } finally {
-        if (!accepted) Dispose();
+        if (!keepLease) Dispose();
         checking = false;
         if (ticket == null) cancellation.Dispose();
       }

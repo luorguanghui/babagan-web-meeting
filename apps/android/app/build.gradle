@@ -1,5 +1,8 @@
 plugins { id 'com.android.application' }
 
+def updatePublicKey = file('../../../scripts/android-update-public-key.json')
+if (!updatePublicKey.isFile()) throw new GradleException('Missing pinned Android update key')
+
 android {
     namespace 'cloud.babagan.meeting'
     compileSdk 36
@@ -7,8 +10,8 @@ android {
         applicationId 'cloud.babagan.meeting'
         minSdk 26
         targetSdk 36
-        versionCode 7
-        versionName '0.1.6'
+        versionCode 8
+        versionName '0.1.7'
         testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
     }
     buildFeatures { buildConfig true }
@@ -18,9 +21,8 @@ android {
     sourceSets { main.assets.srcDir(layout.buildDirectory.dir('generated/update-assets')) }
 }
 
-tasks.register('prepareUpdatePublicKey', Copy) {
-    doFirst { if (!file('../../../scripts/client-update-public-key.json').isFile()) throw new GradleException('Missing pinned public update key') }
-    from('../../../scripts/client-update-public-key.json')
+tasks.register('prepareUpdatePublicKey', Sync) {
+    from(updatePublicKey)
     into(layout.buildDirectory.dir('generated/update-assets'))
 }
 tasks.named('preBuild').configure { dependsOn 'prepareUpdatePublicKey' }

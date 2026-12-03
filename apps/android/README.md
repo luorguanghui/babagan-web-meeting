@@ -1,6 +1,6 @@
 # Babagan Android client
 
-Android 8.0+ (API 26), targeting API 36. Version 0.1.4 opens `https://meet.babagan.cloud/client?clientVersion=0.1.4` by default; trusted meeting deep links keep their original URL. The app opens only the trusted meeting origin in its embedded WebView. AndroidX WebKit exposes the `BabaganAndroid` bridge only to that exact origin; native handlers additionally require the main frame. Meeting UI, cookies, microphone, viewing and existing network transports remain in the web application.
+Android 8.0+ (API 26), targeting API 36. Version 0.1.7 opens `https://meet.babagan.cloud/client?clientVersion=0.1.7` by default. Trusted meeting deep links keep their original URL. The app opens only the trusted meeting origin in its embedded WebView. AndroidX WebKit exposes the `BabaganAndroid` bridge only to that exact origin. Native handlers also require the main frame. Meeting UI, cookies, microphone, viewing and existing network transports remain in the web application.
 
 Babagan binds its Android app process to a validated physical network that Android permits. It prefers the system's physical default and can switch to another available Ethernet, Wi-Fi, or cellular network. The embedded WebView uses that binding for new connections, and signed update requests use the selected `Network` directly. If direct access is unavailable, the startup page waits and the updater reports the connection error. An active meeting keeps its current page and can reconnect as a permitted network becomes available. Android enforces its VPN and lockdown policy on the binding. [Android network binding](https://developer.android.com/reference/android/net/ConnectivityManager#bindProcessToNetwork(android.net.Network)) · [Android VPN policy](https://developer.android.com/develop/connectivity/vpn#bypass_vpn) · [Chromium WebView architecture](https://chromium.googlesource.com/chromium/src/+/show/main/android_webview/docs/architecture.md)
 
@@ -23,7 +23,7 @@ Debug builds include unit tests and Android lint by default. Release build:
 ./scripts/build-android-client.ps1 -Configuration Release -SigningStore 'C:/private/Babagan.p12' -SigningAlias babagan -SigningPasswordFile 'C:/private/password.txt'
 ```
 
-The signing password is passed to Android `apksigner` through its file option, never included in command arguments or source control. Release builds require the pinned public update key at `scripts/client-update-public-key.json`; a copy is bundled as an APK asset. Preserve the same Android signing key across updates, and increment both `versionCode` and `versionName` in `app/build.gradle`.
+Android `apksigner` reads the signing password from the specified file. The build bundles `scripts/android-update-public-key.json` as an APK asset and records its key ID alongside the Android signing certificate fingerprint in `release.json`. Keep the current APK signing key for subsequent upgrades and increment both `versionCode` and `versionName` in `app/build.gradle`.
 
 ## Capture and privacy
 
@@ -71,7 +71,9 @@ Primary reference: [AudioManager communication-device API](https://developer.and
 
 ## Updates
 
-The client automatically checks `/downloads/clients/android/stable.json` on launch. It verifies the RSA/SHA-256 envelope with its bundled public key before trusting any fields. Product, platform, channel, protocol, sequence, exact server artifact path, size and SHA-256 are checked. Download redirects are refused. Android APK package name, version and signing certificate must also match the current installation; the version code must increase.
+Version 0.1.7 and later check `/downloads/clients/android-current/stable.json` on launch. The client verifies the RSA/SHA-256 envelope with its bundled public key before trusting any fields. It checks product, platform, channel, protocol, sequence, exact server artifact path, size and SHA-256. It refuses download redirects. Android APK package name, version and signing certificate must match the update and current installation, and the version code must increase.
+
+Version 0.1.7 starts a new APK signing identity. Users running 0.1.6 or earlier must uninstall the older app once and install the current APK from the homepage. Uninstalling clears local app data. The old builds still check `/downloads/clients/android/stable.json`. The site's Digital Asset Links list both APK certificates so meeting links can open either installation. [Homepage downloads](https://meet.babagan.cloud/#downloads) · [Release workflow](../../docs/runbooks/client-releases.md)
 
 The small signed-feed check may run during a meeting. APK downloads use a cancellable generation: no APK request starts while busy, entering a meeting or capture closes the transfer and invalidates it, and a fresh attempt resumes when idle. Updates download to app-private storage. PackageInstaller work and its confirmation UI are likewise deferred while a meeting or screen share is active or the Activity is backgrounded. The bridge emits `update.state` events for checking, deferred, downloading, downloaded, installing and errors. Android's install permission/confirmation remains visible when required. The first release checks as current, so validating an actual update requires a separately signed higher-version APK and feed.
 

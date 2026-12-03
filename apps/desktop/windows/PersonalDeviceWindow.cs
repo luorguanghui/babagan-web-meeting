@@ -228,9 +228,24 @@ namespace Babagan {
       active.Authorization.Dispose();
       remoteControl.Stop();
       if (active.Notice != null) active.Notice.Dispose();
-      if (active.GrantRequested) helper.RevokeCapture(active.SessionId);
+      if (active.GrantRequested) {
+        helper.RevokeCapture(active.SessionId);
+        if (helper.CaptureActiveFor(active.SessionId)) RecoverRevokedCapture(active.SessionId);
+      }
       updater.ActivityChanged();
       Reply(new { v = 1, @event = "capture.ended", sessionId = active.SessionId });
+    }
+
+    async void RecoverRevokedCapture(string sessionId) {
+      try { await Task.Delay(5000, cancel.Token); }
+      catch (OperationCanceledException) { return; }
+      if (closing || recoveringHelper || !helper.CaptureActiveFor(sessionId)) return;
+      recoveringHelper = true;
+      try {
+        await Task.Run(() => helper.Stop(eofOnly: true, expectedCapture: sessionId));
+      } catch (System.ComponentModel.Win32Exception) {
+        if (!closing) status.Text = "正在恢复本机采集组件…";
+      } finally { recoveringHelper = false; }
     }
 
     void InvalidatePersonalDocument() {

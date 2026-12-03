@@ -7,7 +7,8 @@
       "namespace": "android_app",
       "package_name": "cloud.babagan.meeting",
       "sha256_cert_fingerprints": [
-        "A1:59:9A:0E:3F:0B:CC:DB:FC:F2:03:73:8E:23:64:8B:3E:44:3B:DA:B0:C0:9B:22:3A:EE:12:E2:92:19:1F:8B"
+        "A1:59:9A:0E:3F:0B:CC:DB:FC:F2:03:73:8E:23:64:8B:3E:44:3B:DA:B0:C0:9B:22:3A:EE:12:E2:92:19:1F:8B",
+        "7B:84:35:1E:B4:DF:21:9A:36:30:D8:9C:59:47:87:86:2D:CF:96:83:CC:44:64:6B:F6:F9:86:4C:EC:D8:29:EF"
       ]
     }
   }

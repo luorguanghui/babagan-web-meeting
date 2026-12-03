@@ -6,12 +6,20 @@ import { fileURLToPath } from 'node:url';
 const root = fileURLToPath(new URL('../', import.meta.url));
 export const publicKeyPath = join(root, 'scripts/client-update-public-key.json');
 export const windowsPublicKeyPath = join(root, 'scripts/windows-update-public-key.json');
-export const privateKeyPath = () => process.env.BABAGAN_CLIENT_UPDATE_KEY ?? join(process.env.LOCALAPPDATA ?? '', 'Babagan', 'signing', 'client-updates-private.pem');
-export const windowsPrivateKeyPath = () => process.env.BABAGAN_WINDOWS_UPDATE_KEY ?? join(process.env.LOCALAPPDATA ?? '', 'Babagan', 'signing', 'windows-update-private.pem');
-export async function initializeUpdateKey(windowsOnly = false) {
-  const keyPath = windowsOnly ? windowsPrivateKeyPath() : privateKeyPath();
-  const publicPath = windowsOnly ? windowsPublicKeyPath : publicKeyPath;
-  if (!process.env.LOCALAPPDATA && !(windowsOnly ? process.env.BABAGAN_WINDOWS_UPDATE_KEY : process.env.BABAGAN_CLIENT_UPDATE_KEY)) {
+export const androidPublicKeyPath = join(root, 'scripts/android-update-public-key.json');
+const identities = {
+  legacy: { publicPath: publicKeyPath, variable: 'BABAGAN_CLIENT_UPDATE_KEY', filename: 'client-updates-private.pem' },
+  windows: { publicPath: windowsPublicKeyPath, variable: 'BABAGAN_WINDOWS_UPDATE_KEY', filename: 'windows-update-private.pem' },
+  android: { publicPath: androidPublicKeyPath, variable: 'BABAGAN_ANDROID_UPDATE_KEY', filename: 'android-update-private.pem' }
+};
+function privateKeyPath({ variable, filename }) {
+  return process.env[variable] ?? join(process.env.LOCALAPPDATA ?? '', 'Babagan', 'signing', filename);
+}
+export async function initializeUpdateKey(channel = 'legacy') {
+  const identity = identities[channel];
+  const { publicPath, variable } = identity;
+  const keyPath = privateKeyPath(identity);
+  if (!process.env.LOCALAPPDATA && !process.env[variable]) {
     throw new Error('Choose a private key path outside the repository.');
   }
   if (resolve(keyPath).startsWith(resolve(root))) throw new Error('The private update key must stay outside the repository.');
@@ -44,17 +52,18 @@ export function validateRelease(payload) {
     || artifact.bytes < 1 || artifact.bytes > 400_000_000) throw new Error('Invalid client update artifact');
   return payload;
 }
-export async function signRelease(payload, windowsOnly = false) {
+export async function signRelease(payload, channel = 'legacy') {
   validateRelease(payload);
-  if (windowsOnly && payload.platform !== 'windows') throw new Error('Windows signing identity requires a Windows update');
-  const envelope = await signObject(payload, windowsOnly);
-  const key = JSON.parse(await readFile(windowsOnly ? windowsPublicKeyPath : publicKeyPath, 'utf8'));
+  if (channel !== 'legacy' && channel !== payload.platform) throw new Error('Signing identity must match the update platform');
+  const envelope = await signObject(payload, channel);
+  const key = JSON.parse(await readFile(identities[channel].publicPath, 'utf8'));
   verifyRelease(envelope, key); return envelope;
 }
-export async function signObject(payload, windowsOnly = false) {
-  const key = JSON.parse(await readFile(windowsOnly ? windowsPublicKeyPath : publicKeyPath, 'utf8'));
+export async function signObject(payload, channel = 'legacy') {
+  const identity = identities[channel];
+  const key = JSON.parse(await readFile(identity.publicPath, 'utf8'));
   const bytes = Buffer.from(JSON.stringify(payload));
-  const privateKey = createPrivateKey(await readFile(windowsOnly ? windowsPrivateKeyPath() : privateKeyPath()));
+  const privateKey = createPrivateKey(await readFile(privateKeyPath(identity)));
   const actualPublicKey = createPublicKey(privateKey).export({ type: 'spki', format: 'der' }).toString('base64');
   if (actualPublicKey !== key.spkiBase64) throw new Error('Private key does not match the configured update identity');
   const signature = sign('RSA-SHA256', bytes, privateKey);
@@ -70,7 +79,7 @@ export function verifyRelease(envelope, key) {
 }
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const [, , init, mode, ...extra] = process.argv;
-  if (init !== '--init-key' || (mode !== undefined && mode !== '--windows-only') || extra.length) throw new Error('Use --init-key [--windows-only]');
-  const key = await initializeUpdateKey(mode === '--windows-only');
+  if (init !== '--init-key' || (mode !== undefined && !['--windows-only', '--android-only'].includes(mode)) || extra.length) throw new Error('Use --init-key [--windows-only | --android-only]');
+  const key = await initializeUpdateKey(mode?.slice(2, -5));
   console.log(`Client update public identity prepared: ${key.keyId}. Private key kept outside the repository.`);
 }

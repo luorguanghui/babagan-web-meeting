@@ -15,7 +15,10 @@ namespace Babagan {
     static int assertions;
 
     static void Check(bool condition, string message) {
-      if (!condition) throw new Exception(message);
+      if (!condition) {
+        Console.Error.WriteLine(message);
+        throw new Exception(message);
+      }
       assertions++;
     }
 
@@ -51,7 +54,8 @@ namespace Babagan {
 
     static bool Verify(VerifyHostHandler handler, CancellationToken cancellation = default(CancellationToken),
         string ticket = null, string deviceId = Device) {
-      return PersonalDeviceVerification.VerifyHost(Account, deviceId, Session, ticket ?? Ticket, cancellation, handler).GetAwaiter().GetResult();
+      return PersonalDeviceVerification.VerifyHost(Account, deviceId, Session, ticket ?? Ticket, cancellation, handler)
+        .GetAwaiter().GetResult() == PersonalHostCheck.Accepted;
     }
 
     static void CheckRenewals() {
@@ -81,11 +85,11 @@ namespace Babagan {
 
       now = 0;
       requests = 0;
-      var delayed = new TaskCompletionSource<bool>();
+      var delayed = new TaskCompletionSource<PersonalHostCheck>();
       CancellationToken holding = CancellationToken.None;
       using (var lease = new PersonalHostLease(() => now, Ticket, (renewal, _, cancellation) => {
         requests++;
-        if (!renewal) return Task.FromResult(true);
+        if (!renewal) return Task.FromResult(PersonalHostCheck.Accepted);
         holding = cancellation;
         return delayed.Task;
       })) {
@@ -99,19 +103,19 @@ namespace Babagan {
         now = 7000;
         Check(!lease.Active && !lease.RenewIfDue().GetAwaiter().GetResult() && holding.IsCancellationRequested,
           "The monotonic deadline fences off a half-open connection and cancels renewal.");
-        delayed.SetResult(true);
+        delayed.SetResult(PersonalHostCheck.Accepted);
         Check(!pending.GetAwaiter().GetResult() && !lease.Active, "A late reply cannot resurrect a stopped session.");
       }
 
       now = 0;
-      delayed = new TaskCompletionSource<bool>();
+      delayed = new TaskCompletionSource<PersonalHostCheck>();
       using (var lease = new PersonalHostLease(() => now, Ticket,
-          (renewal, _, __) => renewal ? delayed.Task : Task.FromResult(true))) {
+          (renewal, _, __) => renewal ? delayed.Task : Task.FromResult(PersonalHostCheck.Accepted))) {
         Check(lease.Verify().GetAwaiter().GetResult(), "Initial verifier response succeeds.");
         now = 3000;
         var pending = lease.RenewIfDue();
         now = 5900;
-        delayed.SetResult(true);
+        delayed.SetResult(PersonalHostCheck.Accepted);
         Check(pending.GetAwaiter().GetResult(), "A successful renewal arriving before expiration is accepted.");
         now = 9999;
         Check(lease.Active, "Renewal advances the expiry.");
@@ -120,12 +124,33 @@ namespace Babagan {
       }
 
       now = 0;
+      var transportFailure = true;
       using (var lease = new PersonalHostLease(() => now, Ticket, (renewal, proof, cancellation) => renewal
-          ? PersonalDeviceVerification.RenewHost(Account, Device, Session, proof, cancellation, new UnreachableHostHandler())
-          : Task.FromResult(true))) {
+          ? PersonalDeviceVerification.RenewHost(Account, Device, Session, proof, cancellation,
+            transportFailure ? (HttpMessageHandler)new UnreachableHostHandler() : new VerifyHostHandler(HttpStatusCode.NoContent, renewal: true))
+          : Task.FromResult(PersonalHostCheck.Accepted))) {
         Check(lease.Verify().GetAwaiter().GetResult(), "A network-loss test starts with a valid lease.");
         now = 3000;
-        Check(!lease.RenewIfDue().GetAwaiter().GetResult() && !lease.Active, "A failed HTTPS check revokes the session.");
+        Check(lease.RenewIfDue().GetAwaiter().GetResult() && lease.Active,
+          "A transient HTTPS failure leaves the existing lease valid.");
+        transportFailure = false;
+        now = 3500;
+        Check(lease.RenewIfDue().GetAwaiter().GetResult() && lease.Active,
+          "A retry before expiry renews the existing session.");
+        now = 7000;
+        Check(lease.Active, "Successful recovery advances the original deadline.");
+      }
+
+      now = 0;
+      using (var lease = new PersonalHostLease(() => now, Ticket, (renewal, proof, cancellation) => renewal
+          ? PersonalDeviceVerification.RenewHost(Account, Device, Session, proof, cancellation, new UnreachableHostHandler())
+          : Task.FromResult(PersonalHostCheck.Accepted))) {
+        Check(lease.Verify().GetAwaiter().GetResult(), "Persistent network-loss test starts with a valid lease.");
+        now = 3000;
+        Check(lease.RenewIfDue().GetAwaiter().GetResult(), "A failed retry cannot advance the existing lease.");
+        now = 7000;
+        Check(!lease.RenewIfDue().GetAwaiter().GetResult() && !lease.Active,
+          "The same hard deadline still revokes access after persistent network failure.");
       }
     }
 
