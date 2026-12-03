@@ -28,15 +28,28 @@ namespace Babagan {
         } catch (Exception error) { try { File.WriteAllText(args[1], Package.Json().Serialize(new { ready = false, error = error.GetType().Name, message = error.Message })); } catch {} return 1; }
       }
       string health = args.Length == 2 && args[0] == "--health-file" ? args[1] : null;
+      bool startInTray = Environment.GetEnvironmentVariable(Package.StartInTrayVariable) == "1";
       try {
         bool first;
         using (var mutex = new Mutex(true, Package.MutexName, out first)) {
-          if (!first) { using (var signal = EventWaitHandle.OpenExisting(Package.MutexName + ".open")) signal.Set(); if (health != null) File.WriteAllText(health, "ready"); return 0; }
+          if (!first) {
+            if (!startInTray) using (var signal = EventWaitHandle.OpenExisting(Package.MutexName + ".open")) signal.Set();
+            if (health != null) File.WriteAllText(health, "ready");
+            return 0;
+          }
           ShellIdentity.StampInstalledShortcuts();
-          using (var form = new MeetingWindow(health)) Application.Run(form);
+          using (var form = new MeetingWindow(health))
+          using (var context = new ApplicationContext()) {
+            form.FormClosed += (_, e) => context.ExitThread();
+            form.Start(startInTray);
+            Application.Run(context);
+          }
           mutex.ReleaseMutex(); return 0;
         }
-      } catch { MessageBox.Show("无法启动 Babagan 客户端。请重新运行安装器修复，或使用普通网页。", "Babagan", MessageBoxButtons.OK, MessageBoxIcon.Error); return 1; }
+      } catch {
+        if (!startInTray) MessageBox.Show("无法启动 Babagan 客户端。请重新运行安装器修复，或使用普通网页。", "Babagan", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        return 1;
+      }
     }
   }
   internal sealed partial class MeetingWindow : Form {
@@ -46,6 +59,7 @@ namespace Babagan {
     readonly Panel footer = new Panel { Dock = DockStyle.Bottom, Height = 28 };
     readonly Label status = new Label();
     readonly LinkLabel serviceAction = new LinkLabel();
+    readonly DesktopTray tray;
     readonly EventWaitHandle open; readonly System.Windows.Forms.Timer poll;
     readonly DisplayPicker displayPicker;
     readonly System.Windows.Forms.Timer captureStartup = new System.Windows.Forms.Timer { Interval = 18000 };
@@ -68,6 +82,7 @@ namespace Babagan {
       serviceAction.LinkClicked += async (_, e) => await EnablePrivilegedServiceAsync();
       footer.BackColor = BackColor; footer.Controls.Add(status); footer.Controls.Add(serviceAction);
       Controls.Add(web); Controls.Add(footer);
+      tray = new DesktopTray(this);
       open = new EventWaitHandle(false, EventResetMode.AutoReset, Package.MutexName + ".open");
       updater = new ClientUpdater(Package.Root, AppDomain.CurrentDomain.BaseDirectory,
         () => joined || helper.CaptureActive || personalCapture != null || personalEnrollment != null || enablingService, UpdateChanged);
@@ -107,19 +122,21 @@ namespace Babagan {
         displayPicker.Check();
         CheckPersonalCapture();
         if (initialized && !helper.Available) RecoverCaptureHelper();
-        if (open.WaitOne(0)) { if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal; Show(); Activate(); }
+        if (open.WaitOne(0)) tray.ShowWindow();
         if (initialized && DateTime.UtcNow >= nextCheck) { nextCheck = DateTime.UtcNow.AddMinutes(30); await updater.Check(cancel.Token); }
       };
-      poll.Start(); Shown += async (_, e) => await Initialize();
       FormClosing += async (_, e) => {
         if (closeReady) return;
-        if (closing) { e.Cancel = true; return; }
+        bool shuttingDown = e.CloseReason == CloseReason.WindowsShutDown;
+        if (closing) { e.Cancel = !shuttingDown; return; }
+        if (tray.HideOnUserClosing(e)) return;
         var closeMessage = personalCapture != null ? "关闭客户端会停止个人设备连接。是否继续？" : "关闭客户端会离开会议并停止本机共享。是否继续？";
-        if ((joined || helper.CaptureActive || personalCapture != null) && MessageBox.Show(closeMessage, "Babagan", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) { e.Cancel = true; return; }
+        if (e.CloseReason == CloseReason.UserClosing && (joined || helper.CaptureActive || personalCapture != null)
+            && MessageBox.Show(closeMessage, "Babagan", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) { e.Cancel = true; return; }
         InvalidatePersonalDocument();
         displayPicker.RotateEpoch(false); remoteControl.Stop(); closing = true; cancel.Cancel(); poll.Stop();
         var release = remoteControl.PendingLocalRelease();
-        if (!release.IsCompleted) {
+        if (!shuttingDown && !release.IsCompleted) {
           e.Cancel = true;
           // Keep pumping messages until buttons and keys from the local backend are released.
           await release;
@@ -130,6 +147,13 @@ namespace Babagan {
         closeReady = true;
         if (e.Cancel) Close();
       };
+    }
+
+    internal void Start(bool startInTray) {
+      if (!IsHandleCreated) CreateHandle();
+      if (!startInTray) tray.ShowWindow();
+      poll.Start();
+      BeginInvoke(new Action(async () => await Initialize()));
     }
 
     protected override void WndProc(ref Message message) {
@@ -203,13 +227,17 @@ namespace Babagan {
     }
 
     async Task Initialize() {
+      if (closing) return;
       try {
         if (!Package.SupportedWebView(CoreWebView2Environment.GetAvailableBrowserVersionString())) throw new IOException("WebView2 运行时过旧。");
         var launch = await helper.Start(AppDomain.CurrentDomain.BaseDirectory);
+        if (closing) return;
         var options = new CoreWebView2EnvironmentOptions("--disable-features=MediaFoundationUseSWBRCForH264Camera,MediaFoundationUseSWBRCForH264Desktop --enable-features=WebRtcAV1HWEncode --disable-background-timer-throttling --disable-renderer-backgrounding");
         var environment = await CoreWebView2Environment.CreateAsync(null, Package.Child(Package.Root, "webview-profile"), options);
-        environment.NewBrowserVersionAvailable += (_, e) => Ui(() => status.Text = "浏览器组件已更新，下次打开客户端生效。");
+        if (closing) return;
+        environment.NewBrowserVersionAvailable += (_, e) => Ui(() => status.Text = "浏览器组件已更新，退出并重新启动客户端后生效。");
         await web.EnsureCoreWebView2Async(environment);
+        if (closing) return;
         web.CoreWebView2.Settings.AreHostObjectsAllowed = false;
         web.CoreWebView2.Settings.AreDevToolsEnabled = false;
         web.CoreWebView2.Settings.IsStatusBarEnabled = false;
@@ -258,11 +286,12 @@ namespace Babagan {
           if (!closing) status.Text = e.IsSuccess ? DefaultStatusText() : "网页连接失败，请检查网络后重新打开客户端。";
         };
         await displayPicker.Register(web.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync);
+        if (closing) return;
         if (health != null) File.WriteAllText(health, "ready");
         initialized = true; web.CoreWebView2.Navigate(Package.ClientStartUrl(launch));
         StartPrivilegedConnect();
         updater.TryActivate(); await updater.Check(cancel.Token);
-      } catch { status.Text = "客户端启动失败。请检查网络，或重新运行安装器修复。"; }
+      } catch { if (!closing) status.Text = "客户端启动失败。请检查网络，或重新运行安装器修复。"; }
     }
     string DefaultStatusText() {
       return "Babagan · Windows 客户端 " + Package.Version + (privilegedHost.Connected ? " · 高权限远控已就绪" : "");
@@ -467,7 +496,7 @@ namespace Babagan {
         closing = true;
         SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged; SystemEvents.SessionSwitch -= OnSessionSwitch;
         displayPicker.Stop(null, false); captureStartup.Dispose(); remoteControl.Dispose(); cancel.Cancel();
-        helper.Dispose(); privilegedHost.Dispose(); poll.Dispose(); open.Dispose(); web.Dispose(); cancel.Dispose();
+        helper.Dispose(); privilegedHost.Dispose(); poll.Dispose(); open.Dispose(); tray.Dispose(); web.Dispose(); cancel.Dispose();
       }
       base.Dispose(disposing);
     }

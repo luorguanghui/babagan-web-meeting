@@ -8,7 +8,9 @@ using System.Web.Script.Serialization;
 
 namespace Babagan {
   internal static class Package {
-    internal const string Version = "0.1.48";
+    internal const string Version = "0.1.49";
+    internal const string StartInTrayArgument = "--startup";
+    internal const string StartInTrayVariable = "BABAGAN_DESKTOP_START_IN_TRAY";
     internal const int MinimumWebViewMajor = 156;
     internal static bool SupportedWebView(string value) {
       System.Version version;

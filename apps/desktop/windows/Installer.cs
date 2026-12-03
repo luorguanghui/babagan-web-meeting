@@ -9,6 +9,7 @@ using System.Windows.Forms;
 
 namespace Babagan {
   internal static class DesktopInstaller {
+    const string ExitBeforeInstall = "请先退出 Babagan 客户端。托盘中的客户端可以通过右键菜单退出。";
     [STAThread] static int Main(string[] args) {
       if (args.Length == 3 && args[0] == "--verify-package") {
         try { Task.Run(() => Install(Path.GetFullPath(args[1]), Path.GetFullPath(args[2]), new Progress<string>(), CancellationToken.None)).GetAwaiter().GetResult(); return 0; }
@@ -19,7 +20,7 @@ namespace Babagan {
     internal static bool Running() { try { using (var running = Mutex.OpenExisting(Package.MutexName)) return true; } catch (WaitHandleCannotBeOpenedException) { return false; } }
     internal static async Task<string> Install(string root, string cache, IProgress<string> progress, CancellationToken token) {
       if (!Environment.Is64BitOperatingSystem) throw new IOException("需要64位 Windows 10 或更新系统。");
-      if (Running()) throw new IOException("请先关闭 Babagan 客户端，再运行安装器。当前会议不会被关闭。");
+      if (Running()) throw new IOException(ExitBeforeInstall);
       Directory.CreateDirectory(root); Directory.CreateDirectory(cache);
       var stage = Package.Child(root, "stage-" + Guid.NewGuid().ToString("N")); Directory.CreateDirectory(stage);
       try {
@@ -32,7 +33,7 @@ namespace Babagan {
         if (old != null && System.Version.Parse(old.version) > System.Version.Parse(Package.Version)) throw new InvalidOperationException("已安装更新版本；请使用新版安装器。");
         await InstallRuntime.Ensure(stage, root, cache, progress, token);
         progress.Report("正在检查客户端与原生共享组件…"); await ClientUpdater.Smoke(stage, Package.Version, token);
-        token.ThrowIfCancellationRequested(); if (Running()) throw new IOException("客户端正在运行，更新将在关闭后继续。");
+        token.ThrowIfCancellationRequested(); if (Running()) throw new IOException(ExitBeforeInstall);
         var relative = "versions/" + Package.Version + "-" + Guid.NewGuid().ToString("N").Substring(0, 8);
         Directory.CreateDirectory(Package.Child(root, "versions")); Directory.Move(stage, Package.Child(root, relative));
         var launcher = Package.Child(root, "Babagan.exe");
@@ -77,7 +78,7 @@ namespace Babagan {
               ? "安装完成，高权限远控服务（UAC/管理员窗口穿透）已就绪。"
               : (installService.Checked
                 ? "客户端安装完成（未启用高权限远控服务，可随时在客户端底部状态栏启用）。"
-                : "安装完成。更新会在会议结束后准备，下次打开客户端生效。");
+                : "安装完成。更新会在会议结束后准备，退出并重新启动客户端后生效。");
             install.Text = "打开 Babagan";
           } catch (OperationCanceledException) { status.Text = "安装已取消。"; }
           catch (Exception error) { status.Text = "安装未完成，可以重试。"; MessageBox.Show(error.Message, "Babagan", MessageBoxButtons.OK, MessageBoxIcon.Error); }

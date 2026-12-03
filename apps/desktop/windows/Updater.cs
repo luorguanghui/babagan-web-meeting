@@ -80,7 +80,7 @@ namespace Babagan {
         var current = VersionStore.Read(root);
         Change("installing", "正在安装更新…");
         if (current == null || pending.sequence > current.sequence) VersionStore.Activate(root, pending.relative, pending.version, pending.sequence, false, false);
-        File.Delete(path); Change("ready", "更新已安装，下次打开客户端生效。");
+        File.Delete(path); Change("ready", "更新已安装，退出并重新启动客户端后生效。");
       } catch { Change("error", "更新准备失败，当前会议不受影响。"); }
     }
     internal static void ValidatePayload(string stage) {
