@@ -33,7 +33,7 @@ export interface NativeRtpStart {
   maxVideoHeight?: NativeCaptureVideoHeight;
 }
 export type NativeRtpCommand = NativeRtpStart | { type: 'answer'; sdp: string }
-  | { type: 'candidate'; candidate: NativeCandidate | null } | { type: 'control'; message: string }
+  | { type: 'candidate'; candidate: NativeCandidate | null; punchAdapter?: true } | { type: 'control'; message: string }
   | { type: 'bitrate'; maxBitrate: number }
   | { type: 'cursor-mode'; epoch: number; showCursor: boolean };
 type SidecarStart = Omit<NativeRtpStart, 'maxVideoHeight'> & { allowRelayControl?: true };
@@ -102,6 +102,9 @@ function command(value: unknown): NativeRtpCommand | undefined {
       if (fields === 2 && boundedText(value.sdp, maxControlBytes) && /^v=0\r?\n/.test(value.sdp)) return { type: 'answer', sdp: value.sdp };
       break;
     case 'candidate':
+      if (fields === 3 && value.punchAdapter === true && value.candidate !== null && candidate(value.candidate)) {
+        return { type: 'candidate', candidate: value.candidate, punchAdapter: true };
+      }
       if (fields === 2 && candidate(value.candidate)) return { type: 'candidate', candidate: value.candidate };
       break;
     case 'control':
@@ -388,6 +391,11 @@ function sidecarEvent(raw: Buffer): Json | undefined {
     case 'estimated-bitrate':
       if (typeof value.bitsPerSecond === 'number' && Number.isSafeInteger(value.bitsPerSecond)
         && value.bitsPerSecond > 0 && value.bitsPerSecond <= 1_000_000_000) return value;
+      break;
+    case 'video-progress':
+      if (typeof value.runningTimeUs === 'number' && Number.isSafeInteger(value.runningTimeUs) && value.runningTimeUs >= 0) {
+        return { type: 'video-progress', runningTimeUs: value.runningTimeUs };
+      }
       break;
     case 'gpu-stats':
       // The isolated, bundled sidecar is the producer. The stdout line and

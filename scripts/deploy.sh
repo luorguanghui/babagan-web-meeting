@@ -97,13 +97,19 @@ mem_kib="$(awk '/MemAvailable:/ {print $2}' /proc/meminfo)"; disk_kib="$(df -Pk 
 for host in meet.babagan.cloud rtc.babagan.cloud turn.babagan.cloud; do getent ahostsv4 "$host" | awk '{print $1}' | grep -Fxq "$target_ip" || fail "$host must resolve to target IP"; done
 # All three production names are DNS-only and connect directly to Caddy.
 need_file "$network_file"; need_file "$cloudflare_file"
-ssh_policy="$(resolve_firewall_attestation "$network_file")" || fail 'firewall attestation is incomplete or inconsistent'
+punch_url="$(sed -n 's/^P2P_PUNCH_WITNESS_URL=//p' "$env_file")"
+punch_port=''
+if [[ -n "$punch_url" ]]; then
+  [[ "$punch_url" =~ ^stun:(\[[a-fA-F0-9:.]+\]|[a-zA-Z0-9_.-]+)(:([0-9]{1,5}))?$ ]] || fail 'invalid P2P UDP witness URL'
+  punch_port=${BASH_REMATCH[3]:-3478}
+fi
+ssh_policy="$(resolve_firewall_attestation "$network_file" "$punch_port")" || fail 'firewall attestation is incomplete or inconsistent'
 verify_dns_attestation "$cloudflare_file" || fail 'missing DNS-only Cloudflare attestation'
 if [[ -n "$turn_external_ipv6" || -n "$turn_relay_ipv6" ]]; then
   need ip
   verify_turn_ipv6_network "$turn_external_ipv6" "$turn_relay_ipv6" ||
     fail 'IPv6 TURN requires a configured host relay address and a matching turn.babagan.cloud AAAA record'
-  verify_turn_ipv6_firewall_attestation "$network_file" || fail 'missing TURN IPv6 cloud or host firewall evidence'
+  verify_turn_ipv6_firewall_attestation "$network_file" "$punch_port" || fail 'missing TURN IPv6 cloud or host firewall evidence'
 fi
 need_file "$token_file"; [[ "$(stat -c '%a' "$token_file")" == 600 ]] || fail 'smoke token file must have mode 600'
 compose config -q || fail 'invalid Docker Compose configuration'

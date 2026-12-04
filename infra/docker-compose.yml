@@ -70,6 +70,8 @@ services:
       COOKIE_SECRET: ${COOKIE_SECRET:?COOKIE_SECRET is required}
       # A numeric UDP STUN entry also works when client DNS returns fake IPs.
       P2P_STUN_URLS: "stun:${TURN_EXTERNAL_IP:?TURN_EXTERNAL_IP is required}:3478,${P2P_STUN_URLS:?P2P_STUN_URLS is required}"
+      P2P_PUNCH_WITNESS_URL: ${P2P_PUNCH_WITNESS_URL:-}
+      P2P_PUNCH_STUN_URLS: ${P2P_PUNCH_STUN_URLS:-}
       P2P_TURN_URLS: ${P2P_TURN_URLS:?P2P_TURN_URLS is required}
       TURN_EXTERNAL_IPV6: ${TURN_EXTERNAL_IPV6:-}
       P2P_TURN_SECRET: ${P2P_TURN_SECRET:?P2P_TURN_SECRET is required}
@@ -86,6 +88,9 @@ services:
       - api-data:/data
     expose:
       - "3000"
+    ports:
+      # With the feature off, reserve only an ephemeral loopback port. The API opens UDP only when configured.
+      - "${P2P_PUNCH_WITNESS_PUBLISH:-127.0.0.1::3479}/udp"
     networks:
       - edge
       - backend
@@ -181,6 +186,7 @@ services:
 
 networks:
   edge:
+    enable_ipv6: ${P2P_PUNCH_IPV6:-false}
     ipam:
       config:
         - subnet: 172.30.0.0/16

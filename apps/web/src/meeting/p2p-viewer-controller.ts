@@ -11,6 +11,7 @@ import type { ProjectStats } from './software-media/encoder.js';
 
 import { inspectP2pMediaHealth, type P2pMediaHealth } from './p2p-media-health.js';
 import { hasActiveMedia, readRtpVideoEncoder, supportsNativeRtpRetry, withIndependentNativeScreenAudio } from './native-screen-sdp.js';
+import { browserPunchPath, type PunchHooks } from './p2p-punch.js';
 import {
   belongsToIceGather, deserializeIceCandidate, hasIceRestartSdp, iceRestartGeneration,
   allowsIpv4DirectTrickle, directIceServers, ipv4DirectSdp, isIpv4DirectCandidate, readRecoveryRoute,
@@ -46,7 +47,7 @@ const P2P_AUTO_RETRY_DELAYS_MS = [2_000, 30_000, 60_000] as const;
  * Minimal signaling surface the viewer controller needs. `P2pSignalingClient`
  * satisfies it structurally, so tests can inject a fake without a WebSocket.
  */
-export interface P2pViewerSignaling {
+export interface P2pViewerSignaling extends PunchHooks {
   sendAnswer(to: string, sdp: string, generation?: string): void;
   sendIce(to: string, candidate: string | null, generation?: string): void;
   sendMediaReady(to: string, generation?: string): void;
@@ -116,6 +117,7 @@ interface ViewerPcSession {
   queuedLocalCandidates?: Array<string | null>;
   pcClosed: boolean;
   detachRemoteControl?: () => void;
+  controlChannel?: RTCDataChannel;
   queuedCandidates: Array<RTCIceCandidateInit | undefined>;
   mediaTimer?: ReturnType<typeof setTimeout>;
   disconnectTimer?: ReturnType<typeof setTimeout>;
@@ -299,6 +301,7 @@ export class P2pViewerController {
         let channel: RTCDataChannel | undefined;
         try {
           channel = session.pc.createDataChannel(REMOTE_CONTROL_CHANNEL, REMOTE_CONTROL_CHANNEL_OPTIONS);
+          session.controlChannel = channel;
           motionChannel = hasRemoteMotion(sdp) ? createRemoteMotionChannel(session.pc) : undefined;
           session.detachRemoteControl = supportsLocalCursor || motionChannel
             ? this.attachRemoteControl(channel, session.pc, () => session.stream, {
@@ -354,6 +357,7 @@ export class P2pViewerController {
     if (!this.ownsSession(session) || session.iceRestartApplying) return;
     const { pc } = session;
     const previousGeneration = session.generation;
+    if (this.sharerIdentity && previousGeneration) this.signaling.releasePunch?.(this.sharerIdentity,previousGeneration);
     const previousLocalIceEnded = session.localIceEnded;
     session.generation = generation;
     session.localIceEnded = false;
@@ -453,6 +457,7 @@ export class P2pViewerController {
 
   /** Sets the policy used by the next peer connection. */
   setIceTransportPolicy(policy: RTCIceTransportPolicy): void {
+    if (policy === 'relay' && this.sharerIdentity && this.session?.generation) this.signaling.releasePunch?.(this.sharerIdentity,this.session.generation);
     this.cancelRouteRecovery();
     this.iceTransportPolicy = policy;
     this.lastIceRetry = { reason: 'settings', at: this.now() };
@@ -468,6 +473,7 @@ export class P2pViewerController {
   /** Requests an immediate handover to the LiveKit SFU path. */
   requestSfu(): void {
     if (this.closed) return;
+    if (this.sharerIdentity && this.session?.generation) this.signaling.releasePunch?.(this.sharerIdentity,this.session.generation);
     this.cancelRouteRecovery();
     this.explicitSfu = true;
     this.clearAutoRetry();
@@ -577,6 +583,7 @@ export class P2pViewerController {
         return;
       }
     }
+    if (reason === 'direct-probe' && session?.generation && this.signaling.isPunchActive?.(this.sharerIdentity,session.generation)) return;
     if (session?.supportsNativeRtpRetry && session.generation
       && this.signaling.sendIceRestart?.(this.sharerIdentity, session.generation)) return;
     if (reason === 'direct-probe' && this.state === 'turn' && session?.supportsIceRestart && session.generation) {
@@ -951,6 +958,11 @@ export class P2pViewerController {
   private publishAnswer(session: ViewerPcSession, sdp: string): void {
     if (this.sharerIdentity === undefined) return;
     const answer = session.route === 'ipv4-direct' ? ipv4DirectSdp(sdp) : sdp;
+    if (session.generation && session.iceTransportPolicy !== 'relay' && !session.nativeVideoRejected && !this.explicitSfu) {
+      this.signaling.registerPunch?.(this.sharerIdentity,session.generation,'viewer',answer,
+        browserPunchPath(session.pc,'viewer',() => !!session.detachRemoteControl && session.controlChannel?.readyState === 'open',
+          () => session.project?.getStats().decodedFrames),session.route === 'ipv4-direct',session.pc.remoteDescription?.sdp);
+    }
     if (session.generation === undefined) this.signaling.sendAnswer(this.sharerIdentity, answer);
     else this.signaling.sendAnswer(this.sharerIdentity, answer, session.generation);
     const queued = session.queuedLocalCandidates;
@@ -993,6 +1005,10 @@ export class P2pViewerController {
       session.mediaTimer = undefined;
       if (!this.ownsSession(session) || this.state !== 'negotiating') return;
       const iceState = session.pc.iceConnectionState;
+      if (this.sharerIdentity && session.generation && this.signaling.isPunchActive?.(this.sharerIdentity,session.generation)) {
+        this.armMediaTimer(session);
+        return;
+      }
       if (!session.mediaTimerExtended && iceState === 'checking') {
         // ICE is still making progress (fresh relay allocation, asymmetric
         // NAT re-check, or the sharer's automatic re-offer window): extend the
@@ -1027,6 +1043,8 @@ export class P2pViewerController {
         }, P2P_ICE_DISCONNECT_TIMEOUT_MS);
       }
     } else if (state === 'failed') {
+      if (this.state === 'negotiating' && this.sharerIdentity && session.generation
+        && this.signaling.isPunchActive?.(this.sharerIdentity, session.generation)) return;
       if (this.state === 'negotiating' || this.state === 'p2p' || this.state === 'turn') this.recoverPeer(session, 'ice-failed');
     } else if (state === 'closed') {
       this.clearDisconnectTimer(session);
@@ -1126,6 +1144,8 @@ export class P2pViewerController {
   private closePc(session: ViewerPcSession): void {
     void session.project?.close();
     if (session.pcClosed) return;
+    if (this.sharerIdentity && session.generation) this.signaling.releasePunch?.(this.sharerIdentity, session.generation,
+      session.recoveringPeer ? session.recoveryReason : undefined);
     session.pcClosed = true;
     clearTimeout(session.routeTimer);
     clearTimeout(session.probeDeadlineTimer);

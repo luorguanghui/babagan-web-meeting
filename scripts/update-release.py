@@ -5,6 +5,7 @@ from contextlib import ExitStack
 import datetime
 from contextlib import closing
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -19,6 +20,36 @@ import time
 from html.parser import HTMLParser
 
 SERVICES = ['api', 'web', 'caddy', 'livekit', 'coturn']
+WITNESS_URL = 'P2P_PUNCH_WITNESS_URL'
+WITNESS_PUBLISH = 'P2P_PUNCH_WITNESS_PUBLISH'
+PUNCH_STUN = 'P2P_PUNCH_STUN_URLS'
+WITNESS_PORT = {'host_ip': '0.0.0.0', 'target': 3479, 'published': '3479', 'protocol': 'udp'}
+WITNESS_ENDPOINT = re.compile(r'stun:(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?:3479')
+
+
+def punch_stun_urls(value):
+    if not value:
+        return ''
+    urls = [v.strip().lower() for v in value.split(',')]
+    error = 'P2P_PUNCH_STUN_URLS requires 1 to 8 distinct literal UDP stun:host:port URLs'
+    if len(urls) > 8 or len(urls) != len(set(urls)):
+        raise RuntimeError(error)
+    for url in urls:
+        endpoint = re.fullmatch(r'stun:(\[[a-f0-9:.]+\]|[a-z0-9.-]{1,253}):([0-9]{1,5})', url)
+        if not endpoint or not (1 <= int(endpoint[2]) <= 65535):
+            raise RuntimeError(error)
+        host = endpoint[1]
+        if host.startswith('[') or re.fullmatch(r'[0-9.]+', host):
+            try:
+                if host.startswith('['):
+                    ipaddress.IPv6Address(host[1:-1])
+                else:
+                    ipaddress.IPv4Address(host)
+            except ValueError:
+                raise RuntimeError(error) from None
+        elif not all(re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?', label) for label in host.split('.')):
+            raise RuntimeError(error)
+    return ','.join(urls)
 
 
 def command(args, output=None, env=None):
@@ -245,6 +276,63 @@ def docker_environment(entries):
     return values
 
 
+def configured_witness(env_file):
+    """Only this reviewed opt-in is imported from the protected dotenv (never evaluated)."""
+    values = {}
+    for line in env_file.read_text().splitlines():
+        key, sep, value = line.partition('=')
+        if not sep or key not in (WITNESS_URL, WITNESS_PUBLISH, PUNCH_STUN):
+            continue
+        if key in values:
+            raise RuntimeError('Duplicate UDP witness setting: ' + key)
+        values[key] = value.strip()
+    url, publish = values.get(WITNESS_URL, ''), values.get(WITNESS_PUBLISH, '')
+    stun = punch_stun_urls(values.get(PUNCH_STUN))
+    if not url and not publish and not stun:
+        return None
+    if (not WITNESS_ENDPOINT.fullmatch(url)
+            or len(url) > 263 or publish not in ('3479:3479', '0.0.0.0:3479:3479')):
+        raise RuntimeError('UDP witness requires a literal stun:hostname:3479 URL and a single IPv4 UDP 3479 publication')
+    return {'url': url, 'stunUrls': stun}
+
+
+def witness_state(containers):
+    api = next(c for c in containers if c['Name'] == '/babagan-meeting-api-1')
+    env = docker_environment(api['Config'].get('Env'))
+    bindings = api.get('HostConfig', {}).get('PortBindings') or {}
+    ports = bindings.get('3479/udp') or []
+    return {'url': env.get(WITNESS_URL), 'configured': WITNESS_URL in env,
+            'stunUrls': env.get(PUNCH_STUN), 'stunConfigured': PUNCH_STUN in env,
+            'bindings': sorted([p.get('HostIp', ''), p.get('HostPort', '')] for p in ports)}
+
+
+def require_witness_model(api, settings):
+    """Reject duplicate/unexpected witness mappings before the old container is stopped."""
+    mappings = [p for p in api.get('ports', []) if p.get('protocol', 'tcp') == 'udp' and
+                (p.get('target') == 3479 or str(p.get('published', '')) == '3479')]
+    environment = api.get('environment', {})
+    if (environment.get(WITNESS_URL) != settings['url'] or environment.get(PUNCH_STUN) != settings['stunUrls'] or len(mappings) != 1 or
+            any(mappings[0].get(k) != v for k, v in WITNESS_PORT.items())):
+        raise RuntimeError('Candidate Compose did not render the requested single IPv4 UDP witness endpoint')
+
+
+def verify_witness(containers, expected):
+    if witness_state(containers) != expected:
+        raise RuntimeError('Running API UDP witness environment or port binding did not match the release record')
+
+
+def witness_migration(api_model, before, settings):
+    old = witness_state(before)
+    if old['url'] and not WITNESS_ENDPOINT.fullmatch(old['url']):
+        raise RuntimeError('Existing API witness URL cannot be included in a protected release record')
+    punch_stun_urls(old['stunUrls'])
+    baseline = sorted([p.get('host_ip', ''), str(p.get('published', ''))] for p in api_model.get('ports', [])
+                      if p.get('target') == 3479 and p.get('protocol', 'tcp') == 'udp')
+    if baseline != old['bindings']:
+        raise RuntimeError('Existing API witness port bindings differ from the active Compose chain')
+    return {'previous': old, 'candidate': {**settings, 'configured': True, 'stunConfigured': True, 'bindings': [['0.0.0.0', '3479']]}}
+
+
 def require_api_environment(selected, compose, containers):
     if 'api' not in selected:
         return
@@ -274,6 +362,7 @@ def require_api_environment(selected, compose, containers):
     if changed:
         raise RuntimeError('API environment differs from the running container: ' + ', '.join(changed) +
                            '; reconcile the active Compose configuration before updating')
+    return {'ports': rendered['services']['api'].get('ports', [])}
 
 
 def require_unchanged(env_file, files, snapshot, before, inspect):
@@ -479,7 +568,9 @@ def _perform_update(options, app, env_file, state, progress):
     for filename in files:
         compose += ['-f', filename]
     command(compose + ['config', '-q'])
-    require_api_environment(selected, compose, before)
+    api_model = require_api_environment(selected, compose, before)
+    witness_settings = configured_witness(env_file) if 'api' in selected else None
+    witness = witness_migration(api_model, before, witness_settings) if witness_settings else None
     mount = Path(command(['docker', 'volume', 'inspect', '--format', '{{.Mountpoint}}', 'babagan-meeting_api-data']))
     database = mount / 'meetings.sqlite'
     require_unchanged(env_file, files, snapshot, before, inspect)
@@ -503,7 +594,7 @@ def _perform_update(options, app, env_file, state, progress):
         raise RuntimeError('Candidate source is dirty')
     progress['stage'] = 'version-check'
     require_forward_update(source, baseline_commits, sha, selected)
-    if all(baseline_commits[service] == sha for service in selected):
+    if all(baseline_commits[service] == sha for service in selected) and (not witness or witness['candidate'] == witness['previous']):
         require_unchanged(env_file, files, snapshot, before, inspect)
         print(f'ALREADY CURRENT: {sha}; no backup, build, migration or restart needed', flush=True)
         return
@@ -561,13 +652,17 @@ def _perform_update(options, app, env_file, state, progress):
     progress['stage'] = 'transaction-preflight'
     rollback = write_rollback(release, compose, before, selected)
     override = release / 'override.yml'
-    override.write_text(candidate_override(images))
+    override.write_text(candidate_override(images, witness_settings))
     override.chmod(0o600)
     candidate = compose + ['-f', str(override)]
     command(candidate + ['config', '-q'])
+    witness_record = {}
+    if witness:
+        require_witness_model(json.loads(command(candidate + ['config', '--format', 'json']))['services']['api'], witness_settings)
+        witness_record['apiUdpWitness'] = witness
     pending = state / 'update-pending.json'
     save(pending, {'commit': sha, 'releaseDirectory': str(release), 'rollbackScript': str(rollback),
-                   'previous': container_metadata(before), 'status': 'prepared', **backup_record})
+                   'previous': container_metadata(before), 'status': 'prepared', **backup_record, **witness_record})
     save(release / 'pending.json', json.loads(pending.read_text()))
     # Migrations run only for API updates. Any failure leaves backup and pending
     # evidence intact; image rollback never silently replaces the database.
@@ -592,6 +687,12 @@ def _perform_update(options, app, env_file, state, progress):
         unchanged_configuration()
         after = wait_healthy(inspect)
         verify_containers(before, after, image_ids)
+        if witness:
+            verify_witness(after, witness['candidate'])
+            # The container may be healthy with standard ICE even if UDP bind failed. Check IPv4 in its netns.
+            command(['docker', 'exec', 'babagan-meeting-api-1', 'node', '--input-type=module', '-e',
+                     'import {readFileSync} from "node:fs"; const rows=readFileSync("/proc/net/udp","utf8").trim().split("\\n"); '
+                     'if (!rows.some(r => r.trim().split(/\\s+/)[1] === "00000000:0D97")) process.exit(1)'])
         asset = public_asset(fetch(public_base + '/').decode())
         digest = hashlib.sha256(fetch(public_base + asset)).hexdigest()
         expected = command(['docker', 'exec', 'babagan-meeting-web-1', 'sha256sum', '/srv' + asset]).split()[0]
@@ -623,12 +724,16 @@ def _perform_update(options, app, env_file, state, progress):
         unchanged_configuration()
         final_containers = inspect()
         verify_containers(before, final_containers, image_ids)
+        if witness:
+            verify_witness(final_containers, witness['candidate'])
         proof['containers'] = container_metadata(final_containers)
     def verify_rollback():
         after = wait_healthy(inspect)
         previous_images = {service: next(c['Image'] for c in before if c['Name'] == '/babagan-meeting-' + service + '-1')
                            for service in selected}
         verify_containers(before, after, previous_images)
+        if witness:
+            verify_witness(after, witness['previous'])
     progress['stage'] = 'activation-preflight'
     require_unchanged(env_file, files, snapshot, before, inspect)
     require_no_meeting(database)
@@ -641,7 +746,7 @@ def _perform_update(options, app, env_file, state, progress):
               'serviceCommits': {**baseline_commits, **{service: sha for service in selected}},
               'verifiedAtUtc': datetime.datetime.now(datetime.timezone.utc).isoformat(),
               'rollbackScript': str(rollback), 'composeFiles': files + [str(override)],
-              **backup_record, **proof}
+              **backup_record, **proof, **witness_record}
     if prebuilt_manifest:
         record['buildMethod'] = 'verified-prebuilt'
     save(release / 'release.json', record)
@@ -650,7 +755,7 @@ def _perform_update(options, app, env_file, state, progress):
     print(f'UPDATE SUCCEEDED: {sha}\nRelease record: {release / "release.json"}\nRollback: {rollback}', flush=True)
 
 
-def candidate_override(images):
+def candidate_override(images, witness_settings=None):
     services = {name: {'image': image} for name, image in images.items()}
     if 'api' in services:
         # Older Compose overlays may lack current server-only media settings.
@@ -662,6 +767,10 @@ def candidate_override(images):
             environment[key] = '${' + key + ':-}'
         for key in ('CLOUDFLARE_MOQ_ACCOUNT_ID', 'CLOUDFLARE_MOQ_API_TOKEN', 'ACCOUNT_ADMIN_PASSWORD_HASH'):
             environment[key] = '${' + key + ':-}'
+        if witness_settings:
+            environment[WITNESS_URL] = witness_settings['url']
+            environment[PUNCH_STUN] = witness_settings['stunUrls']
+            services['api']['ports'] = [WITNESS_PORT]
         services['api']['environment'] = environment
     return json.dumps({'services': services}, indent=2) + '\n'
 

@@ -33,7 +33,7 @@ $env:ANDROID_HOME = $sdk
 $env:ANDROID_SDK_ROOT = $sdk
 $env:GRADLE_USER_HOME = Join-Path $DevelopmentRoot 'gradle-cache'
 @('y') * 80 | & $manager "--sdk_root=$sdk" --licenses | Out-File -LiteralPath (Join-Path $DevelopmentRoot 'sdk-licenses.log')
-& $manager "--sdk_root=$sdk" 'platform-tools' 'platforms;android-36' 'build-tools;36.0.0'
+& $manager "--sdk_root=$sdk" 'platform-tools' 'platforms;android-36' 'build-tools;36.0.0' 'ndk;28.2.13676358'
 if ($LASTEXITCODE -ne 0) { throw 'Android SDK installation failed.' }
 if ($Emulator) {
     & $manager "--sdk_root=$sdk" 'emulator' 'system-images;android-35;google_apis;x86_64'

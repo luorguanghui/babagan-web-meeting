@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
+using System.Net.NetworkInformation;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -62,6 +63,7 @@ namespace Babagan {
     readonly DesktopTray tray;
     readonly EventWaitHandle open; readonly System.Windows.Forms.Timer poll;
     readonly DisplayPicker displayPicker;
+    readonly P2pTransport p2p;
     readonly System.Windows.Forms.Timer captureStartup = new System.Windows.Forms.Timer { Interval = 18000 };
     readonly Dictionary<CoreWebView2PermissionKind, CoreWebView2PermissionState> permissions = new Dictionary<CoreWebView2PermissionKind, CoreWebView2PermissionState>();
     ulong navigationId;
@@ -87,6 +89,8 @@ namespace Babagan {
       updater = new ClientUpdater(Package.Root, AppDomain.CurrentDomain.BaseDirectory,
         () => joined || helper.CaptureActive || personalCapture != null || personalEnrollment != null || enablingService, UpdateChanged);
       var clock = Stopwatch.StartNew();
+      p2p = new P2pTransport(AppDomain.CurrentDomain.BaseDirectory, Ui, Reply);
+      NetworkChange.NetworkAddressChanged += OnNetworkChanged;
       displayPicker = new DisplayPicker(() => clock.ElapsedMilliseconds, RevokeDesktopCapture);
       remoteControl = new RemoteControl(this, () => MeetingSharing() || PersonalSharing(),
         (id, transportRecovery) => {
@@ -134,7 +138,7 @@ namespace Babagan {
         if (e.CloseReason == CloseReason.UserClosing && (joined || helper.CaptureActive || personalCapture != null)
             && MessageBox.Show(closeMessage, "Babagan", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) { e.Cancel = true; return; }
         InvalidatePersonalDocument();
-        displayPicker.RotateEpoch(false); remoteControl.Stop(); closing = true; cancel.Cancel(); poll.Stop();
+        displayPicker.RotateEpoch(false); remoteControl.Stop(); p2p.Reset(null); closing = true; cancel.Cancel(); poll.Stop();
         var release = remoteControl.PendingLocalRelease();
         if (!shuttingDown && !release.IsCompleted) {
           e.Cancel = true;
@@ -248,6 +252,7 @@ namespace Babagan {
           InvalidatePersonalDocument();
           var trusted = Package.TrustedUrl(e.Uri);
           if (trusted) {
+            p2p.Reset(null);
             joined = false;
             captureDocumentReady = false;
             navigationId = e.NavigationId;
@@ -274,6 +279,7 @@ namespace Babagan {
         web.CoreWebView2.WindowCloseRequested += (_, e) => InvalidatePersonalDocument();
         web.CoreWebView2.ProcessFailed += (_, e) => {
           InvalidatePersonalDocument();
+          p2p.Reset(null);
           captureDocumentReady = false;
           RefreshPickerEpoch();
           remoteControl.Stop();
@@ -350,7 +356,7 @@ namespace Babagan {
       try {
         if (!Package.TrustedUrl(e.Source) || !Package.TrustedUrl(web.CoreWebView2.Source)) return;
         var json = e.WebMessageAsJson;
-        if (json.Length > 16384) throw new InvalidDataException();
+        if (json.Length > 18000) throw new InvalidDataException();
         var request = Package.Json().Deserialize<Dictionary<string, object>>(json);
         object type;
         if (request != null && request.TryGetValue("type", out type) && type as string == "displayPicker") {
@@ -361,13 +367,24 @@ namespace Babagan {
         if (request == null || !request.ContainsKey("v") || Convert.ToInt32(request["v"]) != 1 || !request.ContainsKey("id")) throw new InvalidDataException();
         id = request["id"]; if (!(id is string) || ((string)id).Length > 128) throw new InvalidDataException();
         var method = Convert.ToString(request["method"]); object result;
-        if (json.Length > 8192 && method != "remoteControl.clipboardWrite") throw new InvalidDataException();
+        if (json.Length > 8192 && method != "p2p.command" && (method != "remoteControl.clipboardWrite" || json.Length > 16384)) throw new InvalidDataException();
         if (method == "client.info") {
           var machineName = Environment.MachineName;
           var deviceName = RemoteControl.SanitizeDisplayName(machineName.Length > 80 ? machineName.Substring(0, 80) : machineName);
-          result = new { protocol = 1, platform = "windows", appVersion = Package.Version, screenCapture = true, systemAudio = false,
-            nativeDisplayPicker = displayPicker.Registered, remoteControl = true, personalDevices = true, deviceName, autoUpdate = true, updateState = updater.State };
-        } else if (method.StartsWith("personal.", StringComparison.Ordinal)) {
+          var info = new Dictionary<string, object> {
+            { "protocol", 1 }, { "platform", "windows" }, { "appVersion", Package.Version },
+            { "screenCapture", true }, { "systemAudio", false }, { "nativeDisplayPicker", displayPicker.Registered },
+            { "personalDevices", true }, { "deviceName", deviceName }, { "remoteControl", true }, { "autoUpdate", true }, { "updateState", updater.State }
+          };
+          if (p2p.Available) info.Add("p2pTransport", 1);
+          result = info;
+        }
+        else if (method == "p2p.command") {
+          if (closing || !captureDocumentReady || !joined) throw new InvalidOperationException();
+          p2p.Command(request.ContainsKey("params") ? request["params"] as Dictionary<string, object> : null);
+          result = new { ok = true };
+        }
+        else if (method.StartsWith("personal.", StringComparison.Ordinal)) {
           personal = true;
           if (closing || !String.Equals(e.Source, web.CoreWebView2.Source, StringComparison.Ordinal)) return;
           result = await PersonalRequest(method, request.ContainsKey("params") ? request["params"] as Dictionary<string, object> : null);
@@ -383,6 +400,7 @@ namespace Babagan {
             }
             RefreshPickerEpoch();
           }
+          if (!joined) p2p.Reset(null);
           if (!joined && personalCapture == null) remoteControl.Stop();
           updater.ActivityChanged(); if (!joined && !helper.CaptureActive && updateState == "available") await updater.Check(cancel.Token); result = new { joined = joined };
         } else if (method == "update.check") { await updater.Check(cancel.Token); result = updater.State; }
@@ -483,6 +501,9 @@ namespace Babagan {
     void OnSessionSwitch(object sender, SessionSwitchEventArgs e) {
       Ui(() => { StopPersonalCapture(); RefreshPickerEpoch(); remoteControl.Stop(); });
     }
+    void OnNetworkChanged(object sender, EventArgs e) {
+      Ui(() => { p2p.Reset("network-changed"); if (personalCapture == null) remoteControl.Stop(); });
+    }
     void UpdateChanged(string state, string text) {
       updateState = state; if (closing || IsDisposed) return; status.Text = text;
       var current = updater.State;
@@ -494,6 +515,7 @@ namespace Babagan {
         resourcesDisposed = true;
         InvalidatePersonalDocument();
         closing = true;
+        NetworkChange.NetworkAddressChanged -= OnNetworkChanged; p2p.Dispose();
         SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged; SystemEvents.SessionSwitch -= OnSessionSwitch;
         displayPicker.Stop(null, false); captureStartup.Dispose(); remoteControl.Dispose(); cancel.Cancel();
         helper.Dispose(); privilegedHost.Dispose(); poll.Dispose(); open.Dispose(); tray.Dispose(); web.Dispose(); cancel.Dispose();

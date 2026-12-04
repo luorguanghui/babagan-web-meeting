@@ -1,4 +1,6 @@
 import { P2P_CLOSE_PARTICIPANT_SESSION, type CloudflareSfuPublication, type P2pServerMessage } from '@meeting/contracts';
+import { PunchCoordinator, type PunchParticipant } from './punch-coordinator.js';
+import type { PunchWitness } from './punch-witness.js';
 
 /**
  * Minimal socket surface used by the registry and signaling sessions.
@@ -16,7 +18,7 @@ export interface P2pPeer {
   nickname: string;
 }
 
-interface P2pRoomEntry {
+interface P2pRoomEntry extends PunchParticipant {
   nickname: string;
   socket: P2pSocket;
 }
@@ -28,8 +30,23 @@ interface P2pRoomEntry {
  * the `welcome` message (client-side Task 4).
  */
 export class P2pRoomRegistry {
+  punch?: PunchCoordinator;
   private readonly screenPublications = new Map<string, CloudflareSfuPublication>();
   private readonly rooms = new Map<string, Map<string, P2pRoomEntry>>();
+
+  configurePunch(stunUrls: string[], witness?: PunchWitness): void {
+    const urls = [...new Set(stunUrls.filter(url => /^stun:/i.test(url) && url.length <= 512)
+      .map(url => url.toLowerCase()))].slice(0, 8);
+    if (!urls.length) return;
+    this.punch = new PunchCoordinator(urls, witness, (room, id) => this.rooms.get(room)?.get(id),
+      (room, id, message) => {
+        try { return this.sendTo(room, id, message); } catch { return false; }
+      });
+  }
+
+  current(slug: string, identity: string, socket: P2pSocket): boolean {
+    return this.rooms.get(slug)?.get(identity)?.socket === socket;
+  }
 
   getScreenSfu(slug: string): CloudflareSfuPublication | null {
     return this.screenPublications.get(slug) ?? null;
@@ -41,7 +58,7 @@ export class P2pRoomRegistry {
     this.broadcast(slug, { type: 'screen-sfu', publication });
   }
 
-  join(slug: string, identity: string, nickname: string, socket: P2pSocket): void {
+  join(slug: string, identity: string, nickname: string, socket: P2pSocket, participant?: PunchParticipant): void {
     const previous = this.rooms.get(slug)?.get(identity);
     if (previous && previous.socket !== socket) this.disconnectParticipant(slug, identity);
     let room = this.rooms.get(slug);
@@ -49,7 +66,7 @@ export class P2pRoomRegistry {
       room = new Map();
       this.rooms.set(slug, room);
     }
-    room.set(identity, { nickname, socket });
+    room.set(identity, { nickname, socket, ...participant });
   }
 
   /**
@@ -64,6 +81,7 @@ export class P2pRoomRegistry {
     const entry = room.get(identity);
     if (!entry || entry.socket !== socket) return false;
     room.delete(identity);
+    this.punch?.remove(slug, identity);
     if (room.size === 0) this.rooms.delete(slug);
     return true;
   }
@@ -105,11 +123,13 @@ export class P2pRoomRegistry {
 
   /** Notifies every connected peer that the shared screen lock is gone. */
   broadcastShareGone(slug: string, reason = 'share released'): void {
+    this.punch?.remove(slug);
     this.broadcast(slug, { type: 'share-gone', reason });
   }
 
   /** Terminates every signaling session for a meeting and forgets the room. */
   closeRoom(slug: string, reason: string): void {
+    this.punch?.remove(slug);
     this.setScreenSfu(slug, null);
     const room = this.rooms.get(slug);
     if (!room) return;

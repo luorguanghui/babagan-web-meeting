@@ -5,24 +5,26 @@ verify_dns_attestation() {
 }
 
 verify_firewall_attestation() {
-  local evidence_file=$1 allow_public_ssh=$2
+  local evidence_file=$1 allow_public_ssh=$2 witness_port=${3:-} udp
+  [[ -z "$witness_port" || "$witness_port" =~ ^[0-9]{1,5}$ ]] || return 1
+  udp="443,3478${witness_port:+,$witness_port},49160-49200,50000-60000"
   if (( allow_public_ssh )); then
-    grep -Fqx 'Alibaba inbound: TCP 80,443,3478,5349,7881; UDP 443,3478,49160-49200,50000-60000; SSH public by operator decision' "$evidence_file" || return 1
-    grep -Fqx 'Host firewall: TCP 80,443,3478,5349,7881; UDP 443,3478,49160-49200,50000-60000; SSH public by operator decision; default deny inbound' "$evidence_file" || return 1
+    grep -Fqx "Alibaba inbound: TCP 80,443,3478,5349,7881; UDP $udp; SSH public by operator decision" "$evidence_file" || return 1
+    grep -Fqx "Host firewall: TCP 80,443,3478,5349,7881; UDP $udp; SSH public by operator decision; default deny inbound" "$evidence_file" || return 1
     printf 'WARNING: public SSH exposure explicitly accepted by operator\n' >&2
     return 0
   fi
 
-  grep -Fqx 'Alibaba inbound: TCP 80,443,3478,5349,7881; UDP 443,3478,49160-49200,50000-60000; SSH restricted' "$evidence_file" || return 1
-  grep -Fqx 'Host firewall: TCP 80,443,3478,5349,7881; UDP 443,3478,49160-49200,50000-60000; SSH restricted; default deny inbound' "$evidence_file" || return 1
+  grep -Fqx "Alibaba inbound: TCP 80,443,3478,5349,7881; UDP $udp; SSH restricted" "$evidence_file" || return 1
+  grep -Fqx "Host firewall: TCP 80,443,3478,5349,7881; UDP $udp; SSH restricted; default deny inbound" "$evidence_file" || return 1
 }
 
 # Derive the recorded policy from matching cloud and host evidence.
 resolve_firewall_attestation() {
-  local evidence_file=$1
-  if verify_firewall_attestation "$evidence_file" 0; then
+  local evidence_file=$1 witness_port=${2:-}
+  if verify_firewall_attestation "$evidence_file" 0 "$witness_port" || verify_firewall_attestation "$evidence_file" 0; then
     printf 'restricted\n'
-  elif verify_firewall_attestation "$evidence_file" 1; then
+  elif verify_firewall_attestation "$evidence_file" 1 "$witness_port" || verify_firewall_attestation "$evidence_file" 1; then
     printf 'public-operator-waiver\n'
   else
     return 1
@@ -30,8 +32,12 @@ resolve_firewall_attestation() {
 }
 
 verify_turn_ipv6_firewall_attestation() {
-  grep -Fqx 'Alibaba TURN IPv6 inbound: TCP 80,443,3478,5349; UDP 3478,49160-49200' "$1" &&
-    grep -Fqx 'Host TURN IPv6 firewall: TCP 80,443,3478,5349; UDP 3478,49160-49200; default deny inbound' "$1"
+  local witness_port=${2:-} udp
+  for udp in "3478${witness_port:+,$witness_port},49160-49200" '3478,49160-49200'; do
+    if grep -Fqx "Alibaba TURN IPv6 inbound: TCP 80,443,3478,5349; UDP $udp" "$1" &&
+        grep -Fqx "Host TURN IPv6 firewall: TCP 80,443,3478,5349; UDP $udp; default deny inbound" "$1"; then return 0; fi
+  done
+  return 1
 }
 
 verify_turn_ipv6_network() {

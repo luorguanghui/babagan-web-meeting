@@ -11,6 +11,8 @@ import {
   P2P_TOTAL_UPLINK_BUDGET_BPS,
   P2pClientMessage,
   P2pClientMessageSchema,
+  type P2pPunchGroup,
+  type P2pPunchServerMessage,
   P2pScreenBitrate,
   P2pServerMessage,
   P2pServerMessageSchema,
@@ -34,8 +36,10 @@ describe('P2P signaling contract types', () => {
   it('exports the exact client-message discriminated union', () => {
     expectTypeOf<P2pClientMessage>().toEqualTypeOf<
       | { type: 'hello'; participantIdentity: string }
-      | { type: 'offer'; to: string; sdp: string; generation?: string; turnProvider?: 'coturn' }
-      | { type: 'answer'; to: string; sdp: string; generation?: string }
+      | { type: 'offer'; to: string; sdp: string; generation?: string; turnProvider?: 'coturn'; punch?: true }
+      | { type: 'answer'; to: string; sdp: string; generation?: string; punch?: true }
+      | { type: 'punch-samples'; to: string; generation: string; sessionId: string; groups: P2pPunchGroup[] }
+      | { type: 'punch-cancel'; to: string; generation: string; sessionId: string }
       | { type: 'ice'; to: string; candidate: string | null; generation?: string } // null = end-of-candidates
       | { type: 'media-ready'; to: string; generation?: string }
       | { type: 'retry'; to: string; iceRestartGeneration?: string }
@@ -48,7 +52,8 @@ describe('P2P signaling contract types', () => {
 
   it('exports the exact server-message discriminated union', () => {
     expectTypeOf<P2pServerMessage>().toEqualTypeOf<
-      | { type: 'welcome'; iceRestart?: true; routeRetry?: true; peers: Array<{ identity: string; nickname: string }>; screenSfu?: import('./cloudflare-sfu.js').CloudflareSfuPublication | null }
+      | { type: 'welcome'; iceRestart?: true; routeRetry?: true; punch?: true; peers: Array<{ identity: string; nickname: string }>; screenSfu?: import('./cloudflare-sfu.js').CloudflareSfuPublication | null }
+      | P2pPunchServerMessage
       | { type: 'screen-sfu'; publication: import('./cloudflare-sfu.js').CloudflareSfuPublication | null }
       | { type: 'peer-joined'; peer: { identity: string; nickname: string } }
       | { type: 'peer-left'; peer: { identity: string } }

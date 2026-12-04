@@ -21,6 +21,13 @@ Host firewall: TCP 80,443,3478,5349,7881; UDP 443,3478,49160-49200,50000-60000; 
 EOF
 
 verify_firewall_attestation "$restricted" 0
+punched="$temp_dir/punched.txt"
+sed 's/UDP 443,3478,/UDP 443,3478,3479,/' "$restricted" >"$punched"
+[[ "$(resolve_firewall_attestation "$punched" 3479)" == restricted ]]
+if resolve_firewall_attestation "$punched" 3480; then
+  echo 'unexpected witness port was accepted' >&2
+  exit 1
+fi
 
 # Deployment automatically records the policy supported by both evidence lines.
 [[ "$(resolve_firewall_attestation "$restricted")" == restricted ]]
@@ -54,6 +61,8 @@ printf '%s\n' \
   'Alibaba TURN IPv6 inbound: TCP 80,443,3478,5349; UDP 3478,49160-49200' \
   'Host TURN IPv6 firewall: TCP 80,443,3478,5349; UDP 3478,49160-49200; default deny inbound' >>"$ipv6"
 verify_turn_ipv6_firewall_attestation "$ipv6"
+sed 's/UDP 3478,/UDP 3478,3479,/' "$ipv6" >"$punched"
+verify_turn_ipv6_firewall_attestation "$punched" 3479
 if verify_turn_ipv6_firewall_attestation "$restricted"; then
   echo 'IPv4-only evidence was accepted for an IPv6 TURN relay' >&2
   exit 1

@@ -53,6 +53,7 @@ export class P2pSignalingSession {
   private readonly socket: P2pSocket;
   private readonly getShareIdentity: () => string | null;
   private readonly isSessionActive?: () => boolean;
+  private readonly observedIp?: string;
   private readonly clock: { now(): number };
   private readonly heartbeatTimeoutMs: number;
   private readonly messageRateLimit: { max: number; windowMs: number };
@@ -72,6 +73,7 @@ export class P2pSignalingSession {
     /** Current `meetings.share_identity`, read fresh for every message. */
     getShareIdentity: () => string | null;
     isSessionActive?: () => boolean;
+    observedIp?: string;
     clock?: { now(): number };
     heartbeatTimeoutMs?: number;
     messageRateLimit?: { max: number; windowMs: number };
@@ -83,6 +85,7 @@ export class P2pSignalingSession {
     this.socket = dependencies.socket;
     this.getShareIdentity = dependencies.getShareIdentity;
     this.isSessionActive = dependencies.isSessionActive;
+    this.observedIp = dependencies.observedIp;
     this.clock = dependencies.clock ?? { now: Date.now };
     this.heartbeatTimeoutMs = dependencies.heartbeatTimeoutMs ?? P2P_HEARTBEAT_TIMEOUT_MS;
     this.messageRateLimit = dependencies.messageRateLimit ?? P2P_MESSAGE_RATE_LIMIT;
@@ -92,9 +95,12 @@ export class P2pSignalingSession {
   /** Registers the peer in the room, sends `welcome` and announces `peer-joined`. */
   start(): void {
     if (this.isSessionActive?.() === false) { this.close(P2P_CLOSE_PARTICIPANT_SESSION); return; }
-    this.registry.join(this.slug, this.identity, this.nickname, this.socket);
+    this.registry.join(this.slug, this.identity, this.nickname, this.socket, {
+      observedIp: this.observedIp, isActive: this.isSessionActive
+    });
     this.send({
       type: 'welcome',
+      ...(this.registry.punch?.available(this.slug, this.identity) && { punch: true }),
       iceRestart: true, routeRetry: true,
       screenSfu: this.registry.getScreenSfu(this.slug),
       peers: this.registry.listPeers(this.slug).filter((peer) => peer.identity !== this.identity)
@@ -108,7 +114,7 @@ export class P2pSignalingSession {
 
   /** Processes one raw client frame. Any frame counts as activity. */
   handleMessage(raw: string): void {
-    if (this.closed) return;
+    if (this.closed || !this.registry.current(this.slug, this.identity, this.socket)) return;
     this.resetHeartbeat();
 
     let message: P2pClientMessage;
@@ -124,6 +130,8 @@ export class P2pSignalingSession {
       this.close(P2P_CLOSE_POLICY_VIOLATION);
       return;
     }
+    if ((message.type === 'punch-samples' || message.type === 'punch-cancel' || ('punch' in message && message.punch))
+      && this.isSessionActive?.() === false) { this.close(P2P_CLOSE_PARTICIPANT_SESSION); return; }
     this.dispatch(message);
   }
 
@@ -152,6 +160,10 @@ export class P2pSignalingSession {
 
   private dispatch(message: P2pClientMessage): void {
     switch (message.type) {
+      case 'punch-samples':
+      case 'punch-cancel':
+        this.registry.punch?.request(this.slug, this.identity, this.getShareIdentity(), message);
+        return;
       case 'hello':
         if (message.participantIdentity !== this.identity) {
           this.sendError('P2P_FORBIDDEN', 'participantIdentity does not match the authenticated session');
@@ -170,17 +182,23 @@ export class P2pSignalingSession {
           this.sendError('P2P_FORBIDDEN', 'Only a viewer may request a screen transport');
           return;
         }
+        if (message.transport === 'sfu') this.registry.punch?.cancelPair(this.slug, shareIdentity, this.identity, 'transport-changed');
         if (!this.registry.sendTo(this.slug, shareIdentity, { ...message, from: this.identity })) {
           this.sendError('P2P_PEER_NOT_FOUND', 'The target peer is not online');
         }
         return;
       }
       case 'offer':
-        if (this.getShareIdentity() !== this.identity) {
+        if (this.getShareIdentity() !== this.identity || (message.punch && message.to === this.identity)) {
           this.sendError('P2P_FORBIDDEN', 'Only the current screen sharer may send offers');
           return;
         }
-        this.forward(message);
+        if (message.punch && (!message.generation || !this.registry.punch?.acceptsDescription(
+          this.slug, this.identity, message.to, message.generation, 'offer'))) return;
+        if (this.forward(message)) {
+          this.registry.punch?.offer(this.slug, this.identity, message.to, message.generation,
+            !!message.punch && !/^a=x-babagan-ice-route:turn\r?$/m.test(message.sdp));
+        }
         return;
       case 'media-ready':
         if (this.getShareIdentity() !== message.to || this.identity === message.to) {
@@ -195,16 +213,28 @@ export class P2pSignalingSession {
           this.sendError('P2P_FORBIDDEN', 'Only a viewer may request a P2P retry from the screen sharer');
           return;
         }
+        if ('route' in message && message.route === 'turn') this.registry.punch?.cancelPair(
+          this.slug, message.to, this.identity, 'explicit-turn', message.iceRestartGeneration);
         this.forward(message);
         return;
       case 'answer':
       case 'ice':
       case 'bye':
-        if (!this.mayTalkTo(message.to)) {
+        if (!this.mayTalkTo(message.to) || (message.type === 'answer' && message.punch
+          && (message.to === this.identity || this.getShareIdentity() !== message.to))) {
           this.sendError('P2P_FORBIDDEN', 'P2P signaling is limited to the screen sharer');
           return;
         }
-        this.forward(message);
+        if (message.type === 'answer' && message.punch && (!message.generation || !this.registry.punch?.acceptsDescription(
+          this.slug, message.to, this.identity, message.generation, 'answer'))) return;
+        if (this.forward(message)) {
+          if (message.type === 'answer' && this.getShareIdentity() === message.to) {
+            this.registry.punch?.answer(this.slug, message.to, this.identity, message.generation, !!message.punch);
+          } else if (message.type === 'bye') {
+            const sharer = this.getShareIdentity();
+            this.registry.punch?.cancelPair(this.slug, sharer, sharer === this.identity ? message.to : this.identity, 'peer-ended');
+          }
+        }
         return;
     }
   }
@@ -214,7 +244,7 @@ export class P2pSignalingSession {
     return shareIdentity === this.identity || shareIdentity === target;
   }
 
-  private forward(message: P2pSignalMessage): void {
+  private forward(message: P2pSignalMessage): boolean {
     // Any optional offer.turnProvider arrives here already validated and is
     // preserved by the object spread; forwarding logic itself stays unchanged.
     const envelope: ForwardedP2pMessage = { ...message, from: this.identity };
@@ -222,7 +252,9 @@ export class P2pSignalingSession {
     // schema (the `from` field is server-injected); they are serialized as-is.
     if (!this.registry.sendTo(this.slug, message.to, envelope as unknown as P2pServerMessage)) {
       this.sendError('P2P_PEER_NOT_FOUND', 'The target peer is not online');
+      return false;
     }
+    return true;
   }
 
   private consumeRateLimit(message: P2pClientMessage): boolean {

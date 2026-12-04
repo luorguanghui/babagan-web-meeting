@@ -31,6 +31,7 @@ import type { MoqRelayJournal } from './repositories/sqlite-moq-relay-journal.js
 import { P2pRoomRegistry } from './p2p/room-registry.js';
 import { PersonalSignalingRegistry } from './personal/signaling-registry.js';
 import type { AccountService } from './services/account-service.js';
+import { PunchWitness } from './p2p/punch-witness.js';
 import type { HostApplicationService } from './services/host-application-service.js';
 import type { MeetingService } from './services/meeting-service.js';
 import type { ParticipantApplicationService } from './services/participant-application-service.js';
@@ -84,6 +85,22 @@ export async function buildApp(dependencies: AppDependencies): Promise<FastifyIn
     registerPersonalDeviceRoutes(app, dependencies.accounts, signaling, dependencies.config);
   }
   const p2p = dependencies.p2p ?? new P2pRoomRegistry();
+  const punchConfig = dependencies.config.p2pPunch;
+  if (punchConfig) {
+    let witness: PunchWitness | undefined;
+    if (punchConfig.witnessUrl) {
+      const configured = new PunchWitness(punchConfig.witnessUrl);
+      try {
+        await configured.listen();
+        app.addHook('onClose', () => configured.close());
+        witness = configured;
+      } catch {
+        await configured.close();
+        app.log.warn('P2P UDP address witness unavailable; clients can continue with standard ICE');
+      }
+    }
+    if (punchConfig.directSocket || witness) p2p.configurePunch(punchConfig.stunUrls ?? dependencies.config.p2pStunUrls, witness);
+  }
   const screenSfu = dependencies.screenSfu ?? new CloudflareSfuService({
     participants: dependencies.participants, registry: p2p,
     api: dependencies.config.cloudflareSfuGatewayUrl || (dependencies.config.cloudflareSfuAppId && dependencies.config.cloudflareSfuAppSecret)

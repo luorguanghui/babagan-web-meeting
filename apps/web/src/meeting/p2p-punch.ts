@@ -1,0 +1,525 @@
+import type { P2pClientMessage, P2pPunchGroup, P2pPunchServerMessage } from '@meeting/contracts';
+import type { ClientHost } from '../client/host-bridge.js';
+import { iceCandidateMediaIndex } from './p2p-ice.js';
+
+type Role = 'sharer' | 'viewer';
+type PunchPathSnapshot = {
+  path: 'direct' | 'relay' | 'unknown';
+  ip?: string;
+  port?: number;
+  video?: number;
+  control?: boolean;
+  dataVideo?: boolean;
+};
+export interface PunchPath {
+  inspect(): Promise<PunchPathSnapshot>;
+  add(candidate: RTCIceCandidateInit): Promise<void> | void;
+}
+export interface PunchHooks {
+  registerPunch?(
+    peer: string,
+    generation: string,
+    role: Role,
+    sdp: string,
+    path: PunchPath,
+    ipv4Only: boolean,
+    remoteSdp?: string
+  ): void;
+  releasePunch?(peer: string, generation: string, reason?: string): void;
+  isPunchActive?(peer: string, generation: string): boolean;
+}
+
+export function bundleCredentials(sdp: string) {
+  const [session, ...sections] = sdp.split(/\r?\nm=/);
+  let index = iceCandidateMediaIndex({}, sdp);
+  if (index === undefined) {
+    // An answer may reject an optional media line and leave it out of BUNDLE.
+    const active = sections.map((section, i) => ({section, i})).filter(({section}) =>
+      !/^\S+ 0(?:\s|\/)/.test(section) || /^a=bundle-only\r?$/m.test(section));
+    const bundle = /^a=group:BUNDLE[ \t]+([^\r\n]+)/m.exec(session)?.[1].trim().split(/[ \t]+/);
+    if (active.length === 1) index = active[0].i;
+    else if (bundle && active.length && active.every(({section}) => bundle.includes(/^a=mid:(\S+)/m.exec(section)?.[1] ?? ''))) {
+      index = active.find(({section}) => /^a=mid:(\S+)/m.exec(section)?.[1] === bundle[0])?.i;
+    }
+  }
+  if (index === undefined) return;
+  const media = sections[index];
+  if (!media) return;
+  const attribute = (name: string) => {
+    const pattern = new RegExp('^a=' + name + ':([^\\s]+)\\r?$', 'm');
+    return pattern.exec(media)?.[1] ?? pattern.exec(session)?.[1];
+  };
+  const ufrag = attribute('ice-ufrag'),
+    pwd = attribute('ice-pwd');
+  if (ufrag && ufrag.length <= 256 && pwd && pwd.length >= 22 && pwd.length <= 256) {
+    return { index, mid: attribute('mid'), ufrag, pwd };
+  }
+}
+
+type Stat = RTCStats & Record<string, unknown>;
+export function browserPunchPath(
+  pc: RTCPeerConnection,
+  role: Role,
+  control?: () => boolean,
+  projectFrames?: () => number | undefined
+): PunchPath {
+  return {
+    add: (candidate) => pc.addIceCandidate(candidate),
+    async inspect() {
+      const report = await pc.getStats();
+      const transports = new Set<string>();
+      let video = 0;
+      report.forEach((entry: Stat) => {
+        if (
+          entry.type !== (role === 'viewer' ? 'inbound-rtp' : 'outbound-rtp') ||
+          (entry.kind ?? entry.mediaType) !== 'video'
+        )
+          return;
+        if (typeof entry.transportId === 'string') transports.add(entry.transportId);
+        const count = role === 'viewer' ? entry.framesDecoded : entry.bytesSent;
+        if (typeof count === 'number') video += count;
+      });
+      if (!transports.size) {
+        report.forEach((entry: Stat) => {
+          if (entry.type === 'transport' && entry.selectedCandidatePairId) transports.add(entry.id);
+        });
+      }
+      if (transports.size !== 1) return { path: 'unknown' };
+      const id = report.get([...transports][0])?.selectedCandidatePairId;
+      const pair = report.get(id);
+      const local = report.get(pair?.localCandidateId),
+        remote = report.get(pair?.remoteCandidateId);
+      if (pair?.state !== 'succeeded' || !local || !remote) return { path: 'unknown' };
+      if ([local, remote].some((c) => c.candidateType === 'relay')) return { path: 'relay' };
+      if (![local, remote].every((c) => ['host', 'srflx', 'prflx'].includes(c.candidateType)))
+        return { path: 'unknown' };
+      const decoded = projectFrames?.();
+      return {
+        path: 'direct',
+        ip: remote.address ?? remote.ip,
+        port: remote.port,
+        video: decoded ?? video,
+        control: control?.(),
+        dataVideo: decoded !== undefined
+      };
+    }
+  };
+}
+
+type Stage =
+  | 'sampling'
+  | 'probing'
+  | 'round'
+  | 'hit'
+  | 'qualified'
+  | 'selected'
+  | 'media'
+  | 'control'
+  | 'fallback'
+  | 'direct';
+export interface PunchRecord {
+  at: number;
+  id: string;
+  peer: string;
+  generation: string;
+  stage: Stage;
+  detail?: string;
+}
+type NativeCommand = Record<string, unknown>;
+type Credentials = NonNullable<ReturnType<typeof bundleCredentials>>;
+interface PunchSession {
+  peer: string;
+  generation: string;
+  role: Role;
+  local: Credentials;
+  remote?: Credentials;
+  ipv4Only: boolean;
+  path: PunchPath;
+  id?: string;
+  probeDeadline?: number;
+  host: ClientHost;
+  startup?: ReturnType<typeof setTimeout>;
+  poll?: ReturnType<typeof setInterval>;
+  pending?: boolean;
+  active?: boolean;
+  injected?: boolean;
+  groupsSent?: boolean;
+  groupsReceived?: boolean;
+  responded?: boolean;
+  hit?: { ip: string; port: number; at: number };
+  selected?: boolean;
+  media?: boolean;
+  control?: boolean;
+  video?: number;
+  wirePackets: number;
+  dtlsPackets: number;
+  previousWire?: number;
+  endOfCandidates?: () => void;
+  localEnd?: () => void;
+  earlyPeer?: { groups: P2pPunchGroup[]; localIds: string[] };
+}
+const record = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
+const endpoint = (ip: string, port: number) => (ip.includes(':') ? '[' + ip + ']' : ip) + ':' + port;
+function sameAddress(left: string | undefined, right: string): boolean {
+  if (left === right) return true;
+  if (!left?.includes(':') || !right.includes(':')) return false;
+  const literal = (ip: string) => ip.startsWith('[') ? ip : '[' + ip + ']';
+  try { return new URL('http://' + literal(left)).hostname === new URL('http://' + literal(right)).hostname; }
+  catch { return false; }
+}
+
+/** Owns only the supplementary route of a single meeting socket. The media controllers retain their PC. */
+export class PunchCoordinator {
+  private entries = new Map<string, PunchSession>();
+  private ids = new Map<string, PunchSession>();
+  private unsubscribe?: () => void;
+  private listeners = new Set<() => void>();
+  private records: PunchRecord[] = [];
+  constructor(
+    private identity: string,
+    private host: () => ClientHost | undefined,
+    private signal: (message: P2pClientMessage) => void
+  ) {}
+  readonly history = () => this.records;
+  readonly subscribe = (listener: () => void) => {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  };
+
+  register(
+    peer: string,
+    generation: string,
+    role: Role,
+    sdp: string,
+    path: PunchPath,
+    ipv4Only: boolean,
+    remoteSdp?: string
+  ) {
+    this.release(peer);
+    const host = this.host(),
+      local = bundleCredentials(sdp);
+    if (!host || !local) return;
+    const session: PunchSession = {
+      peer,
+      generation,
+      role,
+      local,
+      path,
+      ipv4Only,
+      host,
+      wirePackets: 0,
+      dtlsPackets: 0,
+      remote: remoteSdp ? bundleCredentials(remoteSdp) : undefined
+    };
+    this.entries.set(peer, session);
+    session.startup = setTimeout(() => this.finish(session, 'capability-timeout'), 8_000);
+    this.unsubscribe ??= host.subscribe((message) => {
+      if (message.event === 'p2p.event' && record(message.data)) this.native(message.data);
+      if (message.event === 'p2p.reset')
+        this.reset(message.reason === 'network-changed' ? 'network-changed' : 'transport-closed');
+    });
+  }
+
+  registered(peer: string, generation?: string) {
+    return !!generation && this.entries.get(peer)?.generation === generation;
+  }
+  active(peer: string, generation: string) {
+    const session = this.entries.get(peer);
+    if (session?.generation !== generation || !session.probeDeadline || session.media) return false;
+    return Date.now() < (session.hit ? session.hit.at + 15_000 : session.probeDeadline);
+  }
+  answer(peer: string, generation: string, sdp: string) {
+    const entry = this.entries.get(peer);
+    if (entry?.generation === generation && entry.role === 'sharer') {
+      if (entry.remote) return false;
+      entry.remote = bundleCredentials(sdp);
+    }
+    return true;
+  }
+  deferEnd(peer: string, generation: string | undefined, deliver: () => void, local = false) {
+    const session = this.entries.get(peer);
+    if (!session || session.generation !== generation || session.injected) return false;
+    if (local) session.localEnd = deliver;
+    else session.endOfCandidates = deliver;
+    return true;
+  }
+
+  receive(message: P2pPunchServerMessage) {
+    const peer = this.identity === message.sharer ? message.viewer : message.sharer;
+    const session = this.entries.get(peer);
+    if (
+      !session ||
+      session.generation !== message.generation ||
+      (session.role === 'sharer' ? message.sharer : message.viewer) !== this.identity
+    )
+      return;
+    if (message.type === 'punch-start') {
+      if (session.id || this.ids.has(message.sessionId)) return;
+      session.id = message.sessionId;
+      // Sampling, three 20 s rounds, two 120 s cool-downs, plus time to finish ICE.
+      session.probeDeadline = Date.now() + 345_000;
+      this.ids.set(session.id, session);
+      if (!session.remote) {
+        this.finish(session, 'ice-credentials');
+        return;
+      }
+      this.log(session, 'sampling');
+      clearTimeout(session.startup);
+      // Give ordinary ICE the first opportunity, including a usable global IPv6 host pair.
+      session.startup = setTimeout(() => {
+        void this.start(session, message);
+      }, 600);
+    } else if (message.sessionId === session.id) {
+      if (message.type === 'punch-stop') this.finish(session, message.reason, false);
+      else if (!session.groupsReceived) {
+        session.groupsReceived = true;
+        this.log(session, 'probing');
+        const peer = { groups: message.groups, localIds: message.localIds };
+        if (session.active) this.command(session, { op: 'peer', ...peer });
+        else session.earlyPeer = peer;
+      }
+    }
+  }
+
+  private async start(session: PunchSession, message: Extract<P2pPunchServerMessage, { type: 'punch-start' }>) {
+    const initial = await session.path.inspect().catch((): PunchPathSnapshot => ({ path: 'unknown' }));
+    if (this.entries.get(session.peer) !== session || !session.remote) return;
+    if (initial.path === 'direct') {
+      this.log(session, 'direct');
+      this.finish(session, 'standard-direct', true, false);
+      return;
+    }
+    session.active = true;
+    this.command(session, {
+      op: 'start',
+      role: session.role,
+      key: message.secret,
+      stun: message.stunUrls,
+      witness: message.witness,
+      localUfrag: session.local.ufrag,
+      remoteUfrag: session.remote.ufrag,
+      remotePwd: session.remote.pwd,
+      ipv4Only: session.ipv4Only
+    });
+    if (session.earlyPeer) this.command(session, { op: 'peer', ...session.earlyPeer });
+    session.poll = setInterval(() => {
+      void this.inspect(session);
+    }, 500);
+  }
+
+  private async inspect(session: PunchSession) {
+    if (session.pending) return;
+    session.pending = true;
+    try {
+      const stats = await session.path.inspect();
+      if (this.entries.get(session.peer) !== session) return;
+      const hit = session.hit;
+      if (!hit) {
+        if (stats.path === 'direct') {
+          this.log(session, 'direct');
+          this.finish(session, 'standard-direct', true, false);
+        }
+        return;
+      }
+      if (stats.path !== 'direct' || !sameAddress(stats.ip, hit.ip) || stats.port !== hit.port) {
+        if (session.selected) {
+          this.log(session, 'fallback', stats.path === 'relay' ? 'ice-selected-relay' : 'ice-pair-changed');
+        }
+        session.selected = session.media = session.control = false;
+        session.video = undefined;
+        session.previousWire = undefined;
+        if (
+          Date.now() - hit.at > 15_000 &&
+          (stats.path === 'relay' ||
+            (stats.path === 'direct' && stats.ip && stats.port) ||
+            (!session.wirePackets && !session.dtlsPackets))
+        )
+          this.finish(session, 'candidate-not-selected');
+        return;
+      }
+      if (!session.selected) {
+        this.log(session, 'selected', endpoint(hit.ip, hit.port));
+        session.selected = true;
+      }
+      const packets = stats.dataVideo ? session.dtlsPackets : session.wirePackets;
+      if (
+        !session.media &&
+        session.previousWire !== undefined &&
+        packets > session.previousWire &&
+        session.video !== undefined &&
+        stats.video !== undefined &&
+        stats.video > session.video
+      ) {
+        this.log(
+          session,
+          'media',
+          (session.role === 'viewer' ? 'video-decoded' : 'video-sent') +
+            ', UDP +' +
+            (packets - session.previousWire)
+        );
+        session.media = true;
+      }
+      // Compare both counters against selection time. Screen frames and native one-second samples can arrive on different ticks.
+      session.video ??= stats.video;
+      session.previousWire ??= packets;
+      if (stats.control && !session.control && session.media) this.log(session, 'control');
+      session.control = stats.control && session.media;
+    } catch {
+      /* Stats can be temporarily unavailable during nomination. */
+    } finally {
+      session.pending = false;
+    }
+  }
+
+  private native(message: NativeCommand) {
+    const session = typeof message.id === 'string' ? this.ids.get(message.id) : undefined;
+    if (!session?.id || !session.active || !session.remote) return;
+    switch (message.event) {
+      case 'samples':
+        if (!session.groupsSent && Array.isArray(message.groups)) {
+          session.groupsSent = true;
+          this.signal({
+            type: 'punch-samples',
+            to: session.peer,
+            generation: session.generation,
+            sessionId: session.id,
+            groups: message.groups as P2pPunchGroup[]
+          });
+        }
+        break;
+      case 'probe-start':
+        this.log(
+          session,
+          'round',
+          [message.mode, message.family && 'IPv' + message.family, message.round && '#' + message.round]
+            .filter(Boolean)
+            .join(' ')
+        );
+        break;
+      case 'probe-hit':
+        if (!session.responded) {
+          session.responded = true;
+          this.log(
+            session,
+            'hit',
+            typeof message.peerIp === 'string' && typeof message.peerPort === 'number'
+              ? endpoint(message.peerIp, message.peerPort)
+              : undefined
+          );
+        }
+        break;
+      case 'hit': {
+        if (
+          session.hit ||
+          typeof message.ip !== 'string' ||
+          !/^[0-9a-f:.]{2,45}$/i.test(message.ip) ||
+          typeof message.port !== 'number' ||
+          !Number.isInteger(message.port) ||
+          message.port < 1 ||
+          message.port > 65535
+        )
+          return;
+        session.hit = { ip: message.ip, port: message.port, at: Date.now() };
+        this.log(
+          session,
+          session.responded ? 'qualified' : 'hit',
+          typeof message.peerIp === 'string' && typeof message.peerPort === 'number'
+            ? endpoint(message.peerIp, message.peerPort)
+            : undefined
+        );
+        const candidate = {
+          candidate: 'candidate:baba1 1 udp 1677721599 ' + message.ip + ' ' + message.port + ' typ host',
+          sdpMid: session.remote.mid,
+          sdpMLineIndex: session.remote.index,
+          usernameFragment: session.remote.ufrag
+        };
+        void Promise.resolve()
+          .then(() => {
+            if (this.entries.get(session.peer) === session) return session.path.add(candidate);
+          })
+          .then(() => {
+            if (this.entries.get(session.peer) !== session) return;
+            session.injected = true;
+            session.endOfCandidates?.();
+            session.endOfCandidates = undefined;
+            session.localEnd?.();
+            session.localEnd = undefined;
+          })
+          .catch(() => this.finish(session, 'candidate-rejected'));
+        break;
+      }
+      case 'media':
+        if (
+          message.direction !== (session.role === 'viewer' ? 'in' : 'out') ||
+          typeof message.packets !== 'number' ||
+          !Number.isSafeInteger(message.packets)
+        )
+          return;
+        if (message.kind === 'rtp') session.wirePackets = Math.max(session.wirePackets, message.packets);
+        if (message.kind === 'dtls' || message.kind === 'dtls-app')
+          session.dtlsPackets = Math.max(session.dtlsPackets, message.packets);
+        break;
+      case 'closed':
+        this.finish(session, typeof message.reason === 'string' ? message.reason : 'transport-closed');
+    }
+  }
+
+  release(peer: string, generation?: string, reason = 'session-ended') {
+    const session = this.entries.get(peer);
+    if (session && (!generation || session.generation === generation)) this.finish(session, reason);
+  }
+  reset(reason: string) {
+    for (const session of [...this.entries.values()]) this.finish(session, reason);
+  }
+  close() {
+    this.reset('meeting-ended');
+    this.unsubscribe?.();
+    this.unsubscribe = undefined;
+  }
+
+  private finish(session: PunchSession, reason: string, notify = true, report = true) {
+    if (this.entries.get(session.peer) !== session) return;
+    this.entries.delete(session.peer);
+    clearTimeout(session.startup);
+    clearInterval(session.poll);
+    if (session.id) {
+      this.ids.delete(session.id);
+      if (report) this.log(session, 'fallback', reason);
+      if (session.active)
+        void session.host
+          .request('p2p.command', { command: { op: 'stop', id: session.id } })
+          .catch(() => undefined);
+      if (notify)
+        this.signal({
+          type: 'punch-cancel',
+          to: session.peer,
+          sessionId: session.id,
+          generation: session.generation
+        });
+    }
+    session.endOfCandidates?.();
+    session.localEnd?.();
+  }
+  private command(session: PunchSession, fields: NativeCommand) {
+    void session.host
+      .request('p2p.command', { command: { ...fields, id: session.id } })
+      .catch(() => this.finish(session, 'bridge-unavailable'));
+  }
+  private log(session: PunchSession, stage: Stage, detail?: string) {
+    if (!session.id) return;
+    this.records = [
+      ...this.records.slice(-255),
+      {
+        at: Date.now(),
+        id: session.id,
+        peer: session.peer,
+        generation: session.generation,
+        stage,
+        detail: detail?.slice(0, 100)
+      }
+    ];
+    for (const listen of this.listeners) listen();
+  }
+}

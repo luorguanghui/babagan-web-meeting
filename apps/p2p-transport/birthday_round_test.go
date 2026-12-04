@@ -1,0 +1,97 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"net"
+	"net/netip"
+	"testing"
+	"time"
+)
+
+// The cone fixture does not admit any of the base socket's predicted mappings.
+// It admits the first new source port in the birthday phase. The planner, clocks,
+// sockets and all four authenticated handshake messages are the production ones.
+func TestLinearPredictionExpiresAndBirthdaySocketWins(t *testing.T) {
+	ip := netip.MustParseAddr("127.0.0.1")
+	public, err := net.ListenUDP("udp4", net.UDPAddrFromAddrPort(netip.AddrPortFrom(ip, 0)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer public.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	messages := make(chan event, 64)
+	h := &host{sessions: map[string]*session{}, allowLocal: true, emit: func(e event) { messages <- e }}
+	key := bytes.Repeat([]byte{17}, 32)
+	s := &session{ctx: ctx, cancel: cancel, key: key, host: h, cmd: testCommand("stun:localhost"), sockets: map[*net.UDPConn]bool{}}
+	h.sessions[s.cmd.ID] = s
+	defer h.shutdown()
+	base := s.bind(ip)
+	if base == nil {
+		t.Fatal("base bind failed")
+	}
+	original := base.LocalAddr().(*net.UDPAddr).AddrPort()
+	other := public.LocalAddr().(*net.UDPAddr).AddrPort()
+	groupFor := func(id string, ports ...int) group {
+		g := group{ID: id, Family: 4}
+		for i, port := range ports {
+			g.Samples = append(g.Samples, sample{Server: i, IP: ip.String(), Port: port})
+		}
+		return g
+	}
+	p := pair{local: &localGroup{group: groupFor("linear", 45000, 45002, 45004), socket: base, localIP: ip},
+		remote: groupFor("cone", int(other.Port()), int(other.Port()), int(other.Port()))}
+	probe := &exchange{session: s, sharer: true, local: nonce{1}, allowed: map[netip.Addr]bool{ip: true}, packets: make(chan received, 32)}
+	opposite := &exchange{session: &session{key: key}, local: nonce{2}}
+	probe.listen(base)
+	accepted := make(chan netip.AddrPort, 1)
+	go func() {
+		var b [128]byte
+		for {
+			n, from, err := public.ReadFromUDPAddrPort(b[:])
+			if err != nil {
+				return
+			}
+			if from == original {
+				continue
+			}
+			msg, ok := opposite.parse(b[:n])
+			if !ok {
+				continue
+			}
+			switch msg.kind {
+			case ask:
+				public.WriteToUDPAddrPort(opposite.frame(reply, msg.nonce), from)
+			case commit:
+				if msg.echo == opposite.local {
+					public.WriteToUDPAddrPort(opposite.frame(ack, msg.nonce), from)
+					accepted <- from
+					return
+				}
+			}
+		}
+	}()
+	done := make(chan bool, 1)
+	go func() { done <- probe.loop([]pair{p}) }()
+	first := take(t, messages, "probe-start")
+	second := take(t, messages, "probe-start")
+	if first["mode"] != "linear-to-cone" || second["mode"] != "symmetric-birthday-bind" {
+		t.Fatalf("stages %v, %v", first, second)
+	}
+	select {
+	case ok := <-done:
+		if !ok {
+			t.Fatal("no path adopted")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("birthday round did not converge")
+	}
+	select {
+	case winner := <-accepted:
+		if winner == original || probe.adopted.Load().winner.conn.LocalAddr().(*net.UDPAddr).AddrPort() != winner {
+			t.Fatal("media socket differs from the admitted temporary mapping")
+		}
+	default:
+		t.Fatal("peer never acknowledged the temporary socket")
+	}
+}

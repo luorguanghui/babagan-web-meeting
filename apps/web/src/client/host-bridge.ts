@@ -71,7 +71,7 @@ export class NativeClientBridge implements ClientHost {
       else { const error = value.error as { code: string; message: string }; item.reject(new ClientHostError(error.code, error.message)); }
       return;
     }
-    if (typeof value.event !== 'string' || !['capture.signal', 'capture.ended', 'capture.audio-ended', 'capture.resized', 'update.state', 'pictureInPicture.state', 'audio.routesChanged', 'remoteControl.stopped'].includes(value.event)) return;
+    if (typeof value.event !== 'string' || !['capture.signal', 'capture.ended', 'capture.audio-ended', 'capture.resized', 'update.state', 'pictureInPicture.state', 'audio.routesChanged', 'remoteControl.stopped', 'p2p.event', 'p2p.reset'].includes(value.event)) return;
     for (const listener of this.listeners) { try { listener(value as ClientHostEvent); } catch { /* One consumer cannot prevent another from receiving an event. */ } }
   }
 }
@@ -110,5 +110,6 @@ export function validClientInfo(value: unknown, platform: ClientHostInfo['platfo
     && (value.audioRouting === undefined || typeof value.audioRouting === 'boolean')
     && (value.remoteControl === undefined || typeof value.remoteControl === 'boolean')
     && (value.personalDevices === undefined || typeof value.personalDevices === 'boolean')
-    && (value.deviceName === undefined || typeof value.deviceName === 'string' && value.deviceName.length <= 80);
+    && (value.deviceName === undefined || typeof value.deviceName === 'string' && value.deviceName.length <= 80)
+    && (value.p2pTransport === undefined || value.p2pTransport === 1);
 }

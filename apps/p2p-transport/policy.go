@@ -1,0 +1,271 @@
+package main
+
+import (
+	"crypto/rand"
+	"encoding/binary"
+	"net/netip"
+	"sort"
+	"time"
+)
+
+type sample struct {
+	Server int    `json:"server"`
+	IP     string `json:"ip"`
+	Port   int    `json:"port"`
+}
+
+type group struct {
+	Host    bool     `json:"host,omitempty"`
+	ID      string   `json:"id"`
+	Family  int      `json:"family"`
+	Samples []sample `json:"samples"`
+	Proof   string   `json:"proof,omitempty"`
+}
+
+type natKind int
+
+const (
+	unknown natKind = iota
+	cone
+	linear
+	randomSymmetric
+)
+
+type mapping struct {
+	kind       natKind
+	last, step int
+}
+
+func classify(g group) mapping {
+	if g.Host && len(g.Samples) == 1 {
+		return mapping{kind: cone, last: g.Samples[0].Port}
+	}
+	seen := make(map[int]bool)
+	distinct := make(map[int]bool)
+	var ports []int
+	for _, s := range g.Samples {
+		if !seen[s.Server] {
+			seen[s.Server] = true
+			ports = append(ports, s.Port)
+			distinct[s.Port] = true
+		}
+	}
+	if len(ports) == 0 {
+		return mapping{}
+	}
+	m := mapping{last: ports[len(ports)-1]}
+	if len(ports) < 2 {
+		return m
+	}
+	step := ports[1] - ports[0]
+	constant := true
+	for i := 2; i < len(ports); i++ {
+		if ports[i]-ports[i-1] != step {
+			constant = false
+		}
+	}
+	switch {
+	case constant && step == 0:
+		m.kind = cone
+	case len(distinct) < 3: // Two distinct external ports cannot establish a predictable stride.
+	case constant:
+		m.kind = linear
+		m.step = step
+	default:
+		m.kind = randomSymmetric
+	}
+	return m
+}
+
+type pair struct {
+	local  *localGroup
+	remote group
+}
+
+func pairPriority(p pair) int {
+	if p.local.Host && p.remote.Host {
+		return -150
+	}
+	a, b := classify(p.local.group).kind, classify(p.remote).kind
+	if a > b {
+		a, b = b, a
+	}
+	weight := 70
+	switch {
+	case a == cone && b == linear:
+		weight = 10
+	case a == cone && b == randomSymmetric:
+		weight = 20
+	case a == cone && b == cone:
+		weight = 30
+	case a == linear && b == linear:
+		weight = 40
+	case a == linear && b == randomSymmetric:
+		weight = 50
+	case a == randomSymmetric && b == randomSymmetric:
+		weight = 60
+	}
+	if p.remote.Family == 6 {
+		weight -= 100
+	}
+	return weight
+}
+func orderedPairs(local []*localGroup, remote []group, sharer bool) []pair {
+	var pairs []pair
+	for _, l := range local {
+		for _, r := range remote {
+			if l.Family == r.Family && len(l.Samples) > 0 && len(r.Samples) > 0 {
+				pairs = append(pairs, pair{l, r})
+			}
+		}
+	}
+	sort.SliceStable(pairs, func(i, j int) bool {
+		a, b := pairs[i], pairs[j]
+		if ap, bp := pairPriority(a), pairPriority(b); ap != bp {
+			return ap < bp
+		}
+		if sharer {
+			if a.local.ID != b.local.ID {
+				return a.local.ID < b.local.ID
+			}
+			return a.remote.ID < b.remote.ID
+		}
+		if a.remote.ID != b.remote.ID {
+			return a.remote.ID < b.remote.ID
+		}
+		return a.local.ID < b.local.ID
+	})
+	return pairs
+}
+
+type action struct {
+	mode         string
+	fan, guesses int
+	prediction   bool
+	pause        time.Duration
+}
+
+func selectAction(local, remote mapping, sharer bool, round int, elapsed time.Duration, v6Direct bool) action {
+	if local.kind == unknown || remote.kind == unknown || v6Direct {
+		return action{mode: "observed"}
+	}
+	if elapsed < 5*time.Second {
+		switch {
+		case local.kind == cone && remote.kind == linear:
+			return action{mode: "cone-predict", guesses: 50, prediction: true}
+		case local.kind == linear && remote.kind == cone:
+			return action{mode: "linear-to-cone", pause: 2 * time.Second}
+		case local.kind == linear && remote.kind == linear:
+			return action{mode: "both-linear", fan: 30, guesses: 1, prediction: true}
+		}
+	}
+	switch {
+	case local.kind == cone && remote.kind == cone:
+		if sharer == (round%2 == 0) {
+			return action{mode: "cone-cross-send", guesses: 250}
+		}
+		return action{mode: "cone-cross-bind", fan: 150}
+	case local.kind == cone:
+		return action{mode: "cone-birthday-send", guesses: 500}
+	case remote.kind == cone:
+		return action{mode: "symmetric-birthday-bind", fan: 150, pause: 2 * time.Second}
+	case local.kind == linear || remote.kind == linear:
+		return action{mode: "mixed-birthday", guesses: 100}
+	default:
+		return action{mode: "both-random-birthday", guesses: 100}
+	}
+}
+func destinations(g group, a action) []uint16 {
+	ports := make([]uint16, 0, len(g.Samples)+a.guesses)
+	seen := map[uint16]bool{}
+	add := func(p uint16) {
+		if p >= 1024 && !seen[p] {
+			ports = append(ports, p)
+			seen[p] = true
+		}
+	}
+	for _, s := range g.Samples {
+		add(uint16(s.Port))
+	}
+	m := classify(g)
+	for i := 1; i <= a.guesses; i++ {
+		if a.prediction {
+			stride := i
+			if a.mode == "both-linear" {
+				stride = 30
+			}
+			add(uint16(m.last + m.step*stride))
+		} else {
+			var v [2]byte
+			for {
+				if _, e := rand.Read(v[:]); e != nil {
+					return ports
+				}
+				p := binary.BigEndian.Uint16(v[:])
+				if p >= 1024 && !seen[p] {
+					add(p)
+					break
+				}
+			}
+		}
+	}
+	return ports
+}
+
+func validGroups(in []group, stunCount int, allowLocal bool) bool {
+	if len(in) == 0 || len(in) > 16 {
+		return false
+	}
+	ids := map[string]bool{}
+	for _, g := range in {
+		if len(g.ID) == 0 || len(g.ID) > 64 || ids[g.ID] || len(g.Samples) == 0 || len(g.Samples) > 8 {
+			return false
+		}
+		ids[g.ID] = true
+		servers := map[int]bool{}
+		for _, s := range g.Samples {
+			ip, e := netip.ParseAddr(s.IP)
+			if e != nil || ip.Zone() != "" || ip.Is4In6() || g.Family != family(ip) || s.IP != g.Samples[0].IP {
+				return false
+			}
+			if g.Host {
+				if g.Family != 6 || len(g.Samples) != 1 || s.Server != -1 || !publicPeerIP(ip) {
+					return false
+				}
+			} else if s.Server < 0 || s.Server >= stunCount || servers[s.Server] {
+				return false
+			}
+			if s.Port < 1024 || s.Port > 65535 {
+				return false
+			}
+			if !allowLocal && !publicPeerIP(ip) {
+				return false
+			}
+			servers[s.Server] = true
+		}
+	}
+	return true
+}
+
+var excludedNetworks = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"), netip.MustParsePrefix("100.64.0.0/10"),
+	netip.MustParsePrefix("192.0.0.0/24"), netip.MustParsePrefix("192.0.2.0/24"),
+	netip.MustParsePrefix("192.88.99.0/24"), netip.MustParsePrefix("198.18.0.0/15"),
+	netip.MustParsePrefix("198.51.100.0/24"), netip.MustParsePrefix("203.0.113.0/24"),
+	netip.MustParsePrefix("224.0.0.0/3"), netip.MustParsePrefix("2001::/23"),
+	netip.MustParsePrefix("2001:db8::/32"), netip.MustParsePrefix("2002::/16"),
+	netip.MustParsePrefix("3fff::/20"),
+}
+var globalIPv6 = netip.MustParsePrefix("2000::/3")
+
+func publicPeerIP(ip netip.Addr) bool {
+	if !ip.IsGlobalUnicast() || ip.IsPrivate() || ip.Is6() && !globalIPv6.Contains(ip) {
+		return false
+	}
+	for _, network := range excludedNetworks {
+		if network.Contains(ip) {
+			return false
+		}
+	}
+	return true
+}

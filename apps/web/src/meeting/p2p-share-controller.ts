@@ -37,6 +37,7 @@ import {
   type SenderVideoStats
 } from './p2p-media-health.js';
 import type { Peer } from './p2p-signaling.js';
+import { browserPunchPath, type PunchHooks } from './p2p-punch.js';
 import { advertiseRemoteControl, advertiseRemoteMotion, createRemoteMotionChannel, hasRemoteControl, hasRemoteMotion,
   REMOTE_CONTROL_CHANNEL, REMOTE_CONTROL_CHANNEL_OPTIONS } from './remote-control-protocol.js';
 import { normalizeScreenEncodingEngine, type ScreenEncodingEngine } from './screen-share.js';
@@ -125,7 +126,7 @@ export interface P2pEncodingDiagnostics {
  * Minimal signaling surface the controller needs. `P2pSignalingClient` satisfies
  * it structurally, so tests can inject a fake without a WebSocket.
  */
-export interface P2pShareSignaling {
+export interface P2pShareSignaling extends PunchHooks {
   supportsIceRestart?(): boolean;
   supportsRouteRetry?(): boolean;
   sendOffer(to: string, sdp: string, generation?: string, turnProvider?: P2pTurnProvider): void;
@@ -555,6 +556,7 @@ class P2pShareControllerImpl implements P2pShareController {
     session.iceRestartAttempted = true;
     const attempt: IceRestartAttempt = { previousGeneration: session.generation };
     session.iceRestartAttempt = attempt;
+    this.deps.signaling.releasePunch?.(session.identity, session.generation);
     session.generation = iceRestartGeneration(session.generation);
     session.lastIceRetry = { reason: 'direct-probe', at: this.nowMs() };
     session.localIceEnded = false;
@@ -578,6 +580,7 @@ class P2pShareControllerImpl implements P2pShareController {
       // The viewer may commit its answer as soon as it gets this offer.
       // Keep the old media and accept a delayed answer on this PC.
       clearTimeout(attempt.timer);
+      this.bindBrowserPunch(session,sdp);
       this.deps.signaling.sendOffer(session.identity, markIceRestartSdp(sdp, 'probe'), session.generation, session.turnProvider);
       session.offerSent = true;
       this.flushLocalCandidates(session);
@@ -926,6 +929,17 @@ class P2pShareControllerImpl implements P2pShareController {
           if (codec === 'h265') session.hevcLevel = readHevcLevel(sdp);
           const offer = advertiseRtpVideoEncoder(remoteControl && /^m=application /m.test(sdp) ? advertiseRemoteControl(sdp) : sdp, 'nvenc');
           const annotated = this.annotateRecoveryOffer(session, advertiseNativeRtpRetry(offer));
+          if (this.deps.iceTransportPolicy !== 'relay' && route !== 'turn') {
+            this.deps.signaling.registerPunch?.(identity,generation,'sharer',annotated,{
+              add: candidate => { if (!peer.candidate(candidate, true)) throw new Error('Native ICE rejected the candidate'); },
+              inspect: async () => {
+                const state = session.connected;
+                return { path: state?.direct ? 'direct' : state?.localCandidateType === 'relay' || state?.remoteCandidateType === 'relay' ? 'relay' : 'unknown',
+                  ip:state?.selectedRemoteIp,port:state?.selectedRemotePort,video:peer.getVideoRunningTimeUs(),
+                  control:!!session.detachControl && peer.control.available() };
+              }
+            },route === 'ipv4-direct');
+          }
           this.deps.signaling.sendOffer(identity, annotated, generation, configuration.turnProvider);
           for (const candidate of session.localCandidates.splice(0)) this.sendLocalCandidate(session, candidate);
         },
@@ -951,7 +965,13 @@ class P2pShareControllerImpl implements P2pShareController {
         remainingCodecs: alternatives, startedAt: this.nowMs(), maxBitrate: options.maxBitrate,
         offerSent: false, answerSent: false, localCandidates: [], remoteCandidates: [] };
       this.nativeSessions.set(identity, session);
-      session.timeout = setTimeout(() => this.recoverNativeSession(session),
+      const checkTimeout = () => {
+        if (!ownsSession()) return;
+        if (this.deps.signaling.isPunchActive?.(identity, generation)) {
+          session.timeout = setTimeout(checkTimeout, P2P_ICE_NEGOTIATION_PROGRESS_TIMEOUT_MS);
+        } else this.recoverNativeSession(session);
+      };
+      session.timeout = setTimeout(checkTimeout,
         route === 'ipv4-direct' ? P2P_ICE_NEGOTIATION_TIMEOUT_MS : P2P_ICE_NEGOTIATION_MAX_MS);
       if (audioTrack) this.startNativeAudio(audioTrack);
       return true;
@@ -963,6 +983,9 @@ class P2pShareControllerImpl implements P2pShareController {
   private refreshNativeState(session: NativeRtpSession): void {
     const state = session.connected;
     if (!state) return;
+    if (!session.ready && state.connectionState !== 'closed' && state.iceConnectionState !== 'closed'
+      && (state.connectionState === 'failed' || state.iceConnectionState === 'failed')
+      && this.deps.signaling.isPunchActive?.(session.identity, session.generation)) return;
     if (state.connectionState === 'failed' || state.connectionState === 'closed'
       || state.iceConnectionState === 'failed' || state.iceConnectionState === 'closed') {
       this.recoverNativeSession(session);
@@ -989,6 +1012,7 @@ class P2pShareControllerImpl implements P2pShareController {
   }
 
   private closeNativeSession(session: NativeRtpSession): void {
+    this.deps.signaling.releasePunch?.(session.identity,session.generation);
     session.state = 'closed';
     session.replacing = false;
     clearTimeout(session.timeout);
@@ -1020,6 +1044,7 @@ class P2pShareControllerImpl implements P2pShareController {
       return;
     }
     session.replacing = true;
+    this.deps.signaling.releasePunch?.(session.identity,session.generation);
     clearTimeout(session.timeout);
     clearTimeout(session.disconnectTimer);
     this.deps.onPeerRecovery?.(session.identity);
@@ -1198,6 +1223,7 @@ class P2pShareControllerImpl implements P2pShareController {
         signaledSdp = markIceRestartSdp(signaledSdp, '1');
       }
       signaledSdp = this.annotateRecoveryOffer(session, signaledSdp);
+      this.bindBrowserPunch(session,signaledSdp);
       this.deps.signaling.sendOffer(session.identity, signaledSdp, session.generation, session.turnProvider);
       session.offerSent = true;
       this.flushLocalCandidates(session);
@@ -1256,6 +1282,7 @@ class P2pShareControllerImpl implements P2pShareController {
       }
     } else if (state === 'failed') {
       session.transportConnected = false;
+      if (session.state === 'negotiating' && this.deps.signaling.isPunchActive?.(session.identity, session.generation)) return;
       this.fallback(session, 'ice-failed');
     } else if (state === 'checking') {
       // A live candidate-pair check is real progress: a slow-but-viable path
@@ -1297,6 +1324,11 @@ class P2pShareControllerImpl implements P2pShareController {
    */
   private async handleNegotiationTimeout(session: ViewerSession): Promise<void> {
     if (session.state !== 'negotiating' || session.mediaReadyConfirmed) return;
+    if (this.deps.signaling.isPunchActive?.(session.identity, session.generation)) {
+      this.clearNegotiationTimer(session);
+      session.negotiationTimer = setTimeout(() => { void this.handleNegotiationTimeout(session); }, P2P_ICE_NEGOTIATION_PROGRESS_TIMEOUT_MS);
+      return;
+    }
     if (session.route === 'ipv4-direct') {
       this.fallback(session, 'negotiation-timeout');
       return;
@@ -1573,7 +1605,7 @@ class P2pShareControllerImpl implements P2pShareController {
       return;
     }
     this.clearTimers(session);
-    this.closePc(session);
+    this.closePc(session, reason);
     this.transition(session, 'livekit-fallback');
     this.deps.onViewerFallback?.(session.identity);
   }
@@ -1611,8 +1643,15 @@ class P2pShareControllerImpl implements P2pShareController {
     this.closePc(session);
   }
 
-  private closePc(session: ViewerSession): void {
+  private bindBrowserPunch(session: ViewerSession, sdp: string): void {
+    if (session.route === 'turn' || this.deps.iceTransportPolicy === 'relay') return;
+    this.deps.signaling.registerPunch?.(session.identity,session.generation,'sharer',sdp,
+      browserPunchPath(session.pc,'sharer',() => !!session.remoteControl?.detach && session.remoteControl.channel.readyState === 'open'),session.route === 'ipv4-direct');
+  }
+
+  private closePc(session: ViewerSession, reason?: string): void {
     if (session.pcClosed) return;
+    this.deps.signaling.releasePunch?.(session.identity, session.generation, reason);
     session.pcClosed = true;
     clearTimeout(session.iceRestartAttempt?.timer);
     session.remoteControl?.detach?.();

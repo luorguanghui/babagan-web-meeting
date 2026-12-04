@@ -33,7 +33,8 @@ it('forwards GStreamer ICE completion, cursor and motion events without stopping
     const restored = { type: 'cursor-mode-applied', epoch: 2, showCursor: true, rtpTimestamp: 0x10 };
     const available = { type: 'cursor-available', epoch: 2 };
     const motion = { type: 'control-motion', message: '{"type":"motion","sequence":1,"after":0,"x":300,"y":200}' };
-    const events = [endOfMedia, endOfGathering, complete, hidden, changed, unavailable, restored, available, motion];
+    const progress = { type: 'video-progress', runningTimeUs: 500_010 };
+    const events = [endOfMedia, endOfGathering, complete, hidden, changed, unavailable, restored, available, motion, progress];
     for (const event of events) stdout.write(JSON.stringify(event) + '\n');
     expect(onEvent.mock.calls).toEqual(events.map(event => [event]));
     expect(kill).not.toHaveBeenCalled();
@@ -235,9 +236,8 @@ it('refreshes a connected legacy still frame after a delta without replaying an 
     readyState: WebSocket.OPEN, bufferedAmount: 0, send: vi.fn(), close: vi.fn(), terminate: vi.fn()
   });
   const capture = (index: number) => encoders.push({ index, frame: Buffer.alloc(384, index), captureUs: Date.now() * 1000 });
-  const encode = ({ index, captureUs, ...frame }: TimedFrame, keyframe: boolean) => {
-    const { frame: _pixels, ...metadata } = frame;
-    output({ ...metadata, index, captureUs, keyframe, data: Buffer.from([index]) });
+  const encode = ({ index, captureUs, refreshEpoch }: TimedFrame, keyframe: boolean) => {
+    output({ index, captureUs, refreshEpoch, keyframe, data: Buffer.from([index]) });
   };
   try {
     capture(0);

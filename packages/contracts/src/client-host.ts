@@ -22,6 +22,8 @@ export interface ClientHostInfo {
   /** This Windows client supports local enrollment and verified personal-device capture. */
   personalDevices?: boolean;
   deviceName?: string;
+  /** Native per-session UDP adapter distributed with this client. */
+  p2pTransport?: 1;
 }
 export type ClientAudioDeviceType = 'default' | 'speaker' | 'earpiece' | 'bluetooth' | 'wired' | 'usb';
 export interface ClientAudioDevice { id: string; label: string; type: ClientAudioDeviceType; }
@@ -41,7 +43,7 @@ export interface ClientHostRequest {
   v: 1; id: string;
   method: 'client.info' | 'meeting.state' | 'microphone.state' | 'update.check' | 'capture.start' | 'capture.signal' | 'capture.stop'
     | 'pictureInPicture.enter' | 'pictureInPicture.exit' | 'pictureInPicture.update'
-    | 'audio.routes' | 'audio.select' | 'audio.bluetoothPermission'
+    | 'audio.routes' | 'audio.select' | 'audio.bluetoothPermission' | 'p2p.command'
     | 'remoteControl.request' | 'remoteControl.input' | 'remoteControl.pulse' | 'remoteControl.stop'
     | 'remoteControl.clipboardRead' | 'remoteControl.clipboardWrite'
     | 'personal.status' | 'personal.enroll' | 'personal.cancelEnrollment' | 'personal.capture' | 'personal.request'

@@ -3,8 +3,22 @@ import { cleanup, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it } from 'vitest';
 import { LanguageProvider } from '../i18n/i18n.js';
 import { WebRtcStatsPanel } from './webrtc-stats-panel.js';
+import type { PunchRecord } from '../meeting/p2p-punch.js';
 
 afterEach(cleanup);
+
+it('shows a failed probe with its generation and no media-switch label', () => {
+  const base = { at: 1000, id: 'viewer-session', peer: 'Bob', generation: 'share-2' };
+  const rows: PunchRecord[] = [
+    { ...base, stage: 'hit' },
+    { ...base, stage: 'fallback', detail: 'media-preflight-timeout' }
+  ];
+  render(<LanguageProvider initialLocale="zh-CN"><WebRtcStatsPanel embedded mode="turn" requestedCodec="auto"
+    punch={{ history: () => rows, subscribe: () => () => {} }} /></LanguageProvider>);
+  expect(screen.getByText('P2P 连接记录')).toBeInTheDocument();
+  expect(screen.getByLabelText('P2P JSON')).toHaveValue(JSON.stringify(rows, null, 2));
+  expect(screen.queryByText('打洞线路承载视频')).not.toBeInTheDocument();
+});
 
 it('shows the recent jitter buffer delay alongside the receive bitrate', () => {
   render(<LanguageProvider initialLocale="zh-CN"><WebRtcStatsPanel embedded mode="p2p" requestedCodec="auto"

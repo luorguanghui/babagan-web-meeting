@@ -18,6 +18,8 @@ import type {
 } from '../../livekit/media-service.js';
 import type { WebhookHandler } from '../../livekit/webhook-handler.js';
 import { P2P_CLOSE_POLICY_VIOLATION } from '../../p2p/signaling-session.js';
+import { P2pRoomRegistry } from '../../p2p/room-registry.js';
+import { PunchWitness } from '../../p2p/punch-witness.js';
 import { SqliteMeetingRepository } from '../../repositories/sqlite-meeting-repository.js';
 import { KeyedMutex } from '../../services/keyed-mutex.js';
 import { HostApplicationService } from '../../services/host-application-service.js';
@@ -31,6 +33,33 @@ describe('P2P signaling websocket endpoint', () => {
 
   beforeEach(async () => { fixture = await createFixture(); });
   afterEach(async () => { await fixture.close(); });
+
+  it('binds punch credentials to an authenticated offer/answer and ignores claimed forwarding headers as UDP evidence', async () => {
+    fixture.registry.configurePunch(config.p2pStunUrls, new PunchWitness('stun:turn.test:3479'));
+    const { slug, hostCookie } = await fixture.createMeeting();
+    const sharer = await fixture.join(slug, 'Sharer'), viewer = await fixture.join(slug, 'Viewer');
+    await fixture.grantShare(slug, hostCookie, sharer.identity);
+    const pub = await fixture.connect(slug, sharer.cookie), sub = await fixture.connect(slug, viewer.cookie,
+      { 'x-forwarded-for': '11.22.33.44', 'cf-connecting-ip': '11.22.33.44' });
+    const pubInbox = collect(pub), subInbox = collect(sub);
+    try {
+      expect(await subInbox.waitFor(m => m.type === 'welcome')).toMatchObject({ punch: true });
+      const generation = 'ice-generation';
+      pub.send(JSON.stringify({ type: 'offer', to: viewer.identity, generation, punch: true, sdp: 'offer' }));
+      expect(await subInbox.waitFor(m => m.type === 'offer')).toMatchObject({ from: sharer.identity, punch: true });
+      sub.send(JSON.stringify({ type: 'answer', to: sharer.identity, generation, punch: true, sdp: 'answer' }));
+      const start = await pubInbox.waitFor(m => m.type === 'punch-start');
+      expect(await subInbox.waitFor(m => m.type === 'punch-start')).toMatchObject({
+        generation, sharer: sharer.identity, viewer: viewer.identity, sessionId: start.sessionId, secret: start.secret
+      });
+      sub.send(JSON.stringify({ type: 'punch-samples', generation, sessionId: start.sessionId, to: sharer.identity,
+        groups: [{ id: 'n0', family: 4, samples: [{ server: 0, ip: '11.22.33.44', port: 44000 }] }] }));
+      expect(await pubInbox.waitFor(m => m.type === 'punch-stop')).toMatchObject({ reason: 'no-verified-public-address' });
+      expect(pubInbox.messages).not.toContainEqual(expect.objectContaining({ type: 'punch-peer' }));
+    } finally {
+      pub.close(); sub.close();
+    }
+  });
 
   it('keeps a mixed three-viewer share online through late trickle ICE after media-ready', async () => {
     const created = await fixture.createMeeting();
@@ -414,6 +443,7 @@ describe('P2P signaling websocket endpoint', () => {
 });
 
 interface P2pFixture {
+  registry: P2pRoomRegistry;
   app: Awaited<ReturnType<typeof buildApp>>;
   db: Database.Database;
   directory: string;
@@ -422,7 +452,7 @@ interface P2pFixture {
   join(slug: string, nickname: string): Promise<{ cookie: string; identity: string }>;
   grantShare(slug: string, hostCookie: string, identity: string): Promise<void>;
   endMeeting(slug: string, hostCookie: string): Promise<void>;
-  connect(slug: string, cookie: string): Promise<WebSocket>;
+  connect(slug: string, cookie: string, headers?: Record<string, string>): Promise<WebSocket>;
   close(): Promise<void>;
 }
 
@@ -448,14 +478,15 @@ async function createFixture(): Promise<P2pFixture> {
   });
   const hosts = new HostApplicationService({ repository, meetings, media, passwords, clock, ids, config, mutex });
   const participants = new ParticipantApplicationService({ repository, media, clock, ids, config });
+  const registry = new P2pRoomRegistry();
   const app = await buildApp({
-    config, meetings, hosts, participants, media, webhooks: new StubWebhookHandler()
+    config, meetings, hosts, participants, media, webhooks: new StubWebhookHandler(), p2p: registry
   });
   await app.listen({ host: '127.0.0.1', port: 0 });
   const port = (app.server.address() as AddressInfo).port;
 
   return {
-    app, db, directory, media,
+    app, db, directory, media, registry,
     async createMeeting() {
       const response = await app.inject({
         method: 'POST', url: '/api/v1/meetings', headers: { origin: config.publicBaseUrl.origin },
@@ -489,10 +520,10 @@ async function createFixture(): Promise<P2pFixture> {
       });
       expect(response.statusCode, response.body).toBe(204);
     },
-    connect(slug, cookie) {
+    connect(slug, cookie, headers) {
       return new Promise((resolve, reject) => {
         const ws = new WebSocket(`ws://127.0.0.1:${port}/api/v1/meetings/${slug}/p2p`, {
-          headers: { cookie, origin: config.publicBaseUrl.origin }
+          headers: { ...headers, cookie, origin: config.publicBaseUrl.origin }
         });
         // Buffer frames from the very start: with ws >= 8.18 the server's
         // first frame (welcome) can be emitted synchronously before 'open',

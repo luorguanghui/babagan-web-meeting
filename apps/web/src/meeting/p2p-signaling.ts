@@ -1,7 +1,9 @@
-import { P2P_CLOSE_PARTICIPANT_SESSION, P2P_TURN_PROVIDERS, CloudflareSfuPublicationSchema, type CloudflareSfuPublication, type P2pRecoveryRoute, type P2pTurnProvider } from '@meeting/contracts';
+import { P2P_CLOSE_PARTICIPANT_SESSION, P2P_TURN_PROVIDERS, CloudflareSfuPublicationSchema, P2pServerMessageSchema,
+  type CloudflareSfuPublication, type P2pClientMessage, type P2pPunchServerMessage, type P2pRecoveryRoute, type P2pTurnProvider } from '@meeting/contracts';
 import { Value } from '@sinclair/typebox/value';
-import type { P2pClientMessage } from '@meeting/contracts';
 import { deserializeIceCandidate } from './p2p-ice.js';
+import { getClientSnapshot } from '../client/client-host.js';
+import { PunchCoordinator, type PunchHooks } from './p2p-punch.js';
 
 /** Interval at which the client pings the server to keep the connection alive. */
 export const P2P_HEARTBEAT_INTERVAL_MS = 25_000;
@@ -36,6 +38,10 @@ function iceRouteKey(message: QueuedP2pMessage): string | undefined {
   const family = address.includes(':') ? 'ipv6' : /^(?:\d+\.){3}\d+$/.test(address) ? 'ipv4' : 'name';
   return JSON.stringify([message.to, message.generation, init.sdpMid ?? init.sdpMLineIndex,
     component, transport.toLowerCase(), family, type]);
+}
+
+function isGatherEnd(candidate: string | null): boolean {
+  return candidate === null || candidate === '' || (candidate.startsWith('{') && deserializeIceCandidate(candidate).candidate === '');
 }
 
 export interface Peer {
@@ -105,6 +111,18 @@ export function buildP2pSignalingUrl(slug: string, pageLocation: { protocol: str
  * client restores its view of the room without replaying individual events.
  */
 export class P2pSignalingClient {
+  readonly punch: PunchCoordinator;
+  private punchSupported = false;
+  private punchedOffer?: {peer:string;generation:string};
+  private readonly enhancedOffers = new Set<string>();
+  readonly registerPunch: NonNullable<PunchHooks['registerPunch']> = (peer,generation,role,sdp,path,ipv4Only,remoteSdp) => {
+    if (this.ready && this.punchSupported && (role === 'sharer' ||
+      (this.punchedOffer?.peer === peer && this.punchedOffer.generation === generation))) {
+      this.punch.register(peer,generation,role,sdp,path,ipv4Only,remoteSdp);
+    }
+  };
+  releasePunch(peer: string, generation: string, reason?: string) { this.punch.release(peer, generation, reason); }
+  isPunchActive(peer: string, generation: string) { return this.punch.active(peer,generation); }
   private readonly createWebSocket: (url: string) => P2pWebSocket;
   private readonly pageLocation: { protocol: string; host: string };
   private readonly heartbeatIntervalMs: number;
@@ -137,6 +155,10 @@ export class P2pSignalingClient {
     private readonly events: P2pSignalingEvents,
     dependencies: P2pSignalingDependencies = {}
   ) {
+    this.punch = new PunchCoordinator(identity,() => {
+      const {host,info} = getClientSnapshot();
+      return info?.p2pTransport === 1 ? host : undefined;
+    }, message => { if (this.ready) this.sendEphemeral(message); });
     this.createWebSocket = dependencies.createWebSocket
       ?? ((url) => new WebSocket(url) as unknown as P2pWebSocket);
     this.pageLocation = dependencies.location ?? window.location;
@@ -178,14 +200,25 @@ export class P2pSignalingClient {
   }
 
   sendOffer(to: string, sdp: string, generation?: string, turnProvider?: P2pTurnProvider): void {
-    this.sendOrQueue(buildOfferMessage(to, sdp, generation, turnProvider));
+    this.sendDescription(buildOfferMessage(to, sdp, generation, turnProvider));
   }
 
   sendAnswer(to: string, sdp: string, generation?: string): void {
-    this.sendOrQueue(generation === undefined ? { type: 'answer', to, sdp } : { type: 'answer', to, sdp, generation });
+    this.sendDescription(generation === undefined ? { type: 'answer', to, sdp } : { type: 'answer', to, sdp, generation });
+  }
+
+  private sendDescription(message: Extract<QueuedP2pMessage, {type: 'offer' | 'answer'}>): void {
+    if (!this.punch.registered(message.to, message.generation)) { this.sendOrQueue(message); return; }
+    // A pre-gathered description may declare the bundle complete before the native candidate arrives.
+    const sdp = message.sdp.replace(/^a=end-of-candidates\r?(?:\n|$)/gm, '');
+    this.sendOrQueue({...message, sdp, punch: true});
+    if (sdp !== message.sdp) this.sendIce(message.to, null, message.generation);
   }
 
   sendIce(to: string, candidate: string | null, generation?: string): void {
+    if (isGatherEnd(candidate) && this.punch.deferEnd(to,generation,() => {
+      if (this.ready) this.sendEphemeral({type:'ice',to,candidate:null,generation});
+    },true)) return;
     this.sendOrQueue(generation === undefined ? { type: 'ice', to, candidate } : { type: 'ice', to, candidate, generation });
   }
 
@@ -259,6 +292,7 @@ export class P2pSignalingClient {
     this.closed = true;
     this.ready = false;
     this.socketOpen = false;
+    this.punch.close();
     this.outboundQueue.length = 0;
     this.removeVisibilityListener();
     this.cancelReconnect();
@@ -338,6 +372,7 @@ export class P2pSignalingClient {
         this.ready = true;
         this.iceRestartSupported = message.iceRestart === true;
         this.routeRetrySupported = message.routeRetry === true;
+        this.punchSupported = message.punch === true;
         this.lastPongAt = Date.now();
         this.flushOutboundQueue();
         if (message.screenSfu === null || Value.Check(CloudflareSfuPublicationSchema, message.screenSfu)) this.events.onScreenSfu?.(message.screenSfu as CloudflareSfuPublication | null);
@@ -356,6 +391,11 @@ export class P2pSignalingClient {
         break;
       case 'peer-left': {
         const peer = message.peer;
+        if (isIdentity(peer)) this.punch.release(peer.identity);
+        if (isIdentity(peer) && peer.identity === this.punchedOffer?.peer) {
+          this.punchedOffer = undefined;
+          this.enhancedOffers.clear();
+        }
         if (isIdentity(peer)) this.events.onPeerLeft({ identity: peer.identity });
         break;
       }
@@ -363,6 +403,9 @@ export class P2pSignalingClient {
         this.lastPongAt = Date.now();
         break;
       case 'share-gone':
+        this.punchedOffer = undefined;
+        this.enhancedOffers.clear();
+        this.punch.reset('share-ended');
         this.events.onShareGone();
         break;
       case 'error':
@@ -370,6 +413,13 @@ export class P2pSignalingClient {
         break;
       case 'offer':
         if (from !== undefined && typeof message.sdp === 'string') {
+          if (this.punchSupported && message.punch === true && typeof message.generation === 'string') {
+            const key = JSON.stringify([from, message.generation]);
+            if (this.enhancedOffers.has(key)) break;
+            if (this.enhancedOffers.size >= 256) this.enhancedOffers.delete(this.enhancedOffers.values().next().value!);
+            this.enhancedOffers.add(key);
+          }
+          this.punchedOffer = message.punch === true && typeof message.generation === 'string' ? {peer:from,generation:message.generation} : undefined;
           const turnProvider = isP2pTurnProvider(message.turnProvider) ? message.turnProvider : undefined;
           if (typeof message.generation === 'string') {
             if (turnProvider === undefined) this.events.onOffer(from, message.sdp, message.generation);
@@ -383,6 +433,12 @@ export class P2pSignalingClient {
         break;
       case 'answer':
         if (from !== undefined && typeof message.sdp === 'string') {
+          if (typeof message.generation === 'string') {
+            if (message.punch === true) {
+              if (!this.punch.answer(from, message.generation, message.sdp)) break;
+            }
+            else this.punch.release(from,message.generation);
+          }
           if (typeof message.generation === 'string') this.events.onAnswer(from, message.sdp, message.generation);
           else this.events.onAnswer(from, message.sdp);
         }
@@ -390,6 +446,8 @@ export class P2pSignalingClient {
       case 'ice': {
         const candidate = message.candidate;
         if (from !== undefined && (typeof candidate === 'string' || candidate === null)) {
+          const gen = typeof message.generation === 'string' ? message.generation : undefined;
+          if (gen && isGatherEnd(candidate) && this.punch.deferEnd(from,gen,() => this.events.onIce(from,null,gen))) break;
           if (typeof message.generation === 'string') this.events.onIce(from, candidate, message.generation);
           else this.events.onIce(from, candidate);
         }
@@ -418,7 +476,15 @@ export class P2pSignalingClient {
         break;
       case 'bye':
         if (from !== undefined) {
+          this.punch.release(from);
           this.events.onBye(from, typeof message.reason === 'string' ? message.reason : undefined);
+        }
+        break;
+      case 'punch-start':
+      case 'punch-peer':
+      case 'punch-stop':
+        if (this.punchSupported && this.ready && Value.Check(P2pServerMessageSchema,message)) {
+          this.punch.receive(message as P2pPunchServerMessage);
         }
         break;
       default:
@@ -475,7 +541,12 @@ export class P2pSignalingClient {
 
   private flushOutboundQueue(): void {
     while (this.ready && this.socket !== undefined && this.outboundQueue.length > 0) {
-      const message = this.outboundQueue[0];
+      let message = this.outboundQueue[0];
+      if ((message.type === 'offer' || message.type === 'answer') && message.punch
+        && (!this.punchSupported || !this.punch.registered(message.to,message.generation))) {
+        message = { ...message };
+        delete message.punch;
+      }
       if ('route' in message && !this.routeRetrySupported) { this.outboundQueue.shift(); continue; }
       if (message.type === 'retry' && message.iceRestartGeneration !== undefined && !this.iceRestartSupported) {
         this.outboundQueue.shift();
@@ -493,6 +564,10 @@ export class P2pSignalingClient {
   private markDisconnected(): void {
     if (!this.ready) return;
     this.ready = false;
+    this.punchSupported = false;
+    this.punchedOffer = undefined;
+    this.enhancedOffers.clear();
+    this.punch.reset('signaling-disconnected');
     this.events.onDisconnected?.();
   }
 
@@ -589,7 +664,7 @@ function buildOfferMessage(
   sdp: string,
   generation?: string,
   turnProvider?: P2pTurnProvider
-): QueuedP2pMessage {
+): Extract<QueuedP2pMessage,{type:'offer'}> {
   const base = generation === undefined
     ? { type: 'offer', to, sdp } as const
     : { type: 'offer', to, sdp, generation } as const;

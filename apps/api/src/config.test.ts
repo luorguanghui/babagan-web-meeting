@@ -20,6 +20,25 @@ const validEnv = (overrides: Record<string, string | undefined> = {}) => ({
 });
 
 describe('loadConfig', () => {
+  it('enables authenticated punch only with a configured UDP witness or an explicitly direct WS listener', () => {
+    expect(loadConfig(validEnv()).p2pPunch).toBeUndefined();
+    expect(loadConfig(validEnv({ P2P_PUNCH_WITNESS_URL: 'stun:[2400::1]:3479' })).p2pPunch)
+      .toEqual({ witnessUrl: 'stun:[2400::1]:3479', directSocket: false });
+    expect(loadConfig(validEnv({ P2P_PUNCH_DIRECT_SOCKET: 'true' })).p2pPunch?.directSocket).toBe(true);
+    const custom = ['stun:stun2.test:3478', 'stun:[2400::1]:19302', 'stun:stun3.test:3480'];
+    const enabled = { P2P_PUNCH_WITNESS_URL: 'stun:turn.test:3479' };
+    const settings = loadConfig(validEnv({ ...enabled, P2P_PUNCH_STUN_URLS: custom.join(',') }));
+    expect(settings.p2pPunch?.stunUrls).toEqual(custom);
+    expect(settings.p2pStunUrls).toEqual(['stun:stun1.example.test:3478']);
+    for (const urls of ['stun:x', 'turn:x:3478', 'stuns:x:5349', 'stun:x:70000', 'stun:x:3478,stun:x:3478',
+      Array.from({ length: 9 }, (_, i) => 'stun:s' + i + ':3478').join(',')]) {
+      expect(() => loadConfig(validEnv({ ...enabled, P2P_PUNCH_STUN_URLS: urls }))).toThrow(/P2P_PUNCH_STUN_URLS/);
+    }
+    for (const url of ['https://test', 'turn:x:3478', 'stuns:x', 'stun:x:0', 'stun:user@server']) {
+      expect(() => loadConfig(validEnv({ P2P_PUNCH_WITNESS_URL: url }))).toThrow(/P2P_PUNCH_WITNESS_URL/);
+    }
+    expect(() => loadConfig(validEnv({ P2P_PUNCH_DIRECT_SOCKET: 'yes' }))).toThrow(/P2P_PUNCH_DIRECT_SOCKET/);
+  });
   it('requires PUBLIC_BASE_URL in production', () => {
     expect(() => loadConfig({ NODE_ENV: 'production' })).toThrow(/PUBLIC_BASE_URL/);
   });

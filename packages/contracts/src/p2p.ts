@@ -40,7 +40,47 @@ const CandidateSchema = Type.Union([
   Type.Null()
 ]);
 
+const PunchSecretSchema = Type.String({ pattern: '^[A-Za-z0-9_-]{43}$' });
+const PunchIdSchema = Type.String({ pattern: '^[a-f0-9-]{36}$' });
+const PunchGroupIdSchema = Type.String({ pattern: '^[a-zA-Z0-9_.:-]{1,64}$' });
+const punchGroup = { id: PunchGroupIdSchema, proof: Type.Optional(PunchSecretSchema) };
+const punchEndpoint = { ip: Type.String({ minLength: 2, maxLength: 45 }), port: Type.Integer({ minimum: 1024, maximum: 65535 }) };
+export const P2pPunchGroupSchema = Type.Union([
+  Type.Object({ ...punchGroup, family: Type.Union([Type.Literal(4), Type.Literal(6)]),
+    samples: Type.Array(Type.Object({ server: Type.Integer({ minimum: 0, maximum: 7 }), ...punchEndpoint },
+      { additionalProperties: false }), { minItems: 1, maxItems: 8 })
+  }, { additionalProperties: false }),
+  Type.Object({ ...punchGroup, host: Type.Literal(true), family: Type.Literal(6),
+    samples: Type.Array(Type.Object({ server: Type.Literal(-1), ...punchEndpoint },
+      { additionalProperties: false }), { minItems: 1, maxItems: 1 })
+  }, { additionalProperties: false })
+]);
+export type P2pPunchGroup = Static<typeof P2pPunchGroupSchema>;
+const PunchGroupsSchema = Type.Array(P2pPunchGroupSchema, { maxItems: 16 });
+const punchClientBinding = { sessionId: PunchIdSchema, generation: GenerationSchema, to: IdentitySchema };
+const punchServerBinding = {
+  sessionId: PunchIdSchema, generation: GenerationSchema, sharer: IdentitySchema, viewer: IdentitySchema
+};
+export const P2pPunchServerMessageSchema = Type.Union([
+  Type.Object({
+    type: Type.Literal('punch-start'), ...punchServerBinding,
+    secret: PunchSecretSchema, stunUrls: Type.Array(Type.String({ maxLength: 512 }), { minItems: 1, maxItems: 8 }),
+    witness: Type.Optional(Type.Object({
+      url: Type.String({ minLength: 6, maxLength: 512 }),
+      token: Type.String({ pattern: '^[a-f0-9]{64}$' })
+    }, { additionalProperties: false }))
+  }, { additionalProperties: false }),
+  Type.Object({ type: Type.Literal('punch-peer'), ...punchServerBinding, groups: PunchGroupsSchema,
+    localIds: Type.Array(PunchGroupIdSchema, { minItems: 1, maxItems: 16 }) }, { additionalProperties: false }),
+  Type.Object({
+    type: Type.Literal('punch-stop'), ...punchServerBinding, reason: Type.String({ minLength: 1, maxLength: 80 })
+  }, { additionalProperties: false })
+]);
+export type P2pPunchServerMessage = Static<typeof P2pPunchServerMessageSchema>;
+
 export const P2pClientMessageSchema = Type.Union([
+  Type.Object({ type: Type.Literal('punch-samples'), ...punchClientBinding, groups: PunchGroupsSchema }, { additionalProperties: false }),
+  Type.Object({ type: Type.Literal('punch-cancel'), ...punchClientBinding }, { additionalProperties: false }),
   Type.Object({
     type: Type.Literal('hello'),
     participantIdentity: IdentitySchema
@@ -49,6 +89,7 @@ export const P2pClientMessageSchema = Type.Union([
     type: Type.Literal('offer'),
     to: IdentitySchema,
     sdp: SdpSchema,
+    punch: Type.Optional(Type.Literal(true)),
     generation: Type.Optional(GenerationSchema),
     turnProvider: Type.Optional(Type.Literal('coturn'))
   }, { additionalProperties: false }),
@@ -56,6 +97,7 @@ export const P2pClientMessageSchema = Type.Union([
     type: Type.Literal('answer'),
     to: IdentitySchema,
     sdp: SdpSchema,
+    punch: Type.Optional(Type.Literal(true)),
     generation: Type.Optional(GenerationSchema)
   }, { additionalProperties: false }),
   Type.Object({
@@ -94,12 +136,14 @@ export const P2pClientMessageSchema = Type.Union([
 export type P2pClientMessage = Static<typeof P2pClientMessageSchema>;
 
 export const P2pServerMessageSchema = Type.Union([
+  P2pPunchServerMessageSchema,
   Type.Object({
     type: Type.Literal('screen-sfu'),
     publication: Type.Union([CloudflareSfuPublicationSchema, Type.Null()])
   }, { additionalProperties: false }),
   Type.Object({
     type: Type.Literal('welcome'),
+    punch: Type.Optional(Type.Literal(true)),
     iceRestart: Type.Optional(Type.Literal(true)),
     routeRetry: Type.Optional(Type.Literal(true)),
     screenSfu: Type.Optional(Type.Union([CloudflareSfuPublicationSchema, Type.Null()])),

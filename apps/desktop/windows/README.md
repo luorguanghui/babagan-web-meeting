@@ -6,12 +6,14 @@ Minimizing or closing the meeting window leaves Babagan running in the Windows n
 
 The native updater resolves the HTTPS origin on available Ethernet and Wi-Fi adapters, including the Windows PPPoE interface when the active dial-up entry and its negotiated address match that interface. Each outbound connection is bound to the adapter that resolved the origin. This supports TUN setups that own the default route and return synthetic DNS addresses. Certificate validation and signed update verification use the official Babagan origin. The updater reports a connection error when Windows requires a proxy for the request or no eligible adapter can reach the origin. The home page, API, and signaling connections follow WebView2's Windows routing. [Windows PPPoE connections](https://learn.microsoft.com/en-us/windows/win32/rras/point-to-point-protocol-over-ethernet-connections) · [Windows interface-scoped DNS](https://learn.microsoft.com/en-us/windows/desktop/api/windns/ns-windns-dns_query_request) · [Windows VPN routing](https://learn.microsoft.com/en-us/windows/security/operating-system-security/network-security/vpn/vpn-routing)
 
-Build from the repository root with PowerShell 7. This example reproduces the Windows 0.1.33 package. For a new release, choose a sequence above the current signed feed.
+Build the Windows 0.1.52 package from the repository root with PowerShell 7. Install Go 1.23 or later and Visual Studio C++ x64 Build Tools. Add `go.exe` to PATH or set `BABAGAN_GO` to its absolute path. For a new release, choose a sequence above the current signed feed.
 
 ```powershell
 ./scripts/prepare-gstreamer-runtime.ps1
-./scripts/build-desktop-client.ps1 -Sequence 34 -GStreamerRuntime output/gstreamer-portable
+./scripts/build-desktop-client.ps1 -Sequence 53 -GStreamerRuntime output/gstreamer-portable
 ```
+
+The GStreamer build also compiles libnice 0.1.24 for the native UDP adapter with MSVC x64, Python 3.12 and Git. It compares export ordinals and imported DLLs with the stock library and verifies which DLL webrtcbin actually loads. The ZIP and installer include the source archive, patch, rebuild instructions and licenses under `sources/libnice/`.
 
 The build pins and verifies the WebView2 SDK NuGet archive and embeds the repository's **public** update key. It requires the existing workspace Node dependencies and the Windows .NET Framework compiler; it does not require a .NET SDK or install a global runtime. The private release key is never packaged.
 

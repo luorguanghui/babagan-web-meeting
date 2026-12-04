@@ -1,0 +1,182 @@
+import { describe, expect, it, vi } from 'vitest';
+import { bundleCredentials, browserPunchPath, PunchCoordinator, type PunchPath } from './p2p-punch.js';
+import type { ClientHostEvent, P2pPunchServerMessage } from '@meeting/contracts';
+import type { ClientHost } from '../client/host-bridge.js';
+
+const sdp = (u: string) =>
+  'v=0\r\na=group:BUNDLE v a\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=mid:v\r\na=ice-ufrag:' +
+  u +
+  '\r\na=ice-pwd:abcdefghijklmnopqrstuvwxyz012345\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:a\r\n';
+const binding = {
+  sessionId: '23333aaa-ee44-4fd5-8092-030303030303',
+  sharer: 'alice',
+  viewer: 'bob',
+  generation: 'g'
+};
+const start = {
+  ...binding,
+  type: 'punch-start',
+  secret: 'a'.repeat(43),
+  stunUrls: ['stun:stun.example:3478']
+} as P2pPunchServerMessage;
+
+describe('meeting native ICE adapter', () => {
+  it('keeps the accepted BUNDLE transport when an optional m-line is rejected', () => {
+    const answer = sdp('ours') + 'm=application 0 UDP/DTLS/SCTP webrtc-datachannel\r\na=mid:data\r\n';
+    expect(bundleCredentials(answer)).toMatchObject({ufrag:'ours',index:0,mid:'v'});
+  });
+  it('binds the BUNDLE transport and refuses ambiguous media transports', () => {
+    expect(bundleCredentials(sdp('ours'))).toMatchObject({ ufrag: 'ours', index: 0, mid: 'v' });
+    expect(bundleCredentials(sdp('ours').replace('a=group:BUNDLE v a\r\n', ''))).toBeUndefined();
+  });
+  it('binds media evidence to the video transport selected pair', async () => {
+    const entries = [
+      { id: 't', type: 'transport', selectedCandidatePairId: 'vp' },
+      { id: 'tp', type: 'transport', selectedCandidatePairId: 'other' },
+      { id: 'vp', type: 'candidate-pair', state: 'succeeded', localCandidateId: 'l', remoteCandidateId: 'r' },
+      { id: 'l', type: 'local-candidate', candidateType: 'host' },
+      { id: 'r', type: 'remote-candidate', candidateType: 'host', address: '192.168.1.4', port: 5000 },
+      { id: 'v', type: 'inbound-rtp', kind: 'video', transportId: 't', framesDecoded: 7 }
+    ];
+    const pc = { getStats: async () => new Map(entries.map((v) => [v.id, v])) } as unknown as RTCPeerConnection;
+    expect(await browserPunchPath(pc, 'viewer').inspect()).toMatchObject({
+      path: 'direct',
+      ip: '192.168.1.4',
+      port: 5000,
+      video: 7
+    });
+  });
+  it('drops duplicate or stale starts, cancels a closed generation and ignores a late hit', async () => {
+    vi.useFakeTimers();
+    try {
+      let receive: ((event: ClientHostEvent) => void) | undefined;
+      const host = {
+        platform: 'windows',
+        request: vi.fn(async () => ({ ok: true })),
+        subscribe: (fn: typeof receive) => {
+          receive = fn;
+          return () => {};
+        }
+      } as unknown as ClientHost;
+      const send = vi.fn();
+      const c = new PunchCoordinator('bob', () => host, send);
+      const path: PunchPath = { inspect: async () => ({ path: 'unknown' }), add: vi.fn() };
+      c.register('alice', 'g', 'viewer', sdp('ours'), path, false, sdp('theirs'));
+      c.receive({ ...start, generation: 'old' });
+      c.receive(start);
+      c.receive(start);
+      await vi.advanceTimersByTimeAsync(1500);
+      expect(host.request).toHaveBeenCalledTimes(1);
+      expect(host.request).toHaveBeenCalledWith('p2p.command', {
+        command: expect.objectContaining({ op: 'start', id: binding.sessionId, remoteUfrag: 'theirs' })
+      });
+      c.release('alice', 'old');
+      expect(send).not.toHaveBeenCalled();
+      c.release('alice', 'g');
+      expect(send).toHaveBeenCalledWith({
+        type: 'punch-cancel',
+        to: 'alice',
+        generation: 'g',
+        sessionId: binding.sessionId
+      });
+      receive?.({
+        v: 1,
+        event: 'p2p.event',
+        data: { event: 'hit', id: binding.sessionId, ip: '127.0.0.1', port: 54321 }
+      });
+      expect(path.add).not.toHaveBeenCalled();
+      c.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+  it('prefers an existing direct pair before starting native sampling', async () => {
+    vi.useFakeTimers();
+    try {
+      const request = vi.fn();
+      const host = { platform: 'windows', request, subscribe: () => () => {} } as unknown as ClientHost;
+      const coordinator = new PunchCoordinator('bob', () => host, vi.fn());
+      coordinator.register(
+        'alice',
+        'g',
+        'viewer',
+        sdp('ours'),
+        {
+          inspect: async () => ({ path: 'direct', ip: '2001:db8::2', port: 60000 }),
+          add: vi.fn()
+        },
+        false,
+        sdp('theirs')
+      );
+      coordinator.receive(start);
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(request).not.toHaveBeenCalled();
+      expect(coordinator.history().at(-1)?.stage).toBe('direct');
+      coordinator.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+  it('does not claim video or control until the selected route and both media counters advance', async () => {
+    vi.useFakeTimers();
+    try {
+      let receive!: (event: ClientHostEvent) => void;
+      const host = {
+        platform: 'windows',
+        request: vi.fn(async () => ({ ok: true })),
+        subscribe: (fn: typeof receive) => {
+          receive = fn;
+          return () => {};
+        }
+      } as unknown as ClientHost;
+      const coordinator = new PunchCoordinator('bob', () => host, vi.fn());
+      let video = 10;
+      let selected = false;
+      coordinator.register(
+        'alice',
+        'g',
+        'viewer',
+        sdp('ours'),
+        {
+          inspect: async () => ({
+            path: selected ? 'direct' : 'relay',
+            ip: '2001:db8:0:0:0:0:0:1',
+            port: 49000,
+            control: true,
+            video
+          }),
+          add: vi.fn()
+        },
+        false,
+        sdp('theirs')
+      );
+      const native = (data: Record<string, unknown>) =>
+        receive({ v: 1, event: 'p2p.event', data: { ...data, id: binding.sessionId } });
+      coordinator.receive(start);
+      await vi.advanceTimersByTimeAsync(1000);
+      native({ event: 'hit', ip: '2001:db8::1', port: 49000 });
+      native({ event: 'media', kind: 'rtp', direction: 'in', packets: 30 });
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(coordinator.history().map((r) => r.stage)).toEqual(['sampling', 'hit']);
+      selected = true;
+      await vi.advanceTimersByTimeAsync(1000);
+      video++;
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(coordinator.history().at(-1)?.stage).toBe('selected');
+      native({ event: 'media', kind: 'rtp', direction: 'in', packets: 38 });
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(
+        coordinator
+          .history()
+          .slice(-2)
+          .map((r) => r.stage)
+      ).toEqual(['media', 'control']);
+      const log = JSON.stringify(coordinator.history());
+      expect(log).not.toContain('abcdefghijklmnopqrstuvwxyz');
+      expect(log).not.toContain('a'.repeat(43));
+      coordinator.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});

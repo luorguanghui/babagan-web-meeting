@@ -15,6 +15,11 @@ $env:ANDROID_HOME = Join-Path $DevelopmentRoot 'android-sdk'
 $env:ANDROID_SDK_ROOT = $env:ANDROID_HOME
 $env:GRADLE_USER_HOME = Join-Path $DevelopmentRoot 'gradle-cache'
 $env:BABAGAN_ANDROID_BUILD_ROOT = Join-Path $DevelopmentRoot 'android-build'
+if (!$env:BABAGAN_GO) {
+    $tool = Get-Command go.exe -ErrorAction SilentlyContinue
+    $env:BABAGAN_GO = if ($tool) { $tool.Source } else { Join-Path $DevelopmentRoot 'go-toolchain/go/bin/go.exe' }
+}
+if (!(Test-Path -LiteralPath $env:BABAGAN_GO)) { throw 'Set BABAGAN_GO to the Go compiler (1.23+).' }
 $tasks = @('assemble' + $Configuration)
 if (!$SkipTests) { $tasks += @('testDebugUnitTest','lintDebug') }
 & $gradle -p (Join-Path $repo 'apps\android') --no-daemon @tasks

@@ -100,6 +100,20 @@ afterEach(() => {
 });
 
 describe('p2p signaling client', () => {
+  it('replays standard SDP when a failed enhanced offer reconnects to an older signaling service', async () => {
+    const client = createClient();
+    const socket = await connectClient(client);
+    socket.message({ type: 'welcome', peers: [], punch: true });
+    vi.spyOn(client.punch, 'registered').mockReturnValue(true);
+    vi.spyOn(socket, 'send').mockImplementationOnce(() => { throw new Error('connection dropped'); });
+    client.sendOffer('viewer', 'sdp', 'g');
+    socket.fail();
+    await vi.advanceTimersByTimeAsync(1_000);
+    const replacement = lastSocket();
+    replacement.open();
+    replacement.message({ type: 'welcome', peers: [] });
+    expect(replacement.sent).toContainEqual({ type: 'offer', to: 'viewer', sdp: 'sdp', generation: 'g' });
+  });
   it('recovers SFU discovery from welcome and forwards withdrawal', async () => {
     const events = eventHandlers(); events.onScreenSfu = vi.fn(); const client = createClient(events);
     const connecting = client.connect(); const socket = lastSocket(); socket.open();

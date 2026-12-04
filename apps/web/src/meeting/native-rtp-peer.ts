@@ -48,6 +48,8 @@ export interface NativeRtpState {
   localCandidateType?: RTCIceCandidateType;
   remoteCandidateType?: RTCIceCandidateType;
   selectedAddressFamily?: 'IPv4' | 'IPv6';
+  selectedRemoteIp?: string;
+  selectedRemotePort?: number;
 }
 
 export interface NativeRtpVideoStats {
@@ -128,6 +130,7 @@ export class NativeRtpPeer {
   private cursorOffered = false;
   private motionOffered = false;
   private videoStats?: NativeRtpVideoStats;
+  private videoRunningTimeUs?: number;
   private readonly controlListeners = new Set<{ message(data: unknown, lane?: 'motion'): void; refresh(): void }>();
   private readonly cursorListeners = new Set<(event: RemoteCaptureCursorEvent) => void>();
 
@@ -173,15 +176,16 @@ export class NativeRtpPeer {
   }
 
   getVideoStats(): NativeRtpVideoStats | undefined { return this.videoStats; }
+  getVideoRunningTimeUs(): number | undefined { return this.videoRunningTimeUs; }
 
-  candidate(candidate: RTCIceCandidateInit | null): boolean {
+  candidate(candidate: RTCIceCandidateInit | null, punchAdapter = false): boolean {
     // The browser sends the final null after any per-media empty candidate
     // markers. Browser candidates can identify a media line by MID alone.
     if (candidate === null) return this.send({ type: 'candidate', candidate: null });
     if (!candidate.candidate) return true;
     const sdpMLineIndex = iceCandidateMediaIndex(candidate, this.remoteSdp);
     if (sdpMLineIndex === undefined) return true;
-    return this.send({ type: 'candidate', candidate: { ...candidate, sdpMLineIndex } });
+    return this.send({ type: 'candidate', candidate: { ...candidate, sdpMLineIndex }, ...(punchAdapter ? { punchAdapter: true } : {}) });
   }
   bitrate(maxBitrate: number): void {
     if (this.settings.maxBitrate === maxBitrate) return;
@@ -282,11 +286,16 @@ export class NativeRtpPeer {
         this.state = { connectionState, iceConnectionState, iceGatheringState, direct: message.direct === true,
           localCandidateType: member(message.localCandidateType, candidateTypes),
           remoteCandidateType: member(message.remoteCandidateType, candidateTypes),
+          selectedRemoteIp: typeof message.selectedRemoteIp === 'string' ? message.selectedRemoteIp : undefined,
+          selectedRemotePort: counter(message.selectedRemotePort),
           selectedAddressFamily: member(message.selectedAddressFamily, ['IPv4', 'IPv6'] as const) };
         this.refreshControl();
         this.events.state(this.state);
         break;
       }
+      case 'video-progress':
+        this.videoRunningTimeUs = counter(message.runningTimeUs);
+        break;
       case 'gpu-stats': {
         // Keep encoded byte counts separate from on-wire RTP throughput.
         const stats = { capturedFrames: counter(message.capturedFrames), encodedFrames: counter(message.encodedFrames),

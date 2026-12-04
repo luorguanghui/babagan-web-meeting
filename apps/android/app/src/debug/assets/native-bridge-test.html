@@ -11,6 +11,15 @@ const video=document.querySelector('video');function frame(){frames++;if(!stoppe
 async function run(){try{
 document.querySelector('#start').disabled=true;document.querySelector('#status').textContent='Connecting';
 const info=await request('client.info');await request('meeting.state',{joined:true});session=crypto.randomUUID();
+if(info.p2pTransport!==1)throw new Error('Packaged UDP worker unavailable');
+const diagnosticId=crypto.randomUUID();
+await request('p2p.command',{command:{op:'start',id:diagnosticId}});
+let bridgeReply;
+for(let wait=0;wait<50&&!bridgeReply;wait++){
+  bridgeReply=events.find(message=>message.event==='p2p.event'&&message.data?.id===diagnosticId);
+  if(!bridgeReply)await new Promise(resolve=>setTimeout(resolve,100));
+}
+if(bridgeReply?.data?.reason!=='invalid-start')throw new Error('Native UDP worker did not answer its private pipe');
 pc=new RTCPeerConnection({iceServers:[]});pc.onicecandidate=event=>request('capture.signal',{sessionId:session,candidate:event.candidate?.toJSON()??null}).catch(()=>{});
 pc.ontrack=event=>{video.srcObject=event.streams[0]??new MediaStream([event.track]);video.play();if(video.requestVideoFrameCallback)video.requestVideoFrameCallback(frame)};
 const mode=new URL(location.href).searchParams.get('mode');const start=await request(mode==='projection'?'capture.start':'capture.test',{sessionId:session,width:1920,height:1080,frameRate:30,audio:false});
@@ -18,7 +27,7 @@ await pc.setRemoteDescription(start.offer);ready=true;for(const candidate of ice
 const answer=await pc.createAnswer();await pc.setLocalDescription(answer);await request('capture.signal',{sessionId:session,description:{type:'answer',sdp:answer.sdp}});
 document.querySelector('#status').textContent='Receiving generated content';
 await new Promise(resolve=>setTimeout(resolve,15000));const reports=await pc.getStats();const inbound=[...reports.values()].filter(item=>item.type==='inbound-rtp'&&item.kind==='video').map(item=>({framesReceived:item.framesReceived,framesDecoded:item.framesDecoded,frameWidth:item.frameWidth,frameHeight:item.frameHeight,framesPerSecond:item.framesPerSecond,bytesReceived:item.bytesReceived}));
-stopped=true;const result={mode,info,start:{width:start.width,height:start.height,frameRate:start.frameRate},connection:pc.connectionState,displayedFrames:frames,inbound};await request('capture.stop',{sessionId:session});pc.close();await request('meeting.state',{joined:false});result.ended=events.some(item=>item.event==='capture.ended');result.passed=frames>30&&inbound.some(item=>item.framesDecoded>30);
+stopped=true;const result={mode,info,workerIpc:true,start:{width:start.width,height:start.height,frameRate:start.frameRate},connection:pc.connectionState,displayedFrames:frames,inbound};await request('capture.stop',{sessionId:session});pc.close();await request('meeting.state',{joined:false});result.ended=events.some(item=>item.event==='capture.ended');result.passed=frames>30&&inbound.some(item=>item.framesDecoded>30);
 document.querySelector('#output').textContent=JSON.stringify(result,null,2);document.querySelector('#status').textContent=result.passed?'PASS':'FAIL';console.log('BABAGAN_TEST '+JSON.stringify(result));
 }catch(error){console.log('BABAGAN_TEST '+JSON.stringify({passed:false,error:String(error)}));document.querySelector('#output').textContent=String(error)}}
 document.querySelector('#start').onclick=run;if(new URL(location.href).searchParams.get('mode')==='synthetic')setTimeout(run,1500);

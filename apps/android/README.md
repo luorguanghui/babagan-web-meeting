@@ -1,6 +1,6 @@
 # Babagan Android client
 
-Android 8.0+ (API 26), targeting API 36. Version 0.1.7 opens `https://meet.babagan.cloud/client?clientVersion=0.1.7` by default. Trusted meeting deep links keep their original URL. The app opens only the trusted meeting origin in its embedded WebView. AndroidX WebKit exposes the `BabaganAndroid` bridge only to that exact origin. Native handlers also require the main frame. Meeting UI, cookies, microphone, viewing and existing network transports remain in the web application.
+Android 8.0+ (API 26), targeting API 36. Version 0.1.9 opens `https://meet.babagan.cloud/client?clientVersion=0.1.9` by default. Trusted meeting deep links keep their original URL. AndroidX WebKit exposes the `BabaganAndroid` bridge to the trusted meeting origin and native handlers require the main frame. The WebView runs the meeting UI. A packaged native worker handles UDP for negotiated enhanced P2P sessions.
 
 Babagan binds its Android app process to a validated physical network that Android permits. It prefers the system's physical default and can switch to another available Ethernet, Wi-Fi, or cellular network. The embedded WebView uses that binding for new connections, and signed update requests use the selected `Network` directly. If direct access is unavailable, the startup page waits and the updater reports the connection error. An active meeting keeps its current page and can reconnect as a permitted network becomes available. Android enforces its VPN and lockdown policy on the binding. [Android network binding](https://developer.android.com/reference/android/net/ConnectivityManager#bindProcessToNetwork(android.net.Network)) · [Android VPN policy](https://developer.android.com/develop/connectivity/vpn#bypass_vpn) · [Chromium WebView architecture](https://chromium.googlesource.com/chromium/src/+/show/main/android_webview/docs/architecture.md)
 
@@ -12,6 +12,8 @@ From the repository root in PowerShell 7:
 ./scripts/setup-android-dev.ps1
 ./scripts/build-android-client.ps1
 ```
+
+Install Go 1.23 or later and put `go.exe` on PATH or set `BABAGAN_GO` to its absolute path. The build script also discovers a Go installation under `%LOCALAPPDATA%/BabaganDevelopment/go-toolchain/go`. The SDK setup installs NDK r28c (28.2.13676358). Gradle links an API 26 PIE executable against Bionic for each supported ABI (arm64-v8a, armeabi-v7a, x86_64, x86). Android extracts `libbabagan_p2p.so` into the installed native library directory.
 
 Tooling is installed under `%LOCALAPPDATA%/BabaganDevelopment`; scripts set process-local environment variables without altering the global PATH. Java 22 works with pinned Gradle 8.13 / Android Gradle Plugin 8.11.1. Dependencies are pinned in `app/build.gradle`. Add `-Emulator` to setup to install an API 35 Google APIs x86_64 image and the emulator. The setup does not modify Windows hypervisor or BIOS settings.
 

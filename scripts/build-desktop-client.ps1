@@ -47,6 +47,19 @@ $sdk = Join-Path $cache "webview2-$sdkVersion"
 if (-not (Test-Path -LiteralPath $sdk)) { [IO.Compression.ZipFile]::ExtractToDirectory($sdkArchive, $sdk) }
 $payload = Join-Path $buildRoot ('payload-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $payload -Force | Out-Null
+$go = $env:BABAGAN_GO
+if (!$go) {
+  $tool = Get-Command go.exe -ErrorAction SilentlyContinue
+  $go = if ($tool) { $tool.Source } else { Join-Path $env:LOCALAPPDATA 'BabaganDevelopment/go-toolchain/go/bin/go.exe' }
+}
+if (!(Test-Path -LiteralPath $go -PathType Leaf)) { throw 'Set BABAGAN_GO to the Go compiler (1.23+).' }
+Push-Location (Join-Path $projectRoot 'apps/p2p-transport')
+try {
+  & $go build -trimpath -buildvcs=false '-ldflags=-s -w' -o (Join-Path $payload 'Babagan.P2pTransport.exe') .
+  if ($LASTEXITCODE -ne 0) { throw 'P2P transport build failed.' }
+  & $go run (Join-Path $PSScriptRoot 'transport-notices.go') $go (Join-Path $payload 'LICENSE-P2pTransport.txt') (Join-Path $payload 'Babagan.P2pTransport.exe')
+  if ($LASTEXITCODE -ne 0) { throw 'Unable to collect licenses for the bundled transport.' }
+} finally { Pop-Location }
 foreach ($file in @('Microsoft.Web.WebView2.Core.dll', 'Microsoft.Web.WebView2.WinForms.dll')) { Copy-Item -LiteralPath (Join-Path $sdk "lib/net462/$file") -Destination $payload }
 Copy-Item -LiteralPath (Join-Path $sdk 'runtimes/win-x64/native/WebView2Loader.dll') -Destination $payload
 Copy-Item -LiteralPath (Join-Path $sdk 'LICENSE.txt') -Destination (Join-Path $payload 'LICENSE-WebView2.txt')
@@ -110,6 +123,14 @@ if ($GStreamerRuntime) {
     }
   }
   $bridgeSource = Join-Path $projectRoot 'apps/native-capture/gstreamer'
+  $niceBuild = Join-Path $buildRoot 'patched-libnice'
+  $niceDll = Join-Path $runtime 'gstreamer/Lib/site-packages/gstreamer_plugins_libs/bin/nice-10.dll'
+  & pwsh -NoProfile -File (Join-Path $PSScriptRoot 'build-patched-libnice.ps1') -GStreamerSdk $gstSdk -VcVars64 $vcvars64 -StockDll $niceDll -Destination $niceBuild
+  if ($LASTEXITCODE -ne 0) { throw 'Bundled libnice build or ABI verification failed.' }
+  Copy-Item -LiteralPath (Join-Path $niceBuild 'nice-10.dll') -Destination $niceDll -Force
+  $sources = New-Item -ItemType Directory -Force -Path (Join-Path $payload 'sources')
+  Copy-Item -Recurse -LiteralPath (Join-Path $niceBuild 'source') -Destination (Join-Path $sources.FullName 'libnice')
+  Add-Content -LiteralPath (Join-Path $payload 'THIRD-PARTY-NOTICES.txt') -Value 'libnice 0.1.24, modified by Babagan for a checked direct UDP candidate. The replaceable shared library is distributed under LGPL-2.1-or-later. Complete original source, Babagan patch, license texts and rebuild script are in sources/libnice/.'
   $bridgeBuild = Join-Path $buildRoot 'adapter-bridge'
   New-Item -ItemType Directory -Path $bridgeBuild -Force | Out-Null
   $bridgeDll = Join-Path $payload 'apps/native-capture/gstreamer/gstbabaganadapterbridge.dll'
@@ -127,6 +148,28 @@ if ($GStreamerRuntime) {
   $bundledPython = Join-Path $runtime 'gstreamer/python.exe'
   & $bundledPython -I -B -c 'from pathlib import Path; import sys; path = Path(sys.argv[1]); sys.path.insert(0, str(path.parent)); from sender import load_gstreamer; _, gst, *_ = load_gstreamer(); assert gst.version()[:3] == (1, 28, 9); assert gst.Plugin.load_file(str(path)); assert gst.ElementFactory.find("babaganadapterbridge")' $bridgeDll
   if ($LASTEXITCODE -ne 0) { throw 'The packaged GStreamer runtime could not load the adapter bridge.' }
+  # Resolve the actual process module after webrtcbin creates its ICE agent.
+  $checkNice = @'
+import ctypes
+from pathlib import Path
+import sys
+sys.path.insert(0, str(Path(sys.argv[1]).parent))
+from sender import load_gstreamer
+_, Gst, *_ = load_gstreamer()
+peer = Gst.ElementFactory.make("webrtcbin")
+assert peer is not None
+kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+kernel.GetModuleHandleW.argtypes = [ctypes.c_wchar_p]
+kernel.GetModuleHandleW.restype = ctypes.c_void_p
+kernel.GetModuleFileNameW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_uint32]
+name = ctypes.create_unicode_buffer(32768)
+handle = kernel.GetModuleHandleW("nice-10.dll")
+assert handle and kernel.GetModuleFileNameW(handle, name, len(name))
+assert Path(name.value).samefile(sys.argv[2]), name.value
+print("webrtcbin loaded the packaged libnice 0.1.24")
+'@
+  & $bundledPython -I -B -c $checkNice $bridgeDll $niceDll
+  if ($LASTEXITCODE -ne 0) { throw 'webrtcbin did not load the packaged libnice module.' }
 }
 $versionMatch = [regex]::Match((Get-Content -LiteralPath (Join-Path $source 'Package.cs') -Raw), 'Version = "([0-9.]+)"')
 $version = $versionMatch.Groups[1].Value
@@ -155,9 +198,14 @@ if ($LASTEXITCODE -ne 0) { throw 'Desktop privileged service build failed.' }
 if ($LASTEXITCODE -ne 0) { throw 'Desktop privileged agent build failed.' }
 & $compiler @options "/out:$(Join-Path $payload 'Babagan.exe')" @minimal (Join-Path $source 'Bootstrap.cs')
 if ($LASTEXITCODE -ne 0) { throw 'Desktop bootstrap build failed.' }
-& $compiler @options "/out:$(Join-Path $payload 'Babagan.Client.exe')" "/reference:$(Join-Path $payload 'Microsoft.Web.WebView2.Core.dll')" "/reference:$(Join-Path $payload 'Microsoft.Web.WebView2.WinForms.dll')" "/resource:$key,update-key.json" "/resource:$(Join-Path $source 'runtime-artifacts.json'),webview-runtime.json" $pickerResource @common @remoteControl $displayPicker $shellIdentity $desktopTray $personalDevices (Join-Path $source 'PersonalDeviceWindow.cs') (Join-Path $source 'Helper.cs') (Join-Path $source 'Client.cs')
+& $compiler @options "/out:$(Join-Path $payload 'Babagan.Client.exe')" "/reference:$(Join-Path $payload 'Microsoft.Web.WebView2.Core.dll')" "/reference:$(Join-Path $payload 'Microsoft.Web.WebView2.WinForms.dll')" "/resource:$key,update-key.json" "/resource:$(Join-Path $source 'runtime-artifacts.json'),webview-runtime.json" $pickerResource @common @remoteControl $displayPicker $shellIdentity $desktopTray $personalDevices (Join-Path $source 'PersonalDeviceWindow.cs') (Join-Path $source 'Helper.cs') (Join-Path $source 'P2pTransport.cs') (Join-Path $source 'Client.cs')
 if ($LASTEXITCODE -ne 0) { throw 'Desktop client build failed.' }
 if (-not $SkipTests) {
+  $test = Join-Path $buildRoot 'P2pTransportTests.exe'
+  & $compiler /nologo /target:exe /platform:x64 /utf8output /reference:System.Web.Extensions.dll /reference:System.IO.Compression.dll "/out:$test" (Join-Path $source 'Package.cs') (Join-Path $source 'P2pTransport.cs') (Join-Path $source 'P2pTransportTests.cs')
+  if ($LASTEXITCODE -ne 0) { throw 'P2P transport bridge tests compilation failed.' }
+  & $test $payload
+  if ($LASTEXITCODE -ne 0) { throw 'P2P transport bridge tests failed.' }
   $captureSelfTest = & $secureCaptureExe --self-test | ConvertFrom-Json
   if ($LASTEXITCODE -ne 0 -or -not $captureSelfTest.gdiOk) { throw 'Secure desktop capturer self-test failed.' }
   $test = Join-Path $buildRoot 'UpdaterTests.exe'

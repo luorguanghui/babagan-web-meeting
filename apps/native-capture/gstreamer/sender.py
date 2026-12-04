@@ -909,9 +909,9 @@ def _find_loaded_dll(prefix):
     return None
 
 
-def configure_nice_local_addresses(peer, local_ips):
+def configure_nice_local_addresses(peer, local_ips, *, adapter_endpoint=None):
     """Bind GstWebRTCNice's NiceAgent to physical local IPs without sinking webrtcbin's floating ice-agent ref."""
-    if os.name != 'nt' or not local_ips:
+    if os.name != 'nt' or (not local_ips and adapter_endpoint is None):
         return 0
     gobject_path = _find_loaded_dll('gobject-2.0')
     nice_path = _find_loaded_dll('nice-')
@@ -924,6 +924,8 @@ def configure_nice_local_addresses(peer, local_ips):
         gobj.g_type_name_from_instance.restype = ctypes.c_char_p
         gobj.g_object_get.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_void_p]
         gobj.g_object_unref.argtypes = [ctypes.c_void_p]
+        gobj.g_object_set_data.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p]
+        gobj.g_object_set_data.restype = None
         nice.nice_address_new.restype = ctypes.c_void_p
         nice.nice_address_free.argtypes = [ctypes.c_void_p]
         nice.nice_address_set_from_string.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
@@ -951,6 +953,18 @@ def configure_nice_local_addresses(peer, local_ips):
         try:
             if gobj.g_type_name_from_instance(agent_ptr.value) != b'NiceAgent':
                 return 0
+            if adapter_endpoint is not None:
+                glib_path = _find_loaded_dll('glib-2.0')
+                if not glib_path:
+                    return 0
+                glib = ctypes.CDLL(glib_path)
+                glib.g_quark_from_string.argtypes = [ctypes.c_char_p]
+                glib.g_quark_from_string.restype = ctypes.c_uint32
+                # Intern one immutable tuple for this sender process. The
+                # NiceAgent's check thread can read it without pointer races.
+                marker = glib.g_quark_from_string(adapter_endpoint.encode('ascii'))
+                gobj.g_object_set_data(agent_ptr.value, b'babagan-checked-adapter-endpoint', marker)
+                return 0
             for ip in local_ips:
                 addr = nice.nice_address_new()
                 if not addr:
@@ -966,6 +980,28 @@ def configure_nice_local_addresses(peer, local_ips):
     finally:
         gobj.g_object_unref(ice_ptr.value)
     return added
+
+
+def punch_adapter_endpoint(text, local_ips):
+    fields = text.split()
+    if (len(fields) < 8 or fields[0] != 'candidate:baba1' or fields[1] != '1'
+            or fields[2].lower() != 'udp' or fields[6:8] != ['typ', 'host']
+            or not fields[5].isascii() or not fields[5].isdigit() or len(fields[5]) > 5):
+        return None
+    port = int(fields[5])
+    address = _parse_ip(fields[4])
+    if not address or not 1024 <= port <= 65535 or address.is_multicast or address.is_unspecified:
+        return None
+    if not any(_parse_ip(ip) == address for ip in local_ips):
+        # Windows may select a different temporary IPv6 address on the same
+        # NIC for libnice. A local bind verifies ownership of the adapter IP.
+        try:
+            with socket.socket(socket.AF_INET6 if address.version == 6 else socket.AF_INET, socket.SOCK_DGRAM) as check:
+                check.bind((str(address), 0))
+        except OSError:
+            return None
+    return f'{address}:{port}'
+    return None
 
 
 def _rewrite_ice_address(parsed, replacement_ip):
@@ -1267,6 +1303,7 @@ class Sender:
         self.ice_pair_handler = None
         self.video_rtp_sender = None
         self.video_payloader = None
+        self.last_video_seqnum = None
         self.selected_ice_path = None
         self.packetization_path = None
         self.last_packetization_path = None
@@ -1357,12 +1394,13 @@ class Sender:
             self.set_answer(command['sdp'])
         elif kind == 'candidate':
             candidate = command['candidate']
+            punch_adapter = command.get('punchAdapter') is True
             if not self.answer_received:
                 if len(self.early_ice) >= MAX_EVENTS:
                     raise ValueError('Remote ICE queue overflow')
-                self.early_ice.append(candidate)
+                self.early_ice.append((candidate, punch_adapter))
             else:
-                self.add_ice(candidate)
+                self.add_ice(candidate, punch_adapter)
         elif kind == 'bitrate':
             self.requested_bitrate = self.valid_bitrate(command['maxBitrate'])
             if self.congestion is not None:
@@ -2193,8 +2231,8 @@ class Sender:
             # A peer without PLI or FIR still needs an independent recovery point.
             self.glib.timeout_add_seconds(2, self.refresh_feedbackless_video)
         self.recalculate_latency()
-        for candidate in self.early_ice:
-            self.add_ice(candidate)
+        for candidate, punch_adapter in self.early_ice:
+            self.add_ice(candidate, punch_adapter)
         self.early_ice.clear()
         return False
 
@@ -2216,13 +2254,16 @@ class Sender:
             self.request_keyframe()
         return True
 
-    def add_ice(self, candidate):
+    def add_ice(self, candidate, punch_adapter=False):
         if candidate is None or not candidate.get('candidate'):
             self.peer.emit('add-ice-candidate', 0, None)
             return
         text, index = candidate['candidate'], candidate['sdpMLineIndex']
         if not isinstance(text, str) or not text.startswith('candidate:') or type(index) is not int or not 0 <= index < 16:
             raise ValueError('Invalid ICE candidate')
+        endpoint = punch_adapter_endpoint(text, self.trusted_local_ips) if punch_adapter else None
+        if endpoint is not None:
+            configure_nice_local_addresses(self.peer, (), adapter_endpoint=endpoint)
         self.peer.emit('add-ice-candidate', index, text)
 
     def local_ice(self, _, index, candidate):
@@ -2240,6 +2281,17 @@ class Sender:
 
     def poll_transport(self):
         self.transport_changed()
+        if self.video_payloader is not None:
+            # Both GstRTPBasePayload and GstRtpBasePay2 publish this sequence
+            # number. Sample on the GLib timer rather than on every RTP packet.
+            seqnum = self.video_payloader.get_property('seqnum')
+            previous, self.last_video_seqnum = self.last_video_seqnum, seqnum
+            if previous is not None and seqnum != previous:
+                clock = self.pipeline.get_clock()
+                if clock is not None:
+                    elapsed = clock.get_time() - self.pipeline.get_base_time()
+                    if 0 <= elapsed < self.gst.CLOCK_TIME_NONE:
+                        self.events.emit('video-progress', runningTimeUs=elapsed // 1000)
         return not self.failed
 
     def refresh_selected_pair(self):
@@ -2267,7 +2319,8 @@ class Sender:
         self.direct = connected and is_direct_pair(*self.ice_types)
         path = self.selected_ice_path if connected else None
         self.update_packetization_path(path)
-        state = connection, ice, gathering, self.direct, *self.ice_types, ice_path_family(path)
+        state = (connection, ice, gathering, self.direct, *self.ice_types, ice_path_family(path),
+                 path[1][0] if path else None, path[1][1] if path else None)
         if self.last_state != state:
             was_connected = (self.last_state is not None
                              and self.last_state[0] == 'connected'
@@ -2291,7 +2344,7 @@ class Sender:
                     self.early_local_ice.append(None)
             self.last_state = state
             names = ('connectionState', 'iceConnectionState', 'iceGatheringState', 'direct',
-                     'localCandidateType', 'remoteCandidateType', 'selectedAddressFamily')
+                     'localCandidateType', 'remoteCandidateType', 'selectedAddressFamily', 'selectedRemoteIp', 'selectedRemotePort')
             self.events.emit('state', **{name: value for name, value in zip(names, state) if value is not None})
         self.update_channel()
         return False

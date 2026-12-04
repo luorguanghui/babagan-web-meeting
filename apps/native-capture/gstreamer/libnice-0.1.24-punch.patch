@@ -1,0 +1,61 @@
+diff --git a/agent/conncheck.c b/agent/conncheck.c
+--- a/agent/conncheck.c
++++ b/agent/conncheck.c
+@@ -3539,6 +3539,25 @@
+  *
+  * @return TRUE if a matching transaction is found
+  */
++/* The application has checked that the adapter address is bound locally.
++ * Its IP can differ from the source address selected by the OS on a NIC
++ * with multiple IPv6 addresses. Match both address and port exactly.
++ */
++static gboolean
++is_babagan_checked_adapter (NiceAgent *agent, const NiceAddress *address)
++{
++  gchar ip[INET6_ADDRSTRLEN];
++  gchar endpoint[INET6_ADDRSTRLEN + 8];
++  GQuark registered = GPOINTER_TO_UINT (g_object_get_data (
++      G_OBJECT (agent), "babagan-checked-adapter-endpoint"));
++
++  if (!registered)
++    return FALSE;
++  nice_address_to_string (address, ip);
++  g_snprintf (endpoint, sizeof endpoint, "%s:%u", ip, nice_address_get_port (address));
++  return g_quark_try_string (endpoint) == registered;
++}
++
+ static gboolean priv_map_reply_to_conn_check_request (NiceAgent *agent, NiceStream *stream, NiceComponent *component, NiceSocket *sockptr, const NiceAddress *from, NiceCandidate *local_candidate, NiceCandidate *remote_candidate, StunMessage *resp)
+ {
+   union {
+@@ -3698,6 +3717,31 @@
+ 	  }
+ 	}
+ 
++        /* A late Babagan candidate is a same-host adapter for a peer socket.
++         * A regular controlling agent ordinarily stops nominating when a
++         * component has one nominated pair. If a fresh, higher priority
++         * check succeeded over our adapter, nominate it through the normal
++         * triggered Binding request with USE-CANDIDATE. The old selected
++         * pair continues to carry traffic until that transaction succeeds.
++         * The publisher records the adapter endpoint before it trickles it.
++         */
++        if (agent->controlling_mode &&
++            agent->nomination_mode == NICE_NOMINATION_MODE_REGULAR &&
++            !agent->force_relay && !p->use_candidate_on_next_check &&
++            ok_pair->valid && !ok_pair->nominated &&
++            ok_pair->priority > component->selected_pair.priority &&
++            component->selected_pair.local && component->selected_pair.remote &&
++            (component->selected_pair.local->c.type == NICE_CANDIDATE_TYPE_RELAYED ||
++             component->selected_pair.remote->c.type == NICE_CANDIDATE_TYPE_RELAYED) &&
++            p->local->type != NICE_CANDIDATE_TYPE_RELAYED &&
++            p->remote->type == NICE_CANDIDATE_TYPE_HOST &&
++            p->remote->transport == NICE_CANDIDATE_TRANSPORT_UDP &&
++            g_strcmp0 (p->remote->foundation, "baba1") == 0 &&
++            is_babagan_checked_adapter (agent, &p->remote->addr)) {
++          p->use_candidate_on_next_check = TRUE;
++          priv_add_pair_to_triggered_check_queue (agent, p);
++        }
++
+ 	if (ok_pair->nominated == TRUE) {
+           conn_check_update_selected_pair (agent, component, ok_pair);
+ 	  priv_print_conn_check_lists (agent, G_STRFUNC,

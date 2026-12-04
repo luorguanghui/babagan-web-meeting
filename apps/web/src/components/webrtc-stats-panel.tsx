@@ -1,4 +1,7 @@
 import type { P2pTurnProvider, ScreenShareActualVideo, ScreenShareCodec } from '@meeting/contracts';
+import { useSyncExternalStore } from 'react';
+import type { PunchCoordinator, PunchRecord } from '../meeting/p2p-punch.js';
+type ConnectionHistory = Pick<PunchCoordinator, 'history' | 'subscribe'>;
 
 import { type MessageKey, useI18n } from '../i18n/i18n.js';
 import type { P2pEncodingDiagnostics } from '../meeting/p2p-share-controller.js';
@@ -33,6 +36,7 @@ export function WebRtcStatsPanel({
   turnProvider,
   encodingDiagnostics,
   projectReceiver,
+  punch,
   onProjectAudioResume,
   embedded = false,
   active = true
@@ -45,6 +49,7 @@ export function WebRtcStatsPanel({
   turnProvider?: P2pTurnProvider | 'mixed';
   encodingDiagnostics?: ReadonlyMap<string, P2pEncodingDiagnostics>;
   projectReceiver?: ProjectStats;
+  punch?: ConnectionHistory;
   onProjectAudioResume?: () => void;
   embedded?: boolean;
   active?: boolean;
@@ -72,6 +77,7 @@ export function WebRtcStatsPanel({
         {projectReceiver && <ProjectMediaSection viewer stats={projectReceiver} onResumeAudio={onProjectAudioResume} />}
         {encodingDiagnostics && encodingDiagnostics.size > 0 && <EncodingDiagnosticsSection diagnostics={encodingDiagnostics} />}
       </div>}
+    {punch && <PunchHistory coordinator={punch} />}
   </>;
   if (embedded) return <section className="webrtc-stats-panel webrtc-stats-panel-embedded">
     <h3 className="webrtc-stats-heading">{heading}</h3>
@@ -80,6 +86,27 @@ export function WebRtcStatsPanel({
   return <details className="webrtc-stats-panel">
     <summary>{heading}</summary>
     {content}
+  </details>;
+}
+
+const punchLabels: Record<PunchRecord['stage'],[string,string]> = {
+  sampling: ['采集 NAT 映射','Sampling NAT mappings'], probing: ['开始探测','Probing peer'], round: ['探测轮次','Probe round'],
+  hit: ['探测命中','Peer responded'], qualified: ['媒体数据报预检通过','Media datagram check passed'],
+  selected: ['ICE 选中打洞候选对','ICE selected punched pair'],
+  media: ['打洞线路承载视频','Video flowing on punched pair'], control: ['远控通道就绪','Control channel ready'],
+  fallback: ['探测或线路结束','Probe or route ended'], direct: ['已选用常规直连','Standard direct pair selected']
+};
+function PunchHistory({coordinator}: {coordinator: ConnectionHistory}) {
+  const rows = useSyncExternalStore(coordinator.subscribe,coordinator.history);
+  const {locale} = useI18n();
+  if (!rows.length) return null;
+  return <details><summary>{locale === 'en' ? 'P2P connection history' : 'P2P 连接记录'}</summary>
+    <ol>{rows.map((row,i) => <li key={i}>
+      <time dateTime={new Date(row.at).toISOString()}>{new Date(row.at).toLocaleTimeString(locale)}</time>{' '}
+      {punchLabels[row.stage][locale === 'en' ? 1 : 0]} {row.detail} · {row.peer} · <code>{row.id}</code> · <code>{row.generation}</code>
+    </li>)}</ol>
+    <details><summary>JSON</summary><textarea readOnly aria-label="P2P JSON" rows={8}
+      value={JSON.stringify(rows,null,2)} onFocus={event => event.currentTarget.select()} /></details>
   </details>;
 }
 

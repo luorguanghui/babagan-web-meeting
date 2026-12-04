@@ -95,6 +95,7 @@ final class AppNetwork {
     void addListener(Runnable listener) { listeners.add(listener); }
     void removeListener(Runnable listener) { listeners.remove(listener); }
     boolean available() { return selected != null; }
+    Network selectedNetwork() { return selected; }
     long revision() { return revision; }
 
     HttpsURLConnection openHttps(URL url) throws IOException {

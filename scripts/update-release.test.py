@@ -414,6 +414,12 @@ class UpdateTests(unittest.TestCase):
     def test_backup_is_taken_after_build_before_migration(self):
         self.run_complete_update(web_only=False, scenario='backup-order')
 
+    def test_opt_in_from_old_chain_records_witness_and_checks_listener_before_success(self):
+        self.run_complete_update(web_only=False, scenario='witness')
+
+    def test_missing_witness_listener_rolls_back_using_prior_compose_chain(self):
+        self.run_complete_update(web_only=False, scenario='witness-bind-failure')
+
     def test_service_replaced_during_smoke_is_not_recorded_as_success(self):
         self.run_complete_update(web_only=True, scenario='smoke-change')
 
@@ -442,7 +448,12 @@ class UpdateTests(unittest.TestCase):
             state.mkdir(parents=True)
             env = app / 'infra/.env.production'
             env.parent.mkdir()
-            env.write_text('PUBLIC_BASE_URL=https://meet.example.test\nCOOKIE_SECRET=private-value\n')
+            env_text = 'PUBLIC_BASE_URL=https://meet.example.test\nCOOKIE_SECRET=private-value\n'
+            punch = scenario in ('witness', 'witness-bind-failure')
+            if punch:
+                env_text += ('P2P_PUNCH_WITNESS_URL=stun:turn.babagan.cloud:3479\nP2P_PUNCH_WITNESS_PUBLISH=3479:3479\n'
+                             'P2P_PUNCH_STUN_URLS=stun:a.test:3478,stun:b.test:3478,stun:c.test:3478\n')
+            env.write_text(env_text)
             env.chmod(0o600)
             base = env.with_name('docker-compose.yml')
             base.write_text('services: {}')
@@ -479,6 +490,8 @@ class UpdateTests(unittest.TestCase):
                 nonlocal activated, smoke_changed
                 calls.append(args)
                 if args[:2] == ['docker', 'compose'] and args[-3:] == ['config', '--format', 'json']:
+                    if punch and args[-4].endswith('override.yml') and not args[-4].endswith('old-override.yml'):
+                        return Path(args[-4]).read_text()
                     return json.dumps({'services': {'api': {'environment': {'SECRET': 'private-value'}}}})
                 if args[:3] == ['docker', 'image', 'inspect'] and args[-1] == '{{json .Config.Env}}':
                     self.assertEqual(args[3], 'sha256:api-old')
@@ -491,6 +504,10 @@ class UpdateTests(unittest.TestCase):
                         if not web_only:
                             after[0]['Id'] = 'api-new'
                             after[0]['Image'] = 'sha256:api-new'
+                            if punch:
+                                after[0]['Config']['Env'] += [line for line in env_text.splitlines()
+                                                              if line.startswith((updater.PUNCH_STUN + '=', updater.WITNESS_URL + '='))]
+                                after[0]['HostConfig'] = {'PortBindings': {'3479/udp': [{'HostIp': '0.0.0.0', 'HostPort': '3479'}]}}
                     if smoke_changed:
                         after[4]['Id'] = 'externally-replaced-coturn'
                     return json.dumps(after)
@@ -508,6 +525,8 @@ class UpdateTests(unittest.TestCase):
                     overlay.write_text('services: {api: {image: changed}}')
                 if args[:1] == ['bash'] and args[1].endswith('rollback.sh'):
                     activated = False
+                if scenario == 'witness-bind-failure' and args[:4] == ['docker', 'exec', 'babagan-meeting-api-1', 'node']:
+                    raise RuntimeError('witness not listening')
                 if args[:1] == ['bash'] and args[1].endswith('backup.sh'):
                     destination = Path(args[3])
                     destination.mkdir()
@@ -540,6 +559,15 @@ class UpdateTests(unittest.TestCase):
                 return b'<script type="module" src="/assets/index-new.js"></script>' if args[-1].endswith('/') else (b'stale public JavaScript' if mismatch else asset)
             options = SimpleNamespace(ref='main', commit=None, web_only=web_only)
             with patch.object(updater, 'command', side_effect=run), patch.object(updater.subprocess, 'check_output', side_effect=fetch):
+                if scenario == 'witness-bind-failure':
+                    with self.assertRaisesRegex(RuntimeError, 'witness not listening'):
+                        updater.perform_update(options, app, env, state)
+                    self.assertFalse(activated)
+                    pending = json.loads((state / 'update-pending.json').read_text())
+                    self.assertEqual(pending['apiUdpWitness']['previous']['bindings'], [])
+                    self.assertIn(str(overlay), Path(pending['rollbackScript']).read_text())
+                    self.assertNotIn(str(Path(pending['releaseDirectory']) / 'override.yml'), Path(pending['rollbackScript']).read_text())
+                    return
                 if scenario == 'environment-drift' and not web_only:
                     with self.assertRaisesRegex(RuntimeError, 'CLOUDFLARE_SFU_GATEWAY_TOKEN') as raised:
                         updater.perform_update(options, app, env, state)
@@ -629,7 +657,12 @@ class UpdateTests(unittest.TestCase):
             self.assertTrue(Path(record['databaseBackup']).is_file())
             self.assertFalse((state / 'update-pending.json').exists())
             self.assertEqual(any(args[:3] == ['docker', 'run', '--rm'] for args in calls), not web_only)
-            self.assertEqual(env.read_text(), 'PUBLIC_BASE_URL=https://meet.example.test\nCOOKIE_SECRET=private-value\n')
+            self.assertEqual(env.read_text(), env_text)
+            if punch:
+                self.assertEqual(record['apiUdpWitness']['candidate']['bindings'], [['0.0.0.0', '3479']])
+                self.assertFalse(record['apiUdpWitness']['previous']['stunConfigured'])
+                self.assertTrue(any(args[:4] == ['docker', 'exec', 'babagan-meeting-api-1', 'node'] and
+                                    '/proc/net/udp' in args[-1] for args in calls))
             self.assertNotIn('private-value', json.dumps(record))
             if web_only:
                 self.assertFalse(any(args[-3:] == ['config', '--format', 'json'] or args[-1:] == ['{{json .Config.Env}}'] for args in calls))
@@ -728,6 +761,69 @@ class CloudflareSfuComposeMigrationTests(unittest.TestCase):
     def test_web_only_override_does_not_reconfigure_api(self):
         override = json.loads(updater.candidate_override({'web': 'candidate-web'}))
         self.assertEqual(override, {'services': {'web': {'image': 'candidate-web'}}})
+
+
+class UdpWitnessMigrationTests(unittest.TestCase):
+    url = 'stun:turn.babagan.cloud:3479'
+    stuns = 'stun:turn.babagan.cloud:3478,stun:stun.l.google.com:19302,stun:stun.cloudflare.com:3478'
+
+    def settings(self, text):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'protected.env'
+            path.write_text(text)
+            return updater.configured_witness(path)
+
+    def test_old_env_and_web_only_never_change_api_ports_or_stun(self):
+        self.assertIsNone(self.settings('# P2P_PUNCH_WITNESS_URL=stun:example.test:3479\nP2P_STUN_URLS=stun:old:3478'))
+        self.assertNotIn('ports', json.loads(updater.candidate_override({'api': 'candidate'}))['services']['api'])
+        self.assertNotIn(updater.PUNCH_STUN, json.loads(updater.candidate_override({'api': 'candidate'}))['services']['api']['environment'])
+        self.assertEqual(json.loads(updater.candidate_override({'web': 'new'}, {'url': self.url, 'stunUrls': self.stuns})),
+                         {'services': {'web': {'image': 'new'}}})
+
+    def test_only_protected_udp_3479_and_bounded_stun_list_are_accepted(self):
+        text = 'P2P_PUNCH_WITNESS_URL=' + self.url + '\nP2P_PUNCH_WITNESS_PUBLISH=3479:3479\n'
+        self.assertEqual(self.settings(text), {'url': self.url, 'stunUrls': ''})
+        self.assertEqual(self.settings(text + 'P2P_PUNCH_STUN_URLS=' + self.stuns), {'url': self.url, 'stunUrls': self.stuns})
+        for invalid in [text.replace('3479:3479', '0.0.0.0:8080:3479'), text.replace(self.url, 'stun:user@target:3479'),
+                        text + 'P2P_PUNCH_WITNESS_PUBLISH=3479:3479', 'P2P_PUNCH_STUN_URLS=' + self.stuns,
+                        'P2P_PUNCH_WITNESS_URL=' + self.url, 'P2P_PUNCH_WITNESS_PUBLISH=3479:3479']:
+            with self.subTest(invalid=invalid), self.assertRaises(RuntimeError):
+                self.settings(invalid)
+        for invalid in ['turn:s:3478', 'stun:s:0', 'stun:s:65536', 'stun:s:3478?transport=tcp', 'stun:bad$:3478',
+                        'stun:[127.0.0.1]:3478', 'stun:999.1.1.1:3478', 'stun:s:3478,stun:s:3478',
+                        ','.join('stun:s%d:3478' % i for i in range(9))]:
+            with self.subTest(invalid=invalid), self.assertRaises(RuntimeError):
+                self.settings(text + 'P2P_PUNCH_STUN_URLS=' + invalid)
+
+    def test_old_overlay_gets_exactly_one_ipv4_mapping_and_new_settings(self):
+        settings = {'url': self.url, 'stunUrls': self.stuns}
+        rendered = json.loads(updater.candidate_override({'api': 'new'}, settings))['services']['api']
+        self.assertNotIn('P2P_STUN_URLS', rendered['environment'])
+        updater.require_witness_model(rendered, settings)
+        rendered['ports'].append(dict(updater.WITNESS_PORT, host_ip='127.0.0.1'))
+        with self.assertRaisesRegex(RuntimeError, 'single IPv4'):
+            updater.require_witness_model(rendered, settings)
+        rendered['ports'].pop()
+        rendered['environment'][updater.PUNCH_STUN] = 'stun:wrong.test:3478'
+        with self.assertRaisesRegex(RuntimeError, 'single IPv4'):
+            updater.require_witness_model(rendered, settings)
+
+    def test_protected_previous_and_candidate_state_verify_real_bindings_and_stun_after_json_roundtrip(self):
+        api = {'Name': '/babagan-meeting-api-1', 'Config': {'Env': ['P2P_STUN_URLS=stun:legacy.test:3478']},
+               'HostConfig': {'PortBindings': {}}}
+        settings = {'url': self.url, 'stunUrls': self.stuns}
+        migration = json.loads(json.dumps(updater.witness_migration({}, [api], settings)))
+        updater.verify_witness([api], migration['previous'])
+        with self.assertRaisesRegex(RuntimeError, 'did not match'):
+            updater.verify_witness([api], migration['candidate'])
+        api['Config']['Env'].extend([updater.WITNESS_URL + '=' + self.url, updater.PUNCH_STUN + '=' + self.stuns])
+        api['HostConfig']['PortBindings']['3479/udp'] = [{'HostIp': '0.0.0.0', 'HostPort': '3479'}]
+        updater.verify_witness([api], migration['candidate'])
+        api['Config']['Env'].pop()
+        with self.assertRaisesRegex(RuntimeError, 'did not match'):
+            updater.verify_witness([api], migration['candidate'])
+        with self.assertRaisesRegex(RuntimeError, 'active Compose chain'):
+            updater.witness_migration({}, [api], settings)
 
 if __name__ == '__main__':
     unittest.main()

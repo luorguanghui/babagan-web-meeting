@@ -7,6 +7,7 @@ import type { AppConfig } from '../../config.js';
 import type { P2pSocket } from '../../p2p/room-registry.js';
 import { P2pRoomRegistry } from '../../p2p/room-registry.js';
 import { P2pSignalingSession } from '../../p2p/signaling-session.js';
+import { publicIp } from '../../p2p/punch-witness.js';
 import { participantCookie, readMeetingSessionCookie } from '../../security/session-token.js';
 import type { ParticipantApplicationService } from '../../services/participant-application-service.js';
 import { SessionAuthenticationError } from '../auth.js';
@@ -18,7 +19,7 @@ export interface P2pSignalingDependencies {
   participants: ParticipantApplicationService;
   p2p: P2pRoomRegistry;
   screenSfu?: CloudflareSfuService;
-  config: Pick<AppConfig, 'publicBaseUrl'>;
+  config: Pick<AppConfig, 'publicBaseUrl' | 'p2pPunch'>;
 }
 
 export interface P2pHandshakeSession {
@@ -77,6 +78,9 @@ export function registerP2pSignalingRoute(app: FastifyInstance, dependencies: P2
       identity: auth.identity,
       nickname: auth.nickname,
       socket: adapter,
+      // Forwarding headers can describe a user-selected third party. Direct mode is opt-in on an unproxied listener.
+      observedIp: dependencies.config.p2pPunch?.directSocket && !['forwarded', 'x-forwarded-for', 'cf-connecting-ip', 'via']
+        .some(header => request.headers[header] !== undefined) ? publicIp(request.raw.socket.remoteAddress) : undefined,
       getShareIdentity: () => dependencies.participants.getShareIdentity(value),
       isSessionActive: auth.isActive
     });

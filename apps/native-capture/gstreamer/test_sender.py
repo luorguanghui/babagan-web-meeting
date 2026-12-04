@@ -38,6 +38,21 @@ class SenderProtocolTest(unittest.TestCase):
             if context.find_source_by_id(media) is not None:
                 glib.source_remove(media)
 
+    def test_renomination_is_scoped_to_the_native_adapter_on_a_local_address(self):
+        candidate = 'candidate:baba1 1 udp 1677721599 10.0.0.2 45000 typ host'
+        self.assertEqual(sender.punch_adapter_endpoint(candidate, {'10.0.0.2'}), '10.0.0.2:45000')
+        with patch.object(sender.socket, 'socket', side_effect=OSError('unassigned address')):
+            self.assertIsNone(sender.punch_adapter_endpoint(candidate, {'10.0.0.3'}))
+        # A NIC can have a different Windows temporary IPv6 address for each
+        # ICE socket. Accept the injected address only if the OS can bind it.
+        with patch.object(sender.socket, 'socket') as create:
+            v6 = candidate.replace('10.0.0.2', '2001:db8:1::20')
+            self.assertEqual(sender.punch_adapter_endpoint(v6, {'2001:db8:1::21'}), '2001:db8:1::20:45000')
+            create.return_value.__enter__.return_value.bind.assert_called_once_with(('2001:db8:1::20', 0))
+        for text in (candidate.replace('baba1', 'normal'), candidate.replace('host', 'relay'),
+                     candidate.replace('45000', '0'), candidate.replace('udp', 'tcp')):
+            self.assertIsNone(sender.punch_adapter_endpoint(text, {'10.0.0.2'}))
+
     def test_control_forwarding_allows_clipboard_payloads_and_keeps_a_size_limit(self):
         active = sender.Sender((Mock(), Mock(), Mock(), Mock(), Mock()), Mock())
         active.pipeline = Mock()

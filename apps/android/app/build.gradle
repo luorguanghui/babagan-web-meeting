@@ -6,20 +6,75 @@ if (!updatePublicKey.isFile()) throw new GradleException('Missing pinned Android
 android {
     namespace 'cloud.babagan.meeting'
     compileSdk 36
+    ndkVersion '28.2.13676358'
     defaultConfig {
         applicationId 'cloud.babagan.meeting'
         minSdk 26
         targetSdk 36
-        versionCode 9
-        versionName '0.1.8'
+        versionCode 10
+        versionName '0.1.9'
         testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
     }
     buildFeatures { buildConfig true }
     compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
     buildTypes { release { minifyEnabled false } }
     testOptions { unitTests.returnDefaultValues = true }
-    sourceSets { main.assets.srcDir(layout.buildDirectory.dir('generated/update-assets')) }
+    packaging.jniLibs {
+        useLegacyPackaging = true
+        keepDebugSymbols += '**/libbabagan_p2p.so'
+    }
+    sourceSets {
+        main.jniLibs.srcDir(layout.buildDirectory.dir('generated/p2p-libs'))
+        main.assets.srcDir(layout.buildDirectory.dir('generated/update-assets'))
+        main.assets.srcDir(layout.buildDirectory.dir('generated/transport-notices'))
+    }
 }
+
+// The installed read-only native library directory holds a PIE executable per WebRTC ABI.
+def windowsHost = System.getProperty('os.name').startsWith('Windows')
+def go = System.getenv('BABAGAN_GO') ?: (windowsHost ? 'go.exe' : 'go')
+def transport = file('../../p2p-transport')
+def nativeTargets = [
+    'arm64-v8a': ['arm64', 'aarch64-linux-android'],
+    'armeabi-v7a': ['arm', 'armv7a-linux-androideabi'],
+    'x86_64': ['amd64', 'x86_64-linux-android'],
+    'x86': ['386', 'i686-linux-android']
+]
+nativeTargets.each { abi, target ->
+    def output = layout.buildDirectory.file("generated/p2p-libs/${abi}/libbabagan_p2p.so")
+    def task = tasks.register("buildP2p_${abi.replace('-', '_')}", Exec) {
+        workingDir transport
+        inputs.files(fileTree(transport) { include '*.go', 'go.mod', 'go.sum' })
+        inputs.property('ndkRevision', android.ndkVersion)
+        inputs.property('goExecutable', go)
+        outputs.file(output)
+        doFirst {
+            def os = windowsHost ? 'windows-x86_64' : System.getProperty('os.name').contains('Mac') ? 'darwin-x86_64' : 'linux-x86_64'
+            def clang = new File(android.sdkDirectory, "ndk/${android.ndkVersion}/toolchains/llvm/prebuilt/${os}/bin/clang" + (windowsHost ? '.exe' : ''))
+            if (!clang.isFile()) throw new GradleException("Missing Android NDK ${android.ndkVersion}: ${clang}")
+            output.get().asFile.parentFile.mkdirs()
+            environment 'GOOS', 'android'
+            environment 'GOARCH', target[0]
+            environment 'CGO_ENABLED', '1'
+            environment 'CC', "\"${clang.absolutePath}\" --target=${target[1]}26"
+            commandLine go, 'build', '-trimpath', '-buildvcs=false', '-buildmode=pie',
+                '-ldflags=-s -w -linkmode=external -extldflags=-Wl,-z,max-page-size=16384',
+                '-o', output.get().asFile, '.'
+        }
+    }
+    tasks.named('preBuild').configure { dependsOn task }
+}
+tasks.register('collectTransportNotices', Exec) {
+    def generator = file('../../../scripts/transport-notices.go')
+    def binaries = nativeTargets.keySet().collect { abi -> layout.buildDirectory.file("generated/p2p-libs/$abi/libbabagan_p2p.so").get().asFile }
+    def report = layout.buildDirectory.file('generated/transport-notices/LICENSE-P2pTransport.txt').get().asFile
+    dependsOn nativeTargets.keySet().collect { abi -> "buildP2p_" + abi.replace('-', '_') }
+    inputs.files(binaries, generator)
+    outputs.file(report)
+    workingDir transport
+    commandLine([go, 'run', generator, go, report] + binaries)
+}
+tasks.named('preBuild').configure { dependsOn 'collectTransportNotices' }
 
 tasks.register('prepareUpdatePublicKey', Sync) {
     from(updatePublicKey)
