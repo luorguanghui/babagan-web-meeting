@@ -35,6 +35,8 @@ describe('P2P signaling contract types', () => {
   });
   it('exports the exact client-message discriminated union', () => {
     expectTypeOf<P2pClientMessage>().toEqualTypeOf<
+      | { type: 'route-handover'; to: string; generation: string; action: 'prepare'; route: 'ipv4-direct' | 'turn' }
+      | { type: 'route-handover'; to: string; generation: string; action: 'select'; keepProbing?: true }
       | { type: 'hello'; participantIdentity: string }
       | { type: 'offer'; to: string; sdp: string; generation?: string; turnProvider?: 'coturn'; punch?: true }
       | { type: 'answer'; to: string; sdp: string; generation?: string; punch?: true }
@@ -52,7 +54,9 @@ describe('P2P signaling contract types', () => {
 
   it('exports the exact server-message discriminated union', () => {
     expectTypeOf<P2pServerMessage>().toEqualTypeOf<
-      | { type: 'welcome'; iceRestart?: true; routeRetry?: true; punch?: true; peers: Array<{ identity: string; nickname: string }>; screenSfu?: import('./cloudflare-sfu.js').CloudflareSfuPublication | null }
+      | { type: 'route-handover'; from: string; generation: string; action: 'prepare'; route: 'ipv4-direct' | 'turn' }
+      | { type: 'route-handover'; from: string; generation: string; action: 'select'; keepProbing?: true }
+      | { type: 'welcome'; iceRestart?: true; routeRetry?: true; routeHandover?: true; punch?: true; peers: Array<{ identity: string; nickname: string }>; screenSfu?: import('./cloudflare-sfu.js').CloudflareSfuPublication | null }
       | P2pPunchServerMessage
       | { type: 'screen-sfu'; publication: import('./cloudflare-sfu.js').CloudflareSfuPublication | null }
       | { type: 'peer-joined'; peer: { identity: string; nickname: string } }

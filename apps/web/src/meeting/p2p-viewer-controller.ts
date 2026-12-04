@@ -3,7 +3,7 @@ import {
   P2P_ICE_NEGOTIATION_MAX_MS,
   P2P_ICE_NEGOTIATION_TIMEOUT_MS,
   P2P_RTP_STALL_TIMEOUT_MS,
-  type P2pRecoveryRoute, type P2pTurnProvider
+  type P2pHandover, type P2pRecoveryRoute, type P2pTurnProvider
 } from '@meeting/contracts';
 import { MotionDeliveryWindow } from './motion-delivery.js';
 import { ProjectPeerReceiver } from './software-media/peer-receiver.js';
@@ -15,13 +15,13 @@ import { browserPunchPath, type PunchHooks } from './p2p-punch.js';
 import {
   belongsToIceGather, deserializeIceCandidate, hasIceRestartSdp, iceRestartGeneration,
   allowsIpv4DirectTrickle, directIceServers, ipv4DirectSdp, isIpv4DirectCandidate, readRecoveryRoute,
-  iceUsernameFragments, serializeIceCandidate, withDefaultIceMediaLine
+  handoverBaseGeneration, iceUsernameFragments, serializeIceCandidate, supportsRouteHandover, withDefaultIceMediaLine
 } from './p2p-ice.js';
 import { viewerLinkKey, type ScreenQualitySource } from './screen-share-quality.js';
 import { iceElapsedMs, incrementIceCounter, type ScreenIceAttemptReason,
   type ScreenIcePolicyReason, type ScreenIceRetryReason } from './screen-ice-diagnostics.js';
 import { configureOpusSdp } from './p2p-share-controller.js';
-import { advertiseRemoteControl, advertiseRemoteCursor, advertiseRemoteMotion, createRemoteMotionChannel, hasRemoteControl, hasRemoteCursor, hasRemoteMotion,
+import { advertiseRemoteControl, advertiseRemoteCursor, advertiseRemoteMotion, createRemoteMotionChannel, hasRemoteControl, hasRemoteCursor, hasRemoteMotion, parseRemoteControlMessage,
   REMOTE_CONTROL_CHANNEL, REMOTE_CONTROL_CHANNEL_OPTIONS } from './remote-control-protocol.js';
 import { CONTROL_LABEL, MEDIA_LABEL } from './software-media/protocol.js';
 
@@ -41,6 +41,9 @@ const P2P_QUALITY_BAD_SAMPLE_LIMIT = 8;
 const P2P_EARLY_ICE_MAX_CANDIDATES = 32;
 const P2P_RECENT_OFFER_LIMIT = 64;
 const P2P_ROUTE_RETRY_INTERVAL_MS = 2_000;
+const P2P_INITIAL_RELAY_DELAY_MS = 5_000;
+// The normal Auto punch has three rounds and a capability discovery window.
+const P2P_INITIAL_PUNCH_MAX_MS = 355_000;
 const P2P_AUTO_RETRY_DELAYS_MS = [2_000, 30_000, 60_000] as const;
 
 /**
@@ -53,6 +56,8 @@ export interface P2pViewerSignaling extends PunchHooks {
   sendMediaReady(to: string, generation?: string): void;
   sendRetry(to: string): void;
   sendRouteRetry?(to: string, generation: string, route: P2pRecoveryRoute): boolean;
+  supportsHandover?(): boolean;
+  sendHandover?(to: string, message: P2pHandover): boolean;
   sendIceRestart?(to: string, generation: string): boolean;
   resumeConnection?(): void;
   sendBye(to: string, reason?: string): void;
@@ -61,7 +66,7 @@ export interface P2pViewerSignaling extends PunchHooks {
 export interface P2pViewerControllerDependencies {
   getPlaybackElement?: () => HTMLVideoElement | null;
   attachRemoteControl?: (channel: RTCDataChannel, pc: RTCPeerConnection, getStream: () => MediaStream | undefined,
-    options?: { supportsLocalCursor?: boolean; motionChannel?: RTCDataChannel }) => () => void;
+    options?: { supportsLocalCursor?: boolean; motionChannel?: RTCDataChannel; initialAvailability?: boolean }) => () => void;
   isRemoteControlEngaged?: (peer: RTCPeerConnection) => boolean;
   onProjectMediaError?: (message: string) => void;
   /** PC factory; defaults to `window.RTCPeerConnection` with the given ICE servers and policy. */
@@ -75,7 +80,7 @@ export interface P2pViewerControllerDependencies {
   /** Requests the LiveKit handover; invoke `complete` only after its first frame is rendered. */
   onFallbackRequested?: (complete: () => void) => void;
   /** Called before replacing an accepted peer connection or requesting recovery. */
-  onPeerRecovery?: () => void;
+  onPeerRecovery?: (details?: { hasDecodedVideo: true }) => void;
   healthSampleIntervalMs?: number;
   now?: () => number;
   scheduleHealthChecks?: (check: () => Promise<void>, intervalMs: number) => () => void;
@@ -83,6 +88,8 @@ export interface P2pViewerControllerDependencies {
 
 interface ViewerPcSession {
   route?: P2pRecoveryRoute | 'auto';
+  supportsHandover?: boolean;
+  initialRelayTimer?: ReturnType<typeof setTimeout>;
   requestedRoute?: { route: P2pRecoveryRoute; generation: string };
   routeRecoveryCancelled?: boolean;
   routeTimer?: ReturnType<typeof setTimeout>;
@@ -118,6 +125,10 @@ interface ViewerPcSession {
   pcClosed: boolean;
   detachRemoteControl?: () => void;
   controlChannel?: RTCDataChannel;
+  motionChannel?: RTCDataChannel;
+  supportsLocalCursor?: boolean;
+  initialControlAvailability?: boolean;
+  stopWatchingControlAvailability?: () => void;
   queuedCandidates: Array<RTCIceCandidateInit | undefined>;
   mediaTimer?: ReturnType<typeof setTimeout>;
   disconnectTimer?: ReturnType<typeof setTimeout>;
@@ -141,10 +152,21 @@ interface ViewerPcSession {
   mediaTimerExtended: boolean;
 }
 
+interface ViewerHandover {
+  base: ViewerPcSession;
+  route: P2pRecoveryRoute;
+  initial: boolean;
+  deadline: number;
+  timer?: ReturnType<typeof setTimeout>;
+  prepared: boolean;
+  replaceIpv4?: boolean;
+}
+
 /**
- * Viewer-side P2P session controller for the screen share: one `RTCPeerConnection`
- * against the current sharer (`idle -> negotiating -> p2p|turn`). Only an
- * explicit user SFU selection moves the viewer to `livekit`.
+ * Viewer-side P2P screen-share controller for the current sharer
+ * (`idle -> negotiating -> p2p|turn`). An optional background peer can
+ * establish media while the selected peer continues playback and control.
+ * Only an explicit user SFU selection moves the viewer to `livekit`.
  *
  * The controller never sends offers; it answers the sharer's offer, trickle-ICEs
  * over the signaling channel, and collects the incoming screen audio/video into
@@ -157,9 +179,9 @@ interface ViewerPcSession {
  * at a bounded rate. Explicit SFU selection sends `bye` and keeps the old peer
  * connection until the SFU first-frame handover completes.
  *
- * A fresh offer from the same sharer is treated as renegotiation (the sharer
- * re-drives offers after a signaling reconnect): the old session is torn down
- * and rebuilt, never rejected or double-answered.
+ * An ordinary offer from the current sharer can re-drive negotiation after
+ * reconnect. A supplemental offer has its own generation and can only
+ * replace the selected peer after its video decodes.
  */
 export class P2pViewerController {
   private readonly onProjectMediaError?: (message: string) => void;
@@ -172,7 +194,7 @@ export class P2pViewerController {
   private turnProvider: P2pTurnProvider;
   private readonly onFallback?: () => void;
   private readonly onFallbackRequested?: (complete: () => void) => void;
-  private readonly onPeerRecovery?: () => void;
+  private readonly onPeerRecovery?: P2pViewerControllerDependencies['onPeerRecovery'];
   private readonly healthSampleIntervalMs: number;
   private readonly now: () => number;
   private readonly scheduleHealthChecks: (check: () => Promise<void>, intervalMs: number) => () => void;
@@ -180,6 +202,9 @@ export class P2pViewerController {
   private state: ViewerP2pState = 'idle';
   private sharerIdentity?: string;
   private session?: ViewerPcSession;
+  private background?: ViewerPcSession;
+  private handover?: ViewerHandover;
+  private improvingAutoProbe = false;
   private stream: MediaStream | null = null;
   private earlyIce?: { from: string; generation?: string; candidates: Array<string | null> };
   private lastRecoveryRequestAt?: number;
@@ -223,8 +248,8 @@ export class P2pViewerController {
   /**
    * Accepts an offer from the current sharer and answers it. Offers from anyone
    * else are ignored (the server already enforces this; this is a client-side
-   * double check). A new offer from the established sharer renegotiates: the
-   * previous PC is closed and a fresh session is built on the new SDP.
+   * double check). A validated supplemental offer leaves the selected peer
+   * in place while its replacement negotiates.
    */
   async acceptOffer(from: string, sdp: string, generation?: string): Promise<void> {
     if (this.closed) return;
@@ -239,8 +264,22 @@ export class P2pViewerController {
       }
       return;
     }
-    if (generation !== undefined && !this.recordNewOffer(generation)) return;
     const advertisedRoute = readRecoveryRoute(sdp);
+    const handoverBase = handoverBaseGeneration(sdp);
+    const handover = this.handover;
+    if (handoverBase !== undefined) {
+      if (!generation || !handover || handover.base !== this.session || this.background
+        || handover.base.generation !== handoverBase || handover.route !== advertisedRoute
+        || !this.canHandover(handover.base) || !this.recordNewOffer(generation)) return;
+      const candidate = this.createSession('remote-offer', generation, handover.route);
+      this.background = candidate;
+      if (handover.route === 'ipv4-direct') handover.deadline = this.now() + P2P_ICE_NEGOTIATION_TIMEOUT_MS;
+      this.scheduleHandoverCheck(handover);
+      await this.answerOffer(candidate, sdp);
+      return;
+    }
+    if (generation !== undefined && !this.recordNewOffer(generation)) return;
+    if (handover && this.session?.mediaReadySent) return;
     const precedingSession = this.session;
     const requestedRoute = this.desiredRoute;
     const followingIpv4 = requestedRoute === 'ipv4-direct'
@@ -268,13 +307,11 @@ export class P2pViewerController {
     const recoveringPeer = this.session?.recoveringPeer === true;
     const previousStream = this.stream;
     if (precedingSession) this.onPeerRecovery?.();
+    this.clearHandover();
     this.teardownSession();
     this.stream = previousStream;
     const session = this.createSession(attemptReason, generation, route);
-    if (session.route === 'ipv4-direct') sdp = ipv4DirectSdp(sdp);
-    session.rtpVideoEncoder = readRtpVideoEncoder(sdp);
-    session.supportsNativeRtpRetry = session.rtpVideoEncoder === 'nvenc' && supportsNativeRtpRetry(sdp);
-    session.supportsIceRestart = hasIceRestartSdp(sdp, '1');
+    session.supportsHandover = supportsRouteHandover(sdp);
     session.recoveringPeer = recoveringPeer;
     session.recoveryReason = recoveryReason;
     if (this.earlyIce?.from === from && (this.earlyIce.generation === generation
@@ -293,24 +330,38 @@ export class P2pViewerController {
         if (!session.ipv4DeliveredVideo) this.recoverPeer(session, 'negotiation-timeout');
       }, Math.max(0, this.ipv4Deadline - this.now()));
     }
+    if (route === 'auto' && attemptReason === 'initial' && this.canHandover(session)) {
+      session.initialRelayTimer = setTimeout(() => {
+        session.initialRelayTimer = undefined;
+        if (this.session === session && !session.mediaReadySent) this.beginHandover(session, 'turn', true);
+      }, P2P_INITIAL_RELAY_DELAY_MS);
+    }
+    await this.answerOffer(session, sdp);
+  }
+
+  private async answerOffer(session: ViewerPcSession, offer: string): Promise<void> {
+    const sdp = session.route === 'ipv4-direct' ? ipv4DirectSdp(offer) : offer;
+    session.rtpVideoEncoder = readRtpVideoEncoder(sdp);
+    session.supportsNativeRtpRetry = session.rtpVideoEncoder === 'nvenc' && supportsNativeRtpRetry(sdp);
+    session.supportsIceRestart = hasIceRestartSdp(sdp, '1');
     const supportsLocalCursor = hasRemoteCursor(sdp)
       && typeof HTMLVideoElement !== 'undefined' && typeof HTMLVideoElement.prototype.requestVideoFrameCallback === 'function';
     let motionChannel: RTCDataChannel | undefined;
     try {
       if (this.attachRemoteControl && hasRemoteControl(sdp)) {
-        let channel: RTCDataChannel | undefined;
         try {
-          channel = session.pc.createDataChannel(REMOTE_CONTROL_CHANNEL, REMOTE_CONTROL_CHANNEL_OPTIONS);
-          session.controlChannel = channel;
+          session.controlChannel = session.pc.createDataChannel(REMOTE_CONTROL_CHANNEL, REMOTE_CONTROL_CHANNEL_OPTIONS);
           motionChannel = hasRemoteMotion(sdp) ? createRemoteMotionChannel(session.pc) : undefined;
-          session.detachRemoteControl = supportsLocalCursor || motionChannel
-            ? this.attachRemoteControl(channel, session.pc, () => session.stream, {
-                ...(supportsLocalCursor ? { supportsLocalCursor } : {}), ...(motionChannel ? { motionChannel } : {})
-              })
-            : this.attachRemoteControl(channel, session.pc, () => session.stream);
-        } catch { channel?.close(); motionChannel?.close(); motionChannel = undefined; }
+          session.motionChannel = motionChannel;
+          session.supportsLocalCursor = supportsLocalCursor;
+          if (session === this.session && session.initialRelayTimer === undefined && this.handover?.base !== session) {
+            this.activateRemoteControl(session);
+          } else {
+            this.watchControlAvailability(session, session.controlChannel);
+          }
+        } catch { this.clearControlChannels(session); motionChannel = undefined; }
       }
-      const playbackSdp = session.rtpVideoEncoder === 'nvenc' && session.detachRemoteControl && session.iceTransportPolicy === 'all'
+      const playbackSdp = session.rtpVideoEncoder === 'nvenc' && session.controlChannel && session.iceTransportPolicy === 'all'
         ? withIndependentNativeScreenAudio(sdp) : sdp;
       session.independentScreenAudio = playbackSdp !== sdp;
       await session.pc.setRemoteDescription({ type: 'offer', sdp: playbackSdp });
@@ -325,18 +376,53 @@ export class P2pViewerController {
       if (!this.ownsSession(session)) return;
       if (answerWithSdp.sdp === undefined) throw new Error('createAnswer returned no SDP');
       let signaledSdp = answerWithSdp.sdp;
-      if (session.detachRemoteControl) {
+      if (session.controlChannel) {
         signaledSdp = advertiseRemoteControl(signaledSdp);
         if (motionChannel && !session.nativeVideoRejected) signaledSdp = advertiseRemoteMotion(signaledSdp);
         if (supportsLocalCursor && !session.nativeVideoRejected) signaledSdp = advertiseRemoteCursor(signaledSdp);
       }
       this.publishAnswer(session, signaledSdp);
-      if (session.nativeVideoRejected) { this.closePc(session); return; }
+      if (session.nativeVideoRejected) {
+        if (this.background === session) this.clearHandoverCandidate();
+        else this.closePc(session);
+        return;
+      }
       await this.flushCandidates(session);
       if (!this.ownsSession(session)) return;
-      this.armMediaTimer(session);
+      if (this.session === session) this.armMediaTimer(session);
       this.armHealthMonitor(session);
     } catch { this.recoverPeer(session, 'description-error'); }
+  }
+
+  private activateRemoteControl(session: ViewerPcSession): void {
+    if (!this.attachRemoteControl || !session.controlChannel || session.detachRemoteControl) return;
+    session.stopWatchingControlAvailability?.();
+    session.stopWatchingControlAvailability = undefined;
+    const { supportsLocalCursor, motionChannel, initialControlAvailability } = session;
+    session.detachRemoteControl = supportsLocalCursor || motionChannel || initialControlAvailability !== undefined
+      ? this.attachRemoteControl(session.controlChannel, session.pc, () => session.stream, {
+          ...(supportsLocalCursor ? { supportsLocalCursor } : {}), ...(motionChannel ? { motionChannel } : {}),
+          ...(initialControlAvailability !== undefined ? { initialAvailability: initialControlAvailability } : {})
+        })
+      : this.attachRemoteControl(session.controlChannel, session.pc, () => session.stream);
+  }
+
+  private watchControlAvailability(session: ViewerPcSession, channel: RTCDataChannel): void {
+    const receive = (event: MessageEvent) => {
+      const message = parseRemoteControlMessage(event.data);
+      if (message?.type === 'availability') session.initialControlAvailability = message.available;
+    };
+    channel.addEventListener?.('message', receive);
+    session.stopWatchingControlAvailability = () => channel.removeEventListener?.('message', receive);
+  }
+
+  private clearControlChannels(session: ViewerPcSession): void {
+    session.stopWatchingControlAvailability?.();
+    session.stopWatchingControlAvailability = undefined;
+    session.controlChannel?.close();
+    session.motionChannel?.close();
+    session.controlChannel = undefined;
+    session.motionChannel = undefined;
   }
 
   private recordNewOffer(generation: string): boolean {
@@ -408,7 +494,7 @@ export class P2pViewerController {
       return;
     }
     if (from !== this.sharerIdentity) return;
-    const session = this.session;
+    const session = generation !== undefined && generation === this.background?.generation ? this.background : this.session;
     if (session === undefined || session.pcClosed) return;
     if ((session.route !== undefined || session.iceRestartRequested || (generation !== undefined && session.generation !== undefined))
       && generation !== session.generation) return;
@@ -429,6 +515,10 @@ export class P2pViewerController {
     return this.state;
   }
 
+  isImprovingRoute(): boolean {
+    return this.handover !== undefined || this.improvingAutoProbe;
+  }
+
   /**
    * Replaces the ICE servers used by the next session (the next offer builds a
    * fresh PC). Called after the page refreshes soon-to-expire TURN
@@ -440,9 +530,9 @@ export class P2pViewerController {
   ): void {
     this.iceServers = iceServers;
     this.turnProvider = turnProvider;
-    const session = this.session;
-    if (session !== undefined && !session.pcClosed) {
-      if (this.state !== 'turn') session.turnProvider = turnProvider;
+    for (const session of [this.session, this.background]) {
+      if (!session || session.pcClosed) continue;
+      if (session !== this.session || this.state !== 'turn') session.turnProvider = turnProvider;
       try {
         session.pc.setConfiguration({
           iceServers: session.route === 'ipv4-direct' ? directIceServers(iceServers) : iceServers,
@@ -460,6 +550,7 @@ export class P2pViewerController {
     if (policy === 'relay' && this.sharerIdentity && this.session?.generation) this.signaling.releasePunch?.(this.sharerIdentity,this.session.generation);
     this.cancelRouteRecovery();
     this.iceTransportPolicy = policy;
+    this.updateAutoProbeStatus();
     this.lastIceRetry = { reason: 'settings', at: this.now() };
     this.explicitSfu = false;
     this.clearAutoRetry();
@@ -557,7 +648,7 @@ export class P2pViewerController {
   /** Rebuild a failed private control channel when its media peer still delivers. */
   recoverControlLink(): void {
     const session = this.session;
-    if (!session || !this.ownsSession(session) || session.requestedRoute || session.recoveringPeer
+    if (!session || this.handover || !this.ownsSession(session) || session.requestedRoute || session.recoveringPeer
       || (this.state !== 'p2p' && this.state !== 'turn' && !session.mediaReadySent)) return;
     if (session.route && session.route !== 'auto' && this.requestRecoveryRoute(session, session.route)) return;
     this.requestRetry('ice-disconnected');
@@ -571,6 +662,11 @@ export class P2pViewerController {
   requestRetry(reason: ScreenIceRetryReason = 'manual'): void {
     if (this.closed || this.sharerIdentity === undefined) return;
     this.lastIceRetry = { reason, at: this.now() };
+    if ((reason === 'manual' || reason === 'settings') && this.handover && this.session) {
+      this.sendHandoverSelection(this.session);
+      this.clearHandover();
+      this.emit();
+    }
     if (this.iceTransportPolicy === 'all' && !this.explicitSfu) this.signaling.resumeConnection?.();
     const session = this.session;
     if (session && this.iceTransportPolicy === 'all' && !this.explicitSfu && reason === 'manual') {
@@ -605,7 +701,7 @@ export class P2pViewerController {
   /** Terminates the session: closes the PC, clears timers, and returns to `idle`. */
   close(): void {
     if (this.closed) return;
-    this.cancelRouteRecovery();
+    this.cancelRouteRecovery(false);
     this.closed = true;
     this.clearAutoRetry();
     this.teardownSession();
@@ -649,10 +745,18 @@ export class P2pViewerController {
         isRemoteControlEngaged: () => this.isRemoteControlEngaged?.(pc) === true,
         onStream: stream => {
           if (!this.ownsSession(session)) return;
-          session.stream = stream; session.videoTrack = stream.getVideoTracks()[0]; this.stream = stream;
-          this.emit(); this.armHealthMonitor(session); void this.queueMediaHealthSample(session);
+          session.stream = stream;
+          session.videoTrack = stream.getVideoTracks()[0];
+          if (this.session === session) {
+            this.stream = stream;
+            this.emit();
+          }
+          this.armHealthMonitor(session);
+          void this.queueMediaHealthSample(session);
         }, onError: message => {
           if (!this.ownsSession(session)) return;
+          if (this.background === session) { this.clearHandoverCandidate(); return; }
+          this.clearHandover();
           this.onProjectMediaError?.(message); this.teardownSession(); this.transition('idle');
         } });
       session.project.acceptChannel(event.channel);
@@ -671,19 +775,24 @@ export class P2pViewerController {
   private teardownSession(): void {
     const session = this.session;
     this.session = undefined;
+    this.improvingAutoProbe = false;
     this.stream = null;
-    if (session !== undefined) {
-      this.clearMediaTimer(session);
-      this.clearDisconnectTimer(session);
-      this.clearRecoveryTimer(session);
-      this.clearHealthMonitor(session);
-      if (session.videoTrack) session.videoTrack.onunmute = null;
-      this.closePc(session);
-    }
+    if (session !== undefined) this.disposeSession(session);
+  }
+
+  private disposeSession(session: ViewerPcSession): void {
+    this.clearMediaTimer(session);
+    this.clearDisconnectTimer(session);
+    this.clearRecoveryTimer(session);
+    this.clearHealthMonitor(session);
+    clearTimeout(session.initialRelayTimer);
+    session.stopWatchingControlAvailability?.();
+    if (session.videoTrack) session.videoTrack.onunmute = null;
+    this.closePc(session);
   }
 
   private ownsSession(session: ViewerPcSession): boolean {
-    return this.session === session && !session.pcClosed && !this.closed;
+    return (this.session === session || this.background === session) && !session.pcClosed && !this.closed;
   }
 
   private handleTrack(session: ViewerPcSession, event: RTCTrackEvent): void {
@@ -700,7 +809,7 @@ export class P2pViewerController {
       session.stream ??= new MediaStream();
       session.stream.addTrack(track);
     }
-    if (this.stream === null || session.mediaReadySent) this.stream = session.stream;
+    if (this.session === session && (this.stream === null || session.mediaReadySent)) this.stream = session.stream;
     if (track.kind === 'video') {
       session.videoReceiver = event.receiver;
       this.watchVideoMedia(session, track);
@@ -725,6 +834,24 @@ export class P2pViewerController {
       const project = session.project?.getStats();
       if (project) { health.bytesReceived = project.receivedBytes; health.framesDecoded = project.decodedFrames; }
       if (!this.ownsSession(session) || session.fallbackPending) return;
+      const hasDecodedVideo = project ? project.renderedFrames > 0 : session.videoTrack !== undefined
+        && !session.videoTrack.muted && health.bytesReceived > 0 && health.framesDecoded > 0;
+      const progressed = health.framesDecoded > session.lastFramesDecoded;
+      if (this.background === session) {
+        session.lastFramesDecoded = health.framesDecoded;
+        if (hasDecodedVideo && (session.route !== 'auto' || progressed)) this.selectBackground(session, health);
+        return;
+      }
+      if (this.handover?.initial && this.handover.base === session && hasDecodedVideo && progressed && health.path === 'direct') {
+        this.sendMediaReady(session);
+        if (this.sendHandoverSelection(session)) {
+          this.clearHandover();
+          this.emit();
+        }
+      }
+      if (hasDecodedVideo && this.handover?.base !== session && !session.detachRemoteControl) {
+        try { this.activateRemoteControl(session); } catch { this.clearControlChannels(session); }
+      }
       const nativeIdle = this.hasHealthyIdleNativeSource(session);
       if (nativeIdle) session.lastProgressAt = this.now();
       if (project?.implementation && session.mediaReadySent && this.getPlaybackElement) {
@@ -742,7 +869,6 @@ export class P2pViewerController {
         }
       }
       // Receiving undecodable packets does not mean the picture is moving.
-      const progressed = health.framesDecoded > session.lastFramesDecoded;
       // Native RTP applies its own congestion control while frames keep decoding.
       // Keep its hard decode-stall and ICE recovery paths active.
       const qualityRetry = this.observeQuality(session, health);
@@ -767,10 +893,6 @@ export class P2pViewerController {
       // classification. `getStats` may transiently lack the selected pair or
       // its candidate stats (path 'unknown') even while RTP is flowing — that
       // must not be mistaken for a failed negotiation while the picture moves.
-      const hasDecodedVideo = project ? project.renderedFrames > 0 : session.videoTrack !== undefined
-        && !session.videoTrack.muted
-        && health.bytesReceived > 0
-        && health.framesDecoded > 0;
       if (session.route === 'ipv4-direct' && (health.path === 'relay' || health.addressFamily === 'IPv6')) {
         this.recoverPeer(session, 'ipv4-unreachable');
         return;
@@ -781,17 +903,15 @@ export class P2pViewerController {
         clearTimeout(session.probeDeadlineTimer);
       }
       if (this.state === 'negotiating' && hasDecodedVideo) {
+        clearTimeout(session.initialRelayTimer);
+        session.initialRelayTimer = undefined;
         if (session.stream && this.stream !== session.stream) {
           this.stream = session.stream;
           this.emit();
         }
         session.recoveringPeer = false;
         this.clearMediaTimer(session);
-        if (!session.mediaReadySent && this.sharerIdentity !== undefined) {
-          session.mediaReadySent = true;
-          if (session.generation === undefined) this.signaling.sendMediaReady(this.sharerIdentity);
-          else this.signaling.sendMediaReady(this.sharerIdentity, session.generation);
-        }
+        this.sendMediaReady(session);
         // A relay-only peer connection can prove its path from the policy
         // once real video has decoded, even when mobile WebRTC stats omit the
         // selected candidate-pair metadata.
@@ -802,7 +922,7 @@ export class P2pViewerController {
         const classifiedState: ViewerP2pState = health.path === 'relay' ? 'turn' : 'p2p';
         if (classifiedState !== this.state) this.transition(classifiedState);
       }
-      if (session.requestedRoute) return;
+      if (session.requestedRoute || this.handover?.base === session) return;
       if (qualityRetry === 'ipv4-probe' && this.state === 'p2p' && this.requestRecoveryRoute(session, 'ipv4-direct')) return;
       if (poorQuality && this.state === 'p2p') {
         this.recoverPeer(session, 'media-quality');
@@ -864,7 +984,8 @@ export class P2pViewerController {
   private async queueMediaHealthSample(session: ViewerPcSession): Promise<void> {
     session.healthSampleTail = session.healthSampleTail
       .then(() => this.sampleMediaHealth(session))
-      .catch(() => undefined);
+      .catch(() => undefined)
+      .then(() => { if (this.session === session) this.updateAutoProbeStatus(); });
     await session.healthSampleTail;
   }
 
@@ -908,9 +1029,26 @@ export class P2pViewerController {
   }
 
   private requestRecoveryRoute(session: ViewerPcSession, route: P2pRecoveryRoute): boolean {
+    if (route === 'ipv4-direct' && session.route === 'auto' && session.mediaReadySent
+      && this.canHandover(session)) {
+      return this.handover !== undefined || this.beginHandover(session, route, false);
+    }
     const generation = this.latestOfferGeneration ?? session.generation;
     if (!this.ownsSession(session) || session.routeRecoveryCancelled || this.explicitSfu || this.iceTransportPolicy !== 'all'
       || !this.sharerIdentity || !generation || !this.signaling.sendRouteRetry) return false;
+    if (route === 'turn' && session.route === 'ipv4-direct' && !session.ipv4DeliveredVideo && session.generation) {
+      const deadline = this.signaling.ipv4RecoveryUntil?.(this.sharerIdentity, session.generation);
+      if (deadline !== undefined && deadline > this.now()) {
+        // Revisit early cancellation and the handoff from probing to ICE.
+        // The legacy 8-second timer is kept when neither peer negotiated punching.
+        clearTimeout(session.probeDeadlineTimer);
+        session.probeDeadlineTimer = setTimeout(() => {
+          session.probeDeadlineTimer = undefined;
+          if (!session.ipv4DeliveredVideo) this.requestRecoveryRoute(session, 'turn');
+        }, Math.min(1_000, deadline - this.now()));
+        return true;
+      }
+    }
     if (session.requestedRoute?.route === route && session.requestedRoute.generation === generation
       && session.routeTimer !== undefined) return true;
     if (route === 'ipv4-direct') {
@@ -936,14 +1074,170 @@ export class P2pViewerController {
     return true;
   }
 
-  private cancelRouteRecovery(): void {
+  private cancelRouteRecovery(notify = true): void {
+    const stoppingHandover = this.handover !== undefined;
+    if (notify && stoppingHandover && this.session) this.sendHandoverSelection(this.session);
+    this.clearHandover();
     this.desiredRoute = undefined;
     this.ipv4Deadline = undefined;
     if (!this.session) return;
     clearTimeout(this.session.routeTimer);
     clearTimeout(this.session.probeDeadlineTimer);
+    clearTimeout(this.session.initialRelayTimer);
     this.session.requestedRoute = undefined;
     this.session.routeRecoveryCancelled = true;
+    if (notify && stoppingHandover) this.emit();
+  }
+
+  private canHandover(session: ViewerPcSession): boolean {
+    return this.ownsSession(session) && !session.routeRecoveryCancelled && !this.explicitSfu
+      && this.iceTransportPolicy === 'all' && session.iceTransportPolicy === 'all' && !!session.generation
+      && !!session.supportsHandover && this.signaling.supportsHandover?.() === true && !!this.signaling.sendHandover;
+  }
+
+  private beginHandover(base: ViewerPcSession, route: P2pRecoveryRoute, initial: boolean): boolean {
+    if (this.handover || !this.canHandover(base)) return false;
+    const duration = route === 'ipv4-direct' ? P2P_ICE_NEGOTIATION_TIMEOUT_MS : P2P_ICE_NEGOTIATION_MAX_MS;
+    const handover: ViewerHandover = { base, route, initial, deadline: this.now() + duration, prepared: false };
+    this.handover = handover;
+    this.clearAutoRetry();
+    this.clearRecoveryTimer(base);
+    this.clearMediaTimer(base);
+    this.signaling.resumeConnection?.();
+    this.prepareHandover(handover);
+    this.scheduleHandoverCheck(handover);
+    this.emit();
+    return true;
+  }
+
+  private prepareHandover(handover: ViewerHandover): void {
+    const { base, route } = handover;
+    if (handover.prepared || !this.sharerIdentity || !base.generation) return;
+    if (handover.replaceIpv4) {
+      if (!this.sendHandoverSelection(base)) return;
+      handover.replaceIpv4 = false;
+    }
+    handover.prepared = this.signaling.sendHandover?.(this.sharerIdentity, {
+      action: 'prepare', generation: base.generation, route
+    }) === true;
+  }
+
+  private scheduleHandoverCheck(handover: ViewerHandover): void {
+    clearTimeout(handover.timer);
+    handover.timer = setTimeout(() => {
+      if (this.handover !== handover || this.session !== handover.base) return;
+      const remaining = handover.deadline - this.now();
+      if (remaining > 0) {
+        this.prepareHandover(handover);
+        this.scheduleHandoverCheck(handover);
+        return;
+      }
+      if (handover.route === 'ipv4-direct') {
+        const candidate = this.background;
+        const punchUntil = candidate?.generation && this.sharerIdentity
+          ? this.signaling.ipv4RecoveryUntil?.(this.sharerIdentity, candidate.generation) : undefined;
+        if (punchUntil !== undefined && punchUntil > this.now()) {
+          handover.deadline = Math.min(punchUntil, this.now() + 1_000);
+          this.scheduleHandoverCheck(handover);
+          return;
+        }
+        this.clearHandoverCandidate();
+        handover.route = 'turn';
+        handover.prepared = false;
+        handover.replaceIpv4 = true;
+        handover.deadline = this.now() + P2P_ICE_NEGOTIATION_MAX_MS;
+        this.prepareHandover(handover);
+        this.scheduleHandoverCheck(handover);
+        return;
+      }
+      if (!handover.initial) handover.base.routeRecoveryCancelled = true;
+      this.sendHandoverSelection(handover.base);
+      this.clearHandover();
+      if (this.state === 'negotiating') this.armMediaTimer(handover.base);
+      this.emit();
+    }, Math.max(0, Math.min(handover.deadline - this.now(), P2P_ROUTE_RETRY_INTERVAL_MS)));
+  }
+
+  private clearHandoverCandidate(): void {
+    const candidate = this.background;
+    this.background = undefined;
+    if (candidate) this.disposeSession(candidate);
+  }
+
+  private clearHandover(): void {
+    clearTimeout(this.handover?.timer);
+    this.handover = undefined;
+    this.clearHandoverCandidate();
+  }
+
+  private sendHandoverSelection(session: ViewerPcSession, keepProbing?: true): boolean {
+    if (!this.sharerIdentity || !session.generation) return false;
+    return this.signaling.sendHandover?.(this.sharerIdentity, {
+      action: 'select', generation: session.generation, ...(keepProbing ? { keepProbing } : {})
+    }) === true;
+  }
+
+  private sendMediaReady(session: ViewerPcSession): void {
+    if (session.mediaReadySent || this.sharerIdentity === undefined) return;
+    session.mediaReadySent = true;
+    if (session.generation === undefined) this.signaling.sendMediaReady(this.sharerIdentity);
+    else this.signaling.sendMediaReady(this.sharerIdentity, session.generation);
+  }
+
+  private selectBackground(session: ViewerPcSession, health: P2pMediaHealth): void {
+    const previous = this.session;
+    const handover = this.handover;
+    if (!previous || !handover || !session.stream) return;
+    if (session.route === 'auto' && health.path !== 'direct') return;
+    if (session.route === 'ipv4-direct' && (health.path === 'relay' || health.addressFamily === 'IPv6')) return;
+    const keepProbing = handover.initial && previous === handover.base && session.route === 'turn';
+    this.sendMediaReady(session);
+    if (!this.sendHandoverSelection(session, keepProbing ? true : undefined)) return;
+
+    clearTimeout(handover.timer);
+    this.onPeerRecovery?.({ hasDecodedVideo: true });
+    if (previous.detachRemoteControl) {
+      previous.detachRemoteControl();
+      previous.detachRemoteControl = undefined;
+    }
+    this.session = session;
+    this.background = keepProbing ? previous : undefined;
+    if (keepProbing) {
+      this.clearMediaTimer(previous);
+      this.watchInitialAutoProbe(handover, session);
+    }
+    else {
+      this.handover = undefined;
+      this.disposeSession(previous);
+    }
+    this.latestOfferGeneration = session.generation;
+    this.stream = session.stream;
+    session.ipv4DeliveredVideo = session.route === 'ipv4-direct';
+    session.lastProgressAt = this.now();
+    this.desiredRoute = session.route === 'ipv4-direct' || (!handover.initial && session.route === 'turn')
+      ? session.route : undefined;
+    try { this.activateRemoteControl(session); } catch { this.clearControlChannels(session); }
+    this.transition(session.route === 'turn' ? 'turn' : 'p2p');
+  }
+
+  private watchInitialAutoProbe(handover: ViewerHandover, relay: ViewerPcSession): void {
+    handover.timer = setTimeout(() => {
+      if (this.handover !== handover || this.session !== relay) return;
+      const age = this.now() - handover.base.startedAt;
+      const probing = this.sharerIdentity && handover.base.generation
+        && this.signaling.isPunchActive?.(this.sharerIdentity, handover.base.generation);
+      if (age < P2P_ICE_NEGOTIATION_MAX_MS || (age < P2P_INITIAL_PUNCH_MAX_MS && probing)) {
+        this.watchInitialAutoProbe(handover, relay);
+        return;
+      }
+      if (!this.sendHandoverSelection(relay) && age < P2P_INITIAL_PUNCH_MAX_MS) {
+        this.watchInitialAutoProbe(handover, relay);
+        return;
+      }
+      this.desiredRoute = 'turn';
+      this.clearHandover();
+      this.emit();
+    }, P2P_ROUTE_RETRY_INTERVAL_MS);
   }
 
   private handleLocalCandidate(session: ViewerPcSession, event: RTCPeerConnectionIceEvent): void {
@@ -1055,6 +1349,13 @@ export class P2pViewerController {
     if (!this.ownsSession(session)
       || this.closed
       || (this.state !== 'negotiating' && this.state !== 'p2p' && this.state !== 'turn')) return;
+    if (this.handover) {
+      if (this.background === session && reason === 'description-error') this.clearHandoverCandidate();
+      if (this.background === session || this.session !== session || this.handover.base === session) return;
+      this.sendHandoverSelection(session);
+      this.clearHandover();
+      this.emit();
+    }
     if (session.requestedRoute) return;
     if ((session.route === 'ipv4-direct' || session.route === 'turn') && this.requestRecoveryRoute(session, 'turn')) return;
     if (session.lastIpv6Pair && this.requestRecoveryRoute(session, 'ipv4-direct')) return;
@@ -1162,14 +1463,25 @@ export class P2pViewerController {
     if (state === 'p2p' && this.state !== 'p2p') this.directStableSince = this.now();
     else if (state !== 'p2p') this.directStableSince = undefined;
     this.state = state;
+    this.updateAutoProbeStatus(false);
     if (state === 'p2p' || state === 'idle' || state === 'negotiating') this.clearAutoRetry();
     // Preserve backoff across short-lived recoveries to avoid mode flapping.
     this.armAutoRetry();
     this.emit();
   }
 
+  private updateAutoProbeStatus(notify = true): void {
+    const session = this.session;
+    const improving = this.state === 'turn' && this.iceTransportPolicy === 'all' && !this.explicitSfu
+      && session?.route === 'auto' && session.iceTransportPolicy === 'all' && !!session.generation
+      && !!this.sharerIdentity && this.signaling.isPunchActive?.(this.sharerIdentity, session.generation) === true;
+    if (this.improvingAutoProbe === improving) return;
+    this.improvingAutoProbe = improving;
+    if (notify && !this.handover) this.emit();
+  }
+
   private armAutoRetry(): void {
-    if (this.closed || this.explicitSfu || this.desiredRoute || this.iceTransportPolicy !== 'all'
+    if (this.closed || this.explicitSfu || this.handover || this.desiredRoute || this.iceTransportPolicy !== 'all'
       || this.sharerIdentity === undefined || this.autoRetryTimer !== undefined
       || (this.state !== 'livekit' && this.state !== 'turn')
       || (this.state === 'turn' && this.session?.rtpVideoEncoder === 'nvenc')

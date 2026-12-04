@@ -1,5 +1,5 @@
-import { P2P_CLOSE_PARTICIPANT_SESSION, P2P_TURN_PROVIDERS, CloudflareSfuPublicationSchema, P2pServerMessageSchema,
-  type CloudflareSfuPublication, type P2pClientMessage, type P2pPunchServerMessage, type P2pRecoveryRoute, type P2pTurnProvider } from '@meeting/contracts';
+import { P2P_CLOSE_PARTICIPANT_SESSION, P2P_TURN_PROVIDERS, CloudflareSfuPublicationSchema, P2pHandoverSchema, P2pServerMessageSchema,
+  type CloudflareSfuPublication, type P2pClientMessage, type P2pHandover, type P2pPunchServerMessage, type P2pRecoveryRoute, type P2pTurnProvider } from '@meeting/contracts';
 import { Value } from '@sinclair/typebox/value';
 import { deserializeIceCandidate } from './p2p-ice.js';
 import { getClientSnapshot } from '../client/client-host.js';
@@ -57,6 +57,7 @@ export interface P2pSignalingEvents {
   onMediaReady(from: string, generation?: string): void;
   /** A viewer asked the sharer to re-drive a fresh offer for them. */
   onRetry(from: string, iceRestartGeneration?: string, route?: P2pRecoveryRoute): void;
+  onHandover?(from: string, handover: P2pHandover): void;
   /** A viewer requested a transport for the current screen share. */
   onScreenTransport?(from: string, transport: 'peer' | 'sfu'): void;
   onBye(from: string, reason?: string): void;
@@ -113,12 +114,13 @@ export class P2pSignalingClient {
   private readonly enhancedOffers = new Set<string>();
   readonly registerPunch: NonNullable<PunchHooks['registerPunch']> = (peer,generation,role,sdp,path,ipv4Only,remoteSdp) => {
     if (this.ready && this.punchSupported && (role === 'sharer' ||
-      (this.punchedOffer?.peer === peer && this.punchedOffer.generation === generation))) {
+      this.enhancedOffers.has(JSON.stringify([peer, generation])))) {
       this.punch.register(peer,generation,role,sdp,path,ipv4Only,remoteSdp);
     }
   };
   releasePunch(peer: string, generation: string, reason?: string) { this.punch.release(peer, generation, reason); }
   isPunchActive(peer: string, generation: string) { return this.punch.active(peer,generation); }
+  ipv4RecoveryUntil(peer: string, generation: string) { return this.punch.ipv4RecoveryUntil(peer, generation); }
   private readonly createWebSocket: (url: string) => P2pWebSocket;
   private readonly pageLocation: { protocol: string; host: string };
   private readonly heartbeatIntervalMs: number;
@@ -132,6 +134,7 @@ export class P2pSignalingClient {
   private ready = false;
   private iceRestartSupported = false;
   private routeRetrySupported = false;
+  private handoverSupported = false;
   private closed = false;
   private connectPromise?: Promise<void>;
   private resolveConnect?: () => void;
@@ -234,6 +237,14 @@ export class P2pSignalingClient {
 
   supportsRouteRetry(): boolean { return this.routeRetrySupported; }
 
+  supportsHandover(): boolean { return this.handoverSupported; }
+
+  sendHandover(to: string, handover: P2pHandover): boolean {
+    if (!this.ready || !this.handoverSupported || this.closed) return false;
+    this.sendEphemeral({ type: 'route-handover', to, ...handover });
+    return this.ready;
+  }
+
   sendRouteRetry(to: string, generation: string, route: P2pRecoveryRoute): boolean {
     if (!this.ready || !this.routeRetrySupported || this.closed) return false;
     this.sendOrQueue({ type: 'retry', to, iceRestartGeneration: generation, route });
@@ -304,7 +315,7 @@ export class P2pSignalingClient {
   }
 
   private openSocket(): void {
-    const socket = this.createWebSocket(buildP2pSignalingUrl(this.slug, this.pageLocation));
+    const socket = this.createWebSocket(buildP2pSignalingUrl(this.slug, this.pageLocation) + '?handover=1');
     this.socket = socket;
     socket.onopen = () => {
       if (!this.ownsSocket(socket)) return;
@@ -368,6 +379,7 @@ export class P2pSignalingClient {
         this.ready = true;
         this.iceRestartSupported = message.iceRestart === true;
         this.routeRetrySupported = message.routeRetry === true;
+        this.handoverSupported = message.routeHandover === true;
         this.punchSupported = message.punch === true;
         this.lastPongAt = Date.now();
         this.flushOutboundQueue();
@@ -455,6 +467,15 @@ export class P2pSignalingClient {
           else this.events.onMediaReady(from);
         }
         break;
+      case 'route-handover': {
+        if (!this.ready || !this.handoverSupported || from === undefined) break;
+        const handover = message.action === 'prepare'
+          ? { action: message.action, generation: message.generation, route: message.route }
+          : { action: message.action, generation: message.generation,
+              ...(message.keepProbing === undefined ? {} : { keepProbing: message.keepProbing }) };
+        if (Value.Check(P2pHandoverSchema, handover)) this.events.onHandover?.(from, handover as P2pHandover);
+        break;
+      }
       case 'retry':
         if (from !== undefined) {
           if ((message.route === 'ipv4-direct' || message.route === 'turn') && typeof message.iceRestartGeneration === 'string')
@@ -561,6 +582,7 @@ export class P2pSignalingClient {
     if (!this.ready) return;
     this.ready = false;
     this.punchSupported = false;
+    this.handoverSupported = false;
     this.punchedOffer = undefined;
     this.enhancedOffers.clear();
     this.punch.reset('signaling-disconnected');

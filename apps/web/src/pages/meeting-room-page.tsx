@@ -574,6 +574,7 @@ export function MeetingRoomPage({
   // Quality, roster, network recovery and stop/start never raise the chosen cap.
 
   const [viewerP2pState, setViewerP2pState] = useState<ViewerP2pState>('idle');
+  const [improvingViewerRoute, setImprovingViewerRoute] = useState(false);
   const [viewerTurnProvider, setViewerTurnProvider] = useState<P2pTurnProvider>();
   const viewerP2pRef = useRef<P2pViewerController | undefined>(undefined);
   const pendingFallbackCompletionRef = useRef<(() => void) | undefined>(undefined);
@@ -734,6 +735,7 @@ export function MeetingRoomPage({
         viewerController.subscribe((state) => {
           if (!cancelled) {
             setViewerP2pState(state);
+            setImprovingViewerRoute(viewerController.isImprovingRoute());
             setViewerTurnProvider(viewerController.getTurnProvider());
           }
           p2pStats.observeViewerState(state);
@@ -858,6 +860,9 @@ export function MeetingRoomPage({
       },
       onMediaReady: (from, generation) => {
         p2pShareRef.current?.handleMediaReady(from, generation);
+      },
+      onHandover: (from, handover) => {
+        p2pShareRef.current?.handleHandover?.(from, handover);
       },
       onScreenTransport: (from, transport) => {
         if (screenSourceTransportRef.current === 'cloudflare-sfu') {
@@ -1529,6 +1534,7 @@ export function MeetingRoomPage({
             pipAllowed={!screenState.stream && hasActiveScreenShare}
             sourcePending={Boolean(cf.publication && !screenState.stream && stageStream === cf.stream && cfReadyStream !== cf.stream)}
             waitForVideoFrame={Boolean(cf.sourceIdentity || moq.remote)}
+            improvingRoute={improvingViewerRoute && !!p2pViewerStream && stageStream === p2pViewerStream}
             onSourceReady={handleStageSourceReady}
             sharedAudioVolume={sharedAudioVolume / 100}
             remoteControl={showRemoteViewer && remoteViewerStatus ? { viewer: remoteViewer, status: remoteViewerStatus } : undefined}

@@ -93,6 +93,7 @@ export function PersonalDevicesPage() {
           </div>
           {active.role === 'viewer' && <ScreenStage stream={viewer?.stream} shareIdentity={active.peer.id}
             sharerName={active.peer.label} muted={true} sourcePending={!viewer?.stream} playbackRef={playbackRef} waitForVideoFrame
+            improvingRoute={viewer?.improvingRoute}
             remoteControl={hasControlBar ? { viewer: viewer.controller, status: control, extraActions: settingsAction } : undefined}>
             {settingsOpen && <div className="personal-session-settings">
               <MeetingDrawer title={t('personal.videoSettings')} closeLabel={t('controls.closePanel')}

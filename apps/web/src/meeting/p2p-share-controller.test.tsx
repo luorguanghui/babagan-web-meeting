@@ -374,6 +374,88 @@ afterEach(() => {
 });
 
 describe('p2p share controller', () => {
+  it('keeps Auto and temporary TURN running until a media-verified selection settles the handover', async () => {
+    const { controller, signaling, onViewerFallback } = makeHarness({ onPcCreated: pc => {
+      pc.createOffer.mockResolvedValue({ type: 'offer', sdp: mediaSdp });
+    } });
+    signaling.supportsHandover = () => true;
+    const identity = viewers[0].identity;
+    try {
+      await controller.start(makeStream(), shareOptions, viewers.slice(0, 1));
+      const [[, originalOffer, original]] = vi.mocked(signaling.sendOffer).mock.calls;
+      expect(originalOffer).toContain('a=x-babagan-handover:1');
+      controller.handleHandover(identity, { action: 'prepare', generation: original!, route: 'turn' });
+      controller.handleHandover(identity, { action: 'prepare', generation: original!, route: 'turn' });
+      await vi.advanceTimersByTimeAsync(0);
+
+      const [primary, relay] = FakeRTCPeerConnection.instances;
+      expect(FakeRTCPeerConnection.instances).toHaveLength(2);
+      const [, relayOffer, generation] = vi.mocked(signaling.sendOffer).mock.lastCall!;
+      expect(relayOffer).toContain('a=x-babagan-ice-route:turn');
+      expect(relayOffer).toContain('a=x-babagan-handover-from:' + original);
+      await controller.handleIce(identity, JSON.stringify(rtpCandidate), generation);
+      await controller.handleAnswer(identity, mediaSdp, generation);
+      expect(relay.addedIceCandidates).toEqual([rtpCandidate]);
+      expect(primary.addedIceCandidates).toEqual([]);
+      expect(primary.remoteDescriptions).toEqual([]);
+
+      controller.handleHandover(identity, { action: 'select', generation: generation! });
+      expect(primary.closed).toBe(false);
+      relay.statsCandidateType = 'relay';
+      relay.setIceConnectionState('connected');
+      controller.handleMediaReady(identity, generation);
+      controller.handleHandover(identity, { action: 'select', generation: generation!, keepProbing: true });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(controller.getViewerStates().get(identity)).toBe('turn');
+      expect(primary.closed).toBe(false);
+
+      await controller.handleAnswer(identity, mediaSdp, original);
+      primary.setIceConnectionState('connected');
+      controller.handleMediaReady(identity, original);
+      controller.handleHandover(identity, { action: 'select', generation: original! });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(controller.getViewerStates().get(identity)).toBe('p2p');
+      expect(relay.closed).toBe(true);
+      expect(primary.closed).toBe(false);
+      expect(onViewerFallback).not.toHaveBeenCalled();
+    } finally { await controller.stop(); }
+  });
+
+  it('runs an independent native IPv4 sender and discards it without closing the selected sender', async () => {
+    const { controller, signaling, onViewerFallback } = makeHarness();
+    signaling.supportsHandover = () => true;
+    const { sockets, binding } = mockNativeRtp();
+    const identity = viewers[0].identity;
+    try {
+      await controller.start(makeStream(true, false), nativeShareOptions, viewers.slice(0, 1));
+      sockets[0].open();
+      sockets[0].receive({ type: 'offer', sdp: mediaSdp });
+      const original = vi.mocked(signaling.sendOffer).mock.lastCall![2]!;
+      await controller.handleAnswer(identity, mediaSdp, original);
+      sockets[0].receive(connectedState);
+      controller.handleMediaReady(identity, original);
+
+      controller.handleHandover(identity, { action: 'prepare', generation: original, route: 'ipv4-direct' });
+      await vi.advanceTimersByTimeAsync(0);
+      const direct = sockets[1];
+      direct.open();
+      direct.receive({ type: 'offer', sdp: mediaSdp });
+      const [, offer, generation] = vi.mocked(signaling.sendOffer).mock.lastCall!;
+      expect(offer).toContain('a=x-babagan-handover-from:' + original);
+      expect(sockets[0].readyState).toBe(1);
+      await controller.handleIce(identity, JSON.stringify(rtpCandidate), generation);
+      await controller.handleAnswer(identity, mediaSdp, generation);
+      expect(direct.commands).toContainEqual({ type: 'candidate', candidate: rtpCandidate });
+      expect(sockets[0].commands).not.toContainEqual({ type: 'candidate', candidate: rtpCandidate });
+
+      controller.handleHandover(identity, { action: 'select', generation: original });
+      expect(direct.readyState).toBe(3);
+      expect(sockets[0].readyState).toBe(1);
+      expect(controller.getViewerStates().get(identity)).toBe('p2p');
+      expect(onViewerFallback).not.toHaveBeenCalled();
+    } finally { await controller.stop(); binding.mockRestore(); }
+  });
+
   it('changes the authenticated personal output height by opening a new native peer on the same capture', async () => {
     const { controller, signaling } = makeHarness({ allowRelayedControl: true });
     const { sockets, binding } = mockNativeRtp(undefined, 2160);

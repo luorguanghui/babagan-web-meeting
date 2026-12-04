@@ -73,7 +73,9 @@ export class RemoteControlViewer {
   }
 
   attach(channel: RTCDataChannel, pc: RTCPeerConnection, getStream: () => MediaStream | undefined,
-    { supportsLocalCursor = false, motionChannel }: { supportsLocalCursor?: boolean; motionChannel?: RTCDataChannel } = {}): () => void {
+    { supportsLocalCursor = false, motionChannel, initialAvailability = false }: {
+      supportsLocalCursor?: boolean; motionChannel?: RTCDataChannel; initialAvailability?: boolean
+    } = {}): () => void {
     this.link?.dispose();
     const dispose = () => {
       if (this.link !== link) return;
@@ -169,7 +171,7 @@ export class RemoteControlViewer {
         this.sendPulse();
       }
     };
-    const link: ViewerLink = { channel, motionChannel, pc, getStream, supportsLocalCursor, advertised: false, dispose };
+    const link: ViewerLink = { channel, motionChannel, pc, getStream, supportsLocalCursor, advertised: initialAvailability, dispose };
     this.link = link;
     channel.bufferedAmountLowThreshold = 0;
     channel.addEventListener('message', receive);

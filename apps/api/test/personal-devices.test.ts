@@ -228,7 +228,7 @@ describe('personal device API and signaling', () => {
         expect(update).not.toHaveProperty('transportTicket');
       }
       viewer.send({type:'retry',sessionId,iceRestartGeneration:generation,route:'turn'});
-      expect((await viewer.next('punch')).message).toMatchObject({type:'punch-stop',reason:'explicit-turn'});
+      expect((await viewer.next('punch')).message).toMatchObject({type:'punch-stop',reason:'turn-route-requested'});
       expect((await host.next('punch')).message.type).toBe('punch-stop');
       await host.next('retry');
       viewer.send({ type: 'punch', sessionId,
@@ -368,6 +368,76 @@ describe('personal device API and signaling', () => {
     const attempts = await Promise.all([fixture.request('POST', verifyPath, payload), fixture.request('POST', verifyPath, payload)]);
     expect(attempts.map(result => result.statusCode).sort()).toEqual([204, 403]);
     expect(attempts.every(result => result.headers['cache-control'] === 'no-store')).toBe(true);
+  });
+
+  it('authorizes handover only for the attached viewer and retains Auto punch through a supplemental TURN answer', async () => {
+    const owner = await fixture.login();
+    const host = await fixture.connect(owner, 'windows', true, deviceKey(), true, true);
+    const viewer = await fixture.connect(owner, 'android', false, deviceKey(), true, true);
+    const third = await fixture.connect(owner, 'browser');
+    const session = await startPersonalSession(host, viewer, false);
+    expect(session.host.routeHandover).toBe(true);
+    expect(session.viewer.routeHandover).toBe(true);
+    const sessionId = session.host.sessionId;
+    host.send({ type: 'offer', sessionId, generation: 'auto', punch: true, sdp: 'v=0\r\na=x-babagan-handover:1\r\nm=video' });
+    expect(await viewer.next('offer')).toMatchObject({ generation: 'auto', punch: true });
+    viewer.send({ type: 'answer', sessionId, generation: 'auto', punch: true, sdp: 'answer' });
+    await host.next('answer');
+    const initial = await viewer.next('punch');
+    await host.next('punch');
+    expect((await fixture.request('POST', verifyPath, { accountId: owner.account.id, sessionId, deviceId: host.device.id,
+      ticket: session.host.ticket })).statusCode).toBe(204);
+
+    const prepare = { type: 'route-handover', sessionId, action: 'prepare', generation: 'auto', route: 'turn' };
+    third.send(prepare);
+    expect(await third.next('error')).toEqual({ type: 'error', code: 'forbidden' });
+    host.send(prepare);
+    expect(await host.next('error')).toEqual({ type: 'error', code: 'forbidden' });
+    const direct = { ...prepare, route: 'ipv4-direct' };
+    viewer.send(direct);
+    expect(await host.next('route-handover')).toEqual(direct);
+    host.send({ type: 'offer', sessionId, generation: 'ipv4', punch: true, sdp: 'v=0\r\na=x-babagan-handover-from:auto\r\na=x-babagan-ice-route:ipv4-direct\r\nm=video' });
+    expect(await viewer.next('offer')).toMatchObject({ generation: 'ipv4', punch: true });
+    viewer.send({ type: 'answer', sessionId, generation: 'ipv4', sdp: 'answer', punch: true });
+    expect(await host.next('answer')).toMatchObject({ generation: 'ipv4', punch: true });
+    const directViewer = await viewer.next('punch'), directHost = await host.next('punch');
+    expect(directViewer.message.sessionId).not.toBe(initial.message.sessionId);
+    const verify = async (deviceId: string, role: string, punch: typeof initial) =>
+      (await fixture.request('POST', '/api/v1/personal/verify-transport', {
+        sessionId, deviceId, role, punchId: punch.message.sessionId, ticket: punch.transportTicket
+      })).statusCode;
+    expect(await verify(viewer.device.id, 'viewer', initial)).toBe(204);
+    expect(await verify(viewer.device.id, 'viewer', directViewer)).toBe(204);
+    viewer.send({ type: 'route-handover', sessionId, action: 'select', generation: 'auto' });
+    expect(await host.next('route-handover')).toMatchObject({ generation: 'auto' });
+    expect((await viewer.next('punch')).message).toMatchObject({ type: 'punch-stop', sessionId: directViewer.message.sessionId });
+    await host.next('punch');
+    expect(await verify(host.device.id, 'sharer', directHost)).toBe(403);
+    viewer.send(prepare);
+    expect(await host.next('route-handover')).toEqual(prepare);
+    host.send({ type: 'offer', sessionId, generation: 'relay', sdp: 'v=0\r\na=x-babagan-handover-from:auto\r\na=x-babagan-ice-route:turn\r\nm=video' });
+    expect(await viewer.next('offer')).toMatchObject({ generation: 'relay' });
+    viewer.send({ type: 'answer', sessionId, generation: 'relay', sdp: 'answer' });
+    expect(await host.next('answer')).toMatchObject({ generation: 'relay' });
+
+    const select = { type: 'route-handover', sessionId, action: 'select', generation: 'relay' };
+    viewer.send({ ...select, keepProbing: true });
+    expect(await host.next('route-handover')).toEqual({ ...select, keepProbing: true });
+    expect(viewer.hasMessage('punch')).toBe(false);
+    viewer.send(select);
+    expect(await host.next('route-handover')).toEqual(select);
+    expect((await viewer.next('punch')).message).toMatchObject({ type: 'punch-stop', sessionId: initial.message.sessionId, reason: 'route-selected' });
+    await host.next('punch');
+
+    viewer.send({ type: 'ice', sessionId, generation: 'auto', candidate: 'stale' });
+    viewer.send({ type: 'ice', sessionId, generation: 'relay', candidate: 'active' });
+    expect(await host.next('ice')).toMatchObject({ generation: 'relay', candidate: 'active' });
+
+    viewer.send({ type: 'end', sessionId, reason: 'stopped' });
+    await host.next('ended');
+    const incompatible = await startPersonalSession(host, third, false);
+    expect(incompatible.host).not.toHaveProperty('routeHandover');
+    expect(incompatible.viewer).not.toHaveProperty('routeHandover');
   });
 
   it('forwards generation-bound route retries only from the attached viewer', async () => {
@@ -547,9 +617,12 @@ async function createFixture() {
     return response.json().device;
   }
 
-  async function open(cookie?: string, requestOrigin: string | null = origin, punch = false) {
+  async function open(cookie?: string, requestOrigin: string | null = origin, punch = false, handover = false) {
     const messages: PersonalServerMessage[] = [];
-    const socket = new WebSocket('ws://127.0.0.1:' + port + '/api/v1/personal/signal' + (punch ? '?punch=1' : ''), {
+    const url = new URL('/api/v1/personal/signal', 'ws://127.0.0.1:' + port);
+    if (punch) url.searchParams.set('punch', '1');
+    if (handover) url.searchParams.set('handover', '1');
+    const socket = new WebSocket(url, {
       headers: { ...(requestOrigin && { origin: requestOrigin }), ...(cookie && { cookie }) }
     });
     sockets.push(socket);
@@ -585,9 +658,9 @@ async function createFixture() {
       expect(response.statusCode, response.body).toBe(200);
       return { account: response.json().account, cookie: cookiePair(response.headers['set-cookie']) };
     },
-    async connect(owner: SignedIn, platform: PersonalDevice['platform'], acceptsControl = platform === 'windows', key = deviceKey(), punch = false) {
+    async connect(owner: SignedIn, platform: PersonalDevice['platform'], acceptsControl = platform === 'windows', key = deviceKey(), punch = false, handover = false) {
       const enrolled = await device(owner, platform, key);
-      const connection = await open(owner.cookie, origin, punch);
+      const connection = await open(owner.cookie, origin, punch, handover);
       connection.send({ type: 'hello', deviceId: enrolled.id, key, acceptsControl });
       await connection.next('ready');
       return { ...connection, device: enrolled, key };

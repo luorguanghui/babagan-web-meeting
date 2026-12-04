@@ -22,6 +22,7 @@ interface Pair {
   retired: Set<string>;
   offered: boolean;
   active?: Session;
+  supplemental?: Pair;
 }
 type PunchRequest = Extract<P2pClientMessage, { type: 'punch-samples' | 'punch-cancel' }>;
 export function createPunchCoordinator(stunUrls: string[], witness: PunchWitness | undefined,
@@ -77,18 +78,18 @@ export class PunchCoordinator {
 
   /** Filter enhanced SDP replays before delivery: the receiver may replace its live PC on an offer. */
   acceptsDescription(room: string, sharer: string, viewer: string, generation: string, type: 'offer' | 'answer'): boolean {
-    const pair = this.rooms.get(room)?.get(viewer);
+    const pair = this.lane(room, viewer, generation);
     if (!pair || pair.sharer !== sharer) return type === 'offer';
     return type === 'offer' ? pair.generation !== generation && !pair.retired.has(replayKey(generation))
       : pair.generation === generation && pair.offered;
   }
 
-  offer(room: string, sharer: string, viewer: string, generation: string | undefined, enabled: boolean): void {
+  offer(room: string, sharer: string, viewer: string, generation: string | undefined, enabled: boolean, supplemental = false): void {
     if (sharer === viewer || !this.available(room, sharer) || !this.available(room, viewer)) return;
     let pairs = this.rooms.get(room);
     let pair = pairs?.get(viewer);
     if (pair && pair.sharer !== sharer) {
-      this.end(room, pair, 'share-changed');
+      this.endPair(room, pair, 'share-changed');
       pairs?.delete(viewer); pair = undefined;
     }
     if (!pair) {
@@ -97,6 +98,20 @@ export class PunchCoordinator {
       pairs.set(viewer, pair = { sharer, offered: false, retired: new Set() });
     }
     if (generation && pair.retired.has(replayKey(generation))) return;
+    if (supplemental) {
+      if (!generation || !enabled || pair.generation === generation) return;
+      if (pair.supplemental) {
+        this.end(room, pair.supplemental, 'generation-changed');
+        if (pair.supplemental.generation) pair.retired.add(replayKey(pair.supplemental.generation));
+      }
+      pair.supplemental = { sharer, generation, offered: true, retired: pair.retired };
+      return;
+    }
+    if (pair.supplemental) {
+      this.end(room, pair.supplemental, 'generation-changed');
+      if (pair.supplemental.generation) pair.retired.add(replayKey(pair.supplemental.generation));
+      pair.supplemental = undefined;
+    }
     if (pair.generation === generation) {
       if (!enabled) this.end(room, pair, 'transport-changed');
       return;
@@ -108,7 +123,7 @@ export class PunchCoordinator {
   }
 
   answer(room: string, sharer: string, viewer: string, generation: string | undefined, enabled: boolean): void {
-    const pair = this.rooms.get(room)?.get(viewer);
+    const pair = this.lane(room, viewer, generation);
     if (!pair || !pair.offered || pair.sharer !== sharer || !generation || pair.generation !== generation) return;
     pair.offered = false;
     if (!enabled || !this.available(room, sharer) || !this.available(room, viewer)) return;
@@ -131,7 +146,7 @@ export class PunchCoordinator {
   request(room: string, from: string, sharer: string | null, message: PunchRequest): void {
     if (!sharer || from === message.to || (from !== sharer && message.to !== sharer)) return;
     const viewer = from === sharer ? message.to : from;
-    const pair = this.rooms.get(room)?.get(viewer);
+    const pair = this.lane(room, viewer, message.generation);
     const session = pair?.active;
     if (!pair || !session || pair.sharer !== sharer || session.binding.sessionId !== message.sessionId
       || pair.generation !== message.generation) return;
@@ -158,19 +173,46 @@ export class PunchCoordinator {
   }
 
   cancelPair(room: string, sharer: string | null, viewer: string, reason: string, generation?: string): void {
-    const pair = this.rooms.get(room)?.get(viewer);
-    if (pair && pair.sharer === sharer && (!generation || generation === pair.generation)) this.end(room, pair, reason);
+    const pair = this.lane(room, viewer, generation);
+    if (!pair || pair.sharer !== sharer) return;
+    if (!generation) this.endPair(room, pair, reason);
+    else if (generation === pair.generation) this.end(room, pair, reason);
   }
   remove(room: string, id?: string): void {
     const pairs = this.rooms.get(room);
     if (!pairs) return;
     for (const [viewer, pair] of pairs) {
       if (id && viewer !== id && pair.sharer !== id) continue;
-      this.end(room, pair, id ? 'peer-left' : 'share-ended');
+      this.endPair(room, pair, id ? 'peer-left' : 'share-ended');
       pairs.delete(viewer);
     }
     if (!pairs.size) this.rooms.delete(room);
   }
+  select(room: string, sharer: string, viewer: string, generation: string): void {
+    const pairs = this.rooms.get(room);
+    const base = pairs?.get(viewer);
+    if (!pairs || !base || base.sharer !== sharer) return;
+    const alternate = base.supplemental;
+    base.supplemental = undefined;
+    const selected = base.generation === generation ? base : alternate?.generation === generation ? alternate : undefined;
+    for (const lane of [base, alternate]) {
+      if (!lane || lane === selected) continue;
+      if (lane.generation) base.retired.add(replayKey(lane.generation));
+      this.end(room, lane, 'route-selected');
+    }
+    pairs.set(viewer, selected ?? { sharer, generation, offered: false, retired: base.retired });
+  }
+
+  private lane(room: string, viewer: string, generation?: string): Pair | undefined {
+    const base = this.rooms.get(room)?.get(viewer);
+    return base?.supplemental && base.supplemental.generation === generation ? base.supplemental : base;
+  }
+
+  private endPair(room: string, pair: Pair, reason: string): void {
+    this.end(room, pair, reason);
+    if (pair.supplemental) this.end(room, pair.supplemental, reason);
+  }
+
   private finishSampling(session: Session): void {
     clearTimeout(session.timer);
     session.timer = undefined;

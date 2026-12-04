@@ -2,6 +2,14 @@ import type { P2pPunchClientMessage, P2pPunchGroup, P2pPunchServerMessage } from
 import type { ClientHost } from '../client/host-bridge.js';
 import { deserializeIceCandidate, iceCandidateMediaIndex } from './p2p-ice.js';
 
+const capabilityTimeoutMs = 8_000;
+const samplingTimeoutMs = 30_000;
+// Mirrors one native probe epoch. Keep a stalled recovery bounded rather
+// than waiting through the native worker's inter-round cooldowns.
+const firstRoundMs = 20_000;
+const preflightMs = 4_000;
+const candidateCheckMs = 15_000;
+
 export function isGatherEnd(candidate: string | null): boolean {
   return candidate === null || candidate === '' ||
     (candidate.startsWith('{') && deserializeIceCandidate(candidate).candidate === '');
@@ -36,6 +44,7 @@ export interface PunchHooks {
   ): void;
   releasePunch?(peer: string, generation: string, reason?: string): void;
   isPunchActive?(peer: string, generation: string): boolean;
+  ipv4RecoveryUntil?(peer: string, generation: string): number | undefined;
 }
 
 export function bundleCredentials(sdp: string) {
@@ -136,6 +145,7 @@ export interface PunchRecord {
 }
 type NativeCommand = Record<string, unknown>;
 type Credentials = NonNullable<ReturnType<typeof bundleCredentials>>;
+const punchKey = (peer: string, generation: string) => JSON.stringify([peer, generation]);
 interface PunchSession {
   peer: string;
   generation: string;
@@ -146,6 +156,8 @@ interface PunchSession {
   path: PunchPath;
   id?: string;
   probeDeadline?: number;
+  ipv4RecoveryDeadline?: number;
+  ipv4RoundStarted?: boolean;
   host: ClientHost;
   startup?: ReturnType<typeof setTimeout>;
   poll?: ReturnType<typeof setInterval>;
@@ -206,10 +218,13 @@ export class PunchCoordinator {
     ipv4Only: boolean,
     remoteSdp?: string
   ) {
-    this.release(peer);
     const host = this.host(),
       local = bundleCredentials(sdp);
     if (!host || !local) return;
+    this.release(peer, generation);
+    const previous = this.matching(peer);
+    // One playing route and one replacement can own native UDP sockets.
+    for (const stale of previous.slice(0, Math.max(0, previous.length - 1))) this.finish(stale, 'generation-replaced');
     const session: PunchSession = {
       peer,
       generation,
@@ -218,12 +233,13 @@ export class PunchCoordinator {
       path,
       ipv4Only,
       host,
+      ipv4RecoveryDeadline: ipv4Only ? Date.now() + capabilityTimeoutMs : undefined,
       wirePackets: 0,
       dtlsPackets: 0,
       remote: remoteSdp ? bundleCredentials(remoteSdp) : undefined
     };
-    this.entries.set(peer, session);
-    session.startup = setTimeout(() => this.finish(session, 'capability-timeout'), 8_000);
+    this.entries.set(punchKey(peer, generation), session);
+    session.startup = setTimeout(() => this.finish(session, 'capability-timeout'), capabilityTimeoutMs);
     this.unsubscribe ??= host.subscribe((message) => {
       if (message.event === 'p2p.event' && record(message.data)) this.native(message.data);
       if (message.event === 'p2p.reset')
@@ -232,24 +248,32 @@ export class PunchCoordinator {
   }
 
   registered(peer: string, generation?: string) {
-    return !!generation && this.entries.get(peer)?.generation === generation;
+    return !!generation && this.entries.has(punchKey(peer, generation));
   }
   active(peer: string, generation?: string) {
-    const session = this.entries.get(peer);
-    if (!session?.probeDeadline || (generation !== undefined && session.generation !== generation) || session.media) return false;
-    return Date.now() < (session.hit ? session.hit.at + 15_000 : session.probeDeadline);
+    return this.matching(peer, generation).some(session => {
+      if (session.media) return false;
+      const until = session.hit ? session.hit.at + candidateCheckMs : session.probeDeadline ?? session.ipv4RecoveryDeadline;
+      return until !== undefined && Date.now() < until;
+    });
+  }
+
+  ipv4RecoveryUntil(peer: string, generation?: string): number | undefined {
+    const until = Math.max(0, ...this.matching(peer, generation)
+      .map(session => session.media ? 0 : session.ipv4RecoveryDeadline ?? 0));
+    return until > Date.now() ? until : undefined;
   }
   answer(peer: string, generation: string, sdp: string) {
-    const entry = this.entries.get(peer);
-    if (entry?.generation === generation && entry.role === 'sharer') {
+    const entry = this.entries.get(punchKey(peer, generation));
+    if (entry?.role === 'sharer') {
       if (entry.remote) return false;
       entry.remote = bundleCredentials(sdp);
     }
     return true;
   }
   deferEnd(peer: string, generation: string | undefined, deliver: () => void, local = false) {
-    const session = this.entries.get(peer);
-    if (!session || session.generation !== generation || session.injected) return false;
+    const session = generation && this.entries.get(punchKey(peer, generation));
+    if (!session || session.injected) return false;
     if (local) session.localEnd = deliver;
     else session.endOfCandidates = deliver;
     return true;
@@ -257,10 +281,9 @@ export class PunchCoordinator {
 
   receive(message: P2pPunchServerMessage) {
     const peer = this.identity === message.sharer ? message.viewer : message.sharer;
-    const session = this.entries.get(peer);
+    const session = this.entries.get(punchKey(peer, message.generation));
     if (
       !session ||
-      session.generation !== message.generation ||
       (session.role === 'sharer' ? message.sharer : message.viewer) !== this.identity
     )
       return;
@@ -269,6 +292,7 @@ export class PunchCoordinator {
       session.id = message.sessionId;
       // Sampling, three 20 s rounds, two 120 s cool-downs, plus time to finish ICE.
       session.probeDeadline = Date.now() + 345_000;
+      if (session.ipv4Only) session.ipv4RecoveryDeadline = Date.now() + samplingTimeoutMs;
       this.ids.set(session.id, session);
       if (!session.remote) {
         this.finish(session, 'ice-credentials');
@@ -294,7 +318,7 @@ export class PunchCoordinator {
 
   private async start(session: PunchSession, message: Extract<P2pPunchServerMessage, { type: 'punch-start' }>) {
     const initial = await session.path.inspect().catch((): PunchPathSnapshot => ({ path: 'unknown' }));
-    if (this.entries.get(session.peer) !== session || !session.remote) return;
+    if (!this.owns(session) || !session.remote) return;
     if (initial.path === 'direct') {
       this.log(session, 'direct');
       this.finish(session, 'standard-direct', true, false);
@@ -323,7 +347,7 @@ export class PunchCoordinator {
     session.pending = true;
     try {
       const stats = await session.path.inspect();
-      if (this.entries.get(session.peer) !== session) return;
+      if (!this.owns(session)) return;
       const hit = session.hit;
       if (!hit) {
         if (stats.path === 'direct') {
@@ -340,7 +364,7 @@ export class PunchCoordinator {
         session.video = undefined;
         session.previousWire = undefined;
         if (
-          Date.now() - hit.at > 15_000 &&
+          Date.now() - hit.at > candidateCheckMs &&
           (stats.path === 'relay' ||
             (stats.path === 'direct' && stats.ip && stats.port) ||
             (!session.wirePackets && !session.dtlsPackets))
@@ -399,6 +423,10 @@ export class PunchCoordinator {
         }
         break;
       case 'probe-start':
+        if (session.ipv4Only && message.round === 1 && !session.ipv4RoundStarted) {
+          session.ipv4RoundStarted = true;
+          session.ipv4RecoveryDeadline = Date.now() + firstRoundMs;
+        }
         this.log(
           session,
           'round',
@@ -410,6 +438,7 @@ export class PunchCoordinator {
       case 'probe-hit':
         if (!session.responded) {
           session.responded = true;
+          if (session.ipv4Only) session.ipv4RecoveryDeadline = Date.now() + preflightMs;
           this.log(
             session,
             'hit',
@@ -431,6 +460,7 @@ export class PunchCoordinator {
         )
           return;
         session.hit = { ip: message.ip, port: message.port, at: Date.now() };
+        if (session.ipv4Only) session.ipv4RecoveryDeadline = session.hit.at + candidateCheckMs;
         this.log(
           session,
           session.responded ? 'qualified' : 'hit',
@@ -446,10 +476,10 @@ export class PunchCoordinator {
         };
         void Promise.resolve()
           .then(() => {
-            if (this.entries.get(session.peer) === session) return session.path.add(candidate);
+            if (this.owns(session)) return session.path.add(candidate);
           })
           .then(() => {
-            if (this.entries.get(session.peer) !== session) return;
+            if (!this.owns(session)) return;
             session.injected = true;
             session.endOfCandidates?.();
             session.endOfCandidates = undefined;
@@ -476,8 +506,7 @@ export class PunchCoordinator {
   }
 
   release(peer: string, generation?: string, reason = 'session-ended') {
-    const session = this.entries.get(peer);
-    if (session && (!generation || session.generation === generation)) this.finish(session, reason);
+    for (const session of this.matching(peer, generation)) this.finish(session, reason);
   }
   reset(reason: string) {
     for (const session of [...this.entries.values()]) this.finish(session, reason);
@@ -488,9 +517,19 @@ export class PunchCoordinator {
     this.unsubscribe = undefined;
   }
 
+  private matching(peer: string, generation?: string): PunchSession[] {
+    if (generation === undefined) return [...this.entries.values()].filter(session => session.peer === peer);
+    const match = this.entries.get(punchKey(peer, generation));
+    return match ? [match] : [];
+  }
+
+  private owns(session: PunchSession): boolean {
+    return this.entries.get(punchKey(session.peer, session.generation)) === session;
+  }
+
   private finish(session: PunchSession, reason: string, notify = true, report = true) {
-    if (this.entries.get(session.peer) !== session) return;
-    this.entries.delete(session.peer);
+    if (!this.owns(session)) return;
+    this.entries.delete(punchKey(session.peer, session.generation));
     clearTimeout(session.startup);
     clearInterval(session.poll);
     if (session.id) {

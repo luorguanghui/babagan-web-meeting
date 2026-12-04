@@ -2994,6 +2994,7 @@ function fakeShareController(): FakeShareController {
     handleMediaReady,
     handleViewerLeft,
     handleRetry,
+    handleHandover: vi.fn(),
     retryAll,
     getViewerStates: () => new Map<string, ViewerSessionState>(),
     getStatsReports: async () => [],

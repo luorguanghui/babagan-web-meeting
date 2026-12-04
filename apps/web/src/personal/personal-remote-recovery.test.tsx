@@ -1,6 +1,7 @@
-import type { PersonalAccount, PersonalClientMessage, PersonalDevice } from '@meeting/contracts';
+import type { ClientHostEvent, PersonalAccount, PersonalClientMessage, PersonalDevice, P2pRecoveryRoute } from '@meeting/contracts';
 import { afterEach, expect, it, vi } from 'vitest';
 
+import type { ClientHost } from '../client/host-bridge.js';
 import { advertiseRtpVideoEncoder } from '../meeting/native-screen-sdp.js';
 import { advertiseRemoteControl, parseRemoteControlMessage, type RemoteControlMessage } from '../meeting/remote-control-protocol.js';
 import { PersonalRemoteSession } from './personal-remote-session.js';
@@ -12,7 +13,8 @@ const android: PersonalDevice = {
   online: true, acceptsControl: false, lastSeenAt: 0
 };
 const windows: PersonalDevice = { ...android, id: '406dbe66-a296-4d27-a86c-2c2616adb8c9', platform: 'windows', label: 'Host PC' };
-const videoSdp = 'v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=rtpmap:96 H264/90000\r\n';
+const videoSdp = 'v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=rtpmap:96 H264/90000\r\n'
+  + 'a=ice-ufrag:codec\r\na=ice-pwd:abcdefghijklmnopqrstuvwxyz012345\r\n';
 const nativeOffer = advertiseRemoteControl(advertiseRtpVideoEncoder(videoSdp, 'nvenc'));
 
 class ControlChannel extends EventTarget {
@@ -66,7 +68,7 @@ class VideoPeer extends EventTarget {
   }
 }
 
-function viewerSession() {
+function viewerSession(transportHost?: ClientHost) {
   vi.useFakeTimers();
   const peers: VideoPeer[] = [];
   vi.stubGlobal('RTCPeerConnection', class extends VideoPeer {
@@ -75,13 +77,15 @@ function viewerSession() {
   const ended = vi.fn<(reason: 'stopped' | 'unavailable') => void>();
   const send = vi.fn<(message: PersonalClientMessage) => boolean>().mockReturnValue(true);
   const session = new PersonalRemoteSession({
-    type: 'session', sessionId, role: 'viewer', peer: windows, relayOnly: false, iceServers: []
-  }, { account, device: android, changed: vi.fn(), ended, send });
+    type: 'session', sessionId, role: 'viewer', peer: windows, relayOnly: false, iceServers: [],
+    ...(transportHost && { punch: true as const })
+  }, { account, device: android, transportHost, changed: vi.fn(), ended, send });
   ended.mockImplementation(() => session.close());
   session.start();
 
-  async function offer(generation: string): Promise<VideoPeer> {
-    await session.receive({ type: 'offer', sessionId, generation, sdp: nativeOffer });
+  async function offer(generation: string, route?: P2pRecoveryRoute): Promise<VideoPeer> {
+    const sdp = route ? nativeOffer.replace(/^(v=0\r\n)/, '$1a=x-babagan-ice-route:' + route + '\r\n') : nativeOffer;
+    await session.receive({ type: 'offer', sessionId, generation, sdp, ...(transportHost && { punch: true as const }) });
     const peer = peers.at(-1)!;
     peer.control.receive({ type: 'availability', available: true });
     return peer;
@@ -97,12 +101,45 @@ function viewerSession() {
     return stream;
   }
 
-  return { session, offer, present, ended };
+  return { session, offer, present, ended, send };
 }
 
 afterEach(() => {
   vi.unstubAllGlobals();
   vi.useRealTimers();
+});
+
+it('preserves the personal session past its control timeout while the IPv4 round is still active', async () => {
+  let nativeListener: ((event: ClientHostEvent) => void) | undefined;
+  const bridge: ClientHost = {
+    platform: 'android', request: vi.fn().mockResolvedValue({ ok: true }),
+    subscribe: listener => { nativeListener = listener; return () => { nativeListener = undefined; }; }
+  };
+  const { session, offer, present, ended, send } = viewerSession(bridge);
+  try {
+    const original = await offer('six');
+    await present(original, 'six');
+    original.control.receive({ type: 'granted', id: original.control.requests[0].id });
+    expect(session.getPlayback()?.control?.phase).toBe('active');
+    await offer('four', 'ipv4-direct');
+    const punchId = 'a51e0eac-4ece-4e58-9f89-fb7046072f80';
+    await session.receive({ type: 'punch', sessionId, transportTicket: 'a'.repeat(43), message: {
+      type: 'punch-start', sessionId: punchId, generation: 'four',
+      sharer: windows.id, viewer: android.id, secret: 'b'.repeat(43), stunUrls: ['stun:fixture.example:3478']
+    } });
+    const emit = (data: Record<string, unknown>) => nativeListener?.({ v: 1, event: 'p2p.event', data: { id: punchId, ...data } });
+
+    await vi.advanceTimersByTimeAsync(27_000);
+    emit({ event: 'probe-start', family: 4, round: 1 });
+    await vi.advanceTimersByTimeAsync(3_500);
+    expect(ended).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'retry', route: 'turn' }));
+
+    emit({ event: 'closed', reason: 'network-unreachable' });
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(send).toHaveBeenCalledWith({ type: 'retry', sessionId, iceRestartGeneration: 'four', route: 'turn' });
+    expect(ended).not.toHaveBeenCalled();
+  } finally { session.close(); }
 });
 
 it.each(['availability lost', 'peer replaced'] as const)('requests control once on the replacement stream when the first grant is pending and %s', async interruption => {

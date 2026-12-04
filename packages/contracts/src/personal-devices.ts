@@ -1,5 +1,5 @@
 import { Static, Type } from '@sinclair/typebox';
-import { P2pPunchClientMessageSchema, P2pPunchStartSchema, P2pPunchUpdateSchema, P2pRecoveryRouteSchema } from './p2p.js';
+import { P2pPunchClientMessageSchema, P2pPunchStartSchema, P2pPunchUpdateSchema, P2pRecoveryRouteSchema, p2pHandoverSchema } from './p2p.js';
 
 const exact = { additionalProperties: false } as const;
 export const PersonalIdSchema = Type.String({ pattern: '^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$' });
@@ -54,6 +54,7 @@ const sdp = Type.String({ minLength: 1, maxLength: 64 * 1024 });
 const CandidatesSchema = Type.Union([Type.String({ minLength: 1, maxLength: 8192 }), Type.Null()]);
 const PersonalVideoHeightSchema = Type.Union([Type.Literal(1080), Type.Literal(2160)]);
 export const PersonalSignalSchema = Type.Union([
+  p2pHandoverSchema({ type: Type.Literal('route-handover'), ...session }),
   Type.Object({ type: Type.Literal('offer'), ...session, sdp, generation, punch: Type.Optional(Type.Literal(true)) }, exact),
   Type.Object({ type: Type.Literal('answer'), ...session, sdp, generation, punch: Type.Optional(Type.Literal(true)) }, exact),
   Type.Object({ type: Type.Literal('ice'), ...session, candidate: CandidatesSchema, generation }, exact),
@@ -84,7 +85,7 @@ const IceServersSchema = Type.Array(Type.Object({
   credential: Type.Optional(Type.String())
 }, exact), { maxItems: 8 });
 const AttachmentFields = { type: Type.Literal('session'), ...session, peer: PersonalDeviceSchema, relayOnly: Type.Boolean(), iceServers: IceServersSchema,
-  punch: Type.Optional(Type.Literal(true)) };
+  punch: Type.Optional(Type.Literal(true)), routeHandover: Type.Optional(Type.Literal(true)) };
 export const PersonalSessionSchema = Type.Union([
   Type.Object({ ...AttachmentFields, role: Type.Literal('host'), ticket: PersonalKeySchema }, exact),
   Type.Object({ ...AttachmentFields, role: Type.Literal('viewer') }, exact)

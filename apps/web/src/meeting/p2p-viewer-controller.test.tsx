@@ -75,7 +75,7 @@ class FakeRTCPeerConnection {
     this.addedIceCandidates.push(candidate === undefined ? undefined : (candidate as RTCIceCandidateInit));
   });
   readonly setConfiguration = vi.fn();
-  readonly createDataChannel = vi.fn((label: string) => ({ label, close: vi.fn() }));
+  readonly createDataChannel = vi.fn((label: string) => Object.assign(new EventTarget(), { label, close: vi.fn() }));
   readonly getStats = vi.fn(async () => {
     const report = this.statsOmitPair
       ? new Map<string, RTCStats>([
@@ -462,6 +462,209 @@ describe('p2p viewer controller', () => {
   const v4 = 'candidate:1 1 udp 1 192.0.2.8 5000 typ srflx';
   const v6 = 'candidate:2 1 udp 1 2001:db8::8 5000 typ host';
   const relay = 'candidate:3 1 udp 1 198.51.100.5 5000 typ relay';
+  const handoverOffer = (route: string, base?: string) => routeOffer(route).replace('m=video',
+    'a=x-babagan-handover:1\r\n' + (base ? `a=x-babagan-handover-from:${base}\r\n` : '') + 'm=video');
+
+  it('keeps the initial relay stream up while the original Auto peer finds a direct path', async () => {
+    const attachRemoteControl = vi.fn(() => vi.fn());
+    const { controller, signaling, runHealthCheck } = makeHarness({ attachRemoteControl });
+    signaling.supportsHandover = () => true;
+    signaling.sendHandover = vi.fn(() => true);
+    await controller.acceptOffer('host', advertiseRemoteControl(handoverOffer('auto')), 'auto');
+    const original = FakeRTCPeerConnection.instances[0];
+    original.createDataChannel.mock.results[0].value.dispatchEvent(new MessageEvent('message', {
+      data: JSON.stringify({ type: 'availability', available: true })
+    }));
+    expect(attachRemoteControl).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(signaling.sendHandover).toHaveBeenCalledWith('host', {action: 'prepare', generation: 'auto', route: 'turn'});
+    expect(controller.isImprovingRoute()).toBe(true);
+    await controller.acceptOffer('host', advertiseRemoteControl(handoverOffer('turn', 'auto')), 'relay');
+    const relayPeer = FakeRTCPeerConnection.instances[1];
+    relayPeer.statsCandidateType = 'relay';
+    const relayStream = makeStream();
+    relayPeer.fireTrack('video', relayStream).unmute();
+    await runHealthCheck();
+    expect(controller.getState()).toBe('turn');
+    expect(controller.getStream()).toBe(relayStream);
+    expect(original.closed).toBe(false);
+    expect(attachRemoteControl).toHaveBeenCalledTimes(1);
+    expect(original.createDataChannel.mock.results[0].value.close).not.toHaveBeenCalled();
+    expect(signaling.sendHandover).toHaveBeenCalledWith('host', {action: 'select', generation: 'relay', keepProbing: true});
+    const directStream = makeStream();
+    original.fireTrack('video', directStream).unmute();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(controller.getStream()).toBe(directStream);
+    expect(controller.getState()).toBe('p2p');
+    expect(relayPeer.closed).toBe(true);
+    expect(attachRemoteControl).toHaveBeenLastCalledWith(expect.anything(), original, expect.any(Function), {
+      initialAvailability: true
+    });
+    expect(controller.isImprovingRoute()).toBe(false);
+    controller.close();
+  });
+
+  it('retires an exhausted initial Auto probe while preserving the staged TURN stream', async () => {
+    const { controller, signaling, runHealthCheck } = makeHarness();
+    signaling.supportsHandover = () => true;
+    signaling.sendHandover = vi.fn(() => true);
+    signaling.isPunchActive = vi.fn(() => true);
+    await controller.acceptOffer('host', handoverOffer('auto'), 'auto');
+    const original = FakeRTCPeerConnection.instances[0];
+    await vi.advanceTimersByTimeAsync(5_000);
+    await controller.acceptOffer('host', handoverOffer('turn', 'auto'), 'relay');
+    const relayPeer = FakeRTCPeerConnection.instances[1];
+    relayPeer.statsCandidateType = 'relay';
+    const displayed = makeStream();
+    relayPeer.fireTrack('video', displayed).unmute();
+    await runHealthCheck();
+    await vi.advanceTimersByTimeAsync(P2P_ICE_NEGOTIATION_MAX_MS);
+    expect(original.closed).toBe(false);
+    vi.mocked(signaling.isPunchActive).mockReturnValue(false);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(signaling.sendHandover).toHaveBeenLastCalledWith('host', {action: 'select', generation: 'relay'});
+    expect(original.closed).toBe(true);
+    expect(relayPeer.closed).toBe(false);
+    expect(controller.getStream()).toBe(displayed);
+    expect(controller.isImprovingRoute()).toBe(false);
+    controller.close();
+  });
+
+  it('cancels the background generation on both peers when the viewer explicitly selects relay', async () => {
+    const { controller, signaling, runHealthCheck } = makeHarness();
+    signaling.supportsHandover = () => true;
+    signaling.sendHandover = vi.fn(() => true);
+    await controller.acceptOffer('host', handoverOffer('auto'), 'auto');
+    const original = FakeRTCPeerConnection.instances[0];
+    await vi.advanceTimersByTimeAsync(5_000);
+    await controller.acceptOffer('host', handoverOffer('turn', 'auto'), 'relay');
+    const relayPeer = FakeRTCPeerConnection.instances[1];
+    relayPeer.statsCandidateType = 'relay';
+    const displayed = makeStream();
+    relayPeer.fireTrack('video', displayed).unmute();
+    await runHealthCheck();
+
+    controller.setIceTransportPolicy('relay');
+    expect(signaling.sendHandover).toHaveBeenLastCalledWith('host', { action: 'select', generation: 'relay' });
+    expect(original.closed).toBe(true);
+    expect(relayPeer.closed).toBe(false);
+    expect(controller.getStream()).toBe(displayed);
+    expect(controller.isImprovingRoute()).toBe(false);
+    controller.close();
+  });
+
+  it('reports an active Auto probe behind naturally selected TURN only while it is running', async () => {
+    const { controller, signaling, runHealthCheck } = makeHarness();
+    signaling.supportsHandover = () => true;
+    signaling.sendHandover = vi.fn(() => true);
+    signaling.isPunchActive = vi.fn(() => true);
+    const changes: Array<[ViewerP2pState, boolean]> = [];
+    controller.subscribe(state => changes.push([state, controller.isImprovingRoute()]));
+    await controller.acceptOffer('host', handoverOffer('auto'), 'auto');
+    const original = FakeRTCPeerConnection.instances[0];
+    original.statsCandidateType = 'relay';
+    original.fireTrack('video', makeStream()).unmute();
+    await runHealthCheck();
+    expect(changes.at(-1)).toEqual(['turn', true]);
+    const count = changes.length;
+    await vi.advanceTimersByTimeAsync(5_000);
+    await runHealthCheck();
+    expect(changes).toHaveLength(count);
+    expect(signaling.sendHandover).not.toHaveBeenCalled();
+    vi.mocked(signaling.isPunchActive).mockReturnValue(false);
+    await runHealthCheck();
+    expect(changes).toHaveLength(count + 1);
+    expect(changes.at(-1)).toEqual(['turn', false]);
+    controller.close();
+  });
+
+  async function prepareBackgroundIpv4() {
+    const detach = vi.fn();
+    const attach = vi.fn(() => detach);
+    const {controller, signaling, runHealthCheck} = makeHarness({attachRemoteControl: attach});
+    signaling.supportsHandover = () => true;
+    signaling.sendHandover = vi.fn(() => true);
+    const withControl = (route: string, base?: string) => advertiseRemoteControl(handoverOffer(route, base));
+    await controller.acceptOffer('host', withControl('auto'), 'six');
+    const original = FakeRTCPeerConnection.instances[0];
+    const live = makeStream();
+    original.statsAddress = '2001:db8::8';
+    original.fireTrack('video', live).unmute();
+    await runHealthCheck();
+    for (let i = 0; i < 8; i++) {
+      original.statsPacketsReceived += 85;
+      original.statsPacketsLost += 15;
+      await vi.advanceTimersByTimeAsync(1_000);
+      await runHealthCheck();
+    }
+    expect(signaling.sendHandover).toHaveBeenCalledExactlyOnceWith('host', {
+      action: 'prepare', generation: 'six', route: 'ipv4-direct'
+    });
+    await controller.acceptOffer('host', withControl('ipv4-direct', 'six'), 'four');
+    expect(controller.getStream()).toBe(live);
+    expect(controller.getState()).toBe('p2p');
+    expect(controller.isImprovingRoute()).toBe(true);
+    expect(original.closed).toBe(false);
+    expect(attach).toHaveBeenCalledTimes(1);
+    expect(detach).not.toHaveBeenCalled();
+    return {controller, signaling, runHealthCheck, withControl, original, live, attach, detach};
+  }
+
+  it('keeps live IPv6 and control until the IPv4 candidate decodes video', async () => {
+    const {controller, signaling, runHealthCheck, original, live, attach, detach} = await prepareBackgroundIpv4();
+    const candidate = FakeRTCPeerConnection.instances[1];
+    candidate.statsAddress = '192.0.2.8';
+    candidate.autoProgress = false;
+    candidate.statsFrames = 0;
+    const next = makeStream();
+    candidate.fireTrack('video', next).unmute();
+    await runHealthCheck();
+    expect(controller.getStream()).toBe(live);
+    expect(original.closed).toBe(false);
+    expect(attach).toHaveBeenCalledTimes(1);
+    expect(detach).not.toHaveBeenCalled();
+    await controller.handleIce('host', v4, 'four');
+    expect(candidate.addedIceCandidates[0]?.candidate).toBe(v4);
+    expect(original.addedIceCandidates).toHaveLength(0);
+    candidate.statsFrames = 1;
+    await runHealthCheck();
+    expect(signaling.sendMediaReady).toHaveBeenLastCalledWith('host', 'four');
+    expect(signaling.sendHandover).toHaveBeenLastCalledWith('host', {action: 'select', generation: 'four'});
+    expect(controller.getStream()).toBe(next);
+    expect(controller.isImprovingRoute()).toBe(false);
+    expect(original.closed).toBe(true);
+    expect(detach).toHaveBeenCalledTimes(1);
+    expect(attach).toHaveBeenCalledTimes(2);
+    controller.close();
+  });
+
+  it('waits for the bounded IPv4 worker round and stages TURN without replacing IPv6 until decode', async () => {
+    const {controller, signaling, runHealthCheck, withControl, original, live, detach} = await prepareBackgroundIpv4();
+    const until = Date.now() + P2P_ICE_NEGOTIATION_TIMEOUT_MS + 2_000;
+    signaling.ipv4RecoveryUntil = vi.fn((_peer, generation) => generation === 'four' ? until : undefined);
+    await vi.advanceTimersByTimeAsync(until - Date.now() - 1);
+    expect(signaling.sendHandover).toHaveBeenCalledTimes(1);
+    expect(original.closed).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(signaling.sendHandover).toHaveBeenLastCalledWith('host', {
+      action: 'prepare', generation: 'six', route: 'turn'
+    });
+    await controller.acceptOffer('host', withControl('turn', 'six'), 'relay');
+    const relay = FakeRTCPeerConnection.instances[2];
+    relay.statsCandidateType = 'relay';
+    const next = makeStream();
+    const track = relay.fireTrack('video', next);
+    await runHealthCheck();
+    expect(controller.getStream()).toBe(live);
+    expect(detach).not.toHaveBeenCalled();
+    track.unmute();
+    await runHealthCheck();
+    expect(controller.getStream()).toBe(next);
+    expect(controller.getState()).toBe('turn');
+    expect(original.closed).toBe(true);
+    expect(signaling.sendHandover).toHaveBeenLastCalledWith('host', {action: 'select', generation: 'relay'});
+    controller.close();
+  });
 
   it.each(['native', 'browser'])('probes IPv4 after sustained selected IPv6 loss (%s) and pins a working direct pair', async engine => {
     const { controller, signaling, runHealthCheck } = makeHarness({ isRemoteControlEngaged: () => true });
@@ -544,6 +747,57 @@ describe('p2p viewer controller', () => {
     await runHealthCheck();
 
     await vi.advanceTimersByTimeAsync(P2P_ICE_NEGOTIATION_TIMEOUT_MS);
+    expect(signaling.sendRouteRetry).toHaveBeenCalledExactlyOnceWith('host', 'four', 'turn');
+    controller.close();
+  });
+
+  it('keeps the IPv4 generation until a birthday candidate can deliver video after the old deadline', async () => {
+    const { controller, signaling, runHealthCheck } = makeHarness();
+    signaling.sendRouteRetry = vi.fn(() => true);
+    await controller.acceptOffer('host', routeOffer('auto'), 'six');
+    const original = FakeRTCPeerConnection.instances[0];
+    original.statsAddress = '2001:db8::8';
+    original.autoProgress = false;
+    original.fireTrack('video', makeStream()).unmute();
+    await vi.advanceTimersByTimeAsync(P2P_RTP_STALL_TIMEOUT_MS);
+    await runHealthCheck();
+    expect(signaling.sendRouteRetry).toHaveBeenCalledExactlyOnceWith('host', 'six', 'ipv4-direct');
+    vi.mocked(signaling.sendRouteRetry).mockClear();
+
+    await vi.advanceTimersByTimeAsync(2_000);
+    const fullRound = Date.now() + 22_000;
+    signaling.ipv4RecoveryUntil = vi.fn((_peer, generation) => generation === 'four' ? fullRound : undefined);
+    await controller.acceptOffer('host', routeOffer('ipv4-direct'), 'four');
+    const direct = FakeRTCPeerConnection.instances[1];
+
+    await vi.advanceTimersByTimeAsync(P2P_ICE_NEGOTIATION_TIMEOUT_MS);
+    expect(signaling.sendRouteRetry).not.toHaveBeenCalled();
+    direct.setIceConnectionState('failed');
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(signaling.sendRouteRetry).not.toHaveBeenCalled();
+    expect(direct.closed).toBe(false);
+
+    direct.statsAddress = '192.0.2.8';
+    direct.setIceConnectionState('connected');
+    direct.fireTrack('video', makeStream()).unmute();
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(controller.getState()).toBe('p2p');
+    expect(signaling.sendRouteRetry).not.toHaveBeenCalled();
+    controller.close();
+  });
+
+  it.each(['native terminates', 'first round expires'])('switches to TURN after IPv4 birthday recovery ends (%s)', async stop => {
+    const { controller, signaling } = makeHarness();
+    signaling.sendRouteRetry = vi.fn(() => true);
+    let waiting = true;
+    const until = Date.now() + 22_000;
+    signaling.ipv4RecoveryUntil = vi.fn(() => waiting ? until : undefined);
+    await controller.acceptOffer('host', routeOffer('ipv4-direct'), 'four');
+
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(signaling.sendRouteRetry).not.toHaveBeenCalled();
+    if (stop === 'native terminates') waiting = false;
+    await vi.advanceTimersByTimeAsync(stop === 'native terminates' ? 1000 : 12_000);
     expect(signaling.sendRouteRetry).toHaveBeenCalledExactlyOnceWith('host', 'four', 'turn');
     controller.close();
   });

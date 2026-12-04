@@ -1,6 +1,6 @@
 // Two personal device directories, with synthetic enrollment, capture and input sinks.
 // The WebRTC controllers and UDP workers are the product implementations.
-// Usage: node apps/web/e2e/personal-punch-media.mjs PUNCH_FIXTURE TURN_FIXTURE [direct|upgrade|relay-only|blackhole]
+// Usage: node apps/web/e2e/personal-punch-media.mjs PUNCH_FIXTURE TURN_FIXTURE [direct|upgrade|relay-only|blackhole|opening-turn|ipv6-recovery]
 /* global window, document, RTCPeerConnection */
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
@@ -21,7 +21,7 @@ import { createServer } from 'vite';
 
 const [workerPath, turnPath, scenario = 'direct'] = process.argv.slice(2);
 assert(
-  workerPath && turnPath && ['direct', 'upgrade', 'relay-only', 'blackhole'].includes(scenario),
+  workerPath && turnPath && ['direct', 'upgrade', 'relay-only', 'blackhole', 'opening-turn', 'ipv6-recovery'].includes(scenario),
   'Provide the two fixture binaries and a valid scenario'
 );
 const ip = Object.values(networkInterfaces())
@@ -46,6 +46,7 @@ const devices = ['host', 'viewer'].map((name, i) => ({
   lastSeenAt: Date.now()
 }));
 const tickets = [key(), key()];
+const handovers = [];
 const pages = [],
   children = [],
   pipes = [],
@@ -59,8 +60,13 @@ let browser,
   turn,
   origin,
   generation,
+  baseGeneration,
+  alternateGeneration,
   screenRequests = 0;
 const relayOnly = scenario === 'relay-only';
+const openingTurn = scenario === 'opening-turn';
+const ipv6Recovery = scenario === 'ipv6-recovery';
+const handoverEnabled = openingTurn || ipv6Recovery;
 const bound = { sessionId: punchId, sharer: devices[0].id, viewer: devices[1].id };
 function spawnLocal(file, args, env = process.env) {
   const child = spawn(resolve(file), args, { env, windowsHide: true, stdio: ['pipe', 'pipe', 'inherit'] });
@@ -160,15 +166,23 @@ function onSignal(i, msg) {
           relayOnly,
           iceServers: scenario === 'direct' ? [] : [turn],
           ...(!k && { ticket: captureTicket }),
+          ...(handoverEnabled && { routeHandover: true }),
           ...(!relayOnly && { punch: true })
         });
       return;
     case 'offer':
-    case 'answer':
+    case 'answer': {
       assert.equal(msg.sessionId, sessionId);
-      assert.equal(!!msg.punch, !relayOnly);
-      signal(1 - i, { ...msg, sdp: msg.sdp.replace(/^a=(candidate:.*|end-of-candidates)\r?\n/gm, '') });
-      if (msg.type === 'answer' && !relayOnly) {
+      if (msg.type === 'offer' && handoverEnabled && /^a=x-babagan-handover-from:/m.test(msg.sdp)) {
+        alternateGeneration = msg.generation;
+      }
+      if (msg.type === 'offer' && !alternateGeneration) baseGeneration = msg.generation;
+      const initialRecoveryPeer = ipv6Recovery && msg.generation === baseGeneration;
+      assert.equal(!!msg.punch, !relayOnly && (!openingTurn || msg.generation !== alternateGeneration)
+        && (!initialRecoveryPeer || msg.type === 'offer'));
+      signal(1 - i, { ...msg, ...(initialRecoveryPeer && { punch: undefined }),
+        sdp: msg.sdp.replace(/^a=(candidate:.*|end-of-candidates)\r?\n/gm, '') });
+      if (msg.type === 'answer' && msg.punch) {
         generation = msg.generation;
         assert(generation);
         for (const k of [0, 1])
@@ -186,6 +200,7 @@ function onSignal(i, msg) {
           });
       }
       return;
+    }
     case 'punch':
       assert(!relayOnly);
       assert.equal(msg.sessionId, sessionId);
@@ -195,8 +210,15 @@ function onSignal(i, msg) {
       if (msg.message.type === 'punch-samples') groups[i] = msg.message.groups;
       return;
     case 'ice':
-      if (scenario !== 'direct' && typeof msg.candidate === 'string' && / typ relay\b/.test(msg.candidate))
+      if (scenario !== 'direct' && (!openingTurn || msg.generation === alternateGeneration)
+        && (!ipv6Recovery || msg.generation === baseGeneration)
+        && typeof msg.candidate === 'string' && / typ relay\b/.test(msg.candidate))
         signal(1 - i, msg);
+      return;
+    case 'route-handover':
+      assert(handoverEnabled && i === 1);
+      handovers.push(msg);
+      signal(1 - i, msg);
       return;
     case 'media-ready':
     case 'video-resolution':
@@ -307,11 +329,31 @@ try {
     await page.evaluate(
       async ({ account, device, i }) => {
         const PCs = [];
+        let degraded = false;
+        let received = 0, lost = 0;
+        window.degradeInitial = () => { degraded = true; };
         const Original = RTCPeerConnection;
         window.RTCPeerConnection = class extends Original {
           constructor(cfg) {
             super(cfg);
             PCs.push(this);
+          }
+          async getStats(...args) {
+            const report = await super.getStats(...args);
+            if (!degraded || this !== PCs[0]) return report;
+            // Keep real RTP playing on the initial peer. Inject the stats a
+            // lossy IPv6 route would report to exercise the recovery policy.
+            received += 100;
+            lost += 40;
+            return new Map([...report].map(([id, stat]) => {
+              if (stat.type === 'local-candidate' || stat.type === 'remote-candidate') {
+                return [id, { ...stat, address: '2001:db8::7', candidateType: 'host' }];
+              }
+              if (stat.type === 'inbound-rtp' && stat.kind === 'video') {
+                return [id, { ...stat, packetsReceived: received, packetsLost: lost }];
+              }
+              return [id, stat];
+            }));
           }
         };
         const listeners = new Set();
@@ -348,7 +390,8 @@ try {
         });
         window.stats = async () => {
           const v = dir.getSnapshot().active?.viewer;
-          const pc = PCs[PCs.length - 1];
+          const track = v?.stream?.getVideoTracks()[0];
+          const pc = PCs.find(peer => track && peer.getReceivers().some(receiver => receiver.track === track)) ?? PCs.at(-1);
           const stats = pc && (await pc.getStats()),
             all = stats && [...stats.values()];
           const vid = all?.find((s) => s.type === 'inbound-rtp' && s.kind === 'video');
@@ -359,6 +402,9 @@ try {
             frames: vid?.framesDecoded ?? 0,
             path,
             pcCount: PCs.length,
+            visiblePeer: PCs.indexOf(pc),
+            livePeers: PCs.filter(peer => peer.connectionState !== 'closed').length,
+            improvingRoute: v?.improvingRoute,
             control: v?.control?.phase,
             events: v?.punch?.history().map((r) => ({ stage: r.stage, detail: r.detail })) ?? [],
             error: dir.getSnapshot().error
@@ -388,8 +434,27 @@ try {
   let before;
   if (scenario !== 'direct')
     before = await wait('decoded video over TURN', () =>
-      snapshot((s) => s.path?.includes('relay') && s.frames >= 5)
+      snapshot((s) => s.path?.includes('relay') && s.frames >= 5 && (!handoverEnabled || s.control === 'active'))
     );
+  if (ipv6Recovery) {
+    await pages[1].evaluate(() => window.degradeInitial());
+    const during = await wait('old media playing while IPv4 negotiates', () =>
+      snapshot(s => s.improvingRoute && s.livePeers === 2 && s.visiblePeer === 0 && s.frames > before.frames + 10 && s.control === 'active')
+    );
+    assert(during.frames > before.frames);
+    assert(handovers.some(msg => msg.action === 'prepare' && msg.route === 'ipv4-direct' && msg.generation === baseGeneration));
+  }
+  if (openingTurn) {
+    assert.equal(before.livePeers, 2);
+    assert.equal(before.improvingRoute, true);
+    assert(handovers.some(msg => msg.action === 'prepare' && msg.route === 'turn' && msg.generation === generation));
+    assert(handovers.some(msg => msg.action === 'select' && msg.generation === alternateGeneration && msg.keepProbing === true));
+    await pages[1].evaluate(() => {
+      if (!window.directory.getSnapshot().active.viewer.controller.sendInput({ kind: 'move', x: 123, y: 456 }))
+        throw Error('temporary relay control rejected');
+    });
+    await wait('control while TURN plays', () => calls[0].some(c => c.method === 'remoteControl.input' && c.params.event?.x === 123));
+  }
   if (!relayOnly) {
     await wait('two device-scoped STUN samples', () => groups[0]?.length && groups[1]?.length);
     for (const i of [0, 1])
@@ -414,7 +479,13 @@ try {
       return s.path && !s.path.includes('relay') && s.events.some((r) => r.stage === 'media');
     })
   );
-  assert.equal(result.pcCount, 1);
+  assert.equal(result.pcCount, handoverEnabled ? 2 : 1);
+  assert.equal(result.livePeers, 1);
+  if (handoverEnabled) {
+    assert.equal(result.improvingRoute, false);
+    assert(handovers.some(msg => msg.action === 'select' && msg.generation === generation && !msg.keepProbing));
+    assert.equal(result.visiblePeer, openingTurn ? 0 : 1);
+  }
   assert.equal(screenRequests, 1);
   await pages[1].evaluate(() => {
     if (!window.directory.getSnapshot().active.viewer.controller.sendInput({ kind: 'move', x: 321, y: 432 }))

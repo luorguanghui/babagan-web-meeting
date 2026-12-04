@@ -32,6 +32,19 @@ function makeTrack(): FakeTrackLike {
   return { stream, attach, detach };
 }
 
+it('keeps the same visible video when route improvement starts and ends', () => {
+  const stream = makeStream();
+  const { container, rerender } = render(<ScreenStage stream={stream} />);
+  const video = getVisibleVideo(container);
+  expect(screen.queryByText('Trying a better connection…')).not.toBeInTheDocument();
+  rerender(<ScreenStage stream={stream} improvingRoute />);
+  expect(screen.getByText('Trying a better connection…')).toHaveAttribute('role', 'status');
+  expect(getVisibleVideo(container)).toBe(video);
+  rerender(<ScreenStage stream={stream} />);
+  expect(screen.queryByText('Trying a better connection…')).not.toBeInTheDocument();
+  expect(getVisibleVideo(container)).toBe(video);
+});
+
 function makeVisibilityGatedTrack(): FakeTrackLike {
   const track = makeTrack();
   track.attach.mockImplementation((element) => {

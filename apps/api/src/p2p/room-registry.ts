@@ -1,5 +1,6 @@
 import { P2P_CLOSE_PARTICIPANT_SESSION, type CloudflareSfuPublication, type P2pServerMessage } from '@meeting/contracts';
 import { createPunchCoordinator, type PunchCoordinator, type PunchParticipant } from './punch-coordinator.js';
+import { RouteHandover } from './route-handover.js';
 import type { PunchWitness } from './punch-witness.js';
 
 /**
@@ -21,6 +22,7 @@ export interface P2pPeer {
 interface P2pRoomEntry extends PunchParticipant {
   nickname: string;
   socket: P2pSocket;
+  routeHandover?: boolean;
 }
 
 /**
@@ -32,6 +34,7 @@ interface P2pRoomEntry extends PunchParticipant {
 export class P2pRoomRegistry {
   punch?: PunchCoordinator;
   private readonly screenPublications = new Map<string, CloudflareSfuPublication>();
+  private readonly handovers = new Map<string, Map<string, { sharer: string; state: RouteHandover }>>();
   private readonly rooms = new Map<string, Map<string, P2pRoomEntry>>();
 
   configurePunch(stunUrls: string[], witness?: PunchWitness): void {
@@ -39,6 +42,27 @@ export class P2pRoomRegistry {
       (room, id, message) => {
         try { return this.sendTo(room, id, message); } catch { return false; }
       });
+  }
+
+  handover(slug: string, sharer: string, viewer: string): RouteHandover | undefined {
+    const room = this.rooms.get(slug), host = room?.get(sharer), peer = room?.get(viewer);
+    if (sharer === viewer || !host?.routeHandover || !peer?.routeHandover
+      || host.isActive?.() === false || peer.isActive?.() === false) return;
+    let states = this.handovers.get(slug);
+    if (!states) this.handovers.set(slug, states = new Map());
+    const previous = states.get(viewer);
+    if (previous?.sharer === sharer) return previous.state;
+    const state = new RouteHandover();
+    states.set(viewer, { sharer, state });
+    return state;
+  }
+
+  private clearHandover(slug: string, id: string): void {
+    const states = this.handovers.get(slug);
+    for (const [viewer, pair] of states ?? []) {
+      if (viewer === id || pair.sharer === id) states?.delete(viewer);
+    }
+    if (states?.size === 0) this.handovers.delete(slug);
   }
 
   current(slug: string, identity: string, socket: P2pSocket): boolean {
@@ -55,7 +79,7 @@ export class P2pRoomRegistry {
     this.broadcast(slug, { type: 'screen-sfu', publication });
   }
 
-  join(slug: string, identity: string, nickname: string, socket: P2pSocket, participant?: PunchParticipant): void {
+  join(slug: string, identity: string, nickname: string, socket: P2pSocket, participant?: PunchParticipant & { routeHandover?: boolean }): void {
     const previous = this.rooms.get(slug)?.get(identity);
     if (previous && previous.socket !== socket) this.disconnectParticipant(slug, identity);
     let room = this.rooms.get(slug);
@@ -78,6 +102,7 @@ export class P2pRoomRegistry {
     const entry = room.get(identity);
     if (!entry || entry.socket !== socket) return false;
     room.delete(identity);
+    this.clearHandover(slug, identity);
     this.punch?.remove(slug, identity);
     if (room.size === 0) this.rooms.delete(slug);
     return true;
@@ -120,12 +145,14 @@ export class P2pRoomRegistry {
 
   /** Notifies every connected peer that the shared screen lock is gone. */
   broadcastShareGone(slug: string, reason = 'share released'): void {
+    this.handovers.delete(slug);
     this.punch?.remove(slug);
     this.broadcast(slug, { type: 'share-gone', reason });
   }
 
   /** Terminates every signaling session for a meeting and forgets the room. */
   closeRoom(slug: string, reason: string): void {
+    this.handovers.delete(slug);
     this.punch?.remove(slug);
     this.setScreenSfu(slug, null);
     const room = this.rooms.get(slug);

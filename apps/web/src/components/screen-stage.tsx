@@ -74,6 +74,7 @@ export function ScreenStage({
   pipAllowed = false,
   shareIdentity,
   sourcePending = false,
+  improvingRoute = false,
   waitForVideoFrame = false,
   onSourceReady,
   playbackRef,
@@ -94,6 +95,7 @@ export function ScreenStage({
   shareIdentity?: string;
   /** The transport is connected but its first frame has not been confirmed. */
   sourcePending?: boolean;
+  improvingRoute?: boolean;
   /** Recovery must keep the relay alive until video, not just metadata, arrives. */
   waitForVideoFrame?: boolean;
   /** Called after the selected source renders its first media event or a bounded LiveKit handover is forced. */
@@ -521,6 +523,8 @@ export function ScreenStage({
           muted={muted ?? (Boolean(stream) || !audioTrack)} volume={sharedAudioVolume}
         />}
       </div>
+      {hasSource && improvingRoute && !pipKind &&
+        <span className="screen-stage-route-status" role="status">{t('screen.improvingRoute')}</span>}
       {pipKind === 'document' && <div className="screen-stage-pip-placeholder">
         <PictureInPicture2 size={36} aria-hidden="true" />
         <p>{t('screen.pipActive')}</p>

@@ -78,6 +78,7 @@ export function registerP2pSignalingRoute(app: FastifyInstance, dependencies: P2
       identity: auth.identity,
       nickname: auth.nickname,
       socket: adapter,
+      routeHandover: (request.query as Record<string, unknown>)?.handover === '1',
       // Forwarding headers can describe a user-selected third party. Direct mode is opt-in on an unproxied listener.
       observedIp: observedPunchIp(dependencies.config.p2pPunch?.directSocket, request.raw.socket.remoteAddress, request.headers),
       getShareIdentity: () => dependencies.participants.getShareIdentity(value),

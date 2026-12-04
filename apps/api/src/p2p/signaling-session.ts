@@ -1,6 +1,7 @@
 import type { P2pClientMessage, P2pServerMessage } from '@meeting/contracts';
 import { P2P_CLOSE_PARTICIPANT_SESSION, parseP2pClientMessage } from '@meeting/contracts';
 
+import { handoverParent, turnDescription } from './route-handover.js';
 import type { P2pRoomRegistry, P2pSocket } from './room-registry.js';
 
 /**
@@ -54,6 +55,7 @@ export class P2pSignalingSession {
   private readonly getShareIdentity: () => string | null;
   private readonly isSessionActive?: () => boolean;
   private readonly observedIp?: string;
+  private readonly routeHandover: boolean;
   private readonly clock: { now(): number };
   private readonly heartbeatTimeoutMs: number;
   private readonly messageRateLimit: { max: number; windowMs: number };
@@ -74,6 +76,7 @@ export class P2pSignalingSession {
     getShareIdentity: () => string | null;
     isSessionActive?: () => boolean;
     observedIp?: string;
+    routeHandover?: boolean;
     clock?: { now(): number };
     heartbeatTimeoutMs?: number;
     messageRateLimit?: { max: number; windowMs: number };
@@ -86,6 +89,7 @@ export class P2pSignalingSession {
     this.getShareIdentity = dependencies.getShareIdentity;
     this.isSessionActive = dependencies.isSessionActive;
     this.observedIp = dependencies.observedIp;
+    this.routeHandover = dependencies.routeHandover ?? false;
     this.clock = dependencies.clock ?? { now: Date.now };
     this.heartbeatTimeoutMs = dependencies.heartbeatTimeoutMs ?? P2P_HEARTBEAT_TIMEOUT_MS;
     this.messageRateLimit = dependencies.messageRateLimit ?? P2P_MESSAGE_RATE_LIMIT;
@@ -96,12 +100,13 @@ export class P2pSignalingSession {
   start(): void {
     if (this.isSessionActive?.() === false) { this.close(P2P_CLOSE_PARTICIPANT_SESSION); return; }
     this.registry.join(this.slug, this.identity, this.nickname, this.socket, {
-      observedIp: this.observedIp, isActive: this.isSessionActive
+      observedIp: this.observedIp, isActive: this.isSessionActive, routeHandover: this.routeHandover
     });
     this.send({
       type: 'welcome',
       ...(this.registry.punch?.available(this.slug, this.identity) && { punch: true }),
       iceRestart: true, routeRetry: true,
+      ...(this.routeHandover && { routeHandover: true }),
       screenSfu: this.registry.getScreenSfu(this.slug),
       peers: this.registry.listPeers(this.slug).filter((peer) => peer.identity !== this.identity)
     });
@@ -130,7 +135,7 @@ export class P2pSignalingSession {
       this.close(P2P_CLOSE_POLICY_VIOLATION);
       return;
     }
-    if ((message.type === 'punch-samples' || message.type === 'punch-cancel' || ('punch' in message && message.punch))
+    if ((message.type === 'route-handover' || message.type === 'punch-samples' || message.type === 'punch-cancel' || ('punch' in message && message.punch))
       && this.isSessionActive?.() === false) { this.close(P2P_CLOSE_PARTICIPANT_SESSION); return; }
     this.dispatch(message);
   }
@@ -182,30 +187,50 @@ export class P2pSignalingSession {
           this.sendError('P2P_FORBIDDEN', 'Only a viewer may request a screen transport');
           return;
         }
-        if (message.transport === 'sfu') this.registry.punch?.cancelPair(this.slug, shareIdentity, this.identity, 'transport-changed');
+        if (message.transport === 'sfu') {
+          this.registry.handover(this.slug, shareIdentity, this.identity)?.reset();
+          this.registry.punch?.cancelPair(this.slug, shareIdentity, this.identity, 'transport-changed');
+        }
         if (!this.registry.sendTo(this.slug, shareIdentity, { ...message, from: this.identity })) {
           this.sendError('P2P_PEER_NOT_FOUND', 'The target peer is not online');
         }
         return;
       }
-      case 'offer':
+      case 'route-handover': {
+        const { to, ...frame } = message;
+        if (to !== this.getShareIdentity() || to === this.identity) {
+          this.sendError('P2P_FORBIDDEN', 'Only a viewer may request a route handover from the screen sharer');
+          return;
+        }
+        const state = this.registry.handover(this.slug, to, this.identity);
+        if (!state?.control(message)) return;
+        const delivered = this.registry.sendTo(this.slug, to, { ...frame, from: this.identity });
+        if (delivered && message.action === 'select' && !message.keepProbing) {
+          this.registry.punch?.select(this.slug, to, this.identity, message.generation);
+        }
+        return;
+      }
+      case 'offer': {
         if (this.getShareIdentity() !== this.identity || (message.punch && message.to === this.identity)) {
           this.sendError('P2P_FORBIDDEN', 'Only the current screen sharer may send offers');
           return;
         }
         if (message.punch && (!message.generation || !this.registry.punch?.acceptsDescription(
           this.slug, this.identity, message.to, message.generation, 'offer'))) return;
-        if (this.forward(message)) {
-          this.registry.punch?.offer(this.slug, this.identity, message.to, message.generation,
-            !!message.punch && !/^a=x-babagan-ice-route:turn\r?$/m.test(message.sdp));
+        const state = this.registry.handover(this.slug, this.identity, message.to);
+        const parent = handoverParent(message.sdp), turn = turnDescription(message.sdp);
+        if (parent !== undefined ? !state?.offer(message.generation, parent, turn) : state?.baseOffer(message.generation, message.sdp) === false) return;
+        if (this.forward(message) && (parent === undefined || !turn)) {
+          this.registry.punch?.offer(this.slug, this.identity, message.to, message.generation, !!message.punch && !turn, parent !== undefined);
         }
         return;
+      }
       case 'media-ready':
         if (this.getShareIdentity() !== message.to || this.identity === message.to) {
           this.sendError('P2P_FORBIDDEN', 'Only a viewer may confirm media to the screen sharer');
           return;
         }
-        this.forward(message);
+        if (this.registry.handover(this.slug, message.to, this.identity)?.canRelay(message.generation) !== false) this.forward(message);
         return;
       case 'retry':
         // A viewer asks the current sharer to re-drive a fresh offer for them.
@@ -213,13 +238,14 @@ export class P2pSignalingSession {
           this.sendError('P2P_FORBIDDEN', 'Only a viewer may request a P2P retry from the screen sharer');
           return;
         }
+        if (this.registry.handover(this.slug, message.to, this.identity)?.canRelay(message.iceRestartGeneration) === false) return;
         if ('route' in message && message.route === 'turn') this.registry.punch?.cancelPair(
-          this.slug, message.to, this.identity, 'explicit-turn', message.iceRestartGeneration);
+          this.slug, message.to, this.identity, 'turn-route-requested', message.iceRestartGeneration);
         this.forward(message);
         return;
       case 'answer':
       case 'ice':
-      case 'bye':
+      case 'bye': {
         if (!this.mayTalkTo(message.to) || (message.type === 'answer' && message.punch
           && (message.to === this.identity || this.getShareIdentity() !== message.to))) {
           this.sendError('P2P_FORBIDDEN', 'P2P signaling is limited to the screen sharer');
@@ -227,15 +253,21 @@ export class P2pSignalingSession {
         }
         if (message.type === 'answer' && message.punch && (!message.generation || !this.registry.punch?.acceptsDescription(
           this.slug, message.to, this.identity, message.generation, 'answer'))) return;
+        const sharer = this.getShareIdentity();
+        const viewer = sharer === this.identity ? message.to : this.identity;
+        const state = sharer ? this.registry.handover(this.slug, sharer, viewer) : undefined;
+        if (message.type === 'answer' && sharer === message.to && state?.answer(message.generation) === false) return;
+        if (message.type === 'ice' && state?.canRelay(message.generation) === false) return;
         if (this.forward(message)) {
           if (message.type === 'answer' && this.getShareIdentity() === message.to) {
             this.registry.punch?.answer(this.slug, message.to, this.identity, message.generation, !!message.punch);
           } else if (message.type === 'bye') {
-            const sharer = this.getShareIdentity();
-            this.registry.punch?.cancelPair(this.slug, sharer, sharer === this.identity ? message.to : this.identity, 'peer-ended');
+            state?.reset();
+            this.registry.punch?.cancelPair(this.slug, sharer, viewer, 'peer-ended');
           }
         }
         return;
+      }
     }
   }
 

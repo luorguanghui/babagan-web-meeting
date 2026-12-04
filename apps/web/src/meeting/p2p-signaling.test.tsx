@@ -277,7 +277,7 @@ describe('p2p signaling client', () => {
     const client = createClient();
     const connected = client.connect();
 
-    expect(lastSocket().url).toBe('wss://meet.example.test/api/v1/meetings/meeting-slug/p2p');
+    expect(lastSocket().url).toBe('wss://meet.example.test/api/v1/meetings/meeting-slug/p2p?handover=1');
     lastSocket().open();
     expect(lastSocket().sent[0]).toEqual({ type: 'hello', participantIdentity: 'participant-1' });
     lastSocket().message({ type: 'welcome', peers: [] });
@@ -287,6 +287,30 @@ describe('p2p signaling client', () => {
   it('uses ws on http pages', () => {
     expect(buildP2pSignalingUrl('meeting-slug', { protocol: 'http:', host: 'meet.example.test' }))
       .toBe('ws://meet.example.test/api/v1/meetings/meeting-slug/p2p');
+  });
+
+  it('negotiates handover support and does not replay a route selection after reconnecting', async () => {
+    const handlers = { ...eventHandlers(), onHandover: vi.fn() };
+    const client = createClient(handlers);
+    const connected = client.connect();
+    const socket = lastSocket();
+    socket.open();
+    expect(client.sendHandover('sharer', { action: 'prepare', generation: 'a', route: 'turn' })).toBe(false);
+    socket.message({ type: 'welcome', peers: [], routeHandover: true });
+    await connected;
+
+    expect(client.sendHandover('sharer', { action: 'prepare', generation: 'a', route: 'turn' })).toBe(true);
+    expect(socket.sent).toContainEqual({ type: 'route-handover', to: 'sharer', action: 'prepare', generation: 'a', route: 'turn' });
+    socket.message({ type: 'route-handover', from: 'viewer', action: 'select', generation: 'b', keepProbing: true });
+    socket.message({ type: 'route-handover', from: 'viewer', action: 'select', generation: 'b', keepProbing: false });
+    expect(handlers.onHandover).toHaveBeenCalledExactlyOnceWith('viewer', { action: 'select', generation: 'b', keepProbing: true });
+
+    socket.fail();
+    expect(client.sendHandover('sharer', { action: 'select', generation: 'b' })).toBe(false);
+    await vi.advanceTimersByTimeAsync(1_000);
+    lastSocket().open();
+    lastSocket().message({ type: 'welcome', peers: [], routeHandover: true });
+    expect(lastSocket().sent).not.toContainEqual(expect.objectContaining({ type: 'route-handover' }));
   });
 
   it('resolves connect() once the server welcomes the client with the roster', async () => {

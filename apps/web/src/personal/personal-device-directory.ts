@@ -196,6 +196,7 @@ export class PersonalDeviceDirectory {
     clearTimeout(this.retryTimer);
     const url = new URL('/api/v1/personal/signal', window.location.href);
     url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+    url.searchParams.set('handover', '1');
     if (this.options.transportHost) url.searchParams.set('punch', '1');
     const socket = this.socket = new WebSocket(url);
     socket.onopen = () => {

@@ -1,4 +1,4 @@
-import { Static, Type } from '@sinclair/typebox';
+import { Static, Type, type TSchema } from '@sinclair/typebox';
 import { Value } from '@sinclair/typebox/value';
 
 import { SchemaError } from './errors.js';
@@ -34,6 +34,16 @@ export type P2pRecoveryRoute = Static<typeof P2pRecoveryRouteSchema>;
 const IdentitySchema = Type.String({ minLength: 1, maxLength: 256 });
 const ScreenTransportSchema = Type.Union([Type.Literal('peer'), Type.Literal('sfu')]);
 const GenerationSchema = Type.String({ minLength: 1, maxLength: 128 });
+export function p2pHandoverSchema<T extends Record<string, TSchema>>(envelope: T) {
+  const shared = { ...envelope, generation: GenerationSchema };
+  return Type.Union([
+    Type.Object({ ...shared, action: Type.Literal('prepare'), route: P2pRecoveryRouteSchema }, { additionalProperties: false }),
+    Type.Object({ ...shared, action: Type.Literal('select'), keepProbing: Type.Optional(Type.Literal(true)) }, { additionalProperties: false })
+  ]);
+}
+
+export const P2pHandoverSchema = p2pHandoverSchema({});
+export type P2pHandover = Static<typeof P2pHandoverSchema>;
 const SdpSchema = Type.String({ minLength: 1, maxLength: P2P_MESSAGE_MAX_BYTES });
 const CandidateSchema = Type.Union([
   Type.String({ minLength: 1, maxLength: P2P_MESSAGE_MAX_BYTES }),
@@ -86,6 +96,7 @@ export const P2pPunchClientMessageSchema = Type.Union([
 export type P2pPunchClientMessage = Static<typeof P2pPunchClientMessageSchema>;
 export const P2pClientMessageSchema = Type.Union([
   P2pPunchClientMessageSchema,
+  p2pHandoverSchema({ type: Type.Literal('route-handover'), to: IdentitySchema }),
   Type.Object({
     type: Type.Literal('hello'),
     participantIdentity: IdentitySchema
@@ -142,6 +153,7 @@ export type P2pClientMessage = Static<typeof P2pClientMessageSchema>;
 
 export const P2pServerMessageSchema = Type.Union([
   P2pPunchServerMessageSchema,
+  p2pHandoverSchema({ type: Type.Literal('route-handover'), from: IdentitySchema }),
   Type.Object({
     type: Type.Literal('screen-sfu'),
     publication: Type.Union([CloudflareSfuPublicationSchema, Type.Null()])
@@ -151,6 +163,7 @@ export const P2pServerMessageSchema = Type.Union([
     punch: Type.Optional(Type.Literal(true)),
     iceRestart: Type.Optional(Type.Literal(true)),
     routeRetry: Type.Optional(Type.Literal(true)),
+    routeHandover: Type.Optional(Type.Literal(true)),
     screenSfu: Type.Optional(Type.Union([CloudflareSfuPublicationSchema, Type.Null()])),
     peers: Type.Array(Type.Object({
       identity: IdentitySchema,

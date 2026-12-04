@@ -25,11 +25,11 @@ function fixture(witness?: PunchWitness) {
   const registry = new P2pRoomRegistry();
   registry.configurePunch(stunUrls, witness);
   const share = 'publisher';
-  function join(id: string, observedIp?: string, slug = 'meeting') {
+  function join(id: string, observedIp?: string, slug = 'meeting', routeHandover = false) {
     let valid = true;
     const messages: P2pPunchServerMessage[] = [];
     const socket: P2pSocket = { send(raw) { messages.push(JSON.parse(raw)); }, close() {}, on() {} };
-    const session = new P2pSignalingSession({ registry, slug, identity: id, observedIp, socket, nickname: id,
+    const session = new P2pSignalingSession({ registry, slug, identity: id, observedIp, socket, nickname: id, routeHandover,
       getShareIdentity: () => share, isSessionActive: () => valid });
     session.start();
     return { session, id, messages, revoke() { valid = false; },
@@ -53,6 +53,59 @@ function fixture(witness?: PunchWitness) {
 describe('authenticated punch signaling', () => {
   beforeEach(() => vi.useFakeTimers());
   afterEach(() => vi.useRealTimers());
+
+  it('keeps Auto punch alive during TURN negotiation and fences discarded generations after selection', () => {
+    const { pub: legacyPub, viewer: legacyViewer, join, samples } = fixture();
+    const pub = join(legacyPub.id, firstIp, 'meeting', true);
+    const viewer = join(legacyViewer.id, secondIp, 'meeting', true);
+    const outsider = join('outsider', firstIp, 'meeting', true);
+    expect(pub.messages[0]).toMatchObject({ type: 'welcome', routeHandover: true });
+    pub.send({ type: 'offer', to: viewer.id, generation: 'auto', punch: true, sdp: 'v=0\r\na=x-babagan-handover:1\r\nm=video' });
+    viewer.send({ type: 'answer', to: pub.id, generation: 'auto', punch: true, sdp: 'answer' });
+    const start = viewer.starts()[0];
+    outsider.send({ type: 'route-handover', to: pub.id, action: 'prepare', generation: 'auto', route: 'turn' });
+    expect(pub.messages).not.toContainEqual(expect.objectContaining({ type: 'route-handover' }));
+    viewer.send({ type: 'route-handover', to: pub.id, action: 'prepare', generation: 'auto', route: 'turn' });
+    expect(pub.messages.at(-1)).toEqual({ type: 'route-handover', from: viewer.id, action: 'prepare', generation: 'auto', route: 'turn' });
+    pub.send({ type: 'offer', to: viewer.id, generation: 'relay', sdp: 'v=0\r\na=x-babagan-handover-from:auto\r\na=x-babagan-ice-route:turn\r\nm=video' });
+    viewer.send({ type: 'answer', to: pub.id, generation: 'relay', sdp: 'answer' });
+    viewer.send({ type: 'route-handover', to: pub.id, action: 'select', generation: 'relay', keepProbing: true });
+    expect(viewer.stops()).toHaveLength(0);
+    samples(viewer, pub, start, [group(secondIp)]);
+    samples(pub, viewer, start, [group(firstIp)]);
+    expect(viewer.peers()).toHaveLength(1);
+    viewer.send({ type: 'route-handover', to: pub.id, action: 'select', generation: 'auto' });
+    expect(pub.messages.at(-1)).toMatchObject({ type: 'route-handover', generation: 'auto' });
+    const forwarded = pub.messages.length;
+    viewer.send({ type: 'ice', to: pub.id, generation: 'relay', candidate: 'stale' });
+    viewer.send({ type: 'route-handover', to: pub.id, action: 'select', generation: 'relay' });
+    expect(pub.messages).toHaveLength(forwarded);
+    const rejoined = join(viewer.id, secondIp, 'meeting', true);
+    rejoined.send({ type: 'route-handover', to: pub.id, action: 'select', generation: 'auto' });
+    expect(pub.messages.at(-1)).toMatchObject({ type: 'peer-joined' });
+  });
+
+  it('starts an independent supplemental punch and stops the old generation only after selection', () => {
+    const { pub: legacyPub, viewer: legacyViewer, join, samples } = fixture();
+    const pub = join(legacyPub.id, firstIp, 'meeting', true);
+    const viewer = join(legacyViewer.id, secondIp, 'meeting', true);
+    pub.send({ type: 'offer', to: viewer.id, generation: 'auto', punch: true, sdp: 'v=0\na=x-babagan-handover:1\nm=video' });
+    viewer.send({ type: 'answer', to: pub.id, generation: 'auto', punch: true, sdp: 'answer' });
+    viewer.send({ type: 'route-handover', to: pub.id, action: 'prepare', generation: 'auto', route: 'ipv4-direct' });
+    pub.send({ type: 'offer', to: viewer.id, generation: 'ipv4', punch: true, sdp: 'v=0\na=x-babagan-handover-from:auto\nm=video' });
+    viewer.send({ type: 'answer', to: pub.id, generation: 'ipv4', punch: true, sdp: 'answer' });
+    const [initial, alternative] = viewer.starts();
+    expect(initial.sessionId).not.toBe(alternative.sessionId);
+    expect(viewer.stops()).toHaveLength(0);
+    viewer.send({ type: 'route-handover', to: pub.id, action: 'select', generation: 'ipv4' });
+    expect(viewer.stops()).toEqual([expect.objectContaining({ sessionId: initial.sessionId, reason: 'route-selected' })]);
+    samples(viewer, pub, initial, [group(secondIp)]);
+    samples(pub, viewer, initial, [group(firstIp)]);
+    expect(viewer.peers()).toHaveLength(0);
+    samples(viewer, pub, alternative, [group(secondIp)]);
+    samples(pub, viewer, alternative, [group(firstIp)]);
+    expect(viewer.peers()).toHaveLength(1);
+  });
 
   it('waits for matching offer/answer capabilities and a direct-capable route', () => {
     const { pub, viewer, negotiate } = fixture();

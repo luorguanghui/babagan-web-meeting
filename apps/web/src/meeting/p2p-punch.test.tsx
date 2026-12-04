@@ -90,6 +90,31 @@ describe('meeting native ICE adapter', () => {
       vi.useRealTimers();
     }
   });
+
+  it('keeps the original UDP session while starting and cancelling a second generation', async () => {
+    vi.useFakeTimers();
+    try {
+      const request = vi.fn(async () => ({ ok: true }));
+      const host = { platform: 'windows', request, subscribe: () => () => {} } as unknown as ClientHost;
+      const coordinator = new PunchCoordinator('bob', () => host, vi.fn());
+      const path: PunchPath = { inspect: async () => ({ path: 'unknown' }), add: vi.fn() };
+      const candidateId = '23333aaa-ee44-4fd5-8092-030303030304';
+      coordinator.register('alice', 'g', 'viewer', sdp('ours'), path, false, sdp('theirs'));
+      coordinator.receive(start);
+      await vi.advanceTimersByTimeAsync(700);
+      coordinator.register('alice', 'g2', 'viewer', sdp('new'), path, true, sdp('remote'));
+      coordinator.receive({ ...start, generation: 'g2', sessionId: candidateId });
+      await vi.advanceTimersByTimeAsync(700);
+      expect(request).toHaveBeenCalledTimes(2);
+      expect(coordinator.registered('alice', 'g')).toBe(true);
+      coordinator.release('alice', 'g2');
+      expect(request).toHaveBeenLastCalledWith('p2p.command', { command: { op: 'stop', id: candidateId } });
+      expect(coordinator.registered('alice', 'g')).toBe(true);
+      coordinator.release('alice', 'g');
+      expect(request).toHaveBeenLastCalledWith('p2p.command', { command: { op: 'stop', id: binding.sessionId } });
+      coordinator.close();
+    } finally { vi.useRealTimers(); }
+  });
   it('prefers an existing direct pair before starting native sampling', async () => {
     vi.useFakeTimers();
     try {
@@ -116,6 +141,45 @@ describe('meeting native ICE adapter', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+  it('budgets the first IPv4 recovery round and media check without extending on later rounds', async () => {
+    vi.useFakeTimers();
+    try {
+      let receive!: (event: ClientHostEvent) => void;
+      const host = {
+        platform: 'android', request: vi.fn(async () => ({ ok: true })),
+        subscribe: (listener: typeof receive) => { receive = listener; return () => {}; }
+      } as unknown as ClientHost;
+      const coordinator = new PunchCoordinator('bob', () => host, vi.fn());
+      coordinator.register('alice', 'g', 'viewer', sdp('ours'), {
+        inspect: async () => ({ path: 'unknown' }), add: vi.fn()
+      }, true, sdp('theirs'));
+      expect(coordinator.ipv4RecoveryUntil('alice', 'g')).toBe(Date.now() + 8_000);
+      expect(coordinator.ipv4RecoveryUntil('alice', 'old')).toBeUndefined();
+      coordinator.receive(start);
+      await vi.advanceTimersByTimeAsync(3_000);
+      const native = (data: Record<string, unknown>) =>
+        receive({ v: 1, event: 'p2p.event', data: { ...data, id: binding.sessionId } });
+
+      native({ event: 'probe-start', round: 1 });
+      const roundEnds = Date.now() + 20_000;
+      expect(coordinator.ipv4RecoveryUntil('alice', 'g')).toBe(roundEnds);
+      await vi.advanceTimersByTimeAsync(5_000);
+      native({ event: 'probe-start', round: 1, mode: 'symmetric-birthday-bind' });
+      expect(coordinator.ipv4RecoveryUntil('alice', 'g')).toBe(roundEnds);
+      await vi.advanceTimersByTimeAsync(14_999);
+      native({ event: 'probe-hit' });
+      expect(coordinator.ipv4RecoveryUntil('alice', 'g')).toBe(Date.now() + 4_000);
+      await vi.advanceTimersByTimeAsync(2_000);
+      native({ event: 'hit', ip: '192.0.2.2', port: 4444 });
+      const iceEnds = Date.now() + 15_000;
+      expect(coordinator.ipv4RecoveryUntil('alice', 'g')).toBe(iceEnds);
+      native({ event: 'probe-start', round: 2 });
+      expect(coordinator.ipv4RecoveryUntil('alice', 'g')).toBe(iceEnds);
+      native({ event: 'closed', reason: 'test-stop' });
+      expect(coordinator.ipv4RecoveryUntil('alice', 'g')).toBeUndefined();
+      coordinator.close();
+    } finally { vi.useRealTimers(); }
   });
   it('does not claim video or control until the selected route and both media counters advance', async () => {
     vi.useFakeTimers();

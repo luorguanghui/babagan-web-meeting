@@ -10,8 +10,8 @@ type Signal = Extract<PersonalServerMessage, { type: 'punch' }>;
 /** Adapts the common ICE coordinator to the authenticated personal WebSocket and native bridge. */
 export class PersonalPunch {
   readonly coordinator: PunchCoordinator;
-  private offerGeneration?: string;
-  private ticket?: { id: string; value: string };
+  private readonly offeredGenerations = new Set<string>();
+  private readonly tickets = new Map<string, string>();
 
   constructor(
     private readonly sessionId: string,
@@ -26,32 +26,39 @@ export class PersonalPunch {
       subscribe: listener => host.subscribe(listener),
       request: (method, params, options) => {
         const command = params?.command as { id?: string; op?: string } | undefined;
-        const ticket = this.ticket;
-        if (method !== 'p2p.command' || !ticket || command?.id !== ticket.id) {
+        const ticket = command?.id && this.tickets.get(command.id);
+        if (method !== 'p2p.command' || !ticket || !command?.id) {
           return Promise.reject(new Error('Personal traversal ticket is missing or expired'));
         }
-        if (command.op === 'stop') this.ticket = undefined;
-        return host.request('personal.transport', { sessionId, deviceId, ticket: ticket.value, command }, options);
+        if (command.op === 'stop') this.tickets.delete(command.id);
+        return host.request('personal.transport', { sessionId, deviceId, ticket, command }, options);
       }
     };
     this.coordinator = new PunchCoordinator(deviceId, () => transport, message => {
       send({ type: 'punch', sessionId, message });
-      if (message.type === 'punch-cancel' && this.ticket?.id === message.sessionId) this.ticket = undefined;
+      if (message.type === 'punch-cancel') this.tickets.delete(message.sessionId);
     });
   }
 
   readonly hooks: PunchHooks = {
     registerPunch: (peer, generation, role, sdp, path, ipv4Only, remoteSdp) => {
-      if (peer === this.peerId && (role === 'sharer' || generation === this.offerGeneration)) {
+      if (peer === this.peerId && (role === 'sharer' || this.offeredGenerations.has(generation))) {
         this.coordinator.register(peer, generation, role, sdp, path, ipv4Only, remoteSdp);
       }
     },
-    releasePunch: (peer, generation, reason) => this.coordinator.release(peer, generation, reason),
-    isPunchActive: (peer, generation) => this.coordinator.active(peer, generation)
+    releasePunch: (peer, generation, reason) => {
+      this.offeredGenerations.delete(generation);
+      this.coordinator.release(peer, generation, reason);
+    },
+    isPunchActive: (peer, generation) => this.coordinator.active(peer, generation),
+    ipv4RecoveryUntil: (peer, generation) => this.coordinator.ipv4RecoveryUntil(peer, generation)
   };
 
   offer(message: Description): void {
-    this.offerGeneration = message.punch ? message.generation : undefined;
+    if (message.punch && message.generation) {
+      if (this.offeredGenerations.size >= 8) this.offeredGenerations.delete(this.offeredGenerations.values().next().value!);
+      this.offeredGenerations.add(message.generation);
+    }
   }
 
   answer(message: Description): boolean {
@@ -85,21 +92,27 @@ export class PersonalPunch {
     const expectedSharer = this.role === 'host' ? this.deviceId : this.peerId;
     const expectedViewer = this.role === 'viewer' ? this.deviceId : this.peerId;
     if (message.sharer !== expectedSharer || message.viewer !== expectedViewer) return;
-    if (message.type === 'punch-start' && !this.ticket && this.coordinator.registered(this.peerId, message.generation) &&
+    if (message.type === 'punch-start' && !this.tickets.has(message.sessionId) && this.tickets.size < 2 &&
+      this.coordinator.registered(this.peerId, message.generation) &&
       'transportTicket' in frame && typeof frame.transportTicket === 'string') {
-      this.ticket = { id: message.sessionId, value: frame.transportTicket };
+      this.tickets.set(message.sessionId, frame.transportTicket);
     }
-    if (message.sessionId !== this.ticket?.id) return;
+    if (!this.tickets.has(message.sessionId)) return;
     this.coordinator.receive(message);
-    if (message.type === 'punch-stop') this.ticket = undefined;
+    if (message.type === 'punch-stop') this.tickets.delete(message.sessionId);
   }
 
   probing(): boolean {
     return this.coordinator.active(this.peerId);
   }
 
+  ipv4RecoveryUntil(): number | undefined {
+    return this.coordinator.ipv4RecoveryUntil(this.peerId);
+  }
+
   close(): void {
     this.coordinator.close('personal-session-ended');
-    this.ticket = undefined;
+    this.tickets.clear();
+    this.offeredGenerations.clear();
   }
 }

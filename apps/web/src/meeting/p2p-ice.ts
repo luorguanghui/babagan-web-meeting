@@ -23,6 +23,26 @@ export function deserializeIceCandidate(raw: string): RTCIceCandidateInit {
 }
 
 const RECOVERY_ROUTE_ATTRIBUTE = 'a=x-babagan-ice-route:';
+const HANDOVER_CAPABILITY = 'a=x-babagan-handover:1';
+const HANDOVER_BASE_ATTRIBUTE = 'a=x-babagan-handover-from:';
+
+export function advertiseRouteHandover(sdp: string): string {
+  return sdp.replace(/(\r?\n)(?=m=)/, `$1${HANDOVER_CAPABILITY}$1`);
+}
+
+export function supportsRouteHandover(sdp: string): boolean {
+  return sdp.split(/\r?\nm=/, 1)[0].split(/\r?\n/).includes(HANDOVER_CAPABILITY);
+}
+
+export function markHandoverOffer(sdp: string, baseGeneration: string): string {
+  return sdp.replace(/(\r?\n)(?=m=)/, (newline) => newline + HANDOVER_BASE_ATTRIBUTE + baseGeneration + newline);
+}
+
+export function handoverBaseGeneration(sdp: string): string | undefined {
+  const line = sdp.split(/\r?\nm=/, 1)[0].split(/\r?\n/).find(value => value.startsWith(HANDOVER_BASE_ATTRIBUTE));
+  const generation = line?.slice(HANDOVER_BASE_ATTRIBUTE.length);
+  return generation && /^(?:[\w.-]{1,128})$/.test(generation) ? generation : undefined;
+}
 
 export function markRecoveryRoute(sdp: string, route: P2pRecoveryRoute | 'auto'): string {
   return sdp.replace(/(\r?\n)(?=m=)/, `$1${RECOVERY_ROUTE_ATTRIBUTE}${route}$1`);

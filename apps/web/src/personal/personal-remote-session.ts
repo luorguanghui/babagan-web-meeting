@@ -1,4 +1,4 @@
-import type { ClientHostRequest, NativeCaptureVideoHeight, PersonalAccount, PersonalClientMessage, PersonalDevice, PersonalServerMessage, PersonalSession, PersonalSignal } from '@meeting/contracts';
+import type { ClientHostRequest, NativeCaptureVideoHeight, PersonalAccount, PersonalClientMessage, PersonalDevice, PersonalServerMessage, PersonalSession, PersonalSignal, P2pHandover } from '@meeting/contracts';
 
 import type { ClientHost, HostRequestOptions } from '../client/host-bridge.js';
 import { iceCredentialsExpireSoon, turnCredentialsExpirySeconds } from '../meeting/ice-credentials.js';
@@ -14,6 +14,7 @@ import { PersonalPunch } from './personal-punch.js';
 
 type PersonalDescription = Extract<PersonalSignal, { type: 'offer' | 'answer' }>;
 type PersonalIce = Extract<PersonalSignal, { type: 'ice' }>;
+type PersonalHandover = Extract<PersonalClientMessage, { type: 'route-handover' }>;
 type PersonalIceServers = Extract<PersonalServerMessage, { type: 'ice-servers' }>;
 interface NativeControlGrant {
   nativeId: unknown;
@@ -37,6 +38,7 @@ export interface PersonalViewerSnapshot {
   maxVideoHeight: NativeCaptureVideoHeight;
   pendingVideoHeight?: NativeCaptureVideoHeight;
   videoHeightFailed: boolean;
+  improvingRoute?: boolean;
   setVideoHeight(height: NativeCaptureVideoHeight): void;
   getVideoStatsSource(): P2pViewerVideoStatsSource | undefined;
   punch?: PunchCoordinator;
@@ -61,6 +63,7 @@ export class PersonalRemoteSession {
   private presentedStream?: MediaStream;
   private confirmPlayback?: (stream: MediaStream) => void;
   private controlled = false;
+  private peerRecoveryRevision = 0;
   private controlBlocked = false;
   private recovering = false;
   private deadline: ReturnType<typeof setTimeout>;
@@ -109,10 +112,11 @@ export class PersonalRemoteSession {
       controlBlocked: this.controlBlocked, retryControl: this.retryControl,
       videoHeight: this.videoHeight, maxVideoHeight: this.maxVideoHeight, pendingVideoHeight: this.pendingVideoHeight,
       videoHeightFailed: this.videoHeightFailed, setVideoHeight: this.setVideoHeight, getVideoStatsSource: this.getVideoStatsSource,
+      improvingRoute: this.viewer.isImprovingRoute(),
       ...(this.punch && { punch: this.punch.coordinator }) };
   }
 
-  async receive(message: PersonalSignal | PersonalIceServers | Extract<PersonalServerMessage, { type: 'punch' }>): Promise<void> {
+  async receive(message: PersonalSignal | PersonalIceServers | PersonalHandover | Extract<PersonalServerMessage, { type: 'punch' }>): Promise<void> {
     if (this.lifetime.signal.aborted || message.sessionId !== this.id) return;
     try {
       const from = this.peer.id;
@@ -139,6 +143,9 @@ export class PersonalRemoteSession {
           this.punch?.receive(message);
           break;
         case 'media-ready': this.share?.handleMediaReady(from, message.generation); break;
+        case 'route-handover':
+          this.share?.handleHandover?.(from, message);
+          break;
         case 'retry': this.share?.handleRetry(from, message.iceRestartGeneration, 'route' in message ? message.route : undefined); break;
         case 'video-resolution':
           if (this.role === 'host') await this.applyVideoHeight(message.videoHeight);
@@ -204,6 +211,10 @@ export class PersonalRemoteSession {
     else this.send(message);
   }
 
+  private sendHandover = (_peer: string, handover: P2pHandover): boolean =>
+    !this.lifetime.signal.aborted && !!this.attachment.routeHandover &&
+    this.options.send({ type: 'route-handover', sessionId: this.id, ...handover });
+
   private end(reason: 'stopped' | 'unavailable'): void {
     if (!this.lifetime.signal.aborted) this.options.ended(reason);
   }
@@ -213,6 +224,15 @@ export class PersonalRemoteSession {
     // session is still negotiating. Control recovery keeps its own deadline.
     if (this.punch?.probing()) this.deadline = setTimeout(this.connectionDeadline, CONTROL_RETRY_DELAY_MS);
     else this.end('unavailable');
+  };
+
+  private controlRecoveryDeadline = (waitedForIpv4 = false): void => {
+    if (this.punch?.ipv4RecoveryUntil() !== undefined) {
+      this.deadline = setTimeout(() => this.controlRecoveryDeadline(true), CONTROL_RETRY_DELAY_MS);
+    } else if (waitedForIpv4) {
+      // The viewer may now be opening the fallback peer and requesting a fresh grant.
+      this.deadline = setTimeout(() => this.end('unavailable'), CONTROL_RECOVERY_TIMEOUT_MS);
+    } else this.end('unavailable');
   };
 
   private getVideoStatsSource = () => this.viewer?.getVideoStatsSource();
@@ -260,7 +280,7 @@ export class PersonalRemoteSession {
     if (!this.recovering) {
       this.recovering = true;
       clearTimeout(this.deadline);
-      this.deadline = setTimeout(() => this.end('unavailable'), CONTROL_RECOVERY_TIMEOUT_MS);
+      this.deadline = setTimeout(this.controlRecoveryDeadline, CONTROL_RECOVERY_TIMEOUT_MS);
     }
     this.requested = false;
     this.mediaReady = false;
@@ -335,16 +355,24 @@ export class PersonalRemoteSession {
       },
       sendRetry: () => this.send({ type: 'retry', sessionId }),
       sendRouteRetry: (_to, iceRestartGeneration, route) => this.send({ type: 'retry', sessionId, iceRestartGeneration, route }),
+      supportsHandover: () => !!this.attachment.routeHandover,
+      sendHandover: this.sendHandover,
       sendIceRestart: (_to, iceRestartGeneration) => this.send({ type: 'retry', sessionId, iceRestartGeneration }),
       sendBye: () => this.end('unavailable')
     }, this.iceServers, {
       iceTransportPolicy: this.iceTransportPolicy,
       attachRemoteControl: (channel, pc, getStream, options) => remote.attach(channel, pc, getStream, options),
       isRemoteControlEngaged: remote.isEngagedOn,
-      onPeerRecovery: () => {
+      onPeerRecovery: details => {
+        const revision = ++this.peerRecoveryRevision;
         this.mediaReady = false;
         this.presentedStream = undefined;
         this.markTransportLoss();
+        if (details?.hasDecodedVideo) queueMicrotask(() => {
+          if (this.lifetime.signal.aborted || revision !== this.peerRecoveryRevision) return;
+          this.mediaReady = true;
+          update();
+        });
       },
       onFallback: () => this.end('unavailable')
     });
@@ -456,6 +484,7 @@ export class PersonalRemoteSession {
         signaling: {
           ...this.punch?.hooks,
           supportsRouteRetry: () => !attachment.relayOnly,
+          supportsHandover: () => !!attachment.routeHandover,
           supportsIceRestart: () => true,
           sendOffer: (_to, sdp, generation) => this.sendDescription('offer', sdp, generation),
           sendIce: (_to, candidate, generation) => this.sendIce(candidate, generation),
