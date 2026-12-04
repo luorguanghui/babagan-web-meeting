@@ -74,14 +74,14 @@ public final class MainActivity extends Activity implements ScreenCaptureService
         if(Build.VERSION.SDK_INT>=33){backCallback=this::handleBack;getOnBackInvokedDispatcher().registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT,backCallback);}
         appNetwork=AppNetwork.get(this);
         web=new WebView(this);
-        web.setBackgroundColor(0xfffaf9f6);
+        web.setBackgroundColor(0xfff4f5f8);
         android.widget.FrameLayout content=new android.widget.FrameLayout(this);
         android.widget.FrameLayout viewport=new android.widget.FrameLayout(this);
-        content.setBackgroundColor(0xfffffcf8);
+        content.setBackgroundColor(0xfff4f5f8);
         viewport.addView(web,new android.widget.FrameLayout.LayoutParams(android.view.ViewGroup.LayoutParams.MATCH_PARENT,android.view.ViewGroup.LayoutParams.MATCH_PARENT));
         networkStatus=new TextView(this);
         networkStatus.setGravity(android.view.Gravity.CENTER);
-        networkStatus.setBackgroundColor(0xfffaf9f6);
+        networkStatus.setBackgroundColor(0xfff4f5f8);
         networkStatus.setText(AppNetwork.UNAVAILABLE);
         networkStatus.setAccessibilityLiveRegion(android.view.View.ACCESSIBILITY_LIVE_REGION_POLITE);
         networkStatus.setClickable(true);

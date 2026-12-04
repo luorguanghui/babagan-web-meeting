@@ -82,17 +82,25 @@ export function AccountPage() {
             <button className="secondary" type="button" onClick={() => void copyInvite()}>{copied ? t('create.copied') : t('account.copyInvite')}</button>
           </div>}
         </section>}
-      </div> : <form aria-label={title} onSubmit={submit} key={register ? 'register' : 'login'}>
-        <label>{t('account.username')}<input name="username" required minLength={3} maxLength={40}
-          pattern="[A-Za-z0-9][A-Za-z0-9_.\-]*" autoComplete="username" autoCapitalize="none" /></label>
-        <label>{t('account.password')}<input name="password" type="password" required
-          minLength={register ? 8 : 1} maxLength={256} autoComplete={register ? 'new-password' : 'current-password'} /></label>
-        {register && <label>{t('account.inviteCode')}<input name="invite" required maxLength={80} autoComplete="off" autoCapitalize="none" /></label>}
-        <button type="submit" disabled={pending}>{title}</button>
-        <button className="text-button" type="button" disabled={pending} onClick={() => { setRegister(!register); setError(undefined); }}>
-          {t(register ? 'account.signIn' : 'account.register')}
-        </button>
-      </form>}
+      </div> : <div className="account-auth-shell">
+        <div className="segmented-switch" role="group" aria-label={t('account.heading')} data-active-index={register ? 1 : 0}>
+          <span className="segmented-switch-indicator" aria-hidden="true" />
+          <button type="button" aria-pressed={!register} disabled={pending} onClick={() => { setRegister(false); setError(undefined); }}>
+            {t('account.signIn')}
+          </button>
+          <button type="button" aria-pressed={register} disabled={pending} onClick={() => { setRegister(true); setError(undefined); }}>
+            {t('account.register')}
+          </button>
+        </div>
+        <form aria-label={title} onSubmit={submit} key={register ? 'register' : 'login'}>
+          <label>{t('account.username')}<input name="username" required minLength={3} maxLength={40}
+            pattern="[A-Za-z0-9][A-Za-z0-9_.\-]*" autoComplete="username" autoCapitalize="none" /></label>
+          <label>{t('account.password')}<input name="password" type="password" required
+            minLength={register ? 8 : 1} maxLength={256} autoComplete={register ? 'new-password' : 'current-password'} /></label>
+          {register && <label>{t('account.inviteCode')}<input name="invite" required maxLength={80} autoComplete="off" autoCapitalize="none" /></label>}
+          <button type="submit" disabled={pending}>{title}</button>
+        </form>
+      </div>}
     {error && <p role="alert" className="message error">{error}</p>}
   </TaskPageLayout>;
 }

@@ -400,7 +400,7 @@ function RoomScene({ scene }: { scene: Scene }) {
     }, 50);
     return () => clearTimeout(timer);
   }, [scene]);
-  return <LanguageProvider><AppShell>
+  return <MemoryRouter initialEntries={[`/m/${slug}`]}><LanguageProvider><AppShell>
     {noticeHeight > 0 && <style>{`.meeting-notices { display: grid !important; min-height: ${noticeHeight}px; }`}</style>}
     <MeetingRoomPage
     slug={slug}
@@ -416,7 +416,7 @@ function RoomScene({ scene }: { scene: Scene }) {
     leaveMeeting={async () => { diagnostics.actions.push('fake-leave'); }}
     onLeft={() => selectScene('lobby')}
     onTerminal={() => selectScene('create')}
-  /></AppShell></LanguageProvider>;
+  /></AppShell></LanguageProvider></MemoryRouter>;
 }
 
 function Preview() {

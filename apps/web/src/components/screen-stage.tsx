@@ -6,7 +6,7 @@ import { keepTrackVisibleInPictureInPicture, openScreenPictureInPicture, ScreenP
 import './screen-stage.css';
 import { ScreenAudio } from './screen-audio.js';
 import { getClientHost } from '../client/client-host.js';
-import { RemoteControlBar, useRemoteControlInput, type RemoteTouchMode } from './remote-control.js';
+import { RemoteControlBar, useRemoteControlInput, type RemoteTouchMode, type RemoteTouchStyle } from './remote-control.js';
 import type { RemoteControlViewer, RemoteControlViewerStatus } from '../meeting/remote-control-viewer.js';
 
 type StageTrack = Pick<LiveKitTrackAdapter, 'attach' | 'detach'>;
@@ -118,6 +118,7 @@ export function ScreenStage({
   const remoteStopRef = useRef<HTMLButtonElement>(null);
   const remoteToolsRef = useRef<HTMLButtonElement>(null);
   const [touchMode, setTouchMode] = useState<RemoteTouchMode>('pointer');
+  const [touchStyle, setTouchStyle] = useState<RemoteTouchStyle>('touchpad');
   const remoteActive = remoteControl?.status.phase === 'active';
   const remoteRequested = remoteControl?.status.phase === 'requesting';
   const remoteController = remoteControl?.viewer;
@@ -141,7 +142,7 @@ export function ScreenStage({
   const isFullscreen = nativeFullscreen || viewportFullscreen;
   useEffect(() => { setTouchMode('pointer'); }, [isFullscreen, remoteActive]);
   const remoteInput = useRemoteControlInput({ videoRef, viewer: remoteActive && !pipKind && !pipBusy ? remoteController : undefined,
-    touchMode, touchControls, fullscreen: isFullscreen, onReleaseFocus: releaseRemoteFocus });
+    touchMode, touchStyle, touchControls, fullscreen: isFullscreen, onReleaseFocus: releaseRemoteFocus });
   const [displayMessage, setDisplayMessage] = useState<string | null>(null);
   const [dimensions, setDimensions] = useState<{ width: number; height: number } | null>(null);
   const hasSource = Boolean(stream || track);
@@ -536,6 +537,7 @@ export function ScreenStage({
     </div>}
     {hasSource && remoteControl && !pipKind && !pipBusy && <RemoteControlBar key={remoteControl.status.phase}
       viewer={remoteControl.viewer} status={remoteControl.status} touchMode={touchMode} onTouchMode={setTouchMode}
+      touchStyle={touchStyle} onTouchStyle={setTouchStyle} onMouseButton={remoteInput.mouseButton}
       stopRef={remoteStopRef} toolsRef={remoteToolsRef} touchpad={remoteInput.touchpad} extraActions={remoteControl.extraActions}
       fullscreen={isFullscreen} touchControls={touchControls} />}
     {displayMessage && <p className="screen-stage-display-message" role="status">{displayMessage}</p>}

@@ -1,18 +1,19 @@
-/* Four clear actions. Desktop settings belong to their split control;
-   phones use the existing More menu for audio and sharing preferences. */
+/* Anchored Bottom Control Dock — Proposal C Bauhaus Porcelain & Print Cobalt.
+   Cleanly docked outside the stage; never overlaid as a floating pill on video. */
 .meeting-room.meeting-room .meeting-controls.meeting-control-dock {
-  background: var(--canvas);
-  min-height: 82px;
-  padding: 16px 24px max(16px, env(safe-area-inset-bottom));
+  background: var(--surface);
+  border-top: 1px solid var(--border);
+  min-height: 60px;
+  padding: 10px 20px max(10px, env(safe-area-inset-bottom));
   align-content: center;
 }
-.meeting-room.meeting-room .meeting-controls .meeting-primary-toolbar { gap: 10px; }
+.meeting-room.meeting-room .meeting-controls .meeting-primary-toolbar { gap: 8px; }
 .meeting-room.meeting-room .meeting-controls .meeting-primary-actions {
   display: flex;
   align-items: center;
   justify-content: center;
   width: auto;
-  gap: 12px;
+  gap: 10px;
   flex-wrap: wrap;
 }
 .meeting-room.meeting-room .meeting-controls .meeting-split-control {
@@ -25,8 +26,8 @@
   margin: 0;
   padding: 0;
   background: var(--surface);
-  border: 1px solid #e5d6c8;
-  border-radius: 14px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-sm);
 }
 .meeting-room.meeting-room .meeting-controls .meeting-split-control > button:first-child,
 .meeting-room.meeting-room .meeting-controls .meeting-primary-actions > button {
@@ -34,78 +35,134 @@
   align-items: center;
   justify-content: center;
   flex-direction: row;
-  gap: 8px;
-  min-height: 48px;
+  gap: 7px;
+  min-height: 38px;
   min-width: 0;
   width: auto;
-  padding: 10px 16px;
+  padding: 6px 14px;
   margin: 0;
-  border: 1px solid #e5d6c8;
-  border-radius: 14px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-sm);
   background: var(--surface);
   color: var(--text);
-  font-size: 15px;
+  font-size: 0.85rem;
   font-weight: 600;
-  line-height: 1.3;
+  line-height: 1.25;
 }
 .meeting-room.meeting-room .meeting-controls .meeting-split-control > button:first-child {
   border: 0;
-  border-radius: 13px 0 0 13px;
+  border-radius: calc(var(--r-sm) - 1px) 0 0 calc(var(--r-sm) - 1px);
 }
 .meeting-room.meeting-room .meeting-controls .meeting-action-icon {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  flex: 0 0 22px;
-  width: 22px;
-  min-width: 22px;
-  height: 22px;
+  flex: 0 0 18px;
+  width: 18px;
+  min-width: 18px;
+  height: 18px;
   border: 0;
   border-radius: 0;
   background: transparent;
   color: inherit;
   box-shadow: none;
 }
-.meeting-room.meeting-room .meeting-controls .meeting-action-icon svg { width: 21px; height: 21px; stroke-width: 1.8; }
+.meeting-room.meeting-room .meeting-controls .meeting-action-icon svg { width: 18px; height: 18px; stroke-width: 1.9; }
 .meeting-room.meeting-room .meeting-controls .meeting-action-label { display: inline; }
 .meeting-room.meeting-room .meeting-controls .meeting-action-caption,
 .meeting-room.meeting-room .meeting-controls .meeting-label-compact { display: none; }
+
 .meeting-room.meeting-room .meeting-controls .meeting-split-control > .meeting-action-chevron {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  flex: 0 0 44px;
-  min-width: 44px;
-  width: 44px;
-  min-height: 48px;
+  flex: 0 0 34px;
+  min-width: 34px;
+  width: 34px;
+  min-height: 38px;
   height: auto;
   margin: 0;
-  padding: 8px;
+  padding: 6px;
   border: 0;
-  border-left: 1px solid #eadfd3;
-  border-radius: 0 13px 13px 0;
+  border-left: 1px solid var(--border);
+  border-radius: 0 calc(var(--r-sm) - 1px) calc(var(--r-sm) - 1px) 0;
   background: transparent;
   color: var(--muted);
   box-shadow: none;
 }
+
 .meeting-room.meeting-room .meeting-controls .meeting-primary-actions button:hover:not(:disabled),
-.meeting-room.meeting-room .meeting-controls .meeting-action-chevron[aria-expanded='true'] { background: #fff0df; color: var(--accent); }
-.meeting-room.meeting-room .meeting-controls .meeting-split-control > button:first-child:disabled { background: #f2eee8; color: #92877e; opacity: 1; }
-.meeting-room.meeting-room .meeting-controls .meeting-split-control > .meeting-action-share[data-active='true'] { background: #ffead4; color: #963d08; }
-.meeting-room.meeting-room .meeting-controls .meeting-primary-actions > .meeting-leave-action { border-color: #ebc9c3; color: #b62e25; }
-.meeting-room.meeting-room .meeting-controls .meeting-primary-actions > .meeting-leave-action:hover:not(:disabled) { background: #fff0ed; color: #a8241d; }
+.meeting-room.meeting-room .meeting-controls .meeting-action-chevron[aria-expanded='true'] {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.meeting-room.meeting-room .meeting-controls .meeting-split-control > button:first-child:disabled {
+  background: var(--surface-subtle);
+  color: var(--muted);
+  opacity: 0.72;
+}
+.meeting-room.meeting-room .meeting-controls .meeting-split-share:has(> button:first-child:not(:disabled):not([data-active='true'])) {
+  border-color: var(--accent);
+}
+.meeting-room.meeting-room .meeting-controls .meeting-split-control > button:first-child.meeting-action-share:not(:disabled):not([data-active='true']) {
+  background: var(--accent);
+  color: var(--on-accent);
+}
+.meeting-room.meeting-room .meeting-controls .meeting-split-control > button:first-child.meeting-action-share:not(:disabled):not([data-active='true']):hover {
+  background: var(--accent-hover);
+  color: var(--on-accent);
+}
+.meeting-room.meeting-room .meeting-controls .meeting-split-control > .meeting-action-chevron.meeting-action-share {
+  background: transparent;
+  border-left-color: var(--border);
+  color: var(--muted);
+}
+.meeting-room.meeting-room .meeting-controls .meeting-split-share:has(> button:first-child:not(:disabled):not([data-active='true'])) > .meeting-action-chevron {
+  background: var(--accent);
+  border-left-color: rgba(255, 255, 255, 0.28);
+  color: var(--on-accent);
+}
+.meeting-room.meeting-room .meeting-controls .meeting-split-share:has(> button:first-child:not(:disabled):not([data-active='true'])) > .meeting-action-chevron:hover {
+  background: var(--accent-hover);
+  color: var(--on-accent);
+}
+.meeting-room.meeting-room .meeting-controls .meeting-split-control > button:first-child.meeting-action-share[data-active='true'] {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.meeting-room.meeting-room .meeting-controls .meeting-primary-actions > .meeting-leave-action {
+  background: var(--danger-soft);
+  border-color: var(--danger-border);
+  color: var(--danger);
+}
+.meeting-room.meeting-room .meeting-controls .meeting-primary-actions > .meeting-leave-action:hover:not(:disabled) {
+  background: var(--danger);
+  border-color: var(--danger);
+  color: var(--on-accent);
+}
+
 .meeting-room.meeting-room .meeting-controls .meeting-quick-popover {
   left: 50%;
   width: min(22rem, calc(100vw - 24px));
-  max-height: min(36rem, calc(100dvh - 136px));
+  max-height: min(36rem, calc(100dvh - 120px));
   border-color: var(--border);
-  border-radius: 18px;
+  border-radius: var(--r-lg);
   background: var(--surface);
+  box-shadow: var(--shadow-md);
 }
 
+/* Mobile Compact Anchored Dock — Zero Video Overlap */
 @media (max-width: 800px), (max-width: 1000px) and (max-height: 500px) {
-  .meeting-room.meeting-room .meeting-controls.meeting-control-dock { min-height: 84px; padding: 9px 10px max(9px, env(safe-area-inset-bottom)); }
-  .meeting-room.meeting-room .meeting-controls .meeting-primary-toolbar { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; width: 100%; }
+  .meeting-room.meeting-room .meeting-controls.meeting-control-dock {
+    min-height: 68px;
+    padding: 6px 10px max(6px, env(safe-area-inset-bottom));
+  }
+  .meeting-room.meeting-room .meeting-controls .meeting-primary-toolbar {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 6px;
+    width: 100%;
+  }
   .meeting-room.meeting-room .meeting-controls .meeting-primary-actions {
     display: grid;
     grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -113,11 +170,18 @@
     justify-content: stretch;
     gap: 6px;
     width: 100%;
-    max-width: 520px;
+    max-width: 480px;
     margin-inline: auto;
     position: relative;
   }
-  .meeting-room.meeting-room .meeting-controls .meeting-split-control { position: static; display: flex; width: 100%; background: transparent; border: 0; border-radius: 0; }
+  .meeting-room.meeting-room .meeting-controls .meeting-split-control {
+    position: static;
+    display: flex;
+    width: 100%;
+    background: transparent;
+    border: 0;
+    border-radius: 0;
+  }
   .meeting-room.meeting-room .meeting-controls .meeting-split-control > button:first-child,
   .meeting-room.meeting-room .meeting-controls .meeting-primary-actions > button {
     display: flex;
@@ -127,37 +191,47 @@
     flex-direction: column;
     width: 100%;
     min-width: 0;
-    min-height: 66px;
-    padding: 0;
+    min-height: 56px;
+    padding: 2px 0;
     margin: 0;
     border: 0;
-    border-radius: 12px;
+    border-radius: var(--r-sm);
     background: transparent;
-    gap: 5px;
+    color: var(--text);
+    gap: 4px;
     font-size: 11px;
-    line-height: 1.3;
+    line-height: 1.2;
   }
   .meeting-room.meeting-room .meeting-controls .meeting-split-control > .meeting-action-chevron { display: none; }
   .meeting-room.meeting-room .meeting-controls .meeting-action-icon,
   .meeting-room.meeting-room .meeting-controls .meeting-split-control > button:first-child > .meeting-action-icon,
   .meeting-room.meeting-room .meeting-controls .meeting-primary-actions > .meeting-leave-action > .meeting-action-icon {
     display: inline-flex;
-    flex: 0 0 44px;
-    width: 44px;
-    min-width: 44px;
-    height: 44px;
-    border: 1px solid #e7d8ca;
-    border-radius: 50%;
+    flex: 0 0 38px;
+    width: 38px;
+    min-width: 38px;
+    height: 38px;
+    border: 1px solid var(--border-strong);
+    border-radius: var(--r-md);
     background: var(--surface);
     color: inherit;
     overflow: visible;
   }
-  .meeting-room.meeting-room .meeting-controls .meeting-split-control > button:first-child:disabled { background: transparent; color: #92877e; }
-  .meeting-room.meeting-room .meeting-controls .meeting-split-control > button:first-child:disabled .meeting-action-icon { background: #eee9e3; border-color: #eee9e3; }
-  .meeting-room.meeting-room .meeting-controls .meeting-split-control > button:first-child[data-active='true'] { background: transparent; color: #963d08; }
-  .meeting-room.meeting-room .meeting-controls .meeting-split-control > button:first-child[data-active='true'] .meeting-action-icon { background: #ffead4; border-color: #ffb36e; }
-  .meeting-room.meeting-room .meeting-controls .meeting-primary-actions > .meeting-leave-action { border: 0; background: transparent; }
-  .meeting-room.meeting-room .meeting-controls .meeting-primary-actions > .meeting-leave-action .meeting-action-icon { border-color: #ebc9c3; }
+  .meeting-room.meeting-room .meeting-controls .meeting-split-control > .meeting-action-share:not(:disabled):not([data-active='true']) {
+    background: transparent;
+    color: var(--accent);
+  }
+  .meeting-room.meeting-room .meeting-controls .meeting-split-control > .meeting-action-share:not(:disabled):not([data-active='true']) .meeting-action-icon {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: var(--on-accent);
+  }
+  .meeting-room.meeting-room .meeting-controls .meeting-split-control > button:first-child:disabled { background: transparent; color: var(--muted); }
+  .meeting-room.meeting-room .meeting-controls .meeting-split-control > button:first-child:disabled .meeting-action-icon { background: var(--surface-subtle); border-color: var(--border); }
+  .meeting-room.meeting-room .meeting-controls .meeting-split-control > button:first-child[data-active='true'] { background: transparent; color: var(--accent); }
+  .meeting-room.meeting-room .meeting-controls .meeting-split-control > button:first-child[data-active='true'] .meeting-action-icon { background: var(--accent-soft); border-color: var(--accent-border); }
+  .meeting-room.meeting-room .meeting-controls .meeting-primary-actions > .meeting-leave-action { border: 0; background: transparent; color: var(--danger); }
+  .meeting-room.meeting-room .meeting-controls .meeting-primary-actions > .meeting-leave-action .meeting-action-icon { background: var(--danger-soft); border-color: var(--danger-border); color: var(--danger); }
   .meeting-room.meeting-room .meeting-controls .meeting-label-full,
   .meeting-room.meeting-room .meeting-controls .meeting-primary-actions > .meeting-leave-action > .meeting-label-full { display: none; }
   .meeting-room.meeting-room .meeting-controls .meeting-label-compact,
@@ -171,10 +245,12 @@
     text-overflow: clip;
   }
   .meeting-room.meeting-room .meeting-controls .meeting-primary-actions button:hover:not(:disabled) { background: transparent; }
-  .meeting-room.meeting-room .meeting-controls .meeting-primary-actions button:hover:not(:disabled) .meeting-action-icon { background: #fff0df; }
-  .meeting-room.meeting-room .meeting-controls .meeting-quick-popover { max-height: calc(100dvh - 144px); }
-  .meeting-room.meeting-room .meeting-controls:has(.meeting-resume-audio) .meeting-quick-popover { max-height: calc(100dvh - 200px); }
+  .meeting-room.meeting-room .meeting-controls .meeting-primary-actions button:hover:not(:disabled) .meeting-action-icon { background: var(--accent-soft); border-color: var(--accent-border); }
+  .meeting-room.meeting-room .meeting-controls .meeting-primary-actions > .meeting-leave-action:hover:not(:disabled) .meeting-action-icon { background: var(--danger); border-color: var(--danger); color: var(--on-accent); }
+  .meeting-room.meeting-room .meeting-controls .meeting-quick-popover { max-height: calc(100dvh - 130px); }
+  .meeting-room.meeting-room .meeting-controls:has(.meeting-resume-audio) .meeting-quick-popover { max-height: calc(100dvh - 186px); }
 }
+
 @media (max-width: 1000px) and (max-height: 500px) {
-  .meeting-room.meeting-room .meeting-controls.meeting-control-dock { min-height: 76px; padding-block: 5px max(5px, env(safe-area-inset-bottom)); }
+  .meeting-room.meeting-room .meeting-controls.meeting-control-dock { min-height: 60px; padding-block: 4px max(4px, env(safe-area-inset-bottom)); }
 }

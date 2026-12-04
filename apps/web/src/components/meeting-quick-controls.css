@@ -1,3 +1,4 @@
+/* Quick Control Split Buttons & Popovers — Proposal C */
 .meeting-controls .meeting-split-control {
   display: inline-flex;
   flex: 0 0 auto;
@@ -8,11 +9,11 @@
 .meeting-controls .meeting-split-control > button {
   align-items: center;
   display: inline-flex;
-  font-size: .85rem;
-  gap: .55rem;
+  font-size: 0.825rem;
+  gap: 0.45rem;
   justify-content: center;
-  min-height: 48px;
-  padding: .7rem .9rem;
+  min-height: 38px;
+  padding: 0.45rem 0.85rem;
 }
 
 .meeting-controls .meeting-split-control > button:first-child {
@@ -24,13 +25,13 @@
 .meeting-controls .meeting-split-control > .meeting-action-chevron {
   border-bottom-left-radius: 0;
   border-top-left-radius: 0;
-  flex: 0 0 38px;
-  min-width: 38px;
-  padding: .6rem;
+  flex: 0 0 34px;
+  min-width: 34px;
+  padding: 0.45rem;
 }
 
 .meeting-controls .meeting-split-share > .meeting-action-chevron {
-  border-left-color: #ffffff35;
+  border-left-color: var(--border);
 }
 
 .meeting-controls .meeting-action-chevron[aria-expanded='true']:not(.meeting-action-share) {
@@ -39,80 +40,46 @@
 }
 
 .meeting-controls .meeting-quick-popover {
-  bottom: calc(100% + 13px);
+  bottom: calc(100% + 10px);
   left: calc(100% - 19px);
-  max-height: min(36rem, calc(100dvh - 150px));
+  max-height: min(36rem, calc(100dvh - 140px));
   overflow: auto;
   overscroll-behavior: contain;
-  padding: 1.2rem;
+  padding: 1rem;
   scrollbar-width: thin;
-  width: min(21rem, calc(100vw - 2rem));
+  width: min(21rem, calc(100vw - 1.5rem));
 }
 
-.meeting-quick-popover .meeting-settings-grid {
-  padding: 0;
-}
-
-.meeting-quick-popover .meeting-settings-section {
-  padding: 0;
-}
-
-.meeting-quick-popover .meeting-settings-section-heading {
-  font-size: .94rem;
-  margin-bottom: 1rem;
-}
-
-.meeting-quick-popover .meeting-settings-section-grid {
-  gap: .85rem;
-  grid-template-columns: minmax(0, 1fr);
-}
-
-.meeting-quick-popover .meeting-settings-section-grid select {
-  font-size: .8rem;
-  min-height: 38px;
-  padding: .5rem .6rem;
-}
-
-.meeting-quick-popover .meeting-settings-advanced {
-  border-top: 1px solid var(--border);
-  margin-top: .9rem;
-  padding: .45rem 0 0;
-}
-
-.meeting-quick-popover .meeting-settings-advanced > summary {
-  font-size: .8rem;
-  min-height: 36px;
-}
-
-.meeting-quick-popover .meeting-settings-advanced[open] > summary {
-  margin-bottom: .45rem;
-}
-
-.meeting-quick-popover .meeting-settings-advanced .meeting-settings-section-heading {
-  font-size: .8rem;
-  margin: .85rem 0;
-}
+.meeting-quick-popover .meeting-settings-grid { padding: 0; }
+.meeting-quick-popover .meeting-settings-section { padding: 0; }
+.meeting-quick-popover .meeting-settings-section-heading { font-size: 0.875rem; margin-bottom: 0.85rem; }
+.meeting-quick-popover .meeting-settings-section-grid { gap: 0.75rem; grid-template-columns: minmax(0, 1fr); }
+.meeting-quick-popover .meeting-settings-section-grid select { font-size: 0.8rem; min-height: 36px; padding: 0.4rem 0.6rem; }
+.meeting-quick-popover .meeting-settings-advanced { border-top: 1px solid var(--border); margin-top: 0.8rem; padding: 0.4rem 0 0; }
+.meeting-quick-popover .meeting-settings-advanced > summary { font-size: 0.8rem; min-height: 34px; }
+.meeting-quick-popover .meeting-settings-advanced[open] > summary { margin-bottom: 0.4rem; }
+.meeting-quick-popover .meeting-settings-advanced .meeting-settings-section-heading { font-size: 0.8rem; margin: 0.75rem 0; }
 
 .meeting-settings-section-grid .meeting-device-control > span {
   align-items: center;
   color: var(--muted);
   display: flex;
-  font-size: .8rem;
-  gap: .5rem;
+  font-size: 0.8rem;
+  gap: 0.45rem;
 }
 
 .meeting-settings-diagnostics {
   align-items: center;
   display: inline-flex;
-  gap: .6rem;
+  gap: 0.5rem;
   justify-content: flex-start;
-  margin-top: 1rem;
+  margin-top: 0.85rem;
 }
 
 @media (max-width: 44.999rem) {
   .meeting-controls .meeting-primary-actions {
     display: flex;
-    gap: .4rem;
+    gap: 0.4rem;
     position: relative;
   }
 
@@ -124,17 +91,17 @@
   .meeting-controls .meeting-split-control > button:first-child {
     flex: 1;
     flex-direction: column;
-    font-size: .65rem;
-    gap: .35rem;
-    min-height: 52px;
+    font-size: 0.68rem;
+    gap: 0.3rem;
+    min-height: 48px;
     min-width: 0;
-    padding: .45rem .15rem;
+    padding: 0.4rem 0.15rem;
   }
 
   .meeting-controls .meeting-split-control > .meeting-action-chevron {
     flex-basis: 30px;
     min-width: 30px;
-    padding: .35rem;
+    padding: 0.35rem;
   }
 
   .meeting-controls .meeting-split-control > button:first-child span {
@@ -147,34 +114,35 @@
   .meeting-controls .meeting-primary-actions > .meeting-leave-action {
     display: inline-flex !important;
     flex: 0 0 auto;
-    padding-inline: .45rem;
+    padding-inline: 0.45rem;
   }
 
   .meeting-controls .meeting-quick-popover {
     left: 50%;
-    max-height: calc(100dvh - 140px);
-    width: min(21rem, calc(100vw - 2rem));
+    max-height: calc(100dvh - 130px);
+    width: min(21rem, calc(100vw - 1.5rem));
   }
 }
 
-/* Connection recovery is secondary: it must never squeeze the primary controls. */
 .meeting-controls .meeting-label-compact { display: none; }
 .meeting-controls .meeting-primary-toolbar { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 8px; }
-.meeting-controls .meeting-connection-retry { min-height: 44px; padding: 8px 12px; font-size: .8rem; }
+.meeting-controls .meeting-connection-retry { min-height: 38px; padding: 6px 12px; font-size: 0.8rem; }
+
 @media (max-width: 44.999rem) {
   .meeting-controls .meeting-primary-toolbar { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; width: 100%; }
   .meeting-room .meeting-controls .meeting-primary-actions { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 44px 44px; gap: 6px; width: 100%; }
   .meeting-controls .meeting-split-control { width: 100%; }
-  .meeting-controls .meeting-split-control > button:first-child { min-height: 52px; padding: 5px 2px; }
+  .meeting-controls .meeting-split-control > button:first-child { min-height: 48px; padding: 4px 2px; }
   .meeting-controls .meeting-split-control > .meeting-action-chevron { flex: 0 0 44px; min-width: 44px; padding: 8px; }
   .meeting-controls .meeting-split-control .meeting-label-full { display: none; }
-  .meeting-controls .meeting-split-control .meeting-label-compact { display: block; overflow: visible; text-overflow: clip; font-size: .65rem; }
+  .meeting-controls .meeting-split-control .meeting-label-compact { display: block; overflow: visible; text-overflow: clip; font-size: 0.68rem; }
   .meeting-room .meeting-controls .meeting-primary-actions > .meeting-action-more,
-  .meeting-room .meeting-controls .meeting-primary-actions > .meeting-leave-action { width: 44px; min-width: 44px; min-height: 52px; padding: 8px; }
+  .meeting-room .meeting-controls .meeting-primary-actions > .meeting-leave-action { width: 44px; min-width: 44px; min-height: 48px; padding: 8px; }
   .meeting-controls .meeting-action-more > span, .meeting-controls .meeting-leave-action > span { display: none; }
   .meeting-controls .meeting-connection-retry { justify-self: stretch; width: 100%; }
 }
-.meeting-settings-native-audio-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
-.meeting-settings-native-audio-actions > button { display: inline-flex; align-items: center; gap: 6px; font-size: .8rem; }
-.meeting-settings-grid .meeting-device-audio-choice { display: flex; align-items: center; gap: 10px; min-height: 44px; }
-.meeting-device-audio-choice input[type='checkbox'] { width: 20px; height: 20px; min-height: 20px; padding: 0; accent-color: var(--accent); }
+
+.meeting-settings-native-audio-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+.meeting-settings-native-audio-actions > button { display: inline-flex; align-items: center; gap: 6px; font-size: 0.8rem; }
+.meeting-settings-grid .meeting-device-audio-choice { display: flex; align-items: center; gap: 10px; min-height: 40px; }
+.meeting-device-audio-choice input[type='checkbox'] { width: 18px; height: 18px; min-height: 18px; padding: 0; accent-color: var(--accent); }
