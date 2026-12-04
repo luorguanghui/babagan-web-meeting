@@ -3,7 +3,7 @@ import { P2P_CLOSE_PARTICIPANT_SESSION, P2P_TURN_PROVIDERS, CloudflareSfuPublica
 import { Value } from '@sinclair/typebox/value';
 import { deserializeIceCandidate } from './p2p-ice.js';
 import { getClientSnapshot } from '../client/client-host.js';
-import { PunchCoordinator, type PunchHooks } from './p2p-punch.js';
+import { isGatherEnd, PunchCoordinator, type PunchHooks, withoutGatherEnd } from './p2p-punch.js';
 
 /** Interval at which the client pings the server to keep the connection alive. */
 export const P2P_HEARTBEAT_INTERVAL_MS = 25_000;
@@ -38,10 +38,6 @@ function iceRouteKey(message: QueuedP2pMessage): string | undefined {
   const family = address.includes(':') ? 'ipv6' : /^(?:\d+\.){3}\d+$/.test(address) ? 'ipv4' : 'name';
   return JSON.stringify([message.to, message.generation, init.sdpMid ?? init.sdpMLineIndex,
     component, transport.toLowerCase(), family, type]);
-}
-
-function isGatherEnd(candidate: string | null): boolean {
-  return candidate === null || candidate === '' || (candidate.startsWith('{') && deserializeIceCandidate(candidate).candidate === '');
 }
 
 export interface Peer {
@@ -210,7 +206,7 @@ export class P2pSignalingClient {
   private sendDescription(message: Extract<QueuedP2pMessage, {type: 'offer' | 'answer'}>): void {
     if (!this.punch.registered(message.to, message.generation)) { this.sendOrQueue(message); return; }
     // A pre-gathered description may declare the bundle complete before the native candidate arrives.
-    const sdp = message.sdp.replace(/^a=end-of-candidates\r?(?:\n|$)/gm, '');
+    const sdp = withoutGatherEnd(message.sdp);
     this.sendOrQueue({...message, sdp, punch: true});
     if (sdp !== message.sdp) this.sendIce(message.to, null, message.generation);
   }

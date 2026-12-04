@@ -11,6 +11,7 @@ namespace Babagan {
     readonly Stopwatch personalClock = Stopwatch.StartNew();
     ulong personalDocumentEpoch;
     PersonalCapture personalCapture;
+    PersonalTransportGate personalTransport;
     DesktopConsentNotice personalConsent;
     TaskCompletionSource<bool> personalDecision;
     PersonalEnrollment personalEnrollment;
@@ -48,10 +49,15 @@ namespace Babagan {
     async Task<object> PersonalRequest(string method, Dictionary<string, object> values) {
       if (values == null) throw new InvalidDataException();
       if (!captureDocumentReady && method != "personal.status" && method != "personal.cancelEnrollment") throw new InvalidOperationException();
+      if (method == "personal.transport") {
+        await personalTransport.Command(values);
+        return new { ok = true };
+      }
       if (method == "personal.stop" || method == "personal.request" || method == "personal.releaseControl") {
         var sessionId = PersonalParameter(values, "sessionId");
         if (!DisplayPicker.ValidId(sessionId)) throw new InvalidDataException();
         if (method == "personal.stop" && values.Count == 1) {
+          personalTransport.StopSession(sessionId);
           StopPersonalCapture(sessionId);
           return new { ok = true };
         }
@@ -229,6 +235,8 @@ namespace Babagan {
     void StopPersonalCapture(string sessionId = null) {
       var active = personalCapture;
       if (active == null || sessionId != null && active.SessionId != sessionId) return;
+      personalTransport.StopSession(active.SessionId);
+      if (!joined && !personalTransport.InUse) p2p.Reset(null);
       personalCapture = null;
       captureStartup.Stop();
       active.Authorization.Dispose();
@@ -255,6 +263,7 @@ namespace Babagan {
     }
 
     void InvalidatePersonalDocument() {
+      if (personalTransport.InUse) p2p.Reset(null);
       personalDocumentEpoch++;
       CancelPersonalEnrollment();
       StopPersonalCapture();

@@ -68,6 +68,19 @@ namespace Babagan {
           || !DisplayPicker.ValidId(sessionId) || !ValidTicket(ticket))
         return PersonalHostCheck.Denied;
       var endpoint = renewal ? "/api/v1/personal/renew-host" : "/api/v1/personal/verify-host";
+      return await PostCheck(endpoint, new { accountId, deviceId, sessionId, ticket }, renewal, cancellation, transport).ConfigureAwait(false);
+    }
+
+    internal static async Task<bool> VerifyTransport(string sessionId, string deviceId, string punchId, string ticket,
+        string role, CancellationToken cancellation, HttpMessageHandler transport = null) {
+      if (!DisplayPicker.ValidId(sessionId) || !DisplayPicker.ValidId(deviceId) || !DisplayPicker.ValidId(punchId) ||
+          !ValidTicket(ticket) || (role != "viewer" && role != "sharer")) return false;
+      return await PostCheck("/api/v1/personal/verify-transport", new { sessionId, deviceId, punchId, ticket, role },
+        false, cancellation, transport).ConfigureAwait(false) == PersonalHostCheck.Accepted;
+    }
+
+    static async Task<PersonalHostCheck> PostCheck(string endpoint, object body, bool renewal,
+        CancellationToken cancellation, HttpMessageHandler transport) {
       var target = new Uri(Package.Origin + endpoint);
       try {
         using (var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellation)) {
@@ -79,7 +92,7 @@ namespace Babagan {
           using (var request = new HttpRequestMessage(HttpMethod.Post, target)) {
             timeout.Token.ThrowIfCancellationRequested();
             request.Headers.Add("Origin", Package.Origin);
-            request.Content = new StringContent(Package.Json().Serialize(new { accountId, deviceId, sessionId, ticket }), Encoding.UTF8, "application/json");
+            request.Content = new StringContent(Package.Json().Serialize(body), Encoding.UTF8, "application/json");
             using (var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token).ConfigureAwait(false)) {
               if (cancellation.IsCancellationRequested) return PersonalHostCheck.Denied;
               if (response.StatusCode == HttpStatusCode.NoContent)
@@ -100,6 +113,90 @@ namespace Babagan {
         return await PhysicalUpdateConnection.Open(target, cancellation, TimeSpan.FromSeconds(1)).ConfigureAwait(false);
       } catch (PhysicalUpdateUnavailable) { return null; }
     }
+  }
+
+  // The window's UI thread owns all entries, including verify completions.
+  internal sealed class PersonalTransportGate {
+    sealed class Grant {
+      internal string Session, Device, Role, Ticket;
+      internal bool Started;
+      internal readonly CancellationTokenSource Cancellation = new CancellationTokenSource();
+    }
+    readonly Dictionary<string, Grant> grants = new Dictionary<string, Grant>();
+    readonly Action<Dictionary<string, object>> send;
+    readonly Func<string, string, string, bool> allowed;
+    readonly Func<string, string, string, string, string, CancellationToken, Task<bool>> verify;
+
+    internal PersonalTransportGate(Action<Dictionary<string, object>> send, Func<string, string, string, bool> allowed,
+        Func<string, string, string, string, string, CancellationToken, Task<bool>> verify) {
+      this.send = send; this.allowed = allowed; this.verify = verify;
+    }
+    internal bool InUse { get { return grants.Count != 0; } }
+    static string Text(Dictionary<string,object> values, string name) {
+      object value;
+      return values.TryGetValue(name, out value) ? value as string : null;
+    }
+    internal async Task Command(Dictionary<string, object> values) {
+      object raw;
+      if (values == null || values.Count != 4 || !values.TryGetValue("command", out raw)) throw new InvalidDataException();
+      var cmd = raw as Dictionary<string,object>;
+      if (cmd == null || Encoding.UTF8.GetByteCount(Package.Json().Serialize(cmd)) > 16384) throw new InvalidDataException();
+      var id = Text(cmd,"id"); var op = Text(cmd,"op");
+      var session = Text(values,"sessionId"); var device = Text(values,"deviceId"); var ticket = Text(values,"ticket");
+      if (!DisplayPicker.ValidId(id) || !DisplayPicker.ValidId(session) || !DisplayPicker.ValidId(device) ||
+          !PersonalDeviceVerification.ValidTicket(ticket)) throw new InvalidDataException();
+      Grant grant;
+      if (op != "start") {
+        if (op != "stop" && op != "peer") throw new InvalidDataException();
+        if (!grants.TryGetValue(id, out grant)) {
+          if (op == "stop") return;
+          throw new InvalidOperationException();
+        }
+        if (grant.Session != session || grant.Device != device || grant.Ticket != ticket) throw new InvalidOperationException();
+        if (op == "stop") { Stop(id); return; }
+        if (!grant.Started || !allowed(session, device, grant.Role)) throw new InvalidOperationException();
+        send(cmd); return;
+      }
+      var role = Text(cmd,"role");
+      if ((role != "viewer" && role != "sharer") || !allowed(session, device, role) || grants.Count >= 12 || grants.ContainsKey(id))
+        throw new InvalidOperationException();
+      grant = new Grant { Session=session, Device=device, Ticket=ticket, Role=role };
+      grants.Add(id, grant);
+      try {
+        bool verified = await verify(session, device, id, ticket, role, grant.Cancellation.Token);
+        Grant current;
+        if (!verified || !grants.TryGetValue(id, out current) || current != grant || !allowed(session, device, role))
+          throw new InvalidOperationException();
+        send(cmd);
+        grant.Started = true;
+      } finally {
+        Grant current;
+        if (!grant.Started && grants.TryGetValue(id, out current) && current == grant) grants.Remove(id);
+        grant.Cancellation.Dispose();
+      }
+    }
+    internal void Forget(string id) {
+      Grant grant;
+      if (!grants.TryGetValue(id, out grant)) return;
+      grants.Remove(id);
+      if (!grant.Started) grant.Cancellation.Cancel();
+    }
+    void Stop(string id) {
+      Grant grant = grants[id];
+      Forget(id);
+      if (grant.Started) {
+        try { send(new Dictionary<string,object> { {"op","stop"}, {"id",id} }); }
+        catch (IOException) { /* Queue failure already reset the worker. */ }
+        catch (InvalidOperationException) { /* The worker has exited. */ }
+      }
+    }
+    internal void StopSession(string session) {
+      foreach (var id in new List<string>(grants.Keys)) {
+        Grant grant;
+        if (grants.TryGetValue(id,out grant) && grant.Session == session) Stop(id);
+      }
+    }
+    internal void Reset() { foreach (var id in new List<string>(grants.Keys)) Forget(id); }
   }
 
   // The window owns the lease. Dispatch workers may read Active before submitting input.

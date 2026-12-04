@@ -26,6 +26,9 @@ public final class MainActivity extends Activity implements ScreenCaptureService
     private WebViewPictureInPicture pictureInPicture;
     private CommunicationAudioRouter audioRoutes;
     private P2pTransport p2p;
+    private PersonalTransportGate personalTransport;
+    private PersonalTransportVerifier transportVerifier;
+    private long documentEpoch;
     private JavaScriptReplyProxy reply;
     private ScreenCaptureService capture;
     private boolean bound,ownsActivity;
@@ -96,6 +99,10 @@ public final class MainActivity extends Activity implements ScreenCaptureService
         pictureInPicture=new WebViewPictureInPicture(this,content,this::send);
         audioRoutes=new CommunicationAudioRouter(this,()->visible,this::send);
         p2p=new P2pTransport(this,appNetwork,this::send);
+        transportVerifier=new PersonalTransportVerifier(appNetwork,this::runOnUiThread);
+        personalTransport=new PersonalTransportGate(cmd -> p2p.command(Json.object("command",cmd)), transportVerifier::verify,
+            () -> !joined && !isDestroyed() && !isFinishing() && web!=null && trusted(web.getUrl()) && p2p.available());
+        p2p.setPersonalGate(personalTransport);
         content.setOnApplyWindowInsetsListener((view,insets)->{
             int left=insets.getSystemWindowInsetLeft(),top=insets.getSystemWindowInsetTop(),right=insets.getSystemWindowInsetRight(),bottom=insets.getSystemWindowInsetBottom(),keyboard=0;
             if(Build.VERSION.SDK_INT>=30){android.graphics.Insets bars=insets.getInsets(android.view.WindowInsets.Type.systemBars());left=bars.left;top=bars.top;right=bars.right;bottom=bars.bottom;keyboard=insets.getInsets(android.view.WindowInsets.Type.ime()).bottom;}
@@ -137,6 +144,7 @@ public final class MainActivity extends Activity implements ScreenCaptureService
                 return true;
             }
             @Override public void onPageStarted(WebView view,String url,android.graphics.Bitmap icon){
+                documentEpoch++;
                 p2p.reset(null);
                 loadingPage=url;loadingNetworkRevision=appNetwork.revision();failedNetworkPage=null;
                 if(pictureInPicture!=null)pictureInPicture.release("navigation");if(fullscreen!=null)fullscreen.exit();joined=false;cancelMeetingPermissions("navigation");microphoneState(false);reply=null;updateBusyState();
@@ -242,10 +250,25 @@ public final class MainActivity extends Activity implements ScreenCaptureService
             switch(message.getString("method")){
                 case "client.info":{
                     JSONObject info=Json.object("platform","android","appVersion",BuildConfig.VERSION_NAME,"protocol",1,"screenCapture",true,"systemAudio",Build.VERSION.SDK_INT>=29,"maxScreenFrameRate",60,"pictureInPicture",pictureInPicture!=null&&pictureInPicture.supported(),"audioRouting",audioRoutes!=null&&audioRoutes.supported(),"updateState",updater==null?Json.object("state","idle"):updater.currentState());
-                    if(p2p.available())info.put("p2pTransport",1);
+                    if(p2p.available()){info.put("p2pTransport",1);info.put("personalP2pTransport",1);}
                     success(id,info);break;
                 }
-                case "meeting.state":joined=params.getBoolean("joined");if(audioRoutes!=null)audioRoutes.meeting(joined);if(!joined){p2p.reset(null);cancelMeetingPermissions("meeting-left");if(pictureInPicture!=null)pictureInPicture.release("meeting-left");microphoneState(false);}updateBusyState();success(id,Json.object("joined",joined));break;
+                case "meeting.state":
+                    joined=params.getBoolean("joined");
+                    if(joined && personalTransport.inUse())p2p.reset("personal-session-ended");
+                    if(audioRoutes!=null)audioRoutes.meeting(joined);
+                    if(!joined){if(!personalTransport.inUse())p2p.reset(null);cancelMeetingPermissions("meeting-left");if(pictureInPicture!=null)pictureInPicture.release("meeting-left");microphoneState(false);}
+                    updateBusyState();success(id,Json.object("joined",joined));break;
+                case "personal.transport":{
+                    final String requestId=id;
+                    final long owner=documentEpoch;
+                    personalTransport.command(params,ok -> {
+                        if(owner!=documentEpoch || isFinishing() || isDestroyed())return;
+                        if(ok) success(requestId,Json.object("ok",true));
+                        else error(requestId,"denied","Personal transport authorization expired or was refused");
+                    });
+                    break;
+                }
                 case "p2p.command":
                     if (!joined || isFinishing() || isDestroyed()) throw new IllegalStateException("Join the meeting before starting transport");
                     p2p.command(params);
@@ -415,5 +438,5 @@ public final class MainActivity extends Activity implements ScreenCaptureService
     private void handleBack(){if(fullscreen!=null&&fullscreen.exit())return;if(web!=null&&web.canGoBack())web.goBack();else if(joined)new AlertDialog.Builder(this).setMessage("Leave the meeting and close Babagan?").setPositiveButton("Leave",(dialog,which)->finish()).setNegativeButton("Stay",null).show();else finish();}
     // API 33+ uses the registered predictive-back callback above; retain this only for API 26–32.
     @android.annotation.SuppressLint("GestureBackNavigation") @Override public void onBackPressed(){handleBack();}
-    @Override protected void onDestroy(){updateTimer.removeCallbacks(periodicUpdate);runtimePermissions.close();if(!ownsActivity){super.onDestroy();return;}if(appNetwork!=null)appNetwork.removeListener(networkListener);if(p2p!=null)p2p.close();cancelWebMicrophonePermission();releaseAudioRouting();if(audioRoutes!=null)audioRoutes.close();if(pictureInPicture!=null)pictureInPicture.destroy();if(fullscreen!=null)fullscreen.destroy();if(Build.VERSION.SDK_INT>=33&&backCallback!=null)getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(backCallback);if(active.get()==this)active.clear();MicrophoneService.disable(this);cancelCapture("app-closed");if(capture!=null)capture.detachListener(this);if(bound)unbindService(connection);if(updater!=null)updater.close();if(web!=null){web.stopLoading();web.destroy();web=null;}super.onDestroy();}
+    @Override protected void onDestroy(){updateTimer.removeCallbacks(periodicUpdate);runtimePermissions.close();if(!ownsActivity){super.onDestroy();return;}if(appNetwork!=null)appNetwork.removeListener(networkListener);if(p2p!=null)p2p.close();if(transportVerifier!=null)transportVerifier.close();cancelWebMicrophonePermission();releaseAudioRouting();if(audioRoutes!=null)audioRoutes.close();if(pictureInPicture!=null)pictureInPicture.destroy();if(fullscreen!=null)fullscreen.destroy();if(Build.VERSION.SDK_INT>=33&&backCallback!=null)getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(backCallback);if(active.get()==this)active.clear();MicrophoneService.disable(this);cancelCapture("app-closed");if(capture!=null)capture.detachListener(this);if(bound)unbindService(connection);if(updater!=null)updater.close();if(web!=null){web.stopLoading();web.destroy();web=null;}super.onDestroy();}
 }

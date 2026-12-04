@@ -1,13 +1,15 @@
 import type { TypeBoxTypeProvider } from '@fastify/type-provider-typebox';
 import {
   PersonalDeviceListSchema, PersonalDeviceRegistrationSchema, PersonalDeviceResponseSchema, PersonalIdSchema,
-  VerifyPersonalHostSchema
+  VerifyPersonalHostSchema, VerifyPersonalTransportSchema
 } from '@meeting/contracts';
 import { Type } from '@sinclair/typebox';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 
 import type { AppConfig } from '../../config.js';
 import { domainError } from '../../domain/errors.js';
+import { observedPunchIp } from '../../p2p/punch-witness.js';
+import { accountCookie } from '../../security/session-token.js';
 import type { PersonalSignalingRegistry } from '../../personal/signaling-registry.js';
 import type { AccountService } from '../../services/account-service.js';
 import { readAccountSession, requireAccountSession } from '../auth.js';
@@ -79,6 +81,15 @@ export function registerPersonalDeviceRoutes(
     return reply.status(204).send();
   });
 
+  routes.post('/api/v1/personal/verify-transport', {
+    onRequest: ticketLimit, bodyLimit: 4096, schema: { body: VerifyPersonalTransportSchema }
+  }, async (request, reply) => {
+    // The native worker uses its one-use ticket; if an account cookie accompanies it, require the same account.
+    const caller = request.cookies[accountCookie] === undefined ? undefined : requireAccountSession(request, accounts).account.id;
+    if (!signaling.verifyTransport(request.body, caller)) throw domainError('PERSONAL_HOST_TICKET_INVALID');
+    return reply.status(204).send();
+  });
+
   routes.get('/api/v1/personal/signal', {
     websocket: true,
     onRequest: [
@@ -88,7 +99,9 @@ export function registerPersonalDeviceRoutes(
     ]
   }, (socket, request) => {
     const auth = readAccountSession(request, accounts);
-    if (auth) signaling.attach(socket, auth);
+    const query = request.query as Record<string, unknown>;
+    if (auth) signaling.attach(socket, auth, query?.punch === '1', observedPunchIp(config.p2pPunch?.directSocket,
+      request.raw.socket.remoteAddress, request.headers));
     else socket.close(4003);
   });
 }

@@ -110,7 +110,7 @@ export function PersonalDevicesPage() {
                     : viewer.maxVideoHeight === 1080 ? <p>{t('personal.videoHeightLimited')}</p>
                     : <p>{t('personal.videoHeightHint')}</p>}
                 </div>
-                <WebRtcStatsPanel embedded requestedCodec="auto" snapshot={rtcStats} actualVideo={actualVideo}
+                <WebRtcStatsPanel embedded requestedCodec="auto" snapshot={rtcStats} actualVideo={actualVideo} punch={viewer.punch}
                   mode={rtcMode} turnProvider={turnProvider} />
               </MeetingDrawer>
             </div>}

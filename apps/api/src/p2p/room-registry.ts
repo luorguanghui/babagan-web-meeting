@@ -1,5 +1,5 @@
 import { P2P_CLOSE_PARTICIPANT_SESSION, type CloudflareSfuPublication, type P2pServerMessage } from '@meeting/contracts';
-import { PunchCoordinator, type PunchParticipant } from './punch-coordinator.js';
+import { createPunchCoordinator, type PunchCoordinator, type PunchParticipant } from './punch-coordinator.js';
 import type { PunchWitness } from './punch-witness.js';
 
 /**
@@ -35,10 +35,7 @@ export class P2pRoomRegistry {
   private readonly rooms = new Map<string, Map<string, P2pRoomEntry>>();
 
   configurePunch(stunUrls: string[], witness?: PunchWitness): void {
-    const urls = [...new Set(stunUrls.filter(url => /^stun:/i.test(url) && url.length <= 512)
-      .map(url => url.toLowerCase()))].slice(0, 8);
-    if (!urls.length) return;
-    this.punch = new PunchCoordinator(urls, witness, (room, id) => this.rooms.get(room)?.get(id),
+    this.punch = createPunchCoordinator(stunUrls, witness, (room, id) => this.rooms.get(room)?.get(id),
       (room, id, message) => {
         try { return this.sendTo(room, id, message); } catch { return false; }
       });

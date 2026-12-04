@@ -71,8 +71,8 @@ export async function buildApp(dependencies: AppDependencies): Promise<FastifyIn
     dependencies.config.publicBaseUrl,
     new Set(['/internal/livekit/webhook'])
   );
-  if (dependencies.accounts) {
-    const signaling = new PersonalSignalingRegistry(dependencies.accounts, dependencies.config, app.log);
+  const signaling = dependencies.accounts && new PersonalSignalingRegistry(dependencies.accounts, dependencies.config, app.log);
+  if (dependencies.accounts && signaling) {
     app.addHook('onClose', async () => signaling.close());
     app.addHook('onSend', async (request, reply, payload) => {
       const route = request.routeOptions.url;
@@ -99,7 +99,11 @@ export async function buildApp(dependencies: AppDependencies): Promise<FastifyIn
         app.log.warn('P2P UDP address witness unavailable; clients can continue with standard ICE');
       }
     }
-    if (punchConfig.directSocket || witness) p2p.configurePunch(punchConfig.stunUrls ?? dependencies.config.p2pStunUrls, witness);
+    if (punchConfig.directSocket || witness) {
+      const urls = punchConfig.stunUrls ?? dependencies.config.p2pStunUrls;
+      p2p.configurePunch(urls, witness);
+      signaling?.configurePunch(urls, witness);
+    }
   }
   const screenSfu = dependencies.screenSfu ?? new CloudflareSfuService({
     participants: dependencies.participants, registry: p2p,

@@ -24,6 +24,12 @@ interface Pair {
   active?: Session;
 }
 type PunchRequest = Extract<P2pClientMessage, { type: 'punch-samples' | 'punch-cancel' }>;
+export function createPunchCoordinator(stunUrls: string[], witness: PunchWitness | undefined,
+  peer: (room: string, id: string) => PunchParticipant | undefined,
+  send: (room: string, id: string, message: P2pPunchServerMessage) => boolean): PunchCoordinator | undefined {
+  const urls = [...new Set(stunUrls.filter(url => /^stun:/i.test(url) && url.length <= 512).map(url => url.toLowerCase()))].slice(0, 8);
+  return urls.length ? new PunchCoordinator(urls, witness, peer, send) : undefined;
+}
 type Evidence = { participant?: PunchParticipant; token?: string; witness?: PunchWitness; serverCount: number };
 
 // Retain fixed-size fingerprints until either socket leaves or the share ends. The room lifetime

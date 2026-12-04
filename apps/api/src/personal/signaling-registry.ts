@@ -3,12 +3,15 @@ import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import type { WebSocket } from '@fastify/websocket';
 import {
   P2P_MESSAGE_MAX_BYTES, PersonalClientMessageSchema,
-  type PersonalClientMessage, type PersonalDevice, type PersonalServerMessage, type VerifyPersonalHost
+  type PersonalClientMessage, type PersonalDevice, type PersonalServerMessage, type VerifyPersonalHost,
+  type P2pPunchServerMessage, type VerifyPersonalTransport
 } from '@meeting/contracts';
 import { TypeCompiler } from '@sinclair/typebox/compiler';
 import type { FastifyBaseLogger } from 'fastify';
 
 import type { AppConfig } from '../config.js';
+import { createPunchCoordinator, type PunchCoordinator } from '../p2p/punch-coordinator.js';
+import type { PunchWitness } from '../p2p/punch-witness.js';
 import type { AccountSession, PersonalDeviceRecord } from '../repositories/sqlite-account-repository.js';
 import { hashSessionToken } from '../security/session-token.js';
 import type { AccountService } from '../services/account-service.js';
@@ -16,6 +19,8 @@ import { createTurnCredentials, configuredStunUrls } from '../services/turn-cred
 
 interface Connection {
   socket: WebSocket;
+  punchRequested: boolean;
+  observedIp?: string;
   auth: AccountSession;
   device?: PersonalDeviceRecord;
   acceptsControl: boolean;
@@ -32,6 +37,11 @@ interface LiveSession {
   host: Connection;
   viewer: Connection;
   relayOnly: boolean;
+  punch: boolean;
+  generation?: string;
+  enhancedOffer?: string;
+  requestedRoute?: 'turn' | 'ipv4-direct';
+  transport?: { id: string; generation: string; devices: Map<Connection, { hash?: Buffer; expiresAt: number; verified: boolean }> };
   ticket?: { hash: Buffer; expiresAt: number };
   leaseProof?: Buffer;
 }
@@ -49,6 +59,7 @@ const pingIntervalMs = 15_000;
 const ticketTtlMs = 60_000;
 
 export class PersonalSignalingRegistry {
+  private punch?: PunchCoordinator;
   private readonly sockets = new Set<Connection>();
   private readonly devices = new Map<string, Connection>();
   private readonly sessions = new Map<string, LiveSession>();
@@ -63,10 +74,21 @@ export class PersonalSignalingRegistry {
     this.heartbeat.unref();
   }
 
-  attach(socket: WebSocket, auth: AccountSession): void {
+  configurePunch(stunUrls: string[], witness?: PunchWitness): void {
+    this.punch = createPunchCoordinator(stunUrls, witness, (id, device) => {
+      const session = this.sessions.get(id), connection = this.devices.get(device);
+      if (!session || session.relayOnly || !connection || !connection.punchRequested || connection.device?.platform === 'browser'
+        || (session.host !== connection && session.viewer !== connection)) return;
+      return { observedIp: connection.observedIp, isActive: () => this.eligibleDevice(session, connection) };
+    }, (id, device, msg) => {
+      try { return this.sendPunch(id, device, msg); } catch { return false; }
+    });
+  }
+
+  attach(socket: WebSocket, auth: AccountSession, punchRequested = false, observedIp?: string): void {
     const now = this.accounts.clock.now();
     const connection: Connection = {
-      socket, auth, acceptsControl: false,
+      socket, auth, acceptsControl: false, punchRequested, observedIp,
       helloDeadline: now + messageWindowMs, nextPingAt: now + pingIntervalMs,
       waitingForPong: false, windowStartedAt: now, messageCount: 0
     };
@@ -131,6 +153,48 @@ export class PersonalSignalingRegistry {
   renewHost(input: VerifyPersonalHost): boolean {
     const proof = this.currentHostSession(input)?.leaseProof;
     return proof !== undefined && this.matchesProof(proof, input.ticket);
+  }
+
+  private eligibleDevice(session: LiveSession, connection: Connection): boolean {
+    const account = this.accountId(session.host);
+    return connection.session === session && this.isBoundToAccount(connection, account) && this.accounts.isSessionActive(connection.auth)
+      && !!this.accounts.findDevice(account, connection.device!.id);
+  }
+
+  verifyTransport(input: VerifyPersonalTransport, caller?: string): boolean {
+    const session = this.sessions.get(input.sessionId), transport = session?.transport;
+    if (!session?.punch || !session.leaseProof || !transport || transport.id !== input.punchId
+      || session.generation !== transport.generation || (caller !== undefined && caller !== this.accountId(session.host))) return false;
+    const connection = input.role === 'sharer' ? session.host : session.viewer;
+    if (connection.device?.id !== input.deviceId || !this.eligibleDevice(session, session.host) || !this.eligibleDevice(session, session.viewer)) return false;
+    const ticket = transport.devices.get(connection);
+    if (!ticket?.hash || ticket.expiresAt <= this.accounts.clock.now() || !this.matchesProof(ticket.hash, input.ticket)) return false;
+    ticket.hash.fill(0);
+    ticket.hash = undefined;
+    ticket.verified = true;
+    return true;
+  }
+
+  private clearTransport(session: LiveSession): void {
+    for (const ticket of session.transport?.devices.values() ?? []) ticket.hash?.fill(0);
+    session.transport = undefined;
+  }
+
+  private sendPunch(id: string, device: string, message: P2pPunchServerMessage): boolean {
+    const session = this.sessions.get(id), connection = this.devices.get(device);
+    if (!session?.punch || !connection || connection.session !== session) return false;
+    if (message.type === 'punch-start') {
+      if (session.transport?.id !== message.sessionId) {
+        this.clearTransport(session);
+        session.transport = { id: message.sessionId, generation: message.generation, devices: new Map() };
+      }
+      const transportTicket = randomBytes(32).toString('base64url');
+      session.transport.devices.set(connection, { hash: Buffer.from(hashSessionToken(transportTicket), 'hex'),
+        expiresAt: this.accounts.clock.now() + 30_000, verified: false });
+      return this.send(connection, { type: 'punch', sessionId: id, message, transportTicket });
+    }
+    if (message.type === 'punch-stop' && session.transport?.id === message.sessionId) this.clearTransport(session);
+    return this.send(connection, { type: 'punch', sessionId: id, message });
   }
 
   close(): void {
@@ -255,19 +319,21 @@ export class PersonalSignalingRegistry {
     const sessionId = randomUUID();
     const now = this.accounts.clock.now();
     const session: LiveSession = {
-      id: sessionId, host, viewer, relayOnly,
+      id: sessionId, host, viewer, relayOnly, punch: false,
       ticket: { hash: Buffer.from(hashSessionToken(rawTicket), 'hex'), expiresAt: now + ticketTtlMs }
     };
     this.sessions.set(sessionId, session);
     host.session = session;
     viewer.session = session;
+    session.punch = !!this.punch?.available(sessionId, targetId) && this.punch.available(sessionId, viewerId);
+    const capabilities = session.punch ? { punch: true as const } : {};
 
     const sentHost = this.send(host, {
-      type: 'session', sessionId, role: 'host', peer: this.deviceStatus(viewerRecord), relayOnly,
+      type: 'session', sessionId, role: 'host', peer: this.deviceStatus(viewerRecord), relayOnly, ...capabilities,
       iceServers: this.iceServers(sessionId, targetId), ticket: rawTicket
     });
     const sentViewer = this.send(viewer, {
-      type: 'session', sessionId, role: 'viewer', peer: this.deviceStatus(target), relayOnly,
+      type: 'session', sessionId, role: 'viewer', peer: this.deviceStatus(target), relayOnly, ...capabilities,
       iceServers: this.iceServers(sessionId, viewerId)
     });
     if (!sentHost || !sentViewer) this.end(session, 'offline');
@@ -308,11 +374,54 @@ export class PersonalSignalingRegistry {
       this.error(sender, 'forbidden');
       return;
     }
+    const sharerId = session.host.device!.id, viewerId = session.viewer.device!.id;
+    if (message.type === 'punch') {
+      const frame = message.message, transport = session.transport;
+      if (!session.punch || frame.to !== peer.device?.id
+        || !this.eligibleDevice(session, sender) || !this.eligibleDevice(session, peer)) {
+        this.error(sender, 'forbidden'); return;
+      }
+      // A late native result can arrive after an otherwise healthy call
+      // switches routes. It belongs to the retired ICE generation.
+      if (!transport || frame.sessionId !== transport.id || frame.generation !== transport.generation) return;
+      if (frame.type === 'punch-samples' && (!session.leaseProof || !transport.devices.get(sender)?.verified)) {
+        this.error(sender, 'forbidden'); return;
+      }
+      this.punch?.request(session.id, sender.device.id, sharerId, frame);
+      return;
+    }
+    if (message.type === 'retry' && session.punch) {
+      if ('route' in message && message.iceRestartGeneration === session.generation) {
+        session.requestedRoute = message.route;
+        if (message.route === 'turn') this.punch?.cancelPair(session.id, sharerId, viewerId, 'explicit-turn', message.iceRestartGeneration);
+      } else if (!message.iceRestartGeneration) session.requestedRoute = undefined;
+    }
+    if (message.type === 'offer' || message.type === 'answer') {
+      if (session.punch && message.punch && message.type === 'answer' && message.generation !== session.generation) return;
+      const canEnhance = message.type === 'offer' || (message.generation !== undefined && session.enhancedOffer === message.generation);
+      const enabled = !!message.punch && session.punch && !!message.generation && session.requestedRoute !== 'turn'
+        && canEnhance && !/^a=x-babagan-ice-route:turn\r?$/m.test(message.sdp);
+      if (session.punch && canEnhance && message.punch && message.generation &&
+        !this.punch?.acceptsDescription(session.id, sharerId, viewerId, message.generation, message.type)) return;
+      const outgoing = { ...message };
+      if (!enabled) delete outgoing.punch;
+      if (!this.send(peer, outgoing)) { this.end(session, 'offline'); return; }
+      if (session.punch) {
+        if (message.type === 'offer') {
+          session.generation = message.generation;
+          session.enhancedOffer = enabled ? message.generation : undefined;
+          this.punch?.offer(session.id, sharerId, viewerId, message.generation, enabled);
+        } else this.punch?.answer(session.id, sharerId, viewerId, message.generation, enabled);
+      }
+      return;
+    }
     this.send(peer, message);
   }
 
   private end(session: LiveSession, reason: EndReason): void {
     if (!this.sessions.delete(session.id)) return;
+    this.punch?.remove(session.id);
+    this.clearTransport(session);
     session.ticket?.hash.fill(0);
     session.leaseProof?.fill(0);
     session.ticket = undefined;

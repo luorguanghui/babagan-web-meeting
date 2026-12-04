@@ -9,7 +9,11 @@ import { RemoteControlHost } from '../meeting/remote-control-host.js';
 import { RemoteControlViewer, type RemoteControlViewerStatus } from '../meeting/remote-control-viewer.js';
 import { readScreenBitrate } from '../meeting/screen-bitrate-preference.js';
 import { screenShareQualityPresets } from '../meeting/screen-share.js';
+import type { PunchCoordinator } from '../meeting/p2p-punch.js';
+import { PersonalPunch } from './personal-punch.js';
 
+type PersonalDescription = Extract<PersonalSignal, { type: 'offer' | 'answer' }>;
+type PersonalIce = Extract<PersonalSignal, { type: 'ice' }>;
 type PersonalIceServers = Extract<PersonalServerMessage, { type: 'ice-servers' }>;
 interface NativeControlGrant {
   nativeId: unknown;
@@ -35,6 +39,7 @@ export interface PersonalViewerSnapshot {
   videoHeightFailed: boolean;
   setVideoHeight(height: NativeCaptureVideoHeight): void;
   getVideoStatsSource(): P2pViewerVideoStatsSource | undefined;
+  punch?: PunchCoordinator;
   confirmPlayback(stream: MediaStream): void;
 }
 
@@ -47,6 +52,7 @@ export class PersonalRemoteSession {
   private remoteViewer?: RemoteControlViewer;
   private share?: P2pShareController;
   private remoteHost?: RemoteControlHost;
+  private readonly punch?: PersonalPunch;
   private stream?: MediaStream;
   private screenEnded?: () => void;
   private unsubscribe: Array<() => void> = [];
@@ -73,6 +79,7 @@ export class PersonalRemoteSession {
     account: PersonalAccount;
     device: PersonalDevice;
     host?: ClientHost;
+    transportHost?: ClientHost;
     send(message: PersonalClientMessage): boolean;
     changed(): void;
     ended(reason: 'stopped' | 'unavailable'): void;
@@ -81,7 +88,11 @@ export class PersonalRemoteSession {
     this.role = attachment.role;
     this.peer = attachment.peer;
     this.iceServers = attachment.iceServers;
-    this.deadline = setTimeout(() => this.end('unavailable'), CONNECTION_TIMEOUT_MS);
+    if (attachment.punch && !attachment.relayOnly && options.transportHost) {
+      this.punch = new PersonalPunch(this.id, options.device.id, this.peer.id, this.role, options.transportHost,
+        message => !this.lifetime.signal.aborted && options.send(message));
+    }
+    this.deadline = setTimeout(this.connectionDeadline, CONNECTION_TIMEOUT_MS);
   }
 
   start(): void {
@@ -97,21 +108,35 @@ export class PersonalRemoteSession {
       stream: this.viewer.getStream() ?? undefined, control: this.remoteViewer.getSnapshot(), confirmPlayback: this.confirmPlayback,
       controlBlocked: this.controlBlocked, retryControl: this.retryControl,
       videoHeight: this.videoHeight, maxVideoHeight: this.maxVideoHeight, pendingVideoHeight: this.pendingVideoHeight,
-      videoHeightFailed: this.videoHeightFailed, setVideoHeight: this.setVideoHeight, getVideoStatsSource: this.getVideoStatsSource };
+      videoHeightFailed: this.videoHeightFailed, setVideoHeight: this.setVideoHeight, getVideoStatsSource: this.getVideoStatsSource,
+      ...(this.punch && { punch: this.punch.coordinator }) };
   }
 
-  async receive(message: PersonalSignal | PersonalIceServers): Promise<void> {
+  async receive(message: PersonalSignal | PersonalIceServers | Extract<PersonalServerMessage, { type: 'punch' }>): Promise<void> {
     if (this.lifetime.signal.aborted || message.sessionId !== this.id) return;
     try {
       const from = this.peer.id;
       switch (message.type) {
         case 'offer':
+          this.punch?.offer(message);
           await this.viewer?.acceptOffer(from, message.sdp, message.generation);
           break;
-        case 'answer': await this.share?.handleAnswer(from, message.sdp, message.generation); break;
-        case 'ice':
-          if (this.viewer) await this.viewer.handleIce(from, message.candidate, message.generation);
-          else await this.share?.handleIce(from, message.candidate, message.generation);
+        case 'answer':
+          if (this.punch?.answer(message) !== false) await this.share?.handleAnswer(from, message.sdp, message.generation);
+          break;
+        case 'ice': {
+          const deliver = async (candidate: string | null) => {
+            if (this.lifetime.signal.aborted) return;
+            if (this.viewer) await this.viewer.handleIce(from, candidate, message.generation);
+            else await this.share?.handleIce(from, candidate, message.generation);
+          };
+          if (!this.punch?.deferIce(message, () => { void deliver(null).catch(() => this.end('unavailable')); })) {
+            await deliver(message.candidate);
+          }
+          break;
+        }
+        case 'punch':
+          this.punch?.receive(message);
           break;
         case 'media-ready': this.share?.handleMediaReady(from, message.generation); break;
         case 'retry': this.share?.handleRetry(from, message.iceRestartGeneration, 'route' in message ? message.route : undefined); break;
@@ -150,6 +175,7 @@ export class PersonalRemoteSession {
     for (const stop of this.unsubscribe.splice(0)) stop();
     this.remoteViewer?.setSignalingAvailable(false);
     this.remoteHost?.setSignalingAvailable(false);
+    this.punch?.close();
     this.viewer?.close();
     void this.share?.stop().catch(() => undefined);
     for (const track of this.stream?.getTracks() ?? []) {
@@ -159,16 +185,35 @@ export class PersonalRemoteSession {
     this.stream = undefined;
   }
 
-  private send(message: PersonalSignal): boolean {
+  private send = (message: PersonalSignal): boolean => {
     if (this.lifetime.signal.aborted) return false;
     const sent = this.options.send(message);
     if (!sent) this.end('unavailable');
     return sent;
+  };
+
+  private sendDescription(type: PersonalDescription['type'], sdp: string, generation?: string): void {
+    const message = { type, sessionId: this.id, sdp, generation };
+    if (this.punch) this.punch.sendDescription(message, this.send);
+    else this.send(message);
+  }
+
+  private sendIce(candidate: PersonalIce['candidate'], generation?: string): void {
+    const message = { type: 'ice' as const, sessionId: this.id, candidate, generation };
+    if (this.punch) this.punch.sendIce(message, this.send);
+    else this.send(message);
   }
 
   private end(reason: 'stopped' | 'unavailable'): void {
     if (!this.lifetime.signal.aborted) this.options.ended(reason);
   }
+
+  private connectionDeadline = (): void => {
+    // Honor the shared probe's bounded rounds while the original personal
+    // session is still negotiating. Control recovery keeps its own deadline.
+    if (this.punch?.probing()) this.deadline = setTimeout(this.connectionDeadline, CONTROL_RETRY_DELAY_MS);
+    else this.end('unavailable');
+  };
 
   private getVideoStatsSource = () => this.viewer?.getVideoStatsSource();
 
@@ -280,8 +325,9 @@ export class PersonalRemoteSession {
     const sessionId = this.id;
     const remote = this.remoteViewer = new RemoteControlViewer(this.markTransportLoss);
     this.viewer = new P2pViewerController({
-      sendAnswer: (_to, sdp, generation) => this.send({ type: 'answer', sessionId, sdp, generation }),
-      sendIce: (_to, candidate, generation) => this.send({ type: 'ice', sessionId, candidate, generation }),
+      ...this.punch?.hooks,
+      sendAnswer: (_to, sdp, generation) => this.sendDescription('answer', sdp, generation),
+      sendIce: (_to, candidate, generation) => this.sendIce(candidate, generation),
       sendMediaReady: (_to, generation) => {
         this.mediaReady = true;
         this.send({ type: 'media-ready', sessionId, generation });
@@ -408,10 +454,11 @@ export class PersonalRemoteSession {
         // its direct leg to the relay, which also works with the native RTP sender.
         fetchIceServers: async () => iceCredentialsExpireSoon(this.iceServers) ? this.refreshIceServers() : this.iceServers,
         signaling: {
+          ...this.punch?.hooks,
           supportsRouteRetry: () => !attachment.relayOnly,
           supportsIceRestart: () => true,
-          sendOffer: (_to, sdp, generation) => this.send({ type: 'offer', sessionId, sdp, generation }),
-          sendIce: (_to, candidate, generation) => this.send({ type: 'ice', sessionId, candidate, generation }),
+          sendOffer: (_to, sdp, generation) => this.sendDescription('offer', sdp, generation),
+          sendIce: (_to, candidate, generation) => this.sendIce(candidate, generation),
           sendBye: () => this.end('stopped')
         },
         attachRemoteControl: (...args) => remote.attach(...args),

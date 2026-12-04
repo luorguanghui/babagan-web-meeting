@@ -22,6 +22,12 @@ function addressBytes(ip: string): Buffer {
   return bytes;
 }
 
+export function observedPunchIp(direct: boolean | undefined, address: string | undefined,
+  headers: Record<string, unknown>): string | undefined {
+  return direct && !['forwarded','x-forwarded-for','cf-connecting-ip','via'].some(name => headers[name] !== undefined)
+    ? publicIp(address) : undefined;
+}
+
 export function publicIp(value: string | undefined): string | undefined {
   if (!value || value.includes('%') || !isIP(value)) return;
   let ip = value;

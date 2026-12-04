@@ -51,7 +51,8 @@ namespace Babagan {
         "Invalid ticket and UUID syntax is rejected before making a request.");
       CheckRenewals();
       CheckConfiguredProxy();
-      Console.WriteLine("Personal device enrollment, verification, and renewal passed (" + assertions + " assertions).");
+      CheckPersonalTransport().GetAwaiter().GetResult();
+      Console.WriteLine("Personal device enrollment, verification, transport and renewal passed (" + assertions + " assertions).");
       return 0;
     }
 
@@ -59,6 +60,55 @@ namespace Babagan {
         string ticket = null, string deviceId = Device) {
       return PersonalDeviceVerification.VerifyHost(Account, deviceId, Session, ticket ?? Ticket, cancellation, handler)
         .GetAwaiter().GetResult() == PersonalHostCheck.Accepted;
+    }
+
+    static Dictionary<string,object> TransportCommand(string op, string session = Session, string device = Device,
+        string role = "viewer", string ticket = null) {
+      var command = new Dictionary<string,object> { {"op",op}, {"id",Account} };
+      if (op=="start") command.Add("role",role);
+      return new Dictionary<string,object> { {"sessionId",session}, {"deviceId",device}, {"ticket",ticket ?? Ticket}, {"command",command} };
+    }
+    static async Task Refused(Task task) {
+      try { await task; } catch (InvalidOperationException) { assertions++; return; }
+      throw new Exception("Unauthorized personal transport operation accepted");
+    }
+    static async Task CheckPersonalTransport() {
+      var verify = new TaskCompletionSource<bool>();
+      var sent = new List<string>();
+      bool canShare=false;
+      var gate = new PersonalTransportGate(cmd=>sent.Add((string)cmd["op"]), (s,d,r)=>r=="viewer" || canShare,
+        (s,d,id,t,r,token)=>verify.Task);
+      var pending=gate.Command(TransportCommand("start"));
+      await Refused(gate.Command(TransportCommand("peer")));
+      await gate.Command(TransportCommand("stop")); verify.SetResult(true); await Refused(pending);
+      Check(!gate.InUse && sent.Count==0,"Stopping a pending check must invalidate its late 204.");
+      await Refused(gate.Command(TransportCommand("start",role:"sharer")));
+      await gate.Command(TransportCommand("start"));
+      await Refused(gate.Command(TransportCommand("peer",device:Account)));
+      await Refused(gate.Command(TransportCommand("stop",session:Account)));
+      await gate.Command(TransportCommand("peer")); gate.StopSession(Session);
+      Check(String.Join(",",sent)=="start,peer,stop" && !gate.InUse,"Only the bound viewer may operate or stop this ID.");
+      verify=new TaskCompletionSource<bool>(); canShare=true; pending=gate.Command(TransportCommand("start",role:"sharer"));
+      canShare=false;verify.SetResult(true);await Refused(pending);
+      verify=new TaskCompletionSource<bool>();pending=gate.Command(TransportCommand("start"));gate.Reset();verify.SetResult(true);await Refused(pending);
+      Check(sent.Count==3 && !gate.InUse,"Capture loss and document reset must defeat stale tickets.");
+      foreach (var status in new[]{HttpStatusCode.NoContent,HttpStatusCode.OK,HttpStatusCode.Redirect,HttpStatusCode.Forbidden}) {
+        var result=await PersonalDeviceVerification.VerifyTransport(Session,Device,Account,Ticket,"viewer",CancellationToken.None,
+          new TransportHandler(status));
+        Check(result==(status==HttpStatusCode.NoContent),"Only a fixed-endpoint 204 may enable personal UDP.");
+      }
+    }
+    sealed class TransportHandler : HttpMessageHandler {
+      readonly HttpStatusCode status;
+      internal TransportHandler(HttpStatusCode status) { this.status=status; }
+      protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage req, CancellationToken token) {
+        Check(req.Method==HttpMethod.Post && req.RequestUri.AbsoluteUri==Package.Origin+"/api/v1/personal/verify-transport",
+          "Personal transport must use the fixed trusted verification endpoint.");
+        var body=Package.Json().Deserialize<Dictionary<string,string>>(await req.Content.ReadAsStringAsync());
+        Check(body.Count==5 && body["punchId"]==Account && body["sessionId"]==Session && body["deviceId"]==Device &&
+          body["ticket"]==Ticket && body["role"]=="viewer","The server must receive exactly the assigned transport scope.");
+        return new HttpResponseMessage(status);
+      }
     }
 
     static void CheckConfiguredProxy() {

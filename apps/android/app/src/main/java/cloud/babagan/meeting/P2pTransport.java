@@ -35,6 +35,8 @@ final class P2pTransport implements AutoCloseable {
     private ArrayBlockingQueue<String> queue;
     private Thread writer;
     private boolean closed;
+    private PersonalTransportGate personal;
+    void setPersonalGate(PersonalTransportGate gate) { personal = gate; }
 
     P2pTransport(Context context, AppNetwork appNetwork, Consumer<JSONObject> post) {
         executable = new File(context.getApplicationInfo().nativeLibraryDir, "libbabagan_p2p.so");
@@ -132,7 +134,11 @@ final class P2pTransport implements AutoCloseable {
                 String line;
                 while ((line = input.readLine()) != null && line.length() <= 16384) {
                     JSONObject data = new JSONObject(line);
-                    ui.post(() -> { if (process == owner) post.accept(Json.object("v", 1, "event", "p2p.event", "data", data)); });
+                    ui.post(() -> {
+                        if (process != owner) return;
+                        if (personal != null && "closed".equals(data.optString("event"))) personal.forget(data.optString("id"));
+                        post.accept(Json.object("v", 1, "event", "p2p.event", "data", data));
+                    });
                 }
             } catch (IOException | JSONException ignored) { /* Report one reset for this process below. */ }
             finally { notifyClosed(owner); }
@@ -144,6 +150,7 @@ final class P2pTransport implements AutoCloseable {
     }
 
     void reset(String reason) {
+        if (personal != null) personal.reset();
         if (process == null) return;
         Process previous = process;
         process = null;

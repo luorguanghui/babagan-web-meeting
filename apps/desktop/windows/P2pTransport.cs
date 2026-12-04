@@ -14,6 +14,8 @@ namespace Babagan {
     readonly Action<object> post;
     Process child;
     BlockingCollection<string> commands;
+    internal event Action Resetting;
+    internal event Action<string> SessionClosed;
     internal P2pTransport(string directory, Action<Action> dispatch, Action<object> post) {
       executable = Package.Child(directory, "Babagan.P2pTransport.exe");
       this.dispatch = dispatch;
@@ -60,13 +62,20 @@ namespace Babagan {
             if (line.Length > 16384) break;
             var data = Package.Json().Deserialize<Dictionary<string, object>>(line);
             if (data == null) break;
-            dispatch(() => { if (child == process) post(new { v = 1, @event = "p2p.event", data }); });
+            dispatch(() => {
+              if (child != process) return;
+              object kind, id;
+              if (SessionClosed != null && data.TryGetValue("event",out kind) && kind as string == "closed" &&
+                  data.TryGetValue("id",out id) && id is string) SessionClosed((string)id);
+              post(new { v = 1, @event = "p2p.event", data });
+            });
           }
         } catch (IOException) {} catch (InvalidOperationException) {} catch (ArgumentException) {}
         finally { dispatch(() => { if (child == process) Reset("transport-closed"); }); }
       });
     }
     internal void Reset(string reason) {
+      if (Resetting != null) Resetting();
       var process = child;
       if (process == null) return;
       child = null;

@@ -14,15 +14,16 @@ export function PersonalDevicesProvider({ children }: { children: ReactNode }) {
   const { host, info } = useClientHost();
   const platform = host?.platform ?? 'browser';
   const nativeHost = host?.platform === 'windows' && info?.personalDevices ? host : undefined;
+  const transportHost = info?.personalP2pTransport === 1 ? host : undefined;
   const label = info?.deviceName;
   const [current, setCurrent] = useState<{ accountId: string; directory: PersonalDeviceDirectory }>();
   useEffect(() => {
     if (!account) { setCurrent(undefined); return; }
-    const directory = new PersonalDeviceDirectory(account, platform, { label, nativeHost, expired: () => invalidate(account) });
+    const directory = new PersonalDeviceDirectory(account, platform, { label, nativeHost, transportHost, expired: () => invalidate(account) });
     setCurrent({ accountId: account.id, directory });
     directory.start();
     return () => directory.close();
-  }, [account, platform, label, nativeHost, invalidate]);
+  }, [account, platform, label, nativeHost, transportHost, invalidate]);
   return <DeviceContext.Provider value={current?.accountId === account?.id ? current?.directory : undefined}>{children}</DeviceContext.Provider>;
 }
 

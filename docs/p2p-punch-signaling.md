@@ -1,5 +1,22 @@
 # P2P 增强协商与 UDP 地址验证
 
+## 个人设备远控
+
+Windows 0.1.53 和 Android 0.1.10 支持在「我的设备」中使用同一个生日打洞引擎。两端照常登录并绑定设备，控制发起端可以是 Windows 或 Android，受控设备继续要求 Windows、相同账号、已完成本机授权。会话仍由独立的 `/api/v1/personal/signal` 管理。
+
+当前已登录设备通过原有账号 Cookie 和设备密钥获得申请资格。远控双方均支持增强传输，并在当前 ICE 代次声明能力后，服务端为每端发放验证其公网地址的 UDP 回执票据，并签发会话共享探测密钥和两张分别绑定设备角色的原生启动票据。UDP 映射从该代实际使用的 socket 测得，不能用登录时的网络信息代替。原生启动票据一次有效，客户端壳向 `/api/v1/personal/verify-transport` 核对有效会话、角色和打洞 ID，受控端同时检查现有本机采集授权。纯网页和旧客户端仍可按原协议观看或发起远控。
+
+同一个 PeerConnection 承载屏幕和远控。已经播放的 TURN 保持到直接候选完成媒体预检和 ICE 检查。显式选择「强制中继」时仍由 TURN 承载。撤销设备、退出、换网、停止受控或更换连接均按原有生命周期处理，替换 PeerConnection 时回收旧控制授权。控制端可在「WebRTC 统计 → P2P 连接记录」查看同一探测 ID 下的命中、媒体预检、已选候选、解码和远控通道就绪。
+
+本地验证可运行 `pnpm exec vitest run apps/api/test/personal-devices.test.ts apps/web/src/personal/personal-remote-session.test.tsx`。要复现真实 Chromium 视频与远控通道，先按[交付说明](2026-12-04-p2p-client-delivery.md)构建测试专用 UDP 和 TURN 程序，再运行 `node apps/web/e2e/personal-punch-media.mjs <适配器> <TURN> <direct|upgrade|relay-only|blackhole>`。受控测试使用合成画面和输入接收器，实际键鼠与 Android 设备留给现场验证。
+
+本地候选包需要配套更新 Web 和 API。已有生日打洞部署沿用现有 UDP witness 与独立 STUN 配置。
+
+| 候选包 | 安装文件 SHA-256 |
+| --- | --- |
+| Windows x64 0.1.53，构建序号 54 | `f6491ad8baab645cad7927b5644d4a50312169d43c3f01fcafe89ae7f4f8b5dd` |
+| Android 0.1.10，版本码 11，使用现有正式 APK 证书 | `d38fabfc52d89ec37f50f97ce68f69abc4b00fbe030e60c24491d74afb6b83ae` |
+
 服务器与新客户端应同时更新。使用现有会议 WebSocket、参会 cookie、Origin 检查和共享者锁。API 默认关闭增强协商。旧版客户端和普通浏览器可以继续在同一房间使用标准 ICE。
 
 ## 生产配置

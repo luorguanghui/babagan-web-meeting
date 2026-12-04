@@ -1,4 +1,4 @@
-import type { PersonalAccount, PersonalDevice, PersonalSession } from '@meeting/contracts';
+import type { PersonalAccount, PersonalClientMessage, PersonalDevice, PersonalServerMessage, PersonalSession } from '@meeting/contracts';
 import { afterEach, expect, it, vi } from 'vitest';
 
 import type { ClientHost } from '../client/host-bridge.js';
@@ -39,6 +39,66 @@ function controlLink() {
 }
 
 afterEach(() => { vi.useRealTimers(); vi.resetAllMocks(); });
+
+it.each([false, true])('uses the current personal session ticket for native traversal, relayOnly=%s', async relayOnly => {
+  vi.useFakeTimers();
+  const track = Object.assign(new EventTarget(), { stop: vi.fn() }) as unknown as MediaStreamTrack;
+  vi.mocked(capturePersonalWindowsScreen).mockResolvedValue({
+    getTracks: () => [track], getVideoTracks: () => [track]
+  } as MediaStream);
+  vi.mocked(createP2pShareController).mockReturnValue({
+    start: vi.fn(async () => undefined), stop: vi.fn(async () => undefined), handleAnswer: vi.fn(async () => undefined)
+  } as unknown as P2pShareController);
+  const host: ClientHost = { platform: 'windows', request: vi.fn().mockResolvedValue({ ok: true }), subscribe: () => () => undefined };
+  const send = vi.fn<(message: PersonalClientMessage) => boolean>().mockReturnValue(true);
+  const session = new PersonalRemoteSession({ ...attachment, relayOnly, punch: true }, {
+    account: user, device: windows, host, transportHost: host,
+    send, ended: vi.fn(), changed: vi.fn()
+  });
+  const sdp = (ufrag: string) => [
+    'v=0', 'm=video 9 UDP/TLS/RTP/SAVPF 96', 'a=mid:0', 'a=ice-ufrag:' + ufrag,
+    'a=ice-pwd:abcdefghijklmno0123456789', 'a=end-of-candidates', ''
+  ].join('\r\n');
+  const punchId = 'e1536501-05fc-4d5c-941f-897a03e41117';
+  const transportTicket = 'a'.repeat(43);
+  const frame: Extract<PersonalServerMessage, { type: 'punch' }> = {
+    type: 'punch', sessionId, transportTicket,
+    message: { type: 'punch-start', sessionId: punchId, sharer: windows.id, viewer: viewer.id,
+      generation: 'gen-1', secret: 's'.repeat(43), stunUrls: ['stun:approved.example:3478'] }
+  };
+  try {
+    session.start();
+    await vi.advanceTimersByTimeAsync(0);
+    const { signaling } = vi.mocked(createP2pShareController).mock.lastCall![0];
+    signaling.registerPunch?.(viewer.id, 'gen-1', 'sharer', sdp('our'), {
+      inspect: async () => ({ path: 'relay' }), add: vi.fn()
+    }, false);
+    signaling.sendOffer(viewer.id, sdp('our'), 'gen-1');
+    await session.receive({ type: 'answer', sessionId, generation: 'gen-1', sdp: sdp('theirs'), punch: true });
+    await session.receive({ ...frame, sessionId: nextGrant });
+    await vi.advanceTimersByTimeAsync(700);
+    expect(host.request).not.toHaveBeenCalled();
+    await session.receive(frame);
+    await vi.advanceTimersByTimeAsync(700);
+    const offer = send.mock.calls.find(([message]) => message.type === 'offer')?.[0];
+    if (relayOnly) {
+      expect(offer).not.toHaveProperty('punch');
+      expect(host.request).not.toHaveBeenCalled();
+    } else {
+      expect(offer).toMatchObject({ punch: true, sdp: expect.not.stringContaining('end-of-candidates') });
+      expect(host.request).toHaveBeenCalledExactlyOnceWith('personal.transport', {
+        sessionId, deviceId: windows.id, ticket: transportTicket,
+        command: expect.objectContaining({ op: 'start', role: 'sharer', id: punchId, remoteUfrag: 'theirs' })
+      }, undefined);
+      send.mockClear();
+      session.close();
+      expect(send).not.toHaveBeenCalled();
+      expect(host.request).toHaveBeenLastCalledWith('personal.transport', {
+        sessionId, deviceId: windows.id, ticket: transportTicket, command: { op: 'stop', id: punchId }
+      }, undefined);
+    }
+  } finally { session.close(); }
+});
 
 it('starts with NVENC priority and applies a viewer resolution change to the same capture', async () => {
   vi.useFakeTimers();

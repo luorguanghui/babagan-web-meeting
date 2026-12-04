@@ -38,7 +38,7 @@ export class PersonalDeviceDirectory {
   private suspended = false;
 
   constructor(private readonly account: PersonalAccount, private readonly platform: PersonalDevice['platform'],
-    private readonly options: { label?: string; nativeHost?: ClientHost; expired(): void }) {
+    private readonly options: { label?: string; nativeHost?: ClientHost; transportHost?: ClientHost; expired(): void }) {
     this.snapshot = { devices: [], nativeSupported: !!options.nativeHost, online: false, connecting: false, enrolling: false };
   }
 
@@ -196,6 +196,7 @@ export class PersonalDeviceDirectory {
     clearTimeout(this.retryTimer);
     const url = new URL('/api/v1/personal/signal', window.location.href);
     url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+    if (this.options.transportHost) url.searchParams.set('punch', '1');
     const socket = this.socket = new WebSocket(url);
     socket.onopen = () => {
       if (this.socket === socket) this.send({ type: 'hello', deviceId: registration.device.id, key: registration.key,
@@ -238,7 +239,7 @@ export class PersonalDeviceDirectory {
           return;
         }
         const session = this.session = new PersonalRemoteSession(frame, {
-          device, account: this.account, host: this.options.nativeHost,
+          device, account: this.account, host: this.options.nativeHost, transportHost: this.options.transportHost,
           send: data => this.send(data),
           changed: () => this.publishSession(),
           ended: reason => this.endSession(reason, true)

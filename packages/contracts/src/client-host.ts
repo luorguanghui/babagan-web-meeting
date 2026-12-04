@@ -24,6 +24,7 @@ export interface ClientHostInfo {
   deviceName?: string;
   /** Native per-session UDP adapter distributed with this client. */
   p2pTransport?: 1;
+  personalP2pTransport?: 1;
 }
 export type ClientAudioDeviceType = 'default' | 'speaker' | 'earpiece' | 'bluetooth' | 'wired' | 'usb';
 export interface ClientAudioDevice { id: string; label: string; type: ClientAudioDeviceType; }
@@ -47,7 +48,7 @@ export interface ClientHostRequest {
     | 'remoteControl.request' | 'remoteControl.input' | 'remoteControl.pulse' | 'remoteControl.stop'
     | 'remoteControl.clipboardRead' | 'remoteControl.clipboardWrite'
     | 'personal.status' | 'personal.enroll' | 'personal.cancelEnrollment' | 'personal.capture' | 'personal.request'
-    | 'personal.releaseControl' | 'personal.stop' | 'personal.forget';
+    | 'personal.releaseControl' | 'personal.stop' | 'personal.forget' | 'personal.transport';
   params?: Record<string, unknown>;
 }
 export interface ClientHostResponse {

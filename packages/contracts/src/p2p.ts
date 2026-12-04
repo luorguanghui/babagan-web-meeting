@@ -61,26 +61,31 @@ const punchClientBinding = { sessionId: PunchIdSchema, generation: GenerationSch
 const punchServerBinding = {
   sessionId: PunchIdSchema, generation: GenerationSchema, sharer: IdentitySchema, viewer: IdentitySchema
 };
-export const P2pPunchServerMessageSchema = Type.Union([
-  Type.Object({
+export const P2pPunchStartSchema = Type.Object({
     type: Type.Literal('punch-start'), ...punchServerBinding,
     secret: PunchSecretSchema, stunUrls: Type.Array(Type.String({ maxLength: 512 }), { minItems: 1, maxItems: 8 }),
     witness: Type.Optional(Type.Object({
       url: Type.String({ minLength: 6, maxLength: 512 }),
       token: Type.String({ pattern: '^[a-f0-9]{64}$' })
     }, { additionalProperties: false }))
-  }, { additionalProperties: false }),
+  }, { additionalProperties: false });
+export const P2pPunchUpdateSchema = Type.Union([
   Type.Object({ type: Type.Literal('punch-peer'), ...punchServerBinding, groups: PunchGroupsSchema,
     localIds: Type.Array(PunchGroupIdSchema, { minItems: 1, maxItems: 16 }) }, { additionalProperties: false }),
   Type.Object({
     type: Type.Literal('punch-stop'), ...punchServerBinding, reason: Type.String({ minLength: 1, maxLength: 80 })
   }, { additionalProperties: false })
 ]);
+export const P2pPunchServerMessageSchema = Type.Union([P2pPunchStartSchema, P2pPunchUpdateSchema]);
 export type P2pPunchServerMessage = Static<typeof P2pPunchServerMessageSchema>;
 
-export const P2pClientMessageSchema = Type.Union([
+export const P2pPunchClientMessageSchema = Type.Union([
   Type.Object({ type: Type.Literal('punch-samples'), ...punchClientBinding, groups: PunchGroupsSchema }, { additionalProperties: false }),
-  Type.Object({ type: Type.Literal('punch-cancel'), ...punchClientBinding }, { additionalProperties: false }),
+  Type.Object({ type: Type.Literal('punch-cancel'), ...punchClientBinding }, { additionalProperties: false })
+]);
+export type P2pPunchClientMessage = Static<typeof P2pPunchClientMessageSchema>;
+export const P2pClientMessageSchema = Type.Union([
+  P2pPunchClientMessageSchema,
   Type.Object({
     type: Type.Literal('hello'),
     participantIdentity: IdentitySchema

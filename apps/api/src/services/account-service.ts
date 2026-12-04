@@ -57,6 +57,10 @@ export class AccountService {
     return this.repository.findSession(hashSessionToken(rawToken), this.clock.now());
   }
 
+  isSessionActive(session: AccountSession): boolean {
+    return this.repository.findSession(session.tokenHash, this.clock.now())?.account.id === session.account.id;
+  }
+
   revokeSession(rawToken: string): string {
     const tokenHash = hashSessionToken(rawToken);
     this.repository.deleteSession(tokenHash);

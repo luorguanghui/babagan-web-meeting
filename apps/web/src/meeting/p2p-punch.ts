@@ -1,6 +1,15 @@
-import type { P2pClientMessage, P2pPunchGroup, P2pPunchServerMessage } from '@meeting/contracts';
+import type { P2pPunchClientMessage, P2pPunchGroup, P2pPunchServerMessage } from '@meeting/contracts';
 import type { ClientHost } from '../client/host-bridge.js';
-import { iceCandidateMediaIndex } from './p2p-ice.js';
+import { deserializeIceCandidate, iceCandidateMediaIndex } from './p2p-ice.js';
+
+export function isGatherEnd(candidate: string | null): boolean {
+  return candidate === null || candidate === '' ||
+    (candidate.startsWith('{') && deserializeIceCandidate(candidate).candidate === '');
+}
+
+export function withoutGatherEnd(sdp: string): string {
+  return sdp.replace(/^a=end-of-candidates\r?(?:\n|$)/gm, '');
+}
 
 type Role = 'sharer' | 'viewer';
 type PunchPathSnapshot = {
@@ -178,7 +187,7 @@ export class PunchCoordinator {
   constructor(
     private identity: string,
     private host: () => ClientHost | undefined,
-    private signal: (message: P2pClientMessage) => void
+    private signal: (message: P2pPunchClientMessage) => void
   ) {}
   readonly history = () => this.records;
   readonly subscribe = (listener: () => void) => {
@@ -225,9 +234,9 @@ export class PunchCoordinator {
   registered(peer: string, generation?: string) {
     return !!generation && this.entries.get(peer)?.generation === generation;
   }
-  active(peer: string, generation: string) {
+  active(peer: string, generation?: string) {
     const session = this.entries.get(peer);
-    if (session?.generation !== generation || !session.probeDeadline || session.media) return false;
+    if (!session?.probeDeadline || (generation !== undefined && session.generation !== generation) || session.media) return false;
     return Date.now() < (session.hit ? session.hit.at + 15_000 : session.probeDeadline);
   }
   answer(peer: string, generation: string, sdp: string) {
@@ -473,8 +482,8 @@ export class PunchCoordinator {
   reset(reason: string) {
     for (const session of [...this.entries.values()]) this.finish(session, reason);
   }
-  close() {
-    this.reset('meeting-ended');
+  close(reason = 'meeting-ended') {
+    this.reset(reason);
     this.unsubscribe?.();
     this.unsubscribe = undefined;
   }

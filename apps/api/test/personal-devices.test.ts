@@ -1,4 +1,5 @@
 import { randomBytes, randomUUID } from 'node:crypto';
+import { createSocket } from 'node:dgram';
 import type { AddressInfo } from 'node:net';
 
 import type { PersonalAccount, PersonalDevice, PersonalServerMessage } from '@meeting/contracts';
@@ -6,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { WebSocket } from 'ws';
 
 import { buildApp } from '../src/app.js';
+import { PunchWitness } from '../src/p2p/punch-witness.js';
 import { loadConfig } from '../src/config.js';
 import { createDatabase } from '../src/db/database.js';
 import { migrate } from '../src/db/migrate.js';
@@ -139,6 +141,131 @@ describe('account HTTP API', () => {
 });
 
 describe('personal device API and signaling', () => {
+  it('issues different one-use native tickets for paired devices and requires the host lease', async () => {
+    const owner = await fixture.login(), member = await fixture.register(owner, 'other-user');
+    const host = await fixture.connect(owner, 'windows', true, deviceKey(), true);
+    const viewer = await fixture.connect(owner, 'android', false, deviceKey(), true);
+    const session = await startPersonalSession(host, viewer, false);
+    expect(session.host.punch).toBe(true); expect(session.viewer.punch).toBe(true);
+    const sessionId = session.host.sessionId;
+    const negotiate = async (generation: string) => {
+      host.send({ type: 'offer', generation, sessionId, sdp: 'offer', punch: true });
+      expect(await viewer.next('offer')).toMatchObject({ generation, punch: true });
+      viewer.send({ type: 'answer', generation, sessionId, sdp: 'answer', punch: true });
+      expect(await host.next('answer')).toMatchObject({ generation, punch: true });
+      return Promise.all([host.next('punch'), viewer.next('punch')]);
+    };
+    const [first, second] = await negotiate('g1');
+    expect(first.message).toMatchObject({ type: 'punch-start', sharer: host.device.id, viewer: viewer.device.id });
+    expect(second.message.sessionId).toBe(first.message.sessionId);
+    expect(first.transportTicket).toMatch(/^[a-zA-Z0-9_-]{43}$/);
+    expect(second.transportTicket).not.toBe(first.transportTicket);
+    const verify = async (body: object, cookie?: string) =>
+      (await fixture.request('POST', '/api/v1/personal/verify-transport', body, cookie)).statusCode;
+    const sharer = { sessionId, punchId: first.message.sessionId, deviceId: host.device.id, ticket: first.transportTicket, role: 'sharer' };
+    const watch = { ...sharer, deviceId: viewer.device.id, ticket: second.transportTicket, role: 'viewer' };
+    expect(await verify(sharer)).toBe(403);
+    expect((await fixture.request('POST', verifyPath, { accountId: owner.account.id, sessionId, deviceId: host.device.id, ticket: session.host.ticket })).statusCode).toBe(204);
+    for (const invalid of [{ ...sharer, role: 'viewer' }, { ...sharer, deviceId: viewer.device.id }, { ...sharer, sessionId: randomUUID() },
+      { ...sharer, ticket: deviceKey() }, { ...sharer, punchId: randomUUID() }]) expect(await verify(invalid)).toBe(403);
+    expect(await verify(sharer, member.cookie)).toBe(403);
+    expect(await verify(sharer)).toBe(204);
+    expect(await verify(sharer)).toBe(403);
+    host.send({ type: 'punch', sessionId, message: {type:'punch-cancel',to:viewer.device.id,generation:'g1',sessionId:sharer.punchId} });
+    expect((await viewer.next('punch')).message).toMatchObject({type:'punch-stop',sessionId:sharer.punchId});
+    await host.next('punch');
+    expect(await verify(watch)).toBe(403);
+    const [, replacement] = await negotiate('g2');
+    expect(await verify({...watch,punchId:replacement.message.sessionId,ticket:replacement.transportTicket})).toBe(204);
+  });
+
+  it.each(['old-viewer', 'browser', 'relay-only'] as const)('retains standard ICE and strips enhanced SDP for %s', async kind => {
+    const owner = await fixture.login();
+    const host = await fixture.connect(owner,'windows',true,deviceKey(),true);
+    const viewer = await fixture.connect(owner,kind === 'browser' ? 'browser' : 'android',false,deviceKey(),kind !== 'old-viewer');
+    const session = await startPersonalSession(host,viewer,kind === 'relay-only');
+    expect(session.host).not.toHaveProperty('punch');
+    expect(session.viewer).not.toHaveProperty('punch');
+    host.send({type:'offer',sessionId:session.host.sessionId,generation:'g',sdp:'sdp',punch:true});
+    expect(await viewer.next('offer')).not.toHaveProperty('punch');
+    viewer.send({type:'answer',sessionId:session.host.sessionId,generation:'g',sdp:'sdp',punch:true});
+    expect(await host.next('answer')).not.toHaveProperty('punch');
+  });
+
+  it('relays only verified native samples, cancels the generation on a TURN retry, and preserves the relay SDP', async () => {
+    const issues = vi.spyOn(PunchWitness.prototype, 'issue');
+    try {
+      const owner = await fixture.login();
+      const host = await fixture.connect(owner, 'windows', true, deviceKey(), true);
+      const viewer = await fixture.connect(owner, 'windows', false, deviceKey(), true);
+      const foreign = await fixture.connect(await fixture.register(owner, 'foreign-user'), 'android', false, deviceKey(), true);
+      const pair = await startPersonalSession(host, viewer, false);
+      const sessionId = pair.host.sessionId, generation = 'first';
+      expect((await fixture.request('POST', verifyPath, {accountId:owner.account.id,sessionId,deviceId:host.device.id,ticket:pair.host.ticket})).statusCode).toBe(204);
+      host.send({type:'offer',sessionId,generation,sdp:'sdp',punch:true}); await viewer.next('offer');
+      viewer.send({type:'answer',sessionId,generation,sdp:'sdp',punch:true}); await host.next('answer');
+      const [a,b] = await Promise.all([host.next('punch'),viewer.next('punch')]);
+      for (const [device,other,attachment,ip] of [[host,viewer,a,'11.22.33.44'],[viewer,host,b,'44.33.22.11']] as const) {
+        if (attachment.message.type !== 'punch-start' || !attachment.message.witness) throw new Error('Missing peer witness');
+        // Supply the same observed-source metadata as a controlled external UDP datagram without sending to the internet.
+        const packet = Buffer.alloc(88);
+        packet.writeUInt16BE(1); packet.writeUInt16BE(68,2); packet.writeUInt32BE(0x2112a442,4);
+        packet.writeUInt16BE(6,20); packet.writeUInt16BE(64,22); packet.write(attachment.message.witness.token,24);
+        const proof = issues.mock.contexts[0].response(packet,{address:ip,port:49001})!.toString('ascii',36,79);
+        const sample = {type:'punch',sessionId,message:{type:'punch-samples',sessionId:attachment.message.sessionId,
+          generation,to:other.device.id,groups:[{id:'nic',family:4,proof,samples:[{server:0,ip,port:49001}]}]}};
+        device.send(sample);
+        expect(await device.next('error')).toMatchObject({code:'forbidden'});
+        foreign.send(sample);
+        expect(await foreign.next('error')).toMatchObject({code:'forbidden'});
+        expect((await fixture.request('POST','/api/v1/personal/verify-transport',{sessionId,deviceId:device.device.id,
+          role:device === host ? 'sharer' : 'viewer',ticket:attachment.transportTicket,punchId:attachment.message.sessionId})).statusCode).toBe(204);
+        device.send(sample);
+      }
+      for (const device of [host,viewer]) {
+        const update = await device.next('punch');
+        expect(update.message).toMatchObject({type:'punch-peer',sessionId:a.message.sessionId,localIds:['nic']});
+        expect(update).not.toHaveProperty('transportTicket');
+      }
+      viewer.send({type:'retry',sessionId,iceRestartGeneration:generation,route:'turn'});
+      expect((await viewer.next('punch')).message).toMatchObject({type:'punch-stop',reason:'explicit-turn'});
+      expect((await host.next('punch')).message.type).toBe('punch-stop');
+      await host.next('retry');
+      viewer.send({ type: 'punch', sessionId,
+        message: { type: 'punch-cancel', sessionId: a.message.sessionId, generation, to: host.device.id } });
+      viewer.send({ type: 'ice-servers', sessionId });
+      await viewer.next('ice-servers');
+      expect(viewer.hasMessage('error')).toBe(false);
+      host.send({type:'offer',sessionId,generation:'relay',sdp:'a=x-babagan-ice-route:turn\r\n',punch:true});
+      expect(await viewer.next('offer')).not.toHaveProperty('punch');
+      viewer.send({type:'answer',sessionId,generation:'relay',sdp:'relay answer',punch:true});
+      expect(await host.next('answer')).not.toHaveProperty('punch');
+    } finally { issues.mockRestore(); }
+  });
+
+  it.each(['generation','logout','revocation','replacement','expiry'] as const)(
+    'invalidates unspent personal transport tickets on %s', async action => {
+      const account = await fixture.login();
+      const host = await fixture.connect(account, 'windows', true, deviceKey(), true);
+      const viewer = await fixture.connect(account, 'android', false, deviceKey(), true);
+      const { host: attachment } = await startPersonalSession(host, viewer, false), sessionId = attachment.sessionId;
+      expect((await fixture.request('POST',verifyPath,{sessionId,accountId:account.account.id,deviceId:host.device.id,ticket:attachment.ticket})).statusCode).toBe(204);
+      host.send({type:'offer',sessionId,generation:'g1',sdp:'sdp',punch:true}); await viewer.next('offer');
+      viewer.send({type:'answer',sessionId,generation:'g1',sdp:'sdp',punch:true}); await host.next('answer');
+      const ticket = await viewer.next('punch');
+      if (action === 'generation') {
+        host.send({type:'offer',sessionId,generation:'g2',sdp:'sdp',punch:true}); await viewer.next('offer');
+        expect((await viewer.next('punch')).message.type).toBe('punch-stop');
+      } else if (action === 'logout') {
+        expect((await fixture.request('POST','/api/v1/account/logout',undefined,account.cookie)).statusCode).toBe(204);
+      } else if (action === 'revocation') {
+        expect((await fixture.request('DELETE',devicePath+'/'+host.device.id,undefined,account.cookie)).statusCode).toBe(204);
+      } else if (action === 'replacement') {
+        await fixture.connect(account, 'windows', true, host.key, true);
+      } else fixture.clock.set(initialTime+30_001);
+      expect((await fixture.request('POST','/api/v1/personal/verify-transport',{sessionId,deviceId:viewer.device.id,role:'viewer',
+        punchId:ticket.message.sessionId,ticket:ticket.transportTicket})).statusCode).toBe(403);
+    });
   it('scopes device keys and records to the owner and retains revoked keys', async () => {
     const admin = await fixture.login();
     const member = await fixture.register(admin, 'member-one');
@@ -379,6 +506,10 @@ beforeEach(async () => { fixture = await createFixture(); });
 afterEach(async () => { await fixture.close(); });
 
 async function createFixture() {
+  const reserve = createSocket('udp4');
+  await new Promise<void>(resolve => reserve.bind(0, '127.0.0.1', resolve));
+  const witnessPort = reserve.address().port;
+  await new Promise<void>(resolve => reserve.close(resolve));
   const db = createDatabase(':memory:');
   migrate(db);
   const repository = new SqliteMeetingRepository(db);
@@ -395,7 +526,7 @@ async function createFixture() {
   const participants = new ParticipantApplicationService({ repository, media, clock, ids, config });
   const accounts = new AccountService(new SqliteAccountRepository(db), passwords, clock);
   accounts.bootstrapAdmin('hash:' + adminCredentials.password);
-  const app = await buildApp({ config, meetings, hosts, accounts, participants, media, webhooks: { async handle() {} } });
+  const app = await buildApp({ config: {...config,p2pPunch:{directSocket:false,witnessUrl:'stun:localhost:'+witnessPort}}, meetings, hosts, accounts, participants, media, webhooks: { async handle() {} } });
   await app.listen({ host: '127.0.0.1', port: 0 });
   const port = (app.server.address() as AddressInfo).port;
   const sockets: WebSocket[] = [];
@@ -416,9 +547,9 @@ async function createFixture() {
     return response.json().device;
   }
 
-  async function open(cookie?: string, requestOrigin: string | null = origin) {
+  async function open(cookie?: string, requestOrigin: string | null = origin, punch = false) {
     const messages: PersonalServerMessage[] = [];
-    const socket = new WebSocket('ws://127.0.0.1:' + port + '/api/v1/personal/signal', {
+    const socket = new WebSocket('ws://127.0.0.1:' + port + '/api/v1/personal/signal' + (punch ? '?punch=1' : ''), {
       headers: { ...(requestOrigin && { origin: requestOrigin }), ...(cookie && { cookie }) }
     });
     sockets.push(socket);
@@ -432,6 +563,7 @@ async function createFixture() {
       closed,
       messages,
       send(message: object) { socket.send(JSON.stringify(message)); },
+      hasMessage: (type: PersonalServerMessage['type']) => messages.some(message => message.type === type),
       next: <T extends PersonalServerMessage['type']>(type: T) => vi.waitFor(() => {
         const index = messages.findIndex(message => message.type === type);
         expect(index, 'websocket frame ' + type).toBeGreaterThanOrEqual(0);
@@ -453,9 +585,9 @@ async function createFixture() {
       expect(response.statusCode, response.body).toBe(200);
       return { account: response.json().account, cookie: cookiePair(response.headers['set-cookie']) };
     },
-    async connect(owner: SignedIn, platform: PersonalDevice['platform'], acceptsControl = platform === 'windows', key = deviceKey()) {
+    async connect(owner: SignedIn, platform: PersonalDevice['platform'], acceptsControl = platform === 'windows', key = deviceKey(), punch = false) {
       const enrolled = await device(owner, platform, key);
-      const connection = await open(owner.cookie);
+      const connection = await open(owner.cookie, origin, punch);
       connection.send({ type: 'hello', deviceId: enrolled.id, key, acceptsControl });
       await connection.next('ready');
       return { ...connection, device: enrolled, key };
@@ -479,8 +611,8 @@ function cookiePair(setCookie: string | string[] | undefined): string {
   return header.split(';', 1)[0];
 }
 
-async function startPersonalSession(host: TestDevice, viewer: TestDevice) {
-  viewer.send({ type: 'connect', targetId: host.device.id, relayOnly: true });
+async function startPersonalSession(host: TestDevice, viewer: TestDevice, relayOnly = true) {
+  viewer.send({ type: 'connect', targetId: host.device.id, relayOnly });
   const [hostMessage, viewerMessage] = await Promise.all([host.next('session'), viewer.next('session')]);
   if (hostMessage.role !== 'host' || viewerMessage.role !== 'viewer') throw new Error('Wrong signaling roles');
   expect(hostMessage.sessionId).toBe(viewerMessage.sessionId);

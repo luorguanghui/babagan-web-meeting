@@ -111,5 +111,6 @@ export function validClientInfo(value: unknown, platform: ClientHostInfo['platfo
     && (value.remoteControl === undefined || typeof value.remoteControl === 'boolean')
     && (value.personalDevices === undefined || typeof value.personalDevices === 'boolean')
     && (value.deviceName === undefined || typeof value.deviceName === 'string' && value.deviceName.length <= 80)
-    && (value.p2pTransport === undefined || value.p2pTransport === 1);
+    && (value.p2pTransport === undefined || value.p2pTransport === 1)
+    && (value.personalP2pTransport === undefined || value.personalP2pTransport === 1);
 }
