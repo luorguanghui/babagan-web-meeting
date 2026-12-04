@@ -1,6 +1,6 @@
 // Two personal device directories, with synthetic enrollment, capture and input sinks.
 // The WebRTC controllers and UDP workers are the product implementations.
-// Usage: node apps/web/e2e/personal-punch-media.mjs PUNCH_FIXTURE TURN_FIXTURE [direct|upgrade|relay-only|blackhole|opening-turn|ipv6-recovery]
+// Usage: node apps/web/e2e/personal-punch-media.mjs PUNCH_FIXTURE TURN_FIXTURE [direct|upgrade|relay-only|blackhole|opening-turn|ipv6-recovery|third-round]
 /* global window, document, RTCPeerConnection */
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
@@ -21,7 +21,7 @@ import { createServer } from 'vite';
 
 const [workerPath, turnPath, scenario = 'direct'] = process.argv.slice(2);
 assert(
-  workerPath && turnPath && ['direct', 'upgrade', 'relay-only', 'blackhole', 'opening-turn', 'ipv6-recovery'].includes(scenario),
+  workerPath && turnPath && ['direct', 'upgrade', 'relay-only', 'blackhole', 'opening-turn', 'ipv6-recovery', 'third-round'].includes(scenario),
   'Provide the two fixture binaries and a valid scenario'
 );
 const ip = Object.values(networkInterfaces())
@@ -30,8 +30,8 @@ const ip = Object.values(networkInterfaces())
     (a) => a?.family === 'IPv4' && !a.internal && /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(a.address)
   )?.address;
 assert(ip, 'Requires a local private IPv4 interface');
-const sessionId = randomUUID(),
-  punchId = randomUUID();
+const sessionId = randomUUID();
+const punchIds = new Map();
 const key = () => randomBytes(32).toString('base64url');
 const secret = key(),
   captureToken = key(),
@@ -62,12 +62,14 @@ let browser,
   generation,
   baseGeneration,
   alternateGeneration,
+  relayGeneration,
   screenRequests = 0;
 const relayOnly = scenario === 'relay-only';
-const openingTurn = scenario === 'opening-turn';
+const thirdRound = scenario === 'third-round';
+const openingTurn = scenario === 'opening-turn' || thirdRound;
 const ipv6Recovery = scenario === 'ipv6-recovery';
 const handoverEnabled = openingTurn || ipv6Recovery;
-const bound = { sessionId: punchId, sharer: devices[0].id, viewer: devices[1].id };
+const binding = () => ({ sessionId: punchIds.get(generation), generation, sharer: devices[0].id, viewer: devices[1].id });
 function spawnLocal(file, args, env = process.env) {
   const child = spawn(resolve(file), args, { env, windowsHide: true, stdio: ['pipe', 'pipe', 'inherit'] });
   child.stdin.on('error', () => {});
@@ -175,16 +177,19 @@ function onSignal(i, msg) {
       assert.equal(msg.sessionId, sessionId);
       if (msg.type === 'offer' && handoverEnabled && /^a=x-babagan-handover-from:/m.test(msg.sdp)) {
         alternateGeneration = msg.generation;
+        if (/^a=x-babagan-ice-route:turn/m.test(msg.sdp)) relayGeneration = msg.generation;
       }
       if (msg.type === 'offer' && !alternateGeneration) baseGeneration = msg.generation;
       const initialRecoveryPeer = ipv6Recovery && msg.generation === baseGeneration;
-      assert.equal(!!msg.punch, !relayOnly && (!openingTurn || msg.generation !== alternateGeneration)
+      assert.equal(!!msg.punch, !relayOnly && (!openingTurn || msg.generation !== relayGeneration)
         && (!initialRecoveryPeer || msg.type === 'offer'));
       signal(1 - i, { ...msg, ...(initialRecoveryPeer && { punch: undefined }),
         sdp: msg.sdp.replace(/^a=(candidate:.*|end-of-candidates)\r?\n/gm, '') });
       if (msg.type === 'answer' && msg.punch) {
         generation = msg.generation;
         assert(generation);
+        punchIds.set(generation, randomUUID());
+        groups.length = 0;
         for (const k of [0, 1])
           signal(k, {
             type: 'punch',
@@ -192,8 +197,7 @@ function onSignal(i, msg) {
             transportTicket: tickets[k],
             message: {
               type: 'punch-start',
-              ...bound,
-              generation,
+              ...binding(),
               secret,
               stunUrls: [turn.urls[0].replace(/^turn:/, 'stun:').split('?')[0]]
             }
@@ -204,13 +208,12 @@ function onSignal(i, msg) {
     case 'punch':
       assert(!relayOnly);
       assert.equal(msg.sessionId, sessionId);
-      assert.equal(msg.message.sessionId, punchId);
-      assert.equal(msg.message.generation, generation);
+      assert.equal(msg.message.sessionId, punchIds.get(msg.message.generation));
       assert.equal(msg.message.to, devices[1 - i].id);
-      if (msg.message.type === 'punch-samples') groups[i] = msg.message.groups;
+      if (msg.message.type === 'punch-samples' && msg.message.generation === generation) groups[i] = msg.message.groups;
       return;
     case 'ice':
-      if (scenario !== 'direct' && (!openingTurn || msg.generation === alternateGeneration)
+      if (scenario !== 'direct' && (!openingTurn || msg.generation === relayGeneration)
         && (!ipv6Recovery || msg.generation === baseGeneration)
         && typeof msg.candidate === 'string' && / typ relay\b/.test(msg.candidate))
         signal(1 - i, msg);
@@ -288,7 +291,7 @@ try {
           assert.equal(params.ticket, tickets[i]);
           assert.equal(params.sessionId, sessionId);
           assert.equal(params.deviceId, devices[i].id);
-          assert.equal(params.command.id, punchId);
+          assert([...punchIds.values()].includes(params.command.id));
           worker.stdin.write(JSON.stringify(params.command) + '\n');
           return { ok: true };
         case 'personal.request':
@@ -457,14 +460,28 @@ try {
   }
   if (!relayOnly) {
     await wait('two device-scoped STUN samples', () => groups[0]?.length && groups[1]?.length);
+    if (thirdRound) {
+      for (let count = 2; count <= 3; count++) {
+        for (const i of [0, 1]) signal(i, {
+          type: 'punch', sessionId, message: { type: 'punch-stop', ...binding(), reason: 'fixture-samples-expired' }
+        });
+        await wait(`fresh attempt ${count} gathers independent samples`, () =>
+          punchIds.size === count && groups[0]?.length && groups[1]?.length);
+        await wait('original TURN keeps decoding during retry', () => snapshot(s =>
+          s.visiblePeer === 1 && s.path?.includes('relay') && s.frames > before.frames + 10 && s.improvingRoute));
+      }
+      assert.equal(punchIds.size, 3);
+      const retries = handovers.filter(msg => msg.action === 'prepare' && msg.generation === relayGeneration);
+      assert.equal(retries.length, 2);
+      assert(retries[0].attemptId && retries[1].attemptId && retries[0].attemptId !== retries[1].attemptId);
+    }
     for (const i of [0, 1])
       signal(i, {
         type: 'punch',
         sessionId,
         message: {
           type: 'punch-peer',
-          ...bound,
-          generation,
+          ...binding(),
           groups: groups[1 - i],
           localIds: groups[i].map((g) => g.id)
         }
@@ -479,12 +496,12 @@ try {
       return s.path && !s.path.includes('relay') && s.events.some((r) => r.stage === 'media');
     })
   );
-  assert.equal(result.pcCount, handoverEnabled ? 2 : 1);
+  assert.equal(result.pcCount, thirdRound ? 4 : handoverEnabled ? 2 : 1);
   assert.equal(result.livePeers, 1);
   if (handoverEnabled) {
     assert.equal(result.improvingRoute, false);
     assert(handovers.some(msg => msg.action === 'select' && msg.generation === generation && !msg.keepProbing));
-    assert.equal(result.visiblePeer, openingTurn ? 0 : 1);
+    assert.equal(result.visiblePeer, thirdRound ? 3 : openingTurn ? 0 : 1);
   }
   assert.equal(screenRequests, 1);
   await pages[1].evaluate(() => {

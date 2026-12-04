@@ -2,6 +2,7 @@ import '@testing-library/jest-dom/vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi, type Mock } from 'vitest';
 
+import * as clientHost from '../client/client-host.js';
 import { RemoteControlViewer } from '../meeting/remote-control-viewer.js';
 import { ScreenStage } from './screen-stage.js';
 
@@ -116,6 +117,36 @@ it('collapses the phone fullscreen tools and clears the ended notification', asy
     expect(screen.getByRole('button', { name: 'Request remote control' })).toBeVisible();
   } finally {
     userAgent.mockRestore();
+  }
+});
+
+it('collapses Windows fullscreen tools without removing the remote control surface', async () => {
+  const host = vi.spyOn(clientHost, 'getClientHost').mockReturnValue({ platform: 'windows' } as ReturnType<typeof clientHost.getClientHost>);
+  try {
+    render(<ScreenStage stream={makeStream()} remoteControl={{ viewer: new RemoteControlViewer(), status: { phase: 'active', clipboard: true },
+      extraActions: <button type="button">Video settings</button> }}><div role="dialog" aria-label="Video diagnostics" /></ScreenStage>);
+    const stage = screen.getByRole('region', { name: 'Shared screen stage' });
+    const surface = stage.querySelector('.remote-control-surface');
+    expect(surface).not.toBeNull();
+    Object.assign(stage, { requestFullscreen: undefined, showPopover: vi.fn(), hidePopover: vi.fn() });
+    fireEvent.click(screen.getByRole('button', { name: 'View shared screen fullscreen' }));
+    const exit = await screen.findByRole('button', { name: 'Exit full screen' });
+    expect(exit).toHaveFocus();
+    const tools = screen.getByRole('button', { name: 'Remote control tools' });
+    expect(tools).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.queryByRole('button', { name: 'Video settings' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('dialog', { name: 'Video diagnostics' })).not.toBeInTheDocument();
+    expect(stage.querySelector('.remote-control-surface')).toBe(surface);
+    fireEvent.click(tools);
+    expect(screen.getByRole('button', { name: 'Clipboard' })).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Stop remote control' })).toBeVisible();
+    expect(screen.queryByRole('button', { name: 'Right click' })).not.toBeInTheDocument();
+    fireEvent.click(exit);
+    expect(screen.getByRole('button', { name: 'Video settings' })).toBeVisible();
+    expect(screen.getByRole('dialog', { name: 'Video diagnostics' })).toBeVisible();
+    expect(screen.getByRole('button', { name: 'View shared screen fullscreen' })).toHaveFocus();
+  } finally {
+    host.mockRestore();
   }
 });
 

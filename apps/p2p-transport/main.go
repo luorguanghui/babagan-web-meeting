@@ -28,6 +28,7 @@ type command struct {
 	RemoteUfrag string     `json:"remoteUfrag"`
 	RemotePwd   string     `json:"remotePwd"`
 	IPv4Only    bool       `json:"ipv4Only,omitempty"`
+	RetryRound  int        `json:"retryRound,omitempty"`
 	Groups      []group    `json:"groups"`
 }
 type event map[string]any
@@ -168,6 +169,9 @@ func (s *session) end(reason string) {
 }
 func validStart(c command) bool {
 	if c.Role != "sharer" && c.Role != "viewer" || len(c.Stun) == 0 || len(c.Stun) > 8 || len(c.Resolved) > 64 {
+		return false
+	}
+	if c.RetryRound != 0 && (!c.IPv4Only || c.RetryRound < 2 || c.RetryRound > 3) {
 		return false
 	}
 	if len(c.LocalUfrag) < 1 || len(c.LocalUfrag) > 256 || len(c.RemoteUfrag) < 1 || len(c.RemoteUfrag) > 256 || len(c.RemotePwd) < 22 || len(c.RemotePwd) > 256 {

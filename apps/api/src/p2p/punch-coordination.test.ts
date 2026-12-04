@@ -107,6 +107,31 @@ describe('authenticated punch signaling', () => {
     expect(viewer.peers()).toHaveLength(1);
   });
 
+  it('rejects an unseen late offer from the previous retry on the same TURN anchor', () => {
+    const { pub: legacyPub, viewer: legacyViewer, join } = fixture();
+    const pub = join(legacyPub.id, firstIp, 'meeting', true);
+    const viewer = join(legacyViewer.id, secondIp, 'meeting', true);
+    const roundTwo = '99101010-a101-4101-8101-010101010102';
+    const roundThree = '99101010-a101-4101-8101-010101010103';
+    pub.send({ type: 'offer', to: viewer.id, generation: 'turn', sdp: 'v=0\na=x-babagan-handover:1\na=x-babagan-ice-route:turn\nm=video' });
+    viewer.send({ type: 'answer', to: pub.id, generation: 'turn', sdp: 'answer' });
+
+    viewer.send({ type: 'route-handover', to: pub.id, action: 'prepare', generation: 'turn', route: 'ipv4-direct', attemptId: roundTwo });
+    viewer.send({ type: 'route-handover', to: pub.id, action: 'select', generation: 'turn' });
+    viewer.send({ type: 'route-handover', to: pub.id, action: 'prepare', generation: 'turn', route: 'ipv4-direct', attemptId: roundThree });
+    const before = viewer.messages.length;
+    const sendOffer = (generation: string, attemptId: string) => pub.send({
+      type: 'offer', to: viewer.id, generation, punch: true,
+      sdp: `v=0\na=x-babagan-handover-from:turn\na=x-babagan-handover-attempt:${attemptId}\nm=video`
+    });
+    sendOffer('late-round-two', roundTwo);
+    expect(viewer.messages).toHaveLength(before);
+    sendOffer('current-round-three', roundThree);
+    expect(viewer.messages.at(-1)).toMatchObject({ type: 'offer', generation: 'current-round-three' });
+    viewer.send({ type: 'answer', to: pub.id, generation: 'current-round-three', punch: true, sdp: 'answer' });
+    expect(viewer.starts()).toEqual([expect.objectContaining({ generation: 'current-round-three' })]);
+  });
+
   it('waits for matching offer/answer capabilities and a direct-capable route', () => {
     const { pub, viewer, negotiate } = fixture();
     negotiate(viewer, 'old', false);

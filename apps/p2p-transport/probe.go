@@ -243,6 +243,7 @@ func (x *exchange) reachable(g *localGroup) bool {
 
 func (x *exchange) loop(pairs []pair) bool {
 	const cycle = 20 * time.Second
+	const shortCooldown = 5 * time.Second
 	tick := time.NewTicker(12 * time.Millisecond)
 	defer tick.Stop()
 	var primary, backup []pair
@@ -257,7 +258,13 @@ func (x *exchange) loop(pairs []pair) bool {
 	var ports []uint16
 	var current pair
 	var mode string
-	var n, round int
+	var n int
+	round, lastRound := 0, 2
+	if x.cmd.RetryRound != 0 {
+		round = x.cmd.RetryRound - 1
+		lastRound = round
+	}
+	cooldown := shortCooldown
 	health := make(chan bool, 1)
 	healthStarted := false
 	start := time.Now()
@@ -269,7 +276,7 @@ func (x *exchange) loop(pairs []pair) bool {
 		}
 		sockets = nil
 	}
-	for round < 3 {
+	for round <= lastRound {
 		select {
 		case <-x.ctx.Done():
 			return false
@@ -297,17 +304,10 @@ func (x *exchange) loop(pairs []pair) bool {
 					clearFan()
 					mode = ""
 				}
-				cool := 5 * time.Second
-				if current.local != nil {
-					l, r := classify(current.local.group), classify(current.remote)
-					if l.kind == randomSymmetric || r.kind == randomSymmetric || l.kind == linear || r.kind == linear {
-						cool = 120 * time.Second
-					}
-				}
-				if round == 2 {
+				if round == lastRound {
 					return false
 				}
-				timer := time.NewTimer(cool)
+				timer := time.NewTimer(cooldown)
 				select {
 				case <-x.ctx.Done():
 					timer.Stop()
@@ -343,7 +343,11 @@ func (x *exchange) loop(pairs []pair) bool {
 				ports = destinations(p.remote, a)
 				n = 0
 				sockets = []*net.UDPConn{p.local.socket}
-				x.event("probe-start", event{"mode": mode, "family": p.remote.Family, "round": round + 1})
+				cooldown = shortCooldown
+				if l.kind == randomSymmetric || r.kind == randomSymmetric || l.kind == linear || r.kind == linear {
+					cooldown = 120 * time.Second
+				}
+				x.event("probe-start", event{"mode": mode, "family": p.remote.Family, "round": round + 1, "cooldownMs": cooldown.Milliseconds()})
 			}
 			if elapsed < a.pause || len(ports) == 0 {
 				continue

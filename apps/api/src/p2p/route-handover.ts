@@ -1,9 +1,11 @@
-import type { P2pHandover, P2pRecoveryRoute } from '@meeting/contracts';
+import type { P2pHandover } from '@meeting/contracts';
 
 const sessionDescription = (sdp: string): string => sdp.split(/\r?\nm=/, 1)[0];
 const capability = /^a=x-babagan-handover:1\r?$/m;
 export const handoverParent = (sdp: string): string | undefined =>
   /^a=x-babagan-handover-from:([^\r\n]*)\r?$/m.exec(sessionDescription(sdp))?.[1];
+export const handoverAttempt = (sdp: string): string | undefined =>
+  /^a=x-babagan-handover-attempt:([^\r\n]*)\r?$/m.exec(sessionDescription(sdp))?.[1];
 export const turnDescription = (sdp: string): boolean => /^a=x-babagan-ice-route:turn\r?$/m.test(sdp);
 
 interface Route {
@@ -16,7 +18,7 @@ interface Route {
 export class RouteHandover {
   private active?: Route;
   private alternate?: Route;
-  private requested?: P2pRecoveryRoute;
+  private requested?: Extract<P2pHandover, { action: 'prepare' }>;
   private supplementalGeneration?: string;
   private readonly seen = new Set<string>();
 
@@ -28,9 +30,9 @@ export class RouteHandover {
     return true;
   }
 
-  offer(generation: string | undefined, parent: string, turn: boolean): boolean {
+  offer(generation: string | undefined, parent: string, turn: boolean, attemptId?: string): boolean {
     if (!generation || this.seen.has(generation) || this.active?.generation !== parent || !this.requested
-      || (this.requested === 'turn') !== turn || this.alternate) return false;
+      || (this.requested.route === 'turn') !== turn || this.requested.attemptId !== attemptId || this.alternate) return false;
     this.seen.add(generation);
     this.alternate = { generation, answered: false, capable: true };
     this.supplementalGeneration = generation;
@@ -64,7 +66,7 @@ export class RouteHandover {
   control(message: P2pHandover): boolean {
     if (message.action === 'prepare') {
       if (this.active?.generation !== message.generation || !this.active.capable || this.alternate || this.requested) return false;
-      this.requested = message.route;
+      this.requested = message;
       return true;
     }
     const chosen = this.route(message.generation);

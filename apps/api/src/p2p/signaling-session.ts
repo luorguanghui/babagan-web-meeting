@@ -1,7 +1,7 @@
 import type { P2pClientMessage, P2pServerMessage } from '@meeting/contracts';
 import { P2P_CLOSE_PARTICIPANT_SESSION, parseP2pClientMessage } from '@meeting/contracts';
 
-import { handoverParent, turnDescription } from './route-handover.js';
+import { handoverAttempt, handoverParent, turnDescription } from './route-handover.js';
 import type { P2pRoomRegistry, P2pSocket } from './room-registry.js';
 
 /**
@@ -219,7 +219,8 @@ export class P2pSignalingSession {
           this.slug, this.identity, message.to, message.generation, 'offer'))) return;
         const state = this.registry.handover(this.slug, this.identity, message.to);
         const parent = handoverParent(message.sdp), turn = turnDescription(message.sdp);
-        if (parent !== undefined ? !state?.offer(message.generation, parent, turn) : state?.baseOffer(message.generation, message.sdp) === false) return;
+        if (parent !== undefined ? !state?.offer(message.generation, parent, turn, handoverAttempt(message.sdp))
+          : state?.baseOffer(message.generation, message.sdp) === false) return;
         if (this.forward(message) && (parent === undefined || !turn)) {
           this.registry.punch?.offer(this.slug, this.identity, message.to, message.generation, !!message.punch && !turn, parent !== undefined);
         }

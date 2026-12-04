@@ -4,11 +4,17 @@ import { deserializeIceCandidate, iceCandidateMediaIndex } from './p2p-ice.js';
 
 const capabilityTimeoutMs = 8_000;
 const samplingTimeoutMs = 30_000;
-// Mirrors one native probe epoch. Keep a stalled recovery bounded rather
-// than waiting through the native worker's inter-round cooldowns.
+// Keep the playback handover aligned with the worker's probe epoch and cooldown.
 const firstRoundMs = 20_000;
+const shortCooldownMs = 5_000;
+const symmetricCooldownMs = 120_000;
 const preflightMs = 4_000;
 const candidateCheckMs = 15_000;
+const nativeRoundCapability = 'a=x-babagan-punch-rounds:1';
+const nativeRoundAttribute = 'a=x-babagan-punch-round:';
+const sdpSessionLines = (sdp: string) => sdp.split(/\r?\nm=/, 1)[0].split(/\r?\n/);
+const addSessionAttribute = (sdp: string, attribute: string) =>
+  sdp.replace(/(\r?\n)(?=m=)/, newline => newline + attribute + newline);
 
 export function isGatherEnd(candidate: string | null): boolean {
   return candidate === null || candidate === '' ||
@@ -32,6 +38,12 @@ export interface PunchPath {
   inspect(): Promise<PunchPathSnapshot>;
   add(candidate: RTCIceCandidateInit): Promise<void> | void;
 }
+export interface PunchRoundWindow {
+  until: number;
+  retryAt: number;
+}
+export type PunchRetryRound = 2 | 3;
+
 export interface PunchHooks {
   registerPunch?(
     peer: string,
@@ -40,11 +52,13 @@ export interface PunchHooks {
     sdp: string,
     path: PunchPath,
     ipv4Only: boolean,
-    remoteSdp?: string
+    remoteSdp?: string,
+    retryRound?: PunchRetryRound
   ): void;
   releasePunch?(peer: string, generation: string, reason?: string): void;
   isPunchActive?(peer: string, generation: string): boolean;
   ipv4RecoveryUntil?(peer: string, generation: string): number | undefined;
+  punchRoundWindow?(peer: string, generation: string): PunchRoundWindow | undefined;
 }
 
 export function bundleCredentials(sdp: string) {
@@ -156,8 +170,12 @@ interface PunchSession {
   path: PunchPath;
   id?: string;
   probeDeadline?: number;
-  ipv4RecoveryDeadline?: number;
-  ipv4RoundStarted?: boolean;
+  roundDeadline: number;
+  firstRoundEndsAt?: number;
+  cooldownMs: number;
+  retryRound?: PunchRetryRound;
+  nativeRetryRound?: PunchRetryRound;
+  advertisedNativeRounds?: boolean;
   host: ClientHost;
   startup?: ReturnType<typeof setTimeout>;
   poll?: ReturnType<typeof setInterval>;
@@ -199,7 +217,8 @@ export class PunchCoordinator {
   constructor(
     private identity: string,
     private host: () => ClientHost | undefined,
-    private signal: (message: P2pPunchClientMessage) => void
+    private signal: (message: P2pPunchClientMessage) => void,
+    private supportsNativeRounds: () => boolean = () => false
   ) {}
   readonly history = () => this.records;
   readonly subscribe = (listener: () => void) => {
@@ -216,7 +235,8 @@ export class PunchCoordinator {
     sdp: string,
     path: PunchPath,
     ipv4Only: boolean,
-    remoteSdp?: string
+    remoteSdp?: string,
+    retryRound?: PunchRetryRound
   ) {
     const host = this.host(),
       local = bundleCredentials(sdp);
@@ -233,7 +253,11 @@ export class PunchCoordinator {
       path,
       ipv4Only,
       host,
-      ipv4RecoveryDeadline: ipv4Only ? Date.now() + capabilityTimeoutMs : undefined,
+      roundDeadline: Date.now() + capabilityTimeoutMs,
+      cooldownMs: shortCooldownMs,
+      retryRound,
+      nativeRetryRound: retryRound && remoteSdp && this.supportsNativeRounds()
+        && sdpSessionLines(remoteSdp).includes(nativeRoundCapability) ? retryRound : undefined,
       wirePackets: 0,
       dtlsPackets: 0,
       remote: remoteSdp ? bundleCredentials(remoteSdp) : undefined
@@ -253,23 +277,50 @@ export class PunchCoordinator {
   active(peer: string, generation?: string) {
     return this.matching(peer, generation).some(session => {
       if (session.media) return false;
-      const until = session.hit ? session.hit.at + candidateCheckMs : session.probeDeadline ?? session.ipv4RecoveryDeadline;
+      const until = session.hit ? session.hit.at + candidateCheckMs
+        : session.probeDeadline ?? (session.ipv4Only ? session.roundDeadline : undefined);
       return until !== undefined && Date.now() < until;
     });
   }
 
   ipv4RecoveryUntil(peer: string, generation?: string): number | undefined {
     const until = Math.max(0, ...this.matching(peer, generation)
-      .map(session => session.media ? 0 : session.ipv4RecoveryDeadline ?? 0));
+      .map(session => session.media || !session.ipv4Only ? 0 : session.roundDeadline));
     return until > Date.now() ? until : undefined;
   }
+
+  roundWindow(peer: string, generation: string): PunchRoundWindow | undefined {
+    const session = this.entries.get(punchKey(peer, generation));
+    if (!session) return;
+    return {
+      until: session.roundDeadline,
+      retryAt: (session.firstRoundEndsAt === undefined ? Date.now()
+        : Math.max(session.firstRoundEndsAt, session.roundDeadline)) + session.cooldownMs
+    };
+  }
+
   answer(peer: string, generation: string, sdp: string) {
     const entry = this.entries.get(punchKey(peer, generation));
     if (entry?.role === 'sharer') {
       if (entry.remote) return false;
       entry.remote = bundleCredentials(sdp);
+      if (entry.ipv4Only && entry.advertisedNativeRounds) {
+        entry.nativeRetryRound = ([2, 3] as const).find(round => sdpSessionLines(sdp).includes(nativeRoundAttribute + round));
+      }
     }
     return true;
+  }
+
+  describe(peer: string, generation: string | undefined, type: 'offer' | 'answer', sdp: string): string {
+    const entry = generation && this.entries.get(punchKey(peer, generation));
+    if (!entry) return sdp;
+    if (type === 'offer' && this.supportsNativeRounds()) {
+      const offer = addSessionAttribute(sdp, nativeRoundCapability);
+      entry.advertisedNativeRounds = offer !== sdp;
+      return offer;
+    }
+    return type === 'answer' && entry.nativeRetryRound
+      ? addSessionAttribute(sdp, nativeRoundAttribute + entry.nativeRetryRound) : sdp;
   }
   deferEnd(peer: string, generation: string | undefined, deliver: () => void, local = false) {
     const session = generation && this.entries.get(punchKey(peer, generation));
@@ -292,7 +343,7 @@ export class PunchCoordinator {
       session.id = message.sessionId;
       // Sampling, three 20 s rounds, two 120 s cool-downs, plus time to finish ICE.
       session.probeDeadline = Date.now() + 345_000;
-      if (session.ipv4Only) session.ipv4RecoveryDeadline = Date.now() + samplingTimeoutMs;
+      session.roundDeadline = Date.now() + samplingTimeoutMs;
       this.ids.set(session.id, session);
       if (!session.remote) {
         this.finish(session, 'ice-credentials');
@@ -334,7 +385,8 @@ export class PunchCoordinator {
       localUfrag: session.local.ufrag,
       remoteUfrag: session.remote.ufrag,
       remotePwd: session.remote.pwd,
-      ipv4Only: session.ipv4Only
+      ipv4Only: session.ipv4Only,
+      ...(session.nativeRetryRound ? { retryRound: session.nativeRetryRound } : {})
     });
     if (session.earlyPeer) this.command(session, { op: 'peer', ...session.earlyPeer });
     session.poll = setInterval(() => {
@@ -423,14 +475,23 @@ export class PunchCoordinator {
         }
         break;
       case 'probe-start':
-        if (session.ipv4Only && message.round === 1 && !session.ipv4RoundStarted) {
-          session.ipv4RoundStarted = true;
-          session.ipv4RecoveryDeadline = Date.now() + firstRoundMs;
+        if (message.round === (session.nativeRetryRound ?? 1)) {
+          if (session.firstRoundEndsAt === undefined) {
+            session.firstRoundEndsAt = Date.now() + firstRoundMs;
+            session.roundDeadline = session.firstRoundEndsAt;
+          }
+          // Only the cone-to-cone branch is known to use the shorter cooldown.
+          if (message.cooldownMs === shortCooldownMs || message.cooldownMs === symmetricCooldownMs) {
+            session.cooldownMs = message.cooldownMs;
+          } else if (message.family === 4 && message.mode !== 'cone-cross-send' && message.mode !== 'cone-cross-bind') {
+            session.cooldownMs = symmetricCooldownMs;
+          }
         }
         this.log(
           session,
           'round',
-          [message.mode, message.family && 'IPv' + message.family, message.round && '#' + message.round]
+          [message.mode, message.family && 'IPv' + message.family,
+            message.round && '#' + (session.nativeRetryRound ?? session.retryRound ?? message.round)]
             .filter(Boolean)
             .join(' ')
         );
@@ -438,7 +499,7 @@ export class PunchCoordinator {
       case 'probe-hit':
         if (!session.responded) {
           session.responded = true;
-          if (session.ipv4Only) session.ipv4RecoveryDeadline = Date.now() + preflightMs;
+          session.roundDeadline = Date.now() + preflightMs;
           this.log(
             session,
             'hit',
@@ -460,7 +521,7 @@ export class PunchCoordinator {
         )
           return;
         session.hit = { ip: message.ip, port: message.port, at: Date.now() };
-        if (session.ipv4Only) session.ipv4RecoveryDeadline = session.hit.at + candidateCheckMs;
+        session.roundDeadline = session.hit.at + candidateCheckMs;
         this.log(
           session,
           session.responded ? 'qualified' : 'hit',

@@ -24,18 +24,31 @@ export function deserializeIceCandidate(raw: string): RTCIceCandidateInit {
 
 const RECOVERY_ROUTE_ATTRIBUTE = 'a=x-babagan-ice-route:';
 const HANDOVER_CAPABILITY = 'a=x-babagan-handover:1';
+const HANDOVER_ATTEMPT_CAPABILITY = 'a=x-babagan-handover-attempts:1';
 const HANDOVER_BASE_ATTRIBUTE = 'a=x-babagan-handover-from:';
+const HANDOVER_ATTEMPT_ATTRIBUTE = 'a=x-babagan-handover-attempt:';
 
 export function advertiseRouteHandover(sdp: string): string {
-  return sdp.replace(/(\r?\n)(?=m=)/, `$1${HANDOVER_CAPABILITY}$1`);
+  return sdp.replace(/(\r?\n)(?=m=)/, `$1${HANDOVER_CAPABILITY}$1${HANDOVER_ATTEMPT_CAPABILITY}$1`);
 }
 
 export function supportsRouteHandover(sdp: string): boolean {
   return sdp.split(/\r?\nm=/, 1)[0].split(/\r?\n/).includes(HANDOVER_CAPABILITY);
 }
 
-export function markHandoverOffer(sdp: string, baseGeneration: string): string {
-  return sdp.replace(/(\r?\n)(?=m=)/, (newline) => newline + HANDOVER_BASE_ATTRIBUTE + baseGeneration + newline);
+export function supportsHandoverAttempts(sdp: string): boolean {
+  return sdp.split(/\r?\nm=/, 1)[0].split(/\r?\n/).includes(HANDOVER_ATTEMPT_CAPABILITY);
+}
+
+export function markHandoverOffer(sdp: string, baseGeneration: string, attemptId?: string): string {
+  const attributes = [HANDOVER_BASE_ATTRIBUTE + baseGeneration];
+  if (attemptId) attributes.push(HANDOVER_ATTEMPT_ATTRIBUTE + attemptId);
+  return sdp.replace(/(\r?\n)(?=m=)/, (newline) => newline + attributes.join(newline) + newline);
+}
+
+export function handoverAttemptId(sdp: string): string | undefined {
+  const line = sdp.split(/\r?\nm=/, 1)[0].split(/\r?\n/).find(value => value.startsWith(HANDOVER_ATTEMPT_ATTRIBUTE));
+  return line?.slice(HANDOVER_ATTEMPT_ATTRIBUTE.length);
 }
 
 export function handoverBaseGeneration(sdp: string): string | undefined {

@@ -301,9 +301,16 @@ describe('p2p signaling client', () => {
 
     expect(client.sendHandover('sharer', { action: 'prepare', generation: 'a', route: 'turn' })).toBe(true);
     expect(socket.sent).toContainEqual({ type: 'route-handover', to: 'sharer', action: 'prepare', generation: 'a', route: 'turn' });
+    const prepare = { action: 'prepare', generation: 'a', route: 'ipv4-direct',
+      attemptId: '99101010-a101-4101-8101-010101010102' } as const;
+    expect(client.sendHandover('sharer', prepare)).toBe(true);
+    expect(socket.sent).toContainEqual({ type: 'route-handover', to: 'sharer', ...prepare });
+    socket.message({ type: 'route-handover', from: 'viewer', ...prepare });
     socket.message({ type: 'route-handover', from: 'viewer', action: 'select', generation: 'b', keepProbing: true });
     socket.message({ type: 'route-handover', from: 'viewer', action: 'select', generation: 'b', keepProbing: false });
-    expect(handlers.onHandover).toHaveBeenCalledExactlyOnceWith('viewer', { action: 'select', generation: 'b', keepProbing: true });
+    expect(handlers.onHandover.mock.calls).toEqual([
+      ['viewer', prepare], ['viewer', { action: 'select', generation: 'b', keepProbing: true }]
+    ]);
 
     socket.fail();
     expect(client.sendHandover('sharer', { action: 'select', generation: 'b' })).toBe(false);

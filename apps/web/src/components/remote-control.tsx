@@ -41,7 +41,8 @@ function RemoteControlFeedback({ reason, fullscreen }: { reason: RemoteEndReason
   return fullscreen && expired ? null : <p className="remote-control-feedback" role="status">{t(reasonLabels[reason])}</p>;
 }
 
-export function RemoteControlBar({ viewer, status, touchMode, onTouchMode, stopRef, toolsRef, touchpad, extraActions, fullscreen = false, touchControls = false }: {
+export function RemoteControlBar({ viewer, status, touchMode, onTouchMode, stopRef, toolsRef, touchpad, extraActions,
+  fullscreen = false, touchControls = false, compactFullscreenTools = false }: {
   viewer: RemoteControlViewer;
   status: RemoteControlViewerStatus;
   touchMode: RemoteTouchMode;
@@ -52,6 +53,7 @@ export function RemoteControlBar({ viewer, status, touchMode, onTouchMode, stopR
   extraActions?: ReactNode;
   fullscreen?: boolean;
   touchControls?: boolean;
+  compactFullscreenTools?: boolean;
 }) {
   const { t } = useI18n();
   const toolPanelId = useId();
@@ -64,7 +66,7 @@ export function RemoteControlBar({ viewer, status, touchMode, onTouchMode, stopR
   const composing = useRef(false);
   const textInput = useRef<HTMLTextAreaElement>(null);
   const bar = fullscreen ? 'remote-control-floating' : 'remote-control-bar';
-  const compact = fullscreen && touchControls;
+  const compact = fullscreen && (touchControls || compactFullscreenTools);
   const touchAttribute = touchControls || undefined;
   const ToolIcon = touchMode === 'right' ? Pointer : touchMode === 'scroll' ? MoveVertical : SlidersHorizontal;
   const feedback = status.reason && <RemoteControlFeedback key={status.reason} reason={status.reason} fullscreen={fullscreen} />;

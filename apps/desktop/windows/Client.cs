@@ -53,7 +53,7 @@ namespace Babagan {
       }
     }
   }
-  internal sealed partial class MeetingWindow : Form {
+  internal sealed partial class MeetingWindow : PlayerWindow {
     readonly WebView2 web = new WebView2(); readonly DesktopHelper helper = new DesktopHelper(); readonly PrivilegedHost privilegedHost = new PrivilegedHost(); readonly CancellationTokenSource cancel = new CancellationTokenSource();
     readonly ClientUpdater updater; readonly RemoteControl remoteControl; readonly string health;
     readonly RemoteCaptionButtons remoteCaption = new RemoteCaptionButtons();
@@ -84,6 +84,7 @@ namespace Babagan {
       serviceAction.LinkClicked += async (_, e) => await EnablePrivilegedServiceAsync();
       footer.BackColor = BackColor; footer.Controls.Add(status); footer.Controls.Add(serviceAction);
       Controls.Add(web); Controls.Add(footer);
+      ConfigurePlayerWindow(footer);
       tray = new DesktopTray(this);
       open = new EventWaitHandle(false, EventResetMode.AutoReset, Package.MutexName + ".open");
       updater = new ClientUpdater(Package.Root, AppDomain.CurrentDomain.BaseDirectory,
@@ -250,6 +251,7 @@ namespace Babagan {
         environment.NewBrowserVersionAvailable += (_, e) => Ui(() => status.Text = "浏览器组件已更新，退出并重新启动客户端后生效。");
         await web.EnsureCoreWebView2Async(environment);
         if (closing) return;
+        ObservePlayerFullscreen(web.CoreWebView2);
         web.CoreWebView2.Settings.AreHostObjectsAllowed = false;
         web.CoreWebView2.Settings.AreDevToolsEnabled = false;
         web.CoreWebView2.Settings.IsStatusBarEnabled = false;
@@ -260,6 +262,7 @@ namespace Babagan {
           InvalidatePersonalDocument();
           var trusted = Package.TrustedUrl(e.Uri);
           if (trusted) {
+            RestorePlayerWindow();
             p2p.Reset(null);
             joined = false;
             captureDocumentReady = false;
@@ -286,6 +289,7 @@ namespace Babagan {
         web.CoreWebView2.WebMessageReceived += OnMessage;
         web.CoreWebView2.WindowCloseRequested += (_, e) => InvalidatePersonalDocument();
         web.CoreWebView2.ProcessFailed += (_, e) => {
+          RestorePlayerWindow();
           InvalidatePersonalDocument();
           p2p.Reset(null);
           captureDocumentReady = false;
@@ -385,7 +389,11 @@ namespace Babagan {
             { "screenCapture", true }, { "systemAudio", false }, { "nativeDisplayPicker", displayPicker.Registered },
             { "personalDevices", true }, { "deviceName", deviceName }, { "remoteControl", true }, { "autoUpdate", true }, { "updateState", updater.State }
           };
-          if (p2p.Available) { info.Add("p2pTransport", 1); info.Add("personalP2pTransport", 1); }
+          if (p2p.Available) {
+            info.Add("p2pTransport", 1);
+            info.Add("personalP2pTransport", 1);
+            info.Add("p2pProbeRound", 1);
+          }
           result = info;
         }
         else if (method == "p2p.command") {
@@ -506,7 +514,7 @@ namespace Babagan {
       } catch (InvalidOperationException) {} catch (COMException) { /* The renderer may have stopped. */ }
     }
     void OnDisplaySettingsChanged(object sender, EventArgs e) {
-      Ui(() => { StopPersonalCapture(); RefreshPickerEpoch(); remoteControl.Stop(); });
+      Ui(() => { RefreshPlayerBounds(); StopPersonalCapture(); RefreshPickerEpoch(); remoteControl.Stop(); });
     }
     void OnSessionSwitch(object sender, SessionSwitchEventArgs e) {
       Ui(() => { StopPersonalCapture(); RefreshPickerEpoch(); remoteControl.Stop(); });

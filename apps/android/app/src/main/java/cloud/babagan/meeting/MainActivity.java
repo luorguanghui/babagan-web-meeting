@@ -250,7 +250,7 @@ public final class MainActivity extends Activity implements ScreenCaptureService
             switch(message.getString("method")){
                 case "client.info":{
                     JSONObject info=Json.object("platform","android","appVersion",BuildConfig.VERSION_NAME,"protocol",1,"screenCapture",true,"systemAudio",Build.VERSION.SDK_INT>=29,"maxScreenFrameRate",60,"pictureInPicture",pictureInPicture!=null&&pictureInPicture.supported(),"audioRouting",audioRoutes!=null&&audioRoutes.supported(),"updateState",updater==null?Json.object("state","idle"):updater.currentState());
-                    if(p2p.available()){info.put("p2pTransport",1);info.put("personalP2pTransport",1);}
+                    if(p2p.available()){info.put("p2pTransport",1);info.put("personalP2pTransport",1);info.put("p2pProbeRound",1);}
                     success(id,info);break;
                 }
                 case "meeting.state":

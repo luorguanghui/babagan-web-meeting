@@ -25,6 +25,8 @@ export interface ClientHostInfo {
   /** Native per-session UDP adapter distributed with this client. */
   p2pTransport?: 1;
   personalP2pTransport?: 1;
+  /** Supports selecting a specific native birthday-probe round on a fresh ICE generation. */
+  p2pProbeRound?: 1;
 }
 export type ClientAudioDeviceType = 'default' | 'speaker' | 'earpiece' | 'bluetooth' | 'wired' | 'usb';
 export interface ClientAudioDevice { id: string; label: string; type: ClientAudioDeviceType; }

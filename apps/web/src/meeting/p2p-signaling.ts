@@ -112,15 +112,16 @@ export class P2pSignalingClient {
   private punchSupported = false;
   private punchedOffer?: {peer:string;generation:string};
   private readonly enhancedOffers = new Set<string>();
-  readonly registerPunch: NonNullable<PunchHooks['registerPunch']> = (peer,generation,role,sdp,path,ipv4Only,remoteSdp) => {
+  readonly registerPunch: NonNullable<PunchHooks['registerPunch']> = (peer,generation,role,sdp,path,ipv4Only,remoteSdp,retryRound) => {
     if (this.ready && this.punchSupported && (role === 'sharer' ||
       this.enhancedOffers.has(JSON.stringify([peer, generation])))) {
-      this.punch.register(peer,generation,role,sdp,path,ipv4Only,remoteSdp);
+      this.punch.register(peer,generation,role,sdp,path,ipv4Only,remoteSdp,retryRound);
     }
   };
   releasePunch(peer: string, generation: string, reason?: string) { this.punch.release(peer, generation, reason); }
   isPunchActive(peer: string, generation: string) { return this.punch.active(peer,generation); }
   ipv4RecoveryUntil(peer: string, generation: string) { return this.punch.ipv4RecoveryUntil(peer, generation); }
+  punchRoundWindow(peer: string, generation: string) { return this.punch.roundWindow(peer, generation); }
   private readonly createWebSocket: (url: string) => P2pWebSocket;
   private readonly pageLocation: { protocol: string; host: string };
   private readonly heartbeatIntervalMs: number;
@@ -157,7 +158,7 @@ export class P2pSignalingClient {
     this.punch = new PunchCoordinator(identity,() => {
       const {host,info} = getClientSnapshot();
       return info?.p2pTransport === 1 ? host : undefined;
-    }, message => { if (this.ready) this.sendEphemeral(message); });
+    }, message => { if (this.ready) this.sendEphemeral(message); }, () => getClientSnapshot().info?.p2pProbeRound === 1);
     this.createWebSocket = dependencies.createWebSocket
       ?? ((url) => new WebSocket(url) as unknown as P2pWebSocket);
     this.pageLocation = dependencies.location ?? window.location;
@@ -210,7 +211,7 @@ export class P2pSignalingClient {
     if (!this.punch.registered(message.to, message.generation)) { this.sendOrQueue(message); return; }
     // A pre-gathered description may declare the bundle complete before the native candidate arrives.
     const sdp = withoutGatherEnd(message.sdp);
-    this.sendOrQueue({...message, sdp, punch: true});
+    this.sendOrQueue({...message, sdp: this.punch.describe(message.to, message.generation, message.type, sdp), punch: true});
     if (sdp !== message.sdp) this.sendIce(message.to, null, message.generation);
   }
 
@@ -470,7 +471,8 @@ export class P2pSignalingClient {
       case 'route-handover': {
         if (!this.ready || !this.handoverSupported || from === undefined) break;
         const handover = message.action === 'prepare'
-          ? { action: message.action, generation: message.generation, route: message.route }
+          ? { action: message.action, generation: message.generation, route: message.route,
+              ...(message.attemptId === undefined ? {} : { attemptId: message.attemptId }) }
           : { action: message.action, generation: message.generation,
               ...(message.keepProbing === undefined ? {} : { keepProbing: message.keepProbing }) };
         if (Value.Check(P2pHandoverSchema, handover)) this.events.onHandover?.(from, handover as P2pHandover);

@@ -25,6 +25,7 @@
 .remote-control-floating {
   --remote-control-top: max(10px, env(safe-area-inset-top));
   --remote-control-right: calc(max(10px, env(safe-area-inset-right)) + 52px);
+  --remote-control-panel-width: calc(100dvw - var(--remote-control-right) - 52px - max(10px, env(safe-area-inset-left)));
   position: absolute;
   inset: var(--remote-control-top) var(--remote-control-right) auto auto;
   z-index: 4;
@@ -40,7 +41,6 @@
 .remote-control-floating[data-touch-controls] {
   --remote-control-top: calc(max(10px, env(safe-area-inset-top)) + 52px);
   --remote-control-right: max(10px, env(safe-area-inset-right));
-  --remote-control-panel-width: calc(100dvw - var(--remote-control-right) - 52px - max(10px, env(safe-area-inset-left)));
 }
 .remote-control-floating > .remote-control-actions { gap: 5px; width: auto; justify-content: flex-end; }
 .remote-control-floating .remote-control-toolbar-button {

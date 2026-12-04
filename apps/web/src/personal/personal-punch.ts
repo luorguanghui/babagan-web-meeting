@@ -1,6 +1,7 @@
 import type { PersonalClientMessage, PersonalServerMessage, PersonalSession } from '@meeting/contracts';
 
 import type { ClientHost } from '../client/host-bridge.js';
+import { getClientSnapshot } from '../client/client-host.js';
 import { isGatherEnd, PunchCoordinator, type PunchHooks, withoutGatherEnd } from '../meeting/p2p-punch.js';
 
 type Description = Extract<PersonalClientMessage, { type: 'offer' | 'answer' }>;
@@ -37,13 +38,13 @@ export class PersonalPunch {
     this.coordinator = new PunchCoordinator(deviceId, () => transport, message => {
       send({ type: 'punch', sessionId, message });
       if (message.type === 'punch-cancel') this.tickets.delete(message.sessionId);
-    });
+    }, () => getClientSnapshot().info?.p2pProbeRound === 1);
   }
 
   readonly hooks: PunchHooks = {
-    registerPunch: (peer, generation, role, sdp, path, ipv4Only, remoteSdp) => {
+    registerPunch: (peer, generation, role, sdp, path, ipv4Only, remoteSdp, retryRound) => {
       if (peer === this.peerId && (role === 'sharer' || this.offeredGenerations.has(generation))) {
-        this.coordinator.register(peer, generation, role, sdp, path, ipv4Only, remoteSdp);
+        this.coordinator.register(peer, generation, role, sdp, path, ipv4Only, remoteSdp, retryRound);
       }
     },
     releasePunch: (peer, generation, reason) => {
@@ -51,7 +52,8 @@ export class PersonalPunch {
       this.coordinator.release(peer, generation, reason);
     },
     isPunchActive: (peer, generation) => this.coordinator.active(peer, generation),
-    ipv4RecoveryUntil: (peer, generation) => this.coordinator.ipv4RecoveryUntil(peer, generation)
+    ipv4RecoveryUntil: (peer, generation) => this.coordinator.ipv4RecoveryUntil(peer, generation),
+    punchRoundWindow: (peer, generation) => this.coordinator.roundWindow(peer, generation)
   };
 
   offer(message: Description): void {
@@ -71,7 +73,8 @@ export class PersonalPunch {
   sendDescription(message: Description, send: (message: Description | Ice) => boolean): void {
     if (!this.coordinator.registered(this.peerId, message.generation)) { send(message); return; }
     const sdp = withoutGatherEnd(message.sdp);
-    if (send({ ...message, sdp, punch: true }) && sdp !== message.sdp) {
+    if (send({ ...message, sdp: this.coordinator.describe(this.peerId, message.generation, message.type, sdp), punch: true })
+      && sdp !== message.sdp) {
       this.sendIce({ type: 'ice', sessionId: this.sessionId, generation: message.generation, candidate: null }, send);
     }
   }

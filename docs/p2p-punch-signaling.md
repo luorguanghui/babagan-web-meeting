@@ -8,11 +8,13 @@ Windows 0.1.53 和 Android 0.1.10 支持在「我的设备」中使用同一个�
 
 同一个 PeerConnection 承载屏幕和远控。已经播放的 TURN 保持到直接候选完成媒体预检和 ICE 检查。显式选择「强制中继」时仍由 TURN 承载。撤销设备、退出、换网、停止受控或更换连接均按原有生命周期处理，替换 PeerConnection 时回收旧控制授权。控制端可在「WebRTC 统计 → P2P 连接记录」查看同一探测 ID 下的命中、媒体预检、已选候选、解码和远控通道就绪。
 
-自动模式下，启用了并行换路的会话在 IPv6 持续丢包时继续播放 IPv6 画面，并在后台尝试 IPv4。IPv4 打洞拥有一个完整首轮窗口，命中后等待媒体预检、ICE 提名和视频解码。若探测失败，后台建立 TURN，仍在 TURN 解码出画面后才切换。
+会议共享、会议远控和个人设备远控共用自动换路。IPv6 持续丢包时，原画面继续播放，后台跑完首轮 IPv4 探测。命中后留出媒体预检、ICE 提名和解码时间。若首轮失败，先让 TURN 解码出画面，再接管播放。开场约五秒仍无画面时也会先请求 TURN 起播，初始直连尝试仍可在其首轮窗口内成功接管。
 
-开场约五秒还没有画面时，会并行请求 TURN 起播。可用的 TURN 画面先显示，初始 PeerConnection 继续尝试直连。直连解码出新画面时才接管。播放区的小字「正在尝试更优线路」会在后台尝试或接管结束时消失。每个观看者最多保留两条参与切换的媒体连接；播放连接切换后，远控按新会话重新取得授权。未协商并行换路的客户端沿用原接续方式。
+TURN 播放期间仍会自动尝试第 2、3 轮。每轮使用新的 ICE 代次和 NAT 映射，旧画面一直保留到候选连接解码出视频。两轮都失败后保留 TURN 并结束本次后台尝试。双方使用支持 `p2pProbeRound` 的原生引擎时，后两轮沿用各自的探测角色和网卡候选轮换，按 NAT 分类使用 5 秒或 120 秒的冷却。当前播放连接在等待期间断开时，优先恢复当前播放。
 
-本地验证可运行 `pnpm exec vitest run apps/api/test/personal-devices.test.ts apps/web/src/personal/personal-remote-session.test.tsx`。要复现真实 Chromium 视频与远控通道，先按[交付说明](2026-12-04-p2p-client-delivery.md)构建测试专用 UDP 和 TURN 程序，再运行 `node apps/web/e2e/personal-punch-media.mjs <适配器> <TURN> <direct|upgrade|relay-only|blackhole>`。受控测试使用合成画面和输入接收器，实际键鼠与 Android 设备留给现场验证。
+整个过程每位观看者最多保留两条媒体连接。播放连接切换后，远控按新会话重新取得授权。握手时支持尝试标识的两端，在 `route-handover` 的 `prepare` 和对应的替代 offer 中携带同一标识，服务端和观看端据此拒绝延迟到达的旧尝试。播放区提示会在后台尝试结束时消失。未协商并行换路的客户端沿用原接续方式。
+
+本地验证可运行 `pnpm exec vitest run apps/api/test/personal-devices.test.ts apps/web/src/meeting/p2p-viewer-controller.test.tsx`。要复现真实 Chromium 视频与远控通道，先按交付说明构建测试专用 UDP 和 TURN 程序，再运行 `node apps/web/e2e/personal-punch-media.mjs <适配器> <TURN> <opening-turn|ipv6-recovery|third-round>`。受控测试使用合成画面和输入接收器，实际键鼠与 Android 设备留给现场验证。[交付说明](2026-12-04-p2p-client-delivery.md)
 
 本地候选包需要配套更新 Web 和 API。已有生日打洞部署沿用现有 UDP witness 与独立 STUN 配置。
 

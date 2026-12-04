@@ -141,6 +141,7 @@ export function ScreenStage({
   const [nativeFullscreen, setNativeFullscreen] = useState(false);
   const [viewportFullscreen, setViewportFullscreen] = useState(false);
   const isFullscreen = nativeFullscreen || viewportFullscreen;
+  const windowsFullscreen = isFullscreen && platform === 'windows';
   useEffect(() => { setTouchMode('pointer'); }, [isFullscreen, remoteActive]);
   const remoteInput = useRemoteControlInput({ videoRef, viewer: remoteActive && !pipKind && !pipBusy ? remoteController : undefined,
     touchMode, touchControls, fullscreen: isFullscreen, onReleaseFocus: releaseRemoteFocus });
@@ -540,9 +541,10 @@ export function ScreenStage({
     </div>}
     {hasSource && remoteControl && !pipKind && !pipBusy && <RemoteControlBar key={remoteControl.status.phase}
       viewer={remoteControl.viewer} status={remoteControl.status} touchMode={touchMode} onTouchMode={setTouchMode}
-      stopRef={remoteStopRef} toolsRef={remoteToolsRef} touchpad={remoteInput.touchpad} extraActions={remoteControl.extraActions}
-      fullscreen={isFullscreen} touchControls={touchControls} />}
+      stopRef={remoteStopRef} toolsRef={remoteToolsRef} touchpad={remoteInput.touchpad}
+      extraActions={windowsFullscreen ? undefined : remoteControl.extraActions}
+      fullscreen={isFullscreen} touchControls={touchControls} compactFullscreenTools={windowsFullscreen} />}
     {displayMessage && <p className="screen-stage-display-message" role="status">{displayMessage}</p>}
-    {hasSource && children}
+    {hasSource && !windowsFullscreen && children}
   </section>;
 }

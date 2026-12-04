@@ -142,6 +142,34 @@ describe('meeting native ICE adapter', () => {
       vi.useRealTimers();
     }
   });
+  it.each([true, false])('agrees on the native retry ordinal only when both workers support it (%s)', async (viewerSupports) => {
+    vi.useFakeTimers();
+    try {
+      const request = () => vi.fn<(method: string, params: Record<string, unknown>) => Promise<{ ok: boolean }>>()
+        .mockResolvedValue({ ok: true });
+      const sendCommand = [request(), request()];
+      const hosts = sendCommand.map(request => ({ platform: 'windows', request, subscribe: () => () => {} }) as unknown as ClientHost);
+      const publisher = new PunchCoordinator('alice', () => hosts[0], vi.fn(), () => true);
+      const viewer = new PunchCoordinator('bob', () => hosts[1], vi.fn(), () => viewerSupports);
+      const path: PunchPath = { inspect: async () => ({ path: 'unknown' }), add: vi.fn() };
+      publisher.register('bob', 'g', 'sharer', sdp('publisher'), path, true);
+      const offer = publisher.describe('bob', 'g', 'offer', sdp('publisher'));
+      viewer.register('alice', 'g', 'viewer', sdp('viewer'), path, true, offer, 3);
+      const answer = viewer.describe('alice', 'g', 'answer', sdp('viewer'));
+      publisher.answer('bob', 'g', answer);
+      viewer.receive(start);
+      publisher.receive(start);
+      await vi.advanceTimersByTimeAsync(1_000);
+      for (const send of sendCommand) {
+        expect(send).toHaveBeenCalledOnce();
+        const command = send.mock.calls[0]?.[1];
+        if (viewerSupports) expect(command).toMatchObject({ command: { retryRound: 3 } });
+        else expect(command).not.toHaveProperty('command.retryRound');
+      }
+      publisher.close();
+      viewer.close();
+    } finally { vi.useRealTimers(); }
+  });
   it('budgets the first IPv4 recovery round and media check without extending on later rounds', async () => {
     vi.useFakeTimers();
     try {
@@ -153,7 +181,7 @@ describe('meeting native ICE adapter', () => {
       const coordinator = new PunchCoordinator('bob', () => host, vi.fn());
       coordinator.register('alice', 'g', 'viewer', sdp('ours'), {
         inspect: async () => ({ path: 'unknown' }), add: vi.fn()
-      }, true, sdp('theirs'));
+      }, true, sdp('theirs'), 2);
       expect(coordinator.ipv4RecoveryUntil('alice', 'g')).toBe(Date.now() + 8_000);
       expect(coordinator.ipv4RecoveryUntil('alice', 'old')).toBeUndefined();
       coordinator.receive(start);
@@ -161,12 +189,15 @@ describe('meeting native ICE adapter', () => {
       const native = (data: Record<string, unknown>) =>
         receive({ v: 1, event: 'p2p.event', data: { ...data, id: binding.sessionId } });
 
-      native({ event: 'probe-start', round: 1 });
+      native({ event: 'probe-start', round: 1, family: 4, mode: 'cone-cross-send' });
       const roundEnds = Date.now() + 20_000;
       expect(coordinator.ipv4RecoveryUntil('alice', 'g')).toBe(roundEnds);
+      expect(coordinator.roundWindow('alice', 'g')).toEqual({ until: roundEnds, retryAt: roundEnds + 5_000 });
+      expect(coordinator.history().at(-1)?.detail).toBe('cone-cross-send IPv4 #2');
       await vi.advanceTimersByTimeAsync(5_000);
-      native({ event: 'probe-start', round: 1, mode: 'symmetric-birthday-bind' });
+      native({ event: 'probe-start', round: 1, family: 4, mode: 'symmetric-birthday-bind' });
       expect(coordinator.ipv4RecoveryUntil('alice', 'g')).toBe(roundEnds);
+      expect(coordinator.roundWindow('alice', 'g')).toEqual({ until: roundEnds, retryAt: roundEnds + 120_000 });
       await vi.advanceTimersByTimeAsync(14_999);
       native({ event: 'probe-hit' });
       expect(coordinator.ipv4RecoveryUntil('alice', 'g')).toBe(Date.now() + 4_000);
@@ -174,10 +205,12 @@ describe('meeting native ICE adapter', () => {
       native({ event: 'hit', ip: '192.0.2.2', port: 4444 });
       const iceEnds = Date.now() + 15_000;
       expect(coordinator.ipv4RecoveryUntil('alice', 'g')).toBe(iceEnds);
+      expect(coordinator.roundWindow('alice', 'g')).toEqual({ until: iceEnds, retryAt: iceEnds + 120_000 });
       native({ event: 'probe-start', round: 2 });
       expect(coordinator.ipv4RecoveryUntil('alice', 'g')).toBe(iceEnds);
       native({ event: 'closed', reason: 'test-stop' });
       expect(coordinator.ipv4RecoveryUntil('alice', 'g')).toBeUndefined();
+      expect(coordinator.roundWindow('alice', 'g')).toBeUndefined();
       coordinator.close();
     } finally { vi.useRealTimers(); }
   });

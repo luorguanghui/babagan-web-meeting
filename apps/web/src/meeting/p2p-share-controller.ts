@@ -186,7 +186,7 @@ interface IceRestartAttempt {
 }
 
 interface NativeRtpSession {
-  handoverFrom?: string;
+  handover?: HandoverPrepare;
   controlAccepted?: boolean;
   route?: P2pRecoveryRoute;
   identity: string;
@@ -215,7 +215,7 @@ interface NativeRtpSession {
 }
 
 interface ViewerSession {
-  handoverFrom?: string;
+  handover?: HandoverPrepare;
   route?: P2pRecoveryRoute;
   iceRestartAttempt?: IceRestartAttempt;
   iceRestartAttempted?: boolean;
@@ -474,7 +474,7 @@ class P2pShareControllerImpl implements P2pShareController {
       || ('peer' in alternate ? !alternate.ready : !alternate.mediaReadyReceived)) return;
 
     this.handoverAlternates.delete(from);
-    alternate.handoverFrom = undefined;
+    alternate.handover = undefined;
     this.sessions.delete(from);
     this.nativeSessions.delete(from);
     if ('peer' in alternate) this.nativeSessions.set(from, alternate);
@@ -1119,7 +1119,7 @@ class P2pShareControllerImpl implements P2pShareController {
           } else this.fallbackNative(session);
         }
       });
-      session = { identity, generation, route, handoverFrom: handover?.generation, track, source, configuration, peer, codec, state: 'negotiating', ready: false, retried,
+      session = { identity, generation, route, handover, track, source, configuration, peer, codec, state: 'negotiating', ready: false, retried,
         remainingCodecs: alternatives, startedAt: this.nowMs(), maxBitrate: options.maxBitrate,
         offerSent: false, answerSent: false, localCandidates: [], remoteCandidates: [] };
       if (handover) this.handoverAlternates.set(identity, session);
@@ -1294,7 +1294,7 @@ class P2pShareControllerImpl implements P2pShareController {
     const key = this.diagnosticKeys.get(identity) ?? crypto.randomUUID().replaceAll('-', '');
     this.diagnosticKeys.set(identity, key);
     const session: ViewerSession = {
-      identity, route, handoverFrom: handover?.generation,
+      identity, route, handover,
       generation: `share-${key}-${++this.nextGeneration}`,
       pc,
       startedAt: this.nowMs(),
@@ -1434,7 +1434,7 @@ class P2pShareControllerImpl implements P2pShareController {
     const supportsHandover = this.deps.signaling.supportsHandover?.();
     if (supportsHandover || this.deps.signaling.supportsRouteRetry?.()) sdp = markRecoveryRoute(sdp, session.route ?? 'auto');
     if (supportsHandover) sdp = advertiseRouteHandover(sdp);
-    if (session.handoverFrom) sdp = markHandoverOffer(sdp, session.handoverFrom);
+    if (session.handover) sdp = markHandoverOffer(sdp, session.handover.generation, session.handover.attemptId);
     return session.route === 'ipv4-direct' ? ipv4DirectSdp(sdp) : sdp;
   }
 

@@ -11,7 +11,7 @@ import type { FastifyBaseLogger } from 'fastify';
 
 import type { AppConfig } from '../config.js';
 import { createPunchCoordinator, type PunchCoordinator } from '../p2p/punch-coordinator.js';
-import { handoverParent, RouteHandover, turnDescription } from '../p2p/route-handover.js';
+import { handoverAttempt, handoverParent, RouteHandover, turnDescription } from '../p2p/route-handover.js';
 import type { PunchWitness } from '../p2p/punch-witness.js';
 import type { AccountSession, PersonalDeviceRecord } from '../repositories/sqlite-account-repository.js';
 import { hashSessionToken } from '../security/session-token.js';
@@ -440,7 +440,8 @@ export class PersonalSignalingRegistry {
       if (session.punch && canEnhance && message.punch && generation &&
         !this.punch?.acceptsDescription(session.id, sharerId, viewerId, generation, message.type)) return;
       if (message.type === 'offer') {
-        if (parent !== undefined ? !state?.offer(generation, parent, turn) : state?.baseOffer(generation, message.sdp) === false) return;
+        if (parent !== undefined ? !state?.offer(generation, parent, turn, handoverAttempt(message.sdp))
+          : state?.baseOffer(generation, message.sdp) === false) return;
       } else if (state?.answer(generation) === false) return;
       const outgoing = { ...message };
       if (!enabled) delete outgoing.punch;

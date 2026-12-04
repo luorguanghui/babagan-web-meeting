@@ -34,10 +34,12 @@ export type P2pRecoveryRoute = Static<typeof P2pRecoveryRouteSchema>;
 const IdentitySchema = Type.String({ minLength: 1, maxLength: 256 });
 const ScreenTransportSchema = Type.Union([Type.Literal('peer'), Type.Literal('sfu')]);
 const GenerationSchema = Type.String({ minLength: 1, maxLength: 128 });
+const HandoverAttemptSchema = Type.String({ pattern: '^[a-f0-9-]{36}$' });
 export function p2pHandoverSchema<T extends Record<string, TSchema>>(envelope: T) {
   const shared = { ...envelope, generation: GenerationSchema };
   return Type.Union([
-    Type.Object({ ...shared, action: Type.Literal('prepare'), route: P2pRecoveryRouteSchema }, { additionalProperties: false }),
+    Type.Object({ ...shared, action: Type.Literal('prepare'), route: P2pRecoveryRouteSchema,
+      attemptId: Type.Optional(HandoverAttemptSchema) }, { additionalProperties: false }),
     Type.Object({ ...shared, action: Type.Literal('select'), keepProbing: Type.Optional(Type.Literal(true)) }, { additionalProperties: false })
   ]);
 }

@@ -186,6 +186,8 @@ $displayPicker = Join-Path $source 'DisplayPicker.cs'
 $pickerResource = "/resource:$(Join-Path $source 'display-picker.js'),display-picker.js"
 $shellIdentity = Join-Path $source 'ShellIdentity.cs'
 $desktopTray = Join-Path $source 'DesktopTray.cs'
+$playerWindow = Join-Path $source 'PlayerWindow.cs'
+$webViewReferences = @("/reference:$(Join-Path $payload 'Microsoft.Web.WebView2.Core.dll')", "/reference:$(Join-Path $payload 'Microsoft.Web.WebView2.WinForms.dll')")
 $personalDevices = Join-Path $source 'PersonalDevices.cs'
 $secureCaptureSrc = Join-Path $source 'native/Babagan.SecureCapture.cpp'
 $secureCaptureObj = Join-Path $buildRoot 'Babagan.SecureCapture.obj'
@@ -198,7 +200,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Desktop privileged service build failed.' }
 if ($LASTEXITCODE -ne 0) { throw 'Desktop privileged agent build failed.' }
 & $compiler @options "/out:$(Join-Path $payload 'Babagan.exe')" @minimal (Join-Path $source 'Bootstrap.cs')
 if ($LASTEXITCODE -ne 0) { throw 'Desktop bootstrap build failed.' }
-& $compiler @options "/out:$(Join-Path $payload 'Babagan.Client.exe')" "/reference:$(Join-Path $payload 'Microsoft.Web.WebView2.Core.dll')" "/reference:$(Join-Path $payload 'Microsoft.Web.WebView2.WinForms.dll')" "/resource:$key,update-key.json" "/resource:$(Join-Path $source 'runtime-artifacts.json'),webview-runtime.json" $pickerResource @common @remoteControl $displayPicker $shellIdentity $desktopTray $personalDevices (Join-Path $source 'PersonalDeviceWindow.cs') (Join-Path $source 'Helper.cs') (Join-Path $source 'P2pTransport.cs') (Join-Path $source 'Client.cs')
+& $compiler @options @webViewReferences "/out:$(Join-Path $payload 'Babagan.Client.exe')" "/resource:$key,update-key.json" "/resource:$(Join-Path $source 'runtime-artifacts.json'),webview-runtime.json" $pickerResource @common @remoteControl $displayPicker $shellIdentity $desktopTray $playerWindow $personalDevices (Join-Path $source 'PersonalDeviceWindow.cs') (Join-Path $source 'Helper.cs') (Join-Path $source 'P2pTransport.cs') (Join-Path $source 'Client.cs')
 if ($LASTEXITCODE -ne 0) { throw 'Desktop client build failed.' }
 if (-not $SkipTests) {
   $test = Join-Path $buildRoot 'P2pTransportTests.exe'
@@ -218,6 +220,15 @@ if (-not $SkipTests) {
   if ($LASTEXITCODE -ne 0) { throw 'Desktop tray tests compilation failed.' }
   & $test $buildRoot
   if ($LASTEXITCODE -ne 0) { throw 'Desktop tray tests failed.' }
+  $playerTests = New-Item -Force -ItemType Directory -Path (Join-Path $buildRoot 'player-tests')
+  foreach ($file in @('Microsoft.Web.WebView2.Core.dll', 'Microsoft.Web.WebView2.WinForms.dll', 'WebView2Loader.dll')) {
+    Copy-Item -LiteralPath (Join-Path $payload $file) -Destination $playerTests.FullName
+  }
+  $test = Join-Path $playerTests.FullName 'PlayerWindowTests.exe'
+  & $compiler /nologo /target:exe /platform:x64 /utf8output /reference:System.Drawing.dll /reference:System.Windows.Forms.dll @webViewReferences "/win32manifest:$(Join-Path $native 'app.manifest')" "/out:$test" $playerWindow (Join-Path $source 'PlayerWindowTests.cs')
+  if ($LASTEXITCODE -ne 0) { throw 'Player window tests compilation failed.' }
+  & $test
+  if ($LASTEXITCODE -ne 0) { throw 'Player window maximize and restore tests failed.' }
   $test = Join-Path $buildRoot 'HelperTests.exe'
   & $compiler /nologo /target:exe /platform:x64 /utf8output /reference:System.Web.Extensions.dll /reference:System.IO.Compression.dll "/out:$test" (Join-Path $source 'Package.cs') (Join-Path $source 'Helper.cs') (Join-Path $source 'HelperTests.cs') (Join-Path $native 'RuntimeDependencies.cs')
   if ($LASTEXITCODE -ne 0) { throw 'Desktop helper tests compilation failed.' }
