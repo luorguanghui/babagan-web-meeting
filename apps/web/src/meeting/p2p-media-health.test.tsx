@@ -55,6 +55,46 @@ describe('inspectP2pMediaHealth', () => {
       freezeCount: 0
     });
   });
+
+  it('binds normalized UDP addresses, ICE and RTCP latency, and video identity to the actual video transport', () => {
+    const report = new Map([
+      ['media-transport', { id: 'media-transport', type: 'transport', selectedCandidatePairId: 'media-pair' }],
+      ['other-transport', { id: 'other-transport', type: 'transport', selectedCandidatePairId: 'other-pair' }],
+      ['media-pair', { id: 'media-pair', type: 'candidate-pair', transportId: 'media-transport', state: 'succeeded',
+        localCandidateId: 'local', remoteCandidateId: 'remote', currentRoundTripTime: .042,
+        bytesReceived: 1_800, packetsReceived: 102 }],
+      ['local', { id: 'local', type: 'local-candidate', candidateType: 'host', protocol: 'UDP',
+        address: '::ffff:c000:0201', port: 1234 }],
+      ['remote', { id: 'remote', type: 'remote-candidate', candidateType: 'prflx', protocol: 'udp',
+        ip: '192.0.2.2', port: 7890 }],
+      ['video', { id: 'video', type: 'inbound-rtp', transportId: 'media-transport', ssrc: 23, kind: 'video',
+        jitter: .007, bytesReceived: 1_200, framesDecoded: 3, packetsReceived: 80, packetsLost: 12,
+        freezeCount: 1, totalFreezesDuration: .23, trackIdentifier: 'screen', remoteId: 'sender' }],
+      ['sender', { id: 'sender', type: 'remote-outbound-rtp', localId: 'video', ssrc: 23, roundTripTime: .060 }]
+    ].map(([key, stat]) => [key, { ...(stat as object), timestamp: 1_000 }])) as unknown as RTCStatsReport;
+
+    expect(inspectP2pMediaHealth(report)).toMatchObject({
+      path: 'direct', pairId: 'media-pair',
+      directPath: { addressFamily: 'IPv4', protocol: 'udp', localAddress: '192.0.2.1',
+        localInterfaceAddress: '192.0.2.1', remoteAddress: '192.0.2.2', remotePort: 7890 },
+      iceRoundTripTimeMs: 42, remoteRoundTripTimeMs: 60, pairBytesReceived: 1_800, pairPacketsReceived: 102,
+      inboundVideo: { id: 'video', ssrc: 23, trackIdentifier: 'screen', timestamp: 1_000, jitterMs: 7,
+        bytesReceived: 1_200, framesDecoded: 3, packetsReceived: 80, packetsLost: 12, freezeCount: 1, totalFreezesMs: 230 }
+    });
+  });
+
+  it('does not identify a nominated pair as the selected path when several nominations are possible', () => {
+    const common = { type: 'candidate-pair', state: 'succeeded', nominated: true,
+      localCandidateId: 'local', remoteCandidateId: 'remote' };
+    const stats = [
+      { id: 'pair-1', ...common }, { id: 'pair-2', ...common },
+      { id: 'local', type: 'local-candidate', candidateType: 'host', protocol: 'udp', address: '192.0.2.1' },
+      { id: 'remote', type: 'remote-candidate', candidateType: 'host', protocol: 'udp', address: '192.0.2.2' }
+    ];
+    const report = new Map(stats.map(stat => [stat.id, { ...stat, timestamp: 1_000 }])) as unknown as RTCStatsReport;
+
+    expect(inspectP2pMediaHealth(report).directPath).toBeUndefined();
+  });
 });
 
 describe('inspectSenderVideoStats', () => {

@@ -22,6 +22,7 @@ interface Connection {
   socket: WebSocket;
   punchRequested: boolean;
   handoverRequested: boolean;
+  qualityHandoverRequested: boolean;
   observedIp?: string;
   auth: AccountSession;
   device?: PersonalDeviceRecord;
@@ -94,10 +95,11 @@ export class PersonalSignalingRegistry {
     });
   }
 
-  attach(socket: WebSocket, auth: AccountSession, punchRequested = false, observedIp?: string, handoverRequested = false): void {
+  attach(socket: WebSocket, auth: AccountSession, punchRequested = false, observedIp?: string,
+    handoverRequested = false, qualityHandoverRequested = false): void {
     const now = this.accounts.clock.now();
     const connection: Connection = {
-      socket, auth, acceptsControl: false, punchRequested, observedIp, handoverRequested,
+      socket, auth, acceptsControl: false, punchRequested, observedIp, handoverRequested, qualityHandoverRequested,
       helloDeadline: now + messageWindowMs, nextPingAt: now + pingIntervalMs,
       waitingForPong: false, windowStartedAt: now, messageCount: 0
     };
@@ -328,9 +330,10 @@ export class PersonalSignalingRegistry {
     const rawTicket = randomBytes(32).toString('base64url');
     const sessionId = randomUUID();
     const now = this.accounts.clock.now();
+    const qualitySupported = host.qualityHandoverRequested && viewer.qualityHandoverRequested;
     const session: LiveSession = {
       id: sessionId, host, viewer, relayOnly, punch: false, transports: new Map(),
-      handover: !relayOnly && host.handoverRequested && viewer.handoverRequested ? new RouteHandover() : undefined,
+      handover: !relayOnly && host.handoverRequested && viewer.handoverRequested ? new RouteHandover(qualitySupported) : undefined,
       ticket: { hash: Buffer.from(hashSessionToken(rawTicket), 'hex'), expiresAt: now + ticketTtlMs }
     };
     this.sessions.set(sessionId, session);
@@ -338,7 +341,8 @@ export class PersonalSignalingRegistry {
     viewer.session = session;
     session.punch = !!this.punch?.available(sessionId, targetId) && this.punch.available(sessionId, viewerId);
     const capabilities = { ...(session.punch && { punch: true as const }),
-      ...(session.handover && { routeHandover: true as const }) };
+      ...(session.handover && { routeHandover: true as const,
+        ...(qualitySupported && { qualityHandover: true as const }) }) };
 
     const sentHost = this.send(host, {
       type: 'session', sessionId, role: 'host', peer: this.deviceStatus(viewerRecord), relayOnly, ...capabilities,
@@ -440,9 +444,9 @@ export class PersonalSignalingRegistry {
       if (session.punch && canEnhance && message.punch && generation &&
         !this.punch?.acceptsDescription(session.id, sharerId, viewerId, generation, message.type)) return;
       if (message.type === 'offer') {
-        if (parent !== undefined ? !state?.offer(generation, parent, turn, handoverAttempt(message.sdp))
-          : state?.baseOffer(generation, message.sdp) === false) return;
-      } else if (state?.answer(generation) === false) return;
+        if (parent !== undefined ? !state?.offer(generation, parent, message.sdp, !!message.punch)
+          : handoverAttempt(message.sdp) !== undefined || state?.baseOffer(generation, message.sdp) === false) return;
+      } else if (state?.answer(generation, message.sdp, !!message.punch) === false) return;
       const outgoing = { ...message };
       if (!enabled) delete outgoing.punch;
       if (!this.send(peer, outgoing)) { this.end(session, 'offline'); return; }
@@ -459,7 +463,8 @@ export class PersonalSignalingRegistry {
       }
       return;
     }
-    if ((message.type === 'ice' || message.type === 'media-ready') && session.handover?.canRelay(message.generation) === false) return;
+    if (message.type === 'ice' && session.handover?.allowsIce(message.generation, message.candidate) === false) return;
+    if (message.type === 'media-ready' && session.handover?.canRelay(message.generation) === false) return;
     this.send(peer, message);
   }
 

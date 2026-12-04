@@ -251,7 +251,11 @@ describe('meeting native ICE adapter', () => {
         receive({ v: 1, event: 'p2p.event', data: { ...data, id: binding.sessionId } });
       coordinator.receive(start);
       await vi.advanceTimersByTimeAsync(1000);
-      native({ event: 'hit', ip: '2001:db8::1', port: 49000 });
+      native({ event: 'hit', ip: '2001:db8::1', port: 49000, peerIp: '2001:db8::2', peerPort: 45000 });
+      expect(coordinator.nativeDirectPath('alice', 'g', '2001:db8:0:0:0:0:0:1', 49000))
+        .toEqual({ localAddress: '2001:db8::1', remoteAddress: '2001:db8::2', remotePort: 45000 });
+      expect(coordinator.nativeDirectPath('alice', 'g', '2001:db8::1', 49001)).toBeUndefined();
+      expect(coordinator.nativeDirectPath('alice', 'stale', '2001:db8::1', 49000)).toBeUndefined();
       native({ event: 'media', kind: 'rtp', direction: 'in', packets: 30 });
       await vi.advanceTimersByTimeAsync(1000);
       expect(coordinator.history().map((r) => r.stage)).toEqual(['sampling', 'hit']);

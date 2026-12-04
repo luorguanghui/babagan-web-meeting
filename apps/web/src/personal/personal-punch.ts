@@ -53,7 +53,10 @@ export class PersonalPunch {
     },
     isPunchActive: (peer, generation) => this.coordinator.active(peer, generation),
     ipv4RecoveryUntil: (peer, generation) => this.coordinator.ipv4RecoveryUntil(peer, generation),
-    punchRoundWindow: (peer, generation) => this.coordinator.roundWindow(peer, generation)
+    punchRoundWindow: (peer, generation) => this.coordinator.roundWindow(peer, generation),
+    supportsNativeProbeRounds: () => getClientSnapshot().info?.p2pProbeRound === 1,
+    recordQualityProbe: record => this.coordinator.recordQualityProbe(record),
+    nativeDirectPath: (peer, generation, address, port) => this.coordinator.nativeDirectPath(peer, generation, address, port)
   };
 
   offer(message: Description): void {

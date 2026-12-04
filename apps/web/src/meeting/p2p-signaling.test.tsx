@@ -277,7 +277,7 @@ describe('p2p signaling client', () => {
     const client = createClient();
     const connected = client.connect();
 
-    expect(lastSocket().url).toBe('wss://meet.example.test/api/v1/meetings/meeting-slug/p2p?handover=1');
+    expect(lastSocket().url).toBe('wss://meet.example.test/api/v1/meetings/meeting-slug/p2p?handover=1&quality-handover=1');
     lastSocket().open();
     expect(lastSocket().sent[0]).toEqual({ type: 'hello', participantIdentity: 'participant-1' });
     lastSocket().message({ type: 'welcome', peers: [] });
@@ -303,6 +303,7 @@ describe('p2p signaling client', () => {
     expect(socket.sent).toContainEqual({ type: 'route-handover', to: 'sharer', action: 'prepare', generation: 'a', route: 'turn' });
     const prepare = { action: 'prepare', generation: 'a', route: 'ipv4-direct',
       attemptId: '99101010-a101-4101-8101-010101010102' } as const;
+    expect(client.sendHandover('sharer', { ...prepare, qualityProbe: true })).toBe(false);
     expect(client.sendHandover('sharer', prepare)).toBe(true);
     expect(socket.sent).toContainEqual({ type: 'route-handover', to: 'sharer', ...prepare });
     socket.message({ type: 'route-handover', from: 'viewer', ...prepare });
@@ -318,6 +319,22 @@ describe('p2p signaling client', () => {
     lastSocket().open();
     lastSocket().message({ type: 'welcome', peers: [], routeHandover: true });
     expect(lastSocket().sent).not.toContainEqual(expect.objectContaining({ type: 'route-handover' }));
+  });
+
+  it('preserves quality and native-only handover flags on an upgraded socket', async () => {
+    const handlers = { ...eventHandlers(), onHandover: vi.fn() };
+    const client = createClient(handlers);
+    const connected = client.connect();
+    const socket = lastSocket();
+    socket.open();
+    socket.message({ type: 'welcome', peers: [], routeHandover: true, qualityHandover: true });
+    await connected;
+    const prepare = { action: 'prepare', generation: 'a', route: 'ipv4-direct', qualityProbe: true, nativeOnly: true,
+      attemptId: '99101010-a101-4101-8101-010101010102' } as const;
+    expect(client.sendHandover('sharer', prepare)).toBe(true);
+    expect(socket.sent).toContainEqual({ type: 'route-handover', to: 'sharer', ...prepare });
+    socket.message({ type: 'route-handover', from: 'viewer', ...prepare });
+    expect(handlers.onHandover).toHaveBeenCalledWith('viewer', prepare);
   });
 
   it('resolves connect() once the server welcomes the client with the roster', async () => {

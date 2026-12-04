@@ -101,7 +101,7 @@ export function registerPersonalDeviceRoutes(
     const auth = readAccountSession(request, accounts);
     const query = request.query as Record<string, unknown>;
     if (auth) signaling.attach(socket, auth, query?.punch === '1', observedPunchIp(config.p2pPunch?.directSocket,
-      request.raw.socket.remoteAddress, request.headers), query?.handover === '1');
+      request.raw.socket.remoteAddress, request.headers), query?.handover === '1', query?.['quality-handover'] === '1');
     else socket.close(4003);
   });
 }

@@ -7,6 +7,8 @@ export interface ProjectStats {
   nativeEffectiveVideoBps?: number;
   nativeEncoderReconnects?: number;
   viewerDecodedFps?: number; viewerReceivedBps?: number;
+  /** Generation of the video decoder configuration observed by the viewer. */
+  receiveGeneration?: number;
   implementation?: NvencImplementation;
   nativeCadence?: ScreenShareNativeCadence;
   keyframeRepair?: ScreenShareKeyframeRepair;

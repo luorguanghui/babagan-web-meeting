@@ -435,6 +435,7 @@ export class ProjectPeerReceiver {
     const now = performance.now();
     const pressure = this.keyframeRecovery ? this.linkPressure.current(now) : undefined;
     return this.sampler.sample({ ...this.stats, audioBlocked: this.audio?.blocked,
+      receiveGeneration: this.generation >= 0 ? this.generation : undefined,
       nativeCadence: this.stats.implementation ? { receiveStart: this.cadence.receiveStart.snapshot(now), received: this.cadence.received.snapshot(now),
         decoded: this.cadence.decoded.snapshot(now), drawn: this.cadence.drawn.snapshot(now) } : undefined,
       keyframeRepair: pressure ? { requested: this.repairRequests,

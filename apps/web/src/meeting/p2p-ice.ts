@@ -1,4 +1,8 @@
-import type { P2pRecoveryRoute, P2pTurnProvider } from '@meeting/contracts';
+import {
+  allowsDirectRouteTrickle, directRouteSdp, isDirectRouteCandidate, P2P_NATIVE_ONLY_HANDOVER_ATTRIBUTE,
+  P2P_QUALITY_HANDOVER_ATTRIBUTE, type P2pHandoverRoute, type P2pTurnProvider
+} from '@meeting/contracts';
+export { allowsDirectRouteTrickle, directRouteFamily, directRouteSdp, stripHandoverIceCandidates } from '@meeting/contracts';
 
 import { iceCredentialsExpireSoon } from './ice-credentials.js';
 
@@ -28,8 +32,10 @@ const HANDOVER_ATTEMPT_CAPABILITY = 'a=x-babagan-handover-attempts:1';
 const HANDOVER_BASE_ATTRIBUTE = 'a=x-babagan-handover-from:';
 const HANDOVER_ATTEMPT_ATTRIBUTE = 'a=x-babagan-handover-attempt:';
 
-export function advertiseRouteHandover(sdp: string): string {
-  return sdp.replace(/(\r?\n)(?=m=)/, `$1${HANDOVER_CAPABILITY}$1${HANDOVER_ATTEMPT_CAPABILITY}$1`);
+export function advertiseRouteHandover(sdp: string, quality = false): string {
+  const attributes = [HANDOVER_CAPABILITY, HANDOVER_ATTEMPT_CAPABILITY];
+  if (quality) attributes.push(P2P_QUALITY_HANDOVER_ATTRIBUTE);
+  return sdp.replace(/(\r?\n)(?=m=)/, newline => newline + attributes.join(newline) + newline);
 }
 
 export function supportsRouteHandover(sdp: string): boolean {
@@ -40,9 +46,18 @@ export function supportsHandoverAttempts(sdp: string): boolean {
   return sdp.split(/\r?\nm=/, 1)[0].split(/\r?\n/).includes(HANDOVER_ATTEMPT_CAPABILITY);
 }
 
-export function markHandoverOffer(sdp: string, baseGeneration: string, attemptId?: string): string {
+export function supportsQualityHandover(sdp: string): boolean {
+  return sdp.split(/\r?\nm=/, 1)[0].split(/\r?\n/).includes(P2P_QUALITY_HANDOVER_ATTRIBUTE);
+}
+
+export function isNativeOnlyHandover(sdp: string): boolean {
+  return sdp.split(/\r?\nm=/, 1)[0].split(/\r?\n/).includes(P2P_NATIVE_ONLY_HANDOVER_ATTRIBUTE);
+}
+
+export function markHandoverOffer(sdp: string, baseGeneration: string, attemptId?: string, nativeOnly?: true): string {
   const attributes = [HANDOVER_BASE_ATTRIBUTE + baseGeneration];
   if (attemptId) attributes.push(HANDOVER_ATTEMPT_ATTRIBUTE + attemptId);
+  if (nativeOnly) attributes.push(P2P_NATIVE_ONLY_HANDOVER_ATTRIBUTE);
   return sdp.replace(/(\r?\n)(?=m=)/, (newline) => newline + attributes.join(newline) + newline);
 }
 
@@ -57,39 +72,34 @@ export function handoverBaseGeneration(sdp: string): string | undefined {
   return generation && /^(?:[\w.-]{1,128})$/.test(generation) ? generation : undefined;
 }
 
-export function markRecoveryRoute(sdp: string, route: P2pRecoveryRoute | 'auto'): string {
+export function markRecoveryRoute(sdp: string, route: P2pHandoverRoute | 'auto'): string {
   return sdp.replace(/(\r?\n)(?=m=)/, `$1${RECOVERY_ROUTE_ATTRIBUTE}${route}$1`);
 }
 
-export function readRecoveryRoute(sdp: string): P2pRecoveryRoute | 'auto' | undefined {
+export function readRecoveryRoute(sdp: string): P2pHandoverRoute | 'auto' | undefined {
   const session = sdp.split(/\r?\nm=/, 1)[0].split(/\r?\n/);
-  return (['auto', 'ipv4-direct', 'turn'] as const).find(route => session.includes(RECOVERY_ROUTE_ATTRIBUTE + route));
+  return (['auto', 'ipv4-direct', 'ipv6-direct', 'turn'] as const).find(route => session.includes(RECOVERY_ROUTE_ATTRIBUTE + route));
 }
 
-/** Both peers omit TURN allocations and signal only literal IPv4 direct endpoints for this generation. */
-export function directIceServers(servers: RTCIceServer[]): RTCIceServer[] {
+/** Direct routes omit TURN allocations. IPv6 also accepts a literal STUN server address. */
+export function directIceServers(servers: RTCIceServer[], route?: P2pHandoverRoute): RTCIceServer[] {
   return servers.flatMap(server => {
-    const urls = (Array.isArray(server.urls) ? server.urls : [server.urls]).filter(url => /^stuns?:(?:\/\/)?[a-z0-9]/i.test(url));
+    const urls = (Array.isArray(server.urls) ? server.urls : [server.urls]).filter(url =>
+      /^stuns?:(?:\/\/)?[a-z0-9]/i.test(url) || (route === 'ipv6-direct' && /^stuns?:(?:\/\/)?\[[\da-f:]+\]/i.test(url)));
     return urls.length ? [{ urls }] : [];
   });
 }
 
 export function isIpv4DirectCandidate(candidate: string): boolean {
-  const parts = candidate.trim().split(/\s+/);
-  return parts.length >= 8 && parts[0].startsWith('candidate:') && parts[6] === 'typ'
-    && ['host', 'srflx', 'prflx'].includes(parts[7]) && /^(?:\d{1,3}\.){3}\d{1,3}$/.test(parts[4])
-    && parts[4].split('.').every(octet => Number(octet) <= 255);
+  return isDirectRouteCandidate(candidate, 'IPv4');
 }
 
 export function allowsIpv4DirectTrickle(raw: string | null): boolean {
-  if (raw === null) return true;
-  const attribute = deserializeIceCandidate(raw).candidate;
-  return attribute === '' || (attribute !== undefined && isIpv4DirectCandidate(attribute));
+  return allowsDirectRouteTrickle(raw, 'ipv4-direct');
 }
 
 export function ipv4DirectSdp(sdp: string): string {
-  return sdp.replace(/^a=(candidate:[^\r\n]*|remote-candidates:[^\r\n]*)(?:\r?\n|$)/gm,
-    (line, candidate: string) => isIpv4DirectCandidate(candidate) ? line : '');
+  return directRouteSdp(sdp, 'ipv4-direct');
 }
 
 export function iceCandidateMediaIndex(init: RTCIceCandidateInit, sdp?: string): number | undefined {

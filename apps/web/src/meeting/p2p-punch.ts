@@ -15,6 +15,7 @@ const nativeRoundAttribute = 'a=x-babagan-punch-round:';
 const sdpSessionLines = (sdp: string) => sdp.split(/\r?\nm=/, 1)[0].split(/\r?\n/);
 const addSessionAttribute = (sdp: string, attribute: string) =>
   sdp.replace(/(\r?\n)(?=m=)/, newline => newline + attribute + newline);
+export const supportsNativeProbeRounds = (sdp: string): boolean => sdpSessionLines(sdp).includes(nativeRoundCapability);
 
 export function isGatherEnd(candidate: string | null): boolean {
   return candidate === null || candidate === '' ||
@@ -59,6 +60,10 @@ export interface PunchHooks {
   isPunchActive?(peer: string, generation: string): boolean;
   ipv4RecoveryUntil?(peer: string, generation: string): number | undefined;
   punchRoundWindow?(peer: string, generation: string): PunchRoundWindow | undefined;
+  supportsNativeProbeRounds?(): boolean;
+  recordQualityProbe?(record: DirectQualityRecord): void;
+  nativeDirectPath?(peer: string, generation: string, adapterAddress: string, adapterPort: number):
+    { localAddress: string; remoteAddress: string; remotePort: number } | undefined;
 }
 
 export function bundleCredentials(sdp: string) {
@@ -148,7 +153,10 @@ type Stage =
   | 'media'
   | 'control'
   | 'fallback'
-  | 'direct';
+  | 'direct'
+  | 'quality-probe'
+  | 'quality-keep'
+  | 'quality-switch';
 export interface PunchRecord {
   at: number;
   id: string;
@@ -157,6 +165,9 @@ export interface PunchRecord {
   stage: Stage;
   detail?: string;
 }
+export type DirectQualityRecord = Omit<PunchRecord, 'at' | 'stage'> & {
+  stage: Extract<Stage, 'quality-probe' | 'quality-keep' | 'quality-switch'>;
+};
 type NativeCommand = Record<string, unknown>;
 type Credentials = NonNullable<ReturnType<typeof bundleCredentials>>;
 const punchKey = (peer: string, generation: string) => JSON.stringify([peer, generation]);
@@ -185,7 +196,7 @@ interface PunchSession {
   groupsSent?: boolean;
   groupsReceived?: boolean;
   responded?: boolean;
-  hit?: { ip: string; port: number; at: number };
+  hit?: { ip: string; port: number; at: number; peerIp?: string; peerPort?: number };
   selected?: boolean;
   media?: boolean;
   control?: boolean;
@@ -257,7 +268,7 @@ export class PunchCoordinator {
       cooldownMs: shortCooldownMs,
       retryRound,
       nativeRetryRound: retryRound && remoteSdp && this.supportsNativeRounds()
-        && sdpSessionLines(remoteSdp).includes(nativeRoundCapability) ? retryRound : undefined,
+        && supportsNativeProbeRounds(remoteSdp) ? retryRound : undefined,
       wirePackets: 0,
       dtlsPackets: 0,
       remote: remoteSdp ? bundleCredentials(remoteSdp) : undefined
@@ -297,6 +308,12 @@ export class PunchCoordinator {
       retryAt: (session.firstRoundEndsAt === undefined ? Date.now()
         : Math.max(session.firstRoundEndsAt, session.roundDeadline)) + session.cooldownMs
     };
+  }
+
+  nativeDirectPath(peer: string, generation: string, adapterAddress: string, adapterPort: number) {
+    const hit = this.entries.get(punchKey(peer, generation))?.hit;
+    if (!hit?.peerIp || !hit.peerPort || hit.port !== adapterPort || !sameAddress(adapterAddress, hit.ip)) return;
+    return { localAddress: hit.ip, remoteAddress: hit.peerIp, remotePort: hit.peerPort };
   }
 
   answer(peer: string, generation: string, sdp: string) {
@@ -520,7 +537,11 @@ export class PunchCoordinator {
           message.port > 65535
         )
           return;
-        session.hit = { ip: message.ip, port: message.port, at: Date.now() };
+        const peerIp = typeof message.peerIp === 'string' && /^[0-9a-f:.]{2,45}$/i.test(message.peerIp)
+          ? message.peerIp : undefined;
+        const peerPort = typeof message.peerPort === 'number' && Number.isInteger(message.peerPort)
+          && message.peerPort > 0 && message.peerPort <= 65535 ? message.peerPort : undefined;
+        session.hit = { ip: message.ip, port: message.port, at: Date.now(), peerIp, peerPort };
         session.roundDeadline = session.hit.at + candidateCheckMs;
         this.log(
           session,
@@ -618,17 +639,15 @@ export class PunchCoordinator {
   }
   private log(session: PunchSession, stage: Stage, detail?: string) {
     if (!session.id) return;
-    this.records = [
-      ...this.records.slice(-255),
-      {
-        at: Date.now(),
-        id: session.id,
-        peer: session.peer,
-        generation: session.generation,
-        stage,
-        detail: detail?.slice(0, 100)
-      }
-    ];
+    this.record({ id: session.id, peer: session.peer, generation: session.generation, stage, detail });
+  }
+
+  recordQualityProbe(record: DirectQualityRecord): void {
+    this.record(record);
+  }
+
+  private record(record: Omit<PunchRecord, 'at'>): void {
+    this.records = [...this.records.slice(-255), { ...record, at: Date.now(), detail: record.detail?.slice(0, 100) }];
     for (const listen of this.listeners) listen();
   }
 }

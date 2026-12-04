@@ -370,6 +370,33 @@ describe('personal device API and signaling', () => {
     expect(attempts.every(result => result.headers['cache-control'] === 'no-store')).toBe(true);
   });
 
+  it('negotiates a direct quality route for two upgraded personal devices', async () => {
+    const owner = await fixture.login();
+    const host = await fixture.connect(owner, 'windows', true, deviceKey(), false, true, true);
+    const viewer = await fixture.connect(owner, 'android', false, deviceKey(), false, true, true);
+    const session = await startPersonalSession(host, viewer, false);
+    expect(session.host.qualityHandover).toBe(true);
+    expect(session.viewer.qualityHandover).toBe(true);
+    const sessionId = session.host.sessionId;
+    const baseSdp = 'v=0\r\na=x-babagan-handover:1\r\na=x-babagan-handover-quality:1\r\nm=video';
+    host.send({ type: 'offer', sessionId, generation: 'base', sdp: baseSdp });
+    await viewer.next('offer');
+    viewer.send({ type: 'answer', sessionId, generation: 'base', sdp: 'answer' });
+    await host.next('answer');
+    const attemptId = randomUUID();
+    const prepare = { type: 'route-handover', sessionId, action: 'prepare', generation: 'base', route: 'ipv6-direct',
+      qualityProbe: true, attemptId };
+    viewer.send(prepare);
+    expect(await host.next('route-handover')).toEqual(prepare);
+    const sdp = `v=0\r\na=x-babagan-handover-from:base\r\na=x-babagan-handover-attempt:${attemptId}\r\na=x-babagan-ice-route:ipv6-direct\r\nm=video`;
+    host.send({ type: 'offer', sessionId, generation: 'ipv6', sdp });
+    expect(await viewer.next('offer')).toMatchObject({ generation: 'ipv6' });
+    const candidate = 'candidate:1 1 udp 2130706431 2400::1 51000 typ host';
+    viewer.send({ type: 'ice', sessionId, generation: 'ipv6', candidate: candidate.replace('typ host', 'typ relay') });
+    viewer.send({ type: 'ice', sessionId, generation: 'ipv6', candidate });
+    expect(await host.next('ice')).toMatchObject({ generation: 'ipv6', candidate });
+  });
+
   it('authorizes handover only for the attached viewer and retains Auto punch through a supplemental TURN answer', async () => {
     const owner = await fixture.login();
     const host = await fixture.connect(owner, 'windows', true, deviceKey(), true, true);
@@ -378,6 +405,7 @@ describe('personal device API and signaling', () => {
     const session = await startPersonalSession(host, viewer, false);
     expect(session.host.routeHandover).toBe(true);
     expect(session.viewer.routeHandover).toBe(true);
+    expect(session.host.qualityHandover).toBeUndefined();
     const sessionId = session.host.sessionId;
     host.send({ type: 'offer', sessionId, generation: 'auto', punch: true, sdp: 'v=0\r\na=x-babagan-handover:1\r\nm=video' });
     expect(await viewer.next('offer')).toMatchObject({ generation: 'auto', punch: true });
@@ -617,11 +645,12 @@ async function createFixture() {
     return response.json().device;
   }
 
-  async function open(cookie?: string, requestOrigin: string | null = origin, punch = false, handover = false) {
+  async function open(cookie?: string, requestOrigin: string | null = origin, punch = false, handover = false, qualityHandover = false) {
     const messages: PersonalServerMessage[] = [];
     const url = new URL('/api/v1/personal/signal', 'ws://127.0.0.1:' + port);
     if (punch) url.searchParams.set('punch', '1');
     if (handover) url.searchParams.set('handover', '1');
+    if (qualityHandover) url.searchParams.set('quality-handover', '1');
     const socket = new WebSocket(url, {
       headers: { ...(requestOrigin && { origin: requestOrigin }), ...(cookie && { cookie }) }
     });
@@ -658,9 +687,10 @@ async function createFixture() {
       expect(response.statusCode, response.body).toBe(200);
       return { account: response.json().account, cookie: cookiePair(response.headers['set-cookie']) };
     },
-    async connect(owner: SignedIn, platform: PersonalDevice['platform'], acceptsControl = platform === 'windows', key = deviceKey(), punch = false, handover = false) {
+    async connect(owner: SignedIn, platform: PersonalDevice['platform'], acceptsControl = platform === 'windows', key = deviceKey(),
+      punch = false, handover = false, qualityHandover = false) {
       const enrolled = await device(owner, platform, key);
-      const connection = await open(owner.cookie, origin, punch, handover);
+      const connection = await open(owner.cookie, origin, punch, handover, qualityHandover);
       connection.send({ type: 'hello', deviceId: enrolled.id, key, acceptsControl });
       await connection.next('ready');
       return { ...connection, device: enrolled, key };

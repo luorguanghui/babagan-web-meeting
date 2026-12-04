@@ -94,7 +94,9 @@ const punchLabels: Record<PunchRecord['stage'],[string,string]> = {
   hit: ['探测命中','Peer responded'], qualified: ['媒体数据报预检通过','Media datagram check passed'],
   selected: ['ICE 选中打洞候选对','ICE selected punched pair'],
   media: ['打洞线路承载视频','Video flowing on punched pair'], control: ['远控通道就绪','Control channel ready'],
-  fallback: ['探测或线路结束','Probe or route ended'], direct: ['已选用常规直连','Standard direct pair selected']
+  fallback: ['探测或线路结束','Probe or route ended'], direct: ['已选用常规直连','Standard direct pair selected'],
+  'quality-probe': ['开始比较直连','Comparing direct paths'], 'quality-keep': ['保留当前线路','Kept current route'],
+  'quality-switch': ['画面切到更优直连','Playback switched to a better direct path']
 };
 function PunchHistory({coordinator}: {coordinator: ConnectionHistory}) {
   const rows = useSyncExternalStore(coordinator.subscribe,coordinator.history);

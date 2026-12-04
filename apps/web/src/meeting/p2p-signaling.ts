@@ -122,6 +122,13 @@ export class P2pSignalingClient {
   isPunchActive(peer: string, generation: string) { return this.punch.active(peer,generation); }
   ipv4RecoveryUntil(peer: string, generation: string) { return this.punch.ipv4RecoveryUntil(peer, generation); }
   punchRoundWindow(peer: string, generation: string) { return this.punch.roundWindow(peer, generation); }
+  supportsNativeProbeRounds() { return getClientSnapshot().info?.p2pProbeRound === 1; }
+  recordQualityProbe(record: Parameters<PunchCoordinator['recordQualityProbe']>[0]): void {
+    this.punch.recordQualityProbe(record);
+  }
+  nativeDirectPath(peer: string, generation: string, address: string, port: number) {
+    return this.punch.nativeDirectPath(peer, generation, address, port);
+  }
   private readonly createWebSocket: (url: string) => P2pWebSocket;
   private readonly pageLocation: { protocol: string; host: string };
   private readonly heartbeatIntervalMs: number;
@@ -136,6 +143,7 @@ export class P2pSignalingClient {
   private iceRestartSupported = false;
   private routeRetrySupported = false;
   private handoverSupported = false;
+  private qualityHandoverSupported = false;
   private closed = false;
   private connectPromise?: Promise<void>;
   private resolveConnect?: () => void;
@@ -240,8 +248,12 @@ export class P2pSignalingClient {
 
   supportsHandover(): boolean { return this.handoverSupported; }
 
+  supportsQualityHandover(): boolean { return this.qualityHandoverSupported; }
+
   sendHandover(to: string, handover: P2pHandover): boolean {
     if (!this.ready || !this.handoverSupported || this.closed) return false;
+    if (handover.action === 'prepare' && (handover.qualityProbe || handover.nativeOnly || handover.route === 'ipv6-direct')
+      && !this.qualityHandoverSupported) return false;
     this.sendEphemeral({ type: 'route-handover', to, ...handover });
     return this.ready;
   }
@@ -316,7 +328,7 @@ export class P2pSignalingClient {
   }
 
   private openSocket(): void {
-    const socket = this.createWebSocket(buildP2pSignalingUrl(this.slug, this.pageLocation) + '?handover=1');
+    const socket = this.createWebSocket(buildP2pSignalingUrl(this.slug, this.pageLocation) + '?handover=1&quality-handover=1');
     this.socket = socket;
     socket.onopen = () => {
       if (!this.ownsSocket(socket)) return;
@@ -381,6 +393,7 @@ export class P2pSignalingClient {
         this.iceRestartSupported = message.iceRestart === true;
         this.routeRetrySupported = message.routeRetry === true;
         this.handoverSupported = message.routeHandover === true;
+        this.qualityHandoverSupported = this.handoverSupported && message.qualityHandover === true;
         this.punchSupported = message.punch === true;
         this.lastPongAt = Date.now();
         this.flushOutboundQueue();
@@ -472,7 +485,9 @@ export class P2pSignalingClient {
         if (!this.ready || !this.handoverSupported || from === undefined) break;
         const handover = message.action === 'prepare'
           ? { action: message.action, generation: message.generation, route: message.route,
-              ...(message.attemptId === undefined ? {} : { attemptId: message.attemptId }) }
+              ...(message.attemptId === undefined ? {} : { attemptId: message.attemptId }),
+              ...(message.qualityProbe === undefined ? {} : { qualityProbe: message.qualityProbe }),
+              ...(message.nativeOnly === undefined ? {} : { nativeOnly: message.nativeOnly }) }
           : { action: message.action, generation: message.generation,
               ...(message.keepProbing === undefined ? {} : { keepProbing: message.keepProbing }) };
         if (Value.Check(P2pHandoverSchema, handover)) this.events.onHandover?.(from, handover as P2pHandover);
@@ -585,6 +600,7 @@ export class P2pSignalingClient {
     this.ready = false;
     this.punchSupported = false;
     this.handoverSupported = false;
+    this.qualityHandoverSupported = false;
     this.punchedOffer = undefined;
     this.enhancedOffers.clear();
     this.punch.reset('signaling-disconnected');

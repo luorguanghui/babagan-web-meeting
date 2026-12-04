@@ -213,6 +213,8 @@ export class PersonalRemoteSession {
 
   private sendHandover = (_peer: string, handover: P2pHandover): boolean =>
     !this.lifetime.signal.aborted && !!this.attachment.routeHandover &&
+    (handover.action !== 'prepare' || (!handover.qualityProbe && !handover.nativeOnly && handover.route !== 'ipv6-direct')
+      || !!this.attachment.qualityHandover) &&
     this.options.send({ type: 'route-handover', sessionId: this.id, ...handover });
 
   private end(reason: 'stopped' | 'unavailable'): void {
@@ -356,6 +358,7 @@ export class PersonalRemoteSession {
       sendRetry: () => this.send({ type: 'retry', sessionId }),
       sendRouteRetry: (_to, iceRestartGeneration, route) => this.send({ type: 'retry', sessionId, iceRestartGeneration, route }),
       supportsHandover: () => !!this.attachment.routeHandover,
+      supportsQualityHandover: () => !!this.attachment.qualityHandover,
       sendHandover: this.sendHandover,
       sendIceRestart: (_to, iceRestartGeneration) => this.send({ type: 'retry', sessionId, iceRestartGeneration }),
       sendBye: () => this.end('unavailable')
@@ -485,6 +488,7 @@ export class PersonalRemoteSession {
           ...this.punch?.hooks,
           supportsRouteRetry: () => !attachment.relayOnly,
           supportsHandover: () => !!attachment.routeHandover,
+          supportsQualityHandover: () => !!attachment.qualityHandover,
           supportsIceRestart: () => true,
           sendOffer: (_to, sdp, generation) => this.sendDescription('offer', sdp, generation),
           sendIce: (_to, candidate, generation) => this.sendIce(candidate, generation),

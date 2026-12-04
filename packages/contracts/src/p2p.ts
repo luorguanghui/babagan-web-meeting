@@ -31,6 +31,60 @@ export type P2pTurnProvider = typeof P2P_TURN_PROVIDERS[number];
 export const P2pRecoveryRouteSchema = Type.Union([Type.Literal('ipv4-direct'), Type.Literal('turn')]);
 export type P2pRecoveryRoute = Static<typeof P2pRecoveryRouteSchema>;
 
+export const P2pHandoverRouteSchema = Type.Union([P2pRecoveryRouteSchema, Type.Literal('ipv6-direct')]);
+export type P2pHandoverRoute = Static<typeof P2pHandoverRouteSchema>;
+type Route = P2pHandoverRoute | 'auto' | undefined;
+
+export function directRouteFamily(route: Route): 'IPv4' | 'IPv6' | undefined {
+  if (route === 'ipv4-direct') return 'IPv4';
+  if (route === 'ipv6-direct') return 'IPv6';
+}
+
+export function isDirectRouteCandidate(candidate: string, family: 'IPv4' | 'IPv6'): boolean {
+  if (/[\r\n]/.test(candidate)) return false;
+  const parts = candidate.trim().split(/\s+/);
+  if (parts.length < 8 || !parts[0].startsWith('candidate:') || parts[6] !== 'typ'
+    || !['host', 'srflx', 'prflx'].includes(parts[7])) return false;
+  const address = parts[4];
+  if (family === 'IPv4') {
+    return /^(?:\d{1,3}\.){3}\d{1,3}$/.test(address) && address.split('.').every(octet => Number(octet) <= 255);
+  }
+  // mDNS, link-local addresses and IPv4-mapped addresses cannot confirm an Internet IPv6 path.
+  if (!/^[23][\da-f]{3}:[\da-f:]+$/i.test(address)) return false;
+  try {
+    return new URL(`http://[${address}]`).hostname.length > 0;
+  } catch {
+    return false;
+  }
+}
+
+export function allowsDirectRouteTrickle(raw: string | null, route: Route): boolean {
+  const family = directRouteFamily(route);
+  if (!family || raw === null) return true;
+  if (raw.startsWith('candidate:')) return isDirectRouteCandidate(raw, family);
+  try {
+    const value = JSON.parse(raw) as { candidate?: unknown } | null;
+    const candidate = value?.candidate;
+    return typeof candidate === 'string' && (candidate === '' || isDirectRouteCandidate(candidate, family));
+  } catch {
+    return false;
+  }
+}
+
+export function directRouteSdp(sdp: string, route: Route): string {
+  const family = directRouteFamily(route);
+  if (!family) return sdp;
+  return sdp.replace(/^a=(candidate:[^\r\n]*|remote-candidates:[^\r\n]*)(?:\r?\n|$)/gm,
+    (line, candidate: string) => isDirectRouteCandidate(candidate, family) ? line : '');
+}
+
+export function stripHandoverIceCandidates(sdp: string): string {
+  return sdp.replace(/^a=(?:(?:candidate|remote-candidates):[^\r\n]*|end-of-candidates)(?:\r?\n|$)/gm, '');
+}
+
+export const P2P_QUALITY_HANDOVER_ATTRIBUTE = 'a=x-babagan-handover-quality:1';
+export const P2P_NATIVE_ONLY_HANDOVER_ATTRIBUTE = 'a=x-babagan-handover-native-only:1';
+
 const IdentitySchema = Type.String({ minLength: 1, maxLength: 256 });
 const ScreenTransportSchema = Type.Union([Type.Literal('peer'), Type.Literal('sfu')]);
 const GenerationSchema = Type.String({ minLength: 1, maxLength: 128 });
@@ -38,8 +92,9 @@ const HandoverAttemptSchema = Type.String({ pattern: '^[a-f0-9-]{36}$' });
 export function p2pHandoverSchema<T extends Record<string, TSchema>>(envelope: T) {
   const shared = { ...envelope, generation: GenerationSchema };
   return Type.Union([
-    Type.Object({ ...shared, action: Type.Literal('prepare'), route: P2pRecoveryRouteSchema,
-      attemptId: Type.Optional(HandoverAttemptSchema) }, { additionalProperties: false }),
+    Type.Object({ ...shared, action: Type.Literal('prepare'), route: P2pHandoverRouteSchema,
+      attemptId: Type.Optional(HandoverAttemptSchema), qualityProbe: Type.Optional(Type.Literal(true)),
+      nativeOnly: Type.Optional(Type.Literal(true)) }, { additionalProperties: false }),
     Type.Object({ ...shared, action: Type.Literal('select'), keepProbing: Type.Optional(Type.Literal(true)) }, { additionalProperties: false })
   ]);
 }
@@ -166,6 +221,7 @@ export const P2pServerMessageSchema = Type.Union([
     iceRestart: Type.Optional(Type.Literal(true)),
     routeRetry: Type.Optional(Type.Literal(true)),
     routeHandover: Type.Optional(Type.Literal(true)),
+    qualityHandover: Type.Optional(Type.Literal(true)),
     screenSfu: Type.Optional(Type.Union([CloudflareSfuPublicationSchema, Type.Null()])),
     peers: Type.Array(Type.Object({
       identity: IdentitySchema,

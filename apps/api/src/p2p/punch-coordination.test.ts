@@ -25,11 +25,11 @@ function fixture(witness?: PunchWitness) {
   const registry = new P2pRoomRegistry();
   registry.configurePunch(stunUrls, witness);
   const share = 'publisher';
-  function join(id: string, observedIp?: string, slug = 'meeting', routeHandover = false) {
+  function join(id: string, observedIp?: string, slug = 'meeting', routeHandover = false, qualityHandover = false) {
     let valid = true;
     const messages: P2pPunchServerMessage[] = [];
     const socket: P2pSocket = { send(raw) { messages.push(JSON.parse(raw)); }, close() {}, on() {} };
-    const session = new P2pSignalingSession({ registry, slug, identity: id, observedIp, socket, nickname: id, routeHandover,
+    const session = new P2pSignalingSession({ registry, slug, identity: id, observedIp, socket, nickname: id, routeHandover, qualityHandover,
       getShareIdentity: () => share, isSessionActive: () => valid });
     session.start();
     return { session, id, messages, revoke() { valid = false; },
@@ -130,6 +130,101 @@ describe('authenticated punch signaling', () => {
     expect(viewer.messages.at(-1)).toMatchObject({ type: 'offer', generation: 'current-round-three' });
     viewer.send({ type: 'answer', to: pub.id, generation: 'current-round-three', punch: true, sdp: 'answer' });
     expect(viewer.starts()).toEqual([expect.objectContaining({ generation: 'current-round-three' })]);
+  });
+
+  it('binds a direct quality handover to the capable pair, requested family and current attempt', () => {
+    const { pub: legacyPub, viewer: legacyViewer, join } = fixture();
+    const pub = join(legacyPub.id, firstIp, 'meeting', true, true);
+    const viewer = join(legacyViewer.id, secondIp, 'meeting', true, true);
+    const outsider = join('outsider', secondIp, 'meeting', true);
+    const base = 'v=0\na=x-babagan-handover:1\na=x-babagan-handover-quality:1\nm=video';
+    const direct = 'candidate:1 1 udp 2130706431 2400::1 51000 typ host';
+    const relay = 'candidate:2 1 udp 2130706431 2400::2 51000 typ relay';
+    const attempt = '99101010-a101-4101-8101-010101010102';
+    const prepare = { type: 'route-handover', to: pub.id, action: 'prepare', generation: 'base',
+      route: 'ipv6-direct', qualityProbe: true, attemptId: attempt } as const;
+    const directFrame = { type: 'ice', generation: 'ipv6', candidate: JSON.stringify({ candidate: direct }) } as const;
+    expect(pub.messages[0]).toMatchObject({ type: 'welcome', qualityHandover: true });
+    expect(outsider.messages[0]).not.toHaveProperty('qualityHandover');
+    pub.send({ type: 'offer', to: viewer.id, generation: 'base', sdp: base });
+    pub.send({ type: 'offer', to: outsider.id, generation: 'base', sdp: base });
+    outsider.send({ type: 'answer', to: pub.id, generation: 'base', sdp: 'answer' });
+    viewer.send({ type: 'answer', to: pub.id, generation: 'base', sdp: 'answer' });
+    outsider.send(prepare);
+    viewer.send({ ...prepare, attemptId: undefined });
+    viewer.send({ ...prepare, route: 'turn' });
+    expect(pub.messages).not.toContainEqual(expect.objectContaining({ type: 'route-handover' }));
+    viewer.send(prepare);
+    expect(pub.messages.at(-1)).toMatchObject({ from: viewer.id, route: 'ipv6-direct', qualityProbe: true, attemptId: attempt });
+
+    const offer = (generation: string, route: string, attemptId = attempt, candidate = direct, punch?: true) =>
+      pub.send({ type: 'offer', to: viewer.id, generation, punch,
+        sdp: `v=0\na=x-babagan-handover-from:base\na=x-babagan-handover-attempt:${attemptId}\na=x-babagan-ice-route:${route}\nm=video\na=${candidate}\n` });
+    const beforeOffers = viewer.messages.length;
+    offer('wrong-family', 'ipv4-direct');
+    offer('wrong-attempt', 'ipv6-direct', attempt.replace(/2$/, '3'));
+    offer('relayed', 'ipv6-direct', attempt, relay);
+    offer('punched', 'ipv6-direct', attempt, direct, true);
+    pub.send({ ...directFrame, to: viewer.id, generation: 'wrong-attempt' });
+    expect(viewer.messages).toHaveLength(beforeOffers);
+    offer('ipv6', 'ipv6-direct');
+    expect(viewer.messages.at(-1)).toMatchObject({ type: 'offer', generation: 'ipv6' });
+    pub.send({ type: 'answer', to: viewer.id, generation: 'ipv6', sdp: `v=0\nm=video\na=${direct}\n` });
+    expect(viewer.messages.at(-1)).toMatchObject({ type: 'offer', generation: 'ipv6' });
+
+    const beforeAnswer = pub.messages.length;
+    viewer.send({ type: 'answer', to: pub.id, generation: 'ipv6', sdp: `v=0\nm=video\na=${relay}\n` });
+    viewer.send({ ...directFrame, to: pub.id, candidate: relay });
+    expect(pub.messages).toHaveLength(beforeAnswer);
+    viewer.send({ type: 'answer', to: pub.id, generation: 'ipv6', sdp: `v=0\nm=video\na=${direct}\n` });
+    viewer.send({ ...directFrame, to: pub.id });
+    expect(pub.messages.at(-1)).toMatchObject({ type: 'ice', generation: 'ipv6', candidate: directFrame.candidate });
+    pub.send({ ...directFrame, to: viewer.id, candidate: relay });
+    expect(viewer.messages.at(-1)).toMatchObject({ type: 'offer', generation: 'ipv6' });
+    pub.send({ ...directFrame, to: viewer.id });
+    expect(viewer.messages.at(-1)).toMatchObject({ type: 'ice', generation: 'ipv6', candidate: directFrame.candidate });
+    expect(viewer.starts()).toHaveLength(0);
+  });
+
+  it('permits only authenticated punch candidates in a native-only quality negotiation', () => {
+    const { pub: legacyPub, viewer: legacyViewer, join } = fixture();
+    const pub = join(legacyPub.id, firstIp, 'meeting', true, true);
+    const viewer = join(legacyViewer.id, secondIp, 'meeting', true, true);
+    const attemptId = '99101010-a101-4101-8101-010101010102';
+    const prepare = { type: 'route-handover', to: pub.id, action: 'prepare', generation: 'base', route: 'ipv4-direct',
+      qualityProbe: true, nativeOnly: true, attemptId } as const;
+    pub.send({ type: 'offer', to: viewer.id, generation: 'base',
+      sdp: 'v=0\na=x-babagan-handover:1\na=x-babagan-handover-quality:1\nm=video' });
+    viewer.send({ type: 'answer', to: pub.id, generation: 'base', sdp: 'answer' });
+    const beforePrepare = pub.messages.length;
+    viewer.send({ ...prepare, route: 'ipv6-direct' });
+    viewer.send({ ...prepare, qualityProbe: undefined });
+    expect(pub.messages).toHaveLength(beforePrepare);
+    viewer.send(prepare);
+    expect(pub.messages.at(-1)).toMatchObject({ type: 'route-handover', qualityProbe: true, nativeOnly: true });
+    const sdp = `v=0\na=x-babagan-handover-from:base\na=x-babagan-handover-attempt:${attemptId}\n`
+      + 'a=x-babagan-ice-route:ipv4-direct\na=x-babagan-handover-native-only:1\nm=video\n';
+    const candidate = 'candidate:1 1 udp 2130706431 192.0.2.1 51000 typ host';
+    const offer = { type: 'offer', to: viewer.id, generation: 'probe', sdp, punch: true } as const;
+    const beforeOffer = viewer.messages.length;
+    pub.send({ ...offer, generation: 'regular', sdp: sdp + 'a=' + candidate + '\n' });
+    pub.send({ ...offer, generation: 'unenhanced', punch: undefined });
+    expect(viewer.messages).toHaveLength(beforeOffer);
+    pub.send(offer);
+    expect(viewer.messages.at(-1)).toMatchObject({ type: 'offer', generation: 'probe', punch: true });
+    const answer = { type: 'answer', to: pub.id, generation: 'probe', punch: true, sdp: 'answer' } as const;
+    const beforeAnswer = pub.messages.length;
+    viewer.send({ ...answer, sdp: 'v=0\nm=video\na=end-of-candidates\n' });
+    viewer.send({ type: 'ice', to: pub.id, generation: 'probe', candidate });
+    pub.send({ type: 'ice', to: viewer.id, generation: 'probe', candidate });
+    expect(viewer.messages).toHaveLength(beforeOffer + 1);
+    expect(pub.messages).toHaveLength(beforeAnswer);
+    viewer.send(answer);
+    expect(viewer.starts()).toEqual([expect.objectContaining({ generation: 'probe' })]);
+    viewer.send({ type: 'route-handover', to: pub.id, action: 'select', generation: 'base' });
+    const beforeReplay = pub.messages.length;
+    viewer.send(prepare);
+    expect(pub.messages).toHaveLength(beforeReplay);
   });
 
   it('waits for matching offer/answer capabilities and a direct-capable route', () => {

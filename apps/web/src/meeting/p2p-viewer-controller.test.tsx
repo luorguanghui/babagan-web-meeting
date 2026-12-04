@@ -136,10 +136,10 @@ function statsReport(
       id: 'pair', type: 'candidate-pair', timestamp: 1, state: 'succeeded',
       localCandidateId: 'local', remoteCandidateId: 'remote'
     } as RTCStats],
-    ['local', { id: 'local', type: 'local-candidate', timestamp: 1, candidateType, address } as RTCStats],
-    ['remote', { id: 'remote', type: 'remote-candidate', timestamp: 1, candidateType: 'host', address } as RTCStats],
+    ['local', { id: 'local', type: 'local-candidate', timestamp: 1, candidateType, address, protocol: 'udp' } as RTCStats],
+    ['remote', { id: 'remote', type: 'remote-candidate', timestamp: 1, candidateType: 'host', address, protocol: 'udp' } as RTCStats],
     ['video', {
-      id: 'video', type: 'inbound-rtp', timestamp: 1, kind: 'video', bytesReceived, framesDecoded,
+      id: 'video', type: 'inbound-rtp', timestamp: Date.now(), ssrc: 100, kind: 'video', bytesReceived, framesDecoded,
       ...counters
     } as RTCStats]
   ]) as unknown as RTCStatsReport;
@@ -464,6 +464,68 @@ describe('p2p viewer controller', () => {
   const relay = 'candidate:3 1 udp 1 198.51.100.5 5000 typ relay';
   const handoverOffer = (route: string, base?: string) => routeOffer(route).replace('m=video',
     'a=x-babagan-handover:1\r\n' + (base ? `a=x-babagan-handover-from:${base}\r\n` : '') + 'm=video');
+
+  const qualityOffer = (route: string, base?: string, attemptId?: string) => handoverOffer(route, base)
+    .replace('m=video', 'a=x-babagan-handover-attempts:1\r\na=x-babagan-handover-quality:1\r\n'
+      + (attemptId ? `a=x-babagan-handover-attempt:${attemptId}\r\n` : '') + 'm=video');
+
+  it.each([5, 12])('compares simultaneous direct media and selects only a sustained improvement (%s percent loss)', async loss => {
+    const detach = vi.fn(), attach = vi.fn(() => detach);
+    const {controller, signaling, runHealthCheck} = makeHarness({attachRemoteControl: attach});
+    const handovers = vi.fn<NonNullable<P2pViewerSignaling['sendHandover']>>().mockReturnValue(true);
+    signaling.supportsHandover = () => true;
+    signaling.supportsQualityHandover = () => true;
+    signaling.sendHandover = handovers;
+    await controller.acceptOffer('host', advertiseRemoteControl(qualityOffer('auto')), 'active');
+    const playing = FakeRTCPeerConnection.instances[0];
+    playing.statsAddress = '192.0.2.8';
+    const oldStream = makeStream();
+    playing.fireTrack('video', oldStream).unmute();
+    await runHealthCheck();
+    for (let i = 0; i < 12; ++i) {
+      playing.statsPacketsReceived += 90;
+      playing.statsPacketsLost += 10;
+      playing.statsFrames += 8;
+      await vi.advanceTimersByTimeAsync(1_000);
+      await runHealthCheck();
+    }
+    const request = handovers.mock.calls.at(-1)?.[1];
+    expect(request).toMatchObject({action: 'prepare', route: 'ipv6-direct', qualityProbe: true, generation: 'active'});
+    if (request?.action !== 'prepare') throw new Error('No quality handover');
+    await controller.acceptOffer('host', advertiseRemoteControl(qualityOffer('ipv6-direct', 'active', request.attemptId)), 'alternate');
+    const pending = FakeRTCPeerConnection.instances[1];
+    pending.statsAddress = '2001:db8::8';
+    const newStream = makeStream();
+    pending.fireTrack('video', newStream).unmute();
+    await runHealthCheck();
+    expect(controller.getStream()).toBe(oldStream);
+    expect(playing.closed).toBe(false);
+    expect(detach).not.toHaveBeenCalled();
+    for (let i = 0; i < 7; ++i) {
+      playing.statsPacketsReceived += 90;
+      playing.statsPacketsLost += 10;
+      playing.statsFrames += 8;
+      pending.statsPacketsReceived += 100 - loss;
+      pending.statsPacketsLost += loss;
+      pending.statsFrames += 8;
+      await vi.advanceTimersByTimeAsync(1_000);
+      await runHealthCheck();
+    }
+    if (loss < 10) {
+      expect(controller.getStream()).toBe(newStream);
+      expect(handovers).toHaveBeenLastCalledWith('host', {action: 'select', generation: 'alternate'});
+      expect(playing.closed).toBe(true);
+      expect(detach).toHaveBeenCalledTimes(1);
+    } else {
+      await vi.advanceTimersByTimeAsync(4_000);
+      expect(controller.getStream()).toBe(oldStream);
+      expect(handovers).toHaveBeenLastCalledWith('host', {action: 'select', generation: 'active'});
+      expect(pending.closed).toBe(true);
+      expect(detach).not.toHaveBeenCalled();
+    }
+    expect(controller.isImprovingRoute()).toBe(false);
+    controller.close();
+  });
 
   it('keeps the initial relay stream up while the original Auto peer finds a direct path', async () => {
     const attachRemoteControl = vi.fn(() => vi.fn());

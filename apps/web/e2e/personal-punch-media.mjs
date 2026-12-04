@@ -1,6 +1,6 @@
 // Two personal device directories, with synthetic enrollment, capture and input sinks.
 // The WebRTC controllers and UDP workers are the product implementations.
-// Usage: node apps/web/e2e/personal-punch-media.mjs PUNCH_FIXTURE TURN_FIXTURE [direct|upgrade|relay-only|blackhole|opening-turn|ipv6-recovery|third-round]
+// Usage: node apps/web/e2e/personal-punch-media.mjs PUNCH_FIXTURE TURN_FIXTURE [direct|upgrade|relay-only|blackhole|opening-turn|ipv6-recovery|third-round|quality-upgrade|quality-keep]
 /* global window, document, RTCPeerConnection */
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
@@ -21,7 +21,8 @@ import { createServer } from 'vite';
 
 const [workerPath, turnPath, scenario = 'direct'] = process.argv.slice(2);
 assert(
-  workerPath && turnPath && ['direct', 'upgrade', 'relay-only', 'blackhole', 'opening-turn', 'ipv6-recovery', 'third-round'].includes(scenario),
+  workerPath && turnPath && ['direct', 'upgrade', 'relay-only', 'blackhole', 'opening-turn', 'ipv6-recovery', 'third-round',
+    'quality-upgrade', 'quality-keep'].includes(scenario),
   'Provide the two fixture binaries and a valid scenario'
 );
 const ip = Object.values(networkInterfaces())
@@ -67,7 +68,9 @@ let browser,
 const relayOnly = scenario === 'relay-only';
 const thirdRound = scenario === 'third-round';
 const openingTurn = scenario === 'opening-turn' || thirdRound;
-const ipv6Recovery = scenario === 'ipv6-recovery';
+const quality = scenario === 'quality-upgrade' || scenario === 'quality-keep';
+const qualityKeep = scenario === 'quality-keep';
+const ipv6Recovery = scenario === 'ipv6-recovery' || quality;
 const handoverEnabled = openingTurn || ipv6Recovery;
 const binding = () => ({ sessionId: punchIds.get(generation), generation, sharer: devices[0].id, viewer: devices[1].id });
 function spawnLocal(file, args, env = process.env) {
@@ -169,6 +172,7 @@ function onSignal(i, msg) {
           iceServers: scenario === 'direct' ? [] : [turn],
           ...(!k && { ticket: captureTicket }),
           ...(handoverEnabled && { routeHandover: true }),
+          ...(quality && { qualityHandover: true }),
           ...(!relayOnly && { punch: true })
         });
       return;
@@ -330,10 +334,10 @@ try {
     page.on('pageerror', (e) => errors.push(e.message));
     await page.goto(origin + '/fixture.html');
     await page.evaluate(
-      async ({ account, device, i }) => {
+      async ({ account, device, i, quality, qualityKeep }) => {
         const PCs = [];
         let degraded = false;
-        let received = 0, lost = 0;
+        let received = 0, lost = 0, alternateReceived = 0, alternateLost = 0;
         window.degradeInitial = () => { degraded = true; };
         const Original = RTCPeerConnection;
         window.RTCPeerConnection = class extends Original {
@@ -343,11 +347,20 @@ try {
           }
           async getStats(...args) {
             const report = await super.getStats(...args);
-            if (!degraded || this !== PCs[0]) return report;
+            if (!degraded) return report;
+            if (quality && this === PCs[1]) {
+              const loss = qualityKeep ? 12 : 5;
+              alternateReceived += 100 - loss;
+              alternateLost += loss;
+              return new Map([...report].map(([id, stat]) => [id,
+                stat.type === 'inbound-rtp' && stat.kind === 'video'
+                  ? { ...stat, packetsReceived: alternateReceived, packetsLost: alternateLost } : stat]));
+            }
+            if (this !== PCs[0]) return report;
             // Keep real RTP playing on the initial peer. Inject the stats a
             // lossy IPv6 route would report to exercise the recovery policy.
-            received += 100;
-            lost += 40;
+            received += quality ? 90 : 100;
+            lost += quality ? 10 : 40;
             return new Map([...report].map(([id, stat]) => {
               if (stat.type === 'local-candidate' || stat.type === 'remote-candidate') {
                 return [id, { ...stat, address: '2001:db8::7', candidateType: 'host' }];
@@ -415,7 +428,7 @@ try {
         };
         dir.start();
       },
-      { account, device: devices[i], i }
+      { account, device: devices[i], i, quality, qualityKeep }
     );
   }
   await wait(
@@ -446,6 +459,7 @@ try {
     );
     assert(during.frames > before.frames);
     assert(handovers.some(msg => msg.action === 'prepare' && msg.route === 'ipv4-direct' && msg.generation === baseGeneration));
+    if (quality) assert(handovers.some(msg => msg.action === 'prepare' && msg.qualityProbe === true));
   }
   if (openingTurn) {
     assert.equal(before.livePeers, 2);
@@ -491,17 +505,20 @@ try {
     snapshot((s) => {
       if (s.control !== 'active' || s.frames < (before?.frames ?? 0) + 5) return false;
       if (relayOnly) return s.path?.includes('relay') && s.events.length === 0;
+      if (qualityKeep) return s.visiblePeer === 0 && !s.improvingRoute
+        && s.events.some(r => r.stage === 'quality-keep' && r.detail?.includes('10.0% → 12.0%'));
       if (scenario === 'blackhole')
         return s.path?.includes('relay') && s.events.some((r) => r.detail === 'media-preflight-timeout');
-      return s.path && !s.path.includes('relay') && s.events.some((r) => r.stage === 'media');
+      return s.path && !s.path.includes('relay') && s.events.some((r) => r.stage === 'media')
+        && (!quality || s.events.some(r => r.stage === 'quality-switch' && r.detail?.includes('10.0% → 5.0%')));
     })
   );
   assert.equal(result.pcCount, thirdRound ? 4 : handoverEnabled ? 2 : 1);
   assert.equal(result.livePeers, 1);
   if (handoverEnabled) {
     assert.equal(result.improvingRoute, false);
-    assert(handovers.some(msg => msg.action === 'select' && msg.generation === generation && !msg.keepProbing));
-    assert.equal(result.visiblePeer, thirdRound ? 3 : openingTurn ? 0 : 1);
+    assert(handovers.some(msg => msg.action === 'select' && msg.generation === (qualityKeep ? baseGeneration : generation) && !msg.keepProbing));
+    assert.equal(result.visiblePeer, thirdRound ? 3 : openingTurn || qualityKeep ? 0 : 1);
   }
   assert.equal(screenRequests, 1);
   await pages[1].evaluate(() => {

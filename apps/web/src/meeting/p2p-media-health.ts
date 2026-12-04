@@ -2,6 +2,31 @@ import { selectedCandidateAddressFamily } from './webrtc-stats.js';
 
 export type P2pTransportPath = 'direct' | 'relay' | 'unknown';
 
+export interface P2pDirectPath {
+  addressFamily: 'IPv4' | 'IPv6';
+  protocol: 'udp';
+  localAddress?: string;
+  /** Local host or base address, when exposed. Comparable to a native socket's local interface. */
+  localInterfaceAddress?: string;
+  remoteAddress?: string;
+  /** Port of the selected remote endpoint. Excluded when comparing distinct paths. */
+  remotePort?: number;
+}
+
+interface InboundVideoCounters {
+  id: string;
+  timestamp: number;
+  ssrc: number;
+  trackIdentifier?: string;
+  bytesReceived?: number;
+  framesDecoded?: number;
+  packetsReceived?: number;
+  packetsLost?: number;
+  freezeCount?: number;
+  totalFreezesMs?: number;
+  jitterMs?: number;
+}
+
 export interface P2pMediaHealth {
   path: P2pTransportPath;
   addressFamily?: 'IPv4' | 'IPv6';
@@ -11,6 +36,16 @@ export interface P2pMediaHealth {
   packetsReceived: number;
   packetsLost: number;
   freezeCount: number;
+  /** Selected UDP endpoints for local comparison only. Never include these in telemetry. */
+  directPath?: P2pDirectPath;
+  pairCounterId?: string;
+  pairBytesReceived?: number;
+  pairPacketsReceived?: number;
+  iceRoundTripTimeMs?: number;
+  iceResponsesReceived?: number;
+  remoteRoundTripTimeMs?: number;
+  remoteRttMeasurements?: number;
+  inboundVideo?: InboundVideoCounters;
 }
 
 /** Sender-side encoder telemetry used for degradation adaptation. */
@@ -40,7 +75,10 @@ export function inspectP2pMediaHealth(report: RTCStatsReport): P2pMediaHealth {
   let selectedPairId: string | undefined;
   let videoTransportId: string | undefined;
   let fallbackPair: StatsRecord | undefined;
+  let selectedTransportCount = 0;
+  const nominatedPairs: StatsRecord[] = [];
   const nominatedByTransport = new Map<string, StatsRecord>();
+  const inboundVideo: StatsRecord[] = [];
   let bytesReceived = 0;
   let framesDecoded = 0;
   let packetsReceived = 0;
@@ -51,16 +89,19 @@ export function inspectP2pMediaHealth(report: RTCStatsReport): P2pMediaHealth {
     const stat = entry as StatsRecord;
     if (stat.type === 'transport' && typeof stat.selectedCandidatePairId === 'string') {
       selectedPairId = stat.selectedCandidatePairId;
+      selectedTransportCount++;
     }
     if (stat.type === 'candidate-pair'
       && stat.state === 'succeeded'
       && (stat.nominated === true || stat.selected === true)) {
       fallbackPair = stat;
+      nominatedPairs.push(stat);
       if (typeof stat.transportId === 'string') nominatedByTransport.set(stat.transportId, stat);
     }
     if (stat.type === 'inbound-rtp'
       && stat.isRemote !== true
       && (stat.kind === 'video' || stat.mediaType === 'video')) {
+      inboundVideo.push(stat);
       if (typeof stat.transportId === 'string') videoTransportId = stat.transportId;
       if (typeof stat.bytesReceived === 'number') bytesReceived += stat.bytesReceived;
       if (typeof stat.framesDecoded === 'number') framesDecoded += stat.framesDecoded;
@@ -93,7 +134,100 @@ export function inspectP2pMediaHealth(report: RTCStatsReport): P2pMediaHealth {
   if (local.candidateType === 'relay' || remote.candidateType === 'relay') path = 'relay';
   else if ([local, remote].every(candidate => candidate.candidateType === 'host' || candidate.candidateType === 'srflx'
     || candidate.candidateType === 'prflx')) path = 'direct';
-  return { path, pairId: pair.id, addressFamily: selectedCandidateAddressFamily(local, remote), ...counters };
+  const result: P2pMediaHealth = { path, pairId: pair.id,
+    addressFamily: selectedCandidateAddressFamily(local, remote), ...counters };
+  const matchingNominations = nominatedPairs.filter(stat => !videoTransportId || stat.transportId === videoTransportId);
+  const actualSelection = (selectedPairId === pair.id && (videoTransportId !== undefined || selectedTransportCount === 1))
+    || (!selectedPairId && (pair.selected === true || matchingNominations.length === 1));
+  if (pair.type !== 'candidate-pair' || pair.state !== 'succeeded' || !actualSelection) return result;
+
+  const directPath = path === 'direct' ? selectedUdpPath(local, remote) : undefined;
+  if (directPath) {
+    result.directPath = directPath;
+    result.addressFamily = directPath.addressFamily;
+  }
+  const pairBytesReceived = nonnegative(pair.bytesReceived);
+  if (pairBytesReceived !== undefined) result.pairBytesReceived = pairBytesReceived;
+  const pairPacketsReceived = nonnegative(pair.packetsReceived);
+  if (pairPacketsReceived !== undefined) result.pairPacketsReceived = pairPacketsReceived;
+  const iceRtt = milliseconds(pair.currentRoundTripTime);
+  if (iceRtt) result.iceRoundTripTimeMs = iceRtt;
+  const iceResponses = nonnegative(pair.responsesReceived);
+  if (iceResponses !== undefined) result.iceResponsesReceived = iceResponses;
+  // Browser stats IDs, candidate ports and SSRCs are local counter identities. An ICE
+  // restart can replace them even if the address path remains the same.
+  if (directPath) result.pairCounterId = JSON.stringify([pair.id, local.id, local.port, remote.id, remote.port]);
+
+  const video = inboundVideo.length === 1 ? inboundVideo[0] : undefined;
+  const ssrc = nonnegative(video?.ssrc);
+  const timestamp = nonnegative(video?.timestamp);
+  if (video && ssrc !== undefined && timestamp !== undefined) {
+    result.inboundVideo = { id: video.id, timestamp, ssrc,
+      trackIdentifier: typeof video.trackIdentifier === 'string' ? video.trackIdentifier : undefined,
+      bytesReceived: nonnegative(video.bytesReceived), framesDecoded: nonnegative(video.framesDecoded),
+      packetsReceived: nonnegative(video.packetsReceived), packetsLost: finite(video.packetsLost),
+      freezeCount: nonnegative(video.freezeCount), totalFreezesMs: milliseconds(video.totalFreezesDuration),
+      jitterMs: milliseconds(video.jitter) };
+    const remoteVideo = typeof video.remoteId === 'string' ? report.get(video.remoteId) as StatsRecord | undefined
+      : Array.from(report.values()).find((stat: StatsRecord) => stat.type === 'remote-outbound-rtp' && stat.localId === video.id) as StatsRecord | undefined;
+    if (remoteVideo?.type === 'remote-outbound-rtp') {
+      const remoteRtt = milliseconds(remoteVideo.roundTripTime);
+      if (remoteRtt) result.remoteRoundTripTimeMs = remoteRtt;
+      const remoteMeasurements = nonnegative(remoteVideo.roundTripTimeMeasurements);
+      if (remoteMeasurements !== undefined) result.remoteRttMeasurements = remoteMeasurements;
+    }
+  }
+  return result;
+}
+
+function selectedUdpPath(local: StatsRecord, remote: StatsRecord): P2pDirectPath | undefined {
+  if (typeof local.protocol !== 'string' || local.protocol.toLowerCase() !== 'udp'
+    || typeof remote.protocol !== 'string' || remote.protocol.toLowerCase() !== 'udp') return;
+  const localAddress = normalizedIpAddress(local.address) ?? normalizedIpAddress(local.ip);
+  const remoteAddress = normalizedIpAddress(remote.address) ?? normalizedIpAddress(remote.ip);
+  if (localAddress && remoteAddress && localAddress.family !== remoteAddress.family) return;
+  const addressFamily = localAddress?.family ?? remoteAddress?.family;
+  if (!addressFamily) return;
+  const localInterface = local.candidateType === 'host' ? localAddress : normalizedIpAddress(local.relatedAddress);
+  const remotePort = typeof remote.port === 'number' && Number.isInteger(remote.port) && remote.port > 0 && remote.port <= 65_535
+    ? remote.port : undefined;
+  return { addressFamily, protocol: 'udp', localAddress: localAddress?.ip,
+    localInterfaceAddress: localInterface?.family === addressFamily ? localInterface.ip : undefined,
+    remoteAddress: remoteAddress?.ip, remotePort };
+}
+
+export function normalizedIpAddress(value: unknown): { family: P2pDirectPath['addressFamily']; ip: string } | undefined {
+  // Obfuscated or missing addresses cannot prove distinct paths on two connections.
+  if (typeof value !== 'string') return;
+  const literal = value.trim().replace(/^\[(.+)\]$/, '$1');
+  if (/^(?:\d{1,3}\.){3}\d{1,3}$/.test(literal)) {
+    const octets = literal.split('.').map(Number);
+    if (octets.every(octet => octet <= 255) && octets.some(octet => octet > 0)) return { family: 'IPv4', ip: octets.join('.') };
+  }
+  if (!literal.includes(':') || !/^[0-9a-f:.]+$/i.test(literal)) return;
+  try {
+    const ip = new URL(`http://[${literal}]`).hostname.slice(1, -1);
+    if (ip === '::' || ip === '::ffff:0:0') return;
+    const mapped = /^::ffff:([0-9a-f]+):([0-9a-f]+)$/.exec(ip);
+    if (!mapped) return { family: 'IPv6', ip };
+    const high = Number.parseInt(mapped[1], 16);
+    const low = Number.parseInt(mapped[2], 16);
+    return { family: 'IPv4', ip: [high >> 8, high & 255, low >> 8, low & 255].join('.') };
+  } catch { return undefined; }
+}
+
+function finite(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
+
+function nonnegative(value: unknown): number | undefined {
+  const number = finite(value);
+  return number === undefined || number < 0 ? undefined : number;
+}
+
+function milliseconds(value: unknown): number | undefined {
+  const seconds = nonnegative(value);
+  return seconds === undefined ? undefined : Math.round(seconds * 100_000) / 100;
 }
 
 /**

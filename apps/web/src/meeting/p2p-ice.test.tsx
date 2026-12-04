@@ -2,11 +2,16 @@ import { describe, expect, it } from 'vitest';
 
 import {
   allowsIpv4DirectTrickle,
+  allowsDirectRouteTrickle,
+  advertiseRouteHandover,
+  directRouteFamily,
+  directRouteSdp,
   directIceServers,
   ipv4DirectSdp,
   iceCandidateMediaIndex,
   iceConfigurationExpiresSoon,
-  normalizeP2pIceServerConfiguration
+  normalizeP2pIceServerConfiguration,
+  supportsQualityHandover
 } from './p2p-ice.js';
 
 describe('IPv4 direct negotiation', () => {
@@ -25,6 +30,31 @@ describe('IPv4 direct negotiation', () => {
     expect(directIceServers([{urls: 'turns:relay.test'}, {urls: ['stun:stun.test', 'stun:[2001:db8::1]:3478', 'turn:relay.test']}]))
       .toEqual([{urls: ['stun:stun.test']}]);
   });
+});
+
+it('offers an optional quality capability with a literal, global IPv6 route', () => {
+  const direct = 'candidate:1 1 udp 2130706431 240e:390:901:832a::1 51000 typ host';
+  const rejected = [
+    'candidate:2 1 udp 800 ::ffff:192.0.2.1 51000 typ host',
+    'candidate:3 1 udp 700 192.0.2.4 51000 typ srflx',
+    'candidate:4 1 udp 600 unresolved.local 51000 typ host',
+    'candidate:5 1 udp 500 240e::2 51000 typ relay',
+    'candidate:6 1 udp 400 fe80::1 51000 typ host',
+    'candidate:7 1 udp 300 240e:12345::2 51000 typ host'
+  ];
+  const offer = 'v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\n';
+  const sdp = offer + [...rejected, direct, 'end-of-candidates'].map(line => 'a=' + line + '\r\n').join('');
+  expect(directRouteFamily('ipv6-direct')).toBe('IPv6');
+  expect(directRouteFamily('turn')).toBeUndefined();
+  expect(supportsQualityHandover(advertiseRouteHandover(offer, true))).toBe(true);
+  expect(supportsQualityHandover(advertiseRouteHandover(offer))).toBe(false);
+  expect(directRouteSdp(sdp, 'ipv6-direct')).toBe(offer + 'a=' + direct + '\r\na=end-of-candidates\r\n');
+  for (const candidate of rejected) {
+    expect(allowsDirectRouteTrickle(JSON.stringify({ candidate }), 'ipv6-direct')).toBe(false);
+  }
+  for (const candidate of [null, JSON.stringify({ candidate: '' }), direct]) {
+    expect(allowsDirectRouteTrickle(candidate, 'ipv6-direct')).toBe(true);
+  }
 });
 
 it('uses a bare ICE candidate only if the SDP has one identifiable transport', () => {

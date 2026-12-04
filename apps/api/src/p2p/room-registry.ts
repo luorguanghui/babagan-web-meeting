@@ -23,6 +23,7 @@ interface P2pRoomEntry extends PunchParticipant {
   nickname: string;
   socket: P2pSocket;
   routeHandover?: boolean;
+  qualityHandover?: boolean;
 }
 
 /**
@@ -52,7 +53,7 @@ export class P2pRoomRegistry {
     if (!states) this.handovers.set(slug, states = new Map());
     const previous = states.get(viewer);
     if (previous?.sharer === sharer) return previous.state;
-    const state = new RouteHandover();
+    const state = new RouteHandover(!!host.qualityHandover && !!peer.qualityHandover);
     states.set(viewer, { sharer, state });
     return state;
   }
@@ -79,7 +80,8 @@ export class P2pRoomRegistry {
     this.broadcast(slug, { type: 'screen-sfu', publication });
   }
 
-  join(slug: string, identity: string, nickname: string, socket: P2pSocket, participant?: PunchParticipant & { routeHandover?: boolean }): void {
+  join(slug: string, identity: string, nickname: string, socket: P2pSocket,
+    participant?: PunchParticipant & { routeHandover?: boolean; qualityHandover?: boolean }): void {
     const previous = this.rooms.get(slug)?.get(identity);
     if (previous && previous.socket !== socket) this.disconnectParticipant(slug, identity);
     let room = this.rooms.get(slug);

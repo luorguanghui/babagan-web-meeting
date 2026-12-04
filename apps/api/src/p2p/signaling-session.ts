@@ -56,6 +56,7 @@ export class P2pSignalingSession {
   private readonly isSessionActive?: () => boolean;
   private readonly observedIp?: string;
   private readonly routeHandover: boolean;
+  private readonly qualityHandover: boolean;
   private readonly clock: { now(): number };
   private readonly heartbeatTimeoutMs: number;
   private readonly messageRateLimit: { max: number; windowMs: number };
@@ -77,6 +78,7 @@ export class P2pSignalingSession {
     isSessionActive?: () => boolean;
     observedIp?: string;
     routeHandover?: boolean;
+    qualityHandover?: boolean;
     clock?: { now(): number };
     heartbeatTimeoutMs?: number;
     messageRateLimit?: { max: number; windowMs: number };
@@ -90,6 +92,7 @@ export class P2pSignalingSession {
     this.isSessionActive = dependencies.isSessionActive;
     this.observedIp = dependencies.observedIp;
     this.routeHandover = dependencies.routeHandover ?? false;
+    this.qualityHandover = this.routeHandover && dependencies.qualityHandover === true;
     this.clock = dependencies.clock ?? { now: Date.now };
     this.heartbeatTimeoutMs = dependencies.heartbeatTimeoutMs ?? P2P_HEARTBEAT_TIMEOUT_MS;
     this.messageRateLimit = dependencies.messageRateLimit ?? P2P_MESSAGE_RATE_LIMIT;
@@ -100,13 +103,15 @@ export class P2pSignalingSession {
   start(): void {
     if (this.isSessionActive?.() === false) { this.close(P2P_CLOSE_PARTICIPANT_SESSION); return; }
     this.registry.join(this.slug, this.identity, this.nickname, this.socket, {
-      observedIp: this.observedIp, isActive: this.isSessionActive, routeHandover: this.routeHandover
+      observedIp: this.observedIp, isActive: this.isSessionActive, routeHandover: this.routeHandover,
+      qualityHandover: this.qualityHandover
     });
     this.send({
       type: 'welcome',
       ...(this.registry.punch?.available(this.slug, this.identity) && { punch: true }),
       iceRestart: true, routeRetry: true,
       ...(this.routeHandover && { routeHandover: true }),
+      ...(this.qualityHandover && { qualityHandover: true }),
       screenSfu: this.registry.getScreenSfu(this.slug),
       peers: this.registry.listPeers(this.slug).filter((peer) => peer.identity !== this.identity)
     });
@@ -219,8 +224,8 @@ export class P2pSignalingSession {
           this.slug, this.identity, message.to, message.generation, 'offer'))) return;
         const state = this.registry.handover(this.slug, this.identity, message.to);
         const parent = handoverParent(message.sdp), turn = turnDescription(message.sdp);
-        if (parent !== undefined ? !state?.offer(message.generation, parent, turn, handoverAttempt(message.sdp))
-          : state?.baseOffer(message.generation, message.sdp) === false) return;
+        if (parent !== undefined ? !state?.offer(message.generation, parent, message.sdp, !!message.punch)
+          : handoverAttempt(message.sdp) !== undefined || state?.baseOffer(message.generation, message.sdp) === false) return;
         if (this.forward(message) && (parent === undefined || !turn)) {
           this.registry.punch?.offer(this.slug, this.identity, message.to, message.generation, !!message.punch && !turn, parent !== undefined);
         }
@@ -247,18 +252,18 @@ export class P2pSignalingSession {
       case 'answer':
       case 'ice':
       case 'bye': {
-        if (!this.mayTalkTo(message.to) || (message.type === 'answer' && message.punch
-          && (message.to === this.identity || this.getShareIdentity() !== message.to))) {
+        const sharer = this.getShareIdentity();
+        if (!this.mayTalkTo(message.to) || (message.type === 'answer'
+          && (message.to === this.identity || sharer !== message.to))) {
           this.sendError('P2P_FORBIDDEN', 'P2P signaling is limited to the screen sharer');
           return;
         }
         if (message.type === 'answer' && message.punch && (!message.generation || !this.registry.punch?.acceptsDescription(
           this.slug, message.to, this.identity, message.generation, 'answer'))) return;
-        const sharer = this.getShareIdentity();
         const viewer = sharer === this.identity ? message.to : this.identity;
         const state = sharer ? this.registry.handover(this.slug, sharer, viewer) : undefined;
-        if (message.type === 'answer' && sharer === message.to && state?.answer(message.generation) === false) return;
-        if (message.type === 'ice' && state?.canRelay(message.generation) === false) return;
+        if (message.type === 'answer' && sharer === message.to && state?.answer(message.generation, message.sdp, !!message.punch) === false) return;
+        if (message.type === 'ice' && state?.allowsIce(message.generation, message.candidate) === false) return;
         if (this.forward(message)) {
           if (message.type === 'answer' && this.getShareIdentity() === message.to) {
             this.registry.punch?.answer(this.slug, message.to, this.identity, message.generation, !!message.punch);

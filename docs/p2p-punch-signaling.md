@@ -14,6 +14,14 @@ TURN 播放期间仍会自动尝试第 2、3 轮。每轮使用新的 ICE 代次
 
 整个过程每位观看者最多保留两条媒体连接。播放连接切换后，远控按新会话重新取得授权。握手时支持尝试标识的两端，在 `route-handover` 的 `prepare` 和对应的替代 offer 中携带同一标识，服务端和观看端据此拒绝延迟到达的旧尝试。播放区提示会在后台尝试结束时消失。未协商并行换路的客户端沿用原接续方式。
 
+## 多条直连的质量比较
+
+启用自动选路并协商质量比较能力的会话，首条直连起播稳定后会试探其他直连。当前线路持续丢包、卡顿或延迟升高时，冷却结束后可以再次评估。优先检查另一地址族。有新版原生引擎时，IPv4 候选还可以按网卡与 NAT 观察轮换，使用真实被 ICE 选中的跨网路径。IPv6 需要可通过 ICE 交换的公网字面地址。
+
+旧线路继续播放，最多同时保留一个候选。候选承载相同的实际屏幕媒体，在可比的采样窗口内观察 RTP 丢包、帧率、卡顿、抖动以及可用的 RTT。媒体走 DataChannel 时比较真实接收和解码、渲染计数。连续三个采样窗口获得明确改善才自动切换。地址族和可核对的网卡、对端地址用于辨别线路，仅端口变化不会触发此类切换。候选质量不够、样本不足或比较超时，在原直连可用时继续使用它。
+
+「P2P 连接记录」显示开始比较、保留当前线路或切到更优直连，以及可用的丢包和 RTT 对照。现有生产端口与采样服务适用于这些请求。使用回环测试适配器运行 `personal-punch-media.mjs` 的 `quality-upgrade` 与 `quality-keep` 场景可分别验证改善时切换和候选更差时继续播放。
+
 本地验证可运行 `pnpm exec vitest run apps/api/test/personal-devices.test.ts apps/web/src/meeting/p2p-viewer-controller.test.tsx`。要复现真实 Chromium 视频与远控通道，先按交付说明构建测试专用 UDP 和 TURN 程序，再运行 `node apps/web/e2e/personal-punch-media.mjs <适配器> <TURN> <opening-turn|ipv6-recovery|third-round>`。受控测试使用合成画面和输入接收器，实际键鼠与 Android 设备留给现场验证。[交付说明](2026-12-04-p2p-client-delivery.md)
 
 本地候选包需要配套更新 Web 和 API。已有生日打洞部署沿用现有 UDP witness 与独立 STUN 配置。
