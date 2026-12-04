@@ -52,6 +52,7 @@ namespace Babagan {
     readonly ContextMenuStrip menu = new ContextMenuStrip();
     readonly ToolStripMenuItem startup = new ToolStripMenuItem("开机自启");
     FormWindowState restoreState = FormWindowState.Normal;
+    bool restoringWindow;
     bool exiting;
 
     internal DesktopTray(Form window) {
@@ -68,20 +69,29 @@ namespace Babagan {
     }
 
     internal void ShowWindow() {
-      if (window.WindowState == FormWindowState.Minimized) window.WindowState = restoreState;
-      window.Show();
-      window.Activate();
+      if (restoringWindow) return;
+      restoringWindow = true;
+      try {
+        // A hidden form can retain its native minimized placement. Show it before
+        // changing WindowState so WinForms applies the restore to the real window.
+        window.Show();
+        if (window.WindowState == FormWindowState.Minimized) window.WindowState = restoreState;
+        window.Activate();
+      } finally { restoringWindow = false; }
     }
 
+    internal void HideToTray() { window.Hide(); }
+
     void OnResize(object sender, EventArgs e) {
+      if (restoringWindow) return;
       if (window.WindowState != FormWindowState.Minimized) restoreState = window.WindowState;
-      else if (window.Visible) window.Hide();
+      else if (window.Visible) HideToTray();
     }
 
     internal bool HideOnUserClosing(FormClosingEventArgs e) {
       if (e.CloseReason != CloseReason.UserClosing || exiting) return false;
       e.Cancel = true;
-      window.Hide();
+      HideToTray();
       return true;
     }
 

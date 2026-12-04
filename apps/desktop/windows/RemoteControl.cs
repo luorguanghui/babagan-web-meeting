@@ -14,7 +14,7 @@ using System.Windows.Forms;
 
 namespace Babagan {
   internal sealed class RemoteCaptionButtons {
-    internal const int Up = 0x00A2, ClientUp = 0x0202, Minimize = 8, Maximize = 9;
+    internal const int Up = 0x00A2, ClientUp = 0x0202, Minimize = 8, Maximize = 9, Close = 20;
     private int pressed;
     private Point? pressedPosition;
 
@@ -26,7 +26,7 @@ namespace Babagan {
     internal bool Handle(int message, int hit, bool hasGrant, out int action, Point? ownedPosition = null) {
       action = 0;
       if (IsDown(message)) {
-        pressed = hasGrant && (hit == Minimize || hit == Maximize) ? hit : 0;
+        pressed = hasGrant && (hit == Minimize || hit == Maximize || hit == Close) ? hit : 0;
         pressedPosition = pressed != 0 ? ownedPosition : null;
         return pressed != 0;
       }

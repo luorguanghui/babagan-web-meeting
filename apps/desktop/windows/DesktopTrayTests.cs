@@ -40,11 +40,21 @@ namespace Babagan {
     }
 
     static void CheckWindowLifetime() {
-      using (var window = new Form { Icon = SystemIcons.Application, Opacity = 0, ShowInTaskbar = false })
+      using (var window = new Form { Icon = SystemIcons.Application, Opacity = 0 })
       using (var tray = new DesktopTray(window)) {
         window.FormClosing += (_, e) => tray.HideOnUserClosing(e);
         tray.ShowWindow();
         Check(window.Visible, "Open shows the main window.");
+        var normalBounds = window.Bounds;
+        var originalHandle = window.Handle;
+        window.WindowState = FormWindowState.Minimized;
+        Application.DoEvents();
+        Check(!window.Visible && !window.IsDisposed, "A normal window minimizes to the tray.");
+        tray.ShowWindow();
+        Application.DoEvents();
+        Check(window.Visible && window.WindowState == FormWindowState.Normal && window.Bounds == normalBounds && window.Handle == originalHandle,
+          "The first tray reopen restores the existing normal window to its original bounds.");
+
         window.WindowState = FormWindowState.Maximized;
         window.WindowState = FormWindowState.Minimized;
         Application.DoEvents();
@@ -62,7 +72,9 @@ namespace Babagan {
     }
 
     static void Check(bool condition, string message) {
-      if (!condition) throw new InvalidOperationException(message);
+      if (condition) return;
+      Console.Error.WriteLine(message);
+      throw new InvalidOperationException(message);
     }
   }
 }

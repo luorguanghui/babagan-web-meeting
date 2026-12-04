@@ -370,8 +370,15 @@ namespace Babagan {
       Check(caption.Handle(Down, Minimize, true, out action)
         && !caption.Handle(Cancel, 0, false, out action) && !caption.Handle(Up, Minimize, true, out action),
         "Cancelling window tracking clears the remote caption press");
-      Check(!caption.Handle(Down, Minimize, false, out action) && !caption.Handle(Down, Close, true, out action) && action == 0,
-        "Caption actions without a grant and the close button retain Windows handling");
+      Check(!caption.Handle(Down, Minimize, false, out action) && !caption.Handle(Down, Close, false, out action) && action == 0,
+        "Caption actions without a grant retain Windows handling");
+      Check(caption.Handle(Down, Close, true, out action, point) && action == 0,
+        "An injected close down must return before the captured button-up arrives");
+      Check(caption.Handle(ClientUp, Close, true, out action, point) && action == Close,
+        "The matching close button-up completes the caption action");
+      Check(caption.Handle(Down, Close, true, out action, point)
+        && !caption.Handle(ClientUp, Caption, true, out action, new System.Drawing.Point(101, 51)) && action == 0,
+        "Dragging off the close button does not complete the caption action");
       Check(caption.Handle(Down, Minimize, true, out action) && !caption.Handle(Up, Minimize, false, out action) && action == 0,
         "A release after revocation must not complete the caption press");
     }

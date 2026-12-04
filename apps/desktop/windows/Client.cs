@@ -187,7 +187,7 @@ namespace Babagan {
           message.Result = IntPtr.Zero;
           if (action != 0) Ui(() => {
             if (!remoteControl.HasActiveGrant()) return;
-            if (action == RemoteCaptionButtons.Minimize) WindowState = FormWindowState.Minimized;
+            if (action == RemoteCaptionButtons.Minimize || action == RemoteCaptionButtons.Close) tray.HideToTray();
             else WindowState = WindowState == FormWindowState.Maximized ? FormWindowState.Normal : FormWindowState.Maximized;
           });
           return;
