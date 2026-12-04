@@ -57,7 +57,7 @@ namespace Babagan {
             return (appProxy == null || appProxy.IsBypassed(target)) && WebRequest.GetSystemWebProxy().IsBypassed(target);
           }, deadline.Token), deadline.Token).ConfigureAwait(false);
           if (!direct) throw new PhysicalUpdateUnavailable("Windows 要求更新连接使用代理。物理网络更新暂不可用。");
-          return await OpenOnPhysicalAdapter(target.DnsSafeHost, deadline, token).ConfigureAwait(false);
+          return await OpenOnBoundAdapter(target.DnsSafeHost, deadline, token).ConfigureAwait(false);
         } catch (OperationCanceledException) {
           token.ThrowIfCancellationRequested();
         } catch (NetworkInformationException) {
@@ -67,11 +67,12 @@ namespace Babagan {
       }
     }
 
-    static async Task<PhysicalUpdateConnection> OpenOnPhysicalAdapter(string host, CancellationTokenSource deadline, CancellationToken token) {
+    static async Task<PhysicalUpdateConnection> OpenOnBoundAdapter(string host, CancellationTokenSource deadline, CancellationToken token) {
       var attempts = new List<Tuple<UpdateAdapter, Task<Socket>>>();
       var lifetime = deadline.Token;
       try {
-        foreach (var adapter in PhysicalAdapters()) attempts.Add(Tuple.Create(adapter, Connect(adapter, host, lifetime)));
+        var adapters = await BeforeDeadline(Task.Run(() => BoundAdapters().ToArray(), lifetime), lifetime).ConfigureAwait(false);
+        foreach (var adapter in adapters) attempts.Add(Tuple.Create(adapter, Connect(adapter, host, lifetime)));
         while (attempts.Count != 0) {
           var done = await BeforeDeadline(Task.WhenAny(attempts.Select(candidate => candidate.Item2)), lifetime).ConfigureAwait(false);
           var attempt = attempts.First(candidate => candidate.Item2 == done);
@@ -245,15 +246,19 @@ namespace Babagan {
         Index = index; Ipv4 = ipv4; luid = id; sources = addresses;
       }
 
-      internal bool IsCurrent() { return PhysicalInterfaceId(Index) == luid; }
+      internal bool IsCurrent() { return BoundInterfaceId(Index, sources) == luid; }
       internal bool Owns(Socket socket) {
         var source = socket.LocalEndPoint as IPEndPoint;
-        return source != null && sources.Contains(source.Address) && IsCurrent()
+        return source != null && IsBindableSource(source.Address) && sources.Contains(source.Address) && IsCurrent()
           && (int)socket.GetSocketOption(Level, UnicastInterface) == Index;
       }
     }
 
-    static IEnumerable<UpdateAdapter> PhysicalAdapters() {
+    static bool IsBindableSource(IPAddress address) {
+      return !IPAddress.IsLoopback(address) && !address.IsIPv6LinkLocal;
+    }
+
+    static IEnumerable<UpdateAdapter> BoundAdapters() {
       foreach (var network in NetworkInterface.GetAllNetworkInterfaces()) {
         if (network.OperationalStatus != OperationalStatus.Up) continue;
         IPInterfaceProperties properties;
@@ -265,26 +270,29 @@ namespace Babagan {
         foreach (var ipv4 in new[] { true, false }) {
           if (!network.Supports(ipv4 ? NetworkInterfaceComponent.IPv4 : NetworkInterfaceComponent.IPv6)) continue;
           var family = ipv4 ? AddressFamily.InterNetwork : AddressFamily.InterNetworkV6;
-          var local = sources.Where(address => address.AddressFamily == family
-            && !IPAddress.IsLoopback(address) && !address.IsIPv6LinkLocal).ToArray();
-          if (local.Length == 0) continue;
+          if (!sources.Any(address => address.AddressFamily == family && IsBindableSource(address))) continue;
           int index;
           try { index = ipv4 ? properties.GetIPv4Properties().Index : properties.GetIPv6Properties().Index; }
           catch (NetworkInformationException) { continue; }
-          var luid = PhysicalInterfaceId(index);
-          if (luid != 0) yield return new UpdateAdapter(index, ipv4, luid, local);
+          var luid = BoundInterfaceId(index, sources);
+          if (luid != 0) yield return new UpdateAdapter(index, ipv4, luid, sources);
         }
       }
     }
 
-    static ulong PhysicalInterfaceId(int index) {
+    static ulong BoundInterfaceId(int index, IPAddress[] sources) {
       if (index <= 0) return 0;
       var row = new InterfaceRow { Index = (uint)index, Addresses = new byte[64], Counters = new ulong[20] };
-      if (GetIfEntry2(ref row) != 0 || row.OperStatus != 1 || (row.Flags & 3) != 1) return 0;
-      switch (row.Type) {
-        case 6: case 71: case 243: case 244: return row.Luid;
-        default: return 0;
-      }
+      if (GetIfEntry2(ref row) != 0 || row.Luid == 0) return 0;
+      return CanBindInterface(row.Type, row.OperStatus, row.Flags, () => WindowsPppoeConnection.IsConnected(row.Alias, sources))
+        ? row.Luid : 0;
+    }
+
+    internal static bool CanBindInterface(uint type, uint status, byte flags, Func<bool> activePppoe) {
+      const int HardwareInterface = 1, FilterInterface = 2;
+      if (status != 1 || (flags & FilterInterface) != 0) return false;
+      if (type == (uint)NetworkInterfaceType.Ppp) return activePppoe();
+      return (flags & HardwareInterface) != 0 && (type == 6 || type == 71 || type == 243 || type == 244);
     }
 
     internal static bool IsUpdateAddress(IPAddress address) {
@@ -382,5 +390,89 @@ namespace Babagan {
     }
 
     public void Dispose() { stop.Cancel(); closeSockets.Dispose(); stop.Dispose(); }
+  }
+
+  internal static class WindowsPppoeConnection {
+    const uint BufferTooSmall = 603, RasApiVersion601 = 4;
+
+    internal static bool IsConnected(string adapterAlias, IPAddress[] addresses) {
+      if (String.IsNullOrEmpty(adapterAlias)) return false;
+      var entrySize = Marshal.SizeOf(typeof(RasConnection));
+      var capacity = (uint)entrySize;
+      for (int attempt = 0; attempt < 2; attempt++) {
+        var buffer = Marshal.AllocHGlobal((int)capacity);
+        try {
+          Marshal.WriteInt32(buffer, entrySize);
+          uint count, required = capacity;
+          var result = RasEnumConnectionsW(buffer, ref required, out count);
+          if (result == BufferTooSmall && required > capacity && required <= Int32.MaxValue) {
+            capacity = required;
+            continue;
+          }
+          if (result != 0 || count > capacity / entrySize) return false;
+          for (int i = 0; i < count; i++) {
+            var entry = (RasConnection)Marshal.PtrToStructure(IntPtr.Add(buffer, i * entrySize), typeof(RasConnection));
+            if (MatchesEntry(entry.Name, entry.DeviceType, adapterAlias) && MatchesProjection(entry.Handle, addresses)) return true;
+          }
+          return false;
+        } finally { Marshal.FreeHGlobal(buffer); }
+      }
+      return false;
+    }
+
+    internal static bool MatchesEntry(string entryName, string deviceType, string adapterAlias) {
+      return !String.IsNullOrEmpty(adapterAlias) && String.Equals(deviceType, "PPPoE", StringComparison.OrdinalIgnoreCase)
+        && String.Equals(entryName, adapterAlias, StringComparison.OrdinalIgnoreCase);
+    }
+
+    static bool MatchesProjection(IntPtr connection, IPAddress[] addresses) {
+      // The RAS connection LUID identifies the logon session. Correlate the
+      // interface to the dial-up by its name and negotiated unicast address.
+      var projection = new PppProjection { Version = RasApiVersion601, LinkOptions = new uint[15] };
+      var size = (uint)Marshal.SizeOf(typeof(PppProjection));
+      return RasGetProjectionInfoEx(connection, ref projection, ref size) == 0 && projection.Matches(addresses);
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode, Pack = 4)]
+    struct RasConnection {
+      internal uint Size;
+      internal IntPtr Handle;
+      [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 257)] internal string Name;
+      [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 17)] internal string DeviceType;
+      [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 129)] internal string DeviceName;
+      [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] internal string Phonebook;
+      internal uint SubEntry;
+      internal Guid EntryId;
+      internal uint Flags;
+      internal long LogonLuid;
+      internal Guid CorrelationId;
+    }
+
+    // RAS_PROJECTION_INFO header and its RASPPP_PROJECTION_INFO member.
+    [StructLayout(LayoutKind.Sequential, Pack = 4)]
+    internal struct PppProjection {
+      internal uint Version, Type;
+      internal uint Ipv4Error, Ipv4Address, Ipv4Peer, Ipv4Options, Ipv4PeerOptions;
+      internal uint Ipv6Error;
+      internal ulong Ipv6Identifier, Ipv6PeerIdentifier;
+      [MarshalAs(UnmanagedType.ByValArray, SizeConst = 15)] internal uint[] LinkOptions;
+
+      internal bool Matches(IPAddress[] addresses) {
+        if (Type != 1) return false; // PROJECTION_INFO_TYPE_PPP
+        foreach (var address in addresses) {
+          if (address.AddressFamily == AddressFamily.InterNetwork && Ipv4Error == 0 && Ipv4Address != 0
+            && BitConverter.ToUInt32(address.GetAddressBytes(), 0) == Ipv4Address) return true;
+          if (address.IsIPv6LinkLocal && Ipv6Error == 0 && Ipv6Identifier != 0
+            && BitConverter.ToUInt64(address.GetAddressBytes(), 8) == Ipv6Identifier) return true;
+        }
+        return false;
+      }
+    }
+
+    [DllImport("rasapi32.dll", ExactSpelling = true)]
+    static extern uint RasEnumConnectionsW(IntPtr entries, ref uint bytes, out uint count);
+
+    [DllImport("rasapi32.dll", ExactSpelling = true)]
+    static extern uint RasGetProjectionInfoEx(IntPtr connection, ref PppProjection info, ref uint bytes);
   }
 }

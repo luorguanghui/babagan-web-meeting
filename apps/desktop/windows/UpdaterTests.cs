@@ -37,6 +37,7 @@ namespace Babagan {
         Check(!PhysicalUpdateConnection.IsUpdateAddress(IPAddress.Parse(address)), "Invalid physical update destination accepted: " + address);
       foreach (var address in new[] { "47.110.43.33", "2001:4860::1", "64:ff9b::2f6e:2b21" })
         Check(PhysicalUpdateConnection.IsUpdateAddress(IPAddress.Parse(address)), "Unicast update destination incorrectly rejected: " + address);
+      CheckPppoeRouting();
       var launcher = Path.GetFullPath(Environment.GetCommandLineArgs()[0]);
       ShellIdentity.WriteShortcut(launcher, root);
       var shortcut = Path.Combine(root, ShellIdentity.ShortcutName);
@@ -129,6 +130,38 @@ namespace Babagan {
       Reject(() => VersionStore.Validate(root, new InstalledVersion { current = "versions/../other" }), "Malformed pointer accepted");
       CheckInstallationCleanup(root);
       Console.WriteLine("PASS: " + count + " update signature, origin, path, activity, replay and rollback checks"); return 0;
+    }
+
+    static void CheckPppoeRouting() {
+      const uint Ethernet = 6, Wifi = 71, Ppp = 23, Tunnel = 131, Up = 1;
+      const byte Hardware = 1, Filter = 2;
+      const string Broadband = "宽带连接";
+      var wiredAddress = IPAddress.Parse("100.64.10.42");
+      var otherAddress = IPAddress.Parse("100.64.10.43");
+      var linkLocal = IPAddress.Parse("fe80::1234:5678%42");
+      var ppp = new WindowsPppoeConnection.PppProjection {
+        Type = 1,
+        Ipv4Address = BitConverter.ToUInt32(wiredAddress.GetAddressBytes(), 0),
+        Ipv6Identifier = BitConverter.ToUInt64(linkLocal.GetAddressBytes(), 8)
+      };
+      Func<bool> active = () => WindowsPppoeConnection.MatchesEntry(Broadband, "PPPoE", Broadband)
+        && ppp.Matches(new[] { wiredAddress, linkLocal });
+      Check(PhysicalUpdateConnection.CanBindInterface(Ppp, Up, 0, active),
+        "An active Windows PPPoE dial-up can carry bound updates without a physical flag on its logical interface");
+      Check(PhysicalUpdateConnection.CanBindInterface(Ethernet, Up, Hardware, () => false)
+        && PhysicalUpdateConnection.CanBindInterface(Wifi, Up, Hardware, () => false), "Both physical Ethernet and Wi-Fi remain eligible");
+      Check(!PhysicalUpdateConnection.CanBindInterface(Ppp, Up, 0, () => false)
+        && !PhysicalUpdateConnection.CanBindInterface(Tunnel, Up, 0, active), "Unverified PPP and tunnel adapters remain ineligible");
+      Check(!PhysicalUpdateConnection.CanBindInterface(Ppp, Up, Filter, active)
+        && !PhysicalUpdateConnection.CanBindInterface(Ppp, 2, 0, active), "A filtered or disconnected dial-up is not eligible");
+      Check(!WindowsPppoeConnection.MatchesEntry(Broadband, "vpn", Broadband)
+        && !WindowsPppoeConnection.MatchesEntry(Broadband, "PPPoE", "VPN"), "Dial-up identity is tied to the PPPoE entry and interface alias");
+      Check(!ppp.Matches(new[] { otherAddress }) && ppp.Matches(new[] { linkLocal }),
+        "The adapter needs an address negotiated by the connection, including IPv6-only PPP");
+      ppp.Ipv4Error = ppp.Ipv6Error = 1;
+      Check(!ppp.Matches(new[] { wiredAddress, linkLocal }), "Failed IP negotiations cannot authorize a route");
+      ppp.Type = 2; ppp.Ipv4Error = ppp.Ipv6Error = 0;
+      Check(!ppp.Matches(new[] { wiredAddress, linkLocal }), "An IKEv2 projection cannot identify Ethernet dial-up");
     }
 
     static void CheckInstallationCleanup(string root) {
