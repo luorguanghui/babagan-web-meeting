@@ -4,6 +4,23 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { RemoteControlViewer } from '../meeting/remote-control-viewer.js';
 import { RemoteControlBar, useRemoteControlInput, useRemoteCursorResetAck, type RemoteTouchMode } from './remote-control.js';
 
+// jsdom does not implement the browser dialog top layer.
+function mockNativeDialog() {
+  const proto = HTMLDialogElement.prototype;
+  const showModal = Object.getOwnPropertyDescriptor(proto, 'showModal');
+  const close = Object.getOwnPropertyDescriptor(proto, 'close');
+  Object.defineProperties(proto, {
+    showModal: { configurable: true, value(this: HTMLDialogElement) { this.open = true; this.querySelector('button')?.focus(); } },
+    close: { configurable: true, value(this: HTMLDialogElement) { this.open = false; } }
+  });
+  return () => {
+    if (showModal) Object.defineProperty(proto, 'showModal', showModal);
+    else Reflect.deleteProperty(proto, 'showModal');
+    if (close) Object.defineProperty(proto, 'close', close);
+    else Reflect.deleteProperty(proto, 'close');
+  };
+}
+
 function setup(fullscreen = false, configure?: (video: HTMLVideoElement, viewer: RemoteControlViewer) => void, touchControls = true) {
   const video = document.createElement('video');
   Object.defineProperties(video, {
@@ -454,6 +471,7 @@ it('streams mobile IME characters, compositions, Backspace and Enter directly wi
 });
 
 it('supports direct tap mode on mobile and opens the file transfer panel with semantic progress', () => {
+  const restoreDialog = mockNativeDialog();
   const viewer = new RemoteControlViewer();
   const send = vi.spyOn(viewer, 'sendInput').mockReturnValue(true);
   const sendFiles = vi.spyOn(viewer, 'sendFiles').mockResolvedValue(true);
@@ -497,19 +515,27 @@ it('supports direct tap mode on mobile and opens the file transfer panel with se
     const sample = new File(['hello'], 'note.txt', { type: 'text/plain' });
     fireEvent.change(fileInput, { target: { files: [sample] } });
     expect(sendFiles).toHaveBeenCalledWith([sample], 'auto-save');
-  } finally { view.unmount(); }
+  } finally { view.unmount(); restoreDialog(); }
 });
 
 it('keeps the fullscreen mobile IME surface invisible and opens remote keys only from tools', () => {
+  const exitFullscreen = vi.fn();
   const viewer = new RemoteControlViewer();
   const send = vi.spyOn(viewer, 'sendInput').mockReturnValue(true);
   const keyboardControl = { current: null as import('./remote-control.js').RemoteKeyboardControl | null };
   const view = render(<RemoteControlBar viewer={viewer} status={{ phase: 'active' }} touchMode="pointer"
-    fullscreen touchControls keyboardControl={keyboardControl} onTouchMode={vi.fn()} stopRef={{ current: null }} />);
+    fullscreen touchControls keyboardControl={keyboardControl} onTouchMode={vi.fn()} stopRef={{ current: null }}
+    onExitFullscreen={exitFullscreen} />);
   try {
     act(() => keyboardControl.current!.open(false));
     expect(view.container.querySelector('textarea')).toBeNull();
+    expect(screen.getAllByRole('button')).toHaveLength(1);
+    expect(screen.queryByRole('button', { name: 'Keyboard' })).toBeNull();
 
+    fireEvent.click(screen.getByRole('button', { name: /control tools/i }));
+    fireEvent.click(screen.getByRole('button', { name: 'Exit full screen' }));
+    expect(exitFullscreen).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole('button', { name: /control tools/i }));
     fireEvent.click(screen.getByRole('button', { name: 'Keyboard' }));
     const input = view.container.querySelector('textarea')!;
     expect(input.closest('form')?.className).toBe('remote-control-ime-proxy');
@@ -528,6 +554,7 @@ it('keeps the fullscreen mobile IME surface invisible and opens remote keys only
 });
 
 it('shows the receiver-confirmed folder and collision-renamed file in the transfer receipt', () => {
+  const restoreDialog = mockNativeDialog();
   const viewer = new RemoteControlViewer();
   const directory = 'D:\\Company downloads\\Babagan';
   vi.spyOn(viewer, 'getFileTransfers').mockReturnValue([{
@@ -544,5 +571,47 @@ it('shows the receiver-confirmed folder and collision-renamed file in the transf
     expect(screen.getByText('Saved as note (1).txt')).toBeTruthy();
     expect(screen.getByText(directory)).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Copy path' })).toBeTruthy();
-  } finally { view.unmount(); }
+  } finally { view.unmount(); restoreDialog(); }
+});
+
+it('opens clipboard and files outside the collapsed menu, and returns focus to the dock', () => {
+  const restoreDialog = mockNativeDialog();
+  const viewer = new RemoteControlViewer();
+  const view = render(<RemoteControlBar viewer={viewer} status={{ phase: 'active', clipboard: true, fileTransfer: true }}
+    touchMode="pointer" touchControls onTouchMode={vi.fn()} stopRef={{ current: null }}
+    touchpad={<div role="application" aria-label="Touchpad" />} />);
+  try {
+    const tools = screen.getByRole('button', { name: /control tools/i });
+    const trackpad = screen.getByRole('application', { name: 'Touchpad' });
+    expect(trackpad.closest('.remote-control-console')).toBe(tools.closest('.remote-control-console'));
+    expect(tools.closest('.remote-control-bar')?.contains(trackpad)).toBe(false);
+
+    for (const name of ['Clipboard', 'Files']) {
+      fireEvent.click(tools);
+      fireEvent.click(screen.getByRole('button', { name }));
+      const dialog = screen.getByRole('dialog', { name });
+      expect(dialog.closest('.remote-control-tool-panel')).toBeNull();
+      expect(tools.getAttribute('aria-expanded')).toBe('false');
+      fireEvent(dialog, new Event('cancel', { cancelable: true }));
+      expect(screen.queryByRole('dialog', { name })).toBeNull();
+      expect(document.activeElement).toBe(tools);
+    }
+  } finally { view.unmount(); restoreDialog(); }
+});
+
+it('downloads finished remote files once even if the control toolbar remounts', () => {
+  const viewer = new RemoteControlViewer();
+  const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+  vi.spyOn(viewer, 'getFileTransfers').mockReturnValue([{
+    transferId: 'download', direction: 'download', mode: 'pull', status: 'completed',
+    files: [{ name: 'note.txt', size: 5, transferredBytes: 5 }],
+    totalBytes: 5, transferredBytes: 5, downloads: [{ name: 'note.txt', size: 5, url: 'blob:sample' }]
+  }]);
+  const toolbar = <RemoteControlBar viewer={viewer} status={{ phase: 'active', fileTransfer: true }}
+    touchMode="pointer" touchControls onTouchMode={vi.fn()} stopRef={{ current: null }} />;
+  try {
+    render(toolbar).unmount();
+    render(toolbar).unmount();
+    expect(click).toHaveBeenCalledTimes(1);
+  } finally { click.mockRestore(); }
 });

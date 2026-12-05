@@ -152,6 +152,7 @@ export function ScreenStage({
   const [viewportFullscreen, setViewportFullscreen] = useState(false);
   const isFullscreen = nativeFullscreen || viewportFullscreen;
   const windowsFullscreen = isFullscreen && platform === 'windows';
+  const mobileControls = touchControls && remoteActive && !pipKind && !pipBusy;
   const inputViewer = remoteActive && !pipKind && !pipBusy ? remoteController : undefined;
   const { setPanel, setAnchor, onFocus: onImeFocus, onManualPan } = useRemoteImeViewport(Boolean(inputViewer && touchControls),
     stageRef, mediaHostRef, videoRef);
@@ -357,8 +358,8 @@ export function ScreenStage({
     // afterward. Transfer focus only across those transitions, never on mount.
     const wasFullscreen = previousFullscreenRef.current;
     previousFullscreenRef.current = isFullscreen;
-    if (isFullscreen) fullscreenExitRef.current?.focus({ preventScroll: true });
-    else if (wasFullscreen) fullscreenButtonRef.current?.focus({ preventScroll: true });
+    if (isFullscreen && !wasFullscreen) (fullscreenExitRef.current ?? remoteToolsRef.current)?.focus({ preventScroll: true });
+    else if (!isFullscreen && wasFullscreen) fullscreenButtonRef.current?.focus({ preventScroll: true });
   }, [isFullscreen]);
   const toggleFullscreen = async () => {
     setDisplayMessage(null);
@@ -594,6 +595,7 @@ export function ScreenStage({
     data-orientation={sourceAspectRatio >= 1 ? 'landscape' : 'portrait'}
     data-pip={pipKind ?? undefined}
     data-fullscreen={isFullscreen || undefined}
+    data-mobile-remote-controls={mobileControls || undefined}
     data-viewport-fullscreen={viewportFullscreen || undefined}
     style={stageStyle}
   >
@@ -605,7 +607,7 @@ export function ScreenStage({
       </div>
       {dimensions && <span className="screen-stage-resolution">{dimensions.width} × {dimensions.height}</span>}
     </header>}
-    {hasSource && isFullscreen && <button
+    {hasSource && isFullscreen && !mobileControls && <button
       type="button"
       ref={fullscreenExitRef}
       className="screen-stage-fullscreen-exit"
@@ -657,7 +659,8 @@ export function ScreenStage({
       keyboardControl={keyboardControl} onImePanel={setPanel} onImeFocus={touchControls ? onImeFocus : undefined}
       onManualKeyboard={touchControls ? onManualKeyboard : undefined}
       extraActions={windowsFullscreen ? undefined : remoteControl.extraActions}
-      fullscreen={isFullscreen} touchControls={touchControls} compactFullscreenTools={windowsFullscreen} />}
+      fullscreen={isFullscreen} touchControls={touchControls} compactFullscreenTools={windowsFullscreen}
+      onExitFullscreen={mobileControls && isFullscreen ? () => { void toggleFullscreen(); } : undefined} />}
     {displayMessage && <p className="screen-stage-display-message" role="status">{displayMessage}</p>}
     {hasSource && !windowsFullscreen && children}
   </section>;

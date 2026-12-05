@@ -121,11 +121,16 @@ it('collapses the phone fullscreen tools and clears the ended notification', asy
     const stage = screen.getByRole('region', { name: 'Shared screen stage' });
     Object.assign(stage, { requestFullscreen: undefined, showPopover: vi.fn(), hidePopover: vi.fn() });
     fireEvent.click(screen.getByRole('button', { name: 'View shared screen fullscreen' }));
-    await screen.findByRole('button', { name: 'Exit full screen' });
+    await waitFor(() => expect(stage).toHaveAttribute('data-fullscreen'));
     const tools = screen.getByRole('button', { name: 'Remote control tools' });
+    expect(tools).toHaveFocus();
+    expect(screen.queryByRole('button', { name: 'Exit full screen' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Keyboard' })).not.toBeInTheDocument();
     expect(tools).toHaveAttribute('aria-expanded', 'false');
     expect(screen.queryByRole('button', { name: 'Stop remote control' })).not.toBeInTheDocument();
     fireEvent.click(tools);
+    expect(screen.getByRole('button', { name: 'Exit full screen' })).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Keyboard' })).toBeVisible();
     expect(screen.getByRole('button', { name: 'Stop remote control' })).toBeVisible();
     fireEvent.click(screen.getByRole('button', { name: 'Right click' }));
     expect(tools).toHaveAttribute('aria-expanded', 'false');

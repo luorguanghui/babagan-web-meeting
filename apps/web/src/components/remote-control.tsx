@@ -2,7 +2,7 @@ import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, useSy
   type ClipboardEvent, type CSSProperties, type DragEvent, type HTMLAttributes,
   type PointerEvent, type ReactNode, type RefObject } from 'react';
 import { flushSync } from 'react-dom';
-import { Clipboard, Crosshair, Download, FolderUp, Gamepad2, Image as ImageIcon, Keyboard, MousePointer2,
+import { Clipboard, Crosshair, Download, EllipsisVertical, FolderUp, Gamepad2, Image as ImageIcon, Keyboard, Minimize, MousePointer2,
   MoveVertical, Pointer, SlidersHorizontal, Square, Touchpad, Upload, X } from 'lucide-react';
 
 import { getClientHost } from '../client/client-host.js';
@@ -12,14 +12,16 @@ import { isRemoteClipboardText, isRemoteInstantClipboardText, isRemoteKeyCode, r
   REMOTE_CLIPBOARD_INSTANT_TEXT_LIMIT, REMOTE_CLIPBOARD_TEXT_LIMIT, REMOTE_MAX_COORDINATE, REMOTE_TEXT_LIMIT,
   type RemoteCursorShape, type RemoteEndReason, type RemoteFileTransferMode, type RemoteInput,
   type RemotePosition, type RemoteScreenBounds } from '../meeting/remote-control-protocol.js';
-import type { RemoteControlViewer, RemoteControlViewerStatus } from '../meeting/remote-control-viewer.js';
+import type { RemoteControlViewer, RemoteControlViewerStatus, RemoteFileTransferProgress } from '../meeting/remote-control-viewer.js';
 import type { MobileControlMode } from './mobile-ime-controller.js';
+import { useExitPresence } from './use-exit-presence.js';
 import './remote-control.css';
 
 export type RemoteTouchMode = 'pointer' | 'direct' | 'right' | 'scroll';
 export type RemoteKeyboardControl = { open(focus: boolean): void; close(): void };
 
 const IME_SENTINEL = '\u200B';
+const downloadedTransfers = new WeakSet<RemoteFileTransferProgress>();
 const reasonLabels: Record<RemoteEndReason, MessageKey> = {
   declined: 'remote.declined', busy: 'remote.busy', unavailable: 'remote.disconnected', timeout: 'remote.timeout', ended: 'remote.ended'
 };
@@ -129,7 +131,7 @@ function RemoteControlFeedback({ reason, fullscreen }: { reason: RemoteEndReason
 
 export function RemoteControlBar({ viewer, status, touchMode, onTouchMode, stopRef, toolsRef, touchpad, extraActions,
   fullscreen = false, touchControls = false, compactFullscreenTools = false, keyboardControl, onImePanel, onImeFocus,
-  onManualKeyboard }: {
+  onManualKeyboard, onExitFullscreen }: {
   viewer: RemoteControlViewer;
   status: RemoteControlViewerStatus;
   touchMode: RemoteTouchMode;
@@ -145,13 +147,16 @@ export function RemoteControlBar({ viewer, status, touchMode, onTouchMode, stopR
   onImePanel?: (element: HTMLFormElement | null) => void;
   onImeFocus?: (focused: boolean) => void;
   onManualKeyboard?: () => void;
+  onExitFullscreen?: () => void;
 }) {
   const { t } = useI18n();
   const toolPanelId = useId();
   const [toolsOpen, setToolsOpen] = useState(false);
   const [keysOpen, setKeysOpen] = useState(false);
   const barRef = useRef<HTMLDivElement>(null);
-  const [panel, setPanel] = useState<'keyboard' | 'clipboard' | 'files'>();
+  const [keyboard, setKeyboard] = useState(false);
+  const [details, setDetails] = useState<'clipboard' | 'files' | null>(null);
+  const detailsPresence = useExitPresence(details, 140);
   const [text, setText] = useState('');
   const [liveImeValue, setLiveImeValue] = useState(IME_SENTINEL);
   const [textSent, setTextSent] = useState(false);
@@ -164,6 +169,9 @@ export function RemoteControlBar({ viewer, status, touchMode, onTouchMode, stopR
   const lastSyncedLocalText = useRef('');
   const textInput = useRef<HTMLTextAreaElement>(null);
   const keyboardButton = useRef<HTMLButtonElement>(null);
+  const localToolsButton = useRef<HTMLButtonElement>(null);
+  const toolsButton = toolsRef ?? localToolsButton;
+  const detailsTrigger = useRef<HTMLButtonElement | null>(null);
   const bar = fullscreen ? 'remote-control-floating' : 'remote-control-bar';
   const compact = touchControls || (fullscreen && compactFullscreenTools);
   const systemKeyboardOnly = fullscreen && touchControls;
@@ -171,11 +179,10 @@ export function RemoteControlBar({ viewer, status, touchMode, onTouchMode, stopR
   const ToolIcon = touchMode === 'right' ? Pointer : touchMode === 'scroll' ? MoveVertical
     : touchMode === 'direct' ? Crosshair : SlidersHorizontal;
   const feedback = status.reason && <RemoteControlFeedback key={status.reason} reason={status.reason} fullscreen={fullscreen} />;
-  const keyboard = panel === 'keyboard';
   const activeTransferCount = fileTransfers.filter(item => item.status === 'offering' || item.status === 'transferring').length;
   const remoteFileCount = clipboardState.remoteFiles.length;
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     setToolsOpen(false);
     setKeysOpen(false);
   }, [fullscreen, compact]);
@@ -186,7 +193,10 @@ export function RemoteControlBar({ viewer, status, touchMode, onTouchMode, stopR
       if (event.target instanceof Node && !barRef.current?.contains(event.target)) {
         setToolsOpen(false);
         setKeysOpen(false);
-        setPanel(current => current === 'keyboard' ? current : undefined);
+        if (event.target instanceof Element && event.target.closest('.remote-control-surface, .remote-control-touchpad')) {
+          event.preventDefault();
+          event.stopPropagation();
+        }
       }
     };
     document.addEventListener('pointerdown', dismissOutside, true);
@@ -196,6 +206,25 @@ export function RemoteControlBar({ viewer, status, touchMode, onTouchMode, stopR
     if (!keyboard) return;
     return () => onImeFocus?.(false);
   }, [keyboard, onImeFocus]);
+
+  useEffect(() => {
+    if (status.phase !== 'active') return;
+    for (const item of fileTransfers) {
+      if (item.direction !== 'download' || item.status !== 'completed' || !item.downloads?.length
+        || downloadedTransfers.has(item)) continue;
+      downloadedTransfers.add(item);
+      for (const file of item.downloads) {
+        if (!file.url) continue;
+        const link = document.createElement('a');
+        link.href = file.url;
+        link.download = file.name;
+        link.hidden = true;
+        document.body.append(link);
+        link.click();
+        link.remove();
+      }
+    }
+  }, [fileTransfers, status.phase]);
 
   // Bidirectional automatic clipboard inheritance (16 §4.2 Track A):
   // - PC -> local device on remote clipboard update
@@ -252,7 +281,7 @@ export function RemoteControlBar({ viewer, status, touchMode, onTouchMode, stopR
     if (touchControls && document.activeElement === textInput.current) return;
     flushSync(() => {
       if (touchControls) setLiveImeValue(IME_SENTINEL);
-      setPanel('keyboard');
+      setKeyboard(true);
       if (touchControls && compact) {
         setToolsOpen(false);
         setKeysOpen(false);
@@ -267,7 +296,7 @@ export function RemoteControlBar({ viewer, status, touchMode, onTouchMode, stopR
   const closeKeyboard = useCallback(() => {
     viewer.cancelTextFocus();
     textInput.current?.blur();
-    setPanel(current => current === 'keyboard' ? undefined : current);
+    setKeyboard(false);
   }, [viewer]);
 
   useLayoutEffect(() => {
@@ -279,15 +308,22 @@ export function RemoteControlBar({ viewer, status, touchMode, onTouchMode, stopR
   const dismissKeyboard = () => {
     viewer.cancelTextFocus();
     textInput.current?.blur();
-    setPanel(undefined);
-    (keyboardButton.current ?? toolsRef?.current)?.focus({ preventScroll: true });
+    setKeyboard(false);
+    (keyboardButton.current ?? toolsButton.current)?.focus({ preventScroll: true });
   };
   const closeTools = () => {
     viewer.cancelTextFocus();
     setToolsOpen(false);
     setKeysOpen(false);
-    setPanel(undefined);
-    toolsRef?.current?.focus({ preventScroll: true });
+    setKeyboard(false);
+    toolsButton.current?.focus({ preventScroll: true });
+  };
+  const openDetails = (next: 'clipboard' | 'files', trigger: HTMLButtonElement) => {
+    closeKeyboard();
+    detailsTrigger.current = compact ? toolsButton.current : trigger;
+    setToolsOpen(false);
+    setKeysOpen(false);
+    setDetails(next);
   };
   const selectTouchMode = (mode: RemoteTouchMode) => {
     viewer.cancelTextFocus();
@@ -452,8 +488,18 @@ export function RemoteControlBar({ viewer, status, touchMode, onTouchMode, stopR
       {textSent && <p role="status">{t('remote.textSent')}</p>}
     </form>);
 
+  const keyboardAction = <button ref={keyboardButton} type="button" className="secondary remote-control-toolbar-button"
+    aria-expanded={keyboard} aria-label={t('remote.keyboard')} title={t('remote.keyboard')} onClick={toggleKeyboard}>
+    <Keyboard size={18} aria-hidden="true" /><span>{t('remote.keyboard')}</span>
+  </button>;
+
   const controls = <>
     <div className="remote-control-actions">
+      {systemKeyboardOnly && keyboardAction}
+      {systemKeyboardOnly && onExitFullscreen && <button type="button" className="secondary remote-control-toolbar-button"
+        onClick={() => { closeTools(); onExitFullscreen(); }}>
+        <Minimize size={18} aria-hidden="true" /><span>{t('screen.exitFullscreen')}</span>
+      </button>}
       {!compact && <p role="status" className="remote-control-active-label">{t('remote.active')}</p>}
       {cursor && cursor !== 'video' && <button type="button" className="secondary remote-control-toolbar-button" aria-pressed={gameCursorOnly}
         aria-label={t('remote.gameCursorOnly')} title={t('remote.gameCursorOnly')} onClick={() => viewer.setGameCursorOnly(!gameCursorOnly)}>
@@ -467,23 +513,17 @@ export function RemoteControlBar({ viewer, status, touchMode, onTouchMode, stopR
       <button type="button" className="secondary remote-control-toolbar-button" aria-pressed={touchMode === 'scroll'}
         aria-label={t('remote.scroll')} title={t('remote.scroll')} onClick={() => selectTouchMode('scroll')}>
         <MoveVertical size={18} aria-hidden="true" /><span>{t('remote.scroll')}</span></button></>}
-      {!(compact && touchControls) && <button ref={keyboardButton} type="button" className="secondary remote-control-toolbar-button" aria-expanded={keyboard}
-        aria-label={t('remote.keyboard')} title={t('remote.keyboard')} onClick={toggleKeyboard}>
-        <Keyboard size={18} aria-hidden="true" /><span>{t('remote.keyboard')}</span></button>}
-      {status.clipboard && <button type="button" className="secondary remote-control-toolbar-button" aria-expanded={panel === 'clipboard'}
-        aria-label={t('remote.clipboard')} title={t('remote.clipboard')} onClick={() => {
-          viewer.cancelTextFocus();
-          setKeysOpen(false);
-          setPanel(current => current === 'clipboard' ? undefined : 'clipboard');
-        }}><Clipboard size={18} aria-hidden="true" /><span>{t('remote.clipboard')}</span></button>}
-      {status.fileTransfer && <button type="button" className="secondary remote-control-toolbar-button" aria-expanded={panel === 'files'}
-        aria-label={t('remote.files')} title={t('remote.files')} onClick={() => {
-          viewer.cancelTextFocus();
-          setKeysOpen(false);
-          setPanel(current => current === 'files' ? undefined : 'files');
-        }}><FolderUp size={18} aria-hidden="true" /><span>{t('remote.files')}{activeTransferCount > 0 ? ` (${activeTransferCount})` : remoteFileCount > 0 ? ` (${remoteFileCount})` : ''}</span></button>}
+      {!touchControls && keyboardAction}
+      {status.clipboard && <button type="button" className="secondary remote-control-toolbar-button" aria-haspopup="dialog"
+        aria-label={t('remote.clipboard')} title={t('remote.clipboard')} onClick={event => openDetails('clipboard', event.currentTarget)}>
+        <Clipboard size={18} aria-hidden="true" /><span>{t('remote.clipboard')}</span>
+      </button>}
+      {status.fileTransfer && <button type="button" className="secondary remote-control-toolbar-button" aria-haspopup="dialog"
+        aria-label={t('remote.files')} title={t('remote.files')} onClick={event => openDetails('files', event.currentTarget)}>
+        <FolderUp size={18} aria-hidden="true" /><span>{t('remote.files')}{activeTransferCount > 0 ? ` (${activeTransferCount})` : remoteFileCount > 0 ? ` (${remoteFileCount})` : ''}</span>
+      </button>}
       {systemKeyboardOnly && <button type="button" className="secondary remote-control-toolbar-button"
-        aria-expanded={keysOpen} onClick={() => { setPanel(undefined); setKeysOpen(!keysOpen); }}>
+        aria-expanded={keysOpen} onClick={() => setKeysOpen(!keysOpen)}>
         <Keyboard size={18} aria-hidden="true" /><span>{t('remote.quickKeys')}</span>
       </button>}
       {extraActions}
@@ -491,12 +531,10 @@ export function RemoteControlBar({ viewer, status, touchMode, onTouchMode, stopR
         aria-label={t('remote.stop')} title={t('remote.stop')}><Square size={18} aria-hidden="true" /><span>{t('remote.stop')}</span></button>
     </div>
     {keysOpen && systemKeyboardOnly && quickKeyStrip}
-    {status.clipboard && panel === 'clipboard' && <RemoteClipboardPanel viewer={viewer} status={status} />}
-    {status.fileTransfer && panel === 'files' && <RemoteFileTransferPanel viewer={viewer} />}
     {!touchControls && keyboardPanel}
   </>;
 
-  return <><div ref={barRef} className={`${bar} remote-control-active`} data-touch-controls={touchAttribute} onKeyDown={event => {
+  const toolbar = <div ref={barRef} className={`${bar} remote-control-active`} data-touch-controls={touchAttribute} onKeyDown={event => {
     if (compact && toolsOpen && event.key === 'Escape' && !event.nativeEvent.isComposing) {
       event.preventDefault();
       event.stopPropagation();
@@ -505,11 +543,8 @@ export function RemoteControlBar({ viewer, status, touchMode, onTouchMode, stopR
   }}>
     {compact ? <>
       <p className="remote-control-compact-status" role="status">{t('remote.active')}</p>
-      {touchControls && <button ref={keyboardButton} type="button" className="secondary remote-control-toolbar-button" aria-expanded={keyboard}
-        aria-label={t('remote.keyboard')} title={t('remote.keyboard')} onClick={toggleKeyboard}>
-        <Keyboard size={18} aria-hidden="true" />
-      </button>}
-      <button ref={toolsRef} type="button" className="secondary remote-control-toolbar-button" aria-expanded={toolsOpen}
+      {touchControls && !fullscreen && keyboardAction}
+      <button ref={toolsButton} type="button" className={systemKeyboardOnly ? 'remote-control-edge-trigger' : 'secondary remote-control-toolbar-button'} aria-expanded={toolsOpen}
         aria-controls={toolsOpen ? toolPanelId : undefined} aria-label={t('remote.tools')} title={t('remote.tools')}
         onClick={() => {
           viewer.cancelTextFocus();
@@ -519,12 +554,69 @@ export function RemoteControlBar({ viewer, status, touchMode, onTouchMode, stopR
             setToolsOpen(true);
           }
         }}>
-        <ToolIcon size={18} aria-hidden="true" />
+        {systemKeyboardOnly ? <EllipsisVertical size={18} aria-hidden="true" /> : <ToolIcon size={18} aria-hidden="true" />}
+        {!fullscreen && <span>{t('remote.tools')}</span>}
       </button>
       {toolsOpen && <div id={toolPanelId} role="group" aria-label={t('remote.tools')} className="remote-control-tool-panel">{controls}</div>}
     </> : controls}
-    {touchpad}
-  </div>{touchControls && keyboardPanel}</>;
+  </div>;
+
+  return <>
+    {touchControls && !fullscreen ? <div className="remote-control-console">{toolbar}{touchpad}</div> : toolbar}
+    {touchControls && keyboardPanel}
+    {detailsPresence.value && <RemoteControlDetails
+      title={t(detailsPresence.value === 'clipboard' ? 'remote.clipboard' : 'remote.files')}
+      closeLabel={t('controls.closePanel')} exiting={detailsPresence.exiting}
+      onClose={() => setDetails(null)} returnFocusRef={detailsTrigger}>
+      {detailsPresence.value === 'clipboard' ? <RemoteClipboardPanel viewer={viewer} status={status} />
+        : <RemoteFileTransferPanel viewer={viewer} />}
+    </RemoteControlDetails>}
+  </>;
+}
+
+function RemoteControlDetails({ title, closeLabel, exiting, onClose, returnFocusRef, children }: {
+  title: string;
+  closeLabel: string;
+  exiting: boolean;
+  onClose: () => void;
+  returnFocusRef: RefObject<HTMLButtonElement | null>;
+  children: ReactNode;
+}) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const heading = useId();
+  useLayoutEffect(() => {
+    const element = dialog.current;
+    return () => {
+      if (element?.open) {
+        element.close();
+        returnFocusRef.current?.focus({ preventScroll: true });
+      }
+    };
+  }, [returnFocusRef]);
+  useLayoutEffect(() => {
+    const element = dialog.current;
+    if (!element) return;
+    if (exiting) {
+      element.close();
+      returnFocusRef.current?.focus({ preventScroll: true });
+    } else if (!element.open) {
+      element.showModal();
+    }
+  }, [exiting, returnFocusRef]);
+
+  return <dialog ref={dialog} className="remote-control-details" aria-labelledby={heading}
+    onCancel={event => { event.preventDefault(); onClose(); }}
+    onClick={event => { if (event.target === event.currentTarget) onClose(); }}>
+    <div className="remote-control-details-surface">
+      <header className="remote-control-details-header">
+        <h2 id={heading}>{title}</h2>
+        <button type="button" className="secondary" autoFocus aria-label={closeLabel} onClick={onClose}>
+          <X size={20} aria-hidden="true" />
+        </button>
+      </header>
+      <div className="remote-control-details-body">{children}</div>
+    </div>
+  </dialog>;
 }
 
 function RemoteClipboardPanel({ viewer, status }: { viewer: RemoteControlViewer; status: RemoteControlViewerStatus }) {
@@ -694,26 +786,6 @@ function RemoteFileTransferPanel({ viewer }: { viewer: RemoteControlViewer }) {
   const [draggingOver, setDraggingOver] = useState(false);
   const [copiedDirectory, setCopiedDirectory] = useState<string>();
   const fileInput = useRef<HTMLInputElement>(null);
-  const triggeredDownloads = useRef(new Set<string>());
-
-  useEffect(() => {
-    for (const item of transfers) {
-      if (item.direction !== 'download' || item.status !== 'completed' || !item.downloads?.length) continue;
-      if (triggeredDownloads.current.has(item.transferId)) continue;
-      triggeredDownloads.current.add(item.transferId);
-      for (const file of item.downloads) {
-        if (!file.url) continue;
-        const a = document.createElement('a');
-        a.href = file.url;
-        a.download = file.name;
-        a.style.display = 'none';
-        document.body.append(a);
-        a.click();
-        a.remove();
-      }
-    }
-  }, [transfers]);
-
   const sendSelectedFiles = (list: FileList | null) => {
     if (!list || list.length === 0) return;
     void viewer.sendFiles(Array.from(list), mode);

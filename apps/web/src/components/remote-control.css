@@ -221,29 +221,98 @@
   pointer-events: none;
 }
 
-/* Compact mobile dock; panels float over the media without resizing it. */
-.remote-control-bar[data-touch-controls] {
+/* The touch controls occupy their own surface below the non-fullscreen preview. */
+.remote-control-console {
+  --remote-touchpad-height: clamp(132px, 25dvh, 208px);
+  display: grid;
+  width: 100%;
+  min-width: 0;
+  gap: 8px;
+  flex: 0 0 auto;
+}
+.remote-control-console .remote-control-bar {
   position: relative;
   z-index: 3;
-  justify-content: flex-end;
+  justify-content: space-between;
   gap: 6px;
   max-height: none;
   overflow: visible;
-  padding: 6px 8px;
+  padding: 0;
+  border: 0;
+  background: transparent;
 }
-.remote-control-bar[data-touch-controls] > .remote-control-toolbar-button { min-height: 44px; min-width: 44px; }
-.remote-control-bar[data-touch-controls] > .remote-control-toolbar-button > span { display: none; }
-.remote-control-bar[data-touch-controls] .remote-control-touchpad { min-height: clamp(44px, 8dvh, 64px); }
-[data-touch-controls] > .remote-control-tool-panel {
-  inset: auto max(8px, env(safe-area-inset-right)) calc(100% + 6px) auto;
+.remote-control-console .remote-control-toolbar-button { min-height: 44px; }
+.remote-control-console .remote-control-touchpad {
+  min-height: var(--remote-touchpad-height);
+  border-radius: 14px;
+  background: var(--surface);
+  box-shadow: inset 0 1px 2px #382e280a;
+  color: var(--muted);
+}
+.remote-control-console .remote-control-touchpad:active {
+  background: var(--accent-soft);
+  color: var(--text);
+}
+.remote-control-console .remote-control-tool-panel {
+  inset: auto max(0px, env(safe-area-inset-right)) calc(100% + 8px) auto;
   z-index: 4;
-  width: min(18rem, calc(100% - 16px));
-  max-height: min(50dvh, 24rem);
+  width: min(19rem, 100%);
+  max-height: min(52dvh, 23rem);
 }
+
+/* Use the letterbox space before reserving any additional room for the handle. */
+.screen-stage[data-mobile-remote-controls][data-fullscreen] {
+  --remote-edge-target: 44px;
+  --remote-edge-safe: env(safe-area-inset-right, 0px);
+  --remote-edge-slot: calc(var(--remote-edge-target) + var(--remote-edge-safe));
+  --remote-media-slack: calc(100dvw - 100dvh * var(--stage-aspect-ratio));
+}
+.screen-stage[data-mobile-remote-controls][data-fullscreen] .screen-stage-media-home {
+  padding-inline-end: clamp(0px, calc(2 * var(--remote-edge-slot) - var(--remote-media-slack)), var(--remote-edge-slot));
+}
+.remote-control-floating.remote-control-active[data-touch-controls] {
+  inset: 50% var(--remote-edge-safe, 0px) auto auto;
+  translate: 0 -50%;
+  width: var(--remote-edge-target, 44px);
+  max-width: none;
+}
+.remote-control-floating .remote-control-edge-trigger {
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 52px;
+  padding: 0;
+  border: 0;
+  border-radius: 10px 0 0 10px;
+  background: transparent;
+  color: #fff;
+}
+.remote-control-edge-trigger::before {
+  content: '';
+  position: absolute;
+  inset: 6px 8px;
+  border: 1px solid #ffffff40;
+  border-radius: 10px;
+  background: #171b19;
+  transition: background-color var(--motion-quick) var(--motion-ease);
+}
+.remote-control-edge-trigger[aria-expanded="true"]::before,
+.remote-control-edge-trigger:hover::before { background: #363e3c; }
+.remote-control-edge-trigger svg { position: relative; }
+.remote-control-edge-trigger:focus-visible { outline-offset: -3px; }
 .remote-control-floating[data-touch-controls] > .remote-control-tool-panel {
-  inset: calc(100% + 6px) 0 auto auto;
-  width: min(18rem, calc(100dvw - var(--remote-control-right) - max(8px, env(safe-area-inset-left))));
-  max-height: min(65dvh, 24rem);
+  inset: 50% calc(100% + 4px) auto auto;
+  translate: 0 -50%;
+  width: min(19rem, calc(100dvw - var(--remote-edge-slot, 44px) - max(12px, env(safe-area-inset-left))));
+  max-height: calc(100dvh - max(12px, env(safe-area-inset-top)) - max(12px, env(safe-area-inset-bottom)));
+}
+.remote-control-active[data-touch-controls] .remote-control-tool-panel {
+  box-shadow: 0 12px 32px #28211c22;
+  animation: remote-menu-enter var(--motion-enter) var(--motion-ease) both;
+}
+@keyframes remote-menu-enter {
+  from { opacity: 0; transform: translateX(6px); }
+  to { opacity: 1; transform: translateX(0); }
 }
 [data-touch-controls] .remote-control-tool-panel > .remote-control-actions:first-child {
   display: grid;
@@ -292,10 +361,93 @@
   height: var(--remote-ime-media-height);
   max-height: none;
 }
-@media (min-width: 621px) and (max-height: 500px) and (orientation: landscape) {
-  .personal-session .remote-control-bar[data-touch-controls] > .remote-control-tool-panel {
-    inset: 0 calc(100% + 6px) auto auto;
-    width: min(18rem, 44vw);
-    max-height: 65dvh;
+
+.remote-control-details {
+  position: fixed;
+  inset: 0;
+  width: min(100% - 32px, 34rem);
+  max-width: none;
+  max-height: none;
+  padding: 0;
+  border: 0;
+  border-radius: 18px;
+  background: var(--surface);
+  color: var(--text);
+  overflow: hidden;
+  box-shadow: 0 24px 64px #1b171544;
+  opacity: 0;
+  translate: 0 10px;
+  transition: opacity var(--motion-quick) var(--motion-ease), translate var(--motion-quick) var(--motion-ease),
+    display var(--motion-quick) allow-discrete, overlay var(--motion-quick) allow-discrete;
+}
+.remote-control-details[open] { opacity: 1; translate: 0; }
+.remote-control-details::backdrop {
+  background: #221b174d;
+  opacity: 0;
+  transition: opacity var(--motion-quick) var(--motion-ease), display var(--motion-quick) allow-discrete,
+    overlay var(--motion-quick) allow-discrete;
+}
+.remote-control-details[open]::backdrop { opacity: 1; }
+.remote-control-details:not([open]), .remote-control-details:not([open])::backdrop { pointer-events: none; }
+.remote-control-details-surface {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  max-height: calc(100dvh - max(16px, env(safe-area-inset-top)) - max(16px, env(safe-area-inset-bottom)));
+}
+.remote-control-details-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  min-height: 60px;
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--border);
+}
+.remote-control-details-header h2 { margin: 0; font-size: 1.05rem; }
+.remote-control-details-header button { width: 44px; padding: 0; background: transparent; }
+.remote-control-details-body { overflow: auto; overscroll-behavior: contain; padding: 16px; }
+.remote-control-details-body .remote-control-panel { gap: 12px; }
+.remote-control-details-body p { margin: 0; }
+.remote-control-details-body .remote-control-actions button,
+.remote-control-details-body .remote-files-dropzone button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 12px;
+}
+.remote-control-details-body .remote-control-text textarea { min-height: 72px; font-size: 1rem; }
+.remote-control-details-body .remote-clipboard-toggle > input,
+.remote-control-details-body .remote-files-mode-option > input {
+  width: 18px;
+  height: 18px;
+  min-height: 0;
+  padding: 0;
+  margin: 0;
+  flex: 0 0 auto;
+  accent-color: var(--accent);
+}
+.remote-control-details-body .remote-files-modes { display: grid; gap: 0; }
+.remote-control-details-body :is(.remote-clipboard-toggle, .remote-files-mode-option) { gap: 10px; min-height: 44px; }
+.remote-control-details-body .remote-files-dropzone p { margin: 0; color: var(--muted); font-size: .875rem; }
+.remote-control-details-body .remote-files-transfer-head { flex-wrap: wrap; }
+.remote-control-details-body .remote-files-name { flex: 1 1 12ch; }
+@starting-style {
+  .remote-control-details[open] { opacity: 0; translate: 0 10px; }
+  .remote-control-details[open]::backdrop { opacity: 0; }
+}
+@media (max-width: 540px) and (orientation: portrait) {
+  .remote-control-details {
+    inset: auto 0 0;
+    width: 100%;
+    margin: 0;
+    border-radius: 18px 18px 0 0;
+    translate: 0 16px;
   }
+  .remote-control-details-surface { max-height: min(84dvh, calc(100dvh - max(16px, env(safe-area-inset-top)))); }
+  .remote-control-details-body { padding-bottom: max(16px, env(safe-area-inset-bottom)); }
+  @starting-style { .remote-control-details[open] { opacity: 0; translate: 0 16px; } }
+}
+@media (prefers-reduced-motion: reduce) {
+  .remote-control-active[data-touch-controls] .remote-control-tool-panel { animation: none; }
+  .remote-control-details, .remote-control-details::backdrop, .remote-control-edge-trigger::before { transition: none; }
 }
