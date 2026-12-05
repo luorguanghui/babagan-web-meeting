@@ -193,14 +193,18 @@ def probe(gst):
     return supported
 
 
+def _is_pinned_d3d11_capture(source):
+    factory = source.get_factory()
+    plugin = factory.get_plugin() if factory is not None else None
+    return plugin is not None and plugin.get_version() == '1.28.9'
+
+
 def _supports_cursor_control(source):
     if (os.name != 'nt' or sys.getwindowsversion().build < 19041
             or source.find_property('show-cursor') is None or source.find_property('capture-api') is None):
         return False
-    factory = source.get_factory()
-    plugin = factory.get_plugin() if factory is not None else None
     # This WGC implementation disables OS cursor capture before StartCapture.
-    return plugin is not None and plugin.get_version() == '1.28.9'
+    return _is_pinned_d3d11_capture(source)
 
 
 def create(gst, pipeline, *, codec, width, height, fps, bitrate_bps, monitor_handle, adapter_luid=None,
@@ -527,6 +531,8 @@ class GpuVideo:
         self.elements = elements
         self.source, self.encoder = source, encoder
         self.verify_dxgi = verify_dxgi
+        self._wgc_monitor = (source.get_property('monitor-handle')
+                             if verify_dxgi and _is_pinned_d3d11_capture(source) else 0)
         self.encoder_pad = self.encoder.get_static_pad('src')
         self._luid = device.get_property('adapter-luid')
         self._capture_luid = self._luid if monitor_luid is None else monitor_luid
@@ -869,11 +875,25 @@ class GpuVideo:
         buffer = info.get_buffer()
         if buffer is None:
             return self.gst.PadProbeReturn.OK
-        if self.verify_dxgi and self.source.get_property('capture-api').value_nick != 'dxgi':
-            return self._error('The authorized monitor could not be captured using DXGI')
         capture_api = 'dxgi'
+        if stage == 'capture' and self.verify_dxgi:
+            capture_api = self.source.get_property('capture-api').value_nick
+            if capture_api != 'dxgi':
+                # GStreamer 1.28.9 retries the same HMONITOR on the same device
+                # with WGC when DXGI Desktop Duplication is unsupported.
+                if (capture_api != 'wgc' or not self._wgc_monitor
+                        or self.source.get_property('monitor-handle') != self._wgc_monitor
+                        or self.source.get_property('window-handle')):
+                    return self._error('The authorized monitor could not be captured using DXGI or WGC')
+                # An in-progress cursor reset still needs its RTP boundary before
+                # the viewer can stop drawing its own cursor.
+                with self._lock:
+                    cursor_is_embedded = all(mode is None or mode[1]
+                                             for mode in (self._cursor_request, self._cursor_reported))
+                if not cursor_is_embedded:
+                    return self._error('The desktop capture API changed while using a separate cursor')
         pts = self._running_pts(pad, buffer)
-        if stage == 'capture' and self._cursor_separation_verified:
+        if stage == 'capture' and capture_api == 'dxgi' and self._cursor_separation_verified:
             with self._lock:
                 request = self._cursor_request
                 if request and not request[1]:

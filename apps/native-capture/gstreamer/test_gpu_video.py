@@ -42,11 +42,17 @@ class GpuVideoSettingsTest(unittest.TestCase):
         self.assertLessEqual(width * height * 60, 1920 * 1080 * 30)
         self.assertAlmostEqual(width / height, 3440 / 1440, delta=0.01)
 
-    def cursor_source(self, *, verified=True, dxgi=True, secure_bridge=None):
+    def cursor_source(self, *, verified=True, dxgi=True, secure_bridge=None, plugin_version='1.28.9'):
         gst = SimpleNamespace(CLOCK_TIME_NONE=-1, PadProbeReturn=SimpleNamespace(OK='ok', DROP='drop'),
                               PadProbeType=SimpleNamespace(BUFFER=1, BUFFER_LIST=2, EVENT_UPSTREAM=4))
         source, device = Mock(), Mock()
         source.get_property.return_value.value_nick = 'dxgi'
+        source.get_property.side_effect = {
+            'capture-api': source.get_property.return_value,
+            'monitor-handle': 42,
+            'window-handle': 0,
+        }.__getitem__
+        source.get_factory.return_value.get_plugin.return_value.get_version.return_value = plugin_version
         gpu = gpu_video.GpuVideo(gst, None, None, None, device, source, Mock(), Mock(), (), 1_000_000, dxgi,
                                  clean_capture=Mock(failed=False) if verified else None, secure_bridge=secure_bridge)
         gpu._running_pts = lambda _pad, frame: frame.pts
@@ -65,6 +71,46 @@ class GpuVideoSettingsTest(unittest.TestCase):
             self.assertFalse(gpu.request_cursor_mode(False, 1))
             self.assertIsNone(gpu.take_cursor_mode_applied())
             gpu.source.set_property.assert_not_called()
+
+    def test_authorized_monitor_wgc_fallback_keeps_the_embedded_cursor(self):
+        gpu = self.cursor_source()
+        source = gpu.source
+        source.get_property.side_effect = {
+            'capture-api': SimpleNamespace(value_nick='wgc'),
+            'monitor-handle': 42,
+            'window-handle': 0,
+        }.__getitem__
+        gpu._error = Mock(return_value='drop')
+
+        self.assertEqual(self.capture_frame(gpu, 120), 'ok')
+        self.assertEqual(gpu._stats['captureApi'], 'wgc')
+        self.assertFalse(gpu.cursor_separation_supported)
+        self.assertFalse(gpu.request_cursor_mode(False, 1))
+        gpu._clean_capture.frame.assert_not_called()
+
+        gpu._capture_luid = 77
+        self.assertEqual(self.capture_frame(gpu, 121), 'drop')
+        gpu._error.assert_called_once_with('GPU video received a texture from an unexpected Direct3D11 adapter')
+
+    def test_capture_rejects_other_apis_and_unverified_wgc(self):
+        for api, version, monitor, window in (
+            ('unknown', '1.28.9', 42, 0),
+            ('wgc', '1.28.8', 42, 0),
+            ('wgc', '1.28.9', 0, 0),
+            ('wgc', '1.28.9', 43, 0),
+            ('wgc', '1.28.9', 42, 31),
+        ):
+            with self.subTest(api=api, version=version, monitor=monitor, window=window):
+                gpu = self.cursor_source(plugin_version=version)
+                gpu.source.get_property.side_effect = {
+                    'capture-api': SimpleNamespace(value_nick=api),
+                    'monitor-handle': monitor,
+                    'window-handle': window,
+                }.__getitem__
+                gpu._error = Mock(return_value='drop')
+
+                self.assertEqual(self.capture_frame(gpu, 120), 'drop')
+                gpu._error.assert_called_once()
 
     def test_local_cursor_requires_a_windows_version_with_wgc_cursor_exclusion(self):
         source = Mock()

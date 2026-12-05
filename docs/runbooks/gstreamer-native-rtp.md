@@ -8,6 +8,8 @@ Windows 0.1.33 的原生整屏共享使用选源窗口授权的单显示器。GS
 - 显示器和 NVENC 分属不同适配器时，运行时先探测 D3D12 桥接。可用时通过跨适配器共享缓冲区复制 NV12 的 Y、UV 两个平面，用 GPU fence 同步后在目标 NVIDIA GPU 上封装 D3D11 纹理。诊断记录为 `dma-buffer`。
 - 桥接不可用或运行中失败时，经系统内存暂存已经缩放的 NV12，再上传到 NVIDIA GPU。诊断记录为 `staging`。采集、转色和编码输入分别核对实际分配器。排查双显卡机器时，同时核对 `captureAdapterLuid`、`encoderAdapterLuid` 和 `adapterTransfer`。
 
+从 Windows 0.1.59 起，DXGI Desktop Duplication 不受支持时，随包的 GStreamer 1.28.9 可以在同一台已授权显示器上改用 Windows Graphics Capture（WGC）。原生管线继续核对实际采集和编码适配器，并通过原有的 NV12 跨适配器传输交给 NVENC。以 WGC 为整屏帧源时，鼠标指针随画面传输。
+
 已授权的高权限服务可为 UAC 安全桌面提供单独帧源。安全桌面帧在 NVENC 所在适配器上传和转色后，与普通 DXGI 帧在编码器前切换，沿用该观看者的媒体会话。
 
 Windows 0.1.39 的普通桌面远控为获准的观看者单独启动 WGC，在开始采集前关闭系统光标。WebView2 的选屏预览同时运行时，DXGI 的原始桌面纹理可能已带有系统指针。这时用同一已授权显示器的 WGC 纹理作为 NVENC 输入，沿用 DXGI 帧时间戳。静止时复用最近的无光标纹理。主控收到首个对应的 RTP 帧后显示虚拟指针。退出远控时释放 WGC 会话；安全桌面继续按原有握手切换。
