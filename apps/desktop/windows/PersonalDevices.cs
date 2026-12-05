@@ -22,7 +22,7 @@ namespace Babagan {
     }
 
     internal bool CanAccess(Func<bool> isOrdinaryDesktop, bool secureDesktopReady) {
-      return Suspended ? secureDesktopReady : isOrdinaryDesktop();
+      return state == State.Locked ? secureDesktopReady : state == State.Ordinary && isOrdinaryDesktop();
     }
 
     internal static bool CurrentSessionIsLocked() {

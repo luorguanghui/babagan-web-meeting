@@ -79,6 +79,7 @@ namespace Babagan {
       Check(desktop.KeepCapture(SessionSwitchReason.SessionUnlock) && desktop.Suspended && !desktop.TryResume(isOrdinary),
         "An early unlock notification waits for the ordinary desktop to return.");
       Check(desktop.MonitorMatches(isOrdinary, monitorMatches), "An unavailable desktop defers monitor validation.");
+      Check(!desktop.CanAccess(isOrdinary, true), "An already unlocked session waits for the ordinary desktop before admitting a new peer.");
       ordinary = true;
       Check(desktop.TryResume(isOrdinary) && !desktop.Suspended && !desktop.MonitorMatches(isOrdinary, monitorMatches),
         "Returning to Windows revalidates the approved monitor.");
