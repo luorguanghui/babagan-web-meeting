@@ -56,6 +56,10 @@ const PersonalVideoHeightSchema = Type.Union([Type.Literal(1080), Type.Literal(2
 export const PersonalSignalSchema = Type.Union([
   p2pHandoverSchema({ type: Type.Literal('route-handover'), ...session }),
   Type.Object({ type: Type.Literal('desktop-lock'), ...session, locked: Type.Boolean() }, exact),
+  Type.Object({ type: Type.Literal('video-loss'), ...session, generation: GenerationSchema,
+    lost: Type.Integer({ minimum: 0, maximum: 100_000 }),
+    received: Type.Integer({ minimum: 1, maximum: 100_000 }),
+    receivedBitsPerSecond: Type.Integer({ minimum: 1, maximum: 100_000_000 }) }, exact),
   Type.Object({ type: Type.Literal('offer'), ...session, sdp, generation, punch: Type.Optional(Type.Literal(true)) }, exact),
   Type.Object({ type: Type.Literal('answer'), ...session, sdp, generation, punch: Type.Optional(Type.Literal(true)) }, exact),
   Type.Object({ type: Type.Literal('ice'), ...session, candidate: CandidatesSchema, generation }, exact),

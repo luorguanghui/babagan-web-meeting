@@ -414,6 +414,15 @@ export class PersonalSignalingRegistry {
     }
     if (!this.isLive(peer)) return;
 
+    if (message.type === 'video-loss') {
+      if (!session.resumable || isHost || !this.eligibleDevice(session, sender) || !this.eligibleDevice(session, peer)) {
+        this.error(sender, 'forbidden');
+        return;
+      }
+      if (message.generation === session.generation) this.send(peer, message);
+      return;
+    }
+
     if (message.type === 'ice-servers') {
       this.send(sender, { type: 'ice-servers', sessionId: session.id, iceServers: this.iceServers(session.id, sender.device.id) });
       return;
@@ -485,11 +494,11 @@ export class PersonalSignalingRegistry {
       const outgoing = { ...message };
       if (!enabled) delete outgoing.punch;
       if (!this.send(peer, outgoing)) { this.disconnect(peer); return; }
+      if (message.type === 'offer' && !supplemental) session.generation = generation;
       if (session.punch) {
         if (message.type === 'offer') {
           if (supplemental) session.supplementalEnhanced = enabled ? generation : undefined;
           else {
-            session.generation = generation;
             session.enhancedOffer = enabled ? generation : undefined;
             session.supplementalEnhanced = undefined;
           }

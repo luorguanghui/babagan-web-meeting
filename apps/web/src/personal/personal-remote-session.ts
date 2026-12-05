@@ -8,9 +8,11 @@ import { P2pViewerController, type P2pViewerVideoStatsSource, type ViewerP2pStat
 import { RemoteControlHost } from '../meeting/remote-control-host.js';
 import { RemoteControlViewer, type RemoteControlViewerStatus } from '../meeting/remote-control-viewer.js';
 import { readScreenBitrate } from '../meeting/screen-bitrate-preference.js';
+import { inspectP2pMediaHealth } from '../meeting/p2p-media-health.js';
 import { screenShareQualityPresets } from '../meeting/screen-share.js';
 import type { PunchCoordinator } from '../meeting/p2p-punch.js';
 import { PersonalPunch } from './personal-punch.js';
+import { PersonalVideoBitrate } from './personal-video-bitrate.js';
 
 type PersonalDescription = Extract<PersonalSignal, { type: 'offer' | 'answer' }>;
 type PersonalIce = Extract<PersonalSignal, { type: 'ice' }>;
@@ -81,6 +83,13 @@ export class PersonalRemoteSession {
   private videoHeightFailed = false;
   private videoHeightTimer?: ReturnType<typeof setTimeout>;
   private applyingVideoHeight = false;
+  private videoBitrate?: PersonalVideoBitrate;
+  private lossTimer?: ReturnType<typeof setInterval>;
+  private samplingLoss = false;
+  private previousVideo?: {
+    key: object; generation: string; pairId: string;
+    video: NonNullable<ReturnType<typeof inspectP2pMediaHealth>['inboundVideo']>;
+  };
 
   constructor(private readonly attachment: PersonalSession, private readonly options: {
     account: PersonalAccount;
@@ -105,7 +114,10 @@ export class PersonalRemoteSession {
   start(): void {
     const attachment = this.attachment;
     if (attachment.role === 'host') void this.startHost(attachment);
-    else this.startViewer();
+    else {
+      this.startViewer();
+      if (this.resumable) this.lossTimer = setInterval(() => { void this.sampleVideoLoss(); }, 2_000);
+    }
     this.scheduleIceRefresh();
   }
 
@@ -134,6 +146,7 @@ export class PersonalRemoteSession {
     this.recovering = true;
     this.requested = this.mediaReady = false;
     this.presentedStream = undefined;
+    this.previousVideo = undefined;
     clearTimeout(this.deadline);
     clearTimeout(this.controlRetryTimer);
     this.controlRetryTimer = undefined;
@@ -183,6 +196,13 @@ export class PersonalRemoteSession {
         case 'desktop-lock':
           if (this.role === 'viewer' && this.resumable) this.setDesktopLocked(message.locked);
           break;
+        case 'video-loss': {
+          if (this.role !== 'host' || !this.resumable || !this.share || this.networkPaused || this.desktopLocked) break;
+          this.videoBitrate ??= new PersonalVideoBitrate(readScreenBitrate());
+          const ceiling = this.videoBitrate.observe(message, Date.now());
+          if (ceiling !== undefined) this.share.setPersonalBitrateCeiling?.(from, ceiling);
+          break;
+        }
         case 'offer':
           this.punch?.offer(message);
           await this.viewer?.acceptOffer(from, message.sdp, message.generation);
@@ -240,6 +260,7 @@ export class PersonalRemoteSession {
     clearTimeout(this.controlRetryTimer);
     clearTimeout(this.iceRefreshTimer);
     clearTimeout(this.videoHeightTimer);
+    clearInterval(this.lossTimer);
     this.iceRefresh?.finish();
     for (const stop of this.unsubscribe.splice(0)) stop();
     this.remoteViewer?.setSignalingAvailable(false);
@@ -299,6 +320,39 @@ export class PersonalRemoteSession {
   };
 
   private getVideoStatsSource = () => this.viewer?.getVideoStatsSource();
+
+  private async sampleVideoLoss(): Promise<void> {
+    if (this.samplingLoss || this.networkPaused || this.desktopLocked || this.lifetime.signal.aborted) return;
+    const source = this.getVideoStatsSource();
+    if (!this.presentedStream || !source?.generation || this.viewer?.isImprovingRoute()) {
+      this.previousVideo = undefined;
+      return;
+    }
+    this.samplingLoss = true;
+    try {
+      const report = await source.getReport();
+      if (!report || this.networkPaused || this.desktopLocked || this.lifetime.signal.aborted
+        || this.getVideoStatsSource()?.key !== source.key || this.viewer?.isImprovingRoute()) return;
+      const { inboundVideo: video, pairId } = inspectP2pMediaHealth(report);
+      if (!video || !pairId) { this.previousVideo = undefined; return; }
+      const previous = this.previousVideo;
+      this.previousVideo = { key: source.key, generation: source.generation, pairId, video };
+      if (previous?.key !== source.key || previous.generation !== source.generation || previous.pairId !== pairId
+        || previous.video.id !== video.id || previous.video.ssrc !== video.ssrc) return;
+      const { bytesReceived, packetsReceived, packetsLost } = video;
+      const old = previous.video;
+      if (bytesReceived === undefined || packetsReceived === undefined || packetsLost === undefined
+        || old.bytesReceived === undefined || old.packetsReceived === undefined || old.packetsLost === undefined) return;
+      const elapsed = video.timestamp - old.timestamp;
+      const received = packetsReceived - old.packetsReceived;
+      const lost = Math.max(0, packetsLost - old.packetsLost);
+      const receivedBitsPerSecond = Math.floor((bytesReceived - old.bytesReceived) * 8000 / elapsed);
+      if (elapsed < 1_500 || elapsed > 5_000 || received < 1 || received > 100_000 || lost > 100_000
+        || receivedBitsPerSecond < 1 || receivedBitsPerSecond > 100_000_000) return;
+      this.send({ type: 'video-loss', sessionId: this.id, generation: source.generation, received, lost, receivedBitsPerSecond });
+    } catch { this.previousVideo = undefined; }
+    finally { this.samplingLoss = false; }
+  }
 
   private setVideoHeight = (height: NativeCaptureVideoHeight): void => {
     if (this.role !== 'viewer' || this.lifetime.signal.aborted || this.remoteViewer?.getSnapshot()?.phase !== 'active'
