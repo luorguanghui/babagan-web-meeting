@@ -108,8 +108,6 @@ export interface P2pShareController {
   handleRetry(from: string, restartGeneration?: string, route?: P2pRecoveryRoute): void;
   recoverControlLink?(identity: string): void;
   setPersonalVideoHeight?(identity: string, height: NativeCaptureVideoHeight): Promise<boolean>;
-  /** Apply or clear a receiver-informed limit within this personal viewer's share of the uplink. */
-  setPersonalBitrateCeiling?(identity: string, bitsPerSecond?: number): void;
   /** The sharer asked to re-drive every viewer: fresh sessions for the whole roster. */
   retryAll(viewers: Peer[]): Promise<void>;
   stop(): Promise<void>;   // 关闭全部 PC，广播 bye
@@ -291,7 +289,6 @@ class P2pShareControllerImpl implements P2pShareController {
   private readonly nowMs: () => number;
   private readonly sessions = new Map<string, ViewerSession>();
   private readonly nativeSessions = new Map<string, NativeRtpSession>();
-  private readonly personalBitrateCeilings = new Map<string, number>();
   private readonly handoverAlternates = new Map<string, SenderSession>();
   private readonly pendingHandovers = new Map<string, HandoverPrepare>();
   private nativeAudio?: ProjectAudioCapture;
@@ -621,7 +618,6 @@ class P2pShareControllerImpl implements P2pShareController {
 
   handleViewerLeft(identity: string): void {
     this.cancelHandover(identity);
-    this.personalBitrateCeilings.delete(identity);
     this.pendingRoster?.delete(identity);
     this.recoveryRoutes.delete(identity);
     this.diagnosticKeys.delete(identity);
@@ -716,20 +712,6 @@ class P2pShareControllerImpl implements P2pShareController {
       await this.rebalanceBitrates();
     } else return false;
     return this.activeStream === stream && this.activeOptions?.maxVideoHeight === height;
-  }
-
-  setPersonalBitrateCeiling(identity: string, bitsPerSecond?: number): void {
-    const sender = this.activeSender(identity);
-    if (!this.deps.allowRelayedControl || !sender || sender.state === 'closed') return;
-    if (bitsPerSecond === undefined) {
-      if (!this.personalBitrateCeilings.delete(identity)) return;
-    } else {
-      if (!Number.isFinite(bitsPerSecond)) return;
-      const ceiling = Math.max(P2P_VIEWER_BITRATE_FLOOR, Math.min(P2P_TOTAL_UPLINK_BUDGET_BPS, Math.floor(bitsPerSecond)));
-      if (this.personalBitrateCeilings.get(identity) === ceiling) return;
-      this.personalBitrateCeilings.set(identity, ceiling);
-    }
-    void this.rebalanceBitrates(identity);
   }
 
   private async restartActiveIce(session: ViewerSession): Promise<void> {
@@ -882,7 +864,6 @@ class P2pShareControllerImpl implements P2pShareController {
     this.recoveryRoutes.clear();
     this.activeStream = undefined;
     this.activeOptions = undefined;
-    this.personalBitrateCeilings.clear();
     this.pendingRoster = undefined;
     this.diagnosticKeys.clear();
     for (const identity of this.handoverAlternates.keys()) this.cancelHandover(identity);
@@ -1771,7 +1752,7 @@ class P2pShareControllerImpl implements P2pShareController {
   }
 
 
-  private async rebalanceBitrates(onlyViewer?: string): Promise<void> {
+  private async rebalanceBitrates(): Promise<void> {
     const selected = this.activeOptions;
     if (selected === undefined) return;
     const active = [...this.sessions.values(), ...this.handoverAlternates.values()].filter((session): session is ViewerSession =>
@@ -1790,16 +1771,12 @@ class P2pShareControllerImpl implements P2pShareController {
       : perViewer;
     // Two overlapping routes to a viewer share its video budget. Equal caps let
     // a quality handover compare both paths at the same offered bitrate.
-    const perSender = ({ identity }: SenderSession) => {
-      const personalCap = this.personalBitrateCeilings.get(identity);
-      return Math.floor(Math.min(viewerCap, personalCap ?? viewerCap) / (sendersPerViewer.get(identity) ?? 1));
-    };
-    const appliesTo = ({ identity }: SenderSession) => onlyViewer === undefined || identity === onlyViewer;
-    for (const session of native.filter(appliesTo)) {
+    const perSender = ({ identity }: SenderSession) => Math.floor(viewerCap / (sendersPerViewer.get(identity) ?? 1));
+    for (const session of native) {
       session.maxBitrate = perSender(session);
       session.peer.bitrate(session.maxBitrate);
     }
-    await Promise.all(active.filter(appliesTo).map(async session => {
+    await Promise.all(active.map(async session => {
       session.options = { ...selected, maxBitrate: perSender(session) };
       await this.applySenderParameters(session);
     }));

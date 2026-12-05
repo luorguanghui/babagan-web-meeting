@@ -593,15 +593,6 @@ describe('personal device API and signaling', () => {
     const { host: session } = await startPersonalSession(host, viewer);
     const proof = { accountId: admin.account.id, deviceId: host.device.id, sessionId: session.sessionId, ticket: session.ticket };
     expect((await fixture.request('POST', verifyPath, proof)).statusCode).toBe(204);
-    host.send({ type: 'offer', sessionId: session.sessionId, generation: 'active', sdp: 'v=0\r\n' });
-    expect(await viewer.next('offer')).toMatchObject({ generation: 'active' });
-    const feedback = { type: 'video-loss', sessionId: session.sessionId, generation: 'active', lost: 50,
-      received: 1_950, receivedBitsPerSecond: 8_000_000 };
-    host.send(feedback);
-    expect(await host.next('error')).toMatchObject({ code: 'forbidden' });
-    viewer.send({ ...feedback, generation: 'stale' });
-    viewer.send(feedback);
-    expect(await host.next('video-loss')).toEqual(feedback);
     viewer.send({ type: 'desktop-lock', sessionId: session.sessionId, locked: true });
     expect(await viewer.next('error')).toMatchObject({ code: 'forbidden' });
     host.send({ type: 'desktop-lock', sessionId: session.sessionId, locked: true });

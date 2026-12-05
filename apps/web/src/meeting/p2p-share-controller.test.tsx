@@ -457,7 +457,7 @@ describe('p2p share controller', () => {
   });
 
   it('opens an IPv6-only native quality sender over ordinary ICE', async () => {
-    const { controller, signaling } = makeHarness({ allowRelayedControl: true });
+    const { controller, signaling } = makeHarness();
     signaling.supportsHandover = () => true;
     signaling.supportsQualityHandover = () => true;
     signaling.registerPunch = vi.fn();
@@ -474,8 +474,6 @@ describe('p2p share controller', () => {
       await controller.handleAnswer(identity, mediaSdp, original);
       active.receive(connectedState);
       controller.handleMediaReady(identity, original);
-      controller.setPersonalBitrateCeiling?.(identity, 4_000_000);
-      expect(active.commands).toContainEqual({ type: 'bitrate', maxBitrate: 4_000_000 });
 
       controller.refreshIceServers?.({ iceServers: [{ urls: ['turn:relay.test', 'stun:[2606:4700::1]:3478'] }], turnProvider: 'coturn' });
       controller.handleHandover(identity, { action: 'prepare', generation: original!, route: 'ipv6-direct', qualityProbe: true,
@@ -483,8 +481,8 @@ describe('p2p share controller', () => {
       await vi.advanceTimersByTimeAsync(0);
       const direct = sockets[1];
       direct.open();
-      expect(active.commands.at(-1)).toEqual({ type: 'bitrate', maxBitrate: 2_000_000 });
-      expect(direct.commands[0]).toMatchObject({ maxBitrate: 2_000_000,
+      expect(active.commands).toContainEqual({ type: 'bitrate', maxBitrate: 4_000_000 });
+      expect(direct.commands[0]).toMatchObject({ maxBitrate: 4_000_000,
         iceServers: [{ urls: ['stun:[2606:4700::1]:3478'] }] });
       direct.receive({ type: 'offer', sdp: candidateSdp });
       const [, offer, generation] = vi.mocked(signaling.sendOffer).mock.lastCall!;
@@ -499,10 +497,6 @@ describe('p2p share controller', () => {
       expect(direct.commands).not.toContainEqual({ type: 'candidate', candidate: rtpCandidate });
       expect(direct.commands).toContainEqual({ type: 'answer', sdp: mediaSdp + 'a=' + ipv6RtpCandidate.candidate + '\r\n' });
       expect(active.readyState).toBe(1);
-      controller.handleHandover(identity, { action: 'select', generation: original! });
-      expect(active.commands.at(-1)).toEqual({ type: 'bitrate', maxBitrate: 4_000_000 });
-      controller.setPersonalBitrateCeiling?.(identity, undefined);
-      expect(active.commands.at(-1)).toEqual({ type: 'bitrate', maxBitrate: 8_000_000 });
     } finally { await controller.stop(); binding.mockRestore(); }
   });
 
@@ -542,8 +536,8 @@ describe('p2p share controller', () => {
     } finally { await controller.stop(); }
   });
 
-  it.each([false, true])('shares one viewer bitrate cap between simultaneous browser routes (personal %s)', async personal => {
-    const { controller, signaling } = makeHarness({ allowRelayedControl: personal, onPcCreated: pc => {
+  it('shares one viewer bitrate cap between simultaneous browser routes and restores it after selection', async () => {
+    const { controller, signaling } = makeHarness({ onPcCreated: pc => {
       pc.createOffer.mockResolvedValue({ type: 'offer', sdp: mediaSdp });
     } });
     signaling.supportsHandover = () => true;
@@ -553,46 +547,17 @@ describe('p2p share controller', () => {
       await controller.start(makeStream(), shareOptions, viewers.slice(0, 2));
       const generation = vi.mocked(signaling.sendOffer).mock.calls.find(([peer]) => peer === identity)?.[2];
       if (!generation) throw new Error('No offer for the first viewer');
-      const [selected, otherViewer] = FakeRTCPeerConnection.instances;
-      controller.setPersonalBitrateCeiling?.(identity, 4_000_000);
-      await vi.advanceTimersByTimeAsync(0);
-      expect([selected, otherViewer].map(senderMaxBitrate)).toEqual([personal ? 4_000_000 : 8_000_000, 8_000_000]);
       controller.handleHandover(identity, { action: 'prepare', generation, route: 'ipv6-direct', qualityProbe: true,
         attemptId: '99101010-a101-4101-8101-010101010103' });
       await vi.advanceTimersByTimeAsync(0);
 
-      const alternate = FakeRTCPeerConnection.instances[2];
-      const overlapCap = personal ? 2_000_000 : 4_000_000;
-      expect([selected, otherViewer, alternate].map(senderMaxBitrate)).toEqual([overlapCap, 8_000_000, overlapCap]);
+      const [selected, otherViewer, alternate] = FakeRTCPeerConnection.instances;
+      expect([selected, otherViewer, alternate].map(senderMaxBitrate)).toEqual([4_000_000, 8_000_000, 4_000_000]);
 
       controller.handleHandover(identity, { action: 'select', generation });
       await vi.advanceTimersByTimeAsync(0);
       expect(alternate.closed).toBe(true);
-      controller.setPersonalBitrateCeiling?.(identity, undefined);
-      await vi.advanceTimersByTimeAsync(0);
       expect([selected, otherViewer].map(senderMaxBitrate)).toEqual([8_000_000, 8_000_000]);
-    } finally { await controller.stop(); }
-  });
-
-  it('cannot raise the configured or fair-share bitrate and clears a personal ceiling when the share stops', async () => {
-    const { controller } = makeHarness({ allowRelayedControl: true });
-    const [{ identity }] = viewers;
-    const stream = makeStream();
-    try {
-      await controller.start(stream, { ...shareOptions, maxBitrate: 20_000_000 }, viewers);
-      const first = FakeRTCPeerConnection.instances[0];
-      controller.setPersonalBitrateCeiling?.(identity, 15_000_000);
-      await vi.advanceTimersByTimeAsync(0);
-      expect(senderMaxBitrate(first)).toBe(10_000_000);
-      await controller.start(stream, shareOptions, viewers);
-      expect(senderMaxBitrate(first)).toBe(8_000_000);
-      controller.setPersonalBitrateCeiling?.(identity, 4_000_000);
-      await vi.advanceTimersByTimeAsync(0);
-      expect(senderMaxBitrate(first)).toBe(4_000_000);
-
-      await controller.stop();
-      await controller.start(stream, shareOptions, viewers.slice(0, 1));
-      expect(senderMaxBitrate(FakeRTCPeerConnection.instances.at(-1)!)).toBe(8_000_000);
     } finally { await controller.stop(); }
   });
 
