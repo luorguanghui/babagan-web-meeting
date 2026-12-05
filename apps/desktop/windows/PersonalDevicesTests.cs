@@ -70,8 +70,8 @@ namespace Babagan {
       Check(desktop.RequiresSecureDesktop(isOrdinary) && !desktop.CanAccess(isOrdinary, false)
         && desktop.CanAccess(isOrdinary, true), "A locked session requires both secure capture and input.");
       Check(!new PersonalDesktopSession().CanAccess(() => false, false)
-        && new PersonalDesktopSession().CanAccess(() => false, true),
-        "A client first started on a secure desktop also requires the secure backend.");
+        && !new PersonalDesktopSession().CanAccess(() => false, true),
+        "A non-Default desktop without a Windows lock does not allow a new personal session.");
       sameMonitor = false;
       Check(desktop.MonitorMatches(isOrdinary, monitorMatches), "A transient monitor mismatch while locked does not end capture.");
       Check(!desktop.TryResume(isOrdinary) && desktop.Suspended, "An ordinary desktop probe cannot replace Windows unlock.");

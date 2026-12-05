@@ -109,6 +109,7 @@ namespace Babagan {
       privilegedHost.StateChanged += () => Ui(SyncPrivilegedState);
       SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
       SystemEvents.SessionSwitch += OnSessionSwitch;
+      if (PersonalDesktopSession.CurrentSessionIsLocked()) personalDesktop.KeepCapture(SessionSwitchReason.SessionLock);
       helper.ActivityChanged += (sessionId, capturing) => {
         Ui(() => {
           if (personalCapture != null && personalCapture.SessionId == sessionId) {

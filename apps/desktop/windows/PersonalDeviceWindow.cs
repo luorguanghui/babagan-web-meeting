@@ -210,9 +210,7 @@ namespace Babagan {
 
         active.GrantRequested = true;
         var grant = await helper.GrantCapture(sessionId, allowRelayControl: true);
-        bool requireSecureDesktop = personalDesktop.RequiresSecureDesktop(RemoteInput.IsOrdinaryDesktop);
-        if (grant == null || (requireSecureDesktop && !PersonalSecureDesktopReady)
-            || !IsCurrentPersonalCapture(active) || !authorization.Active)
+        if (grant == null || !CanAccessPersonalDesktop() || !IsCurrentPersonalCapture(active) || !authorization.Active)
           throw new InvalidOperationException();
         captureStartup.Start();
         updater.ActivityChanged();
@@ -220,7 +218,7 @@ namespace Babagan {
         // A fresh DXGI source on the locked desktop can fail before its secure
         // branch starts. The existing raw frame path can start on the agent pipe.
         return new { sessionId, mode = "native", port = grant.Port, token = grant.Token,
-          personalGpuPreview = !requireSecureDesktop, personalVideoResolution = true };
+          personalGpuPreview = !personalDesktop.Suspended, personalVideoResolution = true };
       } finally {
         if (!granted && personalCapture == active) StopPersonalCapture();
       }

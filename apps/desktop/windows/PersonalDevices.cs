@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Net;
 using System.Net.Http;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -21,8 +22,28 @@ namespace Babagan {
     }
 
     internal bool CanAccess(Func<bool> isOrdinaryDesktop, bool secureDesktopReady) {
-      return secureDesktopReady || !RequiresSecureDesktop(isOrdinaryDesktop);
+      return Suspended ? secureDesktopReady : isOrdinaryDesktop();
     }
+
+    internal static bool CurrentSessionIsLocked() {
+      const uint currentSession = UInt32.MaxValue;
+      const int sessionInfoEx = 25, active = 0, locked = 0;
+      IntPtr buffer;
+      uint bytes;
+      if (!WTSQuerySessionInformationW(IntPtr.Zero, currentSession, sessionInfoEx, out buffer, out bytes)) return false;
+      try {
+        // Windows x64 aligns the WTSINFOEXW Data union at byte 8. Read
+        // level 1's SessionState and SessionFlags without copying user data.
+        return buffer != IntPtr.Zero && bytes >= 20 && Marshal.ReadInt32(buffer, 0) == 1
+          && Marshal.ReadInt32(buffer, 12) == active && Marshal.ReadInt32(buffer, 16) == locked;
+      } finally { WTSFreeMemory(buffer); }
+    }
+
+    [DllImport("wtsapi32.dll", ExactSpelling = true)]
+    static extern bool WTSQuerySessionInformationW(IntPtr server, uint session, int infoClass, out IntPtr buffer, out uint bytes);
+
+    [DllImport("wtsapi32.dll")]
+    static extern void WTSFreeMemory(IntPtr buffer);
 
     internal bool KeepCapture(SessionSwitchReason reason) {
       switch (reason) {
