@@ -7,6 +7,17 @@ import type { PunchRecord } from '../meeting/p2p-punch.js';
 
 afterEach(cleanup);
 
+it.each([
+  ['en', 'Input confirmation RTT (P90 0 ms · P99 17 ms · 14 samples)'],
+  ['zh-CN', '输入确认往返（P90 0 毫秒 · P99 17 毫秒 · 14 次采样）']
+] as const)('shows input confirmation timing in %s, including a zero reading', (locale, message) => {
+  render(<LanguageProvider initialLocale={locale}><WebRtcStatsPanel
+    embedded mode="p2p" requestedCodec="auto" inputTiming={{ p90Ms: 0, p99Ms: 17, samples: 14 }}
+  /></LanguageProvider>);
+
+  expect(screen.getByText(message)).toBeVisible();
+});
+
 it('shows a failed probe with its generation and no media-switch label', () => {
   const base = { at: 1000, id: 'viewer-session', peer: 'Bob', generation: 'share-2' };
   const rows: PunchRecord[] = [

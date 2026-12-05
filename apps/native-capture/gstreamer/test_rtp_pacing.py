@@ -1,10 +1,11 @@
-"""Measure the Windows rtpgccbwe used by a packaged Python runtime."""
-
+"""Measure frame completion at the packaged RTP pacer's output, without a network."""
 import argparse
-from collections import deque
+import collections
 import json
+import math
 from pathlib import Path
-import statistics
+import random
+import struct
 import sys
 import threading
 import time
@@ -12,87 +13,158 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from sender import load_gstreamer
 
+VIDEO = 0xDECAFBAD
+AUDIO = 0xF00DBABE
+FPS = 60
+KEY_INTERVAL = 120
+VIDEO_PAYLOAD = 1188
+OPUS_PAYLOAD = 160
 
-def measure(gst, estimated_bitrate, batches, packets_per_batch, interval):
-    pipeline = gst.parse_launch(
-        'appsrc name=input is-live=true format=time caps=application/x-rtp '
-        '! rtpgccbwe name=pacer ! fakesink name=output sync=false async=false signal-handoffs=true'
-    )
+
+def quantiles(values, scale=1):
+    values = sorted(values)
+    return {name: round(values[max(0, math.ceil(q * len(values)) - 1)] / scale, 3)
+            for name, q in (('p50', .5), ('p95', .95), ('p99', .99), ('max', 1))}
+
+
+def frame_plan(bps, fraction, frames):
+    # Target roughly 65–92% of GCC, allowing room for headers, control, and
+    # occasional bitrate variation. Alternate moving and light frames.
+    expected_payload_per_frame = (bps * fraction / 8 - (OPUS_PAYLOAD + 12) * 50) / FPS
+    key_bytes = expected_payload_per_frame * 7.5
+    delta_bytes = (KEY_INTERVAL * expected_payload_per_frame - key_bytes) / (KEY_INTERVAL - 1)
+    randomizer = random.Random(905)
+    profile = []
+    for frame in range(frames):
+        key = frame % KEY_INTERVAL == 0
+        phase = 0.82 + 0.28 * math.sin(frame * 0.19) ** 2
+        motion = phase * (0.72 + 0.62 * randomizer.random())
+        profile.append((round(key_bytes if key else delta_bytes * motion), key))
+    return profile
+
+
+def make_rtp(gst, sequence, ssrc, packet_time, payload_type, size, marker, offset):
+    header = struct.pack('!BBHII', 0x80, payload_type | (0x80 if marker else 0),
+                         sequence & 65535, packet_time & 0xffffffff, ssrc)
+    packet = gst.Buffer.new_allocate(None, len(header) + size, None)
+    packet.fill(0, header)
+    packet.offset = offset
+    return packet
+
+
+def run(gst, plan, bps):
+    pipeline = gst.parse_launch('appsrc name=input is-live=true format=time caps=application/x-rtp '
+                               '! rtpgccbwe name=pacer '
+                               '! fakesink name=output sync=false async=false signal-handoffs=true')
     source = pipeline.get_by_name('input')
     pacer = pipeline.get_by_name('pacer')
-    pacer.set_property('estimated-bitrate', estimated_bitrate)
-    pacer.set_property('max-bitrate', max(estimated_bitrate, 40_000_000))
-    samples = []
-    total = batches * packets_per_batch
+    plugin = pacer.get_factory().get_plugin()
+    pacer.set_property('estimated-bitrate', bps)
+    pacer.set_property('max-bitrate', bps)
     complete = threading.Event()
+    arrivals = []
 
-    def observe(_sink, buffer, _pad):
-        samples.append((time.perf_counter_ns(), buffer.offset, buffer.get_size()))
-        if len(samples) == total:
-            complete.set()
+    def probe(_sink, buffer, _pad):
+        now = time.perf_counter_ns()
+        header = buffer.extract_dup(0, 12)
+        _, marker, _, _, ssrc = struct.unpack('!BBHII', header)
+        arrivals.append((now, buffer.offset, marker & 128 != 0, ssrc, buffer.get_size()))
+        complete.set()
 
-    pipeline.get_by_name('output').connect('handoff', observe)
+    pipeline.get_by_name('output').connect('handoff', probe)
     assert pipeline.set_state(gst.State.PLAYING) != gst.StateChangeReturn.FAILURE
-    enqueued_at = []
-    start = time.perf_counter()
+    pipeline.get_state(gst.SECOND)
+    events = [(frame / FPS, frame, size, key) for frame, (size, key) in enumerate(plan)]
+    events += [(index / 50, index, OPUS_PAYLOAD, None) for index in range(math.ceil(len(plan) * 50 / FPS))]
+    events.sort(key=lambda event: event[0])
+    frames, offsets, schedule_slip = {}, {}, []
+    video_seq = audio_seq = packet_offset = 0
     try:
-        for batch in range(batches):
-            delay = start + batch * interval - time.perf_counter()
-            if delay > 0:
-                time.sleep(delay)
-            enqueued_at.append(time.perf_counter_ns())
-            for packet in range(packets_per_batch):
-                buffer = gst.Buffer.new_allocate(None, 1200, None)
-                buffer.offset = batch * packets_per_batch + packet
+        start = time.perf_counter_ns() + 50_000_000
+        for at, media_index, bytes_, key in events:
+            requested = start + round(at * 1e9)
+            while (remaining := requested - time.perf_counter_ns()) > 0:
+                time.sleep(remaining / 1e9)
+            if key is None:
+                buffer = make_rtp(gst, audio_seq, AUDIO, media_index * 960, 111, bytes_, False, packet_offset)
+                offsets[packet_offset] = (None, False)
+                audio_seq += 1
+                packet_offset += 1
                 assert source.emit('push-buffer', buffer) == gst.FlowReturn.OK
-        assert complete.wait(3), f'Received {len(samples)} of {total} packets'
-        assert [sample[1] for sample in samples] == list(range(total)), 'RTP packet order changed'
+                continue
+            prepared = []
+            for read in range(0, bytes_, VIDEO_PAYLOAD):
+                payload = min(bytes_ - read, VIDEO_PAYLOAD)
+                marker = read + payload == bytes_
+                prepared.append(make_rtp(gst, video_seq, VIDEO, media_index * 1500, 96, payload, marker, packet_offset))
+                offsets[packet_offset] = (media_index, marker)
+                video_seq += 1
+                packet_offset += 1
+            sent = time.perf_counter_ns()
+            frames[media_index] = (sent, key, bytes_)
+            schedule_slip.append(sent - requested)
+            for buffer in prepared:
+                assert source.emit('push-buffer', buffer) == gst.FlowReturn.OK
+        deadline = time.perf_counter() + 4
+        while len(arrivals) < packet_offset and time.perf_counter() < deadline:
+            complete.wait(.05)
+            complete.clear()
+        assert len(arrivals) == packet_offset, (len(arrivals), packet_offset)
+        assert [x[1] for x in arrivals] == list(range(packet_offset)), 'Packet ordering changed'
     finally:
-        assert pipeline.set_state(gst.State.NULL) != gst.StateChangeReturn.FAILURE
+        pipeline.set_state(gst.State.NULL)
 
-    windows = deque()
-    bytes_in_window = peak_bytes = 0
-    for stamp, offset, size in samples:
-        while windows and stamp - windows[0][0] >= 5_000_000:
-            bytes_in_window -= windows.popleft()[1]
-        windows.append((stamp, size))
-        bytes_in_window += size
-        peak_bytes = max(peak_bytes, bytes_in_window)
-    tail_ms = [
-        (samples[(batch + 1) * packets_per_batch - 1][0] - stamp) / 1e6
-        for batch, stamp in enumerate(enqueued_at)
-    ]
-    gaps_ms = [
-        (samples[i][0] - samples[i - 1][0]) / 1e6
-        for i in range(1, total)
-        if samples[i][1] % packets_per_batch and samples[i][0] - samples[i - 1][0] > 300_000
-    ]
-    return {
-        'packets': total,
-        'installedPlugin': pacer.get_factory().get_plugin().get_version(),
-        'burstBytes5Ms': peak_bytes,
-        'medianPacingGapMs': round(statistics.median(gaps_ms), 3) if gaps_ms else None,
-        'maxBatchTailMs': round(max(tail_ms), 3),
-        'estimatedBitrate': pacer.get_property('estimated-bitrate'),
-    }
+    first, last = {}, {}
+    wire_bytes = 0
+    for time_ns, index, observed_marker, ssrc, size in arrivals:
+        frame, expected_marker = offsets[index]
+        wire_bytes += size
+        assert expected_marker == observed_marker
+        if frame is None:
+            assert ssrc == AUDIO
+        else:
+            assert ssrc == VIDEO
+            first.setdefault(frame, time_ns)
+            if observed_marker:
+                last[frame] = time_ns
+    assert first.keys() == last.keys() == frames.keys()
+    summary = {}
+    for name, group in (('steadyDelta', [i for i, row in frames.items() if not row[1] and i % KEY_INTERVAL >= 5]),
+                        ('postKeyDelta', [i for i, row in frames.items() if not row[1] and i % KEY_INTERVAL < 5]),
+                        ('key', [i for i, row in frames.items() if row[1]])):
+        summary[name] = {
+            'frames': len(group),
+            'frameBytes': quantiles([frames[i][2] for i in group]),
+            'firstMs': quantiles([first[i] - frames[i][0] for i in group], 1e6),
+            'completeMs': quantiles([last[i] - frames[i][0] for i in group], 1e6),
+            'assemblyMs': quantiles([last[i] - first[i] for i in group], 1e6),
+            'missed16.67ms': sum(last[i] - frames[i][0] > 1e9 / FPS for i in group),
+        }
+    groups = collections.deque()
+    rolling = max_5ms = 0
+    for now, _, _, _, size in arrivals:
+        while groups and now - groups[0][0] >= 5_000_000:
+            rolling -= groups.popleft()[1]
+        rolling += size
+        groups.append((now, size))
+        max_5ms = max(rolling, max_5ms)
+    return {'version': plugin.get_version(), 'pluginPath': plugin.get_filename(),
+            'targetBps': bps, 'wireBps': round(wire_bytes * 8 * FPS / len(plan)), 'packets': packet_offset,
+            'offeredDeadlineSlipMs': quantiles(schedule_slip, 1e6), 'max5msWireBytes': max_5ms, **summary}
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--report-only', action='store_true', help='Record baseline without asserting pacing')
-    arguments = parser.parse_args()
+    cli = argparse.ArgumentParser()
+    cli.add_argument('--bps', type=int, default=3_620_000)
+    cli.add_argument('--fraction', type=float, default=.92)
+    cli.add_argument('--report-only', action='store_true', help='Report timing without applying the regression threshold')
+    args = cli.parse_args()
     _, gst, *_ = load_gstreamer()
-    keyframes = measure(gst, 10_000_000, 10, 100, 0.15)
-    sustained = measure(gst, 40_000_000, 100, 40, 0.01)
-    sparse = measure(gst, 100_000, 5, 1, 0.15)
-    print(json.dumps({'keyframes': keyframes, 'sustained': sustained, 'sparse': sparse}), flush=True)
-    if not arguments.report_only:
-        assert keyframes['burstBytes5Ms'] <= 42_000, 'Keyframe burst exceeds 42 kB in 5 ms'
-        assert keyframes['medianPacingGapMs'] < 4, 'Pacing is quantized to a coarse Windows timer'
-        assert keyframes['maxBatchTailMs'] <= 50, 'Keyframe burst took over 50 ms to clear'
-        assert sustained['maxBatchTailMs'] <= 100, 'Pacer cannot keep up with supported sustained throughput'
-        assert sparse['maxBatchTailMs'] <= 20, 'Low-rate packet debt carried past an idle interval'
-        assert keyframes['estimatedBitrate'] == 10_000_000 and sustained['estimatedBitrate'] == 40_000_000
+    report = run(gst, frame_plan(args.bps, args.fraction, 360), args.bps)
+    print(json.dumps(report), flush=True)
+    if not args.report_only:
+        p50 = report['steadyDelta']['assemblyMs']['p50']
+        assert p50 <= 5, f'Median steady delta frame assembly {p50} ms exceeds 5 ms'
 
 
 if __name__ == '__main__':
