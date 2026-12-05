@@ -159,7 +159,7 @@ try {
         body: '<!DOCTYPE html><title>Babagan local transport check</title>'
       })
     );
-    await page.routeWebSocket('**/api/v1/meetings/fixture/p2p', (socket) => {
+    await page.routeWebSocket(/\/api\/v1\/meetings\/fixture\/p2p(?:\?.*)?$/, (socket) => {
       clients.set(id, socket);
       socket.onMessage((payload) => {
         const msg = JSON.parse(payload);

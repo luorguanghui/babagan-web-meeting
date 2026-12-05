@@ -717,9 +717,10 @@ export class P2pViewerController {
   }
 
   /** Rebuild a failed private control channel when its media peer still delivers. */
-  recoverControlLink(): void {
+  recoverControlLink(expectedPeer?: RTCPeerConnection): void {
     const session = this.session;
-    if (!session || !this.ownsSession(session) || session.requestedRoute || session.recoveringPeer
+    if (!session || (expectedPeer && expectedPeer !== session.pc) || !this.ownsSession(session)
+      || session.requestedRoute || session.recoveringPeer
       || (this.state !== 'p2p' && this.state !== 'turn' && !session.mediaReadySent)) return;
     if (this.handover) {
       if (this.state !== 'turn' || !this.handover.directRetry

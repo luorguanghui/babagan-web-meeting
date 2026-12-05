@@ -1,5 +1,5 @@
 import { Monitor, Smartphone, Globe2, Settings2 } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import type { PersonalDevice } from '@meeting/contracts';
 
@@ -44,29 +44,11 @@ export function PersonalDevicesPage() {
   const rtcMode = mode ?? (viewer?.transport === 'p2p' || viewer?.transport === 'turn' ? viewer.transport : 'negotiating');
   const control = viewer?.control;
   const hasControlBar = viewer?.stream && control?.phase === 'active';
-  const playbackRef = useRef<HTMLVideoElement>(null);
-  const stream = viewer?.stream;
-  const confirmPlayback = viewer?.confirmPlayback;
   const settingsAction = viewer?.stream && <button ref={settingsButton} type="button" className="secondary remote-control-toolbar-button"
     aria-label={t('personal.videoSettings')} aria-haspopup="dialog" title={t('personal.videoSettings')}
     onClick={() => setSettingsFor(viewer.controller)}>
     <Settings2 size={18} aria-hidden="true" /><span>{t('personal.videoSettings')}</span>
   </button>;
-
-  useEffect(() => {
-    const video = playbackRef.current;
-    if (!video || !stream || !confirmPlayback) return;
-    const ready = () => {
-      if (video.srcObject === stream && !video.paused && video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) confirmPlayback(stream);
-    };
-    video.addEventListener('loadeddata', ready);
-    video.addEventListener('playing', ready);
-    ready();
-    return () => {
-      video.removeEventListener('loadeddata', ready);
-      video.removeEventListener('playing', ready);
-    };
-  }, [confirmPlayback, stream]);
 
   return <main className="personal-devices-page" aria-labelledby="device-library-heading">
     {!active && <header className="personal-heading">
@@ -94,7 +76,8 @@ export function PersonalDevicesPage() {
             </div>}
           </div>
           {active.role === 'viewer' && <ScreenStage stream={viewer?.stream} shareIdentity={active.peer.id}
-            sharerName={active.peer.label} muted={true} sourcePending={!viewer?.stream} playbackRef={playbackRef} waitForVideoFrame
+            sharerName={active.peer.label} muted={true} sourcePending={!viewer?.stream} waitForVideoFrame
+            onPlaybackConfirmed={viewer?.confirmPlayback}
             improvingRoute={viewer?.improvingRoute}
             remoteControl={hasControlBar ? { viewer: viewer.controller, status: control, extraActions: settingsAction } : undefined}>
             {settingsOpen && <div className="personal-session-settings">

@@ -6,6 +6,7 @@ import { capturePersonalWindowsScreen, getNativeCaptureVideoHeight } from '../me
 import { createP2pShareController, type P2pShareController } from '../meeting/p2p-share-controller.js';
 import { P2pViewerController, type P2pViewerVideoStatsSource, type ViewerP2pState } from '../meeting/p2p-viewer-controller.js';
 import { RemoteControlHost } from '../meeting/remote-control-host.js';
+import { REMOTE_CONTROL_RETRY_DELAY_MS } from '../meeting/remote-control-protocol.js';
 import { RemoteControlViewer, type RemoteControlViewerStatus } from '../meeting/remote-control-viewer.js';
 import { readScreenBitrate } from '../meeting/screen-bitrate-preference.js';
 import { screenShareQualityPresets } from '../meeting/screen-share.js';
@@ -22,7 +23,6 @@ interface NativeControlGrant {
   allowed?: boolean;
 }
 const CONNECTION_TIMEOUT_MS = 60_000;
-const CONTROL_RETRY_DELAY_MS = 2_000;
 const CONTROL_RECOVERY_TIMEOUT_MS = 30_000;
 const ICE_REFRESH_TIMEOUT_MS = 2_000;
 const VIDEO_RESOLUTION_TIMEOUT_MS = 12_000;
@@ -285,13 +285,13 @@ export class PersonalRemoteSession {
   private connectionDeadline = (): void => {
     // Honor the shared probe's bounded rounds while the original personal
     // session is still negotiating. Control recovery keeps its own deadline.
-    if (this.punch?.probing()) this.deadline = setTimeout(this.connectionDeadline, CONTROL_RETRY_DELAY_MS);
+    if (this.punch?.probing()) this.deadline = setTimeout(this.connectionDeadline, REMOTE_CONTROL_RETRY_DELAY_MS);
     else this.end('unavailable');
   };
 
   private controlRecoveryDeadline = (waitedForIpv4 = false): void => {
     if (this.punch?.ipv4RecoveryUntil() !== undefined) {
-      this.deadline = setTimeout(() => this.controlRecoveryDeadline(true), CONTROL_RETRY_DELAY_MS);
+      this.deadline = setTimeout(() => this.controlRecoveryDeadline(true), REMOTE_CONTROL_RETRY_DELAY_MS);
     } else if (waitedForIpv4) {
       // The viewer may now be opening the fallback peer and requesting a fresh grant.
       this.deadline = setTimeout(() => this.end('unavailable'), CONTROL_RECOVERY_TIMEOUT_MS);
@@ -353,7 +353,7 @@ export class PersonalRemoteSession {
       this.controlRetryTimer = undefined;
       if (this.viewer) this.viewer.recoverControlLink();
       else this.share?.recoverControlLink?.(this.peer.id);
-    }, CONTROL_RETRY_DELAY_MS);
+    }, REMOTE_CONTROL_RETRY_DELAY_MS);
     this.options.changed();
   };
 
@@ -408,7 +408,10 @@ export class PersonalRemoteSession {
 
   private startViewer(): void {
     const sessionId = this.id;
-    const remote = this.remoteViewer = new RemoteControlViewer(this.markTransportLoss);
+    const remote = this.remoteViewer = new RemoteControlViewer({
+      onTransportLost: this.markTransportLoss,
+      preserveSessionOnTransportLoss: true
+    });
     this.viewer = new P2pViewerController({
       ...this.punch?.hooks,
       sendAnswer: (_to, sdp, generation) => this.sendDescription('answer', sdp, generation),
@@ -464,15 +467,15 @@ export class PersonalRemoteSession {
         }
       }
       if (!this.networkPaused && !this.desktopLocked && !this.requested && !this.controlBlocked
-        && this.mediaReady && view?.control?.phase === 'ready' && view.stream && view.stream === this.presentedStream) {
+        && this.mediaReady && view?.control?.phase === 'ready' && view.stream && view.stream === this.presentedStream
+        && remote.matchesStream(view.stream)) {
         this.requested = true;
         remote.request();
       }
       this.options.changed();
     };
     this.confirmPlayback = stream => {
-      if (this.lifetime.signal.aborted || this.viewer?.getStream() !== stream || !remote.matchesStream(stream)
-        || this.presentedStream === stream) return;
+      if (this.lifetime.signal.aborted || this.viewer?.getStream() !== stream || this.presentedStream === stream) return;
       this.presentedStream = stream;
       update();
     };

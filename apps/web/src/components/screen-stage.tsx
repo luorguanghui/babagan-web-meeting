@@ -79,6 +79,7 @@ export function ScreenStage({
   improvingRoute = false,
   waitForVideoFrame = false,
   onSourceReady,
+  onPlaybackConfirmed,
   playbackRef,
   sharedAudioVolume = 1,
   independentAudio = false,
@@ -102,6 +103,8 @@ export function ScreenStage({
   waitForVideoFrame?: boolean;
   /** Called after the selected source renders its first media event or a bounded LiveKit handover is forced. */
   onSourceReady?: () => void;
+  /** Reports the first usable frame of the stream in the visible player. */
+  onPlaybackConfirmed?: (stream: MediaStream) => void;
   playbackRef?: RefObject<HTMLVideoElement | null>;
   /** Receiver-controlled shared-audio volume from 0 (muted) to 1 (original level). */
   sharedAudioVolume?: number;
@@ -113,6 +116,9 @@ export function ScreenStage({
   const { t } = useI18n();
   const sourceReadyRef = useRef(onSourceReady);
   sourceReadyRef.current = onSourceReady;
+  const playbackConfirmedRef = useRef(onPlaybackConfirmed);
+  playbackConfirmedRef.current = onPlaybackConfirmed;
+  const watchPlayback = onPlaybackConfirmed !== undefined;
   const stageRef = useRef<HTMLElement>(null);
   const fullscreenButtonRef = useRef<HTMLButtonElement>(null);
   const fullscreenExitRef = useRef<HTMLButtonElement>(null);
@@ -471,6 +477,24 @@ export function ScreenStage({
       if (element !== null && committed !== null) releaseSource(element, committed, !independentAudio);
     };
   }, [independentAudio]);
+
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!watchPlayback || !stream || !video) return;
+    let confirmed = false;
+    const ready = () => {
+      if (confirmed || video.srcObject !== stream || video.paused || video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) return;
+      confirmed = true;
+      playbackConfirmedRef.current?.(stream);
+    };
+    video.addEventListener('loadeddata', ready);
+    video.addEventListener('playing', ready);
+    ready();
+    return () => {
+      video.removeEventListener('loadeddata', ready);
+      video.removeEventListener('playing', ready);
+    };
+  }, [stream, videoRef, watchPlayback]);
 
   useEffect(() => {
     const element = videoRef.current;

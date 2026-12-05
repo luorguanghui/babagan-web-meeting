@@ -529,6 +529,69 @@ async function emulateLegacyViewer(context: BrowserContext) {
   });
 }
 
+test('meeting recovers a closed direct control channel and requests fresh local approval', async ({ browser, page }) => {
+  test.skip(!localE2eMode, 'The test substitutes the local native host and its screen capture.');
+  await installWindowsHost(page.context());
+  const meeting = await createMeeting(page);
+  const slug = new URL(meeting).pathname.split('/').pop();
+  const context = await browser.newContext({ baseURL: e2eOrigin });
+  type ViewerPage = Window & { meetingControlTest: { channels: RTCDataChannel[] } };
+  await context.addInitScript(() => {
+    const probe = { channels: [] as RTCDataChannel[] };
+    (window as ViewerPage).meetingControlTest = probe;
+    const create = RTCPeerConnection.prototype.createDataChannel;
+    RTCPeerConnection.prototype.createDataChannel = function (label, options) {
+      const channel = create.call(this, label, options);
+      if (label === 'babagan-remote-control-v1') probe.channels.push(channel);
+      return channel;
+    };
+  });
+  const viewer = await context.newPage();
+  const request = viewer.getByRole('button', { name: 'Request remote control' });
+  const surface = viewer.getByRole('application', { name: /Remote desktop/ });
+  const pending = () => page.evaluate(() => (window as HostPage).remoteControlTest.pending?.params?.sessionId ?? null);
+  try {
+    await join(page, meeting, 'Windows Host');
+    await join(viewer, meeting, 'Desk Viewer');
+    await sharingAction(page, 'Share screen');
+    await expect.poll(() => page.evaluate(() => (window as HostPage).remoteControlTest.pickerPending)).toBe(true);
+    await page.evaluate(() => (window as HostPage).remoteControlTest.allowCapture());
+    await viewer.bringToFront();
+    await request.click();
+    await expect.poll(pending).not.toBeNull();
+    const oldGrant = await pending();
+    await page.evaluate(() => (window as HostPage).remoteControlTest.decide(true));
+    await expect(surface).toBeVisible();
+
+    const peers = await viewer.evaluate(() => {
+      const { channels } = (window as ViewerPage).meetingControlTest;
+      channels.at(-1)!.close();
+      return channels.length;
+    });
+    await expect(surface).toHaveCount(0);
+    await expect.poll(() => page.evaluate(() => (window as HostPage).remoteControlTest.stops)).toBe(1);
+    await expect.poll(() => viewer.evaluate(() => (window as ViewerPage).meetingControlTest.channels.length)).toBeGreaterThan(peers);
+    await expect(request).toBeEnabled();
+    await expect.poll(pending).toBeNull();
+    await expect(surface).toHaveCount(0);
+
+    await page.waitForFunction(() => Date.now() - (window as HostPage).remoteControlTest.lastRequestedAt >= 5_000);
+    await request.click();
+    await expect.poll(pending).not.toBeNull();
+    expect(await pending()).not.toBe(oldGrant);
+    await expect(surface).toHaveCount(0);
+    await page.evaluate(() => (window as HostPage).remoteControlTest.decide(true));
+    await expect(surface).toBeVisible();
+    await surface.click();
+    await expect.poll(() => readNativeInputs(page)).toContainEqual(expect.objectContaining({ kind: 'button', button: 0 }));
+  } finally {
+    await page.request.post(`/api/v1/meetings/${slug}/admin-end`, {
+      headers: { origin: e2eOrigin }, data: { adminPassword: requireE2EConfiguration() }
+    }).catch(() => undefined);
+    await context.close();
+  }
+});
+
 test('Windows approval gates desktop and touch control over the real P2P screen connection', async ({ browser, page }) => {
   test.skip(!localE2eMode, 'The test substitutes the local native host and its screen capture.');
   test.setTimeout(65_000);

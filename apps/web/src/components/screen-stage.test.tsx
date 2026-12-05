@@ -46,6 +46,27 @@ it('keeps the same visible video when route improvement starts and ends', () => 
   expect(getVisibleVideo(container)).toBe(video);
 });
 
+it('confirms remote playback only when the requested stream has a frame in the visible player', () => {
+  const stream = makeStream();
+  const confirm = vi.fn();
+  const { container } = render(<ScreenStage stream={stream} onPlaybackConfirmed={confirm} />);
+  const video = getVisibleVideo(container);
+  Object.defineProperty(video, 'paused', { value: false });
+  Object.defineProperty(video, 'readyState', { value: HTMLMediaElement.HAVE_METADATA, configurable: true });
+  fireEvent.loadedMetadata(video);
+  expect(confirm).not.toHaveBeenCalled();
+
+  Object.defineProperty(video, 'readyState', { value: HTMLMediaElement.HAVE_CURRENT_DATA, configurable: true });
+  video.srcObject = makeStream();
+  fireEvent.loadedData(video);
+  expect(confirm).not.toHaveBeenCalled();
+
+  video.srcObject = stream;
+  fireEvent.loadedData(video);
+  fireEvent.playing(video);
+  expect(confirm).toHaveBeenCalledExactlyOnceWith(stream);
+});
+
 function makeVisibilityGatedTrack(): FakeTrackLike {
   const track = makeTrack();
   track.attach.mockImplementation((element) => {

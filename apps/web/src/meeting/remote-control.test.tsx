@@ -338,6 +338,53 @@ describe('remote-control viewer lease', () => {
     return { channel, viewer, dispose, inputs, id };
   }
 
+  it('signals failure of the current peer and requires a fresh grant on its replacement', async () => {
+    const lost = vi.fn();
+    const viewer = new RemoteControlViewer({ onTransportLost: lost });
+    const { pc } = connection();
+    const channel = new Channel();
+    const dispose = viewer.attach(channel as unknown as RTCDataChannel, pc, () => ({} as MediaStream));
+    viewer.setSignalingAvailable(true);
+    channel.receive({ type: 'availability', available: true });
+    viewer.request();
+    const { id } = channel.sent.at(-1) as { id: string };
+    channel.receive({ type: 'granted', id });
+    expect(viewer.getSnapshot()?.phase).toBe('active');
+
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(lost).toHaveBeenCalledExactlyOnceWith(pc);
+    expect(channel.sent.at(-1)).toEqual({ type: 'cancel', id });
+    expect(viewer.sendInput({ kind: 'release' })).toBe(false);
+    dispose();
+
+    const replacement = new Channel();
+    const detach = viewer.attach(replacement as unknown as RTCDataChannel, connection().pc, () => ({} as MediaStream));
+    replacement.receive({ type: 'availability', available: true });
+    replacement.receive({ type: 'granted', id });
+    expect(viewer.getSnapshot()?.phase).toBe('ready');
+    expect(viewer.sendInput({ kind: 'release' })).toBe(false);
+    expect(replacement.sent).toEqual([]);
+    detach();
+  });
+
+  it('does not try to recover when the host withdraws availability on an open peer', () => {
+    const lost = vi.fn();
+    const { pc } = connection();
+    const channel = new Channel();
+    const viewer = new RemoteControlViewer({ onTransportLost: lost });
+    const dispose = viewer.attach(channel as unknown as RTCDataChannel, pc, () => ({} as MediaStream));
+    viewer.setSignalingAvailable(true);
+    channel.receive({ type: 'availability', available: true });
+    viewer.request();
+    const { id } = channel.sent.at(-1) as { id: string };
+    channel.receive({ type: 'granted', id });
+    channel.receive({ type: 'availability', available: false });
+    expect(viewer.getSnapshot()?.phase).toBe('unavailable');
+    expect(lost).not.toHaveBeenCalled();
+    expect(viewer.sendInput({ kind: 'release' })).toBe(false);
+    dispose();
+  });
+
   it('keeps only the newest unsent position while the control channel is buffered', () => {
     const { channel, viewer, dispose, inputs } = activeViewer();
     expect(viewer.sendInput({ kind: 'move', x: 100, y: 200 })).toBe(true);

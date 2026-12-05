@@ -54,7 +54,11 @@ export class RemoteControlViewer {
   private gameCursorOnly = false;
   private textFocus?: { sequence: number; deadline: number; stream: MediaStream; apply(point: RemotePosition): void };
 
-  constructor(private readonly onTransportLost?: () => void) {}
+  constructor(private readonly options: {
+    onTransportLost?: (peer: RTCPeerConnection) => void;
+    /** Personal sessions resume without treating a lost peer as an explicit user stop. */
+    preserveSessionOnTransportLoss?: boolean;
+  } = {}) {}
 
   getSnapshot = () => this.status;
   getCursorResetSnapshot = () => this.cursorResetEpoch;
@@ -85,17 +89,19 @@ export class RemoteControlViewer {
       supportsLocalCursor?: boolean; motionChannel?: RTCDataChannel; initialAvailability?: boolean
     } = {}): () => void {
     this.link?.dispose();
-    const dispose = () => {
+    const dispose = () => detach(false);
+    const lost = () => detach(true);
+    const detach = (unexpected: boolean) => {
       if (this.link !== link) return;
-      if (this.id && this.onTransportLost) this.interrupt();
-      else this.finish(undefined, this.onTransportLost === undefined);
+      if (this.id && (unexpected || this.options.preserveSessionOnTransportLoss)) this.interrupt();
+      else this.finish();
       this.link = undefined;
       this.formerCursorGrant = undefined;
       this.clearCursorReset();
       channel.removeEventListener('message', receive);
       channel.removeEventListener('bufferedamountlow', flushMove);
-      channel.removeEventListener('close', dispose);
-      channel.removeEventListener('error', dispose);
+      channel.removeEventListener('close', lost);
+      channel.removeEventListener('error', lost);
       motionChannel?.removeEventListener('bufferedamountlow', flushMotion);
       motionChannel?.removeEventListener('close', flushMotion);
       pc.removeEventListener('connectionstatechange', refresh);
@@ -123,7 +129,14 @@ export class RemoteControlViewer {
       if (this.link !== link) return;
       const message = parseRemoteControlMessage(event.data);
       if (!message) return;
-      if (message.type === 'availability') { link.advertised = message.available; refresh(); return; }
+      if (message.type === 'availability') {
+        link.advertised = message.available;
+        if (!message.available && this.id && !this.options.preserveSessionOnTransportLoss
+          && pc.connectionState === 'connected' && channel.readyState === 'open') {
+          this.finish('unavailable');
+        } else refresh();
+        return;
+      }
       const former = this.formerCursorGrant?.link === link && message.id === this.formerCursorGrant.id;
       if (!former && (!this.id || message.id !== this.id)) return;
       if (message.type === 'cursor-reset') {
@@ -201,8 +214,8 @@ export class RemoteControlViewer {
     channel.bufferedAmountLowThreshold = 0;
     channel.addEventListener('message', receive);
     channel.addEventListener('bufferedamountlow', flushMove);
-    channel.addEventListener('close', dispose);
-    channel.addEventListener('error', dispose);
+    channel.addEventListener('close', lost);
+    channel.addEventListener('error', lost);
     if (motionChannel) {
       motionChannel.bufferedAmountLowThreshold = 0;
       motionChannel.addEventListener('bufferedamountlow', flushMotion);
@@ -343,7 +356,7 @@ export class RemoteControlViewer {
 
   playbackInterrupted = (): void => {
     if (!this.id) return;
-    if (this.onTransportLost) this.interrupt();
+    if (this.options.preserveSessionOnTransportLoss) this.interrupt();
     else this.stop();
   };
 
@@ -381,10 +394,9 @@ export class RemoteControlViewer {
   }
 
   private interrupt(reason: RemoteEndReason = 'unavailable'): void {
-    this.onTransportLost?.();
-    // A failed transport should not send the explicit Stop command to a
-    // personal host. The replacement peer releases the previous grant.
-    this.finish(reason, this.onTransportLost === undefined);
+    const { id, link } = this;
+    if (id && link && this.signalingAvailable) this.options.onTransportLost?.(link.pc);
+    this.finish(reason, !this.options.preserveSessionOnTransportLoss);
   }
 
   private finish(reason?: RemoteEndReason, notify = true): void {
