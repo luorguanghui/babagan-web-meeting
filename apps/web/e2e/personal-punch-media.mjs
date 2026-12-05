@@ -510,7 +510,9 @@ try {
         && s.events.some(r => r.stage === 'quality-keep' && r.detail?.includes('10.0% → 12.0%'));
       if (scenario === 'blackhole')
         return s.path?.includes('relay') && s.events.some((r) => r.detail === 'media-preflight-timeout');
-      return s.path && !s.path.includes('relay') && s.events.some((r) => r.stage === 'media')
+      // A background candidate can decode before the visible peer switches.
+      return (!handoverEnabled || !s.improvingRoute) && s.path && !s.path.includes('relay')
+        && s.events.some((r) => r.stage === 'media')
         && (!quality || s.events.some(r => r.stage === 'quality-switch' && r.detail?.includes('10.0% → 5.0%')));
     })
   );
