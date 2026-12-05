@@ -57,12 +57,13 @@ describe('MobileImeTriggerController', () => {
     expect(show).not.toHaveBeenCalled();
   });
 
-  it('suppresses automatic IME and hides when entering game/locked mouse or hidden cursor mode', () => {
+  it('suppresses automatic IME for hidden cursor and closes it only on entering game mouse mode', () => {
     const show = vi.fn();
     const hide = vi.fn();
     const ctrl = new MobileImeTriggerController({ onRequestShow: show, onRequestHide: hide });
     ctrl.onRemoteCursorShape({ cursorType: REMOTE_IDC_IBEAM, u: 0.5, v: 0.5, recvTsMs: 10 }, 10);
 
+    ctrl.onSpecialGameMouse(true);
     ctrl.onSpecialGameMouse(true);
     expect(hide).toHaveBeenCalledOnce();
     expect(ctrl.onLeftClickCommitted('touchpad', 0.5, 0.5, 20, 40)).toEqual({ action: 'none' });
@@ -70,7 +71,7 @@ describe('MobileImeTriggerController', () => {
 
     ctrl.onSpecialGameMouse(false);
     ctrl.onRemoteCursorShape({ cursorType: -1, u: 0.5, v: 0.5, locked: true, recvTsMs: 30 }, 30);
-    expect(hide).toHaveBeenCalledTimes(2);
+    expect(hide).toHaveBeenCalledOnce();
     expect(ctrl.onLeftClickCommitted('touchpad', 0.5, 0.5, 40, 40)).toEqual({ action: 'none' });
   });
 });

@@ -120,7 +120,14 @@ it('collapses the phone fullscreen tools and clears the ended notification', asy
     const view = render(<ScreenStage stream={stream} remoteControl={{ viewer, status: { phase: 'active', clipboard: true } }} />);
     const stage = screen.getByRole('region', { name: 'Shared screen stage' });
     Object.assign(stage, { requestFullscreen: undefined, showPopover: vi.fn(), hidePopover: vi.fn() });
-    fireEvent.click(screen.getByRole('button', { name: 'View shared screen fullscreen' }));
+    const enter = screen.getByRole('button', { name: 'View shared screen fullscreen' });
+    const consoleTools = screen.getByRole('button', { name: 'Remote control tools' });
+    fireEvent.click(consoleTools);
+    const menu = screen.getByRole('group', { name: 'Remote control tools' });
+    expect(enter.parentElement).toBe(consoleTools.parentElement);
+    expect(enter.parentElement).toBe(menu.parentElement);
+    expect(menu.contains(enter)).toBe(false);
+    fireEvent.click(enter);
     await waitFor(() => expect(stage).toHaveAttribute('data-fullscreen'));
     const tools = screen.getByRole('button', { name: 'Remote control tools' });
     expect(tools).toHaveFocus();
@@ -142,6 +149,55 @@ it('collapses the phone fullscreen tools and clears the ended notification', asy
     expect(screen.queryByText('Remote control ended.')).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Request remote control' })).toBeVisible();
   } finally {
+    userAgent.mockRestore();
+  }
+});
+
+it.each([false, true])('keeps continuous phone IME input when the host hides its pointer (fullscreen=%s)', async full => {
+  const userAgent = vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('Android Mobile');
+  const viewer = new RemoteControlViewer();
+  const stream = makeStream();
+  const sent: { type: string; id: string; event?: { kind: string; text?: string } }[] = [];
+  const channel = Object.assign(new EventTarget(), {
+    readyState: 'open', bufferedAmount: 0, send: (data: string) => sent.push(JSON.parse(data)), close() {}
+  });
+  const dispose = viewer.attach(channel as unknown as RTCDataChannel,
+    Object.assign(new EventTarget(), { connectionState: 'connected' }) as RTCPeerConnection,
+    () => stream, { initialAvailability: true });
+  const receive = (message: unknown) => act(() => {
+    channel.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(message) }));
+  });
+  viewer.setSignalingAvailable(true);
+  viewer.request();
+  const id = sent.at(-1)!.id;
+  receive({ type: 'granted', id });
+  try {
+    const view = render(<ScreenStage stream={stream} remoteControl={{ viewer, status: { phase: 'active' } }} />);
+    if (full) {
+      const stage = screen.getByRole('region', { name: 'Shared screen stage' });
+      Object.assign(stage, { requestFullscreen: undefined, showPopover: vi.fn(), hidePopover: vi.fn() });
+      fireEvent.click(screen.getByRole('button', { name: 'View shared screen fullscreen' }));
+      await waitFor(() => expect(stage).toHaveAttribute('data-fullscreen'));
+      fireEvent.click(screen.getByRole('button', { name: 'Remote control tools' }));
+    }
+    fireEvent.click(screen.getByRole('button', { name: 'Keyboard' }));
+    const editor = view.container.querySelector('textarea')!;
+    expect(editor).toHaveFocus();
+    fireEvent.change(editor, { target: { value: '\u200Ba' } });
+    receive({ type: 'cursor-hint', id, cursorType: -1, shape: 'hidden', x: 32_768, y: 32_768, locked: true });
+    expect(view.container.querySelector('textarea')).toBe(editor);
+    expect(editor).toHaveFocus();
+    fireEvent.compositionStart(editor);
+    fireEvent.change(editor, { target: { value: '\u200B你好' } });
+    fireEvent.compositionEnd(editor);
+    fireEvent.change(editor, { target: { value: '\u200B!' } });
+    expect(editor).toHaveFocus();
+    expect(sent.flatMap(packet => packet.type === 'input' && packet.event?.kind === 'text' ? [packet.event.text] : []))
+      .toEqual(['a', '你好', '!']);
+    act(() => viewer.setGameCursorOnly(true));
+    expect(editor).not.toBeInTheDocument();
+  } finally {
+    dispose();
     userAgent.mockRestore();
   }
 });

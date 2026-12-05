@@ -223,6 +223,7 @@ export function ScreenStage({
     }
     if (decision.action === 'wait-echo') {
       inputViewer.probeTextFocus(focus => {
+        if (trigger.isSuppressed()) return;
         setAnchor(focus);
         keyboardControl.current?.open(navigator.userActivation?.isActive === true);
       });
@@ -645,7 +646,7 @@ export function ScreenStage({
         <p>{t('screen.pipActive')}</p>
       </div>}
     </div>
-    {hasSource && <div className="screen-stage-actions screen-stage-tools" hidden={isFullscreen}>
+    {hasSource && !mobileControls && <div className="screen-stage-actions screen-stage-tools" hidden={isFullscreen}>
       {pipAllowed && <button type="button" className="screen-stage-pip" aria-label={pipKind ? t('screen.pipReturn') : t('screen.pip')} title={pipKind ? t('screen.pipReturn') : t('screen.pip')} aria-pressed={Boolean(pipKind)} disabled={pipBusy || remoteRequested || remoteActive || (sourcePending && !pipKind)} onClick={() => { void togglePip(); }}>
         <PictureInPicture2 size={18} aria-hidden="true" /><span>{pipKind ? t('screen.pipReturnAction') : t('screen.pipAction')}</span>
       </button>}
@@ -660,7 +661,8 @@ export function ScreenStage({
       onManualKeyboard={touchControls ? onManualKeyboard : undefined}
       extraActions={windowsFullscreen ? undefined : remoteControl.extraActions}
       fullscreen={isFullscreen} touchControls={touchControls} compactFullscreenTools={windowsFullscreen}
-      onExitFullscreen={mobileControls && isFullscreen ? () => { void toggleFullscreen(); } : undefined} />}
+      onToggleFullscreen={mobileControls ? () => { void toggleFullscreen(); } : undefined}
+      fullscreenButtonRef={fullscreenButtonRef} />}
     {displayMessage && <p className="screen-stage-display-message" role="status">{displayMessage}</p>}
     {hasSource && !windowsFullscreen && children}
   </section>;

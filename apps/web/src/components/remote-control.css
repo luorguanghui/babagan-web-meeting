@@ -242,6 +242,18 @@
   background: transparent;
 }
 .remote-control-console .remote-control-toolbar-button { min-height: 44px; }
+.remote-control-console .remote-control-bar[data-has-fullscreen-button] {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) 44px;
+}
+.remote-control-console .remote-control-bar[data-has-fullscreen-button] > .remote-control-tools-trigger {
+  justify-self: end;
+  max-width: 100%;
+}
+.remote-control-console .remote-control-bar[data-has-fullscreen-button] > button[aria-expanded] span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
 .remote-control-console .remote-control-touchpad {
   min-height: var(--remote-touchpad-height);
   border-radius: 14px;

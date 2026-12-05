@@ -89,8 +89,8 @@ export class MobileImeTriggerController {
   onRemoteCursorShape(snap: CursorSemanticSnapshot, nowMs: number): void {
     this.lastCursor = { ...snap, recvTsMs: nowMs };
     if (snap.locked === true || snap.cursorType === -1) {
+      // Hosts also hide the pointer during ordinary typing. Keep an open IME focused.
       this.pending.active = false;
-      this.callbacks.onRequestHide?.();
       return;
     }
 
@@ -115,6 +115,7 @@ export class MobileImeTriggerController {
 
   /** 2) Game / locked-mouse state change suppresses automatic IME popups. */
   onSpecialGameMouse(locked: boolean): void {
+    if (locked === this.inGameRelativeMode) return;
     this.inGameRelativeMode = locked;
     if (locked) {
       this.pending.active = false;

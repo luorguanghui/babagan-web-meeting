@@ -2,7 +2,7 @@ import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, useSy
   type ClipboardEvent, type CSSProperties, type DragEvent, type HTMLAttributes,
   type PointerEvent, type ReactNode, type RefObject } from 'react';
 import { flushSync } from 'react-dom';
-import { Clipboard, Crosshair, Download, EllipsisVertical, FolderUp, Gamepad2, Image as ImageIcon, Keyboard, Minimize, MousePointer2,
+import { Clipboard, Crosshair, Download, EllipsisVertical, FolderUp, Gamepad2, Image as ImageIcon, Keyboard, Maximize, Minimize, MousePointer2,
   MoveVertical, Pointer, SlidersHorizontal, Square, Touchpad, Upload, X } from 'lucide-react';
 
 import { getClientHost } from '../client/client-host.js';
@@ -131,7 +131,7 @@ function RemoteControlFeedback({ reason, fullscreen }: { reason: RemoteEndReason
 
 export function RemoteControlBar({ viewer, status, touchMode, onTouchMode, stopRef, toolsRef, touchpad, extraActions,
   fullscreen = false, touchControls = false, compactFullscreenTools = false, keyboardControl, onImePanel, onImeFocus,
-  onManualKeyboard, onExitFullscreen }: {
+  onManualKeyboard, onToggleFullscreen, fullscreenButtonRef }: {
   viewer: RemoteControlViewer;
   status: RemoteControlViewerStatus;
   touchMode: RemoteTouchMode;
@@ -147,7 +147,8 @@ export function RemoteControlBar({ viewer, status, touchMode, onTouchMode, stopR
   onImePanel?: (element: HTMLFormElement | null) => void;
   onImeFocus?: (focused: boolean) => void;
   onManualKeyboard?: () => void;
-  onExitFullscreen?: () => void;
+  onToggleFullscreen?: () => void;
+  fullscreenButtonRef?: RefObject<HTMLButtonElement | null>;
 }) {
   const { t } = useI18n();
   const toolPanelId = useId();
@@ -496,8 +497,8 @@ export function RemoteControlBar({ viewer, status, touchMode, onTouchMode, stopR
   const controls = <>
     <div className="remote-control-actions">
       {systemKeyboardOnly && keyboardAction}
-      {systemKeyboardOnly && onExitFullscreen && <button type="button" className="secondary remote-control-toolbar-button"
-        onClick={() => { closeTools(); onExitFullscreen(); }}>
+      {systemKeyboardOnly && onToggleFullscreen && <button type="button" className="secondary remote-control-toolbar-button"
+        onClick={() => { closeTools(); onToggleFullscreen(); }}>
         <Minimize size={18} aria-hidden="true" /><span>{t('screen.exitFullscreen')}</span>
       </button>}
       {!compact && <p role="status" className="remote-control-active-label">{t('remote.active')}</p>}
@@ -534,7 +535,9 @@ export function RemoteControlBar({ viewer, status, touchMode, onTouchMode, stopR
     {!touchControls && keyboardPanel}
   </>;
 
-  const toolbar = <div ref={barRef} className={`${bar} remote-control-active`} data-touch-controls={touchAttribute} onKeyDown={event => {
+  const showFullscreenButton = touchControls && !fullscreen && Boolean(onToggleFullscreen);
+  const toolbar = <div ref={barRef} className={`${bar} remote-control-active`} data-touch-controls={touchAttribute}
+    data-has-fullscreen-button={showFullscreenButton || undefined} onKeyDown={event => {
     if (compact && toolsOpen && event.key === 'Escape' && !event.nativeEvent.isComposing) {
       event.preventDefault();
       event.stopPropagation();
@@ -544,7 +547,7 @@ export function RemoteControlBar({ viewer, status, touchMode, onTouchMode, stopR
     {compact ? <>
       <p className="remote-control-compact-status" role="status">{t('remote.active')}</p>
       {touchControls && !fullscreen && keyboardAction}
-      <button ref={toolsButton} type="button" className={systemKeyboardOnly ? 'remote-control-edge-trigger' : 'secondary remote-control-toolbar-button'} aria-expanded={toolsOpen}
+      <button ref={toolsButton} type="button" className={systemKeyboardOnly ? 'remote-control-edge-trigger' : 'secondary remote-control-toolbar-button remote-control-tools-trigger'} aria-expanded={toolsOpen}
         aria-controls={toolsOpen ? toolPanelId : undefined} aria-label={t('remote.tools')} title={t('remote.tools')}
         onClick={() => {
           viewer.cancelTextFocus();
@@ -557,6 +560,11 @@ export function RemoteControlBar({ viewer, status, touchMode, onTouchMode, stopR
         {systemKeyboardOnly ? <EllipsisVertical size={18} aria-hidden="true" /> : <ToolIcon size={18} aria-hidden="true" />}
         {!fullscreen && <span>{t('remote.tools')}</span>}
       </button>
+      {showFullscreenButton && <button type="button" ref={fullscreenButtonRef}
+        className="secondary remote-control-toolbar-button"
+        aria-label={t('screen.fullscreen')} title={t('screen.fullscreen')} onClick={onToggleFullscreen}>
+        <Maximize size={18} aria-hidden="true" />
+      </button>}
       {toolsOpen && <div id={toolPanelId} role="group" aria-label={t('remote.tools')} className="remote-control-tool-panel">{controls}</div>}
     </> : controls}
   </div>;

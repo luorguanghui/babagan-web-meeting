@@ -525,7 +525,7 @@ it('keeps the fullscreen mobile IME surface invisible and opens remote keys only
   const keyboardControl = { current: null as import('./remote-control.js').RemoteKeyboardControl | null };
   const view = render(<RemoteControlBar viewer={viewer} status={{ phase: 'active' }} touchMode="pointer"
     fullscreen touchControls keyboardControl={keyboardControl} onTouchMode={vi.fn()} stopRef={{ current: null }}
-    onExitFullscreen={exitFullscreen} />);
+    onToggleFullscreen={exitFullscreen} />);
   try {
     act(() => keyboardControl.current!.open(false));
     expect(view.container.querySelector('textarea')).toBeNull();
