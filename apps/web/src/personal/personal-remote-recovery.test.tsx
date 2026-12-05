@@ -192,6 +192,33 @@ it('preserves the picture and exposes a manual retry when the first input grant 
   } finally { session.close(); }
 });
 
+it('renews the input grant on the existing playable peer after a signaling-only interruption', async () => {
+  const { session, offer, present, ended, send } = viewerSession(undefined, true);
+  try {
+    const peer = await offer('original');
+    const stream = await present(peer, 'original');
+    const original = peer.control.requests[0].id;
+    peer.control.receive({ type: 'granted', id: original });
+    expect(session.getPlayback()?.control?.phase).toBe('active');
+
+    session.pauseNetwork();
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(session.getPlayback()?.stream).toBe(stream);
+    expect(session.getPlayback()?.control?.phase).not.toBe('active');
+    session.resumeNetwork();
+
+    expect(peer.control.requests).toHaveLength(2);
+    const fresh = peer.control.requests[1].id;
+    expect(fresh).not.toBe(original);
+    peer.control.receive({ type: 'granted', id: original });
+    expect(session.getPlayback()?.control?.phase).toBe('requesting');
+    peer.control.receive({ type: 'granted', id: fresh });
+    expect(session.getPlayback()?.control?.phase).toBe('active');
+    expect(send).not.toHaveBeenCalledWith({ type: 'retry', sessionId });
+    expect(ended).not.toHaveBeenCalled();
+  } finally { session.close(); }
+});
+
 it('ends an unrecovered first grant only when the 30-second recovery limit expires', async () => {
   const { session, offer, present, ended } = viewerSession();
   try {
@@ -231,13 +258,19 @@ it.each(['network', 'desktop'] as const)('pauses input during %s interruption an
     original.control.receive({ type: 'granted', id: original.control.requests[0].id });
     expect(session.getPlayback()?.control?.phase).toBe('active');
     if (mode === 'desktop') await session.receive({ type: 'desktop-lock', sessionId, locked: true });
-    else session.pauseNetwork();
+    else {
+      session.pauseNetwork();
+      original.control.close();
+    }
     await vi.advanceTimersByTimeAsync(mode === 'desktop' ? 45_000 : 8_000);
     expect(session.getPlayback()?.stream).toBe(oldStream);
     expect(session.getPlayback()?.control?.phase).not.toBe('active');
     expect(ended).not.toHaveBeenCalled();
     if (mode === 'desktop') await session.receive({ type: 'desktop-lock', sessionId, locked: false });
-    else session.resumeNetwork();
+    else {
+      session.resumeNetwork();
+      await vi.advanceTimersByTimeAsync(2_000);
+    }
     expect(send).toHaveBeenCalledWith({ type: 'retry', sessionId });
     const replacement = await offer('fresh');
     expect(replacement.control.requests).toHaveLength(0);

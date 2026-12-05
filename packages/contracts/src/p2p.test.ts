@@ -57,10 +57,11 @@ describe('P2P signaling contract types', () => {
     expectTypeOf<P2pServerMessage>().toEqualTypeOf<
       | { type: 'route-handover'; from: string; generation: string; action: 'prepare'; route: 'ipv4-direct' | 'ipv6-direct' | 'turn'; attemptId?: string; qualityProbe?: true; nativeOnly?: true }
       | { type: 'route-handover'; from: string; generation: string; action: 'select'; keepProbing?: true }
-      | { type: 'welcome'; iceRestart?: true; routeRetry?: true; routeHandover?: true; qualityHandover?: true; punch?: true; peers: Array<{ identity: string; nickname: string }>; screenSfu?: import('./cloudflare-sfu.js').CloudflareSfuPublication | null }
+      | { type: 'welcome'; peerResumed?: true; iceRestart?: true; routeRetry?: true; routeHandover?: true; qualityHandover?: true; punch?: true; peers: Array<{ identity: string; nickname: string }>; screenSfu?: import('./cloudflare-sfu.js').CloudflareSfuPublication | null }
       | P2pPunchServerMessage
       | { type: 'screen-sfu'; publication: import('./cloudflare-sfu.js').CloudflareSfuPublication | null }
       | { type: 'peer-joined'; peer: { identity: string; nickname: string } }
+      | { type: 'peer-network'; peer: { identity: string }; state: 'reconnecting' | 'resumed' }
       | { type: 'peer-left'; peer: { identity: string } }
       | { type: 'pong' }
       | { type: 'share-gone'; reason: string }

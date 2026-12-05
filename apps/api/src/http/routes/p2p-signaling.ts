@@ -25,6 +25,7 @@ export interface P2pSignalingDependencies {
 export interface P2pHandshakeSession {
   identity: string;
   nickname: string;
+  sessionKey: string;
   isActive: () => boolean;
 }
 
@@ -49,7 +50,10 @@ export function authenticateP2pHandshake(
   const raw = readMeetingSessionCookie(request, participantCookie, slugValue);
   if (!raw) throw new SessionAuthenticationError();
   const session = participants.authenticate(raw, slugValue);
-  return { identity: session.identity, nickname: session.nickname, isActive: () => participants.isParticipantActive(session, slugValue) };
+  return {
+    identity: session.identity, nickname: session.nickname, sessionKey: session.tokenHash,
+    isActive: () => participants.isParticipantActive(session, slugValue)
+  };
 }
 
 export function registerP2pSignalingRoute(app: FastifyInstance, dependencies: P2pSignalingDependencies): void {
@@ -72,12 +76,17 @@ export function registerP2pSignalingRoute(app: FastifyInstance, dependencies: P2
     const value = slug(request.params);
     const auth = request.p2pAuth ?? authenticateP2pHandshake(request, dependencies.participants, value);
     const adapter = createSocketAdapter(socket);
+    const networkResume = (request.query as Record<string, unknown>)?.['network-resume'];
     const session = new P2pSignalingSession({
       registry: dependencies.p2p,
       slug: value,
       identity: auth.identity,
       nickname: auth.nickname,
       socket: adapter,
+      networkResumeId: typeof networkResume === 'string'
+        && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(networkResume)
+        ? networkResume : undefined,
+      sessionKey: auth.sessionKey,
       routeHandover: (request.query as Record<string, unknown>)?.handover === '1',
       qualityHandover: (request.query as Record<string, unknown>)?.['quality-handover'] === '1',
       // Forwarding headers can describe a user-selected third party. Direct mode is opt-in on an unproxied listener.
@@ -86,8 +95,12 @@ export function registerP2pSignalingRoute(app: FastifyInstance, dependencies: P2
       isSessionActive: auth.isActive
     });
     adapter.on('message', (raw) => session.handleMessage(String(raw)));
-    adapter.on('close', () => session.teardown());
-    adapter.on('error', () => session.teardown());
+    adapter.on('close', (code) => session.teardown(typeof code === 'number' ? code : undefined));
+    adapter.on('error', (error) => {
+      // The ws parser reports protocol and payload violations before its close event.
+      const code = (error as NodeJS.ErrnoException | undefined)?.code;
+      session.teardown(code?.startsWith('WS_ERR_') ? 1008 : 1006);
+    });
     session.start();
   });
 }

@@ -373,8 +373,9 @@ export class PunchCoordinator {
         void this.start(session, message);
       }, 600);
     } else if (message.sessionId === session.id) {
-      if (message.type === 'punch-stop') this.finish(session, message.reason, false);
-      else if (!session.groupsReceived) {
+      if (message.type === 'punch-stop') {
+        if (message.reason !== 'signaling-disconnected' || !session.media) this.finish(session, message.reason, false);
+      } else if (!session.groupsReceived) {
         session.groupsReceived = true;
         this.log(session, 'probing');
         const peer = { groups: message.groups, localIds: message.localIds };
@@ -425,6 +426,8 @@ export class PunchCoordinator {
         }
         return;
       }
+      // A temporarily unreadable pair is not evidence that the playing adapter was replaced.
+      if (session.media && (stats.path === 'unknown' || (stats.path === 'direct' && (!stats.ip || stats.port === undefined)))) return;
       if (stats.path !== 'direct' || !sameAddress(stats.ip, hit.ip) || stats.port !== hit.port) {
         if (session.selected) {
           this.log(session, 'fallback', stats.path === 'relay' ? 'ice-selected-relay' : 'ice-pair-changed');
@@ -589,6 +592,12 @@ export class PunchCoordinator {
 
   release(peer: string, generation?: string, reason = 'session-ended') {
     for (const session of this.matching(peer, generation)) this.finish(session, reason);
+  }
+  pauseSignaling(peer?: string): void {
+    const sessions = peer === undefined ? [...this.entries.values()] : this.matching(peer);
+    for (const session of sessions) {
+      if (!session.media) this.finish(session, 'signaling-disconnected', false);
+    }
   }
   reset(reason: string) {
     for (const session of [...this.entries.values()]) this.finish(session, reason);

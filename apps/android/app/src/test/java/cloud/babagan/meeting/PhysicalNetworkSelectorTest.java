@@ -29,6 +29,20 @@ public class PhysicalNetworkSelectorTest {
         assertEquals(List.of("ethernet", "wifi-current"), attempted);
     }
 
+    @Test public void keepsTheSamePhysicalRouteAsTheVpnDefaultDisconnects() {
+        Map<String, Integer> candidates = Map.of("wifi", 2, "cellular", 1);
+        String current = PhysicalNetworkSelector.select("vpn", null, candidates, Set.of(), network -> true);
+        assertEquals("wifi", current);
+        current = PhysicalNetworkSelector.select(null, current, candidates, Set.of(), network -> true);
+        assertEquals("wifi", current);
+        assertEquals("wifi", PhysicalNetworkSelector.select("wifi", current, candidates, Set.of(), network -> true));
+    }
+
+    @Test public void switchesWhenTheSelectedPhysicalNetworkIsLostUnderVpn() {
+        assertEquals("cellular", PhysicalNetworkSelector.select("vpn", "wifi",
+            Map.of("cellular", 1), Set.of(), network -> true));
+    }
+
     @Test public void returnsNoRouteWhenTheOnlyPhysicalNetworksAreBlockedOrDenied() {
         List<String> attempted = new ArrayList<>();
 

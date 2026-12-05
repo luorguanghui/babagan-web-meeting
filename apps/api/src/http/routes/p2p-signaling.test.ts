@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -58,6 +59,42 @@ describe('P2P signaling websocket endpoint', () => {
       expect(pubInbox.messages).not.toContainEqual(expect.objectContaining({ type: 'punch-peer' }));
     } finally {
       pub.close(); sub.close();
+    }
+  });
+
+  it('resumes an abruptly disconnected page until its authenticated session is revoked', async () => {
+    const { slug } = await fixture.createMeeting();
+    const sharer = await fixture.join(slug, 'Sharer');
+    const viewer = await fixture.join(slug, 'Viewer');
+    const page = randomUUID();
+    const pub = await fixture.connect(slug, sharer.cookie, undefined, randomUUID());
+    const pubInbox = collect(pub);
+    const sockets: WebSocket[] = [pub];
+    try {
+      const before = await fixture.connect(slug, viewer.cookie, undefined, page);
+      sockets.push(before);
+      await collect(before).waitFor(m => m.type === 'welcome');
+      before.terminate();
+      expect(await pubInbox.waitFor(m => m.type === 'peer-network')).toEqual({
+        type: 'peer-network', peer: { identity: viewer.identity }, state: 'reconnecting'
+      });
+
+      const after = await fixture.connect(slug, viewer.cookie, undefined, page);
+      sockets.push(after);
+      const afterInbox = collect(after);
+      expect(await afterInbox.waitFor(m => m.type === 'welcome')).toHaveProperty('peerResumed', true);
+      expect(await pubInbox.waitFor(m => m.type === 'peer-network' && m.state === 'resumed'))
+        .toHaveProperty('peer.identity', viewer.identity);
+      expect(pubInbox.messages).not.toContainEqual({ type: 'peer-left', peer: { identity: viewer.identity } });
+
+      fixture.db.prepare('UPDATE participant_sessions SET revoked_at = ? WHERE identity = ?').run(1_001, viewer.identity);
+      const closed = afterInbox.closed();
+      after.send(JSON.stringify({ type: 'ping' }));
+      expect((await closed).code).toBe(P2P_CLOSE_PARTICIPANT_SESSION);
+      expect(await pubInbox.waitFor(m => m.type === 'peer-left')).toHaveProperty('peer.identity', viewer.identity);
+      await expect(fixture.connect(slug, viewer.cookie, undefined, page)).rejects.toThrow('Unexpected server response: 401');
+    } finally {
+      sockets.forEach(socket => socket.close(1000));
     }
   });
 
@@ -452,7 +489,7 @@ interface P2pFixture {
   join(slug: string, nickname: string): Promise<{ cookie: string; identity: string }>;
   grantShare(slug: string, hostCookie: string, identity: string): Promise<void>;
   endMeeting(slug: string, hostCookie: string): Promise<void>;
-  connect(slug: string, cookie: string, headers?: Record<string, string>): Promise<WebSocket>;
+  connect(slug: string, cookie: string, headers?: Record<string, string>, networkResume?: string): Promise<WebSocket>;
   close(): Promise<void>;
 }
 
@@ -520,9 +557,10 @@ async function createFixture(): Promise<P2pFixture> {
       });
       expect(response.statusCode, response.body).toBe(204);
     },
-    connect(slug, cookie, headers) {
+    connect(slug, cookie, headers, networkResume) {
       return new Promise((resolve, reject) => {
-        const ws = new WebSocket(`ws://127.0.0.1:${port}/api/v1/meetings/${slug}/p2p`, {
+        const query = networkResume ? '?' + new URLSearchParams({ 'network-resume': networkResume }) : '';
+        const ws = new WebSocket(`ws://127.0.0.1:${port}/api/v1/meetings/${slug}/p2p${query}`, {
           headers: { ...headers, cookie, origin: config.publicBaseUrl.origin }
         });
         // Buffer frames from the very start: with ws >= 8.18 the server's

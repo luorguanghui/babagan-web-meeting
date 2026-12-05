@@ -565,7 +565,7 @@ export class PersonalSignalingRegistry {
     if (wasLive && code === undefined && device && session?.resumable && session.leaseProof
       && this.accounts.isSessionActive(connection.auth)) {
       connection.detachedUntil = this.accounts.clock.now() + reconnectGraceMs;
-      this.punch?.remove(session.id);
+      this.punch?.remove(session.id, undefined, 'signaling-disconnected');
       for (const id of session.transports.keys()) this.clearTransport(session, id);
       session.handover?.reset();
       session.generation = session.enhancedOffer = session.supplementalEnhanced = session.requestedRoute = undefined;

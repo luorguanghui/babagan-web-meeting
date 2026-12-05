@@ -115,6 +115,56 @@ describe('meeting native ICE adapter', () => {
       coordinator.close();
     } finally { vi.useRealTimers(); }
   });
+  it('keeps a verified media adapter during signaling reconnect and releases it on actual peer exit', async () => {
+    vi.useFakeTimers();
+    let receive: ((event: ClientHostEvent) => void) | undefined;
+    const host = {
+      platform: 'windows',
+      request: vi.fn().mockResolvedValue({ ok: true }),
+      subscribe: (listener: typeof receive) => { receive = listener; return () => {}; }
+    } as unknown as ClientHost;
+    const coordinator = new PunchCoordinator('bob', () => host, vi.fn());
+    let snapshot: Awaited<ReturnType<PunchPath['inspect']>> = { path: 'unknown' };
+    const event = (data: Record<string, unknown>) => receive?.({
+      v: 1, event: 'p2p.event', data: { id: binding.sessionId, ...data }
+    });
+    const stops = () => vi.mocked(host.request).mock.calls.filter(([, params]) =>
+      (params?.command as { op?: string } | undefined)?.op === 'stop');
+    try {
+      coordinator.register('alice', 'g', 'viewer', sdp('ours'), {
+        inspect: async () => snapshot,
+        add: vi.fn()
+      }, false, sdp('theirs'));
+      coordinator.receive(start);
+      await vi.advanceTimersByTimeAsync(700);
+      event({ event: 'hit', ip: '127.0.0.1', port: 54321 });
+      snapshot = { path: 'direct', ip: '127.0.0.1', port: 54321, video: 1 };
+      await vi.advanceTimersByTimeAsync(500);
+      snapshot.video = 2;
+      event({ event: 'media', kind: 'rtp', direction: 'in', packets: 4 });
+      await vi.advanceTimersByTimeAsync(500);
+      expect(coordinator.history().some(row => row.stage === 'media')).toBe(true);
+
+      coordinator.register('alice', 'pending', 'viewer', sdp('other'), {
+        inspect: async () => ({ path: 'unknown' }), add: vi.fn()
+      }, true, sdp('remote'));
+      snapshot = { path: 'unknown' };
+      await vi.advanceTimersByTimeAsync(500);
+      coordinator.pauseSignaling('alice');
+      coordinator.receive({ ...binding, type: 'punch-stop', reason: 'signaling-disconnected' });
+      expect(coordinator.registered('alice', 'pending')).toBe(false);
+      expect(coordinator.registered('alice', 'g')).toBe(true);
+      expect(stops()).toHaveLength(0);
+
+      coordinator.receive({ ...binding, type: 'punch-stop', reason: 'peer-left' });
+      expect(coordinator.registered('alice', 'g')).toBe(false);
+      expect(stops()).toHaveLength(1);
+    } finally {
+      coordinator.close();
+      vi.useRealTimers();
+    }
+  });
+
   it('prefers an existing direct pair before starting native sampling', async () => {
     vi.useFakeTimers();
     try {

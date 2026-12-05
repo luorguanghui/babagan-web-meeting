@@ -116,8 +116,8 @@ export class PersonalRemoteSession {
   pauseNetwork(): void {
     if (this.networkPaused || this.lifetime.signal.aborted) return;
     this.networkPaused = true;
-    this.pauseControl();
-    this.punch?.coordinator.reset('signaling-disconnected');
+    this.pauseControl(true);
+    this.punch?.coordinator.pauseSignaling();
   }
 
   resumeNetwork(): void {
@@ -126,14 +126,17 @@ export class PersonalRemoteSession {
     if (this.role === 'host' && this.resumable) {
       this.options.send({ type: 'desktop-lock', sessionId: this.id, locked: this.desktopLocked });
     }
-    if (!this.desktopLocked) this.resumeControl();
+    if (!this.desktopLocked) this.resumeControl(true);
     else this.options.changed();
   }
 
-  private pauseControl(): void {
+  private pauseControl(preservePlayback = false): void {
     this.recovering = true;
-    this.requested = this.mediaReady = false;
-    this.presentedStream = undefined;
+    this.requested = false;
+    if (!preservePlayback) {
+      this.mediaReady = false;
+      this.presentedStream = undefined;
+    }
     clearTimeout(this.deadline);
     clearTimeout(this.controlRetryTimer);
     this.controlRetryTimer = undefined;
@@ -142,14 +145,33 @@ export class PersonalRemoteSession {
     this.options.changed();
   }
 
-  private resumeControl(): void {
-    this.remoteViewer?.setSignalingAvailable(true);
-    this.remoteHost?.setSignalingAvailable(true);
-    this.viewer?.setIceTransportPolicy(this.iceTransportPolicy);
+  private resumeControl(preservePlayback = false): void {
+    const stream = this.viewer?.getStream();
+    const route = this.viewer?.getState();
+    const canReuse = preservePlayback && this.mediaReady && stream && stream === this.presentedStream
+      && this.remoteViewer?.matchesStream(stream) && (route === 'p2p' || route === 'turn');
     clearTimeout(this.deadline);
     this.deadline = setTimeout(this.controlRecoveryDeadline, CONTROL_RECOVERY_TIMEOUT_MS);
-    if (this.role === 'viewer') this.send({ type: 'retry', sessionId: this.id });
+    if (this.role === 'viewer') {
+      if (canReuse) {
+        this.controlRetryTimer = setTimeout(() => {
+          this.controlRetryTimer = undefined;
+          if (!this.requested && this.recovering && !this.controlBlocked && !this.networkPaused && !this.desktopLocked) {
+            this.requestReplacement();
+          }
+        }, REMOTE_CONTROL_RETRY_DELAY_MS);
+      } else this.requestReplacement();
+    }
+    this.remoteHost?.setSignalingAvailable(true);
+    this.remoteViewer?.setSignalingAvailable(true);
     this.options.changed();
+  }
+
+  private requestReplacement(): void {
+    this.mediaReady = false;
+    this.presentedStream = undefined;
+    this.viewer?.setIceTransportPolicy(this.iceTransportPolicy);
+    this.send({ type: 'retry', sessionId: this.id });
   }
 
   private setDesktopLocked(locked: boolean): void {

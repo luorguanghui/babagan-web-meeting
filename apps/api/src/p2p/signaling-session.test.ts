@@ -1,4 +1,4 @@
-import { P2P_MESSAGE_MAX_BYTES } from '@meeting/contracts';
+import { P2P_CLOSE_PARTICIPANT_SESSION, P2P_MESSAGE_MAX_BYTES } from '@meeting/contracts';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { P2pRoomRegistry, type P2pSocket } from './room-registry.js';
@@ -49,10 +49,7 @@ function createSession(
   harness: Harness,
   identity: string,
   nickname: string,
-  overrides: {
-    heartbeatTimeoutMs?: number;
-    messageRateLimit?: { max: number; windowMs: number };
-  } = {}
+  overrides: Partial<ConstructorParameters<typeof P2pSignalingSession>[0]> = {}
 ): { session: P2pSignalingSession; socket: FakeSocket } {
   const socket = new FakeSocket();
   const session = new P2pSignalingSession({
@@ -77,6 +74,76 @@ const errorMessage = (code: string) => expect.objectContaining({ type: 'error', 
 describe('P2pSignalingSession', () => {
   beforeEach(() => { vi.useFakeTimers(); });
   afterEach(() => { vi.useRealTimers(); });
+
+  const resume = (identity: string) => ({
+    networkResumeId: identity, sessionKey: identity, routeHandover: true, isSessionActive: () => true
+  });
+
+  it('preserves the route state across a transient close and rejects signaling while detached', () => {
+    const harness = createHarness();
+    harness.shareIdentity = 'ada';
+    const sharer = createSession(harness, 'ada', 'Ada', resume('ada'));
+    const old = createSession(harness, 'bob', 'Bob', resume('bob'));
+    const state = harness.registry.handover('meeting-a', 'ada', 'bob');
+    expect(state).toBeDefined();
+    old.session.teardown(1006);
+    expect(sharer.socket.messages().at(-1)).toEqual({
+      type: 'peer-network', peer: { identity: 'bob' }, state: 'reconnecting'
+    });
+    sharer.session.handleMessage(JSON.stringify({ type: 'offer', to: 'bob', sdp: 'offer' }));
+    expect(old.socket.messages()).not.toContainEqual(expect.objectContaining({ type: 'offer' }));
+    expect(sharer.socket.messages().at(-1)).toEqual(errorMessage('P2P_PEER_NOT_FOUND'));
+
+    const fresh = createSession(harness, 'bob', 'Bob', resume('bob'));
+    expect(fresh.socket.messages()[0]).toMatchObject({ type: 'welcome', peerResumed: true });
+    expect(sharer.socket.messages().at(-1)).toEqual({
+      type: 'peer-network', peer: { identity: 'bob' }, state: 'resumed'
+    });
+    vi.advanceTimersByTime(8_001);
+    expect(harness.registry.handover('meeting-a', 'ada', 'bob')).toBe(state);
+    expect(harness.registry.current('meeting-a', 'bob', fresh.socket)).toBe(true);
+  });
+
+  it('does not resume stale media when a peer took over the same identity during the outage', () => {
+    const harness = createHarness();
+    const sharer = createSession(harness, 'ada', 'Ada', resume('ada'));
+    sharer.session.teardown(1006);
+    createSession(harness, 'bob', 'Bob', resume('bob'));
+    createSession(harness, 'bob', 'Bob', { ...resume('bob'), networkResumeId: 'new-page' });
+
+    const fresh = createSession(harness, 'ada', 'Ada', resume('ada'));
+    expect(fresh.socket.messages()[0]).not.toHaveProperty('peerResumed');
+  });
+
+  it('replaces an unclosed socket from the same page without letting its close evict the new one', () => {
+    const harness = createHarness();
+    const sharer = createSession(harness, 'ada', 'Ada', resume('ada'));
+    const old = createSession(harness, 'bob', 'Bob', resume('bob'));
+    const fresh = createSession(harness, 'bob', 'Bob', resume('bob'));
+    old.session.teardown(1006);
+
+    expect(fresh.socket.messages()[0]).toHaveProperty('peerResumed', true);
+    expect(old.socket.closeCode).toBe(P2P_CLOSE_PARTICIPANT_SESSION);
+    expect(sharer.socket.messages().slice(-2)).toEqual([
+      { type: 'peer-network', peer: { identity: 'bob' }, state: 'reconnecting' },
+      { type: 'peer-network', peer: { identity: 'bob' }, state: 'resumed' }
+    ]);
+    expect(harness.registry.current('meeting-a', 'bob', fresh.socket)).toBe(true);
+  });
+
+  it('performs terminal cleanup on auth close, intentional close and grace expiry', () => {
+    const harness = createHarness();
+    const sharer = createSession(harness, 'ada', 'Ada', resume('ada'));
+    for (const code of [P2P_CLOSE_PARTICIPANT_SESSION, 1000, 1006]) {
+      const old = createSession(harness, 'bob', 'Bob', resume('bob'));
+      old.session.teardown(code);
+      vi.advanceTimersByTime(code === 1006 ? 8_001 : 0);
+      expect(sharer.socket.messages().at(-1)).toEqual({ type: 'peer-left', peer: { identity: 'bob' } });
+      expect(harness.registry.listPeers('meeting-a').map(peer => peer.identity)).toEqual(['ada']);
+    }
+    const fresh = createSession(harness, 'bob', 'Bob', resume('bob'));
+    expect(fresh.socket.messages()[0]).not.toHaveProperty('peerResumed');
+  });
 
   it('routes screen transport requests to the current sharer with the authenticated viewer identity', () => {
     const harness = createHarness();

@@ -1,5 +1,12 @@
 # P2P 增强协商与 UDP 地址验证
 
+## VPN 以及网卡变化
+
+Windows 0.1.58 把媒体进程的释放交回实际会话生命周期。Windows 的地址变化通知覆盖虚拟网卡。关闭 TUN 时，只要现有 ICE 候选对仍能传送媒体，就继续沿用同一个会话和 RTP 发送器。实际媒体路径丢失时由现有 ICE 检查和备用线路恢复。 [Windows 地址变化通知](https://learn.microsoft.com/dotnet/api/System.Net.NetworkInformation.NetworkChange) · [WebRTC ICE 状态](https://w3c.github.io/webrtc-pc/#dom-rtciceconnectionstate-disconnected)
+
+Web 和 API 配套支持信令重连期间继续播放已验证的媒体路径。会议各端都支持时，意外断线可在 8 秒内用同一参与者授权和同一页的标识重连。短暂离线期间暂停输入，回到会议后由共享者重新确认。退出、撤销和会议结束立即清理。个人设备重连沿用账户与设备校验，并优先在仍可播放的连接上获取新的远控授权。
+
+
 ## 个人设备远控
 
 Windows 0.1.53 和 Android 0.1.10 支持在「我的设备」中使用同一个生日打洞引擎。两端照常登录并绑定设备，控制发起端可以是 Windows 或 Android，受控设备继续要求 Windows、相同账号、已完成本机授权。会话仍由独立的 `/api/v1/personal/signal` 管理。

@@ -105,7 +105,9 @@ export class PersonalPunch {
     }
     if (!this.tickets.has(message.sessionId)) return;
     this.coordinator.receive(message);
-    if (message.type === 'punch-stop') this.tickets.delete(message.sessionId);
+    if (message.type === 'punch-stop' && !this.coordinator.registered(this.peerId, message.generation)) {
+      this.tickets.delete(message.sessionId);
+    }
   }
 
   probing(): boolean {

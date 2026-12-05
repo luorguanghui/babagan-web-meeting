@@ -26,6 +26,7 @@ export interface RemoteControlTransport {
 }
 
 interface HostLink {
+  identity: string;
   transport: RemoteControlTransport;
   isAvailable: () => boolean;
   canClearCursor: () => boolean;
@@ -79,6 +80,7 @@ function eligibleConnection(pc: RTCPeerConnection, allowRelay: boolean): boolean
 export class RemoteControlHost {
   private readonly inputTimingSequences = new WeakMap<RemoteInput, number>();
   private readonly links = new Set<HostLink>();
+  private readonly unavailablePeers = new Set<string>();
   private readonly listeners = new Set<() => void>();
   private current?: HostSession;
   private status?: RemoteControlHostStatus;
@@ -98,6 +100,14 @@ export class RemoteControlHost {
   setSignalingAvailable(available: boolean): void {
     this.signalingAvailable = available;
     for (const link of this.links) link.refresh();
+  }
+
+  setPeerSignalingAvailable(identity: string, available: boolean): void {
+    if (available) this.unavailablePeers.delete(identity);
+    else this.unavailablePeers.add(identity);
+    for (const link of this.links) {
+      if (link.identity === identity) link.refresh();
+    }
   }
 
   attach(identity: string, channel: RTCDataChannel, pc: RTCPeerConnection, track: MediaStreamTrack, motion?: RTCDataChannel): () => void {
@@ -157,8 +167,9 @@ export class RemoteControlHost {
       else this.end(current, 'unavailable');
     };
     const link: HostLink = {
+      identity,
       transport,
-      isAvailable: () => this.signalingAvailable && canClearCursor(),
+      isAvailable: () => this.signalingAvailable && !this.unavailablePeers.has(identity) && canClearCursor(),
       canClearCursor,
       refresh: () => {
         const available = link.isAvailable();

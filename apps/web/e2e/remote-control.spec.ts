@@ -592,6 +592,74 @@ test('meeting recovers a closed direct control channel and requests fresh local 
   }
 });
 
+test('VPN-style signaling reconnect preserves meeting video and revokes the old input grant', async ({ browser, page }) => {
+  test.skip(!localE2eMode, 'The test substitutes the local native host and its screen capture.');
+  await installWindowsHost(page.context());
+  const meeting = await createMeeting(page);
+  const slug = new URL(meeting).pathname.split('/').pop();
+  const context = await browser.newContext({ baseURL: e2eOrigin });
+  type ViewerPage = Window & { interruptedMeeting: { sockets: WebSocket[]; video?: HTMLVideoElement['srcObject'] } };
+  await context.addInitScript(() => {
+    const probe = { sockets: [] as WebSocket[] };
+    (window as ViewerPage).interruptedMeeting = probe;
+    const Native = window.WebSocket;
+    window.WebSocket = class extends Native {
+      constructor(url: string | URL, protocols?: string | string[]) {
+        super(url, protocols);
+        if (/\/api\/v1\/meetings\/[^/]+\/p2p$/.test(new URL(String(url), location.href).pathname)) {
+          probe.sockets.push(this);
+        }
+      }
+    };
+  });
+  const viewer = await context.newPage();
+  const request = viewer.getByRole('button', { name: 'Request remote control' });
+  const surface = viewer.getByRole('application', { name: /Remote desktop/ });
+  const video = viewer.locator('.screen-stage video');
+  const pending = () => page.evaluate(() => (window as HostPage).remoteControlTest.pending?.params?.sessionId ?? null);
+  try {
+    await join(page, meeting, 'Windows Host');
+    await join(viewer, meeting, 'Desk Viewer');
+    await sharingAction(page, 'Share screen');
+    await expect.poll(() => page.evaluate(() => (window as HostPage).remoteControlTest.pickerPending)).toBe(true);
+    await page.evaluate(() => (window as HostPage).remoteControlTest.allowCapture());
+    await viewer.bringToFront();
+    await request.click();
+    await expect.poll(pending).not.toBeNull();
+    const oldGrant = await pending();
+    await page.evaluate(() => (window as HostPage).remoteControlTest.decide(true));
+    await expect(surface).toBeVisible();
+
+    const time = await video.evaluate((element: HTMLVideoElement) => {
+      const probe = (window as ViewerPage).interruptedMeeting;
+      probe.video = element.srcObject;
+      probe.sockets.at(-1)!.close();
+      return element.currentTime;
+    });
+    await expect.poll(() => page.evaluate(() => (window as HostPage).remoteControlTest.stops)).toBe(1);
+    await expect(surface).toHaveCount(0);
+    await expect.poll(() => viewer.evaluate(() => (window as ViewerPage).interruptedMeeting.sockets.length)).toBe(2);
+    await expect(request).toBeEnabled();
+    await expect.poll(() => video.evaluate((element: HTMLVideoElement, before: number) => ({
+      sameStream: element.srcObject === (window as ViewerPage).interruptedMeeting.video,
+      advancing: element.currentTime > before
+    }), time)).toEqual({ sameStream: true, advancing: true });
+    expect(await pending()).toBeNull();
+
+    await page.waitForFunction(() => Date.now() - (window as HostPage).remoteControlTest.lastRequestedAt >= 5_000);
+    await request.click();
+    await expect.poll(pending).not.toBeNull();
+    expect(await pending()).not.toBe(oldGrant);
+    await page.evaluate(() => (window as HostPage).remoteControlTest.decide(true));
+    await expect(surface).toBeVisible();
+  } finally {
+    await page.request.post(`/api/v1/meetings/${slug}/admin-end`, {
+      headers: { origin: e2eOrigin }, data: { adminPassword: requireE2EConfiguration() }
+    }).catch(() => undefined);
+    await context.close();
+  }
+});
+
 test('Windows approval gates desktop and touch control over the real P2P screen connection', async ({ browser, page }) => {
   test.skip(!localE2eMode, 'The test substitutes the local native host and its screen capture.');
   test.setTimeout(65_000);

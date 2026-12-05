@@ -178,12 +178,12 @@ export class PunchCoordinator {
     if (!generation) this.endPair(room, pair, reason);
     else if (generation === pair.generation) this.end(room, pair, reason);
   }
-  remove(room: string, id?: string): void {
+  remove(room: string, id?: string, reason = id ? 'peer-left' : 'share-ended'): void {
     const pairs = this.rooms.get(room);
     if (!pairs) return;
     for (const [viewer, pair] of pairs) {
       if (id && viewer !== id && pair.sharer !== id) continue;
-      this.endPair(room, pair, id ? 'peer-left' : 'share-ended');
+      this.endPair(room, pair, reason);
       pairs.delete(viewer);
     }
     if (!pairs.size) this.rooms.delete(room);

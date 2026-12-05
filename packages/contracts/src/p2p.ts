@@ -217,6 +217,7 @@ export const P2pServerMessageSchema = Type.Union([
   }, { additionalProperties: false }),
   Type.Object({
     type: Type.Literal('welcome'),
+    peerResumed: Type.Optional(Type.Literal(true)),
     punch: Type.Optional(Type.Literal(true)),
     iceRestart: Type.Optional(Type.Literal(true)),
     routeRetry: Type.Optional(Type.Literal(true)),
@@ -234,6 +235,11 @@ export const P2pServerMessageSchema = Type.Union([
       identity: IdentitySchema,
       nickname: Type.String({ minLength: 1, maxLength: 40 })
     }, { additionalProperties: false })
+  }, { additionalProperties: false }),
+  Type.Object({
+    type: Type.Literal('peer-network'),
+    peer: Type.Object({ identity: IdentitySchema }, { additionalProperties: false }),
+    state: Type.Union([Type.Literal('reconnecting'), Type.Literal('resumed')])
   }, { additionalProperties: false }),
   Type.Object({
     type: Type.Literal('peer-left'),

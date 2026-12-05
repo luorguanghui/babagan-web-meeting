@@ -607,6 +607,12 @@ export function MeetingRoomPage({
     let iceRefreshTimer: ReturnType<typeof setTimeout> | undefined;
     let missingSharerTimer: ReturnType<typeof setTimeout> | undefined;
     let missingSharerIdentity: string | undefined;
+    let signalingAvailable = false;
+    const reconnectingPeers = new Set<string>();
+    const syncViewerControl = () => {
+      const sharer = viewerSharerIdentityRef.current;
+      remoteViewer.setSignalingAvailable(signalingAvailable && (sharer === undefined || !reconnectingPeers.has(sharer)));
+    };
     const cancelMissingSharer = () => {
       if (missingSharerTimer !== undefined) clearTimeout(missingSharerTimer);
       missingSharerTimer = undefined;
@@ -780,6 +786,7 @@ export function MeetingRoomPage({
         }
         if (signal.type === 'offer') {
           viewerSharerIdentityRef.current = signal.from;
+          syncViewerControl();
           if (!cfRef.current.sourceIdentityRef.current && viewerTransportPreferenceRef.current === 'sfu') {
             signaling.sendScreenTransport('sfu');
             return;
@@ -955,8 +962,9 @@ export function MeetingRoomPage({
         else if (!cfRef.current.sourceIdentityRef.current && viewerTransportPreferenceRef.current === 'sfu') signaling.sendScreenTransport('sfu');
         const previous = viewerRosterRef.current;
         viewerRosterRef.current = peers;
+        signalingAvailable = true;
         remoteHost.setSignalingAvailable(true);
-        remoteViewer.setSignalingAvailable(true);
+        syncViewerControl();
         setViewerCount(peers.length);
         // A welcome replaces the roster wholesale; identities missing from the
         // fresh list are no longer in the room (server restart / disconnect
@@ -967,15 +975,28 @@ export function MeetingRoomPage({
           if (!peers.some((peer) => peer.identity === gone.identity)) {
             cfRelayRef.current?.release(gone.identity);
             hybridShareRef.current?.viewerLeft(gone.identity);
+            reconnectingPeers.delete(gone.identity);
+            remoteHost.setPeerSignalingAvailable(gone.identity, true);
             observeMissingSharer(gone.identity);
           }
         }
         hybridShareRef.current?.viewerRosterChanged(true);
       },
       onDisconnected: () => {
+        signalingAvailable = false;
         cancelRemoteControlRetry();
         remoteHost.setSignalingAvailable(false);
-        remoteViewer.setSignalingAvailable(false);
+        syncViewerControl();
+      },
+      onPeerNetwork: (identity, network) => {
+        if (network === 'reconnecting') reconnectingPeers.add(identity);
+        else reconnectingPeers.delete(identity);
+        remoteHost.setPeerSignalingAvailable(identity, network === 'resumed');
+        if (viewerSharerIdentityRef.current === identity) {
+          if (network === 'reconnecting') cancelRemoteControlRetry();
+          syncViewerControl();
+        }
+        if (network === 'resumed') hybridShareRef.current?.viewerRosterChanged(true);
       },
       onPeerJoined: (peer) => {
         if (peer.identity === missingSharerIdentity) cancelMissingSharer();
@@ -992,6 +1013,8 @@ export function MeetingRoomPage({
         viewerRosterRef.current = viewerRosterRef.current.filter((peer) => peer.identity !== identity);
         setViewerCount(viewerRosterRef.current.length);
         hybridShareRef.current?.viewerLeft(identity);
+        reconnectingPeers.delete(identity);
+        remoteHost.setPeerSignalingAvailable(identity, true);
         observeMissingSharer(identity);
       },
       onError: () => undefined
@@ -1005,6 +1028,7 @@ export function MeetingRoomPage({
       cancelled = true;
       cancelRemoteControlRetry();
       remoteHost.setSignalingAvailable(false);
+      for (const identity of reconnectingPeers) remoteHost.setPeerSignalingAvailable(identity, true);
       remoteViewer.setSignalingAvailable(false);
       cancelMissingSharer();
       pendingViewerSignals.length = 0;

@@ -19,11 +19,19 @@ export interface P2pPeer {
   nickname: string;
 }
 
-interface P2pRoomEntry extends PunchParticipant {
-  nickname: string;
-  socket: P2pSocket;
+const NETWORK_RESUME_GRACE_MS = 8_000;
+
+interface P2pRoomParticipant extends PunchParticipant {
+  networkResumeId?: string;
+  sessionKey?: string;
   routeHandover?: boolean;
   qualityHandover?: boolean;
+}
+
+interface P2pRoomEntry extends P2pRoomParticipant {
+  nickname: string;
+  socket: P2pSocket;
+  detached?: { timer: NodeJS.Timeout; until: number; missedPeerDeparture?: true };
 }
 
 /**
@@ -39,7 +47,10 @@ export class P2pRoomRegistry {
   private readonly rooms = new Map<string, Map<string, P2pRoomEntry>>();
 
   configurePunch(stunUrls: string[], witness?: PunchWitness): void {
-    this.punch = createPunchCoordinator(stunUrls, witness, (room, id) => this.rooms.get(room)?.get(id),
+    this.punch = createPunchCoordinator(stunUrls, witness, (room, id) => {
+      const entry = this.rooms.get(room)?.get(id);
+      return entry?.detached ? undefined : entry;
+    },
       (room, id, message) => {
         try { return this.sendTo(room, id, message); } catch { return false; }
       });
@@ -67,7 +78,8 @@ export class P2pRoomRegistry {
   }
 
   current(slug: string, identity: string, socket: P2pSocket): boolean {
-    return this.rooms.get(slug)?.get(identity)?.socket === socket;
+    const entry = this.rooms.get(slug)?.get(identity);
+    return entry?.socket === socket && !entry.detached;
   }
 
   getScreenSfu(slug: string): CloudflareSfuPublication | null {
@@ -81,15 +93,66 @@ export class P2pRoomRegistry {
   }
 
   join(slug: string, identity: string, nickname: string, socket: P2pSocket,
-    participant?: PunchParticipant & { routeHandover?: boolean; qualityHandover?: boolean }): void {
+    participant?: P2pRoomParticipant): boolean {
     const previous = this.rooms.get(slug)?.get(identity);
-    if (previous && previous.socket !== socket) this.disconnectParticipant(slug, identity);
+    const canResume = !!(previous && previous.socket !== socket && participant?.networkResumeId
+      && participant.networkResumeId === previous.networkResumeId && participant.sessionKey
+      && participant.sessionKey === previous.sessionKey && previous.isActive?.() === true
+      && participant.isActive?.() === true && this.supportsNetworkResume(slug)
+      && (!previous.detached || (!previous.detached.missedPeerDeparture && previous.detached.until > Date.now())));
+    if (previous && previous.socket !== socket) {
+      if (canResume) {
+        if (previous.detached) clearTimeout(previous.detached.timer);
+        else this.broadcastPeerNetwork(slug, identity, 'reconnecting');
+        this.rooms.get(slug)?.set(identity, { nickname, socket, ...participant });
+        try { previous.socket.close(P2P_CLOSE_PARTICIPANT_SESSION); } catch { /* The new socket owns the entry. */ }
+        return true;
+      }
+      this.disconnectParticipant(slug, identity);
+    }
+    if (!participant?.networkResumeId) this.expireDetached(slug);
     let room = this.rooms.get(slug);
     if (!room) {
       room = new Map();
       this.rooms.set(slug, room);
     }
     room.set(identity, { nickname, socket, ...participant });
+    return false;
+  }
+
+  private supportsNetworkResume(slug: string): boolean {
+    const room = this.rooms.get(slug);
+    return !!room && [...room.values()].every(entry => !!entry.networkResumeId);
+  }
+
+  detach(slug: string, identity: string, socket: P2pSocket): boolean {
+    const entry = this.rooms.get(slug)?.get(identity);
+    if (!entry || !this.current(slug, identity, socket) || !entry.networkResumeId
+      || !entry.sessionKey || entry.isActive?.() !== true || !this.supportsNetworkResume(slug)) return false;
+    const until = Date.now() + NETWORK_RESUME_GRACE_MS;
+    const timer = setTimeout(() => {
+      if (this.leave(slug, identity, socket)) {
+        this.broadcast(slug, { type: 'peer-left', peer: { identity } });
+      }
+    }, NETWORK_RESUME_GRACE_MS);
+    timer.unref();
+    entry.detached = { timer, until };
+    this.broadcastPeerNetwork(slug, identity, 'reconnecting');
+    return true;
+  }
+
+  isDetached(slug: string, identity: string): boolean {
+    return !!this.rooms.get(slug)?.get(identity)?.detached;
+  }
+
+  broadcastPeerNetwork(slug: string, identity: string, state: 'reconnecting' | 'resumed'): void {
+    this.broadcast(slug, { type: 'peer-network', peer: { identity }, state }, identity);
+  }
+
+  private expireDetached(slug: string): void {
+    for (const [identity, entry] of this.rooms.get(slug) ?? []) {
+      if (entry.detached) this.disconnectParticipant(slug, identity);
+    }
   }
 
   /**
@@ -103,6 +166,7 @@ export class P2pRoomRegistry {
     if (!room) return false;
     const entry = room.get(identity);
     if (!entry || entry.socket !== socket) return false;
+    if (entry.detached) clearTimeout(entry.detached.timer);
     room.delete(identity);
     this.clearHandover(slug, identity);
     this.punch?.remove(slug, identity);
@@ -130,7 +194,7 @@ export class P2pRoomRegistry {
   /** Returns false when the target is not online in the room. */
   sendTo(slug: string, identity: string, message: P2pServerMessage): boolean {
     const entry = this.rooms.get(slug)?.get(identity);
-    if (!entry) return false;
+    if (!entry || entry.detached) return false;
     entry.socket.send(JSON.stringify(message));
     return true;
   }
@@ -141,12 +205,20 @@ export class P2pRoomRegistry {
     const raw = JSON.stringify(message);
     for (const [identity, entry] of room) {
       if (identity === exceptIdentity) continue;
+      if (entry.detached) {
+        // The same identity might rejoin before this socket returns. A welcome
+        // containing that identity cannot distinguish its old and new media state.
+        if (message.type === 'peer-left') entry.detached.missedPeerDeparture = true;
+        continue;
+      }
+      if (message.type === 'peer-network' && !entry.networkResumeId) continue;
       try { entry.socket.send(raw); } catch { /* a stale socket must not block room-wide discovery/cleanup */ }
     }
   }
 
   /** Notifies every connected peer that the shared screen lock is gone. */
   broadcastShareGone(slug: string, reason = 'share released'): void {
+    this.expireDetached(slug);
     this.handovers.delete(slug);
     this.punch?.remove(slug);
     this.broadcast(slug, { type: 'share-gone', reason });
@@ -164,6 +236,10 @@ export class P2pRoomRegistry {
     this.rooms.delete(slug);
     const raw = JSON.stringify({ type: 'share-gone', reason } satisfies P2pServerMessage);
     for (const entry of room.values()) {
+      if (entry.detached) {
+        clearTimeout(entry.detached.timer);
+        continue;
+      }
       try { entry.socket.send(raw); } catch { /* continue closing every peer */ }
       try { entry.socket.close(1000); } catch { /* terminal cleanup is best effort per socket */ }
     }

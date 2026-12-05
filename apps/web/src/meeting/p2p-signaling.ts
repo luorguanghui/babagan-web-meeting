@@ -51,6 +51,7 @@ export interface P2pSignalingEvents {
   onDisconnected?(): void;
   onPeerJoined(peer: Peer): void;
   onPeerLeft(peer: { identity: string }): void;
+  onPeerNetwork?(identity: string, state: 'reconnecting' | 'resumed'): void;
   onOffer(from: string, sdp: string, generation?: string, turnProvider?: P2pTurnProvider): void;
   onAnswer(from: string, sdp: string, generation?: string): void;
   onIce(from: string, candidate: string | null, generation?: string): void;
@@ -137,6 +138,7 @@ export class P2pSignalingClient {
   private readonly maxReconnectAttempts: number;
   private readonly removeVisibilityListener: () => void;
 
+  private readonly networkResumeId = globalThis.crypto?.randomUUID?.();
   private socket?: P2pWebSocket;
   private socketOpen = false;
   private ready = false;
@@ -328,7 +330,8 @@ export class P2pSignalingClient {
   }
 
   private openSocket(): void {
-    const socket = this.createWebSocket(buildP2pSignalingUrl(this.slug, this.pageLocation) + '?handover=1&quality-handover=1');
+    const resume = this.networkResumeId ? '&network-resume=' + this.networkResumeId : '';
+    const socket = this.createWebSocket(buildP2pSignalingUrl(this.slug, this.pageLocation) + '?handover=1&quality-handover=1' + resume);
     this.socket = socket;
     socket.onopen = () => {
       if (!this.ownsSocket(socket)) return;
@@ -411,6 +414,13 @@ export class P2pSignalingClient {
       case 'screen-sfu':
         if (Object.keys(message).length === 2 && (message.publication === null || Value.Check(CloudflareSfuPublicationSchema, message.publication))) this.events.onScreenSfu?.(message.publication as CloudflareSfuPublication | null);
         break;
+      case 'peer-network': {
+        const peer = message.peer;
+        if (!this.ready || !isIdentity(peer) || (message.state !== 'reconnecting' && message.state !== 'resumed')) break;
+        if (message.state === 'reconnecting') this.punch.pauseSignaling(peer.identity);
+        this.events.onPeerNetwork?.(peer.identity, message.state);
+        break;
+      }
       case 'peer-left': {
         const peer = message.peer;
         if (isIdentity(peer)) this.punch.release(peer.identity);
@@ -603,7 +613,7 @@ export class P2pSignalingClient {
     this.qualityHandoverSupported = false;
     this.punchedOffer = undefined;
     this.enhancedOffers.clear();
-    this.punch.reset('signaling-disconnected');
+    this.punch.pauseSignaling();
     this.events.onDisconnected?.();
   }
 

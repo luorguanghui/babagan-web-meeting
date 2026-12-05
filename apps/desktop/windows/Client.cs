@@ -3,7 +3,6 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
-using System.Net.NetworkInformation;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -99,7 +98,6 @@ namespace Babagan {
         (session,device,id,ticket,role,token) => PersonalDeviceVerification.VerifyTransport(session,device,id,ticket,role,token));
       p2p.Resetting += personalTransport.Reset;
       p2p.SessionClosed += personalTransport.Forget;
-      NetworkChange.NetworkAddressChanged += OnNetworkChanged;
       displayPicker = new DisplayPicker(() => clock.ElapsedMilliseconds, RevokeDesktopCapture);
       remoteControl = new RemoteControl(this, () => MeetingSharing() || PersonalSharing(),
         (id, transportRecovery) => {
@@ -548,15 +546,6 @@ namespace Babagan {
         RefreshPickerEpoch();
       });
     }
-    void OnNetworkChanged(object sender, EventArgs e) {
-      Ui(() => {
-        // A virtual adapter changing does not mean that the selected personal path was lost.
-        // The personal session recovers through ICE or authenticated signaling reconnect.
-        if (personalSessionActive || personalCapture != null || personalTransport.InUse) return;
-        p2p.Reset("network-changed");
-        remoteControl.Stop();
-      });
-    }
     void UpdateChanged(string state, string text) {
       updateState = state; if (closing || IsDisposed) return; status.Text = text;
       var current = updater.State;
@@ -576,7 +565,7 @@ namespace Babagan {
         resourcesDisposed = true;
         InvalidatePersonalDocument();
         closing = true;
-        NetworkChange.NetworkAddressChanged -= OnNetworkChanged; p2p.Dispose();
+        p2p.Dispose();
         SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged; SystemEvents.SessionSwitch -= OnSessionSwitch;
         displayPicker.Stop(null, false); captureStartup.Dispose(); remoteControl.Dispose(); cancel.Cancel();
         helper.Dispose(); privilegedHost.Dispose(); poll.Dispose(); open.Dispose(); tray.Dispose(); web.Dispose(); cancel.Dispose();

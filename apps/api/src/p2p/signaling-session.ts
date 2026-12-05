@@ -55,6 +55,8 @@ export class P2pSignalingSession {
   private readonly getShareIdentity: () => string | null;
   private readonly isSessionActive?: () => boolean;
   private readonly observedIp?: string;
+  private readonly networkResumeId?: string;
+  private readonly sessionKey?: string;
   private readonly routeHandover: boolean;
   private readonly qualityHandover: boolean;
   private readonly clock: { now(): number };
@@ -77,6 +79,8 @@ export class P2pSignalingSession {
     getShareIdentity: () => string | null;
     isSessionActive?: () => boolean;
     observedIp?: string;
+    networkResumeId?: string;
+    sessionKey?: string;
     routeHandover?: boolean;
     qualityHandover?: boolean;
     clock?: { now(): number };
@@ -91,6 +95,8 @@ export class P2pSignalingSession {
     this.getShareIdentity = dependencies.getShareIdentity;
     this.isSessionActive = dependencies.isSessionActive;
     this.observedIp = dependencies.observedIp;
+    this.networkResumeId = dependencies.networkResumeId;
+    this.sessionKey = dependencies.sessionKey;
     this.routeHandover = dependencies.routeHandover ?? false;
     this.qualityHandover = this.routeHandover && dependencies.qualityHandover === true;
     this.clock = dependencies.clock ?? { now: Date.now };
@@ -102,23 +108,36 @@ export class P2pSignalingSession {
   /** Registers the peer in the room, sends `welcome` and announces `peer-joined`. */
   start(): void {
     if (this.isSessionActive?.() === false) { this.close(P2P_CLOSE_PARTICIPANT_SESSION); return; }
-    this.registry.join(this.slug, this.identity, this.nickname, this.socket, {
+    const peerResumed = this.registry.join(this.slug, this.identity, this.nickname, this.socket, {
       observedIp: this.observedIp, isActive: this.isSessionActive, routeHandover: this.routeHandover,
-      qualityHandover: this.qualityHandover
+      qualityHandover: this.qualityHandover, networkResumeId: this.networkResumeId, sessionKey: this.sessionKey
     });
+    const peers = this.registry.listPeers(this.slug).filter((peer) => peer.identity !== this.identity);
     this.send({
       type: 'welcome',
+      ...(peerResumed && { peerResumed: true }),
       ...(this.registry.punch?.available(this.slug, this.identity) && { punch: true }),
       iceRestart: true, routeRetry: true,
       ...(this.routeHandover && { routeHandover: true }),
       ...(this.qualityHandover && { qualityHandover: true }),
       screenSfu: this.registry.getScreenSfu(this.slug),
-      peers: this.registry.listPeers(this.slug).filter((peer) => peer.identity !== this.identity)
+      peers
     });
-    this.registry.broadcast(this.slug, {
-      type: 'peer-joined',
-      peer: { identity: this.identity, nickname: this.nickname }
-    }, this.identity);
+    if (this.networkResumeId) {
+      for (const { identity } of peers) {
+        if (this.registry.isDetached(this.slug, identity)) {
+          this.send({ type: 'peer-network', peer: { identity }, state: 'reconnecting' });
+        }
+      }
+    }
+    if (peerResumed) {
+      this.registry.broadcastPeerNetwork(this.slug, this.identity, 'resumed');
+    } else {
+      this.registry.broadcast(this.slug, {
+        type: 'peer-joined',
+        peer: { identity: this.identity, nickname: this.nickname }
+      }, this.identity);
+    }
     this.armHeartbeat();
   }
 
@@ -148,18 +167,20 @@ export class P2pSignalingSession {
   /** Disconnects the peer and announces `peer-left`. Idempotent. */
   close(code?: number): void {
     if (this.closed) return;
-    this.teardown();
+    this.teardown(code);
     this.socket.close(code);
   }
 
   /** Cleans up after the socket closed (from either side). Idempotent. */
-  teardown(): void {
+  teardown(code?: number): void {
     if (this.closed) return;
     this.closed = true;
     if (this.heartbeatTimer !== undefined) {
       clearTimeout(this.heartbeatTimer);
       this.heartbeatTimer = undefined;
     }
+    if ((code === 1005 || code === 1006 || code === P2P_CLOSE_HEARTBEAT_TIMEOUT)
+      && this.registry.detach(this.slug, this.identity, this.socket)) return;
     if (this.registry.leave(this.slug, this.identity, this.socket)) {
       this.registry.broadcast(this.slug, {
         type: 'peer-left',
@@ -169,6 +190,12 @@ export class P2pSignalingSession {
   }
 
   private dispatch(message: P2pClientMessage): void {
+    const target = 'to' in message ? message.to
+      : message.type === 'screen-transport' ? this.getShareIdentity() : undefined;
+    if (target && this.registry.isDetached(this.slug, target)) {
+      this.sendError('P2P_PEER_NOT_FOUND', 'The target peer is not online');
+      return;
+    }
     switch (message.type) {
       case 'punch-samples':
       case 'punch-cancel':
@@ -308,6 +335,7 @@ export class P2pSignalingSession {
     // online destinations get a separate bucket; arbitrary identities and
     // unauthorized traffic cannot grow this map or bypass the control limit.
     if (message.type === 'ice' && message.to !== this.identity && this.mayTalkTo(message.to)
+      && !this.registry.isDetached(this.slug, message.to)
       && this.registry.listPeers(this.slug).some(peer => peer.identity === message.to)
       && (this.iceRateWindowCounts.has(message.to) || this.iceRateWindowCounts.size < P2P_ICE_PEERS_PER_WINDOW)) {
       const count = (this.iceRateWindowCounts.get(message.to) ?? 0) + 1;

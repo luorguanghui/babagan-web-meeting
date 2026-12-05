@@ -277,7 +277,11 @@ describe('p2p signaling client', () => {
     const client = createClient();
     const connected = client.connect();
 
-    expect(lastSocket().url).toBe('wss://meet.example.test/api/v1/meetings/meeting-slug/p2p?handover=1&quality-handover=1');
+    const url = new URL(lastSocket().url);
+    expect(url.origin + url.pathname).toBe('wss://meet.example.test/api/v1/meetings/meeting-slug/p2p');
+    expect(url.searchParams.get('handover')).toBe('1');
+    expect(url.searchParams.get('quality-handover')).toBe('1');
+    expect(url.searchParams.get('network-resume')).toMatch(/^[0-9a-f-]{36}$/);
     lastSocket().open();
     expect(lastSocket().sent[0]).toEqual({ type: 'hello', participantIdentity: 'participant-1' });
     lastSocket().message({ type: 'welcome', peers: [] });
