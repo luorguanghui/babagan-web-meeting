@@ -1,6 +1,8 @@
-import { describe, expect, it } from 'vitest';
+import { act, render } from '@testing-library/react';
+import { useRef } from 'react';
+import { describe, expect, it, vi } from 'vitest';
 
-import { KeyboardViewportAvoider, remoteImePan } from './remote-ime-viewport.js';
+import { remoteImePan, useRemoteImeViewport } from './remote-ime-viewport.js';
 
 describe('remote keyboard occlusion', () => {
   const media = { left: 0, top: 0, width: 360, height: 400 };
@@ -23,33 +25,54 @@ describe('remote keyboard occlusion', () => {
   });
 });
 
-describe('KeyboardViewportAvoider', () => {
-  it('lifts bottom desktop inputs above the keyboard via overscroll unlock and restores on dismiss', () => {
-    const avoider = new KeyboardViewportAvoider();
-    const initial = { scale: 1, tx: 0, ty: 100 };
-    // viewH=800, fitH=600, kbH=360, safePad=52 -> visibleBottom=388; inputY = 100 + 0.95*600 = 670 -> delta = -282 -> ty = -182
-    const shifted = avoider.updateForKeyboard(initial, 400, 800, 400, 600, 0.5, 0.95, 360, 36, 52);
-    expect(shifted.ty).toBeCloseTo(-182);
-    expect(avoider.isImeActive()).toBe(true);
+it('retains the fitted media dimensions during WebView resize and restores them after IME dismissal', () => {
+  let visibleHeight = 360;
+  const viewport = Object.assign(new EventTarget(), { scale: 1, offsetTop: 0 });
+  Object.defineProperty(viewport, 'height', { get: () => visibleHeight });
+  vi.stubGlobal('visualViewport', viewport);
+  let controls: ReturnType<typeof useRemoteImeViewport>;
+  function Harness() {
+    const stage = useRef<HTMLElement>(null);
+    const media = useRef<HTMLDivElement>(null);
+    const video = useRef<HTMLVideoElement>(null);
+    controls = useRemoteImeViewport(true, stage, media, video);
+    return <section ref={stage}><div><div ref={media}><video ref={video} /></div></div></section>;
+  }
+  const rendered = render(<Harness />);
+  try {
+    const stage = rendered.container.querySelector('section')!;
+    const media = rendered.container.querySelector('div > div')! as HTMLDivElement;
+    const video = rendered.container.querySelector('video')!;
+    Object.defineProperties(video, { videoWidth: { value: 1920 }, videoHeight: { value: 1080 } });
+    vi.spyOn(stage, 'getBoundingClientRect').mockImplementation(() => new DOMRect(0, 0, 640, visibleHeight));
+    const measureMedia = () => new DOMRect(0, 0, 640,
+      stage.hasAttribute('data-remote-ime-open') ? parseFloat(stage.style.getPropertyValue('--remote-ime-media-height')) : visibleHeight);
+    vi.spyOn(media, 'getBoundingClientRect').mockImplementation(measureMedia);
+    act(() => {
+      controls.setAnchor({ x: 32_768, y: 65_535 });
+      controls.onFocus(true);
+      visibleHeight = 220;
+      viewport.dispatchEvent(new Event('resize'));
+    });
+    expect(stage.style.getPropertyValue('--remote-ime-media-width')).toBe('640px');
+    expect(stage.style.getPropertyValue('--remote-ime-media-height')).toBe('360px');
+    expect(stage.style.getPropertyValue('--remote-ime-pan')).toBe('-164px');
 
-    // Secondary candidate-bar resize must not overwrite the pre-IME snapshot; dismissal restores exact initial ty.
-    avoider.updateForKeyboard(shifted, 400, 800, 400, 600, 0.5, 0.95, 400, 36, 52);
-    const restored = avoider.updateForKeyboard(shifted, 400, 800, 400, 600, 0.5, 0.95, 0, 36, 52);
-    expect(restored).toEqual({ scale: 1, tx: 0, ty: 100 });
-    expect(avoider.isImeActive()).toBe(false);
-  });
+    act(() => {
+      visibleHeight = 190;
+      viewport.dispatchEvent(new Event('resize'));
+    });
+    expect(stage.style.getPropertyValue('--remote-ime-media-height')).toBe('360px');
+    expect(stage.style.getPropertyValue('--remote-ime-pan')).toBe('-194px');
 
-  it('follows horizontal anchor when zoomed in and respects manual pan override', () => {
-    const avoider = new KeyboardViewportAvoider();
-    const zoomed = { scale: 2, tx: 0, ty: 0 };
-    const shifted = avoider.updateForKeyboard(zoomed, 400, 800, 400, 600, 0.9, 0.5, 350, 36, 52);
-    // canvasW=800, inputX=720, rightGuard=340 -> tx moves left by -380
-    expect(shifted.tx).toBeCloseTo(-380);
-
-    avoider.onUserManualPanDuringIme();
-    const userDragged = { scale: 2, tx: -100, ty: -50 };
-    const kept = avoider.updateForKeyboard(userDragged, 400, 800, 400, 600, 0.9, 0.9, 350, 36, 52);
-    expect(kept.tx).toBe(-100);
-    expect(kept.ty).toBe(-50);
-  });
+    act(() => {
+      visibleHeight = 360;
+      viewport.dispatchEvent(new Event('resize'));
+    });
+    expect(stage.hasAttribute('data-remote-ime-open')).toBe(false);
+    expect(stage.style.getPropertyValue('--remote-ime-pan')).toBe('0px');
+  } finally {
+    rendered.unmount();
+    vi.unstubAllGlobals();
+  }
 });

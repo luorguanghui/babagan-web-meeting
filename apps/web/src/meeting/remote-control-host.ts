@@ -1,5 +1,5 @@
 import type { ClientHost } from '../client/host-bridge.js';
-import { base64ToBytes, bytesToBase64, isRemoteClipboardText, isRemoteCursorShape, isRemoteInstantClipboardText, isRemotePosition, isSafeRemoteFileName,
+import { base64ToBytes, bytesToBase64, isRemoteClipboardText, isRemoteCursorShape, isRemoteInstantClipboardText, isRemotePosition, isRemoteSaveDirectory, isSafeRemoteFileName,
   isValidRemoteCursorType, parseRemoteControlMessage, parseRemoteMotionMessage, sendRemoteControlMessage, supersedesRemoteHover,
   REMOTE_CHUNK_RAW_BYTES, REMOTE_CLIPBOARD_MAX_BYTES, REMOTE_LEASE_TIMEOUT_MS, REMOTE_REQUEST_TIMEOUT_MS,
   type RemoteClipboardDataFormat, type RemoteClipboardFileDescriptor, type RemoteClipboardFormat, type RemoteClipboardRequest,
@@ -569,9 +569,14 @@ export class RemoteControlHost {
     const { id, nativeId: sessionId, link, nativeHost } = session;
     if (!session.fileTransferSupported) return;
     try {
-      const res = await nativeHost.request<{ ok: boolean; successCount?: number; totalCount?: number; savedNames?: string[]; reason?: string }>(
-        'remoteControl.fileComplete', { sessionId, transferId }, { timeoutMs: 10_000 });
+      const res = await nativeHost.request<{
+        ok: boolean; successCount?: number; totalCount?: number; savedNames?: string[]; savedDirectory?: string; reason?: string;
+      }>('remoteControl.fileComplete', { sessionId, transferId }, { timeoutMs: 10_000 });
       if (this.current !== session || !link.isAvailable()) return;
+      // Keep the established completion acknowledgement readable by older viewers.
+      if (isRemoteSaveDirectory(res?.savedDirectory)) {
+        link.transport.send({ type: 'file-location', id, transferId, directory: res.savedDirectory });
+      }
       link.transport.send({
         type: 'file-complete', id, transferId,
         ok: res?.ok === true,

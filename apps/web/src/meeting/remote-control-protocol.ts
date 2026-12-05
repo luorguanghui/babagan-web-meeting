@@ -132,6 +132,7 @@ export type RemoteControlMessage =
   | { type: 'file-pull-accept'; id: string; transferId: string; ok: boolean; files?: RemoteFileOfferItem[]; reason?: string }
   | { type: 'file-chunk'; id: string; transferId: string; fileIndex: number; offset: number; data: string }
   | { type: 'file-chunk-ack'; id: string; transferId: string; fileIndex: number; nextOffset: number }
+  | { type: 'file-location'; id: string; transferId: string; directory: string }
   | { type: 'file-complete'; id: string; transferId: string; ok: boolean; successCount: number; totalCount: number; savedNames?: string[]; reason?: string }
   | { type: 'file-cancel'; id: string; transferId: string; reason?: string }
   | RemoteCursorModeMessage
@@ -188,6 +189,11 @@ export function isSafeRemoteFileName(value: unknown): value is string {
   }
   const stem = value.split('.')[0].toUpperCase();
   return !/^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/.test(stem);
+}
+
+export function isRemoteSaveDirectory(value: unknown): value is string {
+  return typeof value === 'string' && value.length <= 1_024 && /^(?:[a-z]:\\|\\\\[^\\]+\\[^\\]+\\)/i.test(value)
+    && !/[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/u.test(value);
 }
 
 function isBase64Chunk(value: unknown): value is string {
@@ -321,7 +327,7 @@ export function parseRemoteControlMessage(data: unknown): RemoteControlMessage |
     return;
   }
   if (type === 'file-offer' || type === 'file-accept' || type === 'file-pull-request' || type === 'file-pull-accept'
-    || type === 'file-chunk' || type === 'file-chunk-ack' || type === 'file-complete' || type === 'file-cancel') {
+    || type === 'file-chunk' || type === 'file-chunk-ack' || type === 'file-location' || type === 'file-complete' || type === 'file-cancel') {
     if (!isId(id) || !isId(value.transferId)) return;
     const transferId = value.transferId;
     if (type === 'file-offer') {
@@ -374,6 +380,9 @@ export function parseRemoteControlMessage(data: unknown): RemoteControlMessage |
     if (type === 'file-chunk-ack' && count === 5 && integer(value.fileIndex, 0, REMOTE_FILE_MAX_COUNT - 1)
       && integer(value.nextOffset, 0, REMOTE_FILE_MAX_BYTES)) {
       return { type, id, transferId, fileIndex: value.fileIndex, nextOffset: value.nextOffset };
+    }
+    if (type === 'file-location' && count === 4 && isRemoteSaveDirectory(value.directory)) {
+      return { type, id, transferId, directory: value.directory };
     }
     if (type === 'file-complete' && typeof value.ok === 'boolean'
       && integer(value.successCount, 0, REMOTE_FILE_MAX_COUNT) && integer(value.totalCount, 0, REMOTE_FILE_MAX_COUNT)) {

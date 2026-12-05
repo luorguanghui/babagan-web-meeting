@@ -39,7 +39,7 @@
   padding: 0;
 }
 .personal-session .screen-stage:not(:fullscreen, [data-fullscreen]) .screen-stage-media {
-  width: min(100%, calc(58dvh * var(--stage-aspect-ratio)));
+  width: var(--remote-ime-media-width, min(100%, calc(58dvh * var(--stage-aspect-ratio))));
   aspect-ratio: var(--stage-aspect-ratio);
   outline: 1px solid var(--border);
 }

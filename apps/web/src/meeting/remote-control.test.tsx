@@ -586,7 +586,7 @@ describe('remote-control cursor-hint, clipboard v2, and file transfer end-to-end
           return { ok: true, nextOffset: Number(params?.offset) + part.length };
         }
         if (method === 'remoteControl.fileComplete') {
-          return { ok: true, successCount: 1, totalCount: 1, savedNames: ['hello.txt'] };
+          return { ok: true, successCount: 1, totalCount: 1, savedNames: ['hello (1).txt'], savedDirectory: 'D:\\Downloads\\Babagan' };
         }
         if (method === 'remoteControl.filePullOpen') {
           return { ok: true, files: [{ fileIndex: 0, name: 'pc.txt', size: 6 }] };
@@ -654,7 +654,10 @@ describe('remote-control cursor-hint, clipboard v2, and file transfer end-to-end
       await expect(viewer.sendFiles([uploadFile], 'ole-drop', { x: 1000, y: 2000 })).resolves.toBe(true);
       const uploadedBytes = [...writtenFiles.values()][0];
       expect(new TextDecoder().decode(uploadedBytes)).toBe('llo');
-      expect(viewer.getFileTransfers()[0]).toMatchObject({ direction: 'upload', mode: 'ole-drop', status: 'completed', savedNames: ['hello.txt'] });
+      expect(viewer.getFileTransfers()[0]).toMatchObject({
+        direction: 'upload', mode: 'ole-drop', status: 'completed',
+        savedNames: ['hello (1).txt'], savedDirectory: 'D:\\Downloads\\Babagan'
+      });
 
       // 4) PC-copied file pull (CF_HDROP -> virtual descriptor -> viewer download)
       emitNative({

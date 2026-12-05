@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 
@@ -136,20 +137,28 @@ namespace Babagan {
     }
 
     internal RemoteFileTransfer(string destinationRoot = null) {
-      this.destinationRoot = Path.GetFullPath(String.IsNullOrEmpty(destinationRoot) ? DefaultDestinationRoot() : destinationRoot);
+      this.destinationRoot = String.IsNullOrEmpty(destinationRoot) ? DefaultDestinationRoot() : Path.GetFullPath(destinationRoot);
     }
 
     internal string DestinationRoot { get { return destinationRoot; } }
 
+    [DllImport("shell32.dll", ExactSpelling = true)]
+    static extern int SHGetKnownFolderPath(ref Guid folderId, uint flags, IntPtr token, out IntPtr path);
+
     static string DefaultDestinationRoot() {
-      string profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-      if (!String.IsNullOrEmpty(profile)) {
-        string downloads = Path.Combine(profile, "Downloads");
-        if (Directory.Exists(downloads)) return Path.Combine(downloads, "Babagan");
+      var downloadsId = new Guid("374DE290-123F-4565-9164-39C4925E467B");
+      const uint dontVerify = 0x00004000;
+      IntPtr path = IntPtr.Zero;
+      try {
+        if (SHGetKnownFolderPath(ref downloadsId, dontVerify, IntPtr.Zero, out path) == 0 && path != IntPtr.Zero) {
+          string downloads = Marshal.PtrToStringUni(path);
+          if (!String.IsNullOrEmpty(downloads)) return Path.Combine(downloads, "Babagan");
+        }
+      } finally {
+        if (path != IntPtr.Zero) Marshal.FreeCoTaskMem(path);
       }
-      string desktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
-      if (!String.IsNullOrEmpty(desktop)) return Path.Combine(desktop, "Babagan");
-      return Path.Combine(Path.GetTempPath(), "BabaganDownloads");
+      string profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+      return String.IsNullOrEmpty(profile) ? null : Path.Combine(profile, "Downloads", "Babagan");
     }
 
     // Strict filename validation (16 §4.2 & 07 §2 file_receive_security).
@@ -169,7 +178,7 @@ namespace Babagan {
     }
 
     internal string ResolveSafeSubPath(string fileName) {
-      if (!IsSafeFileName(fileName)) return null;
+      if (destinationRoot == null || !IsSafeFileName(fileName)) return null;
       string full = Path.GetFullPath(Path.Combine(destinationRoot, fileName));
       string prefix = destinationRoot.EndsWith(Path.DirectorySeparatorChar.ToString(), StringComparison.Ordinal)
         ? destinationRoot
@@ -180,13 +189,13 @@ namespace Babagan {
     internal string ResolveUniqueDestinationPath(string fileName) {
       string basePath = ResolveSafeSubPath(fileName);
       if (basePath == null) return null;
-      if (!File.Exists(basePath)) return basePath;
+      if (!File.Exists(basePath) && !Directory.Exists(basePath)) return basePath;
       string ext = Path.GetExtension(fileName);
       string stem = Path.GetFileNameWithoutExtension(fileName);
       for (int n = 1; n <= 999; n++) {
         string candidateName = String.Format(CultureInfo.InvariantCulture, "{0} ({1}){2}", stem, n, ext);
         string candidate = ResolveSafeSubPath(candidateName);
-        if (candidate != null && !File.Exists(candidate)) return candidate;
+        if (candidate != null && !File.Exists(candidate) && !Directory.Exists(candidate)) return candidate;
       }
       string fallback = ResolveSafeSubPath(stem + "-" + Guid.NewGuid().ToString("N").Substring(0, 8) + ext);
       return fallback;
@@ -336,12 +345,12 @@ namespace Babagan {
             file.Stream.Flush();
             file.Dispose();
           }
-          string finalPath = ResolveUniqueDestinationPath(file.Name);
-          if (finalPath == null) {
-            transfer.CleanupTempFiles();
-            return new RemoteFileCompleteResult { Ok = false, SuccessCount = savedPaths.Count, TotalCount = total, Reason = "unsafe-file-path" };
+          string finalPath;
+          lock (gate) {
+            finalPath = ResolveUniqueDestinationPath(file.Name);
+            if (finalPath == null) throw new IOException("A safe destination name could not be allocated.");
+            File.Move(file.TempPath, finalPath);
           }
-          File.Move(file.TempPath, finalPath);
           file.TempPath = null;
           savedPaths.Add(finalPath);
           savedNames.Add(Path.GetFileName(finalPath));
@@ -359,7 +368,9 @@ namespace Babagan {
         };
       } catch {
         transfer.CleanupTempFiles();
-        return new RemoteFileCompleteResult { Ok = false, SuccessCount = savedPaths.Count, TotalCount = total, Reason = "finalize-failed" };
+        return new RemoteFileCompleteResult {
+          Ok = false, SuccessCount = savedPaths.Count, TotalCount = total, SavedNames = savedNames, Reason = "finalize-failed"
+        };
       }
     }
 

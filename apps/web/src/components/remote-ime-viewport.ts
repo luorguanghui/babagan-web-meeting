@@ -2,147 +2,6 @@ import { useCallback, useLayoutEffect, useRef, type RefObject } from 'react';
 import { getClientHost } from '../client/client-host.js';
 import { REMOTE_MAX_COORDINATE, remoteScreenBounds, type RemotePosition, type RemoteScreenBounds } from '../meeting/remote-control-protocol.js';
 
-export interface ViewportTransform {
-  scale: number;
-  tx: number;
-  ty: number;
-}
-
-function clamp(value: number, min: number, max: number): number {
-  return Math.max(min, Math.min(max, value));
-}
-
-/**
- * Keyboard viewport avoider ported from 16 §2.2:
- * - Saves pre-IME viewport snapshot once to prevent cumulative drift across candidate-bar resizes or secondary taps
- * - Relaxes bottom overscroll clamp while IME is open so bottom desktop inputs (taskbar/chat bars) lift above the keyboard
- * - Follows horizontally when zoomed in (canvasW > viewW) within [0.15, 0.85]
- * - Yields to manual user panning during IME and smoothly restores upon keyboard dismissal
- */
-export class KeyboardViewportAvoider {
-  private imeActive = false;
-  private userPanned = false;
-  private savedBeforeIme: ViewportTransform = { scale: 1, tx: 0, ty: 0 };
-
-  isImeActive(): boolean {
-    return this.imeActive;
-  }
-
-  isUserPanned(): boolean {
-    return this.userPanned;
-  }
-
-  onUserManualPanDuringIme(): void {
-    if (this.imeActive) this.userPanned = true;
-  }
-
-  clearManualPan(): void {
-    this.userPanned = false;
-  }
-
-  reset(): void {
-    this.imeActive = false;
-    this.userPanned = false;
-    this.savedBeforeIme = { scale: 1, tx: 0, ty: 0 };
-  }
-
-  updateForKeyboard(
-    cur: ViewportTransform,
-    viewW: number,
-    viewH: number,
-    fitW: number,
-    fitH: number,
-    anchorU: number,
-    anchorV: number,
-    keyboardHeightPx: number,
-    topMarginPx = 36,
-    bottomSafePadPx = 52
-  ): ViewportTransform {
-    if (keyboardHeightPx <= 1) {
-      if (!this.imeActive) return cur;
-      this.imeActive = false;
-      this.userPanned = false;
-      const restored: ViewportTransform = { ...cur };
-      if (Math.abs(cur.scale - this.savedBeforeIme.scale) < 1e-3) {
-        restored.tx = this.savedBeforeIme.tx;
-        restored.ty = this.savedBeforeIme.ty;
-      }
-      return KeyboardViewportAvoider.clampNormalBounds(restored, viewW, viewH, fitW, fitH);
-    }
-
-    if (!this.imeActive) {
-      this.savedBeforeIme = { ...cur };
-      this.imeActive = true;
-      this.userPanned = false;
-    }
-
-    if (this.userPanned) {
-      return KeyboardViewportAvoider.clampImeOverscrollBounds(
-        cur, viewW, viewH, fitW, fitH, keyboardHeightPx, bottomSafePadPx
-      );
-    }
-
-    const next: ViewportTransform = { ...cur };
-    const canvasW = fitW * cur.scale;
-    const canvasH = fitH * cur.scale;
-    const visibleBottom = Math.max(topMarginPx + 48, viewH - keyboardHeightPx - bottomSafePadPx);
-
-    const inputY = cur.ty + anchorV * canvasH;
-    if (inputY > visibleBottom) {
-      next.ty += visibleBottom - inputY;
-    } else if (inputY < topMarginPx) {
-      next.ty += topMarginPx - inputY;
-    }
-
-    if (canvasW > viewW) {
-      const inputX = cur.tx + anchorU * canvasW;
-      const leftGuard = viewW * 0.15;
-      const rightGuard = viewW * 0.85;
-      if (inputX < leftGuard) {
-        next.tx += leftGuard - inputX;
-      } else if (inputX > rightGuard) {
-        next.tx += rightGuard - inputX;
-      }
-    }
-
-    return KeyboardViewportAvoider.clampImeOverscrollBounds(
-      next, viewW, viewH, fitW, fitH, keyboardHeightPx, bottomSafePadPx
-    );
-  }
-
-  static clampNormalBounds(t: ViewportTransform, viewW: number, viewH: number, fitW: number, fitH: number): ViewportTransform {
-    const cw = fitW * t.scale;
-    const ch = fitH * t.scale;
-    return {
-      scale: t.scale,
-      tx: cw > viewW ? clamp(t.tx, viewW - cw, 0) : (viewW - cw) * 0.5,
-      ty: ch > viewH ? clamp(t.ty, viewH - ch, 0) : (viewH - ch) * 0.5
-    };
-  }
-
-  static clampImeOverscrollBounds(
-    t: ViewportTransform,
-    viewW: number,
-    viewH: number,
-    fitW: number,
-    fitH: number,
-    kbH: number,
-    safePad: number
-  ): ViewportTransform {
-    const cw = fitW * t.scale;
-    const ch = fitH * t.scale;
-    const visibleBottom = Math.max(64, viewH - kbH - safePad);
-    // Relax lower bound so inputs near the bottom of the PC screen can lift above the keyboard.
-    const minTy = Math.min(0, visibleBottom - ch);
-    const maxTy = Math.max(0, (viewH - ch) * 0.5);
-    return {
-      scale: t.scale,
-      tx: cw > viewW ? clamp(t.tx, viewW - cw, 0) : (viewW - cw) * 0.5,
-      ty: clamp(t.ty, minTy, maxTy)
-    };
-  }
-}
-
 export function remoteImePan(image: RemoteScreenBounds, media: RemoteScreenBounds, anchor: RemotePosition,
   visibleTop: number, visibleBottom: number): number {
   const top = Math.max(media.top, visibleTop), bottom = Math.min(media.top + media.height, visibleBottom);
@@ -156,77 +15,58 @@ export function useRemoteImeViewport(enabled: boolean, stageRef: RefObject<HTMLE
   mediaRef: RefObject<HTMLDivElement | null>, videoRef: RefObject<HTMLVideoElement | null>) {
   const panel = useRef<HTMLFormElement>(null);
   const anchor = useRef<RemotePosition>({ x: 32_768, y: 32_768 });
-  const baseline = useRef<{ height: number; width: number; scale: number }>(undefined);
+  const baseline = useRef<{ height: number; layoutWidth: number; scale: number; mediaWidth: number; mediaHeight: number }>(undefined);
   const inputFocused = useRef(false);
   const nativeImeHeight = useRef(0);
-  const avoider = useRef(new KeyboardViewportAvoider());
+  const manualPan = useRef(false);
+  const pan = useRef(0);
 
   const refresh = useCallback(() => {
     const stage = stageRef.current, media = mediaRef.current, video = videoRef.current;
     if (!enabled || !stage || !media || !video) return;
-    const vv = window.visualViewport;
-    const height = vv?.height ?? window.innerHeight;
-    const width = vv?.width ?? window.innerWidth;
-    const scale = vv?.scale ?? 1;
-    const top = vv?.offsetTop ?? 0;
-    const prior = baseline.current;
-    if (!prior || Math.abs(width - prior.width) > 2 || Math.abs(scale - prior.scale) > 0.01 || height > prior.height) {
-      baseline.current = { height, width, scale };
+    const viewport = window.visualViewport;
+    const height = viewport?.height ?? window.innerHeight;
+    const top = viewport?.offsetTop ?? 0;
+    const scale = viewport?.scale ?? 1;
+    const layoutWidth = window.innerWidth;
+    const previous = baseline.current;
+    const resized = previous && (Math.abs(layoutWidth - previous.layoutWidth) > 2 || Math.abs(scale - previous.scale) > 0.01);
+    if (resized) baseline.current = undefined;
+
+    const before = baseline.current;
+    const viewportOccluded = nativeImeHeight.current > 0 || Boolean(before && before.height - height > 80);
+    const keyboardOpen = inputFocused.current && viewportOccluded;
+    if (!keyboardOpen || !before) {
+      stage.removeAttribute('data-remote-ime-open');
+      stage.style.removeProperty('--remote-ime-media-width');
+      stage.style.removeProperty('--remote-ime-media-height');
+      const box = media.getBoundingClientRect();
+      if ((!before || !viewportOccluded) && box.width > 0 && box.height > 0) {
+        baseline.current = { height, layoutWidth, scale, mediaWidth: box.width, mediaHeight: box.height };
+      }
     }
-    const viewportDelta = baseline.current ? Math.max(0, baseline.current.height - height) : 0;
-    const effectiveKbHeight = Math.max(viewportDelta, nativeImeHeight.current);
-    const keyboardOpen = inputFocused.current && effectiveKbHeight > 80;
+
     const stageBottom = stage.getBoundingClientRect().bottom;
-    stage.style.setProperty('--remote-ime-inset', `${Math.max(0, stageBottom - top - height)}px`);
-    const box = media.getBoundingClientRect();
-    const image = remoteScreenBounds(box, video.videoWidth, video.videoHeight);
-    const panelRect = panel.current?.getBoundingClientRect();
-    const panelTop = panelRect?.top ?? Infinity;
+    const keyboardBottom = nativeImeHeight.current > 0 && before ? before.height - nativeImeHeight.current : Infinity;
+    const visibleBottom = Math.min(stageBottom, top + height, keyboardBottom);
+    stage.style.setProperty('--remote-ime-inset', keyboardOpen ? `${Math.max(0, stageBottom - visibleBottom)}px` : '0px');
 
-    if (!image) {
-      stage.style.setProperty('--remote-ime-pan', '0px');
-      stage.style.setProperty('--remote-ime-pan-x', '0px');
-      return;
+    if (!keyboardOpen || !before) {
+      manualPan.current = false;
+      pan.current = 0;
+    } else {
+      // The WebView or visual viewport can resize, but the fitted desktop keeps its pre-keyboard dimensions.
+      stage.style.setProperty('--remote-ime-media-width', `${before.mediaWidth}px`);
+      stage.style.setProperty('--remote-ime-media-height', `${before.mediaHeight}px`);
+      stage.setAttribute('data-remote-ime-open', '');
+      const box = media.getBoundingClientRect();
+      const image = remoteScreenBounds(box, video.videoWidth, video.videoHeight);
+      if (!manualPan.current && image) {
+        pan.current = remoteImePan(image, box, anchor.current, top,
+          Math.min(visibleBottom, panel.current?.getBoundingClientRect().top ?? Infinity));
+      }
     }
-
-    const visibleTop = Math.max(box.top, top);
-    const visibleBottom = Math.min(box.top + box.height, top + height, panelTop);
-    if (!keyboardOpen) {
-      const baseTransform: ViewportTransform = { scale: 1, tx: image.left - box.left, ty: image.top - box.top };
-      avoider.current.updateForKeyboard(baseTransform, box.width, box.height, image.width, image.height,
-        anchor.current.x / REMOTE_MAX_COORDINATE, anchor.current.y / REMOTE_MAX_COORDINATE, 0);
-      stage.style.setProperty('--remote-ime-pan', '0px');
-      stage.style.setProperty('--remote-ime-pan-x', '0px');
-      return;
-    }
-
-    if (visibleBottom <= visibleTop) {
-      stage.style.setProperty('--remote-ime-pan', '0px');
-      stage.style.setProperty('--remote-ime-pan-x', '0px');
-      return;
-    }
-
-    // Use KeyboardViewportAvoider with overscroll unlock and drift-free snapshot.
-    const occludedFromMediaBottom = Math.max(0, box.top + box.height - visibleBottom);
-    const margin = Math.min(24, (visibleBottom - visibleTop) / 3);
-    const baseTy = image.top - box.top;
-    const baseTx = image.left - box.left;
-    const target = avoider.current.updateForKeyboard(
-      { scale: 1, tx: baseTx, ty: baseTy },
-      box.width,
-      box.height,
-      image.width,
-      image.height,
-      anchor.current.x / REMOTE_MAX_COORDINATE,
-      anchor.current.y / REMOTE_MAX_COORDINATE,
-      occludedFromMediaBottom > 1 ? occludedFromMediaBottom : Math.min(effectiveKbHeight, box.height * 0.65),
-      Math.max(0, visibleTop - box.top) + margin,
-      margin
-    );
-    const panY = target.ty - baseTy;
-    const panX = target.tx - baseTx;
-    stage.style.setProperty('--remote-ime-pan', `${panY}px`);
-    stage.style.setProperty('--remote-ime-pan-x', `${panX}px`);
+    stage.style.setProperty('--remote-ime-pan', `${pan.current}px`);
   }, [enabled, mediaRef, stageRef, videoRef]);
 
   useLayoutEffect(() => {
@@ -234,8 +74,11 @@ export function useRemoteImeViewport(enabled: boolean, stageRef: RefObject<HTMLE
     if (!enabled || !stage) return;
     const viewport = window.visualViewport;
     const observer = typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(refresh);
-    const media = mediaRef.current;
-    if (media) observer?.observe(media);
+    observer?.observe(stage);
+    const mediaHome = mediaRef.current?.parentElement;
+    if (mediaHome) observer?.observe(mediaHome);
+    const video = videoRef.current;
+    video?.addEventListener('resize', refresh);
     const unsubscribeHost = getClientHost()?.subscribe(event => {
       if (event.event !== 'viewport.ime') return;
       const heightPx = typeof event.height === 'number' && Number.isFinite(event.height) ? Math.max(0, event.height) : 0;
@@ -250,31 +93,37 @@ export function useRemoteImeViewport(enabled: boolean, stageRef: RefObject<HTMLE
     return () => {
       observer?.disconnect();
       unsubscribeHost?.();
+      video?.removeEventListener('resize', refresh);
       window.removeEventListener('resize', refresh);
       window.removeEventListener('scroll', refresh);
       viewport?.removeEventListener('resize', refresh);
       viewport?.removeEventListener('scroll', refresh);
       stage.style.removeProperty('--remote-ime-inset');
       stage.style.removeProperty('--remote-ime-pan');
-      stage.style.removeProperty('--remote-ime-pan-x');
+      stage.style.removeProperty('--remote-ime-media-width');
+      stage.style.removeProperty('--remote-ime-media-height');
+      stage.removeAttribute('data-remote-ime-open');
       baseline.current = undefined;
       inputFocused.current = false;
       nativeImeHeight.current = 0;
-      avoider.current.reset();
+      manualPan.current = false;
+      pan.current = 0;
       anchor.current = { x: 32_768, y: 32_768 };
     };
-  }, [enabled, mediaRef, refresh, stageRef]);
+  }, [enabled, mediaRef, refresh, stageRef, videoRef]);
 
   const setPanel = useCallback((form: HTMLFormElement | null) => { panel.current = form; refresh(); }, [refresh]);
   const setAnchor = useCallback((point: RemotePosition) => {
     anchor.current = point;
-    avoider.current.clearManualPan();
+    manualPan.current = false;
     refresh();
   }, [refresh]);
   const onFocus = useCallback((focused: boolean) => {
     inputFocused.current = focused;
     refresh();
   }, [refresh]);
-  const onManualPan = useCallback(() => { avoider.current.onUserManualPanDuringIme(); }, []);
+  const onManualPan = useCallback(() => {
+    manualPan.current = stageRef.current?.hasAttribute('data-remote-ime-open') === true;
+  }, [stageRef]);
   return { setPanel, setAnchor, onFocus, onManualPan };
 }

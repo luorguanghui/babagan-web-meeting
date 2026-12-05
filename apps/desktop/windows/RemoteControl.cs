@@ -458,10 +458,10 @@ namespace Babagan {
       if (!lease.AcceptsInput(id) || !RemoteInput.IsOrdinaryDesktop()) return new { ok = false, successCount = 0, totalCount = 0, reason = "unauthorized" };
       var session = current;
       var res = await Task.Run(() => fileTransfer.CompleteTransfer(transferId));
-      if (!res.Ok || session != current || !lease.AcceptsInput(id)) {
-        return new { ok = false, successCount = res.SuccessCount, totalCount = res.TotalCount, reason = res.Reason ?? "cancelled" };
+      if (session != current || !lease.AcceptsInput(id)) {
+        return new { ok = false, successCount = 0, totalCount = res.TotalCount, reason = "cancelled" };
       }
-      if (res.Mode == "ole-drop" && res.SavedPaths != null && res.SavedPaths.Count > 0 && clipboardMonitor != null) {
+      if (res.Ok && res.Mode == "ole-drop" && res.SavedPaths != null && res.SavedPaths.Count > 0 && clipboardMonitor != null) {
         int dropTaskId;
         if (clipboardMonitor.WriteDropFiles(res.SavedPaths, out dropTaskId)) {
           activeDropClipboardTaskId = dropTaskId;
@@ -474,10 +474,12 @@ namespace Babagan {
         }
       }
       return new {
-        ok = true,
+        ok = res.Ok,
         successCount = res.SuccessCount,
         totalCount = res.TotalCount,
-        savedNames = res.SavedNames != null ? res.SavedNames.ToArray() : new string[0]
+        savedNames = res.SavedNames != null ? res.SavedNames.ToArray() : new string[0],
+        savedDirectory = res.SuccessCount > 0 ? fileTransfer.DestinationRoot : null,
+        reason = res.Reason
       };
     }
 

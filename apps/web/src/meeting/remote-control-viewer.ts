@@ -40,8 +40,17 @@ export interface RemoteFileTransferProgress {
   totalBytes: number;
   transferredBytes: number;
   savedNames?: readonly string[];
+  savedDirectory?: string;
   downloads?: ReadonlyArray<{ name: string; url: string; size: number }>;
   error?: string;
+}
+
+interface FileUploadWaiter {
+  cancelled: boolean;
+  savedDirectory?: string;
+  accept?: (msg: Extract<RemoteControlMessage, { type: 'file-accept' }>) => void;
+  chunkAck?: (nextOffset: number) => void;
+  complete?: (msg: Extract<RemoteControlMessage, { type: 'file-complete' }>) => void;
 }
 
 async function readBlobBytes(blob: Blob): Promise<Uint8Array> {
@@ -119,12 +128,7 @@ export class RemoteControlViewer {
     resolve: (bytes?: Uint8Array) => void;
   }>();
   private fileTransfers: RemoteFileTransferProgress[] = [];
-  private fileUploadWaiters = new Map<string, {
-    cancelled: boolean;
-    accept?: (msg: Extract<RemoteControlMessage, { type: 'file-accept' }>) => void;
-    chunkAck?: (nextOffset: number) => void;
-    complete?: (msg: Extract<RemoteControlMessage, { type: 'file-complete' }>) => void;
-  }>();
+  private fileUploadWaiters = new Map<string, FileUploadWaiter>();
   private fileDownloads = new Map<string, {
     cancelled: boolean;
     files: Array<{ fileIndex: number; name: string; size: number; chunks: Uint8Array[]; received: number }>;
@@ -385,6 +389,10 @@ export class RemoteControlViewer {
       }
       if (message.type === 'file-chunk' && this.status?.phase === 'active') {
         this.handleIncomingFileChunk(message);
+      }
+      if (message.type === 'file-location' && this.status?.phase === 'active') {
+        const waiter = this.fileUploadWaiters.get(message.transferId);
+        if (waiter?.complete) waiter.savedDirectory = message.directory;
       }
       if (message.type === 'file-complete' && this.status?.phase === 'active') {
         const waiter = this.fileUploadWaiters.get(message.transferId);
@@ -827,12 +835,7 @@ export class RemoteControlViewer {
     const transferId = crypto.randomUUID();
     const totalBytes = files.reduce((sum, f) => sum + f.size, 0);
     const fileProgress = files.map(f => ({ name: f.name, size: f.size, transferredBytes: 0 }));
-    const waiter: {
-      cancelled: boolean;
-      accept?: (msg: Extract<RemoteControlMessage, { type: 'file-accept' }>) => void;
-      chunkAck?: (nextOffset: number) => void;
-      complete?: (msg: Extract<RemoteControlMessage, { type: 'file-complete' }>) => void;
-    } = { cancelled: false };
+    const waiter: FileUploadWaiter = { cancelled: false };
     this.fileUploadWaiters.set(transferId, waiter);
     this.upsertFileTransfer({
       transferId, direction: 'upload', mode, status: 'offering',
@@ -922,13 +925,16 @@ export class RemoteControlViewer {
       });
       if (!sendRemoteControlMessage(link.channel, {
         type: 'file-complete', id, transferId, ok: true, successCount: files.length, totalCount: files.length
-      })) return false;
+      })) {
+        waiter.complete?.({ type: 'file-complete', id, transferId, ok: false, successCount: 0, totalCount: files.length, reason: 'send-failed' });
+      }
       const done = await completePromise;
-      const ok = done?.ok === true;
+      const ok = !waiter.cancelled && done?.ok === true && done.successCount === files.length && done.totalCount === files.length;
       this.upsertFileTransfer({
-        transferId, direction: 'upload', mode, status: ok ? 'completed' : 'failed',
+        transferId, direction: 'upload', mode, status: waiter.cancelled ? 'cancelled' : ok ? 'completed' : 'failed',
         files: fileProgress.map(f => ({ ...f })), totalBytes, transferredBytes: transferredTotal,
-        savedNames: done?.savedNames, error: ok ? undefined : (done?.reason ?? 'finalize-failed')
+        savedNames: done?.savedNames, savedDirectory: done?.savedNames?.length ? waiter.savedDirectory : undefined,
+        error: ok ? undefined : (done?.reason ?? 'finalize-failed')
       });
       return ok;
     } finally {

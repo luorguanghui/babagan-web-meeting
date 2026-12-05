@@ -491,10 +491,58 @@ it('supports direct tap mode on mobile and opens the file transfer panel with se
     ]);
     expect(onTextTap).toHaveBeenCalledExactlyOnceWith({ x: 16_384, y: 32_768 }, 'direct');
 
+    fireEvent.click(screen.getByRole('button', { name: /control tools/i }));
     fireEvent.click(screen.getByRole('button', { name: /^Files/i }));
     const fileInput = view.container.querySelector<HTMLInputElement>('input[type="file"]')!;
     const sample = new File(['hello'], 'note.txt', { type: 'text/plain' });
     fireEvent.change(fileInput, { target: { files: [sample] } });
     expect(sendFiles).toHaveBeenCalledWith([sample], 'auto-save');
+  } finally { view.unmount(); }
+});
+
+it('keeps the fullscreen mobile IME surface invisible and opens remote keys only from tools', () => {
+  const viewer = new RemoteControlViewer();
+  const send = vi.spyOn(viewer, 'sendInput').mockReturnValue(true);
+  const keyboardControl = { current: null as import('./remote-control.js').RemoteKeyboardControl | null };
+  const view = render(<RemoteControlBar viewer={viewer} status={{ phase: 'active' }} touchMode="pointer"
+    fullscreen touchControls keyboardControl={keyboardControl} onTouchMode={vi.fn()} stopRef={{ current: null }} />);
+  try {
+    act(() => keyboardControl.current!.open(false));
+    expect(view.container.querySelector('textarea')).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Keyboard' }));
+    const input = view.container.querySelector('textarea')!;
+    expect(input.closest('form')?.className).toBe('remote-control-ime-proxy');
+    expect(document.activeElement).toBe(input);
+    expect(screen.queryByRole('button', { name: 'Esc' })).toBeNull();
+    fireEvent.compositionStart(input);
+    fireEvent.change(input, { target: { value: '\u200B测试' } });
+    fireEvent.compositionEnd(input);
+    expect(send).toHaveBeenCalledExactlyOnceWith({ kind: 'text', text: '测试' });
+
+    fireEvent.click(screen.getByRole('button', { name: /control tools/i }));
+    expect(view.container.querySelector('textarea')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Remote keys' }));
+    expect(screen.getByRole('button', { name: 'Esc' })).toBeTruthy();
+  } finally { view.unmount(); }
+});
+
+it('shows the receiver-confirmed folder and collision-renamed file in the transfer receipt', () => {
+  const viewer = new RemoteControlViewer();
+  const directory = 'D:\\Company downloads\\Babagan';
+  vi.spyOn(viewer, 'getFileTransfers').mockReturnValue([{
+    transferId: 'upload-1', direction: 'upload', mode: 'auto-save', status: 'completed',
+    files: [{ name: 'note.txt', size: 5, transferredBytes: 5 }],
+    totalBytes: 5, transferredBytes: 5, savedNames: ['note (1).txt'], savedDirectory: directory
+  }]);
+  const view = render(<RemoteControlBar viewer={viewer} status={{ phase: 'active', fileTransfer: true }}
+    touchMode="pointer" touchControls onTouchMode={vi.fn()} stopRef={{ current: null }} />);
+  try {
+    fireEvent.click(screen.getByRole('button', { name: /control tools/i }));
+    fireEvent.click(screen.getByRole('button', { name: 'Files' }));
+    expect(screen.getByText('The computer confirmed the files were saved.')).toBeTruthy();
+    expect(screen.getByText('Saved as note (1).txt')).toBeTruthy();
+    expect(screen.getByText(directory)).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Copy path' })).toBeTruthy();
   } finally { view.unmount(); }
 });

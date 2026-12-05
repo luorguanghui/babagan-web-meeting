@@ -570,7 +570,10 @@ namespace Babagan {
           Check(ft.BeginOffer(id3, "auto-save", files, false, 0, 0).Ok, "Duplicate-name offer accepted");
           Check(ft.WriteChunk(id3, 0, 0, Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes("0123456789"))).Ok, "Writes duplicate file");
           var done3 = ft.CompleteTransfer(id3);
-          Check(done3.Ok && done3.SavedNames[0] == "hello (1).txt", "Auto-renames duplicate destination safely");
+          Check(done3.Ok && done3.SavedNames[0] == "hello (1).txt"
+            && Path.GetDirectoryName(done3.SavedPaths[0]) == ft.DestinationRoot
+            && File.ReadAllText(done3.SavedPaths[0]) == "0123456789",
+            "Receipts identify the renamed file at its actual saved location");
 
           // PC-to-Phone clipboard file pull streaming.
           string pullId = Guid.NewGuid().ToString("D");

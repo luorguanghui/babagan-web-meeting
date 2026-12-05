@@ -70,10 +70,10 @@
   background: var(--canvas);
 }
 .meeting-room .screen-stage:not(:fullscreen):not(:-webkit-full-screen):not([data-fullscreen]) .screen-stage-media {
-  width: min(100cqw, calc(100cqh * var(--stage-aspect-ratio, 1.7777777778)));
-  height: min(100cqh, calc(100cqw / var(--stage-aspect-ratio, 1.7777777778)));
+  width: var(--remote-ime-media-width, min(100cqw, calc(100cqh * var(--stage-aspect-ratio, 1.7777777778))));
+  height: var(--remote-ime-media-height, min(100cqh, calc(100cqw / var(--stage-aspect-ratio, 1.7777777778))));
   max-width: 100%;
-  max-height: 100%;
+  max-height: var(--remote-ime-media-height, 100%);
   border: 1px solid #cfc3b8;
   border-radius: 22px;
   /* Keep source corners inside the rounded frame instead of clipping pixels. */

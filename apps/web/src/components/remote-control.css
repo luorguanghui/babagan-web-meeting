@@ -38,10 +38,6 @@
   color: var(--text);
   font-size: .875rem;
 }
-.remote-control-floating[data-touch-controls] {
-  --remote-control-top: calc(max(10px, env(safe-area-inset-top)) + 52px);
-  --remote-control-right: max(10px, env(safe-area-inset-right));
-}
 .remote-control-floating > .remote-control-actions { gap: 5px; width: auto; justify-content: flex-end; }
 .remote-control-floating .remote-control-toolbar-button {
   width: 44px;
@@ -122,7 +118,7 @@
 .remote-control-ime textarea { min-height: 44px; resize: none; font-size: max(1rem, 16px); line-height: 1.4; }
 .remote-control-ime p { width: 100%; margin: 0; }
 .screen-stage:has(.remote-control-surface) :is(.screen-stage-media video, .remote-control-cursor) {
-  translate: var(--remote-ime-pan-x, 0px) var(--remote-ime-pan, 0px);
+  translate: 0 var(--remote-ime-pan, 0px);
   transition: translate 180ms ease-out;
 }
 @media (prefers-reduced-motion: reduce) {
@@ -223,4 +219,83 @@
   color: #fff;
   font-weight: 600;
   pointer-events: none;
+}
+
+/* Compact mobile dock; panels float over the media without resizing it. */
+.remote-control-bar[data-touch-controls] {
+  position: relative;
+  z-index: 3;
+  justify-content: flex-end;
+  gap: 6px;
+  max-height: none;
+  overflow: visible;
+  padding: 6px 8px;
+}
+.remote-control-bar[data-touch-controls] > .remote-control-toolbar-button { min-height: 44px; min-width: 44px; }
+.remote-control-bar[data-touch-controls] > .remote-control-toolbar-button > span { display: none; }
+.remote-control-bar[data-touch-controls] .remote-control-touchpad { min-height: clamp(44px, 8dvh, 64px); }
+[data-touch-controls] > .remote-control-tool-panel {
+  inset: auto max(8px, env(safe-area-inset-right)) calc(100% + 6px) auto;
+  z-index: 4;
+  width: min(18rem, calc(100% - 16px));
+  max-height: min(50dvh, 24rem);
+}
+.remote-control-floating[data-touch-controls] > .remote-control-tool-panel {
+  inset: calc(100% + 6px) 0 auto auto;
+  width: min(18rem, calc(100dvw - var(--remote-control-right) - max(8px, env(safe-area-inset-left))));
+  max-height: min(65dvh, 24rem);
+}
+[data-touch-controls] .remote-control-tool-panel > .remote-control-actions:first-child {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px;
+}
+[data-touch-controls] .remote-control-tool-panel > .remote-control-actions:first-child > button {
+  justify-content: flex-start;
+  width: 100%;
+  min-height: 44px;
+  padding: 5px 8px;
+  text-align: start;
+  line-height: 1.2;
+}
+[data-touch-controls] .remote-control-tool-panel > .remote-control-actions:first-child > button svg { flex-shrink: 0; }
+[data-touch-controls] .remote-control-tool-panel > .remote-control-actions:first-child > button span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.remote-control-floating[data-touch-controls] .remote-control-tool-panel .remote-control-toolbar-button:not(.danger) {
+  color: var(--text);
+  background: var(--canvas);
+  border-color: var(--border);
+}
+.remote-control-ime-proxy {
+  position: absolute;
+  inset: max(8px, env(safe-area-inset-top)) auto auto max(8px, env(safe-area-inset-left));
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  opacity: 0;
+  pointer-events: none;
+}
+.remote-control-ime-proxy textarea { font-size: 16px; }
+.remote-files-receipt, .remote-files-destination code {
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.remote-files-destination { display: grid; justify-items: start; gap: 4px; min-width: 0; }
+.remote-files-destination code { max-width: 100%; }
+.screen-stage[data-remote-ime-open] .screen-stage-media-home { overflow: hidden; }
+.screen-stage[data-remote-ime-open] .screen-stage-media {
+  flex: none;
+  align-self: start;
+  width: var(--remote-ime-media-width);
+  height: var(--remote-ime-media-height);
+  max-height: none;
+}
+@media (min-width: 621px) and (max-height: 500px) and (orientation: landscape) {
+  .personal-session .remote-control-bar[data-touch-controls] > .remote-control-tool-panel {
+    inset: 0 calc(100% + 6px) auto auto;
+    width: min(18rem, 44vw);
+    max-height: 65dvh;
+  }
 }
