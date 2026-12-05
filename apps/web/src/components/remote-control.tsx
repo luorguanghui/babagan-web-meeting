@@ -12,6 +12,7 @@ import type { RemoteControlViewer, RemoteControlViewerStatus } from '../meeting/
 import './remote-control.css';
 
 export type RemoteTouchMode = 'pointer' | 'right' | 'scroll';
+export type RemoteKeyboardControl = { open(focus: boolean): void };
 
 const reasonLabels: Record<RemoteEndReason, MessageKey> = {
   declined: 'remote.declined', busy: 'remote.busy', unavailable: 'remote.disconnected', timeout: 'remote.timeout', ended: 'remote.ended'
@@ -42,7 +43,7 @@ function RemoteControlFeedback({ reason, fullscreen }: { reason: RemoteEndReason
 }
 
 export function RemoteControlBar({ viewer, status, touchMode, onTouchMode, stopRef, toolsRef, touchpad, extraActions,
-  fullscreen = false, touchControls = false, compactFullscreenTools = false }: {
+  fullscreen = false, touchControls = false, compactFullscreenTools = false, keyboardControl, onImePanel, onImeFocus }: {
   viewer: RemoteControlViewer;
   status: RemoteControlViewerStatus;
   touchMode: RemoteTouchMode;
@@ -54,6 +55,9 @@ export function RemoteControlBar({ viewer, status, touchMode, onTouchMode, stopR
   fullscreen?: boolean;
   touchControls?: boolean;
   compactFullscreenTools?: boolean;
+  keyboardControl?: RefObject<RemoteKeyboardControl | null>;
+  onImePanel?: (element: HTMLFormElement | null) => void;
+  onImeFocus?: (focused: boolean) => void;
 }) {
   const { t } = useI18n();
   const toolPanelId = useId();
@@ -65,6 +69,7 @@ export function RemoteControlBar({ viewer, status, touchMode, onTouchMode, stopR
   const gameCursorOnly = useSyncExternalStore(viewer.subscribe, viewer.getGameCursorOnly);
   const composing = useRef(false);
   const textInput = useRef<HTMLTextAreaElement>(null);
+  const keyboardButton = useRef<HTMLButtonElement>(null);
   const bar = fullscreen ? 'remote-control-floating' : 'remote-control-bar';
   const compact = fullscreen && (touchControls || compactFullscreenTools);
   const touchAttribute = touchControls || undefined;
@@ -72,20 +77,46 @@ export function RemoteControlBar({ viewer, status, touchMode, onTouchMode, stopR
   const feedback = status.reason && <RemoteControlFeedback key={status.reason} reason={status.reason} fullscreen={fullscreen} />;
   const keyboard = panel === 'keyboard';
   useEffect(() => { setToolsOpen(false); }, [compact]);
+  useLayoutEffect(() => {
+    if (!keyboard) return;
+    return () => onImeFocus?.(false);
+  }, [keyboard, onImeFocus]);
+  const openKeyboard = useCallback((focus: boolean) => {
+    if (status.phase !== 'active') return;
+    flushSync(() => {
+      setPanel('keyboard');
+      if (touchControls && compact) setToolsOpen(false);
+    });
+    if (focus) textInput.current?.focus({ preventScroll: true });
+  }, [compact, status.phase, touchControls]);
+  useLayoutEffect(() => {
+    if (!keyboardControl) return;
+    keyboardControl.current = { open: openKeyboard };
+    return () => { keyboardControl.current = null; };
+  }, [keyboardControl, openKeyboard]);
+  const dismissKeyboard = () => {
+    viewer.cancelTextFocus();
+    textInput.current?.blur();
+    setPanel(undefined);
+    (keyboardButton.current ?? toolsRef?.current)?.focus({ preventScroll: true });
+  };
   const closeTools = () => {
+    viewer.cancelTextFocus();
     setToolsOpen(false);
     setPanel(undefined);
     toolsRef?.current?.focus({ preventScroll: true });
   };
   const selectTouchMode = (mode: RemoteTouchMode) => {
+    viewer.cancelTextFocus();
     onTouchMode(touchMode === mode ? 'pointer' : mode);
     if (compact) closeTools();
   };
   const toggleKeyboard = () => {
-    if (keyboard) { setPanel(undefined); return; }
+    viewer.cancelTextFocus();
+    if (keyboard && !touchControls) { dismissKeyboard(); return; }
+    if (touchControls && textInput.current === document.activeElement) textInput.current?.blur();
     // Focus within the button's user gesture so mobile browsers can open the IME.
-    flushSync(() => setPanel('keyboard'));
-    textInput.current?.focus({ preventScroll: true });
+    openKeyboard(true);
   };
   const keepKeyboardFocus = (event: PointerEvent<HTMLButtonElement>) => {
     if (document.activeElement === textInput.current) event.preventDefault();
@@ -105,31 +136,8 @@ export function RemoteControlBar({ viewer, status, touchMode, onTouchMode, stopR
       aria-label={t('remote.cancel')} title={t('remote.cancel')}><X size={18} aria-hidden="true" /><span>{t('remote.cancel')}</span></button>
   </div>;
 
-  const controls = <>
-    <div className="remote-control-actions">
-      {!compact && <p role="status" className="remote-control-active-label">{t('remote.active')}</p>}
-      {cursor && cursor !== 'video' && <button type="button" className="secondary remote-control-toolbar-button" aria-pressed={gameCursorOnly}
-        aria-label={t('remote.gameCursorOnly')} title={t('remote.gameCursorOnly')} onClick={() => viewer.setGameCursorOnly(!gameCursorOnly)}>
-        <Gamepad2 size={18} aria-hidden="true" /><span>{t('remote.gameCursorOnly')}</span></button>}
-      {touchControls && <><button type="button" className="secondary remote-control-toolbar-button" aria-pressed={touchMode === 'right'}
-        aria-label={t('remote.rightClick')} title={t('remote.rightClick')} onClick={() => selectTouchMode('right')}>
-        <Pointer size={18} aria-hidden="true" /><span>{t('remote.rightClick')}</span></button>
-      <button type="button" className="secondary remote-control-toolbar-button" aria-pressed={touchMode === 'scroll'}
-        aria-label={t('remote.scroll')} title={t('remote.scroll')} onClick={() => selectTouchMode('scroll')}>
-        <MoveVertical size={18} aria-hidden="true" /><span>{t('remote.scroll')}</span></button></>}
-      <button type="button" className="secondary remote-control-toolbar-button" aria-expanded={keyboard}
-        aria-label={t('remote.keyboard')} title={t('remote.keyboard')} onClick={toggleKeyboard}>
-        <Keyboard size={18} aria-hidden="true" /><span>{t('remote.keyboard')}</span></button>
-      {status.clipboard && <button type="button" className="secondary remote-control-toolbar-button" aria-expanded={panel === 'clipboard'}
-        aria-label={t('remote.clipboard')} title={t('remote.clipboard')} onClick={() => setPanel(current => current === 'clipboard' ? undefined : 'clipboard')}>
-        <Clipboard size={18} aria-hidden="true" /><span>{t('remote.clipboard')}</span></button>}
-      {extraActions}
-      <button ref={stopRef} type="button" className="danger remote-control-toolbar-button" onClick={viewer.stop}
-        aria-label={t('remote.stop')} title={t('remote.stop')}><Square size={18} aria-hidden="true" /><span>{t('remote.stop')}</span></button>
-    </div>
-    {touchpad}
-    {status.clipboard && panel === 'clipboard' && <RemoteClipboardPanel viewer={viewer} />}
-    {keyboard && <form className="remote-control-keyboard remote-control-panel" onSubmit={event => {
+  const keyboardPanel = keyboard && <form ref={touchControls ? onImePanel : undefined}
+    className={touchControls ? 'remote-control-ime' : 'remote-control-keyboard remote-control-panel'} onSubmit={event => {
       event.preventDefault();
       if (!composing.current && text && viewer.sendInput({ kind: 'text', text })) { setText(''); setTextSent(true); }
     }}>
@@ -145,11 +153,12 @@ export function RemoteControlBar({ viewer, status, touchMode, onTouchMode, stopR
         }}>Ctrl+{letter}</button>)}
       </div>
       <label className="remote-control-text"><span>{t('remote.text')}</span>
-        <textarea ref={textInput} value={text} rows={2} maxLength={REMOTE_TEXT_LIMIT} autoComplete="off" autoCorrect="off"
+        <textarea ref={textInput} value={text} rows={touchControls ? 1 : 2} maxLength={REMOTE_TEXT_LIMIT} autoComplete="off" autoCorrect="off"
           autoCapitalize="off" enterKeyHint="send" spellCheck={false}
           onCompositionStart={() => { composing.current = true; }}
           onCompositionEnd={() => { composing.current = false; }}
-          onBlur={() => { composing.current = false; }}
+          onFocus={() => onImeFocus?.(true)}
+          onBlur={() => { composing.current = false; onImeFocus?.(false); }}
           onKeyDown={event => {
             if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing && !composing.current) {
               event.preventDefault();
@@ -159,11 +168,42 @@ export function RemoteControlBar({ viewer, status, touchMode, onTouchMode, stopR
           onChange={event => { setText(event.target.value.replaceAll('\0', '')); setTextSent(false); }} />
       </label>
       <button type="submit" disabled={!text} onPointerDown={keepKeyboardFocus}>{t('remote.sendText')}</button>
+      {touchControls && <button type="button" className="secondary" aria-label={t('controls.closePanel')} onClick={dismissKeyboard}>
+        <X size={18} aria-hidden="true" />
+      </button>}
       {textSent && <p role="status">{t('remote.textSent')}</p>}
-    </form>}
+    </form>;
+
+  const controls = <>
+    <div className="remote-control-actions">
+      {!compact && <p role="status" className="remote-control-active-label">{t('remote.active')}</p>}
+      {cursor && cursor !== 'video' && <button type="button" className="secondary remote-control-toolbar-button" aria-pressed={gameCursorOnly}
+        aria-label={t('remote.gameCursorOnly')} title={t('remote.gameCursorOnly')} onClick={() => viewer.setGameCursorOnly(!gameCursorOnly)}>
+        <Gamepad2 size={18} aria-hidden="true" /><span>{t('remote.gameCursorOnly')}</span></button>}
+      {touchControls && <><button type="button" className="secondary remote-control-toolbar-button" aria-pressed={touchMode === 'right'}
+        aria-label={t('remote.rightClick')} title={t('remote.rightClick')} onClick={() => selectTouchMode('right')}>
+        <Pointer size={18} aria-hidden="true" /><span>{t('remote.rightClick')}</span></button>
+      <button type="button" className="secondary remote-control-toolbar-button" aria-pressed={touchMode === 'scroll'}
+        aria-label={t('remote.scroll')} title={t('remote.scroll')} onClick={() => selectTouchMode('scroll')}>
+        <MoveVertical size={18} aria-hidden="true" /><span>{t('remote.scroll')}</span></button></>}
+      <button ref={keyboardButton} type="button" className="secondary remote-control-toolbar-button" aria-expanded={keyboard}
+        aria-label={t('remote.keyboard')} title={t('remote.keyboard')} onClick={toggleKeyboard}>
+        <Keyboard size={18} aria-hidden="true" /><span>{t('remote.keyboard')}</span></button>
+      {status.clipboard && <button type="button" className="secondary remote-control-toolbar-button" aria-expanded={panel === 'clipboard'}
+        aria-label={t('remote.clipboard')} title={t('remote.clipboard')} onClick={() => {
+          viewer.cancelTextFocus();
+          setPanel(current => current === 'clipboard' ? undefined : 'clipboard');
+        }}><Clipboard size={18} aria-hidden="true" /><span>{t('remote.clipboard')}</span></button>}
+      {extraActions}
+      <button ref={stopRef} type="button" className="danger remote-control-toolbar-button" onClick={viewer.stop}
+        aria-label={t('remote.stop')} title={t('remote.stop')}><Square size={18} aria-hidden="true" /><span>{t('remote.stop')}</span></button>
+    </div>
+    {touchpad}
+    {status.clipboard && panel === 'clipboard' && <RemoteClipboardPanel viewer={viewer} />}
+    {!touchControls && keyboardPanel}
   </>;
 
-  return <div className={`${bar} remote-control-active`} data-touch-controls={touchAttribute} onKeyDown={event => {
+  return <><div className={`${bar} remote-control-active`} data-touch-controls={touchAttribute} onKeyDown={event => {
     if (compact && toolsOpen && event.key === 'Escape' && !event.nativeEvent.isComposing) {
       event.preventDefault();
       event.stopPropagation();
@@ -174,12 +214,16 @@ export function RemoteControlBar({ viewer, status, touchMode, onTouchMode, stopR
       <p className="remote-control-compact-status" role="status">{t('remote.active')}</p>
       <button ref={toolsRef} type="button" className="secondary remote-control-toolbar-button" aria-expanded={toolsOpen}
         aria-controls={toolsOpen ? toolPanelId : undefined} aria-label={t('remote.tools')} title={t('remote.tools')}
-        onClick={() => toolsOpen ? closeTools() : setToolsOpen(true)}>
+        onClick={() => {
+          viewer.cancelTextFocus();
+          if (toolsOpen) closeTools();
+          else setToolsOpen(true);
+        }}>
         <ToolIcon size={18} aria-hidden="true" />
       </button>
       {toolsOpen && <div id={toolPanelId} role="group" aria-label={t('remote.tools')} className="remote-control-tool-panel">{controls}</div>}
     </> : controls}
-  </div>;
+  </div>{touchControls && keyboardPanel}</>;
 }
 
 function RemoteClipboardPanel({ viewer }: { viewer: RemoteControlViewer }) {
@@ -303,13 +347,16 @@ export function useRemoteCursorResetAck(viewer?: RemoteControlViewer): void {
 function clampFraction(value: number): number { return Math.max(0, Math.min(1, value)); }
 function wheelAmount(delta: number): number { return Math.round(Math.max(-1_200, Math.min(1_200, delta))); }
 
-export function useRemoteControlInput({ videoRef, viewer, touchMode, touchControls, fullscreen, onReleaseFocus }: {
+export function useRemoteControlInput({ videoRef, viewer, touchMode, touchControls, fullscreen, onReleaseFocus,
+  onTextTap, cursorViewport }: {
   videoRef: RefObject<HTMLVideoElement | null>;
   viewer?: RemoteControlViewer;
   touchMode: RemoteTouchMode;
   touchControls: boolean;
   fullscreen: boolean;
   onReleaseFocus: () => void;
+  onTextTap?: (point: RemotePosition) => void;
+  cursorViewport?: RefObject<HTMLDivElement | null>;
 }) {
   const { t } = useI18n();
   const localCursor = useSyncExternalStore(viewer?.subscribe ?? subscribeToNoCursor, viewer?.getCursorSnapshot ?? readNoCursor);
@@ -343,11 +390,15 @@ export function useRemoteControlInput({ videoRef, viewer, touchMode, touchContro
     if (!marker || !element) return;
     marker.hidden = !bounds || element.dataset.pointer === 'direct';
     if (marker.hidden || !bounds) return;
+    // The marker shares the keyboard translation with the video. Paint from the unshifted media box.
+    const video = videoRef.current;
+    const viewport = cursorViewport?.current;
+    if (viewport && video) bounds = remoteScreenBounds(viewport.getBoundingClientRect(), video.videoWidth, video.videoHeight) ?? bounds;
     const surfaceBounds = element.getBoundingClientRect();
     const x = bounds.left - surfaceBounds.left + cursor.current.x * bounds.width;
     const y = bounds.top - surfaceBounds.top + cursor.current.y * bounds.height;
     marker.style.transform = `translate(${x}px, ${y}px)`;
-  }, []);
+  }, [cursorViewport, videoRef]);
 
   const selectCursorInput = useCallback((input: 'touch' | 'direct') => {
     const element = surface.current;
@@ -491,6 +542,7 @@ export function useRemoteControlInput({ videoRef, viewer, touchMode, touchContro
     if (!touch) selectCursorInput('direct');
     const origin = touch ? (videoBounds() && cursorPosition()) : position(event.clientX, event.clientY);
     if (!origin || event.button < 0 || event.button > 2) return;
+    viewer?.cancelTextFocus();
     event.preventDefault();
     event.currentTarget.focus({ preventScroll: true });
     if (touch) selectCursorInput('touch');
@@ -557,7 +609,9 @@ export function useRemoteControlInput({ videoRef, viewer, touchMode, touchContro
       const point = cursorPosition();
       if (press.pressed) sendButton(press, point, false);
       else if (!press.moved && videoBounds()) {
-        if (sendButton(press, point, true)) sendButton(press, point, false);
+        if (sendButton(press, point, true) && sendButton(press, point, false) && touchControls && press.button === 0) {
+          onTextTap?.(point);
+        }
       }
       return;
     }

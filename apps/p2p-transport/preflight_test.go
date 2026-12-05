@@ -1,10 +1,70 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
+	"net"
 	"testing"
 	"time"
 )
+
+func TestMediaProofStartsICEWithoutWaitingForRetransmitTick(t *testing.T) {
+	listen := func() *net.UDPConn {
+		c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { c.Close() })
+		return c
+	}
+	wire, peer, adapter := listen(), listen(), listen()
+	events := make(chan event, 2)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s := &session{ctx: ctx, host: &host{emit: func(e event) { events <- e }}}
+	b := newBridge(s, path{wire, peer.LocalAddr().(*net.UDPAddr).AddrPort()}, adapter, nonce{2})
+	var err error
+	b.proof, err = newQualification(make([]byte, 32), true, nonce{1}, nonce{2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := newQualification(make([]byte, 32), false, nonce{2}, nonce{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rtp, err := other.tx.protectRTP(1, allSeen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	go b.qualifyWithTicks(nil)
+	b.proof.input <- rtp
+	b.proof.input <- other.tx.protectDTLS(1, allSeen)
+	select {
+	case e := <-events:
+		if e["event"] != "hit" {
+			t.Fatal(e)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("verified proof waited for an unrelated retry tick")
+	}
+	peer.SetReadDeadline(time.Now().Add(time.Second))
+	var seen byte
+	for range 2 {
+		buf := make([]byte, qualificationSize)
+		n, _, err := peer.ReadFromUDP(buf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		kind, mask := other.rx.open(buf[:n])
+		if mask != allSeen {
+			t.Fatal("peer needs both authenticated receipts before both ends start ICE", mask)
+		}
+		seen |= kind
+	}
+	if seen != allSeen {
+		t.Fatal(seen)
+	}
+}
 
 func TestAuthenticatedMediaPreflightRecords(t *testing.T) {
 	var key [32]byte

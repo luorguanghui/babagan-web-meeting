@@ -48,6 +48,10 @@ export function hasRemoteMotion(sdp: string): boolean {
 }
 
 export interface RemotePosition { x: number; y: number; }
+
+export function isRemotePosition(value: unknown): value is RemotePosition {
+  return record(value) && integer(value.x, 0, REMOTE_MAX_COORDINATE) && integer(value.y, 0, REMOTE_MAX_COORDINATE);
+}
 export interface RemoteMotionMessage extends RemotePosition {
   type: 'motion';
   id: string;
@@ -83,13 +87,17 @@ export type RemoteClipboardResult = { ok: true; text?: string } | { ok: false };
 export type RemoteControlMessage =
   | { type: 'availability'; available: boolean }
   | { type: 'request' | 'cancel' | 'granted' | 'pulse' | 'ack' | 'cursor-ready' | 'clipboard-ready'; id: string }
+  | { type: 'input-timing-ready' | 'input-timing-on'; id: string }
+  | { type: 'input-applied'; id: string; sequence: number }
   | { type: 'ended'; id: string; reason: RemoteEndReason }
   | { type: 'input'; id: string; event: RemoteInput }
   | RemoteClipboardRequest
   | ({ type: 'clipboard-result'; id: string; requestId: string } & RemoteClipboardResult)
   | RemoteCursorModeMessage
   | { type: 'cursor-reset' | 'cursor-reset-ack'; id: string; epoch: number }
-  | { type: 'cursor-state'; id: string; epoch: number; shape: RemoteCursorShape };
+  | { type: 'cursor-state'; id: string; epoch: number; shape: RemoteCursorShape }
+  | { type: 'text-focus-probe'; id: string; sequence: number }
+  | ({ type: 'text-focus'; id: string; sequence: number } & RemotePosition);
 
 const keyCodes = /^(Key[A-Z]|Digit[0-9]|Numpad(?:[0-9]|Add|Subtract|Multiply|Divide|Decimal|Enter)|F(?:[1-9]|1[0-2])|Arrow(?:Up|Down|Left|Right)|(?:Shift|Control|Alt|Meta)(?:Left|Right)|Backspace|Tab|Enter|Escape|Space|PageUp|PageDown|Home|End|Insert|Delete|CapsLock|NumLock|ScrollLock|PrintScreen|ContextMenu|Backquote|Minus|Equal|BracketLeft|BracketRight|Backslash|IntlBackslash|Semicolon|Quote|Comma|Period|Slash)$/;
 export const isRemoteKeyCode = (code: string) => keyCodes.test(code);
@@ -162,6 +170,15 @@ export function parseRemoteControlMessage(data: unknown): RemoteControlMessage |
   if (data.length > MAX_MESSAGE_LENGTH) return;
   if (type === 'availability' && count === 2 && typeof available === 'boolean') return { type, available };
   if (!isId(id)) return;
+  if (count === 2 && (type === 'input-timing-ready' || type === 'input-timing-on')) return { type, id };
+  if (type === 'input-applied' && count === 3 && integer(value.sequence, 1, Number.MAX_SAFE_INTEGER)) {
+    return { type, id, sequence: value.sequence };
+  }
+  if ((type === 'text-focus-probe' || type === 'text-focus') && integer(value.sequence, 1, 0x7fff_ffff)) {
+    const { sequence } = value;
+    if (type === 'text-focus-probe' && count === 3) return { type, id, sequence };
+    if (type === 'text-focus' && count === 5 && isRemotePosition(value)) return { type, id, sequence, x: value.x, y: value.y };
+  }
   if (count === 2 && (type === 'request' || type === 'cancel' || type === 'granted' || type === 'pulse' || type === 'ack'
     || type === 'cursor-ready' || type === 'clipboard-ready')) return { type, id };
   if ((type === 'cursor-reset' || type === 'cursor-reset-ack') && count === 3 && integer(value.epoch, 1, MAX_CURSOR_EPOCH)) {

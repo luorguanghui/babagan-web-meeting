@@ -47,7 +47,7 @@ export interface ClientHostRequest {
   method: 'client.info' | 'meeting.state' | 'microphone.state' | 'update.check' | 'capture.start' | 'capture.signal' | 'capture.stop'
     | 'pictureInPicture.enter' | 'pictureInPicture.exit' | 'pictureInPicture.update'
     | 'audio.routes' | 'audio.select' | 'audio.bluetoothPermission' | 'p2p.command'
-    | 'remoteControl.request' | 'remoteControl.input' | 'remoteControl.pulse' | 'remoteControl.stop'
+    | 'remoteControl.request' | 'remoteControl.input' | 'remoteControl.textFocus' | 'remoteControl.pulse' | 'remoteControl.stop'
     | 'remoteControl.clipboardRead' | 'remoteControl.clipboardWrite'
     | 'personal.status' | 'personal.enroll' | 'personal.cancelEnrollment' | 'personal.capture' | 'personal.request'
     | 'personal.releaseControl' | 'personal.stop' | 'personal.forget' | 'personal.transport' | 'personal.sessionState';

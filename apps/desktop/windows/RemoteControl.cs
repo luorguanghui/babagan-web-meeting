@@ -50,6 +50,7 @@ namespace Babagan {
     long deadline;
     bool recoverInputOnLoss;
     internal bool Active { get; private set; }
+    internal bool IsUnexpired { get { return now() < Interlocked.Read(ref deadline); } }
 
     internal RemoteControlLease(Func<bool> eligible, Func<long> now, Action<string, bool> stopped) {
       this.eligible = eligible;
@@ -62,14 +63,14 @@ namespace Babagan {
       if (session != null || !Guid.TryParseExact(id, "D", out parsed) || !eligible()) return false;
       session = id;
       recoverInputOnLoss = recoverOnLoss;
-      deadline = now() + 25000;
+      Interlocked.Exchange(ref deadline, now() + 25000);
       return true;
     }
     internal bool Approve(string id) {
       Check();
       if (session == null || session != id || Active) return false;
       Active = true;
-      deadline = now() + 5000;
+      Interlocked.Exchange(ref deadline, now() + 5000);
       return true;
     }
     internal bool IsCurrent(string id) {
@@ -83,10 +84,10 @@ namespace Babagan {
     }
     internal bool Pulse(string id) {
       if (!AcceptsInput(id)) return false;
-      deadline = now() + 5000;
+      Interlocked.Exchange(ref deadline, now() + 5000);
       return true;
     }
-    internal void Check() { if (session != null && (now() >= deadline || !eligible())) StopUnavailable(); }
+    internal void Check() { if (session != null && (!IsUnexpired || !eligible())) StopUnavailable(); }
     internal bool StopForTransportRecovery(string id) {
       if (!IsCurrent(id) || (!Active && !recoverInputOnLoss)) return false;
       End(id, true);
@@ -292,6 +293,18 @@ namespace Babagan {
       return accepted;
     }
 
+    internal async Task<object> ProbeTextFocus(string id, int x, int y) {
+      if (!lease.AcceptsInput(id) || x < 0 || x > 65535 || y < 0 || y > 65535) return new { };
+      var session = current;
+      // SendInput queues the click. Give the target's message pump a chance to update focus.
+      await Task.Delay(24);
+      if (session == null || session != current || !lease.AcceptsInput(id) || !session.AuthorizedForInput
+          || !RemoteInput.IsOrdinaryDesktop()) return new { };
+      int focusX, focusY;
+      if (!RemoteInput.TryGetTextFocus(x, y, out focusX, out focusY) || !RemoteInput.IsOrdinaryDesktop()) return new { };
+      return new { focus = new { x = focusX, y = focusY } };
+    }
+
     internal bool Pulse(string id) { return lease.Pulse(id); }
     internal async Task<object> ExchangeClipboard(string id, string text = null) {
       if (!lease.AcceptsInput(id) || clipboardBusy || !meeting.IsHandleCreated
@@ -301,9 +314,9 @@ namespace Babagan {
       clipboardBusy = true;
       try {
         var response = await Task.Run<object>(() => {
-          if (!RemoteInput.IsOrdinaryDesktop() || !session.AuthorizedForInput) return new { ok = false };
-          if (text != null) return new { ok = RemoteClipboard.Write(owner, text) };
-          var received = RemoteClipboard.Read();
+          Func<bool> authorized = () => RemoteInput.IsOrdinaryDesktop() && lease.IsUnexpired && session.AuthorizedForInput;
+          if (text != null) return new { ok = RemoteClipboard.Write(owner, text, authorized) };
+          var received = RemoteClipboard.Read(authorized);
           return new { ok = received != null, text = received };
         });
         return session == current && lease.AcceptsInput(id) ? response : new { ok = false };

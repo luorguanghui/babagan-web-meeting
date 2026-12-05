@@ -181,16 +181,21 @@ func (k *proofKeys) open(b []byte) (kind, mask byte) {
 }
 
 func (b *bridge) qualify() {
-	q := b.proof
-	defer close(q.done)
 	tick := time.NewTicker(160 * time.Millisecond)
 	defer tick.Stop()
+	b.qualifyWithTicks(tick.C)
+}
+
+func (b *bridge) qualifyWithTicks(ticks <-chan time.Time) {
+	q := b.proof
+	defer close(q.done)
 	timeout := time.NewTimer(3500 * time.Millisecond)
 	defer timeout.Stop()
 	var seq uint16
 	var localMask, peerMask byte
 	var published time.Time
 	for {
+		send := false
 		select {
 		case <-b.ctx.Done():
 			return
@@ -203,7 +208,11 @@ func (b *bridge) qualify() {
 			kind, mask := q.rx.open(packet)
 			localMask |= kind
 			peerMask |= mask
-		case <-tick.C:
+			send = kind != 0 && localMask == allSeen && peerMask == allSeen && !q.ready.Load()
+		case <-ticks:
+			send = true
+		}
+		if send {
 			seq++
 			p, e := q.tx.protectRTP(seq, localMask)
 			if e != nil {
@@ -222,11 +231,11 @@ func (b *bridge) qualify() {
 				go b.localLoop()
 				published = time.Now()
 			}
-			// Repeat receipt masks briefly so a lost confirmation does not
-			// strand the other side. Delayed test records never reach ICE.
-			if !published.IsZero() && time.Since(published) > 800*time.Millisecond {
-				return
-			}
+		}
+		// Repeat receipt masks briefly so a lost confirmation does not
+		// strand the other side. Delayed test records never reach ICE.
+		if !published.IsZero() && time.Since(published) > 800*time.Millisecond {
+			return
 		}
 	}
 }

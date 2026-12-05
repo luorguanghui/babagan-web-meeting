@@ -120,6 +120,74 @@ it('collapses the phone fullscreen tools and clears the ended notification', asy
   }
 });
 
+it('opens the phone input panel only for the current granted tap and keeps manual IME focus available', () => {
+  const userAgent = vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('Android Mobile');
+  const viewport = Object.assign(new EventTarget(), { width: 400, height: 500, scale: 1, offsetTop: 0 });
+  vi.stubGlobal('visualViewport', viewport);
+  const viewer = new RemoteControlViewer();
+  const stream = makeStream();
+  const sent: { type: string; id: string; sequence?: number }[] = [];
+  const channel = Object.assign(new EventTarget(), {
+    readyState: 'open', bufferedAmount: 0, send: (text: string) => sent.push(JSON.parse(text)), close() {}
+  });
+  const connection = Object.assign(new EventTarget(), { connectionState: 'connected' });
+  const dispose = viewer.attach(channel as unknown as RTCDataChannel, connection as unknown as RTCPeerConnection,
+    () => stream, { initialAvailability: true });
+  const receive = (message: unknown) => act(() => {
+    channel.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(message) }));
+  });
+  viewer.setSignalingAvailable(true);
+  viewer.request();
+  const id = sent.at(-1)!.id;
+  receive({ type: 'granted', id });
+  try {
+    const view = render(<ScreenStage stream={stream} remoteControl={{ viewer, status: { phase: 'active' } }} />);
+    const stage = screen.getByRole('region', { name: 'Shared screen stage' });
+    const video = getVisibleVideo(view.container);
+    Object.defineProperties(video, {
+      readyState: { value: HTMLMediaElement.HAVE_CURRENT_DATA }, paused: { value: false },
+      videoWidth: { value: 1920 }, videoHeight: { value: 1080 }
+    });
+    vi.spyOn(video, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 400, 300));
+    vi.spyOn(stage, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 400, 400));
+    vi.spyOn(video.parentElement!, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 400, 400));
+    const pad = screen.getByRole('application', { name: 'Touchpad' });
+    const tap = () => {
+      for (const phase of ['down', 'up']) fireEvent(pad, Object.assign(
+        new MouseEvent(`pointer${phase}`, { bubbles: true, clientX: 50, clientY: 50 }),
+        { pointerId: 1, isPrimary: true, pointerType: 'touch' }
+      ));
+    };
+    tap();
+    const probe = sent.at(-1)!;
+    expect(probe).toEqual({ type: 'text-focus-probe', id, sequence: 2 });
+    receive({ type: 'text-focus', id, sequence: 1, x: 32_768, y: 32_768 });
+    expect(screen.queryByRole('textbox')).toBeNull();
+    receive({ type: 'text-focus', id, sequence: 2, x: 32_768, y: 65_535 });
+    const text = screen.getByRole('textbox');
+    expect(text).not.toHaveFocus();
+    fireEvent.click(screen.getByRole('button', { name: 'Keyboard' }));
+    expect(text).toHaveFocus();
+    vi.spyOn(text.closest('form')!, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 170, 400, 64));
+    viewport.height = 240;
+    act(() => { viewport.dispatchEvent(new Event('resize')); });
+    expect(stage.style.getPropertyValue('--remote-ime-inset')).toBe('160px');
+    expect(stage.style.getPropertyValue('--remote-ime-pan')).toBe('-166.5px');
+    viewport.height = 500;
+    act(() => { viewport.dispatchEvent(new Event('resize')); });
+    expect(stage.style.getPropertyValue('--remote-ime-pan')).toBe('0px');
+    fireEvent.click(screen.getByRole('button', { name: 'Close panel' }));
+    expect(text).not.toBeInTheDocument();
+    act(() => viewer.setGameCursorOnly(true));
+    tap();
+    expect(sent.at(-1)?.type).toBe('input');
+    expect(screen.queryByRole('textbox')).toBeNull();
+  } finally {
+    dispose();
+    userAgent.mockRestore();
+  }
+});
+
 it('collapses Windows fullscreen tools without removing the remote control surface', async () => {
   const host = vi.spyOn(clientHost, 'getClientHost').mockReturnValue({ platform: 'windows' } as ReturnType<typeof clientHost.getClientHost>);
   try {

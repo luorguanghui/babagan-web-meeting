@@ -1579,6 +1579,7 @@ export function MeetingRoomPage({
       returnFocusRef={displayedPanelParent === 'more' ? moreButtonRef : statsOpenerRef.current}
     ><WebRtcStatsPanel
       punch={signalingRef.current?.punch}
+      inputTiming={showRemoteViewer ? remoteViewerStatus?.inputTiming : undefined}
       embedded
       active={hasActiveScreenShare || moqSharing}
       snapshot={screenStats}

@@ -1,10 +1,12 @@
 using System;
 using System.Runtime.InteropServices;
+using System.Threading;
 
 namespace Babagan {
   internal static class RemoteClipboard {
     internal const int TextLimit = 2048;
     const uint UnicodeText = 13, MovableMemory = 2;
+    const int OpenAttempts = 5, OpenRetryDelayMs = 15;
 
     internal static bool ValidText(string text) {
       if (text == null || text.Length > TextLimit || text.IndexOf('\0') >= 0) return false;
@@ -16,10 +18,20 @@ namespace Babagan {
       return true;
     }
 
-    // Null signals a busy clipboard, invalid data, or text above the transfer limit.
-    internal static string Read() {
-      if (!OpenClipboard(IntPtr.Zero)) return null;
+    internal static bool TryOpen(Func<bool> open, Func<bool> authorized) {
+      for (int attempt = 0; attempt < OpenAttempts; attempt++) {
+        if (attempt > 0) Thread.Sleep(OpenRetryDelayMs);
+        if (!authorized()) return false;
+        if (open()) return true;
+      }
+      return false;
+    }
+
+    // Null signals refused access, a busy clipboard, or invalid data.
+    internal static string Read(Func<bool> authorized) {
+      if (!TryOpen(() => OpenClipboard(IntPtr.Zero), authorized)) return null;
       try {
+        if (!authorized()) return null;
         if (!IsClipboardFormatAvailable(UnicodeText)) return String.Empty;
         var memory = GetClipboardData(UnicodeText);
         if (memory == IntPtr.Zero) return null;
@@ -37,7 +49,7 @@ namespace Babagan {
       } finally { CloseClipboard(); }
     }
 
-    internal static bool Write(IntPtr owner, string text) {
+    internal static bool Write(IntPtr owner, string text, Func<bool> authorized) {
       if (!ValidText(text) || text.Length == 0 || owner == IntPtr.Zero) return false;
       var buffer = (LineFeeds(text).Replace("\n", "\r\n") + '\0').ToCharArray();
       var memory = GlobalAlloc(MovableMemory, new UIntPtr((uint)(buffer.Length * 2)));
@@ -47,8 +59,9 @@ namespace Babagan {
         if (data == IntPtr.Zero) return false;
         try { Marshal.Copy(buffer, 0, data, buffer.Length); }
         finally { GlobalUnlock(memory); }
-        if (!OpenClipboard(owner)) return false;
+        if (!TryOpen(() => OpenClipboard(owner), authorized)) return false;
         try {
+          if (!authorized()) return false;
           if (!EmptyClipboard() || SetClipboardData(UnicodeText, memory) == IntPtr.Zero) return false;
           memory = IntPtr.Zero; // Windows owns the handle after SetClipboardData succeeds.
           return true;

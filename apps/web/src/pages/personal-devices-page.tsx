@@ -114,7 +114,7 @@ export function PersonalDevicesPage() {
                     : <p>{t('personal.videoHeightHint')}</p>}
                 </div>
                 <WebRtcStatsPanel embedded requestedCodec="auto" snapshot={rtcStats} actualVideo={actualVideo} punch={viewer.punch}
-                  mode={rtcMode} turnProvider={turnProvider} />
+                  mode={rtcMode} turnProvider={turnProvider} inputTiming={control?.inputTiming} />
               </MeetingDrawer>
             </div>}
           </ScreenStage>}

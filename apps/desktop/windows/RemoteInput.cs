@@ -164,6 +164,44 @@ namespace Babagan {
       } finally { CloseDesktop(desktop); }
     }
 
+    // Sample only cursor and caret geometry. Restrict hints to text edits whose protection
+    // and read-only styles can be checked without cross-process messages or accessibility hooks.
+    internal static bool TryGetTextFocus(int x, int y, out int focusX, out int focusY) {
+      const uint cursorShowing = 1, guiBusy = 0x1e;
+      const int editPassword = 0x0020, editReadOnly = 0x0800;
+      focusX = focusY = 0;
+      var cursor = new CursorInfo { Size = Marshal.SizeOf(typeof(CursorInfo)) };
+      var gui = new GuiThreadInfo { Size = Marshal.SizeOf(typeof(GuiThreadInfo)) };
+      int width = GetSystemMetrics(0), height = GetSystemMetrics(1);
+      if (width <= 1 || height <= 1 || !GetCursorInfo(ref cursor) || cursor.Flags != cursorShowing
+          || cursor.Handle != LoadCursor(IntPtr.Zero, new IntPtr(32513))) return false;
+      // SendInput absolute coordinates are relative to the primary display in this input backend.
+      if (Math.Abs(cursor.Position.X - (long)x * width / 65536) > 2
+          || Math.Abs(cursor.Position.Y - (long)y * height / 65536) > 2) return false;
+      Rect clip;
+      if (!GetClipCursor(out clip) || clip.Left != GetSystemMetrics(76) || clip.Top != GetSystemMetrics(77)
+          || clip.Right - clip.Left != GetSystemMetrics(78) || clip.Bottom - clip.Top != GetSystemMetrics(79)) return false;
+      if (!GetGUIThreadInfo(0, ref gui) || (gui.Flags & guiBusy) != 0 || gui.Capture != IntPtr.Zero
+          || gui.Focus == IntPtr.Zero || gui.Caret != gui.Focus || gui.Active != GetForegroundWindow()
+          || WindowFromPoint(cursor.Position) != gui.Focus || !IsWindowEnabled(gui.Focus) || !IsWindowVisible(gui.Focus)) return false;
+      var className = new StringBuilder(64);
+      if (RealGetWindowClass(gui.Focus, className, (uint)className.Capacity) == 0 || !IsWritableEdit(className.ToString(),
+          GetWindowLong(gui.Focus, -16), editPassword | editReadOnly)) return false;
+      var caret = new NativePoint { X = gui.CaretRect.Left, Y = gui.CaretRect.Bottom };
+      if (!ClientToScreen(gui.Focus, ref caret) || caret.X < 0 || caret.X >= width || caret.Y < 0 || caret.Y >= height) return false;
+      focusX = (int)Math.Round(caret.X * 65535.0 / (width - 1));
+      focusY = (int)Math.Round(caret.Y * 65535.0 / (height - 1));
+      return true;
+    }
+
+    static bool IsWritableEdit(string className, int style, int protectedStyles) {
+      if (style == 0 || (style & protectedStyles) != 0) return false;
+      switch (className.ToUpperInvariant()) {
+        case "EDIT": case "RICHEDIT20A": case "RICHEDIT20W": case "RICHEDIT50W": return true;
+        default: return false;
+      }
+    }
+
     [StructLayout(LayoutKind.Sequential)] internal struct NativeInput { internal uint Type; internal InputData Data; }
     [StructLayout(LayoutKind.Explicit)] internal struct InputData {
       [FieldOffset(0)] internal MouseInput Mouse;
@@ -180,10 +218,37 @@ namespace Babagan {
       internal UIntPtr ExtraInfo;
     }
 
+    [StructLayout(LayoutKind.Sequential)] struct NativePoint { internal int X, Y; }
+    [StructLayout(LayoutKind.Sequential)] struct Rect { internal int Left, Top, Right, Bottom; }
+    [StructLayout(LayoutKind.Sequential)] struct CursorInfo {
+      internal int Size;
+      internal uint Flags;
+      internal IntPtr Handle;
+      internal NativePoint Position;
+    }
+    [StructLayout(LayoutKind.Sequential)] struct GuiThreadInfo {
+      internal int Size;
+      internal uint Flags;
+      internal IntPtr Active, Focus, Capture, MenuOwner, MoveSize, Caret;
+      internal Rect CaretRect;
+    }
+
     [DllImport("user32.dll")] static extern uint SendInput(uint count, NativeInput[] input, int size);
     [DllImport("user32.dll")] static extern short GetAsyncKeyState(int key);
     [DllImport("user32.dll")] static extern IntPtr OpenInputDesktop(uint flags, bool inherit, uint access);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool GetUserObjectInformation(IntPtr handle, int index, StringBuilder name, int length, out uint requiredLength);
     [DllImport("user32.dll")] static extern bool CloseDesktop(IntPtr desktop);
+    [DllImport("user32.dll")] static extern bool GetCursorInfo(ref CursorInfo cursor);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr LoadCursor(IntPtr instance, IntPtr resource);
+    [DllImport("user32.dll")] static extern int GetSystemMetrics(int index);
+    [DllImport("user32.dll")] static extern bool GetClipCursor(out Rect rect);
+    [DllImport("user32.dll")] static extern bool GetGUIThreadInfo(uint thread, ref GuiThreadInfo info);
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(NativePoint point);
+    [DllImport("user32.dll")] static extern bool IsWindowEnabled(IntPtr window);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern uint RealGetWindowClass(IntPtr window, StringBuilder name, uint size);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowLong(IntPtr window, int index);
+    [DllImport("user32.dll")] static extern bool ClientToScreen(IntPtr window, ref NativePoint point);
   }
 }

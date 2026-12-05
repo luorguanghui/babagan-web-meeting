@@ -131,6 +131,13 @@ if ($GStreamerRuntime) {
   $sources = New-Item -ItemType Directory -Force -Path (Join-Path $payload 'sources')
   Copy-Item -Recurse -LiteralPath (Join-Path $niceBuild 'source') -Destination (Join-Path $sources.FullName 'libnice')
   Add-Content -LiteralPath (Join-Path $payload 'THIRD-PARTY-NOTICES.txt') -Value 'libnice 0.1.24, modified by Babagan for a checked direct UDP candidate. The replaceable shared library is distributed under LGPL-2.1-or-later. Complete original source, Babagan patch, license texts and rebuild script are in sources/libnice/.'
+  $rtpBuild = Join-Path $buildRoot 'paced-gst-rtp'
+  $rtpDll = Join-Path $runtime 'gstreamer/Lib/site-packages/gstreamer_plugins/lib/gstreamer-1.0/gstrsrtp.dll'
+  & pwsh -NoProfile -File (Join-Path $PSScriptRoot 'build-paced-gst-rtp.ps1') -GStreamerSdk $gstSdk -VcVars64 $vcvars64 -StockDll $rtpDll -Destination $rtpBuild
+  if ($LASTEXITCODE -ne 0) { throw 'Bundled GStreamer RTP pacer build failed.' }
+  Copy-Item -LiteralPath (Join-Path $rtpBuild 'gstrsrtp.dll') -Destination $rtpDll -Force
+  Copy-Item -Recurse -LiteralPath (Join-Path $rtpBuild 'source') -Destination (Join-Path $sources.FullName 'gst-rtp')
+  Add-Content -LiteralPath (Join-Path $payload 'THIRD-PARTY-NOTICES.txt') -Value 'GStreamer Rust RTP plug-in 0.15.4 (5d373ca68), modified by Babagan for Windows RTP pacing under MPL-2.0. Original source, Babagan patch, license and rebuild script are in sources/gst-rtp/.'
   $bridgeBuild = Join-Path $buildRoot 'adapter-bridge'
   New-Item -ItemType Directory -Path $bridgeBuild -Force | Out-Null
   $bridgeDll = Join-Path $payload 'apps/native-capture/gstreamer/gstbabaganadapterbridge.dll'
@@ -146,6 +153,8 @@ if ($GStreamerRuntime) {
     }
   } finally { Pop-Location }
   $bundledPython = Join-Path $runtime 'gstreamer/python.exe'
+  & $bundledPython -I -B -c 'from pathlib import Path; import sys; sys.path.insert(0, str(Path(sys.argv[1]).parent)); from sender import load_gstreamer; _, gst, *_ = load_gstreamer(); g = gst.ElementFactory.make("rtpgccbwe"); assert g is not None; p = g.get_factory().get_plugin(); assert Path(p.get_filename()).samefile(sys.argv[2]); assert p.get_version() == "0.15.4-5d373ca68-babagan-pacer"' $bridgeDll $rtpDll
+  if ($LASTEXITCODE -ne 0) { throw 'The packaged GStreamer runtime could not load the Windows RTP pacer.' }
   & $bundledPython -I -B -c 'from pathlib import Path; import sys; path = Path(sys.argv[1]); sys.path.insert(0, str(path.parent)); from sender import load_gstreamer; _, gst, *_ = load_gstreamer(); assert gst.version()[:3] == (1, 28, 9); assert gst.Plugin.load_file(str(path)); assert gst.ElementFactory.find("babaganadapterbridge")' $bridgeDll
   if ($LASTEXITCODE -ne 0) { throw 'The packaged GStreamer runtime could not load the adapter bridge.' }
   # Resolve the actual process module after webrtcbin creates its ICE agent.

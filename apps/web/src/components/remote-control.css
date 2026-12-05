@@ -95,6 +95,36 @@
   overscroll-behavior: contain;
 }
 .remote-control-tool-panel .remote-control-panel { max-height: none; overflow: visible; padding: 0; box-shadow: none; }
+.remote-control-ime {
+  position: absolute;
+  z-index: 5;
+  inset: auto max(8px, env(safe-area-inset-right)) calc(var(--remote-ime-inset, 0px) + 6px) max(8px, env(safe-area-inset-left));
+  display: flex;
+  align-items: end;
+  flex-wrap: wrap;
+  gap: 5px;
+  max-width: 32rem;
+  margin-inline: auto;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: 0 2px 10px #0004;
+  font-size: .875rem;
+}
+.remote-control-ime .remote-control-actions { flex-wrap: nowrap; overflow-x: auto; gap: 5px; }
+.remote-control-ime button { min-height: 44px; flex-shrink: 0; padding: 4px 8px; touch-action: manipulation; }
+.remote-control-ime .remote-control-text { min-width: 0; gap: 2px; }
+.remote-control-ime textarea { min-height: 44px; resize: none; font-size: max(1rem, 16px); }
+.remote-control-ime p { width: 100%; margin: 0; }
+.screen-stage:has(.remote-control-surface) :is(.screen-stage-media video, .remote-control-cursor) {
+  translate: 0 var(--remote-ime-pan, 0px);
+  transition: translate 180ms ease-out;
+}
+@media (prefers-reduced-motion: reduce) {
+  .screen-stage:has(.remote-control-surface) :is(.screen-stage-media video, .remote-control-cursor) { transition: none; }
+}
 .screen-stage-media:has(.remote-control-surface) { position: relative; }
 .remote-control-surface { position: absolute; inset: 0; user-select: none; cursor: var(--remote-control-direct-cursor, crosshair); }
 .remote-control-surface[data-touchpad],

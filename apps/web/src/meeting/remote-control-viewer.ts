@@ -1,8 +1,11 @@
 import { isRemoteClipboardText, parseRemoteControlMessage, sendRemoteControlMessage, supersedesRemoteHover, REMOTE_LEASE_TIMEOUT_MS, REMOTE_PULSE_INTERVAL_MS,
   REMOTE_REQUEST_TIMEOUT_MS, type RemoteClipboardRequest, type RemoteClipboardResult, type RemoteCursorModeMessage, type RemoteEndReason,
-  type RemoteInput, type RemoteMotionMessage } from './remote-control-protocol.js';
+  type RemoteInput, type RemoteMotionMessage, type RemotePosition } from './remote-control-protocol.js';
+
+import { RemoteInputTiming, type RemoteInputTimingSnapshot } from './remote-input-timing.js';
 
 const MOTION_SETTLE_MS = 80;
+const TEXT_FOCUS_MAX_AGE_MS = 750;
 
 interface ViewerLink {
   channel: RTCDataChannel;
@@ -18,6 +21,7 @@ export interface RemoteControlViewerStatus {
   phase: 'unavailable' | 'ready' | 'requesting' | 'active';
   reason?: RemoteEndReason;
   clipboard?: true;
+  inputTiming?: RemoteInputTimingSnapshot;
 }
 
 export class RemoteControlViewer {
@@ -35,6 +39,8 @@ export class RemoteControlViewer {
   private motionSettle?: ReturnType<typeof setTimeout>;
   private motionSequence = 0;
   private reliableInputs = 0;
+  private inputTimingEnabled = false;
+  private readonly inputTiming = new RemoteInputTiming();
   private readonly pressedButtons = new Set<number>();
   private cursorStream?: MediaStream;
   private cursorEpoch = 0;
@@ -46,6 +52,7 @@ export class RemoteControlViewer {
   private presentedCursorMode?: RemoteCursorModeMessage;
   private lastVideoRtpTimestamp?: number;
   private gameCursorOnly = false;
+  private textFocus?: { sequence: number; deadline: number; stream: MediaStream; apply(point: RemotePosition): void };
 
   constructor(private readonly onTransportLost?: () => void) {}
 
@@ -55,6 +62,7 @@ export class RemoteControlViewer {
   setGameCursorOnly = (enabled: boolean) => {
     if (this.status?.phase !== 'active' || enabled === this.gameCursorOnly) return;
     this.gameCursorOnly = enabled;
+    if (enabled) this.cancelTextFocus();
     for (const listener of this.listeners) listener();
   };
   getCursorSnapshot = () => {
@@ -136,6 +144,16 @@ export class RemoteControlViewer {
         }
         return;
       }
+      if (message.type === 'text-focus') {
+        const probe = this.textFocus;
+        if (!probe || message.sequence !== probe.sequence) return;
+        this.cancelTextFocus();
+        if (this.status?.phase === 'active' && this.available() && performance.now() <= probe.deadline
+          && probe.stream === link.getStream() && !this.gameCursorOnly && this.getCursorSnapshot() !== 'hidden') {
+          probe.apply({ x: message.x, y: message.y });
+        }
+        return;
+      }
       if (message.type === 'cursor-mode' || message.type === 'cursor-state') {
         if (!link.supportsLocalCursor || this.status?.phase !== 'active') return;
         const stream = link.getStream();
@@ -154,6 +172,13 @@ export class RemoteControlViewer {
       }
       if (message.type === 'ended') this.finish(message.reason, false);
       if (message.type === 'ack' && this.status?.phase === 'active') this.lastAck = Date.now();
+      if (message.type === 'input-timing-ready' && this.status?.phase === 'active' && !this.inputTimingEnabled) {
+        this.inputTimingEnabled = sendRemoteControlMessage(channel, { type: 'input-timing-on', id: message.id });
+      }
+      if (message.type === 'input-applied' && this.status?.phase === 'active' && this.inputTimingEnabled) {
+        const inputTiming = this.inputTiming.confirm(message.sequence, performance.now());
+        if (inputTiming) this.update({ ...this.status, inputTiming });
+      }
       if (message.type === 'clipboard-ready' && this.status?.phase === 'active') {
         this.update({ ...this.status, clipboard: true });
       }
@@ -243,6 +268,7 @@ export class RemoteControlViewer {
   };
 
   sendInput = (event: RemoteInput): boolean => {
+    this.cancelTextFocus();
     const { id, link } = this;
     if (this.status?.phase !== 'active' || !id || !link) return false;
     if (!this.available()) { this.interrupt(); return false; }
@@ -285,9 +311,24 @@ export class RemoteControlViewer {
     return false;
   };
 
+  /** Optional host hint tied to the just-sent primary tap. Older peers still receive the complete click. */
+  probeTextFocus = (apply: (point: RemotePosition) => void): void => {
+    const { id, link, reliableInputs: sequence } = this;
+    const stream = link?.getStream();
+    if (this.status?.phase !== 'active' || !id || !link || !stream || !sequence || !this.available()
+      || this.gameCursorOnly || this.getCursorSnapshot() === 'hidden') return;
+    this.textFocus = { sequence, stream, apply, deadline: performance.now() + TEXT_FOCUS_MAX_AGE_MS };
+    if (!sendRemoteControlMessage(link.channel, { type: 'text-focus-probe', id, sequence })) this.cancelTextFocus();
+  };
+
+  cancelTextFocus = (): void => { this.textFocus = undefined; };
+
   private sendReliableInput(link: ViewerLink, id: string, event: RemoteInput): boolean {
     if (!sendRemoteControlMessage(link.channel, { type: 'input', id, event })) return false;
     this.reliableInputs++;
+    if (this.inputTimingEnabled && (event.kind === 'button' || event.kind === 'key' || event.kind === 'text')) {
+      this.inputTiming.track(this.reliableInputs, performance.now());
+    }
     return true;
   }
 
@@ -352,6 +393,7 @@ export class RemoteControlViewer {
       this.formerCursorGrant = { id, link };
     }
     this.id = undefined;
+    this.cancelTextFocus();
     this.finishClipboard();
     this.gameCursorOnly = false;
     this.pendingMove = undefined;
@@ -359,6 +401,8 @@ export class RemoteControlViewer {
     clearTimeout(this.motionSettle);
     this.motionSettle = undefined;
     this.reliableInputs = this.motionSequence = 0;
+    this.inputTimingEnabled = false;
+    this.inputTiming.reset();
     this.pressedButtons.clear();
     this.cursorStream = undefined;
     this.cursorReady = false;
@@ -383,7 +427,10 @@ export class RemoteControlViewer {
   }
 
   private update(status?: RemoteControlViewerStatus): void {
-    if (this.status?.phase === status?.phase && this.status?.reason === status?.reason && this.status?.clipboard === status?.clipboard) return;
+    if (this.status?.phase === status?.phase
+      && this.status?.reason === status?.reason
+      && this.status?.clipboard === status?.clipboard
+      && this.status?.inputTiming === status?.inputTiming) return;
     this.status = status;
     for (const listener of this.listeners) listener();
   }

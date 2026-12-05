@@ -1,6 +1,7 @@
 import type { P2pTurnProvider, ScreenShareActualVideo, ScreenShareCodec } from '@meeting/contracts';
 import { useSyncExternalStore } from 'react';
 import type { PunchCoordinator, PunchRecord } from '../meeting/p2p-punch.js';
+import type { RemoteInputTimingSnapshot } from '../meeting/remote-input-timing.js';
 type ConnectionHistory = Pick<PunchCoordinator, 'history' | 'subscribe'>;
 
 import { type MessageKey, useI18n } from '../i18n/i18n.js';
@@ -37,6 +38,7 @@ export function WebRtcStatsPanel({
   encodingDiagnostics,
   projectReceiver,
   punch,
+  inputTiming,
   onProjectAudioResume,
   embedded = false,
   active = true
@@ -50,6 +52,7 @@ export function WebRtcStatsPanel({
   encodingDiagnostics?: ReadonlyMap<string, P2pEncodingDiagnostics>;
   projectReceiver?: ProjectStats;
   punch?: ConnectionHistory;
+  inputTiming?: RemoteInputTimingSnapshot;
   onProjectAudioResume?: () => void;
   embedded?: boolean;
   active?: boolean;
@@ -78,6 +81,9 @@ export function WebRtcStatsPanel({
         {encodingDiagnostics && encodingDiagnostics.size > 0 && <EncodingDiagnosticsSection diagnostics={encodingDiagnostics} />}
       </div>}
     {punch && <PunchHistory coordinator={punch} />}
+    {inputTiming && <p>{t('stats.inputConfirmation', {
+      p90: inputTiming.p90Ms, p99: inputTiming.p99Ms, count: inputTiming.samples
+    })}</p>}
   </>;
   if (embedded) return <section className="webrtc-stats-panel webrtc-stats-panel-embedded">
     <h3 className="webrtc-stats-heading">{heading}</h3>

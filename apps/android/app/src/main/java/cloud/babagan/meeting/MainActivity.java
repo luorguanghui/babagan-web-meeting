@@ -110,11 +110,17 @@ public final class MainActivity extends Activity implements ScreenCaptureService
             if(Build.VERSION.SDK_INT>=30){android.graphics.Insets bars=insets.getInsets(android.view.WindowInsets.Type.systemBars());left=bars.left;top=bars.top;right=bars.right;bottom=bars.bottom;keyboard=insets.getInsets(android.view.WindowInsets.Type.ime()).bottom;}
             int cutLeft=0,cutTop=0,cutRight=0,cutBottom=0;
             if(Build.VERSION.SDK_INT>=28){android.view.DisplayCutout cutout=insets.getDisplayCutout();if(cutout!=null){cutLeft=cutout.getSafeInsetLeft();cutTop=cutout.getSafeInsetTop();cutRight=cutout.getSafeInsetRight();cutBottom=cutout.getSafeInsetBottom();}}
-            int[] edges=WindowViewportInsets.resolve(pictureInPicture!=null&&pictureInPicture.occupiesWindow(),fullscreen!=null&&fullscreen.active(),left,top,right,bottom,
+            boolean fullscreenActive=fullscreen!=null&&fullscreen.active();
+            int[] edges=WindowViewportInsets.resolve(pictureInPicture!=null&&pictureInPicture.occupiesWindow(),fullscreenActive,left,top,right,bottom,
                 cutLeft,cutTop,cutRight,cutBottom,keyboard);
+            if(fullscreenActive){fullscreen.fitKeyboard(edges[3]);edges[3]=0;}
             android.widget.FrameLayout.LayoutParams layout=(android.widget.FrameLayout.LayoutParams)viewport.getLayoutParams();
             if(layout.leftMargin!=edges[0]||layout.topMargin!=edges[1]||layout.rightMargin!=edges[2]||layout.bottomMargin!=edges[3]){layout.setMargins(edges[0],edges[1],edges[2],edges[3]);viewport.setLayoutParams(layout);}
-            // Native container owns safe space. Do not apply it twice inside web CSS.
+            // The native container already reserves these insets. Deliver zeroes
+            // so newer WebViews can also clear their previous visual viewport state.
+            if(Build.VERSION.SDK_INT>=30)return new android.view.WindowInsets.Builder(insets)
+                .setInsets(android.view.WindowInsets.Type.systemBars()|android.view.WindowInsets.Type.displayCutout()|android.view.WindowInsets.Type.ime(),
+                    android.graphics.Insets.NONE).build();
             return insets.consumeSystemWindowInsets();
         });
         content.requestApplyInsets();

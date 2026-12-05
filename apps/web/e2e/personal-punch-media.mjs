@@ -422,6 +422,7 @@ try {
             livePeers: PCs.filter(peer => peer.connectionState !== 'closed').length,
             improvingRoute: v?.improvingRoute,
             control: v?.control?.phase,
+            inputTiming: v?.control?.inputTiming,
             events: v?.punch?.history().map((r) => ({ stage: r.stage, detail: r.detail })) ?? [],
             error: dir.getSnapshot().error
           };
@@ -528,6 +529,20 @@ try {
   await wait('synthetic control delivered', () =>
     calls[0].some((c) => c.method === 'remoteControl.input' && c.params.event?.x === 321)
   );
+  if (scenario === 'direct') {
+    await wait('native control heartbeat', () => calls[0].some(c => c.method === 'remoteControl.pulse'));
+    // The optional timing handshake follows the first heartbeat and can
+    // cross the first input on a new grant.
+    for (let n = 0; n < 5 && !(await stats()).inputTiming; n++) {
+      await pages[1].evaluate(() => {
+        const controller = window.directory.getSnapshot().active.viewer.controller;
+        if (!controller.sendInput({ kind: 'key', code: 'KeyA', down: true })
+          || !controller.sendInput({ kind: 'key', code: 'KeyA', down: false })) throw Error('synthetic key rejected');
+      });
+      await sleep(300);
+    }
+    assert((await stats()).inputTiming?.samples > 0, 'Expected an applied input acknowledgement');
+  }
   if (relayOnly) assert(calls.every((rows) => !rows.some((c) => c.method === 'personal.transport')));
   if (scenario === 'blackhole')
     assert(

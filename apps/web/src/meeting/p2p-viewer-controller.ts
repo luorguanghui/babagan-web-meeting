@@ -10,6 +10,7 @@ import { ProjectPeerReceiver } from './software-media/peer-receiver.js';
 import type { ProjectStats } from './software-media/encoder.js';
 
 import { inspectP2pMediaHealth, normalizedIpAddress, type P2pMediaHealth } from './p2p-media-health.js';
+import { InteractiveVideoPlayout } from './interactive-video-playout.js';
 import { DirectMediaQualityComparison, type DirectMediaComparisonResult } from './p2p-direct-quality.js';
 import { hasActiveMedia, readRtpVideoEncoder, supportsNativeRtpRetry, withIndependentNativeScreenAudio } from './native-screen-sdp.js';
 import { browserPunchPath, supportsNativeProbeRounds, type DirectQualityRecord, type PunchHooks,
@@ -125,6 +126,7 @@ interface ViewerPcSession {
   pc: RTCPeerConnection;
   rtpVideoEncoder?: ScreenQualitySource['rtpVideoEncoder'];
   independentScreenAudio?: boolean;
+  synchronizedScreenAudio?: boolean;
   nativeVideoRejected?: boolean;
   supportsNativeRtpRetry?: boolean;
   iceTransportPolicy: RTCIceTransportPolicy;
@@ -157,6 +159,7 @@ interface ViewerPcSession {
   stream?: MediaStream;
   videoTrack?: MediaStreamTrack;
   videoReceiver?: RTCRtpReceiver;
+  interactivePlayout?: InteractiveVideoPlayout;
   stopHealthMonitor?: () => void;
   lastBytesReceived: number;
   lastFramesDecoded: number;
@@ -430,6 +433,7 @@ export class P2pViewerController {
       const playbackSdp = session.rtpVideoEncoder === 'nvenc' && session.controlChannel && session.iceTransportPolicy === 'all'
         ? withIndependentNativeScreenAudio(sdp) : sdp;
       session.independentScreenAudio = playbackSdp !== sdp;
+      session.synchronizedScreenAudio = !session.independentScreenAudio && hasActiveMedia(playbackSdp, 'audio', true);
       await session.pc.setRemoteDescription({ type: 'offer', sdp: playbackSdp });
       if (!this.ownsSession(session)) return;
       const answer = await session.pc.createAnswer();
@@ -864,6 +868,7 @@ export class P2pViewerController {
     clearTimeout(session.initialRelayTimer);
     session.stopWatchingControlAvailability?.();
     if (session.videoTrack) session.videoTrack.onunmute = null;
+    session.interactivePlayout?.reset();
     this.closePc(session);
   }
 
@@ -887,7 +892,9 @@ export class P2pViewerController {
     }
     if (this.session === session && (this.stream === null || session.mediaReadySent)) this.stream = session.stream;
     if (track.kind === 'video') {
+      session.interactivePlayout?.reset();
       session.videoReceiver = event.receiver;
+      session.interactivePlayout = event.receiver && new InteractiveVideoPlayout(event.receiver);
       this.watchVideoMedia(session, track);
     }
   }
@@ -914,6 +921,7 @@ export class P2pViewerController {
         && !session.videoTrack.muted && health.bytesReceived > 0 && health.framesDecoded > 0;
       const progressed = health.framesDecoded > session.lastFramesDecoded;
       if (this.background === session) {
+        session.interactivePlayout?.reset();
         session.lastFramesDecoded = health.framesDecoded;
         if (hasDecodedVideo && progressed) session.lastProgressAt = this.now();
         if (hasDecodedVideo && (session.route !== 'auto' || progressed)) {
@@ -923,6 +931,8 @@ export class P2pViewerController {
         }
         return;
       }
+      session.interactivePlayout?.observe(!project && hasDecodedVideo && !session.synchronizedScreenAudio
+        && this.isRemoteControlEngaged?.(session.pc) === true, health);
       if (this.handover?.initial && this.handover.base === session && hasDecodedVideo && progressed && health.path === 'direct') {
         this.sendMediaReady(session);
         if (this.sendHandoverSelection(session)) {
@@ -1033,6 +1043,7 @@ export class P2pViewerController {
       }
       if (hasDecodedVideo) this.maybeCompareDirectRoutes(session);
     } catch {
+      session.interactivePlayout?.reset();
       // Once negotiation has completed there is no media timer left. Repeated
       // stats errors must still be covered by the last decoded-frame deadline.
       if (this.hasHealthyIdleNativeSource(session)) session.lastProgressAt = this.now();

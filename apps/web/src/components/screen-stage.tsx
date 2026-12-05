@@ -6,7 +6,9 @@ import { keepTrackVisibleInPictureInPicture, openScreenPictureInPicture, ScreenP
 import './screen-stage.css';
 import { ScreenAudio } from './screen-audio.js';
 import { getClientHost } from '../client/client-host.js';
-import { RemoteControlBar, useRemoteControlInput, type RemoteTouchMode } from './remote-control.js';
+import { RemoteControlBar, useRemoteControlInput, type RemoteKeyboardControl, type RemoteTouchMode } from './remote-control.js';
+import { useRemoteImeViewport } from './remote-ime-viewport.js';
+import type { RemotePosition } from '../meeting/remote-control-protocol.js';
 import type { RemoteControlViewer, RemoteControlViewerStatus } from '../meeting/remote-control-viewer.js';
 
 type StageTrack = Pick<LiveKitTrackAdapter, 'attach' | 'detach'>;
@@ -119,6 +121,7 @@ export function ScreenStage({
   const videoRef = playbackRef ?? localVideoRef;
   const remoteStopRef = useRef<HTMLButtonElement>(null);
   const remoteToolsRef = useRef<HTMLButtonElement>(null);
+  const keyboardControl = useRef<RemoteKeyboardControl>(null);
   const [touchMode, setTouchMode] = useState<RemoteTouchMode>('pointer');
   const remoteActive = remoteControl?.status.phase === 'active';
   const remoteRequested = remoteControl?.status.phase === 'requesting';
@@ -142,9 +145,21 @@ export function ScreenStage({
   const [viewportFullscreen, setViewportFullscreen] = useState(false);
   const isFullscreen = nativeFullscreen || viewportFullscreen;
   const windowsFullscreen = isFullscreen && platform === 'windows';
+  const inputViewer = remoteActive && !pipKind && !pipBusy ? remoteController : undefined;
+  const { setPanel, setAnchor, onFocus: onImeFocus } = useRemoteImeViewport(Boolean(inputViewer && touchControls),
+    stageRef, mediaHostRef, videoRef);
+  const onTextTap = useCallback((point: RemotePosition) => {
+    setAnchor(point);
+    inputViewer?.probeTextFocus(focus => {
+      setAnchor(focus);
+      // The input panel also remains directly tappable on browsers that require a synchronous gesture.
+      keyboardControl.current?.open(navigator.userActivation?.isActive === true);
+    });
+  }, [inputViewer, setAnchor]);
   useEffect(() => { setTouchMode('pointer'); }, [isFullscreen, remoteActive]);
-  const remoteInput = useRemoteControlInput({ videoRef, viewer: remoteActive && !pipKind && !pipBusy ? remoteController : undefined,
-    touchMode, touchControls, fullscreen: isFullscreen, onReleaseFocus: releaseRemoteFocus });
+  const remoteInput = useRemoteControlInput({ videoRef, viewer: inputViewer,
+    touchMode, touchControls, fullscreen: isFullscreen, onReleaseFocus: releaseRemoteFocus,
+    onTextTap, cursorViewport: touchControls ? mediaHostRef : undefined });
   const [displayMessage, setDisplayMessage] = useState<string | null>(null);
   const [dimensions, setDimensions] = useState<{ width: number; height: number } | null>(null);
   const hasSource = Boolean(stream || track);
@@ -542,6 +557,7 @@ export function ScreenStage({
     {hasSource && remoteControl && !pipKind && !pipBusy && <RemoteControlBar key={remoteControl.status.phase}
       viewer={remoteControl.viewer} status={remoteControl.status} touchMode={touchMode} onTouchMode={setTouchMode}
       stopRef={remoteStopRef} toolsRef={remoteToolsRef} touchpad={remoteInput.touchpad}
+      keyboardControl={keyboardControl} onImePanel={setPanel} onImeFocus={touchControls ? onImeFocus : undefined}
       extraActions={windowsFullscreen ? undefined : remoteControl.extraActions}
       fullscreen={isFullscreen} touchControls={touchControls} compactFullscreenTools={windowsFullscreen} />}
     {displayMessage && <p className="screen-stage-display-message" role="status">{displayMessage}</p>}

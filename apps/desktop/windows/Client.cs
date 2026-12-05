@@ -454,6 +454,9 @@ namespace Babagan {
             result = new { allowed, clipboard = allowed };
           } else if (method == "remoteControl.input" && parameters.Count == 2 && parameters.ContainsKey("event")) {
             result = new { ok = await remoteControl.Apply(sessionId, parameters["event"] as Dictionary<string, object>) };
+          } else if (method == "remoteControl.textFocus" && parameters.Count == 3 && parameters.ContainsKey("x")
+              && parameters["x"] is int && parameters.ContainsKey("y") && parameters["y"] is int) {
+            result = await remoteControl.ProbeTextFocus(sessionId, (int)parameters["x"], (int)parameters["y"]);
           } else if (method == "remoteControl.pulse" && parameters.Count == 1) {
             result = new { ok = remoteControl.Pulse(sessionId) };
           } else if (method == "remoteControl.clipboardRead" && parameters.Count == 1) {

@@ -6,10 +6,10 @@ import type { RemoteControlMessage } from './remote-control-protocol.js';
 const id = '3b907392-8626-4dc3-93c7-e24c8efe6f9c';
 const otherId = 'bbb4c2e2-e3fa-4ae4-8eb2-39364858a54d';
 
-function setup() {
+function setup(reply: (method: string) => unknown = () => ({ ok: true })) {
   let allow!: (value: { allowed: boolean }) => void;
   const request = vi.fn((method: string) => method === 'remoteControl.request'
-    ? new Promise(resolve => { allow = resolve; }) : Promise.resolve({ ok: true }));
+    ? new Promise(resolve => { allow = resolve; }) : Promise.resolve(reply(method)));
   const native = { request, subscribe: () => () => undefined } as unknown as ClientHost;
   const host = new RemoteControlHost(() => native, () => 'Viewer');
   host.setSignalingAvailable(true);
@@ -38,6 +38,25 @@ function setup() {
 
 beforeEach(() => vi.useFakeTimers());
 afterEach(() => vi.useRealTimers());
+
+it('reports input confirmation only after the consent-bound native action completes', async () => {
+  let applied!: (result: { ok: boolean }) => void;
+  const { actions, receive, grant, dispose } = setup(method => method === 'remoteControl.input'
+    ? new Promise(resolve => { applied = resolve; }) : { ok: true });
+  try {
+    receive({ type: 'request', id });
+    await grant();
+    receive({ type: 'pulse', id });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(actions).toContainEqual({ type: 'input-timing-ready', id });
+    receive({ type: 'input-timing-on', id });
+    receive({ type: 'input', id, event: { kind: 'key', code: 'KeyA', down: true } });
+    expect(actions).not.toContainEqual({ type: 'input-applied', id, sequence: 1 });
+    applied({ ok: true });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(actions).toContainEqual({ type: 'input-applied', id, sequence: 1 });
+  } finally { dispose(); }
+});
 
 it('keeps the embedded cursor until the granted viewer is ready and a captured RTP boundary is confirmed', async () => {
   const { actions, receive, grant, emit, dispose, unsubscribed, abandon } = setup();
@@ -252,5 +271,26 @@ it('abandons the affected peer if the transport drops before its local cursor is
     expect(actions.some(action => !Array.isArray(action) && action.type === 'ended')).toBe(true);
     expect(actions.filter(action => Array.isArray(action))).toEqual([[false, 1]]);
     expect(abandon).toHaveBeenCalledOnce();
+  } finally { dispose(); }
+});
+
+it('probes native edit focus only after a matching granted primary click', async () => {
+  const { actions, receive, grant, request, dispose } = setup((method) => method === 'remoteControl.textFocus'
+    ? { focus: { x: 113, y: 221 } } : { ok: true });
+  const center = { x: 100, y: 200 };
+  try {
+    receive({ type: 'request', id });
+    receive({ type: 'text-focus-probe', id, sequence: 2 });
+    await grant();
+    receive({ type: 'input', id, event: { kind: 'button', button: 0, down: true, ...center } });
+    receive({ type: 'input', id, event: { kind: 'button', button: 0, down: false, ...center } });
+    receive({ type: 'text-focus-probe', id: otherId, sequence: 2 });
+    receive({ type: 'text-focus-probe', id, sequence: 1 });
+    receive({ type: 'text-focus-probe', id, sequence: 2 });
+    receive({ type: 'text-focus-probe', id, sequence: 2 });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(request.mock.calls.map(([method]) => method).filter(method => /input|textFocus/.test(method)))
+      .toEqual(['remoteControl.input', 'remoteControl.input', 'remoteControl.textFocus']);
+    expect(actions.at(-1)).toEqual({ type: 'text-focus', id, sequence: 2, x: 113, y: 221 });
   } finally { dispose(); }
 });

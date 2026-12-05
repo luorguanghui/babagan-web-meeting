@@ -1,7 +1,8 @@
 import type { ClientHost } from '../client/host-bridge.js';
-import { isRemoteClipboardText, parseRemoteControlMessage, parseRemoteMotionMessage, sendRemoteControlMessage, supersedesRemoteHover,
+import { isRemoteClipboardText, isRemotePosition, parseRemoteControlMessage, parseRemoteMotionMessage, sendRemoteControlMessage, supersedesRemoteHover,
   REMOTE_LEASE_TIMEOUT_MS, REMOTE_REQUEST_TIMEOUT_MS, type RemoteClipboardRequest, type RemoteClipboardResult,
-  type RemoteControlMessage, type RemoteCursorShape, type RemoteEndReason, type RemoteInput, type RemoteMotionMessage } from './remote-control-protocol.js';
+  type RemoteControlMessage, type RemoteCursorShape, type RemoteEndReason, type RemoteInput, type RemoteMotionMessage,
+  type RemotePosition } from './remote-control-protocol.js';
 
 export type RemoteCaptureCursorEvent =
   | { type: 'cursor-mode-applied'; epoch: number; showCursor: false; rtpTimestamp: number; shape: RemoteCursorShape }
@@ -32,6 +33,8 @@ interface HostLink {
   cursorCleanup?: { id: string; epoch: number; reason: RemoteEndReason; timer: ReturnType<typeof setTimeout> };
 }
 
+type TextFocusProbe = { kind: 'text-focus-probe'; sequence: number; point: RemotePosition };
+
 interface HostSession {
   link: HostLink;
   id: string;
@@ -40,8 +43,14 @@ interface HostSession {
   nativeHost: ClientHost;
   unsubscribe: () => void;
   active: boolean;
-  pending: RemoteInput[];
+  pending: (RemoteInput | TextFocusProbe)[];
   reliableInputs: number;
+  reportInputTiming?: boolean;
+  inputTimingOffered?: boolean;
+  lastInputTimingAt?: number;
+  primaryPress?: RemotePosition;
+  textFocusClick?: { point: RemotePosition; receivedAt: number };
+  textFocusPending?: true;
   latestMotionSequence: number;
   pendingMotion?: RemoteMotionMessage;
   pressedButtons: Set<number>;
@@ -68,6 +77,7 @@ function eligibleConnection(pc: RTCPeerConnection, allowRelay: boolean): boolean
 
 /** Each grant belongs to a single authenticated attendee's current screen peer connection. */
 export class RemoteControlHost {
+  private readonly inputTimingSequences = new WeakMap<RemoteInput, number>();
   private readonly links = new Set<HostLink>();
   private readonly listeners = new Set<() => void>();
   private current?: HostSession;
@@ -183,6 +193,18 @@ export class RemoteControlHost {
           if (!this.acceptInputMessage(session)) return;
           if (message.type === 'input') {
             session.reliableInputs++;
+            const press = session.primaryPress, event = message.event;
+            session.textFocusClick = undefined;
+            session.primaryPress = undefined;
+            if (event.kind === 'button' && event.button === 0) {
+              if (event.down) session.primaryPress = { x: event.x, y: event.y };
+              else if (press?.x === event.x && press.y === event.y) {
+                session.textFocusClick = { point: press, receivedAt: performance.now() };
+              }
+            }
+            if (session.reportInputTiming && (event.kind === 'button' || event.kind === 'key' || event.kind === 'text')) {
+              this.inputTimingSequences.set(event, session.reliableInputs);
+            }
             this.enqueue(session, message.event);
             const pending = session.pendingMotion;
             if (pending && pending.after <= session.reliableInputs) {
@@ -191,6 +213,8 @@ export class RemoteControlHost {
             }
           } else void this.pulse(session);
         }
+        else if (message.type === 'input-timing-on') session.reportInputTiming = true;
+        else if (message.type === 'text-focus-probe') this.enqueueTextFocus(session, message.sequence);
         else if (message.type === 'clipboard-read' || message.type === 'clipboard-write') void this.exchangeClipboard(session, message);
         else if (message.type === 'cursor-ready' && !session.cursor) this.startLocalCursor(session);
         else if (message.type === 'cursor-reset-ack') this.restoreAfterCursorReset(session, message.epoch);
@@ -378,8 +402,12 @@ export class RemoteControlHost {
     const { link, nativeHost, nativeId, id } = session;
     try {
       const result = await nativeHost.request<{ ok: boolean }>('remoteControl.pulse', { sessionId: nativeId }, { timeoutMs: 1_500 });
-      if (this.current === session && (result?.ok !== true || !link.transport.send({ type: 'ack', id }))) {
-        this.interrupt(session);
+      if (this.current === session) {
+        if (result?.ok !== true || !link.transport.send({ type: 'ack', id })) this.interrupt(session);
+        else if (!session.inputTimingOffered) {
+          session.inputTimingOffered = true;
+          try { link.transport.send({ type: 'input-timing-ready', id }); } catch { /* Optional diagnostics. */ }
+        }
       }
     } catch { if (this.current === session) this.interrupt(session); }
     finally { session.pulsePending = false; }
@@ -400,6 +428,29 @@ export class RemoteControlHost {
     if (!session.draining) void this.drain(session);
   }
 
+  private enqueueTextFocus(session: HostSession, sequence: number): void {
+    const click = session.textFocusClick;
+    if (!click || sequence !== session.reliableInputs) return;
+    session.textFocusClick = undefined;
+    if (performance.now() - click.receivedAt > 750 || session.textFocusPending
+      || session.pending.length >= 48 || !this.acceptInputMessage(session)) return;
+    session.textFocusPending = true;
+    session.pending.push({ kind: 'text-focus-probe', sequence, point: click.point });
+    if (!session.draining) void this.drain(session);
+  }
+
+  private async probeTextFocus(session: HostSession, { sequence, point }: TextFocusProbe): Promise<void> {
+    const { link, nativeHost, nativeId, id } = session;
+    try {
+      const result = await nativeHost.request<{ focus?: unknown }>('remoteControl.textFocus',
+        { sessionId: nativeId, ...point }, { timeoutMs: 500 });
+      if (this.current === session && link.isAvailable() && isRemotePosition(result?.focus)) {
+        link.transport.send({ type: 'text-focus', id, sequence, x: result.focus.x, y: result.focus.y });
+      }
+    } catch { /* Older clients or controls without known edit focus keep manual keyboard access. */ }
+    finally { session.textFocusPending = undefined; }
+  }
+
   private async drain(session: HostSession): Promise<void> {
     session.draining = true;
     const { link, nativeHost, nativeId } = session;
@@ -407,11 +458,18 @@ export class RemoteControlHost {
       while (this.current === session && session.pending.length) {
         if (!link.isAvailable()) { this.interrupt(session); return; }
         const event = session.pending.shift()!;
+        if (event.kind === 'text-focus-probe') { void this.probeTextFocus(session, event); continue; }
         const result = await nativeHost.request<{ ok: boolean }>('remoteControl.input', { sessionId: nativeId, event }, { timeoutMs: 1_500 });
         if (this.current !== session) return;
         if (result?.ok !== true) {
           this.end(session, 'unavailable');
           return;
+        }
+        const sequence = this.inputTimingSequences.get(event);
+        if (sequence !== undefined && performance.now() - (session.lastInputTimingAt ?? -Infinity) >= 100) {
+          session.lastInputTimingAt = performance.now();
+          try { link.transport.send({ type: 'input-applied', id: session.id, sequence }); }
+          catch { /* Input has already been applied. */ }
         }
       }
     } catch { if (this.current === session) this.interrupt(session); }

@@ -36,6 +36,9 @@ final class WebViewFullscreen {
     boolean active() { return lifecycle.isActive(); }
     void destroy() { lifecycle.destroy(); }
     void reapply() { if (lifecycle.isActive()) hideBars(); }
+    void fitKeyboard(int bottom) {
+        if (overlay != null && overlay.getPaddingBottom() != bottom) overlay.setPadding(0, 0, 0, bottom);
+    }
 
     private void attach(View view) {
         if (view.getParent() != null) throw new IllegalStateException("Fullscreen view is already attached");

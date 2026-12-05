@@ -23,6 +23,15 @@ namespace Babagan {
         "The Windows clipboard accepts bounded Unicode including surrogate pairs");
       Check(!RemoteClipboard.ValidText(new String('x', 2049)) && !RemoteClipboard.ValidText("\ud800") && !RemoteClipboard.ValidText("a\0b"),
         "The Windows clipboard rejects oversized text, unpaired surrogates and embedded terminators");
+      int opens = 0;
+      Check(RemoteClipboard.TryOpen(() => ++opens == 3, () => true) && opens == 3,
+        "A clipboard request succeeds when the system releases a brief lock");
+      opens = 0;
+      Check(!RemoteClipboard.TryOpen(() => { opens++; return false; }, () => true) && opens > 1 && opens <= 5,
+        "A persistently locked clipboard stops retrying after a bounded number of attempts");
+      opens = 0;
+      Check(!RemoteClipboard.TryOpen(() => { opens++; return false; }, () => opens == 0) && opens == 1,
+        "A clipboard request stops retrying when its authority is revoked");
       long now = 100;
       bool desktop = true;
       int stopped = 0;
@@ -34,7 +43,8 @@ namespace Babagan {
       Check(lease.Approve(First) && lease.AcceptsInput(First) && !lease.AcceptsInput(Second), "Approval only enables its own session");
       now += 4000;
       Check(lease.Pulse(First), "Current controller can renew its lease");
-      now += 5001;
+      now += 5000;
+      Check(!lease.IsUnexpired && stopped == 0, "A clipboard worker rejects the exact lease deadline without revoking it off the UI thread");
       Check(!lease.AcceptsInput(First) && stopped == 1, "Expired heartbeat revokes before applying input");
       Check(lease.Request(Second), "A new request needs fresh consent");
       lease.Stop(First);
