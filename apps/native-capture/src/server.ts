@@ -63,7 +63,12 @@ function matchesCapability(supplied: Buffer, expected: Buffer | undefined): bool
 }
 
 interface DesktopCaptureAuthorization { sessionId: string; bearer: Buffer }
-interface PendingDesktopGrant extends DesktopCaptureAuthorization { allowRelayControl: boolean; deadline: number; expiry: ReturnType<typeof setTimeout> }
+interface PendingDesktopGrant extends DesktopCaptureAuthorization {
+  allowRelayControl: boolean;
+  deadline: number;
+  expiry: ReturnType<typeof setTimeout>;
+  retriedRtpProbe?: boolean;
+}
 
 export async function createNativeCaptureServer(options: NativeCaptureServerOptions = {}): Promise<NativeCaptureServer> {
   const origin = validateOrigin(options.origin ?? 'https://meet.babagan.cloud');
@@ -83,7 +88,15 @@ export async function createNativeCaptureServer(options: NativeCaptureServerOpti
     const current = await getGpuMonitor();
     return current?.handle === monitor.handle && current.width === monitor.width && current.height === monitor.height ? 1 : 0;
   };
-  const rtpCapability = Promise.resolve().then(() => gstreamer?.probe(probeController.signal)).catch(() => undefined);
+  let rtpProbeNeedsRefresh = false;
+  const probeRtp = () => {
+    rtpProbeNeedsRefresh = false;
+    return Promise.resolve().then(() => gstreamer?.probe(probeController.signal)).catch(() => undefined).then(codecs => {
+      rtpProbeNeedsRefresh = gstreamer !== undefined && !codecs?.gpuCodecs.length;
+      return codecs;
+    });
+  };
+  let rtpCapability = probeRtp();
   let nvencCapability: Promise<NativeVideoCodec[]> | undefined;
   let pendingDesktopGrant: PendingDesktopGrant | undefined;
   let secureCaptureConfig: SecureCaptureConfig | undefined;
@@ -172,6 +185,13 @@ export async function createNativeCaptureServer(options: NativeCaptureServerOpti
         if (response.destroyed || closing) return;
         if (captureHeight !== undefined && !grant?.allowRelayControl) {
           rejectRequest(403, 'unauthorized', 'Only a personal capture can select its resolution.'); return;
+        }
+        // Startup can probe before the NVIDIA adapter is available. Retry a
+        // failed probe once for the current authorized GPU capture.
+        if (gpuRtp && grant && rtpProbeNeedsRefresh && !grant.retriedRtpProbe
+          && sourcePolicy === 'single-active-monitor' && grant === currentGrant()) {
+          grant.retriedRtpProbe = true;
+          rtpCapability = probeRtp();
         }
         // Concurrent starts share one bounded synthetic probe. Check the grant
         // again below because revocation and expiry can occur during the probe.

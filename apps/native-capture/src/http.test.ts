@@ -242,14 +242,36 @@ describe('desktop capture authorization', () => {
     expect(JSON.parse(result.body.toString())).toMatchObject({ type: 'error', code: 'capture_stream' });
   });
 
-  it('retains the one-use grant when the D3D11 encoder is unavailable', async () => {
-    const runtime: NativeRtpRuntime = { probe: async () => ({ codecs: [], gpuCodecs: [] }), start: vi.fn() };
+  it.each([false, true])('checks D3D11 NVENC again after an unsuccessful startup probe (personal: %s)', async personal => {
+    const probe = vi.fn<NativeRtpRuntime['probe']>().mockResolvedValue({ codecs: ['h264'], gpuCodecs: ['h264'] });
+    if (personal) probe.mockRejectedValueOnce(new Error('Could not enumerate the GPU'));
+    else probe.mockResolvedValueOnce({ codecs: ['h264'], gpuCodecs: [] });
+    const server = await helper({
+      requireDesktopGrant: true,
+      gstreamerRtp: { probe, start: vi.fn() },
+      getGpuMonitor: async () => ({ handle: '65537', width: 1920, height: 1080 })
+    });
+    const body = JSON.stringify({ ...sourceStart, gpuRtp: true });
+    expect((await call(server, { body })).status).toBe(403);
+    expect(probe).toHaveBeenCalledTimes(1);
+
+    const token = server.grantCapture(sessionId, personal)!;
+    const format = await readGpuLease(await startStreaming(server, token, body));
+    expect(format).toMatchObject({ format: 'D3D11', nativeRtpCodecs: ['h264'] });
+    expect(probe).toHaveBeenCalledTimes(2);
+  });
+
+  it('bounds failed D3D11 probes and retains the one-use grant for fallback', async () => {
+    const probe = vi.fn<NativeRtpRuntime['probe']>().mockResolvedValue({ codecs: [], gpuCodecs: [] });
+    const runtime: NativeRtpRuntime = { probe, start: vi.fn() };
     const server = await helper({ requireDesktopGrant: true, gstreamerRtp: runtime, getGpuMonitor: async () => undefined,
       spawnProcess: () => spawn(process.execPath, ['-e', validStream], { windowsHide: true }) });
     const token = server.grantCapture(sessionId)!;
-    const rejected = await call(server, { headers: headers(server, token),
-      body: '{"frameRate":60,"sourcePolicy":"single-active-monitor","gpuRtp":true}' });
-    expect(rejected.status).toBe(503);
+    const gpu = { headers: headers(server, token), body: JSON.stringify({ ...sourceStart, gpuRtp: true }) };
+    const [first, concurrent] = await Promise.all([call(server, gpu), call(server, gpu)]);
+    expect([first.status, concurrent.status]).toEqual([503, 503]);
+    expect((await call(server, gpu)).status).toBe(503);
+    expect(probe).toHaveBeenCalledTimes(2);
     const raw = await startStreaming(server, token, source);
     expect(raw.statusCode).toBe(200);
     raw.resume();
