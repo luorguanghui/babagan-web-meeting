@@ -7,6 +7,7 @@ using System.Net.Sockets;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.Win32;
 
 namespace Babagan {
   internal static class PersonalDevicesTests {
@@ -50,10 +51,33 @@ namespace Babagan {
       Check(!Verify(malformed, ticket: Ticket + "\n") && !Verify(malformed, deviceId: Device.ToUpperInvariant()) && malformed.Calls == 0,
         "Invalid ticket and UUID syntax is rejected before making a request.");
       CheckRenewals();
+      CheckDesktopTransitions();
       CheckConfiguredProxy();
       CheckPersonalTransport().GetAwaiter().GetResult();
       Console.WriteLine("Personal device enrollment, verification, transport and renewal passed (" + assertions + " assertions).");
       return 0;
+    }
+
+    static void CheckDesktopTransitions() {
+      var desktop = new PersonalDesktopSession();
+      bool ordinary = true, sameMonitor = true;
+      Func<bool> isOrdinary = () => ordinary;
+      Func<bool> monitorMatches = () => sameMonitor;
+      Check(!desktop.Suspended && desktop.MonitorMatches(isOrdinary, monitorMatches), "The ordinary desktop validates the approved monitor.");
+      Check(desktop.KeepCapture(SessionSwitchReason.SessionLock) && desktop.Suspended, "Locking Windows preserves capture and suspends input.");
+      sameMonitor = false;
+      Check(desktop.MonitorMatches(isOrdinary, monitorMatches), "A transient monitor mismatch while locked does not end capture.");
+      Check(!desktop.TryResume(isOrdinary) && desktop.Suspended, "An ordinary desktop probe cannot replace Windows unlock.");
+      ordinary = false;
+      Check(desktop.KeepCapture(SessionSwitchReason.SessionUnlock) && desktop.Suspended && !desktop.TryResume(isOrdinary),
+        "An early unlock notification waits for the ordinary desktop to return.");
+      Check(desktop.MonitorMatches(isOrdinary, monitorMatches), "An unavailable desktop defers monitor validation.");
+      ordinary = true;
+      Check(desktop.TryResume(isOrdinary) && !desktop.Suspended && !desktop.MonitorMatches(isOrdinary, monitorMatches),
+        "Returning to Windows revalidates the approved monitor before granting input again.");
+      Check(!desktop.TryResume(isOrdinary), "A desktop return is announced only once.");
+      Check(!desktop.KeepCapture(SessionSwitchReason.SessionLogoff) && !desktop.KeepCapture(SessionSwitchReason.ConsoleDisconnect)
+        && !desktop.KeepCapture(SessionSwitchReason.RemoteDisconnect), "Logging off or leaving the session still ends capture.");
     }
 
     static bool Verify(VerifyHostHandler handler, CancellationToken cancellation = default(CancellationToken),

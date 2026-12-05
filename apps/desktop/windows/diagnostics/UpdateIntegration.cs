@@ -74,7 +74,7 @@ namespace Babagan {
           last = state; if (phase == "busy" && state == "downloading") busyDownloaded = true;
           states.Add(new { phase = phase, state = state, utc = DateTime.UtcNow.ToString("o") });
           Console.WriteLine(phase + ": " + state);
-        });
+        }, null);
         await updater.Check(token.Token);
         var held = VersionStore.Read(root);
         Require(last == "available" && !busyDownloaded && DownloadFiles(root) == 0, "Busy check started a payload download or failed to defer it.");
@@ -83,20 +83,22 @@ namespace Babagan {
         var busyPassedAt = DateTime.UtcNow.ToString("o");
         phase = "idle"; busy = false; await updater.Check(token.Token);
         var after = VersionStore.Read(root);
-        Require(last == "ready" && after.version == targetVersion && after.sequence == targetSequence && after.previous == previous && after.current != previous, "Idle check did not activate the expected newer release.");
-        ClientUpdater.ValidateReceipt(Package.Child(root, after.current), targetVersion, targetSequence);
-        Require(after.pendingHealth, "The next full application launch must still perform its bootstrap health check.");
+        var pending = PendingUpdate.Read(root);
+        Require(last == "ready" && after.current == previous && after.sequence == baselineSequence && pending != null &&
+          pending.version == targetVersion && pending.sequence == targetSequence && pending.relative != previous,
+          "Idle check did not stage the expected newer release for the launcher.");
+        ClientUpdater.ValidateReceipt(Package.Child(root, pending.relative), targetVersion, targetSequence);
         var artifact = Package.Child(root, "downloads/" + release.artifact.sha256 + ".bin");
         Require(!File.Exists(artifact), "The verified update archive remained after the candidate was staged.");
-        Require(!File.Exists(Package.Child(root, "pending.json")) && Directory.GetDirectories(root, "stage-*").Length == 0, "Update left uncommitted staging state.");
+        Require(Directory.GetDirectories(root, "stage-*").Length == 0, "Update left an unfinished extraction.");
         Package.AtomicJson(Path.Combine(root, "result.json"), new {
           passed = true, completedAt = DateTime.UtcNow.ToString("o"), feed = Package.FeedUrl, publicKeyId = key.keyId,
           baselineVersion = Package.Version, baselineSequence = baselineSequence, targetVersion = targetVersion, targetSequence = targetSequence,
           busyCheck = new { passed = true, completedAt = busyPassedAt, downloadedPayloadFiles = 0, activeVersionUnchanged = true },
-          idleCheck = new { downloadedFrom = release.artifact.url, sha256 = release.artifact.sha256, bytes = release.artifact.bytes, signatureVerified = true, receiptVerified = true, actualExecutableVersionVerified = true, helperSmokePassed = true, pointerActivated = true, previousRetained = true, archiveRemoved = true },
-          fullUiHealthPending = after.pendingHealth, desktopCaptured = false, defaultInstallationChanged = false, current = after, states = states
+          idleCheck = new { downloadedFrom = release.artifact.url, sha256 = release.artifact.sha256, bytes = release.artifact.bytes, signatureVerified = true, receiptVerified = true, actualExecutableVersionVerified = true, helperSmokePassed = true, previousRetained = true, archiveRemoved = true },
+          desktopCaptured = false, defaultInstallationChanged = false, current = after, pending = pending, states = states
         });
-        Console.WriteLine("PASS: real signed-feed busy deferral, artifact verification, actual-version smoke, and idle activation.");
+        Console.WriteLine("PASS: real signed-feed busy deferral, artifact verification, actual-version smoke, and idle staging.");
         Console.WriteLine("Evidence: " + Path.Combine(root, "result.json"));
       }
     }

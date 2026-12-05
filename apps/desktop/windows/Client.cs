@@ -35,8 +35,7 @@ namespace Babagan {
         using (var mutex = new Mutex(true, Package.MutexName, out first)) {
           if (!first) {
             if (!startInTray) using (var signal = EventWaitHandle.OpenExisting(Package.MutexName + ".open")) signal.Set();
-            if (health != null) File.WriteAllText(health, "ready");
-            return 0;
+            return health == null ? 0 : 1;
           }
           ShellIdentity.StampInstalledShortcuts();
           using (var form = new MeetingWindow(health))
@@ -68,6 +67,7 @@ namespace Babagan {
     readonly Dictionary<CoreWebView2PermissionKind, CoreWebView2PermissionState> permissions = new Dictionary<CoreWebView2PermissionKind, CoreWebView2PermissionState>();
     ulong navigationId;
     bool captureDocumentReady;
+    bool personalSessionActive;
     Screen pickerMonitor;
     bool joined, closing, closeReady, initialized, resourcesDisposed, enablingService; string updateState = "current";
     bool recoveringHelper;
@@ -88,7 +88,7 @@ namespace Babagan {
       tray = new DesktopTray(this);
       open = new EventWaitHandle(false, EventResetMode.AutoReset, Package.MutexName + ".open");
       updater = new ClientUpdater(Package.Root, AppDomain.CurrentDomain.BaseDirectory,
-        () => joined || helper.CaptureActive || personalCapture != null || personalEnrollment != null || enablingService, UpdateChanged);
+        UpdateBusy, UpdateChanged, RestartForUpdate);
       var clock = Stopwatch.StartNew();
       p2p = new P2pTransport(AppDomain.CurrentDomain.BaseDirectory, Ui, Reply);
       personalTransport = new PersonalTransportGate(
@@ -112,14 +112,13 @@ namespace Babagan {
       SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
       SystemEvents.SessionSwitch += OnSessionSwitch;
       helper.ActivityChanged += (sessionId, capturing) => {
-        Ui(async () => {
+        Ui(() => {
           if (personalCapture != null && personalCapture.SessionId == sessionId) {
             if (capturing) captureStartup.Stop(); else StopPersonalCapture(sessionId);
           } else if (displayPicker.HasCapture(sessionId)) {
             if (capturing) captureStartup.Stop(); else displayPicker.Release(sessionId);
           }
           updater.ActivityChanged();
-          if (!joined && !helper.CaptureActive && updateState == "available") await updater.Check(cancel.Token);
         });
       };
       helper.Failed += () => Ui(() => {
@@ -136,7 +135,12 @@ namespace Babagan {
         CheckPersonalCapture();
         if (initialized && !helper.Available) RecoverCaptureHelper();
         if (open.WaitOne(0)) tray.ShowWindow();
-        if (initialized && DateTime.UtcNow >= nextCheck) { nextCheck = DateTime.UtcNow.AddMinutes(30); await updater.Check(cancel.Token); }
+        if (!initialized || closing) return;
+        if (await updater.TryActivate(cancel.Token) || closing) return;
+        if ((!UpdateBusy() && updateState == "available") || DateTime.UtcNow >= nextCheck) {
+          nextCheck = DateTime.UtcNow.AddMinutes(30);
+          await updater.Check(cancel.Token);
+        }
       };
       FormClosing += async (_, e) => {
         if (closeReady) return;
@@ -155,8 +159,7 @@ namespace Babagan {
           await release;
           if (IsDisposed) return;
         }
-        // Stop capture and close the privileged connection before permitting an update.
-        helper.Dispose(); privilegedHost.Dispose(); joined = false; updater.TryActivate();
+        helper.Dispose(); privilegedHost.Dispose();
         closeReady = true;
         if (e.Cancel) Close();
       };
@@ -308,7 +311,7 @@ namespace Babagan {
         if (health != null) File.WriteAllText(health, "ready");
         initialized = true; web.CoreWebView2.Navigate(Package.ClientStartUrl(launch));
         StartPrivilegedConnect();
-        updater.TryActivate(); await updater.Check(cancel.Token);
+        await updater.Check(cancel.Token);
       } catch { if (!closing) status.Text = "客户端启动失败。请检查网络，或重新运行安装器修复。"; }
     }
     string DefaultStatusText() {
@@ -401,7 +404,17 @@ namespace Babagan {
           p2p.Command(request.ContainsKey("params") ? request["params"] as Dictionary<string, object> : null);
           result = new { ok = true };
         }
-        else if (method.StartsWith("personal.", StringComparison.Ordinal)) {
+        else if (method == "personal.sessionState") {
+          personal = true;
+          if (closing || !String.Equals(e.Source, web.CoreWebView2.Source, StringComparison.Ordinal)) return;
+          var parameters = request.ContainsKey("params") ? request["params"] as Dictionary<string, object> : null;
+          object active;
+          if (parameters == null || parameters.Count != 1 ||
+              !parameters.TryGetValue("active", out active) || !(active is bool)) throw new InvalidDataException();
+          personalSessionActive = (bool)active;
+          updater.ActivityChanged();
+          result = new { active = personalSessionActive };
+        } else if (method.StartsWith("personal.", StringComparison.Ordinal)) {
           personal = true;
           if (closing || !String.Equals(e.Source, web.CoreWebView2.Source, StringComparison.Ordinal)) return;
           result = await PersonalRequest(method, request.ContainsKey("params") ? request["params"] as Dictionary<string, object> : null);
@@ -420,7 +433,7 @@ namespace Babagan {
           }
           if (!joined && !personalTransport.InUse) p2p.Reset(null);
           if (!joined && personalCapture == null) remoteControl.Stop();
-          updater.ActivityChanged(); if (!joined && !helper.CaptureActive && updateState == "available") await updater.Check(cancel.Token); result = new { joined = joined };
+          updater.ActivityChanged(); result = new { joined = joined };
         } else if (method == "update.check") { await updater.Check(cancel.Token); result = updater.State; }
         else if (method == "capture.start" || method == "capture.stop") {
           var parameters = request.ContainsKey("params") ? request["params"] as Dictionary<string, object> : null;
@@ -514,19 +527,46 @@ namespace Babagan {
       } catch (InvalidOperationException) {} catch (COMException) { /* The renderer may have stopped. */ }
     }
     void OnDisplaySettingsChanged(object sender, EventArgs e) {
-      Ui(() => { RefreshPlayerBounds(); StopPersonalCapture(); RefreshPickerEpoch(); remoteControl.Stop(); });
+      Ui(() => {
+        RefreshPlayerBounds();
+        var active = personalCapture;
+        if (active == null) remoteControl.Stop();
+        else if (!PersonalMonitorMatches(active)) StopPersonalCapture();
+        RefreshPickerEpoch();
+      });
     }
     void OnSessionSwitch(object sender, SessionSwitchEventArgs e) {
-      Ui(() => { StopPersonalCapture(); RefreshPickerEpoch(); remoteControl.Stop(); });
+      Ui(() => {
+        if (personalDesktop.KeepCapture(e.Reason)) {
+          if (e.Reason == SessionSwitchReason.SessionLock) PausePersonalCapture();
+          else CheckPersonalDesktop();
+        } else StopPersonalCapture();
+        if (personalCapture == null) remoteControl.Stop();
+        RefreshPickerEpoch();
+      });
     }
     void OnNetworkChanged(object sender, EventArgs e) {
-      Ui(() => { p2p.Reset("network-changed"); if (personalCapture == null) remoteControl.Stop(); });
+      Ui(() => {
+        // A virtual adapter changing does not mean that the selected personal path was lost.
+        // The personal session recovers through ICE or authenticated signaling reconnect.
+        if (personalSessionActive || personalCapture != null || personalTransport.InUse) return;
+        p2p.Reset("network-changed");
+        remoteControl.Stop();
+      });
     }
     void UpdateChanged(string state, string text) {
       updateState = state; if (closing || IsDisposed) return; status.Text = text;
       var current = updater.State;
       Reply(new { v = 1, @event = "update.state", state = current.state, message = current.message, phase = current.phase,
         downloadedBytes = current.downloadedBytes, totalBytes = current.totalBytes, updateRevision = current.updateRevision });
+    }
+    bool UpdateBusy() {
+      return joined || helper.CaptureActive || personalCapture != null || personalEnrollment != null ||
+        personalSessionActive || personalTransport.InUse || enablingService || recoveringHelper;
+    }
+    Task<bool> RestartForUpdate(CancellationToken token) {
+      return UpdateRestart.Request(AppDomain.CurrentDomain.BaseDirectory, () => !closing && !UpdateBusy(),
+        () => !Visible || WindowState == FormWindowState.Minimized, tray.Exit, token);
     }
     protected override void Dispose(bool disposing) {
       if (disposing && !resourcesDisposed) {

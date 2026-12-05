@@ -7,8 +7,35 @@ using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.Win32;
 
 namespace Babagan {
+  internal sealed class PersonalDesktopSession {
+    enum State { Ordinary, Locked, Unlocking }
+    volatile State state;
+
+    internal bool Suspended { get { return state != State.Ordinary; } }
+
+    internal bool KeepCapture(SessionSwitchReason reason) {
+      switch (reason) {
+        case SessionSwitchReason.SessionLock: state = State.Locked; return true;
+        case SessionSwitchReason.SessionUnlock: state = State.Unlocking; return true;
+        default: state = State.Ordinary; return false;
+      }
+    }
+
+    internal bool MonitorMatches(Func<bool> isOrdinaryDesktop, Func<bool> monitorMatches) {
+      // Secure desktop transitions can report a temporary display topology.
+      return Suspended || !isOrdinaryDesktop() || monitorMatches();
+    }
+
+    internal bool TryResume(Func<bool> isOrdinaryDesktop) {
+      if (state != State.Unlocking || !isOrdinaryDesktop()) return false;
+      state = State.Ordinary;
+      return true;
+    }
+  }
+
   internal sealed class PersonalDeviceApprovals {
     readonly string root;
 

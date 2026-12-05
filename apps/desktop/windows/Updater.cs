@@ -8,16 +8,24 @@ using System.Threading;
 using System.Threading.Tasks;
 
 namespace Babagan {
-  internal sealed class PendingUpdate { public string relative; public string version; public long sequence; }
   internal sealed class ClientUpdateState {
     public string state, status, message, phase;
     public long updateRevision;
     public long? downloadedBytes, totalBytes;
   }
   internal sealed class ClientUpdater {
-    readonly string root, currentDirectory; readonly Func<bool> busy; readonly Action<string, string> changed; bool checking; CancellationTokenSource downloading;
+    readonly string root, currentDirectory;
+    readonly Func<bool> busy;
+    readonly Action<string, string> changed;
+    readonly Func<CancellationToken, Task<bool>> restart;
+    bool checking, restarting;
+    DateTime retryRestartAt;
+    CancellationTokenSource downloading;
     internal ClientUpdateState State { get; private set; }
-    internal ClientUpdater(string installationRoot, string directory, Func<bool> isBusy, Action<string, string> stateChanged) { root = installationRoot; currentDirectory = directory; busy = isBusy; changed = stateChanged; State = new ClientUpdateState { state = "current", status = "current" }; }
+    internal ClientUpdater(string installationRoot, string directory, Func<bool> isBusy, Action<string, string> stateChanged, Func<CancellationToken, Task<bool>> restartClient) {
+      root = installationRoot; currentDirectory = directory; busy = isBusy; changed = stateChanged; restart = restartClient;
+      State = new ClientUpdateState { state = "current", status = "current" };
+    }
     void Change(string state, string text, DownloadProgress progress = null) {
       State = new ClientUpdateState { state = state, status = state, message = text, updateRevision = State.updateRevision + 1,
         phase = progress != null ? progress.phase : state == "installing" ? "installing" : null,
@@ -27,15 +35,17 @@ namespace Babagan {
     internal async Task Check(CancellationToken token) {
       if (checking) return; checking = true;
       try {
-        token.ThrowIfCancellationRequested(); Change("checking", "正在检查更新…"); UpdateKey key;
+        token.ThrowIfCancellationRequested();
         await PruneAfterLaunch(token);
+        if (await TryActivate(token)) return;
+        Change("checking", "正在检查更新…"); UpdateKey key;
         using (var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream("update-key.json")) using (var reader = new StreamReader(stream)) key = Package.Json().Deserialize<UpdateKey>(reader.ReadToEnd());
         var release = ReleaseVerifier.Verify(await Downloads.Manifest(Package.FeedUrl, token), key);
         token.ThrowIfCancellationRequested();
         await Task.Run(() => InstallationCleanup.PruneDownloads(root, currentDirectory, release, token), token);
         var installed = VersionStore.Read(root); long sequence = installed == null ? 1 : installed.sequence;
         if (release.sequence <= sequence || System.Version.Parse(release.version) <= System.Version.Parse(Package.Version)) { Change("current", "已是最新版本"); return; }
-        if (busy()) { Change("available", "新版本可用，将在会议结束后下载。"); return; }
+        if (busy()) { Change("available", "新版本可用，将在当前会话结束后下载。"); return; }
         Change("downloading", "发现新版本，正在后台下载…", new DownloadProgress(0, release.artifact.bytes, "downloading"));
         downloading = CancellationTokenSource.CreateLinkedTokenSource(token); var downloadToken = downloading.Token;
         var zip = await Downloads.Get(release.artifact.url, release.artifact.sha256, release.artifact.bytes, Package.Child(root, "downloads"), new Progress<string>(_ => {}), downloadToken, progress => {
@@ -55,9 +65,9 @@ namespace Babagan {
           Directory.CreateDirectory(Package.Child(root, "versions")); Directory.Move(stage, Package.Child(root, relative));
           Package.AtomicJson(Package.Child(root, "pending.json"), new PendingUpdate { relative = relative, version = release.version, sequence = release.sequence });
           InstallationCleanup.DiscardArchive(root, release.artifact.sha256);
-          TryActivate();
+          await TryActivate(token);
         } finally { Package.RemoveStage(stage, root); }
-      } catch (OperationCanceledException) { if (!token.IsCancellationRequested) Change("available", "新版本可用，将在会议结束后下载。"); }
+      } catch (OperationCanceledException) { if (!token.IsCancellationRequested) Change("available", "新版本可用，将在当前会话结束后下载。"); }
       catch (PhysicalUpdateUnavailable error) { if (!token.IsCancellationRequested) Change("error", error.Message); }
       catch { if (!token.IsCancellationRequested) Change("error", "暂时无法更新，稍后会自动重试。"); }
       finally { if (downloading != null) { downloading.Dispose(); downloading = null; } checking = false; }
@@ -69,29 +79,44 @@ namespace Babagan {
         await Task.Delay(100, token);
       }
     }
-    internal void ActivityChanged() { if (busy() && downloading != null) { downloading.Cancel(); Change("available", "新版本可用，将在会议结束后下载。"); } TryActivate(); }
-    internal void TryActivate() {
-      var path = Package.Child(root, "pending.json"); if (!File.Exists(path)) return;
-      if (busy()) { Change("ready", "更新已准备好，将在会议结束后安装。"); return; }
+    internal void ActivityChanged() {
+      if (busy() && downloading != null && !downloading.IsCancellationRequested && !restarting) {
+        downloading.Cancel();
+        Change("available", "新版本可用，将在当前会话结束后下载。");
+      }
+    }
+    internal async Task<bool> TryActivate(CancellationToken token) {
+      if (token.IsCancellationRequested || restarting) return true;
       try {
-        var pending = Package.Json().Deserialize<PendingUpdate>(File.ReadAllText(path));
-        // Re-check authoritative host activity immediately before switching the pointer.
-        if (busy()) return;
-        var current = VersionStore.Read(root);
+        if (!File.Exists(Package.Child(root, "pending.json"))) return false;
+        if (busy() || restart == null) {
+          if (State.state != "ready") Change("ready", "更新已准备好，将在当前会话结束后安装。");
+          return true;
+        }
+        if (DateTime.UtcNow < retryRestartAt) return true;
+        restarting = true;
         Change("installing", "正在安装更新…");
-        if (current == null || pending.sequence > current.sequence) VersionStore.Activate(root, pending.relative, pending.version, pending.sequence, false, false);
-        File.Delete(path); Change("ready", "更新已安装，退出并重新启动客户端后生效。");
-      } catch { Change("error", "更新准备失败，当前会议不受影响。"); }
+        if (!await restart(token) && !token.IsCancellationRequested) {
+          if (busy()) Change("ready", "更新已准备好，将在当前会话结束后安装。");
+          else {
+            retryRestartAt = DateTime.UtcNow.AddSeconds(15);
+            Change("error", "暂时无法重启客户端，稍后会自动重试。");
+          }
+        }
+      } catch (Exception) {
+        if (!token.IsCancellationRequested) {
+          retryRestartAt = DateTime.UtcNow.AddSeconds(15);
+          Change("error", "更新准备失败，稍后会自动重试。");
+        }
+      } finally { restarting = false; }
+      return true;
     }
     internal static void ValidatePayload(string stage) {
       foreach (var file in new[] { "Babagan.Client.exe", "Babagan.exe", "Babagan.Service.exe", "Babagan.Agent.exe", "Babagan.SecureCapture.exe", "Microsoft.Web.WebView2.Core.dll", "Microsoft.Web.WebView2.WinForms.dll", "WebView2Loader.dll", "apps/native-capture/dist/desktop-host.js" })
         if (!File.Exists(Package.Child(stage, file))) throw new InvalidDataException("客户端安装包不完整。");
     }
     internal static void ValidateReceipt(string stage, string expectedVersion, long expectedSequence) {
-      var path = Package.Child(stage, "release.json");
-      if (!File.Exists(path) || new FileInfo(path).Length > 4096) throw new InvalidDataException("客户端版本回执缺失或无效。");
-      var receipt = Package.Json().Deserialize<InstalledReceipt>(File.ReadAllText(path));
-      if (receipt == null || receipt.version != expectedVersion || receipt.sequence != expectedSequence) throw new InvalidDataException("客户端安装包版本与签名发布清单不一致。");
+      InstalledReceipt.Validate(stage, expectedVersion, expectedSequence);
     }
     internal static void ValidateSmokeReport(string report, string expectedVersion) {
       if (report == null || report.Length > 4096) throw new InvalidDataException("客户端启动检查报告无效。");
@@ -182,7 +207,7 @@ namespace Babagan {
         using (var gate = new Mutex(false, Package.MutexName + ".install")) {
           bool acquired;
           try { acquired = gate.WaitOne(0); } catch (AbandonedMutexException) { acquired = true; }
-          if (!acquired) return;
+          if (!acquired) { ready = false; return; }
           try {
             var installed = VersionStore.Read(root);
             if (installed == null || !String.Equals(Package.Child(root, installed.current),

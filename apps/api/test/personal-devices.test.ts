@@ -586,6 +586,36 @@ describe('personal device API and signaling', () => {
     }
   );
 
+  it('resumes a paired device after socket loss without replaying offers or requiring a new capture ticket', async () => {
+    const admin = await fixture.login();
+    const host = await fixture.connect(admin, 'windows', true, deviceKey(), false, false, false, true);
+    const viewer = await fixture.connect(admin, 'android', false, deviceKey(), false, false, false, true);
+    const { host: session } = await startPersonalSession(host, viewer);
+    const proof = { accountId: admin.account.id, deviceId: host.device.id, sessionId: session.sessionId, ticket: session.ticket };
+    expect((await fixture.request('POST', verifyPath, proof)).statusCode).toBe(204);
+    viewer.send({ type: 'desktop-lock', sessionId: session.sessionId, locked: true });
+    expect(await viewer.next('error')).toMatchObject({ code: 'forbidden' });
+    host.send({ type: 'desktop-lock', sessionId: session.sessionId, locked: true });
+    expect(await viewer.next('desktop-lock')).toMatchObject({ locked: true });
+    viewer.drop();
+    expect(await host.next('session-network')).toMatchObject({ sessionId: session.sessionId, state: 'reconnecting' });
+    expect((await fixture.request('POST', renewPath, proof)).statusCode).toBe(204);
+    const resumed = await fixture.open(admin.cookie, origin, false, false, false, true);
+    resumed.send({ type: 'hello', deviceId: viewer.device.id, key: viewer.key, acceptsControl: false, resumeSessionId: session.sessionId });
+    expect(await resumed.next('ready')).toMatchObject({ resumedSessionId: session.sessionId });
+    expect(await host.next('session-network')).toMatchObject({ state: 'resumed' });
+    expect(await resumed.next('session-network')).toMatchObject({ state: 'resumed' });
+    expect(await resumed.next('desktop-lock')).toMatchObject({ locked: true });
+    resumed.send({ type: 'retry', sessionId: session.sessionId });
+    expect(await host.next('retry')).toMatchObject({ sessionId: session.sessionId });
+    expect(host.hasMessage('ended')).toBe(false);
+    resumed.drop();
+    expect(await host.next('session-network')).toMatchObject({ state: 'reconnecting' });
+    host.send({ type: 'end', sessionId: session.sessionId, reason: 'stopped' });
+    expect(await host.next('ended')).toMatchObject({ reason: 'stopped' });
+    expect((await fixture.request('POST', renewPath, proof)).statusCode).toBe(403);
+  });
+
   it('expires an unused ticket while both account sockets remain connected', async () => {
     const admin = await fixture.login();
     const host = await fixture.connect(admin, 'windows');
@@ -645,12 +675,13 @@ async function createFixture() {
     return response.json().device;
   }
 
-  async function open(cookie?: string, requestOrigin: string | null = origin, punch = false, handover = false, qualityHandover = false) {
+  async function open(cookie?: string, requestOrigin: string | null = origin, punch = false, handover = false, qualityHandover = false, resume = false) {
     const messages: PersonalServerMessage[] = [];
     const url = new URL('/api/v1/personal/signal', 'ws://127.0.0.1:' + port);
     if (punch) url.searchParams.set('punch', '1');
     if (handover) url.searchParams.set('handover', '1');
     if (qualityHandover) url.searchParams.set('quality-handover', '1');
+    if (resume) url.searchParams.set('resume', '1');
     const socket = new WebSocket(url, {
       headers: { ...(requestOrigin && { origin: requestOrigin }), ...(cookie && { cookie }) }
     });
@@ -663,6 +694,7 @@ async function createFixture() {
     });
     return {
       closed,
+      drop() { socket.terminate(); },
       messages,
       send(message: object) { socket.send(JSON.stringify(message)); },
       hasMessage: (type: PersonalServerMessage['type']) => messages.some(message => message.type === type),
@@ -688,9 +720,9 @@ async function createFixture() {
       return { account: response.json().account, cookie: cookiePair(response.headers['set-cookie']) };
     },
     async connect(owner: SignedIn, platform: PersonalDevice['platform'], acceptsControl = platform === 'windows', key = deviceKey(),
-      punch = false, handover = false, qualityHandover = false) {
+      punch = false, handover = false, qualityHandover = false, resume = false) {
       const enrolled = await device(owner, platform, key);
-      const connection = await open(owner.cookie, origin, punch, handover, qualityHandover);
+      const connection = await open(owner.cookie, origin, punch, handover, qualityHandover, resume);
       connection.send({ type: 'hello', deviceId: enrolled.id, key, acceptsControl });
       await connection.next('ready');
       return { ...connection, device: enrolled, key };

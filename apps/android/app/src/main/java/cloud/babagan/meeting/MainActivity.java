@@ -33,6 +33,7 @@ public final class MainActivity extends Activity implements ScreenCaptureService
     private ScreenCaptureService capture;
     private boolean bound,ownsActivity;
     private volatile boolean joined,visible;
+    private boolean personalSessionActive;
     private boolean microphoneEnabled;
     private final CaptureGate gate=new CaptureGate();
     private String pendingId,pendingSession;
@@ -75,6 +76,7 @@ public final class MainActivity extends Activity implements ScreenCaptureService
         if(previous!=null&&!previous.isFinishing()&&!previous.isDestroyed()){previous.handleIncoming(getIntent());finish();return;}
         ownsActivity=true;
         active=new java.lang.ref.WeakReference<>(this);
+        UpdateInstallReceiver.clearCompletionNotification(this);
         if(Build.VERSION.SDK_INT>=33){backCallback=this::handleBack;getOnBackInvokedDispatcher().registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT,backCallback);}
         appNetwork=AppNetwork.get(this);
         web=new WebView(this);
@@ -145,6 +147,7 @@ public final class MainActivity extends Activity implements ScreenCaptureService
             }
             @Override public void onPageStarted(WebView view,String url,android.graphics.Bitmap icon){
                 documentEpoch++;
+                personalSessionActive=false;
                 p2p.reset(null);
                 loadingPage=url;loadingNetworkRevision=appNetwork.revision();failedNetworkPage=null;
                 if(pictureInPicture!=null)pictureInPicture.release("navigation");if(fullscreen!=null)fullscreen.exit();joined=false;cancelMeetingPermissions("navigation");microphoneState(false);reply=null;updateBusyState();
@@ -200,7 +203,9 @@ public final class MainActivity extends Activity implements ScreenCaptureService
         try{java.net.URI uri=java.net.URI.create(value);return "https".equals(uri.getScheme())&&"meet.babagan.cloud".equals(uri.getHost())&&uri.getRawUserInfo()==null&&(uri.getPort()==-1||uri.getPort()==443);}catch(IllegalArgumentException e){return false;}
     }
     static String entryUrl(String target){return trusted(target)?target:ORIGIN+"/client?clientVersion="+BuildConfig.VERSION_NAME;}
-    private boolean meetingBusy(){return ClientActivityPolicy.busy(joined,gate.current()!=null,ScreenCaptureService.hasActiveCapture())||MicrophoneService.isActive()||(pictureInPicture!=null&&pictureInPicture.occupiesWindow());}
+    private boolean meetingBusy(){return ClientActivityPolicy.busy(joined,gate.current()!=null,ScreenCaptureService.hasActiveCapture())
+        ||personalSessionActive||(personalTransport!=null&&personalTransport.inUse())||MicrophoneService.isActive()
+        ||(pictureInPicture!=null&&pictureInPicture.occupiesWindow());}
     private void updateBusyState(){if(updater!=null)updater.busyChanged();}
     private void navigateWhenConnected(String target){
         pendingPage=target;
@@ -259,6 +264,14 @@ public final class MainActivity extends Activity implements ScreenCaptureService
                     if(audioRoutes!=null)audioRoutes.meeting(joined);
                     if(!joined){if(!personalTransport.inUse())p2p.reset(null);cancelMeetingPermissions("meeting-left");if(pictureInPicture!=null)pictureInPicture.release("meeting-left");microphoneState(false);}
                     updateBusyState();success(id,Json.object("joined",joined));break;
+                case "personal.sessionState":{
+                    Object active=params.opt("active");
+                    if(params.length()!=1||!(active instanceof Boolean))throw new IllegalArgumentException("Invalid personal session state");
+                    personalSessionActive=(Boolean)active;
+                    updateBusyState();
+                    success(id,Json.object("active",personalSessionActive));
+                    break;
+                }
                 case "personal.transport":{
                     final String requestId=id;
                     final long owner=documentEpoch;

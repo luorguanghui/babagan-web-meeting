@@ -1758,19 +1758,26 @@ class P2pShareControllerImpl implements P2pShareController {
     const active = [...this.sessions.values(), ...this.handoverAlternates.values()].filter((session): session is ViewerSession =>
       'pc' in session && !session.pcClosed && (session.state === 'negotiating' || session.state === 'p2p' || session.state === 'turn'));
     const native = this.allNativeSenders().filter(session => session.state !== 'closed');
-    const activeCount = active.length + native.length;
-    if (activeCount === 0) return;
-    const fairShare = Math.floor(P2P_TOTAL_UPLINK_BUDGET_BPS / activeCount);
+    const sendersPerViewer = new Map<string, number>();
+    for (const { identity } of [...active, ...native]) {
+      sendersPerViewer.set(identity, (sendersPerViewer.get(identity) ?? 0) + 1);
+    }
+    const viewerCount = sendersPerViewer.size;
+    if (viewerCount === 0) return;
+    const fairShare = Math.floor(P2P_TOTAL_UPLINK_BUDGET_BPS / viewerCount);
     const perViewer = Math.min(selected.maxBitrate, fairShare);
-    const maxBitrate = selected.maxBitrate >= P2P_VIEWER_BITRATE_FLOOR * activeCount
+    const viewerCap = selected.maxBitrate >= P2P_VIEWER_BITRATE_FLOOR * viewerCount
       ? Math.max(P2P_VIEWER_BITRATE_FLOOR, perViewer)
       : perViewer;
+    // Two overlapping routes to a viewer share its video budget. Equal caps let
+    // a quality handover compare both paths at the same offered bitrate.
+    const perSender = ({ identity }: SenderSession) => Math.floor(viewerCap / (sendersPerViewer.get(identity) ?? 1));
     for (const session of native) {
-      session.maxBitrate = maxBitrate;
-      session.peer.bitrate(maxBitrate);
+      session.maxBitrate = perSender(session);
+      session.peer.bitrate(session.maxBitrate);
     }
     await Promise.all(active.map(async session => {
-      session.options = { ...selected, maxBitrate };
+      session.options = { ...selected, maxBitrate: perSender(session) };
       await this.applySenderParameters(session);
     }));
   }

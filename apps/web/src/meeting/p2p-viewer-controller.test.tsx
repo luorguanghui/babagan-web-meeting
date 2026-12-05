@@ -469,6 +469,31 @@ describe('p2p viewer controller', () => {
     .replace('m=video', 'a=x-babagan-handover-attempts:1\r\na=x-babagan-handover-quality:1\r\n'
       + (attemptId ? `a=x-babagan-handover-attempt:${attemptId}\r\n` : '') + 'm=video');
 
+  it.each([0, 2])('keeps one direct stream after %s intervals of transient loss', async lossSamples => {
+    const { controller, signaling, runHealthCheck } = makeHarness();
+    signaling.supportsHandover = () => true;
+    signaling.supportsQualityHandover = () => true;
+    signaling.sendHandover = vi.fn(() => true);
+    await controller.acceptOffer('host', qualityOffer('auto'), 'active');
+    const playing = FakeRTCPeerConnection.instances[0];
+    playing.statsCandidateType = 'host';
+    playing.statsAddress = '192.168.1.8';
+    const stream = makeStream();
+    playing.fireTrack('video', stream).unmute();
+    await runHealthCheck();
+    for (let i = 0; i < 15; ++i) {
+      const lost = i >= 13 && i < 13 + lossSamples ? 10 : 0;
+      playing.statsPacketsReceived += 100 - lost;
+      playing.statsPacketsLost += lost;
+      await vi.advanceTimersByTimeAsync(1_000);
+      await runHealthCheck();
+    }
+    expect(controller.getState()).toBe('p2p');
+    expect(controller.getStream()).toBe(stream);
+    expect(signaling.sendHandover).not.toHaveBeenCalled();
+    controller.close();
+  });
+
   it.each([5, 12])('compares simultaneous direct media and selects only a sustained improvement (%s percent loss)', async loss => {
     const detach = vi.fn(), attach = vi.fn(() => detach);
     const {controller, signaling, runHealthCheck} = makeHarness({attachRemoteControl: attach});
@@ -524,6 +549,43 @@ describe('p2p viewer controller', () => {
       expect(detach).not.toHaveBeenCalled();
     }
     expect(controller.isImprovingRoute()).toBe(false);
+    controller.close();
+  });
+
+  it.each([true, false])('gives arriving direct media a bounded time to decode before TURN (decodes %s)', async decodes => {
+    const { controller, signaling, runHealthCheck } = makeHarness();
+    signaling.supportsHandover = () => true;
+    signaling.sendHandover = vi.fn(() => true);
+    await controller.acceptOffer('host', handoverOffer('auto'), 'auto');
+    const direct = FakeRTCPeerConnection.instances[0];
+    direct.statsCandidateType = 'host';
+    direct.statsAddress = '192.168.1.8';
+    direct.statsFrames = 0;
+    direct.autoProgress = false;
+    direct.setIceConnectionState('connected');
+    const displayed = makeStream();
+    direct.fireTrack('video', displayed).unmute();
+    await vi.advanceTimersByTimeAsync(4_000);
+    direct.statsBytes += 1_000;
+    await runHealthCheck();
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(signaling.sendHandover).not.toHaveBeenCalled();
+
+    if (decodes) {
+      direct.statsFrames = 1;
+      await vi.advanceTimersByTimeAsync(1_000);
+      await runHealthCheck();
+      await vi.advanceTimersByTimeAsync(P2P_ICE_NEGOTIATION_TIMEOUT_MS);
+      expect(controller.getState()).toBe('p2p');
+      expect(controller.getStream()).toBe(displayed);
+      expect(signaling.sendHandover).not.toHaveBeenCalled();
+    } else {
+      await vi.advanceTimersByTimeAsync(P2P_ICE_NEGOTIATION_TIMEOUT_MS - 5_000);
+      expect(signaling.sendHandover).toHaveBeenCalledExactlyOnceWith('host', {
+        action: 'prepare', generation: 'auto', route: 'turn'
+      });
+      expect(signaling.sendRetry).not.toHaveBeenCalled();
+    }
     controller.close();
   });
 

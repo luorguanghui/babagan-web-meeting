@@ -18,7 +18,9 @@ export interface PersonalDeviceSnapshot {
   connecting: boolean;
   enrolling: boolean;
   error?: DeviceDirectoryError;
-  active?: { peer: PersonalDevice; role: 'host' | 'viewer'; viewer?: PersonalViewerSnapshot };
+  sessionEnded?: 'offline' | 'stopped' | 'unavailable';
+  active?: { peer: PersonalDevice; role: 'host' | 'viewer'; viewer?: PersonalViewerSnapshot;
+    reconnecting?: boolean; locked?: boolean };
 }
 
 export class PersonalDeviceDirectory {
@@ -31,6 +33,7 @@ export class PersonalDeviceDirectory {
   private retryTimer?: ReturnType<typeof setTimeout>;
   private connectTimer?: ReturnType<typeof setTimeout>;
   private statusTimer?: ReturnType<typeof setInterval>;
+  private reconnectDeadline?: ReturnType<typeof setTimeout>;
   private retryDelay = 500;
   private requests = 0;
   private registering = false;
@@ -48,6 +51,7 @@ export class PersonalDeviceDirectory {
   start(): void {
     window.addEventListener('pagehide', this.suspend);
     window.addEventListener('pageshow', this.resume);
+    window.addEventListener('online', this.retryOnline);
     this.resume();
   }
 
@@ -56,6 +60,7 @@ export class PersonalDeviceDirectory {
     this.lifetime.abort();
     window.removeEventListener('pagehide', this.suspend);
     window.removeEventListener('pageshow', this.resume);
+    window.removeEventListener('online', this.retryOnline);
     this.suspend();
     clearInterval(this.statusTimer);
     this.listeners.clear();
@@ -69,11 +74,11 @@ export class PersonalDeviceDirectory {
       return;
     }
     if (!this.send({ type: 'connect', targetId, relayOnly })) { this.set({ error: 'offline' }); return; }
-    this.set({ connecting: true, error: undefined });
+    this.set({ connecting: true, error: undefined, sessionEnded: undefined });
     this.connectTimer = setTimeout(() => this.set({ connecting: false, error: 'offline' }), 12_000);
   }
 
-  stop(): void { this.endSession('stopped', true); }
+  stop(): void { this.endSession('stopped', true, true); }
 
   async enroll(): Promise<void> {
     const { nativeHost } = this.options, current = this.registration;
@@ -198,24 +203,30 @@ export class PersonalDeviceDirectory {
     url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
     url.searchParams.set('handover', '1');
     url.searchParams.set('quality-handover', '1');
+    url.searchParams.set('resume', '1');
     if (this.options.transportHost) url.searchParams.set('punch', '1');
+    const resuming = this.session?.resumable ? this.session.id : undefined;
     const socket = this.socket = new WebSocket(url);
     socket.onopen = () => {
       if (this.socket === socket) this.send({ type: 'hello', deviceId: registration.device.id, key: registration.key,
-        acceptsControl: this.snapshot.nativeStatus?.ready === true });
+        acceptsControl: this.snapshot.nativeStatus?.ready === true,
+        ...(resuming && { resumeSessionId: resuming }) });
     };
     socket.onmessage = event => {
       if (this.socket !== socket || typeof event.data !== 'string' || event.data.length > P2P_MESSAGE_MAX_BYTES) return;
       try {
         const value: unknown = JSON.parse(event.data);
-        if (Value.Check(PersonalServerMessageSchema, value)) this.receive(value);
+        if (Value.Check(PersonalServerMessageSchema, value)) this.receive(value, resuming);
       } catch { /* A malformed frame has no authority to change a session. */ }
     };
     socket.onclose = event => {
       if (this.socket !== socket) return;
       this.socket = undefined;
-      this.endSession('offline', false);
-      this.set({ online: false, connecting: false, error: 'offline' });
+      const transient = ![4003, 4004, 4009, 1008].includes(event.code);
+      if (transient && this.session?.resumable) this.waitForSessionNetwork();
+      else this.endSession('offline', false);
+      clearTimeout(this.connectTimer);
+      this.set({ online: false, connecting: false, error: this.session ? undefined : 'offline' });
       if (event.code === 4004) { this.removeLocalRegistration(registration.device.id); return; }
       if (event.code === 4003) { this.options.expired(); return; }
       if (event.code === 4009 || event.code === 1008 || this.suspended || this.lifetime.signal.aborted) return;
@@ -224,13 +235,23 @@ export class PersonalDeviceDirectory {
     };
   }
 
-  private receive(frame: PersonalServerMessage): void {
+  private receive(frame: PersonalServerMessage, resuming?: string): void {
     switch (frame.type) {
       case 'ready':
+        if (resuming && this.session?.id === resuming && frame.resumedSessionId !== resuming) this.endSession('offline', false);
         this.retryDelay = 500;
         this.set({ online: true, error: undefined });
         if (this.options.nativeHost) this.send({ type: 'availability', acceptsControl: this.snapshot.nativeStatus?.ready === true });
         void this.refresh();
+        return;
+      case 'session-network':
+        if (this.session?.id !== frame.sessionId) return;
+        if (frame.state === 'reconnecting') this.waitForSessionNetwork();
+        else {
+          clearTimeout(this.reconnectDeadline);
+          this.reconnectDeadline = undefined;
+          this.session.resumeNetwork();
+        }
         return;
       case 'devices-changed': void this.refresh(); return;
       case 'session': {
@@ -246,7 +267,8 @@ export class PersonalDeviceDirectory {
           changed: () => this.publishSession(),
           ended: reason => this.endSession(reason, true)
         });
-        this.set({ connecting: false, error: undefined });
+        this.set({ connecting: false, error: undefined, sessionEnded: undefined });
+        this.setNativeSessionActive(true);
         this.publishSession();
         session.start();
         return;
@@ -265,16 +287,30 @@ export class PersonalDeviceDirectory {
 
   private publishSession(): void {
     const session = this.session;
-    this.set({ active: session && { role: session.role, peer: session.peer, viewer: session.getPlayback() } });
+    this.set({ active: session && { role: session.role, peer: session.peer, viewer: session.getPlayback(),
+      reconnecting: session.pausedNetwork, locked: session.lockedDesktop } });
   }
 
-  private endSession(reason: 'offline' | 'stopped' | 'unavailable', notify: boolean): void {
+  private waitForSessionNetwork(): void {
+    this.session?.pauseNetwork();
+    this.reconnectDeadline ??= setTimeout(() => this.endSession('offline', false), 25_000);
+  }
+
+  private setNativeSessionActive(active: boolean): void {
+    const host = this.options.transportHost ?? this.options.nativeHost;
+    void host?.request('personal.sessionState', { active }).catch(() => undefined);
+  }
+
+  private endSession(reason: 'offline' | 'stopped' | 'unavailable', notify: boolean, quiet = false): void {
     const session = this.session;
     if (!session) return;
     this.session = undefined;
+    clearTimeout(this.reconnectDeadline);
+    this.reconnectDeadline = undefined;
     if (notify && reason !== 'offline') this.send({ type: 'end', sessionId: session.id, reason });
     session.close();
-    this.set({ active: undefined, connecting: false, ...(reason === 'stopped' ? {} : { error: reason }) });
+    this.setNativeSessionActive(false);
+    this.set({ active: undefined, connecting: false, sessionEnded: quiet ? undefined : reason });
   }
 
   private send(data: PersonalClientMessage): boolean {
@@ -306,7 +342,7 @@ export class PersonalDeviceDirectory {
         accountId: this.account.id, deviceId: this.registration.device.id
       }, { timeoutMs: 3_000 }).catch(() => undefined);
     }
-    this.endSession('stopped', true);
+    this.endSession('stopped', true, true);
     const socket = this.socket;
     this.socket = undefined;
     socket?.close();
@@ -316,5 +352,9 @@ export class PersonalDeviceDirectory {
   private resume = (): void => {
     this.suspended = false;
     this.retry();
+  };
+
+  private retryOnline = (): void => {
+    if (!this.snapshot.online) this.retry();
   };
 }

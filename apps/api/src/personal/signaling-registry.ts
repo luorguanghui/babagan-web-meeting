@@ -23,6 +23,8 @@ interface Connection {
   punchRequested: boolean;
   handoverRequested: boolean;
   qualityHandoverRequested: boolean;
+  resumeRequested: boolean;
+  detachedUntil?: number;
   observedIp?: string;
   auth: AccountSession;
   device?: PersonalDeviceRecord;
@@ -46,6 +48,8 @@ interface LiveSession {
   viewer: Connection;
   relayOnly: boolean;
   punch: boolean;
+  resumable?: true;
+  locked?: boolean;
   generation?: string;
   enhancedOffer?: string;
   requestedRoute?: 'turn' | 'ipv4-direct';
@@ -67,6 +71,7 @@ const messageWindowMs = 10_000;
 const maxMessagesPerWindow = 160;
 const pingIntervalMs = 15_000;
 const ticketTtlMs = 60_000;
+const reconnectGraceMs = 20_000;
 
 export class PersonalSignalingRegistry {
   private punch?: PunchCoordinator;
@@ -96,10 +101,10 @@ export class PersonalSignalingRegistry {
   }
 
   attach(socket: WebSocket, auth: AccountSession, punchRequested = false, observedIp?: string,
-    handoverRequested = false, qualityHandoverRequested = false): void {
+    handoverRequested = false, qualityHandoverRequested = false, resumeRequested = false): void {
     const now = this.accounts.clock.now();
     const connection: Connection = {
-      socket, auth, acceptsControl: false, punchRequested, observedIp, handoverRequested, qualityHandoverRequested,
+      socket, auth, acceptsControl: false, punchRequested, observedIp, handoverRequested, qualityHandoverRequested, resumeRequested,
       helloDeadline: now + messageWindowMs, nextPingAt: now + pingIntervalMs,
       waitingForPong: false, windowStartedAt: now, messageCount: 0
     };
@@ -138,7 +143,7 @@ export class PersonalSignalingRegistry {
   }
 
   disconnectAccountSession(tokenHash: string): void {
-    for (const connection of this.sockets) {
+    for (const connection of new Set([...this.sockets, ...this.devices.values()])) {
       if (connection.auth.tokenHash === tokenHash) this.disconnect(connection, closeCode.unauthorized);
     }
   }
@@ -162,7 +167,7 @@ export class PersonalSignalingRegistry {
   }
 
   renewHost(input: VerifyPersonalHost): boolean {
-    const proof = this.currentHostSession(input)?.leaseProof;
+    const proof = this.currentHostSession(input, true)?.leaseProof;
     return proof !== undefined && this.matchesProof(proof, input.ticket);
   }
 
@@ -211,17 +216,21 @@ export class PersonalSignalingRegistry {
 
   close(): void {
     clearInterval(this.heartbeat);
-    for (const connection of this.sockets) {
-      this.disconnect(connection);
+    for (const connection of new Set([...this.sockets, ...this.devices.values()])) {
+      this.disconnect(connection, 1001);
       connection.socket.terminate();
     }
   }
 
-  private currentHostSession(input: VerifyPersonalHost): LiveSession | undefined {
+  private currentHostSession(input: VerifyPersonalHost, renewing = false): LiveSession | undefined {
     const session = this.sessions.get(input.sessionId);
+    const authorized = (connection: Connection) => this.accounts.isSessionActive(connection.auth)
+      && (this.isBoundToAccount(connection, input.accountId)
+      || !!(renewing && session?.resumable && connection.detachedUntil && connection.detachedUntil > this.accounts.clock.now()
+        && connection.device && this.devices.get(connection.device.id) === connection
+        && this.accountId(connection) === input.accountId && this.accounts.findDevice(input.accountId, connection.device.id)));
     if (!session || session.host.device?.id !== input.deviceId
-      || !this.isBoundToAccount(session.host, input.accountId)
-      || !this.isBoundToAccount(session.viewer, input.accountId)) return undefined;
+      || ![session.host, session.viewer].every(authorized)) return undefined;
     return session;
   }
 
@@ -287,11 +296,29 @@ export class PersonalSignalingRegistry {
     }
 
     const previous = this.devices.get(device.id);
-    if (previous) this.disconnect(previous, closeCode.replaced, false);
+    const session = previous?.session;
+    const canResume = connection.resumeRequested && session?.resumable && session.leaseProof
+      && input.resumeSessionId === session.id && previous?.auth.tokenHash === connection.auth.tokenHash
+      && (previous.detachedUntil === undefined || previous.detachedUntil > this.accounts.clock.now())
+      && this.accounts.isSessionActive(previous.auth);
+    if (previous && canResume) {
+      this.disconnect(previous);
+      previous.socket.close(closeCode.replaced);
+      if (session.host === previous) session.host = connection;
+      else session.viewer = connection;
+      previous.session = undefined;
+      connection.session = session;
+    } else if (previous) this.disconnect(previous, closeCode.replaced, false);
     connection.device = device;
     connection.acceptsControl = device.platform === 'windows' && input.acceptsControl;
     this.devices.set(device.id, connection);
-    this.send(connection, { type: 'ready' });
+    this.send(connection, { type: 'ready', ...(canResume && { resumedSessionId: session.id }) });
+    if (canResume && this.sockets.has(session.host) && this.sockets.has(session.viewer)) {
+      if (session.locked) this.send(session.viewer, { type: 'desktop-lock', sessionId: session.id, locked: true });
+      for (const member of [session.host, session.viewer]) {
+        this.send(member, { type: 'session-network', sessionId: session.id, state: 'resumed' });
+      }
+    }
     this.devicesChanged(accountId);
   }
 
@@ -333,6 +360,7 @@ export class PersonalSignalingRegistry {
     const qualitySupported = host.qualityHandoverRequested && viewer.qualityHandoverRequested;
     const session: LiveSession = {
       id: sessionId, host, viewer, relayOnly, punch: false, transports: new Map(),
+      ...(host.resumeRequested && viewer.resumeRequested && { resumable: true as const }),
       handover: !relayOnly && host.handoverRequested && viewer.handoverRequested ? new RouteHandover(qualitySupported) : undefined,
       ticket: { hash: Buffer.from(hashSessionToken(rawTicket), 'hex'), expiresAt: now + ticketTtlMs }
     };
@@ -340,7 +368,7 @@ export class PersonalSignalingRegistry {
     host.session = session;
     viewer.session = session;
     session.punch = !!this.punch?.available(sessionId, targetId) && this.punch.available(sessionId, viewerId);
-    const capabilities = { ...(session.punch && { punch: true as const }),
+    const capabilities = { ...(session.punch && { punch: true as const }), ...(session.resumable && { resumable: true as const }),
       ...(session.handover && { routeHandover: true as const,
         ...(qualitySupported && { qualityHandover: true as const }) }) };
 
@@ -373,6 +401,17 @@ export class PersonalSignalingRegistry {
     }
     const isHost = session.host === sender;
     const peer = isHost ? session.viewer : session.host;
+
+    if (message.type === 'end') {
+      this.end(session, message.reason);
+      return;
+    }
+    if (message.type === 'desktop-lock') {
+      if (!session.resumable || !isHost) { this.error(sender, 'forbidden'); return; }
+      session.locked = message.locked;
+      this.send(peer, message);
+      return;
+    }
     if (!this.isLive(peer)) return;
 
     if (message.type === 'ice-servers') {
@@ -380,10 +419,6 @@ export class PersonalSignalingRegistry {
       return;
     }
 
-    if (message.type === 'end') {
-      this.end(session, message.reason);
-      return;
-    }
     if ((!isHost && (message.type === 'offer' || message.type === 'video-resolution-state'))
       || (isHost && (message.type === 'answer' || message.type === 'media-ready' || message.type === 'retry' || message.type === 'video-resolution' || message.type === 'route-handover'))
       || (session.relayOnly && message.type === 'retry' && 'route' in message && message.route === 'ipv4-direct')) {
@@ -397,7 +432,7 @@ export class PersonalSignalingRegistry {
         return;
       }
       if (!session.handover?.control(message)) return;
-      if (!this.send(peer, message)) { this.end(session, 'offline'); return; }
+      if (!this.send(peer, message)) { this.disconnect(peer); return; }
       if (message.action === 'select' && !message.keepProbing) {
         this.punch?.select(session.id, sharerId, viewerId, message.generation);
         if (message.generation !== session.generation) {
@@ -449,7 +484,7 @@ export class PersonalSignalingRegistry {
       } else if (state?.answer(generation, message.sdp, !!message.punch) === false) return;
       const outgoing = { ...message };
       if (!enabled) delete outgoing.punch;
-      if (!this.send(peer, outgoing)) { this.end(session, 'offline'); return; }
+      if (!this.send(peer, outgoing)) { this.disconnect(peer); return; }
       if (session.punch) {
         if (message.type === 'offer') {
           if (supplemental) session.supplementalEnhanced = enabled ? generation : undefined;
@@ -478,6 +513,9 @@ export class PersonalSignalingRegistry {
     session.leaseProof = undefined;
     for (const connection of [session.host, session.viewer]) {
       connection.session = undefined;
+      if (connection.detachedUntil && connection.device && this.devices.get(connection.device.id) === connection) {
+        this.devices.delete(connection.device.id);
+      }
       this.send(connection, { type: 'ended', sessionId: session.id, reason });
     }
   }
@@ -521,10 +559,22 @@ export class PersonalSignalingRegistry {
   }
 
   private disconnect(connection: Connection, code?: number, notify = true): void {
-    if (!this.sockets.delete(connection)) return;
+    const wasLive = this.sockets.delete(connection);
+    if (!wasLive && (code === undefined || !connection.detachedUntil)) return;
     const { device, session, socket } = connection;
-    if (device) this.devices.delete(device.id);
-    if (session) this.end(session, 'offline');
+    if (wasLive && code === undefined && device && session?.resumable && session.leaseProof
+      && this.accounts.isSessionActive(connection.auth)) {
+      connection.detachedUntil = this.accounts.clock.now() + reconnectGraceMs;
+      this.punch?.remove(session.id);
+      for (const id of session.transports.keys()) this.clearTransport(session, id);
+      session.handover?.reset();
+      session.generation = session.enhancedOffer = session.supplementalEnhanced = session.requestedRoute = undefined;
+      const peer = session.host === connection ? session.viewer : session.host;
+      this.send(peer, { type: 'session-network', sessionId: session.id, state: 'reconnecting' });
+    } else {
+      if (device && this.devices.get(device.id) === connection) this.devices.delete(device.id);
+      if (session) this.end(session, 'offline');
+    }
     if (code !== undefined) socket.close(code);
     if (device) {
       try { this.accounts.touchDevice(this.accountId(connection), device.id); }
@@ -535,6 +585,11 @@ export class PersonalSignalingRegistry {
 
   private sweep(): void {
     const now = this.accounts.clock.now();
+    for (const connection of this.devices.values()) {
+      if (connection.detachedUntil && (connection.detachedUntil <= now || !this.accounts.isSessionActive(connection.auth))) {
+        this.disconnect(connection, 1001);
+      }
+    }
     for (const connection of this.sockets) {
       if (!this.isLive(connection)) continue;
       if (!connection.device && connection.helloDeadline <= now) {

@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using System.IO;
 using System.Net;
 using System.Security.Cryptography;
@@ -17,13 +18,15 @@ namespace Babagan {
       }
     }
     static int count;
-    static void Check(bool valid, string name) { if (!valid) throw new Exception(name); count++; }
+    static void Check(bool valid, string name) { if (!valid) { Console.Error.WriteLine(name); throw new Exception(name); } count++; }
     static void Reject(Action action, string name) { bool rejected = false; try { action(); } catch (Exception) { rejected = true; } Check(rejected, name); }
     static string Envelope(ClientRelease release, RSACryptoServiceProvider rsa, string keyId) {
       var bytes = Encoding.UTF8.GetBytes(Package.Json().Serialize(release));
       return Package.Json().Serialize(new UpdateEnvelope { schema = 1, keyId = keyId, payloadBase64 = Convert.ToBase64String(bytes), signatureBase64 = Convert.ToBase64String(rsa.SignData(bytes, CryptoConfig.MapNameToOID("SHA256"))) });
     }
     [STAThread] static int Main(string[] args) {
+      if (args.Length == 2 && args[0] == "--health-file") return FixtureHealth(args[1]);
+      if (args.Length == 2 && args[0] == "--restart-fixture") return FixtureRestart(args[1]);
       var root = Path.GetFullPath(args[0]); Directory.CreateDirectory(root);
       const string connect = "CONNECT meet.babagan.cloud:443 HTTP/1.1\r\n";
       const string credentials = "Basic dGVzdDpzZWNyZXQ=";
@@ -129,6 +132,17 @@ namespace Babagan {
       Reject(() => VersionStore.Activate(root, second, "0.2.0", 2, false, false), "Failed release retried");
       Reject(() => VersionStore.Validate(root, new InstalledVersion { current = "versions/../other" }), "Malformed pointer accepted");
       CheckInstallationCleanup(root);
+      CheckRestartDeferral(root);
+      if (args.Length == 2) {
+        try {
+          CheckRestartProcess(root, args[1], false, "tray");
+          CheckRestartProcess(root, args[1], true, "window");
+          CheckRestartProcess(root, args[1], false, "busy");
+        } catch (Exception error) {
+          Console.Error.WriteLine(error.GetType().Name + ": " + error.Message);
+          return 1;
+        }
+      }
       Console.WriteLine("PASS: " + count + " update signature, origin, path, activity, replay and rollback checks"); return 0;
     }
 
@@ -213,6 +227,91 @@ namespace Babagan {
         "A stale archive was not removed on retry or unrelated downloads were touched");
     }
 
+    static void CheckRestartDeferral(string root) {
+      var install = Package.Child(root, "restart-install");
+      var first = "versions/0.1.0-aaaaaaaa";
+      var second = "versions/0.2.0-bbbbbbbb";
+      WriteTestVersion(install, first, "0.1.0", 1);
+      WriteTestVersion(install, second, "0.2.0", 2);
+      VersionStore.Activate(install, first, "0.1.0", 1, false, false);
+      VersionStore.Healthy(install, VersionStore.Read(install));
+      var pending = Package.Child(install, "pending.json");
+      Package.AtomicJson(pending, new PendingUpdate { relative = second, version = "0.2.0", sequence = 2 });
+      bool busy = true;
+      int handoffs = 0;
+      var updater = new ClientUpdater(install, Package.Child(install, first), () => busy, (_, __) => {}, token => {
+        handoffs++; return Task.FromResult(false);
+      });
+      updater.TryActivate(CancellationToken.None).GetAwaiter().GetResult();
+      Check(handoffs == 0 && updater.State.state == "ready" && VersionStore.Read(install).current == first, "Busy client activated a staged update");
+      busy = false;
+      updater.TryActivate(CancellationToken.None).GetAwaiter().GetResult();
+      Check(handoffs == 1 && File.Exists(pending) && VersionStore.Read(install).current == first, "An open application changed the version pointer before a successful handoff");
+    }
+
+    static void CheckRestartProcess(string root, string bootstrap, bool rejectNewClient, string mode) {
+      var install = Package.Child(root, "restart-" + mode);
+      var first = "versions/0.1.0-aaaaaaaa";
+      var second = "versions/0.2.0-bbbbbbbb";
+      string fixture = Path.GetFullPath(Environment.GetCommandLineArgs()[0]);
+      foreach (var version in new[] { first, second }) {
+        WriteTestVersion(install, version, version == first ? "0.1.0" : "0.2.0", version == first ? 1 : 2);
+        File.Copy(fixture, Package.Child(install, version + "/Babagan.Client.exe"), true);
+      }
+      var launcher = Package.Child(install, first + "/Babagan.exe");
+      File.Copy(bootstrap, launcher);
+      if (rejectNewClient) File.WriteAllText(Package.Child(install, second + "/reject"), "");
+      VersionStore.Activate(install, first, "0.1.0", 1, false, false);
+      VersionStore.Healthy(install, VersionStore.Read(install));
+      var pending = Package.Child(install, "pending.json");
+      Package.AtomicJson(pending, new PendingUpdate { relative = second, version = "0.2.0", sequence = 2 });
+      using (var old = Process.Start(new ProcessStartInfo(Package.Child(install, first + "/Babagan.Client.exe"),
+          "--restart-fixture " + mode) { UseShellExecute = false, CreateNoWindow = true })) {
+        Check(old.WaitForExit(10000) && old.ExitCode == 0, "The old client failed to finish a clean handoff");
+      }
+      using (var gate = new Mutex(false, Package.MutexName + ".bootstrap")) {
+        if (!gate.WaitOne(10000)) throw new TimeoutException("Bootstrap did not finish the update check");
+        gate.ReleaseMutex();
+      }
+      string expected = (rejectNewClient ? "0.1.0" : "0.2.0") + "/" + mode;
+      var started = Package.Child(install, "started.txt");
+      var installed = VersionStore.Read(install);
+      if (mode == "busy") {
+        Check(installed.current == first && installed.sequence == 1 && !File.Exists(started) && File.Exists(pending),
+          "Activity starting during the handoff stopped the client or changed the pending update");
+      } else {
+        Check(installed.sequence == 2 && !installed.pendingHealth && File.Exists(started) &&
+          File.ReadAllText(started) == expected && !File.Exists(pending) &&
+          installed.current == (rejectNewClient ? first : second),
+          "Bootstrap launched the wrong client or lost the original window visibility");
+      }
+    }
+
+    static int FixtureRestart(string mode) {
+      var directory = AppDomain.CurrentDomain.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar);
+      var root = Path.GetDirectoryName(Path.GetDirectoryName(directory));
+      var previous = VersionStore.Read(root).current;
+      bool asked = false, closed = false, wasUnchanged = false;
+      bool accepted = UpdateRestart.Request(directory, () => { asked = true; return mode != "busy"; }, () => mode == "tray", () => {
+        closed = true;
+        wasUnchanged = VersionStore.Read(root).current == previous;
+        File.WriteAllText(Package.Child(root, "old-exiting.txt"), "closed");
+      }, CancellationToken.None).GetAwaiter().GetResult();
+      if (mode == "busy") return asked && !accepted && !closed ? 0 : 1;
+      return accepted && wasUnchanged ? 0 : 1;
+    }
+
+    static int FixtureHealth(string health) {
+      var directory = AppDomain.CurrentDomain.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar);
+      var root = Path.GetDirectoryName(Path.GetDirectoryName(directory));
+      if (File.Exists(Package.Child(directory, "reject")) || !File.Exists(Package.Child(root, "old-exiting.txt"))) return 1;
+      var receipt = Package.Json().Deserialize<InstalledReceipt>(File.ReadAllText(Package.Child(directory, "release.json")));
+      string mode = Environment.GetEnvironmentVariable(Package.StartInTrayVariable) == "1" ? "tray" : "window";
+      File.WriteAllText(Package.Child(root, "started.txt"), receipt.version + "/" + mode);
+      File.WriteAllText(health, "ready");
+      Thread.Sleep(1200);
+      return 0;
+    }
     static void WriteTestVersion(string root, string relative, string version, long sequence) {
       Directory.CreateDirectory(Package.Child(root, relative));
       File.WriteAllText(Package.Child(root, relative + "/Babagan.Client.exe"), "fixture");

@@ -68,7 +68,7 @@ class VideoPeer extends EventTarget {
   }
 }
 
-function viewerSession(transportHost?: ClientHost) {
+function viewerSession(transportHost?: ClientHost, resumable = false) {
   vi.useFakeTimers();
   const peers: VideoPeer[] = [];
   vi.stubGlobal('RTCPeerConnection', class extends VideoPeer {
@@ -78,7 +78,7 @@ function viewerSession(transportHost?: ClientHost) {
   const send = vi.fn<(message: PersonalClientMessage) => boolean>().mockReturnValue(true);
   const session = new PersonalRemoteSession({
     type: 'session', sessionId, role: 'viewer', peer: windows, relayOnly: false, iceServers: [],
-    ...(transportHost && { punch: true as const })
+    ...(transportHost && { punch: true as const }), ...(resumable && { resumable: true as const })
   }, { account, device: android, transportHost, changed: vi.fn(), ended, send });
   ended.mockImplementation(() => session.close());
   session.start();
@@ -220,5 +220,30 @@ it('ends an explicitly stopped active session immediately', async () => {
     session.getPlayback()?.controller.stop();
 
     expect(ended).toHaveBeenCalledExactlyOnceWith('stopped');
+  } finally { session.close(); }
+});
+
+it.each(['network', 'desktop'] as const)('pauses input during %s interruption and grants it only on new playback', async mode => {
+  const { session, offer, present, ended, send } = viewerSession(undefined, true);
+  try {
+    const original = await offer('old');
+    const oldStream = await present(original, 'old');
+    original.control.receive({ type: 'granted', id: original.control.requests[0].id });
+    expect(session.getPlayback()?.control?.phase).toBe('active');
+    if (mode === 'desktop') await session.receive({ type: 'desktop-lock', sessionId, locked: true });
+    else session.pauseNetwork();
+    await vi.advanceTimersByTimeAsync(mode === 'desktop' ? 45_000 : 8_000);
+    expect(session.getPlayback()?.stream).toBe(oldStream);
+    expect(session.getPlayback()?.control?.phase).not.toBe('active');
+    expect(ended).not.toHaveBeenCalled();
+    if (mode === 'desktop') await session.receive({ type: 'desktop-lock', sessionId, locked: false });
+    else session.resumeNetwork();
+    expect(send).toHaveBeenCalledWith({ type: 'retry', sessionId });
+    const replacement = await offer('fresh');
+    expect(replacement.control.requests).toHaveLength(0);
+    await present(replacement, 'fresh');
+    expect(replacement.control.requests).toHaveLength(1);
+    replacement.control.receive({ type: 'granted', id: replacement.control.requests[0].id });
+    expect(session.getPlayback()?.control?.phase).toBe('active');
   } finally { session.close(); }
 });

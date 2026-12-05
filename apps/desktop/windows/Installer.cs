@@ -78,7 +78,7 @@ namespace Babagan {
               ? "安装完成，高权限远控服务（UAC/管理员窗口穿透）已就绪。"
               : (installService.Checked
                 ? "客户端安装完成（未启用高权限远控服务，可随时在客户端底部状态栏启用）。"
-                : "安装完成。更新会在会议结束后准备，退出并重新启动客户端后生效。");
+                : "安装完成。客户端会在空闲时自动安装更新并重启。");
             install.Text = "打开 Babagan";
           } catch (OperationCanceledException) { status.Text = "安装已取消。"; }
           catch (Exception error) { status.Text = "安装未完成，可以重试。"; MessageBox.Show(error.Message, "Babagan", MessageBoxButtons.OK, MessageBoxIcon.Error); }

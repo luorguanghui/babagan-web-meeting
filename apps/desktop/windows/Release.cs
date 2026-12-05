@@ -45,7 +45,9 @@ namespace Babagan {
     }
     internal static InstalledVersion Read(string root) {
       var path = Package.Child(root, "current.json"); if (!File.Exists(path)) return null;
-      var value = Package.Json().Deserialize<InstalledVersion>(File.ReadAllText(path));
+      InstalledVersion value;
+      using (var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+      using (var reader = new StreamReader(input)) value = Package.Json().Deserialize<InstalledVersion>(reader.ReadToEnd());
       Validate(root, value); return value;
     }
     internal static void Validate(string root, InstalledVersion value) {
@@ -75,5 +77,28 @@ namespace Babagan {
       Package.AtomicJson(Package.Child(root, "current.json"), new InstalledVersion { current = failed.previous, version = release.version, sequence = failed.sequence, pendingHealth = false }); return true;
     }
   }
-  internal sealed class InstalledReceipt { public string version; public long sequence; }
+  internal sealed class InstalledReceipt {
+    public string version; public long sequence;
+    internal static void Validate(string directory, string expectedVersion, long expectedSequence) {
+      var path = Package.Child(directory, "release.json");
+      if (!File.Exists(path) || new FileInfo(path).Length > 4096) throw new InvalidDataException("客户端版本回执缺失或无效。");
+      var receipt = Package.Json().Deserialize<InstalledReceipt>(File.ReadAllText(path));
+      if (receipt == null || receipt.version != expectedVersion || receipt.sequence != expectedSequence)
+        throw new InvalidDataException("客户端安装包版本与签名发布清单不一致。");
+    }
+  }
+  internal sealed class PendingUpdate {
+    public string relative; public string version; public long sequence;
+    internal static PendingUpdate Read(string root) {
+      var path = Package.Child(root, "pending.json");
+      if (!File.Exists(path)) return null;
+      if (new FileInfo(path).Length > 4096) throw new InvalidDataException("更新指针无效。");
+      var update = Package.Json().Deserialize<PendingUpdate>(File.ReadAllText(path));
+      if (update == null || update.sequence < 1 || update.sequence > 9007199254740991L ||
+          !VersionStore.IsVersionDirectory(update.relative) ||
+          update.relative.Substring(0, update.relative.LastIndexOf('-')) != "versions/" + update.version)
+        throw new InvalidDataException("更新指针无效。");
+      return update;
+    }
+  }
 }

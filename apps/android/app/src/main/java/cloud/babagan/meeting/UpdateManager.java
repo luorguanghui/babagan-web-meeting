@@ -169,7 +169,7 @@ final class UpdateManager {
         try{
             PackageInstaller.SessionParams params=new PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL);
             params.setAppPackageName(activity.getPackageName());params.setSize(file.length());
-            if(Build.VERSION.SDK_INT>=31)params.setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_REQUIRED);
+            if(Build.VERSION.SDK_INT>=31)params.setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED);
             sessionId=installer.createSession(params);
             PackageInstaller.Session session=installer.openSession(sessionId);
             try(InputStream input=new FileInputStream(file);OutputStream output=session.openWrite("Babagan.apk",0,file.length())){
@@ -179,7 +179,7 @@ final class UpdateManager {
             main.post(()->{
                 try{
                     if(closed||busy.getAsBoolean()){installer.abandonSession(preparedId);installing=false;return;}
-                Intent result=new Intent(activity,UpdateInstallReceiver.class).setAction("cloud.babagan.meeting.UPDATE_RESULT");
+                Intent result=new Intent(activity,UpdateInstallReceiver.class).setAction(UpdateInstallReceiver.ACTION);
                 int flags=PendingIntent.FLAG_UPDATE_CURRENT|(Build.VERSION.SDK_INT>=31?PendingIntent.FLAG_MUTABLE:0);
                 PendingIntent callback=PendingIntent.getBroadcast(activity,preparedId,result,flags);
                 session.commit(callback.getIntentSender());

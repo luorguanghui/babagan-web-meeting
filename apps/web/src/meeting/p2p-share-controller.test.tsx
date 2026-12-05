@@ -481,7 +481,9 @@ describe('p2p share controller', () => {
       await vi.advanceTimersByTimeAsync(0);
       const direct = sockets[1];
       direct.open();
-      expect(direct.commands[0]).toMatchObject({ iceServers: [{ urls: ['stun:[2606:4700::1]:3478'] }] });
+      expect(active.commands).toContainEqual({ type: 'bitrate', maxBitrate: 4_000_000 });
+      expect(direct.commands[0]).toMatchObject({ maxBitrate: 4_000_000,
+        iceServers: [{ urls: ['stun:[2606:4700::1]:3478'] }] });
       direct.receive({ type: 'offer', sdp: candidateSdp });
       const [, offer, generation] = vi.mocked(signaling.sendOffer).mock.lastCall!;
       expect(offer).toContain('a=x-babagan-ice-route:ipv6-direct');
@@ -531,6 +533,31 @@ describe('p2p share controller', () => {
       expect(alternate.remoteDescriptions[0].sdp).toBe(mediaSdp);
       expect(signaling.registerPunch).toHaveBeenLastCalledWith(identity, generation, 'sharer', offer, expect.any(Object), true);
       expect(primary.closed).toBe(false);
+    } finally { await controller.stop(); }
+  });
+
+  it('shares one viewer bitrate cap between simultaneous browser routes and restores it after selection', async () => {
+    const { controller, signaling } = makeHarness({ onPcCreated: pc => {
+      pc.createOffer.mockResolvedValue({ type: 'offer', sdp: mediaSdp });
+    } });
+    signaling.supportsHandover = () => true;
+    signaling.supportsQualityHandover = () => true;
+    const [{ identity }] = viewers;
+    try {
+      await controller.start(makeStream(), shareOptions, viewers.slice(0, 2));
+      const generation = vi.mocked(signaling.sendOffer).mock.calls.find(([peer]) => peer === identity)?.[2];
+      if (!generation) throw new Error('No offer for the first viewer');
+      controller.handleHandover(identity, { action: 'prepare', generation, route: 'ipv6-direct', qualityProbe: true,
+        attemptId: '99101010-a101-4101-8101-010101010103' });
+      await vi.advanceTimersByTimeAsync(0);
+
+      const [selected, otherViewer, alternate] = FakeRTCPeerConnection.instances;
+      expect([selected, otherViewer, alternate].map(senderMaxBitrate)).toEqual([4_000_000, 8_000_000, 4_000_000]);
+
+      controller.handleHandover(identity, { action: 'select', generation });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(alternate.closed).toBe(true);
+      expect([selected, otherViewer].map(senderMaxBitrate)).toEqual([8_000_000, 8_000_000]);
     } finally { await controller.stop(); }
   });
 

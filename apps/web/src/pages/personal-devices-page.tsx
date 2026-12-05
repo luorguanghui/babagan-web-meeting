@@ -79,7 +79,9 @@ export function PersonalDevicesPage() {
       : <>
         {active && <section className="personal-session" aria-label={t('personal.session')}>
           <div className="personal-section-header">
-            <div><h1 id="device-library-heading">{active.peer.label}</h1><p role="status">{active.role === 'host' ? t('personal.isControlled')
+            <div><h1 id="device-library-heading">{active.peer.label}</h1><p role="status">{active.reconnecting ? t('personal.reconnecting')
+              : active.locked ? t('personal.desktopLocked') : viewer?.recovering ? t('personal.recoveringControl')
+              : active.role === 'host' ? t('personal.isControlled')
               : control?.phase === 'active'
                 ? t(viewer?.transport === 'turn' ? 'personal.connectedRelay' : viewer?.transport === 'p2p' ? 'personal.connectedDirect' : 'personal.connected')
                 : t(viewer?.controlBlocked ? 'personal.controlNotGranted' : 'personal.connecting')}</p></div>
@@ -157,6 +159,7 @@ export function PersonalDevicesPage() {
             {t(snapshot.enrolling ? 'personal.enrolling' : readiness?.enrolled ? 'personal.finishSetup' : 'personal.enroll')}
           </button>}
         </section>}
+        {snapshot.sessionEnded && <p className="message notice" role="alert">{t(`personal.ended.${snapshot.sessionEnded}`)}</p>}
         {snapshot.error && <div className="message error" role="alert">
           <p>{t(`personal.error.${snapshot.error}`)}</p>
           {snapshot.error === 'revoked' ? <button className="secondary" type="button"

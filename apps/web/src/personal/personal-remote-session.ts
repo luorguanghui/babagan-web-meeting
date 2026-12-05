@@ -39,6 +39,8 @@ export interface PersonalViewerSnapshot {
   pendingVideoHeight?: NativeCaptureVideoHeight;
   videoHeightFailed: boolean;
   improvingRoute?: boolean;
+  recovering: boolean;
+  desktopLocked: boolean;
   setVideoHeight(height: NativeCaptureVideoHeight): void;
   getVideoStatsSource(): P2pViewerVideoStatsSource | undefined;
   punch?: PunchCoordinator;
@@ -66,6 +68,8 @@ export class PersonalRemoteSession {
   private peerRecoveryRevision = 0;
   private controlBlocked = false;
   private recovering = false;
+  private networkPaused = false;
+  private desktopLocked = false;
   private deadline: ReturnType<typeof setTimeout>;
   private controlRetryTimer?: ReturnType<typeof setTimeout>;
   private iceServers: RTCIceServer[];
@@ -105,6 +109,60 @@ export class PersonalRemoteSession {
     this.scheduleIceRefresh();
   }
 
+  get resumable(): boolean { return this.attachment.resumable === true; }
+  get pausedNetwork(): boolean { return this.networkPaused; }
+  get lockedDesktop(): boolean { return this.desktopLocked; }
+
+  pauseNetwork(): void {
+    if (this.networkPaused || this.lifetime.signal.aborted) return;
+    this.networkPaused = true;
+    this.pauseControl();
+    this.punch?.coordinator.reset('signaling-disconnected');
+  }
+
+  resumeNetwork(): void {
+    if (!this.networkPaused || this.lifetime.signal.aborted) return;
+    this.networkPaused = false;
+    if (this.role === 'host' && this.resumable) {
+      this.options.send({ type: 'desktop-lock', sessionId: this.id, locked: this.desktopLocked });
+    }
+    if (!this.desktopLocked) this.resumeControl();
+    else this.options.changed();
+  }
+
+  private pauseControl(): void {
+    this.recovering = true;
+    this.requested = this.mediaReady = false;
+    this.presentedStream = undefined;
+    clearTimeout(this.deadline);
+    clearTimeout(this.controlRetryTimer);
+    this.controlRetryTimer = undefined;
+    this.remoteViewer?.setSignalingAvailable(false);
+    this.remoteHost?.setSignalingAvailable(false);
+    this.options.changed();
+  }
+
+  private resumeControl(): void {
+    this.remoteViewer?.setSignalingAvailable(true);
+    this.remoteHost?.setSignalingAvailable(true);
+    this.viewer?.setIceTransportPolicy(this.iceTransportPolicy);
+    clearTimeout(this.deadline);
+    this.deadline = setTimeout(this.controlRecoveryDeadline, CONTROL_RECOVERY_TIMEOUT_MS);
+    if (this.role === 'viewer') this.send({ type: 'retry', sessionId: this.id });
+    this.options.changed();
+  }
+
+  private setDesktopLocked(locked: boolean): void {
+    if (this.desktopLocked === locked || this.lifetime.signal.aborted) return;
+    this.desktopLocked = locked;
+    if (this.role === 'host' && this.resumable && !this.networkPaused) {
+      this.options.send({ type: 'desktop-lock', sessionId: this.id, locked });
+    }
+    if (locked) this.pauseControl();
+    else if (!this.networkPaused) this.resumeControl();
+    else this.options.changed();
+  }
+
   getPlayback(): PersonalViewerSnapshot | undefined {
     if (!this.viewer || !this.remoteViewer || !this.confirmPlayback) return undefined;
     return { controller: this.remoteViewer, transport: this.viewer.getState(),
@@ -113,6 +171,7 @@ export class PersonalRemoteSession {
       videoHeight: this.videoHeight, maxVideoHeight: this.maxVideoHeight, pendingVideoHeight: this.pendingVideoHeight,
       videoHeightFailed: this.videoHeightFailed, setVideoHeight: this.setVideoHeight, getVideoStatsSource: this.getVideoStatsSource,
       improvingRoute: this.viewer.isImprovingRoute(),
+      recovering: this.recovering, desktopLocked: this.desktopLocked,
       ...(this.punch && { punch: this.punch.coordinator }) };
   }
 
@@ -121,6 +180,9 @@ export class PersonalRemoteSession {
     try {
       const from = this.peer.id;
       switch (message.type) {
+        case 'desktop-lock':
+          if (this.role === 'viewer' && this.resumable) this.setDesktopLocked(message.locked);
+          break;
         case 'offer':
           this.punch?.offer(message);
           await this.viewer?.acceptOffer(from, message.sdp, message.generation);
@@ -193,9 +255,8 @@ export class PersonalRemoteSession {
   }
 
   private send = (message: PersonalSignal): boolean => {
-    if (this.lifetime.signal.aborted) return false;
+    if (this.lifetime.signal.aborted || this.networkPaused) return false;
     const sent = this.options.send(message);
-    if (!sent) this.end('unavailable');
     return sent;
   };
 
@@ -212,7 +273,7 @@ export class PersonalRemoteSession {
   }
 
   private sendHandover = (_peer: string, handover: P2pHandover): boolean =>
-    !this.lifetime.signal.aborted && !!this.attachment.routeHandover &&
+    !this.lifetime.signal.aborted && !this.networkPaused && !!this.attachment.routeHandover &&
     (handover.action !== 'prepare' || (!handover.qualityProbe && !handover.nativeOnly && handover.route !== 'ipv6-direct')
       || !!this.attachment.qualityHandover) &&
     this.options.send({ type: 'route-handover', sessionId: this.id, ...handover });
@@ -277,7 +338,7 @@ export class PersonalRemoteSession {
 
   private markTransportLoss = (): void => {
     const hostGrant = this.role === 'host' && this.remoteHost?.getSnapshot() !== undefined;
-    if (this.lifetime.signal.aborted || this.controlBlocked
+    if (this.lifetime.signal.aborted || this.networkPaused || this.desktopLocked || this.controlBlocked
       || (!this.requested && !this.controlled && !this.recovering && !hostGrant)) return;
     if (!this.recovering) {
       this.recovering = true;
@@ -293,6 +354,7 @@ export class PersonalRemoteSession {
       if (this.viewer) this.viewer.recoverControlLink();
       else this.share?.recoverControlLink?.(this.peer.id);
     }, CONTROL_RETRY_DELAY_MS);
+    this.options.changed();
   };
 
   private retryControl = (): void => {
@@ -307,6 +369,7 @@ export class PersonalRemoteSession {
   };
 
   private markControlActive(): void {
+    if (this.networkPaused || this.desktopLocked) return;
     this.controlled = true;
     this.recovering = false;
     clearTimeout(this.deadline);
@@ -377,7 +440,7 @@ export class PersonalRemoteSession {
           update();
         });
       },
-      onFallback: () => this.end('unavailable')
+      onFallback: () => { if (!this.networkPaused && !this.desktopLocked) this.end('unavailable'); }
     });
     const update = () => {
       if (this.lifetime.signal.aborted) return;
@@ -400,7 +463,8 @@ export class PersonalRemoteSession {
           return;
         }
       }
-      if (!this.requested && !this.controlBlocked && this.mediaReady && view?.control?.phase === 'ready' && view.stream && view.stream === this.presentedStream) {
+      if (!this.networkPaused && !this.desktopLocked && !this.requested && !this.controlBlocked
+        && this.mediaReady && view?.control?.phase === 'ready' && view.stream && view.stream === this.presentedStream) {
         this.requested = true;
         remote.request();
       }
@@ -421,6 +485,11 @@ export class PersonalRemoteSession {
     const { host, account, device } = this.options;
     if (host?.platform !== 'windows') { this.end('unavailable'); return; }
     const sessionId = this.id;
+    this.unsubscribe.push(host.subscribe(event => {
+      if (event.event === 'personal.desktop' && event.sessionId === sessionId && typeof event.locked === 'boolean') {
+        this.setDesktopLocked(event.locked);
+      }
+    }));
     try {
       const profile = screenShareQualityPresets.motion;
       const stream = await capturePersonalWindowsScreen(host, {
@@ -478,7 +547,7 @@ export class PersonalRemoteSession {
       }));
       this.screenEnded = () => this.end('stopped');
       track.addEventListener('ended', this.screenEnded, { once: true });
-      remote.setSignalingAvailable(true);
+      remote.setSignalingAvailable(!this.networkPaused && !this.desktopLocked);
       this.share = createP2pShareController({
         slug: sessionId,
         // The viewer's relay-only policy guarantees a TURN hop. The host can use
@@ -499,7 +568,7 @@ export class PersonalRemoteSession {
         isRemoteControlEngaged: remote.isEngagedOn,
         allowRelayedControl: true,
         onPeerRecovery: this.markTransportLoss,
-        onViewerFallback: () => this.end('unavailable')
+        onViewerFallback: () => { if (!this.networkPaused && !this.desktopLocked) this.end('unavailable'); }
       });
       await this.share.setExternalRawVideoDemand?.(false);
       if (this.lifetime.signal.aborted) return;

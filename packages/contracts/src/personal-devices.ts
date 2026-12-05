@@ -55,6 +55,7 @@ const CandidatesSchema = Type.Union([Type.String({ minLength: 1, maxLength: 8192
 const PersonalVideoHeightSchema = Type.Union([Type.Literal(1080), Type.Literal(2160)]);
 export const PersonalSignalSchema = Type.Union([
   p2pHandoverSchema({ type: Type.Literal('route-handover'), ...session }),
+  Type.Object({ type: Type.Literal('desktop-lock'), ...session, locked: Type.Boolean() }, exact),
   Type.Object({ type: Type.Literal('offer'), ...session, sdp, generation, punch: Type.Optional(Type.Literal(true)) }, exact),
   Type.Object({ type: Type.Literal('answer'), ...session, sdp, generation, punch: Type.Optional(Type.Literal(true)) }, exact),
   Type.Object({ type: Type.Literal('ice'), ...session, candidate: CandidatesSchema, generation }, exact),
@@ -70,7 +71,8 @@ export type PersonalSignal = Static<typeof PersonalSignalSchema>;
 const EndReasonSchema = Type.Union([Type.Literal('stopped'), Type.Literal('offline'), Type.Literal('unavailable')]);
 export const PersonalClientMessageSchema = Type.Union([
   Type.Object({ type: Type.Literal('punch'), ...session, message: P2pPunchClientMessageSchema }, exact),
-  Type.Object({ type: Type.Literal('hello'), deviceId: PersonalIdSchema, key: PersonalKeySchema, acceptsControl: Type.Boolean() }, exact),
+  Type.Object({ type: Type.Literal('hello'), deviceId: PersonalIdSchema, key: PersonalKeySchema, acceptsControl: Type.Boolean(),
+    resumeSessionId: Type.Optional(PersonalIdSchema) }, exact),
   Type.Object({ type: Type.Literal('availability'), acceptsControl: Type.Boolean() }, exact),
   Type.Object({ type: Type.Literal('connect'), targetId: PersonalIdSchema, relayOnly: Type.Boolean() }, exact),
   Type.Object({ type: Type.Literal('ice-servers'), ...session }, exact),
@@ -86,7 +88,7 @@ const IceServersSchema = Type.Array(Type.Object({
 }, exact), { maxItems: 8 });
 const AttachmentFields = { type: Type.Literal('session'), ...session, peer: PersonalDeviceSchema, relayOnly: Type.Boolean(), iceServers: IceServersSchema,
   punch: Type.Optional(Type.Literal(true)), routeHandover: Type.Optional(Type.Literal(true)),
-  qualityHandover: Type.Optional(Type.Literal(true)) };
+  qualityHandover: Type.Optional(Type.Literal(true)), resumable: Type.Optional(Type.Literal(true)) };
 export const PersonalSessionSchema = Type.Union([
   Type.Object({ ...AttachmentFields, role: Type.Literal('host'), ticket: PersonalKeySchema }, exact),
   Type.Object({ ...AttachmentFields, role: Type.Literal('viewer') }, exact)
@@ -95,7 +97,9 @@ export type PersonalSession = Static<typeof PersonalSessionSchema>;
 export const PersonalServerMessageSchema = Type.Union([
   Type.Object({ type: Type.Literal('punch'), ...session, message: P2pPunchStartSchema, transportTicket: PersonalKeySchema }, exact),
   Type.Object({ type: Type.Literal('punch'), ...session, message: P2pPunchUpdateSchema, transportTicket: Type.Optional(Type.Never()) }, exact),
-  Type.Object({ type: Type.Literal('ready') }, exact),
+  Type.Object({ type: Type.Literal('ready'), resumedSessionId: Type.Optional(PersonalIdSchema) }, exact),
+  Type.Object({ type: Type.Literal('session-network'), ...session,
+    state: Type.Union([Type.Literal('reconnecting'), Type.Literal('resumed')]) }, exact),
   Type.Object({ type: Type.Literal('devices-changed') }, exact),
   PersonalSessionSchema,
   PersonalSignalSchema,

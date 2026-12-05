@@ -311,15 +311,18 @@ namespace Babagan {
     }
     internal void Stop(string id = null) { lease.Stop(id); }
     internal bool IsReleasePending { get { return releasing != null; } }
+    internal void PausePersonalControl(DesktopActivityNotice notice) {
+      if (notice != null && personalActivity == notice) lease.StopUnavailable();
+    }
     internal bool WasPersonalGrantInterrupted(string id, DesktopActivityNotice notice) {
       return notice != null && releasedPersonalActivity == notice && releasedPersonalId == id;
     }
-    internal async Task<bool> ReleasePersonalControl(string id, DesktopActivityNotice notice) {
+    internal bool ReleasePersonalControl(string id, DesktopActivityNotice notice) {
       if (notice == null || !notice.Visible) return false;
-      if ((personalActivity != notice || !lease.StopForTransportRecovery(id))
-          && (current != null || !WasPersonalGrantInterrupted(id, notice))) return false;
-      var pending = releaseTask;
-      return pending == null ? releasing == null : await pending;
+      // A desktop switch can delay key-up delivery. The revoked grant is already
+      // unusable, and Request still waits for physical input cleanup before regranting.
+      return (personalActivity == notice && lease.StopForTransportRecovery(id))
+        || (current == null && WasPersonalGrantInterrupted(id, notice));
     }
     internal bool HasActiveGrant() {
       lease.Check();

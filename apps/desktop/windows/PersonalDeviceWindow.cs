@@ -9,6 +9,7 @@ namespace Babagan {
   internal sealed partial class MeetingWindow {
     readonly PersonalDeviceApprovals personalApprovals = new PersonalDeviceApprovals(Package.Root);
     readonly Stopwatch personalClock = Stopwatch.StartNew();
+    readonly PersonalDesktopSession personalDesktop = new PersonalDesktopSession();
     ulong personalDocumentEpoch;
     PersonalCapture personalCapture;
     PersonalTransportGate personalTransport;
@@ -66,7 +67,7 @@ namespace Babagan {
         var active = personalCapture;
         if (method == "personal.releaseControl" && values.Count == 2) {
           var released = active != null && active.SessionId == captureId && PersonalSharing()
-            && await remoteControl.ReleasePersonalControl(sessionId, active.Notice);
+            && remoteControl.ReleasePersonalControl(sessionId, active.Notice);
           return new { ok = released && IsCurrentPersonalCapture(active) && PersonalSharing() };
         }
         var nickname = PersonalParameter(values, "nickname");
@@ -75,9 +76,10 @@ namespace Babagan {
         if (active == null || active.SessionId != captureId || !active.Authorization.Active
             || !IsCurrentPersonalCapture(active) || active.Notice == null || !active.Notice.Visible)
           return new { allowed = false, clipboard = false };
-        if (!PersonalSharing() || remoteControl.IsReleasePending)
+        if (!PersonalSharing() || personalDesktop.Suspended || remoteControl.IsReleasePending)
           return new { allowed = false, clipboard = false, retryable = true };
-        var allowed = await remoteControl.RequestPersonal(sessionId, nickname, active.Notice, () => active.Authorization.Active);
+        var allowed = await remoteControl.RequestPersonal(sessionId, nickname, active.Notice,
+          () => active.Authorization.Active && !personalDesktop.Suspended);
         var retryable = !allowed && remoteControl.WasPersonalGrantInterrupted(sessionId, active.Notice) && PersonalSharing();
         return new { allowed, clipboard = allowed, retryable };
       }
@@ -124,7 +126,7 @@ namespace Babagan {
       var enrolled = personalApprovals.Contains(accountId, deviceId);
       return new {
         enrolled,
-        ready = enrolled && PersonalEnvironmentReady() && PersonalMonitor() != null
+        ready = enrolled && PersonalEnvironmentReady() && !personalDesktop.Suspended && PersonalMonitor() != null
           && (personalCapture != null ? personalCapture.Matches(accountId, deviceId) : !helper.CaptureActive),
         privileged = privilegedHost.Connected
       };
@@ -182,7 +184,7 @@ namespace Babagan {
 
     async Task<object> RequestPersonalCapture(string accountId, string deviceId, string sessionId, string ticket) {
       var monitor = PersonalMonitor();
-      if (!PersonalEnvironmentReady() || monitor == null || personalEnrollment != null || personalCapture != null
+      if (!PersonalEnvironmentReady() || personalDesktop.Suspended || monitor == null || personalEnrollment != null || personalCapture != null
           || helper.CaptureActive || !RemoteInput.IsOrdinaryDesktop() || !personalApprovals.Contains(accountId, deviceId))
         throw new InvalidOperationException();
 
@@ -192,7 +194,7 @@ namespace Babagan {
       var active = personalCapture = new PersonalCapture(accountId, deviceId, sessionId, monitor, authorization);
       var granted = false;
       try {
-        if (!await authorization.Verify() || !IsCurrentPersonalCapture(active) || !RemoteInput.IsOrdinaryDesktop())
+        if (!await authorization.Verify() || personalDesktop.Suspended || !IsCurrentPersonalCapture(active) || !RemoteInput.IsOrdinaryDesktop())
           throw new InvalidOperationException();
 
         active.Notice = new DesktopActivityNotice(this);
@@ -201,7 +203,8 @@ namespace Babagan {
 
         active.GrantRequested = true;
         var grant = await helper.GrantCapture(sessionId, allowRelayControl: true);
-        if (grant == null || !IsCurrentPersonalCapture(active) || !authorization.Active) throw new InvalidOperationException();
+        if (grant == null || personalDesktop.Suspended || !IsCurrentPersonalCapture(active) || !authorization.Active)
+          throw new InvalidOperationException();
         captureStartup.Start();
         updater.ActivityChanged();
         granted = true;
@@ -213,8 +216,12 @@ namespace Babagan {
     }
 
     bool IsCurrentPersonalCapture(PersonalCapture active) {
-      return personalCapture == active && PersonalEnvironmentReady() && SameMonitor(active.Monitor, PersonalMonitor())
+      return personalCapture == active && PersonalEnvironmentReady() && PersonalMonitorMatches(active)
         && personalApprovals.Contains(active.AccountId, active.DeviceId);
+    }
+
+    bool PersonalMonitorMatches(PersonalCapture active) {
+      return personalDesktop.MonitorMatches(RemoteInput.IsOrdinaryDesktop, () => SameMonitor(active.Monitor, PersonalMonitor()));
     }
 
     bool PersonalSharing() {
@@ -224,12 +231,35 @@ namespace Babagan {
     }
 
     async void CheckPersonalCapture() {
+      CheckPersonalDesktop();
       var active = personalCapture;
       if (active == null) return;
       try {
         if (IsCurrentPersonalCapture(active) && await active.Authorization.RenewIfDue()) return;
       } catch { /* A failed renewal closes the capture. */ }
       if (personalCapture == active) StopPersonalCapture();
+    }
+
+    void PausePersonalCapture() {
+      var active = personalCapture;
+      if (active == null) return;
+      if (!active.GrantRequested) {
+        StopPersonalCapture();
+        return;
+      }
+      Reply(new { v = 1, @event = "personal.desktop", sessionId = active.SessionId, locked = true });
+      remoteControl.PausePersonalControl(active.Notice);
+    }
+
+    void CheckPersonalDesktop() {
+      if (!personalDesktop.TryResume(RemoteInput.IsOrdinaryDesktop)) return;
+      var active = personalCapture;
+      if (active == null) return;
+      if (!active.Authorization.Active || !IsCurrentPersonalCapture(active)) {
+        StopPersonalCapture();
+        return;
+      }
+      Reply(new { v = 1, @event = "personal.desktop", sessionId = active.SessionId, locked = false });
     }
 
     void StopPersonalCapture(string sessionId = null) {
@@ -263,6 +293,7 @@ namespace Babagan {
     }
 
     void InvalidatePersonalDocument() {
+      personalSessionActive = false;
       if (personalTransport.InUse) p2p.Reset(null);
       personalDocumentEpoch++;
       CancelPersonalEnrollment();

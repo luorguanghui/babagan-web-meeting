@@ -178,7 +178,7 @@ if (-not $version) { throw 'Missing desktop version.' }
 $icon = Join-Path $source 'assets/babagan.ico'
 if (-not (Test-Path -LiteralPath $icon)) { $icon = Join-Path $native 'assets/babagan.ico' }
 $options = @('/nologo', '/target:winexe', '/platform:x64', '/optimize+', '/utf8output', "/win32icon:$icon", "/win32manifest:$(Join-Path $native 'app.manifest')", '/reference:System.Core.dll', '/reference:System.ServiceProcess.dll', '/reference:System.Windows.Forms.dll', '/reference:System.Drawing.dll', '/reference:System.IO.Compression.dll', '/reference:System.IO.Compression.FileSystem.dll', '/reference:System.Web.Extensions.dll', '/reference:System.Net.Http.dll', '/reference:Microsoft.CSharp.dll')
-$minimal = @((Join-Path $source 'AssemblyInfo.cs'), (Join-Path $source 'Package.cs'), (Join-Path $source 'Release.cs'))
+$minimal = @((Join-Path $source 'AssemblyInfo.cs'), (Join-Path $source 'Package.cs'), (Join-Path $source 'Release.cs'), (Join-Path $source 'UpdateRestart.cs'))
 $common = @($minimal) + @((Join-Path $native 'RuntimeDependencies.cs'), (Join-Path $source 'Downloads.cs'), (Join-Path $source 'PhysicalUpdateConnection.cs'), (Join-Path $source 'Updater.cs'))
 $privileged = @((Join-Path $source 'PrivilegedProtocol.cs'), (Join-Path $source 'PrivilegedHost.cs'))
 $remoteControl = @((Join-Path $source 'RemoteControl.cs'), (Join-Path $source 'RemoteInput.cs'), (Join-Path $source 'RemoteClipboard.cs')) + $privileged
@@ -213,7 +213,7 @@ if (-not $SkipTests) {
   $test = Join-Path $buildRoot 'UpdaterTests.exe'
   & $compiler /nologo /target:exe /platform:x64 /utf8output /reference:System.Web.Extensions.dll /reference:System.IO.Compression.dll /reference:System.IO.Compression.FileSystem.dll /reference:System.Net.Http.dll /reference:Microsoft.CSharp.dll "/out:$test" @common $shellIdentity (Join-Path $source 'UpdaterTests.cs')
   if ($LASTEXITCODE -ne 0) { throw 'Updater tests compilation failed.' }
-  & $test (Join-Path $buildRoot ('test-' + [guid]::NewGuid().ToString('N')))
+  & $test (Join-Path $buildRoot ('test-' + [guid]::NewGuid().ToString('N'))) (Join-Path $payload 'Babagan.exe')
   if ($LASTEXITCODE -ne 0) { throw 'Updater tests failed.' }
   $test = Join-Path $buildRoot 'DesktopTrayTests.exe'
   & $compiler /nologo /target:exe /platform:x64 /utf8output /reference:System.Drawing.dll /reference:System.Windows.Forms.dll /reference:System.IO.Compression.dll /reference:System.Web.Extensions.dll "/out:$test" (Join-Path $source 'Package.cs') $desktopTray (Join-Path $source 'DesktopTrayTests.cs')

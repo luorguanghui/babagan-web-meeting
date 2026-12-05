@@ -50,7 +50,7 @@ export interface ClientHostRequest {
     | 'remoteControl.request' | 'remoteControl.input' | 'remoteControl.pulse' | 'remoteControl.stop'
     | 'remoteControl.clipboardRead' | 'remoteControl.clipboardWrite'
     | 'personal.status' | 'personal.enroll' | 'personal.cancelEnrollment' | 'personal.capture' | 'personal.request'
-    | 'personal.releaseControl' | 'personal.stop' | 'personal.forget' | 'personal.transport';
+    | 'personal.releaseControl' | 'personal.stop' | 'personal.forget' | 'personal.transport' | 'personal.sessionState';
   params?: Record<string, unknown>;
 }
 export interface ClientHostResponse {

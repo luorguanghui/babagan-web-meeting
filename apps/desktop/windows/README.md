@@ -6,11 +6,11 @@ Minimizing or closing the meeting window leaves Babagan running in the Windows n
 
 The native updater resolves the HTTPS origin on available Ethernet and Wi-Fi adapters, including the Windows PPPoE interface when the active dial-up entry and its negotiated address match that interface. Each outbound connection is bound to the adapter that resolved the origin. This supports TUN setups that own the default route and return synthetic DNS addresses. Certificate validation and signed update verification use the official Babagan origin. The updater reports a connection error when Windows requires a proxy for the request or no eligible adapter can reach the origin. The home page, API, and signaling connections follow WebView2's Windows routing. [Windows PPPoE connections](https://learn.microsoft.com/en-us/windows/win32/rras/point-to-point-protocol-over-ethernet-connections) · [Windows interface-scoped DNS](https://learn.microsoft.com/en-us/windows/desktop/api/windns/ns-windns-dns_query_request) · [Windows VPN routing](https://learn.microsoft.com/en-us/windows/security/operating-system-security/network-security/vpn/vpn-routing)
 
-Build the Windows 0.1.54 package from the repository root with PowerShell 7. Install Go 1.23 or later and Visual Studio C++ x64 Build Tools. Add `go.exe` to PATH or set `BABAGAN_GO` to its absolute path. For a new release, choose a sequence above the current signed feed.
+Build the Windows 0.1.55 package from the repository root with PowerShell 7. Install Go 1.23 or later and Visual Studio C++ x64 Build Tools. Add `go.exe` to PATH or set `BABAGAN_GO` to its absolute path. For a new release, choose a sequence above the current signed feed.
 
 ```powershell
 ./scripts/prepare-gstreamer-runtime.ps1
-./scripts/build-desktop-client.ps1 -Sequence 55 -GStreamerRuntime output/gstreamer-portable
+./scripts/build-desktop-client.ps1 -Sequence 56 -GStreamerRuntime output/gstreamer-portable
 ```
 
 The GStreamer build also compiles libnice 0.1.24 for the native UDP adapter with MSVC x64, Python 3.12 and Git. It compares export ordinals and imported DLLs with the stock library and verifies which DLL webrtcbin actually loads. The ZIP and installer include the source archive, patch, rebuild instructions and licenses under `sources/libnice/`.
@@ -31,7 +31,7 @@ Installation uses `%LOCALAPPDATA%/Babagan/DesktopClient`. The root `Babagan.exe`
 
 The homepage installers since version 0.1.7 embed `scripts/windows-update-public-key.json` and use `/downloads/clients/windows-current/stable.json`. Use the current installer to migrate from a build using the original signing key. The verifier checks RSASSA-PKCS1-v1_5/SHA-256 over the exact decoded payload bytes, the pinned key ID, product, platform, channel, protocol, versioned artifact URL, size, and SHA-256. A signature or network error leaves the installed application usable. Windows applies its own publisher checks to the installer. [Download Windows 0.1.33](https://meet.babagan.cloud/downloads/clients/windows/0.1.33/BabaganClientSetup-0.1.33.exe) · [Release workflow](../../../docs/runbooks/client-releases.md)
 
-Only a small manifest check is allowed during a meeting. Large downloads and version activation wait until both `meeting.state.joined` and the helper's authoritative `captureActive` are false. Entering a meeting cancels an in-progress payload download. Activation takes effect at next launch, without a forced restart or webpage reload.
+Only a small manifest check is allowed during active meetings, screen capture, and personal-device sessions. A meeting, capture or personal session cancels an in-progress payload download. Once idle, the client hands a verified update to its bundled launcher, closes cleanly and restarts. The launcher waits for the old process to exit before switching the version pointer and restores window or tray mode. An older client must be exited and reopened once to start the first release with automatic restart.
 
 `DesktopHelper` uses private parent-owned JSONL pipes. The Share screen button opens WebView2's picker for screens, windows and computer audio. On a single display, an approved monitor track can authorize one helper token for that share. Its browser audio and Stop sharing action stay with the chosen source. The WebView2 sharing bar uses the client's taskbar grouping identity. The helper stops the matching capture when screen permission ends. External HTTPS navigation opens in the system browser. Camera and microphone requests use an explicit native permission prompt.
 
@@ -39,7 +39,7 @@ Remote assistance requires a single, unrotated shared display and a direct P2P c
 
 Windows 0.1.33 runs backend input checks and submission serially off the WebView2 UI thread. Local revocation invalidates the current grant immediately, discards queued input and schedules held-button and key release after the current operation. This addresses the reproduced timeout when the elevated input response depended on the meeting window processing messages. The packaged client passed simulated input regressions and isolated startup. The reported click scenario on the affected computer still needs a device retest.
 
-The optional privileged service enables remote input to administrator windows and the Windows session's UAC secure desktop after local approval. The ZIP updater switches the user-mode client at next launch. To upgrade an existing system service and Agent, run the current installer on the controlled computer, keep the privileged service option selected, approve the Windows UAC prompt and reopen the client. [Remote assistance steps](../../../README.md#p2p-远程协助)
+The optional privileged service enables remote input to administrator windows and the Windows session's UAC secure desktop after local approval. The ZIP updater restarts the user-mode client. To upgrade an existing system service and Agent, run the current installer on the controlled computer, keep the privileged service option selected, approve the Windows UAC prompt and reopen the client. [Remote assistance steps](../../../README.md#p2p-远程协助)
 
 The dedicated `/client` meeting workspace carries the app version in its URL to separate cached document versions. Since 0.1.8, the workspace URL carries no capture token. Ordinary browser visitors see the public homepage.
 
