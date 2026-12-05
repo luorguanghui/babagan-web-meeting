@@ -1,0 +1,146 @@
+diff --git a/net/rtp/src/gcc/imp.rs b/net/rtp/src/gcc/imp.rs
+--- a/net/rtp/src/gcc/imp.rs
++++ b/net/rtp/src/gcc/imp.rs
+@@ -30,6 +30,9 @@
+ };
+ use time::Duration;
+ 
++#[cfg(windows)]
++mod windows_timer;
++
+ type Bitrate = u32;
+ type BufferList = SmallVec<[gst::Buffer; 10]>;
+ 
+@@ -1100,6 +1103,13 @@
+         bwe.imp().state.lock().unwrap().clock_entry =
+             Some(clock.new_single_shot_id(clock.time() + dur2ts(BURST_TIME)));
+ 
++        #[cfg(windows)]
++        let mut high_resolution_timer = windows_timer::Timer::new();
++        #[cfg(windows)]
++        if high_resolution_timer.is_some() {
++            gst::info!(CAT, obj = bwe, "Windows high-resolution RTP timer active");
++        }
++
+         self.srcpad.start_task(move || {
+             let pause = || {
+                 if let Some(pad) = weak_pad.upgrade() {
+@@ -1120,7 +1130,24 @@
+                 }
+             };
+ 
+-            if let (Err(err), _) = clock_entry.wait() {
++            // Keep the GStreamer deadline and release budget. Use the Windows timer only
++            // for waiting, so any timer error can use the same GStreamer clock entry.
++            #[cfg(windows)]
++            let waited = if let Some(timer) = &high_resolution_timer {
++                let remaining = clock_entry.time().nseconds().saturating_sub(clock.time().nseconds());
++                let slept = timer.wait(std::time::Duration::from_nanos(remaining));
++                if !slept {
++                    gst::warning!(CAT, obj = bwe, "Windows RTP timer failed, using the GStreamer clock");
++                    high_resolution_timer = None;
++                }
++                slept
++            } else {
++                false
++            };
++            #[cfg(not(windows))]
++            let waited = false;
++
++            if !waited && let (Err(err), _) = clock_entry.wait() {
+                 match err {
+                     gst::ClockError::Early => (),
+                     _ => {
+@@ -1134,6 +1161,10 @@
+             }
+             let list = {
+                 let mut state = lock_state();
++                #[cfg(windows)]
++                if state.flow_return.is_err() {
++                    return;
++                }
+                 clock
+                     .single_shot_id_reinit(&clock_entry, clock.time() + dur2ts(BURST_TIME))
+                     .unwrap();
+diff --git a/net/rtp/src/gcc/imp/windows_timer.rs b/net/rtp/src/gcc/imp/windows_timer.rs
+new file mode 100644
+--- /dev/null
++++ b/net/rtp/src/gcc/imp/windows_timer.rs
+@@ -0,0 +1,65 @@
++// SPDX-License-Identifier: MPL-2.0
++
++use std::{ffi::c_void, num::NonZeroIsize, time::Duration};
++
++const CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: u32 = 0x0000_0002;
++const TIMER_MODIFY_STATE: u32 = 0x0000_0002;
++const SYNCHRONIZE: u32 = 0x0010_0000;
++const WAIT_OBJECT_0: u32 = 0;
++const WAIT_TIMEOUT_MS: u32 = 20;
++
++#[link(name = "kernel32")]
++unsafe extern "system" {
++    fn CreateWaitableTimerExW(
++        attributes: *const c_void,
++        name: *const u16,
++        flags: u32,
++        access: u32,
++    ) -> isize;
++    fn SetWaitableTimer(
++        handle: isize,
++        due_time: *const i64,
++        period: i32,
++        callback: Option<unsafe extern "system" fn(*mut c_void, u32, u32)>,
++        callback_arg: *mut c_void,
++        resume: i32,
++    ) -> i32;
++    fn WaitForSingleObject(handle: isize, milliseconds: u32) -> u32;
++    fn CloseHandle(handle: isize) -> i32;
++}
++
++pub(super) struct Timer(NonZeroIsize);
++
++impl Timer {
++    pub(super) fn new() -> Option<Self> {
++        // An unnamed, auto-reset timer belongs exclusively to the pacing task.
++        let handle = unsafe {
++            CreateWaitableTimerExW(
++                std::ptr::null(),
++                std::ptr::null(),
++                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
++                TIMER_MODIFY_STATE | SYNCHRONIZE,
++            )
++        };
++        NonZeroIsize::new(handle).map(Self)
++    }
++
++    pub(super) fn wait(&self, delay: Duration) -> bool {
++        if delay.is_zero() {
++            return true;
++        }
++        // A negative time is relative. Round up to the next 100 ns unit.
++        let due_time = -(delay.as_nanos().div_ceil(100).min(i64::MAX as u128) as i64);
++        let handle = self.0.get();
++        unsafe {
++            SetWaitableTimer(handle, &due_time, 0, None, std::ptr::null_mut(), 0) != 0
++                && WaitForSingleObject(handle, WAIT_TIMEOUT_MS) == WAIT_OBJECT_0
++        }
++    }
++}
++
++impl Drop for Timer {
++    fn drop(&mut self) {
++        unsafe { CloseHandle(self.0.get()) };
++    }
++}
+diff --git a/net/rtp/src/lib.rs b/net/rtp/src/lib.rs
+--- a/net/rtp/src/lib.rs
++++ b/net/rtp/src/lib.rs
+@@ -116,7 +116,7 @@
+     rsrtp,
+     env!("CARGO_PKG_DESCRIPTION"),
+     plugin_init,
+-    concat!(env!("CARGO_PKG_VERSION"), "-", env!("COMMIT_ID")),
++    concat!(env!("CARGO_PKG_VERSION"), "-5d373ca68-babagan-windows-timer"),
+     "MPL-2.0",
+     env!("CARGO_PKG_NAME"),
+     env!("CARGO_PKG_NAME"),
