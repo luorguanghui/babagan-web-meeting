@@ -16,6 +16,14 @@ namespace Babagan {
 
     internal bool Suspended { get { return state != State.Ordinary; } }
 
+    internal bool RequiresSecureDesktop(Func<bool> isOrdinaryDesktop) {
+      return Suspended || !isOrdinaryDesktop();
+    }
+
+    internal bool CanAccess(Func<bool> isOrdinaryDesktop, bool secureDesktopReady) {
+      return secureDesktopReady || !RequiresSecureDesktop(isOrdinaryDesktop);
+    }
+
     internal bool KeepCapture(SessionSwitchReason reason) {
       switch (reason) {
         case SessionSwitchReason.SessionLock: state = State.Locked; return true;

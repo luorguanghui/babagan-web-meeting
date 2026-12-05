@@ -538,10 +538,8 @@ namespace Babagan {
     }
     void OnSessionSwitch(object sender, SessionSwitchEventArgs e) {
       Ui(() => {
-        if (personalDesktop.KeepCapture(e.Reason)) {
-          if (e.Reason == SessionSwitchReason.SessionLock) PausePersonalCapture();
-          else CheckPersonalDesktop();
-        } else StopPersonalCapture();
+        if (personalDesktop.KeepCapture(e.Reason)) CheckPersonalDesktop();
+        else StopPersonalCapture();
         if (personalCapture == null) remoteControl.Stop();
         RefreshPickerEpoch();
       });

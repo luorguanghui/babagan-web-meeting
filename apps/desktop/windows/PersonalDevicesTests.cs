@@ -64,7 +64,14 @@ namespace Babagan {
       Func<bool> isOrdinary = () => ordinary;
       Func<bool> monitorMatches = () => sameMonitor;
       Check(!desktop.Suspended && desktop.MonitorMatches(isOrdinary, monitorMatches), "The ordinary desktop validates the approved monitor.");
-      Check(desktop.KeepCapture(SessionSwitchReason.SessionLock) && desktop.Suspended, "Locking Windows preserves capture and suspends input.");
+      Check(desktop.CanAccess(isOrdinary, false) && !desktop.RequiresSecureDesktop(isOrdinary),
+        "The ordinary desktop is available with ordinary capture and input.");
+      Check(desktop.KeepCapture(SessionSwitchReason.SessionLock) && desktop.Suspended, "Locking Windows preserves capture.");
+      Check(desktop.RequiresSecureDesktop(isOrdinary) && !desktop.CanAccess(isOrdinary, false)
+        && desktop.CanAccess(isOrdinary, true), "A locked session requires both secure capture and input.");
+      Check(!new PersonalDesktopSession().CanAccess(() => false, false)
+        && new PersonalDesktopSession().CanAccess(() => false, true),
+        "A client first started on a secure desktop also requires the secure backend.");
       sameMonitor = false;
       Check(desktop.MonitorMatches(isOrdinary, monitorMatches), "A transient monitor mismatch while locked does not end capture.");
       Check(!desktop.TryResume(isOrdinary) && desktop.Suspended, "An ordinary desktop probe cannot replace Windows unlock.");
@@ -74,7 +81,7 @@ namespace Babagan {
       Check(desktop.MonitorMatches(isOrdinary, monitorMatches), "An unavailable desktop defers monitor validation.");
       ordinary = true;
       Check(desktop.TryResume(isOrdinary) && !desktop.Suspended && !desktop.MonitorMatches(isOrdinary, monitorMatches),
-        "Returning to Windows revalidates the approved monitor before granting input again.");
+        "Returning to Windows revalidates the approved monitor.");
       Check(!desktop.TryResume(isOrdinary), "A desktop return is announced only once.");
       Check(!desktop.KeepCapture(SessionSwitchReason.SessionLogoff) && !desktop.KeepCapture(SessionSwitchReason.ConsoleDisconnect)
         && !desktop.KeepCapture(SessionSwitchReason.RemoteDisconnect), "Logging off or leaving the session still ends capture.");

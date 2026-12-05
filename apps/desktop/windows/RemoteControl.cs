@@ -228,15 +228,19 @@ namespace Babagan {
       return Request(id, nickname, null);
     }
 
-    internal Task<bool> RequestPersonal(string id, string nickname, DesktopActivityNotice notice, Func<bool> authorized) {
-      return notice != null && notice.Visible ? Request(id, nickname, notice, authorized) : Task.FromResult(false);
+    internal Task<bool> RequestPersonal(string id, string nickname, DesktopActivityNotice notice, Func<bool> authorized,
+        bool requireSecureDesktop) {
+      return notice != null && notice.Visible
+        ? Request(id, nickname, notice, authorized, requireSecureDesktop) : Task.FromResult(false);
     }
 
-    async Task<bool> Request(string id, string nickname, DesktopActivityNotice personalNotice, Func<bool> authorized = null) {
+    async Task<bool> Request(string id, string nickname, DesktopActivityNotice personalNotice, Func<bool> authorized = null,
+        bool requireSecureDesktop = false) {
       if (disposed || current != null || releasing != null || nickname == null || nickname.Length == 0 || nickname.Length > 80)
         return false;
       var backend = getPrivilegedBackend != null ? getPrivilegedBackend() : null;
       var session = new RemoteControlDispatch(backend ?? localBackend, authorized);
+      if (requireSecureDesktop && !session.Privileged) return false;
       if ((!session.Privileged && !normalUser) || !lease.Request(id, recoverOnLoss: personalNotice != null)) return false;
       current = session;
       personalActivity = personalNotice;

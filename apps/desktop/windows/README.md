@@ -6,11 +6,11 @@ Minimizing or closing the meeting window leaves Babagan running in the Windows n
 
 The native updater resolves the HTTPS origin on available Ethernet and Wi-Fi adapters, including the Windows PPPoE interface when the active dial-up entry and its negotiated address match that interface. Each outbound connection is bound to the adapter that resolved the origin. This supports TUN setups that own the default route and return synthetic DNS addresses. Certificate validation and signed update verification use the official Babagan origin. The updater reports a connection error when Windows requires a proxy for the request or no eligible adapter can reach the origin. The home page, API, and signaling connections follow WebView2's Windows routing. [Windows PPPoE connections](https://learn.microsoft.com/en-us/windows/win32/rras/point-to-point-protocol-over-ethernet-connections) · [Windows interface-scoped DNS](https://learn.microsoft.com/en-us/windows/desktop/api/windns/ns-windns-dns_query_request) · [Windows VPN routing](https://learn.microsoft.com/en-us/windows/security/operating-system-security/network-security/vpn/vpn-routing)
 
-Build the Windows 0.1.59 package from the repository root with PowerShell 7. Install Go 1.23 or later and Visual Studio C++ x64 Build Tools. Add `go.exe` to PATH or set `BABAGAN_GO` to its absolute path. For a new release, choose a sequence above the current signed feed.
+Build the Windows 0.1.60 package from the repository root with PowerShell 7. Install Go 1.23 or later and Visual Studio C++ x64 Build Tools. Add `go.exe` to PATH or set `BABAGAN_GO` to its absolute path. For a new release, choose a sequence above the current signed feed.
 
 ```powershell
 ./scripts/prepare-gstreamer-runtime.ps1
-./scripts/build-desktop-client.ps1 -Sequence 60 -GStreamerRuntime output/gstreamer-portable
+./scripts/build-desktop-client.ps1 -Sequence 61 -GStreamerRuntime output/gstreamer-portable
 ```
 
 The GStreamer build also compiles libnice 0.1.24 for the native UDP adapter with MSVC x64, Python 3.12 and Git. It compares export ordinals and imported DLLs with the stock library and verifies which DLL webrtcbin actually loads. The ZIP and installer include the source archive, patch, rebuild instructions and licenses under `sources/libnice/`.
@@ -19,7 +19,7 @@ The build pins and verifies the WebView2 SDK NuGet archive and embeds the reposi
 
 Outputs under `output/desktop-client/`:
 
-- `BabaganClientSetup-0.1.59.exe` installs the embedded client payload for the current Windows user and can install or upgrade the optional privileged remote assistance service.
+- `BabaganClientSetup-0.1.60.exe` installs the embedded client payload for the current Windows user and can install or upgrade the optional privileged remote assistance service.
 - `client.zip`: immutable update payload, without Node/FFmpeg or mutable WebView profile data.
 - `release.json`: artifact hashes, sizes, source commit, dirty flag, and release sequence.
 
@@ -39,14 +39,14 @@ Remote assistance requires a single, unrotated shared display and a direct P2P c
 
 Windows 0.1.33 runs backend input checks and submission serially off the WebView2 UI thread. Local revocation invalidates the current grant immediately, discards queued input and schedules held-button and key release after the current operation. This addresses the reproduced timeout when the elevated input response depended on the meeting window processing messages. The packaged client passed simulated input regressions and isolated startup. The reported click scenario on the affected computer still needs a device retest.
 
-The optional privileged service enables remote input to administrator windows and the Windows session's UAC secure desktop after local approval. The ZIP updater restarts the user-mode client. To upgrade an existing system service and Agent, run the current installer on the controlled computer, keep the privileged service option selected, approve the Windows UAC prompt and reopen the client. [Remote assistance steps](../../../README.md#p2p-远程协助)
+The optional privileged service enables remote input to administrator windows and the Windows session's UAC secure desktop after local approval. An enrolled personal device can accept a connection while its signed-in Windows session is locked if its privileged capture and input service is connected. The controller can interact with the regular Windows sign-in screen and complete Windows authentication. The ZIP updater restarts the user-mode client. To upgrade an existing system service and Agent, run the current installer on the controlled computer, keep the privileged service option selected, approve the Windows UAC prompt and reopen the client. [Remote assistance steps](../../../README.md#p2p-远程协助)
 
 The dedicated `/client` meeting workspace carries the app version in its URL to separate cached document versions. Since 0.1.8, the workspace URL carries no capture token. Ordinary browser visitors see the public homepage.
 
 The build tests update verification and rollback, remote control authorization, and the input events passed to Win32. To verify the installer in an isolated directory:
 
 ```powershell
-./output/desktop-client/BabaganClientSetup-0.1.59.exe --verify-package <isolated-test-root> <download-cache>
+./output/desktop-client/BabaganClientSetup-0.1.60.exe --verify-package <isolated-test-root> <download-cache>
 ```
 
 This checks dependency reuse and starts/stops the actual helper without requesting frames. Performance acceptance must additionally run the existing synthetic 1080p60 pipeline in WebView2, including background/minimized windows and DXGI recovery; a successful build or smoke test does not establish a framerate claim.

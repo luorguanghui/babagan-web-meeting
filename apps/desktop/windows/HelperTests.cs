@@ -13,11 +13,20 @@ import('node:readline').then(({ createInterface }) => {
   const origin = process.argv[process.argv.indexOf('--origin') + 1];
   let next = 'capture-grant';
   let personal = false;
+  let secureConfigs = 0;
   const send = message => process.stdout.write(JSON.stringify({ v: 1, ...message }) + '\n');
   const fail = () => { process.exitCode = 1; input.close(); process.stdin.destroy(); };
   input.on('line', line => {
     const command = JSON.parse(line);
-    if (command.v !== 1 || command.type !== next) return fail();
+    if (command.v !== 1) return fail();
+    if (command.type === 'secure-capture-config') {
+      if (Object.keys(command).length !== 4 || next !== 'capture-grant' || personal) return fail();
+      secureConfigs++;
+      if (secureConfigs === 1 && command.pipe === 'BabaganCapture.' + 'a'.repeat(32) && command.token === 'B'.repeat(43)) return;
+      if (secureConfigs === 2 && command.pipe === null && command.token === null) return;
+      return fail();
+    }
+    if (command.type !== next || secureConfigs === 1) return fail();
     if (command.type === 'stop') {
       if (Object.keys(command).length !== 2) return fail();
       next = 'eof';
@@ -74,6 +83,10 @@ import('node:readline').then(({ createInterface }) => {
           else stopped.Set();
         };
         Check(helper.Start(root).GetAwaiter().GetResult() == Package.Origin + "/", "Helper ready must use the fragmentless meeting URL.");
+        Check(!helper.SecureCaptureReady, "A running helper does not imply secure capture is configured.");
+        Check(helper.SetSecureCaptureConfig("BabaganCapture." + new string('a', 32), new string('B', 43))
+          && helper.SecureCaptureReady, "Secure capture readiness is bound to the configured helper.");
+        Check(helper.SetSecureCaptureConfig(null, null) && !helper.SecureCaptureReady, "Clearing the pipe removes secure capture readiness.");
         var grant = helper.GrantCapture(SessionId).GetAwaiter().GetResult();
         Check(grant != null && grant.Port == Port && grant.Token == new string('A', 43), "The helper did not return the matching grant.");
         Check(started.WaitOne(3000) && helper.CaptureActive, "The helper did not report the active capture session.");

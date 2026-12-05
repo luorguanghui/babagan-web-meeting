@@ -14,10 +14,17 @@ namespace Babagan {
 
   internal sealed class DesktopHelper : IDisposable {
     Process process; TaskCompletionSource<string> ready;
+    volatile Process secureCaptureProcess;
     readonly object activityLock = new object(); bool exited, captureActive;
     string pendingSession, activeSession;
     TaskCompletionSource<DesktopCaptureGrant> pendingGrant;
     internal bool Available { get { lock(activityLock) return !exited && ready != null && ready.Task.Status == TaskStatus.RanToCompletion; } }
+    internal bool SecureCaptureReady {
+      get {
+        var configured = secureCaptureProcess;
+        return configured != null && configured == process && Available;
+      }
+    }
     internal bool CaptureActive { get { lock(activityLock) return captureActive; } }
     internal bool CaptureActiveFor(string sessionId) {
       lock(activityLock) return captureActive && activeSession == sessionId;
@@ -125,14 +132,17 @@ namespace Babagan {
       if (!CaptureCommand("capture-revoke", sessionId)) Stop(true);
     }
     internal bool SetSecureCaptureConfig(string pipeName, string token) {
+      secureCaptureProcess = null;
       try {
         var child = process;
         if (child == null || child.HasExited) return false;
-        object payload = String.IsNullOrEmpty(pipeName) || String.IsNullOrEmpty(token)
+        bool configured = !String.IsNullOrEmpty(pipeName) && !String.IsNullOrEmpty(token);
+        object payload = !configured
           ? (object)new { v = 1, type = "secure-capture-config", pipe = (string)null, token = (string)null }
           : new { v = 1, type = "secure-capture-config", pipe = pipeName, token = token };
         child.StandardInput.WriteLine(Package.Json().Serialize(payload));
         child.StandardInput.Flush();
+        if (configured) secureCaptureProcess = child;
         return true;
       } catch (IOException) { return false; }
       catch (InvalidOperationException) { return false; }
