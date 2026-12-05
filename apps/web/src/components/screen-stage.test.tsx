@@ -203,6 +203,16 @@ it('opens the phone input panel only for the current granted tap and keeps manua
     tap();
     expect(sent.at(-1)?.type).toBe('input');
     expect(screen.queryByRole('textbox')).toBeNull();
+
+    // Synchronous 0 ms auto-IME trigger when host cursor-hint is already IDC_IBEAM (32513).
+    act(() => viewer.setGameCursorOnly(false));
+    receive({ type: 'cursor-hint', id, cursorType: 32_513, shape: 'text', x: 32_768, y: 65_535 });
+    // Hovering IDC_IBEAM alone must never pop up the keyboard.
+    expect(screen.queryByRole('textbox')).toBeNull();
+    // Single tap on IDC_IBEAM immediately opens and focuses the live IME synchronously (0 ms, no RTT wait).
+    tap();
+    const liveInput = screen.getByRole('textbox');
+    expect(liveInput).toHaveFocus();
   } finally {
     dispose();
     userAgent.mockRestore();

@@ -82,7 +82,7 @@ namespace Babagan {
         var allowed = await remoteControl.RequestPersonal(sessionId, nickname, active.Notice,
           () => active.Authorization.Active && (!personalDesktop.Suspended || PersonalSecureDesktopReady), requireSecureDesktop);
         var retryable = !allowed && remoteControl.WasPersonalGrantInterrupted(sessionId, active.Notice) && PersonalSharing();
-        return new { allowed, clipboard = allowed, retryable };
+        return new { allowed, clipboard = allowed, clipboardV2 = allowed, fileTransfer = allowed, cursorHint = allowed, retryable };
       }
 
       var accountId = PersonalParameter(values, "accountId");

@@ -105,7 +105,28 @@ namespace Babagan {
           Reply(new { v = 1, @event = "remoteControl.stopped", sessionId = id, recoverable = transportRecovery });
           if (personalCapture != null && !transportRecovery) StopPersonalCapture();
         },
-        () => privilegedHost.Connected ? (IRemoteInputBackend)privilegedHost : null);
+        () => privilegedHost.Connected ? (IRemoteInputBackend)privilegedHost : null,
+        (id, snap) => Reply(new {
+          v = 1, @event = "remoteControl.cursor", sessionId = id,
+          cursorType = snap.CursorType, shape = snap.Shape, x = snap.NormX, y = snap.NormY, locked = snap.Locked
+        }),
+        (id, note) => {
+          var files = note.Files != null ? new List<object>(note.Files.Count) : null;
+          if (note.Files != null) {
+            for (int i = 0; i < note.Files.Count; i++) {
+              var f = note.Files[i];
+              files.Add(new { index = f.Index, name = f.Name, size = f.Size, lastModified = f.LastModifiedMs });
+            }
+          }
+          Reply(new {
+            v = 1, @event = "remoteControl.clipboardChanged", sessionId = id,
+            seq = note.Seq, mode = note.Mode, text = note.Text, formats = note.Formats, files = files
+          });
+        },
+        (id, reqId, format) => Reply(new {
+          v = 1, @event = "remoteControl.clipboardRenderRequest", sessionId = id,
+          requestId = reqId, format = format
+        }));
       privilegedHost.StateChanged += () => Ui(SyncPrivilegedState);
       SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
       SystemEvents.SessionSwitch += OnSessionSwitch;
@@ -382,7 +403,8 @@ namespace Babagan {
         id = request["id"]; if (!(id is string) || ((string)id).Length > 128) throw new InvalidDataException();
         var method = Convert.ToString(request["method"]); object result;
         if (json.Length > 8192 && method != "p2p.command" && method != "personal.transport" &&
-            (method != "remoteControl.clipboardWrite" || json.Length > 16384)) throw new InvalidDataException();
+            ((method != "remoteControl.clipboardWrite" && method != "remoteControl.clipboardRenderData"
+              && method != "remoteControl.fileChunk" && method != "remoteControl.fileOffer") || json.Length > 16384)) throw new InvalidDataException();
         if (method == "client.info") {
           var machineName = Environment.MachineName;
           var deviceName = RemoteControl.SanitizeDisplayName(machineName.Length > 80 ? machineName.Substring(0, 80) : machineName);
@@ -450,7 +472,7 @@ namespace Babagan {
           if (!Guid.TryParseExact(sessionId, "D", out parsed)) throw new InvalidDataException();
           if (method == "remoteControl.request" && parameters.Count == 2 && parameters.ContainsKey("nickname")) {
             var allowed = MeetingSharing() && await remoteControl.Request(sessionId, parameters["nickname"] as string);
-            result = new { allowed, clipboard = allowed };
+            result = new { allowed, clipboard = allowed, clipboardV2 = allowed, fileTransfer = allowed, cursorHint = allowed };
           } else if (method == "remoteControl.input" && parameters.Count == 2 && parameters.ContainsKey("event")) {
             result = new { ok = await remoteControl.Apply(sessionId, parameters["event"] as Dictionary<string, object>) };
           } else if (method == "remoteControl.textFocus" && parameters.Count == 3 && parameters.ContainsKey("x")
@@ -462,6 +484,44 @@ namespace Babagan {
             result = await remoteControl.ExchangeClipboard(sessionId);
           } else if (method == "remoteControl.clipboardWrite" && parameters.Count == 2 && parameters.ContainsKey("text") && parameters["text"] is string) {
             result = await remoteControl.ExchangeClipboard(sessionId, (string)parameters["text"]);
+          } else if (method == "remoteControl.clipboardSyncFormats" && parameters.Count == 2 && parameters.ContainsKey("formats")
+              && parameters["formats"] is System.Collections.ArrayList) {
+            var list = (System.Collections.ArrayList)parameters["formats"];
+            var formats = new List<string>(list.Count);
+            for (int i = 0; i < list.Count; i++) { var s = list[i] as string; if (s != null) formats.Add(s); }
+            result = remoteControl.SyncClipboardFormats(sessionId, formats);
+          } else if (method == "remoteControl.clipboardRenderData" && parameters.ContainsKey("requestId") && parameters["requestId"] is string
+              && parameters.ContainsKey("ok") && parameters["ok"] is bool) {
+            var reqId = (string)parameters["requestId"];
+            var ok = (bool)parameters["ok"];
+            var data = parameters.ContainsKey("data") ? parameters["data"] as string : null;
+            var finalChunk = !parameters.ContainsKey("final") || (parameters["final"] is bool && (bool)parameters["final"]);
+            result = remoteControl.DeliverClipboardRenderData(sessionId, reqId, ok, data, finalChunk);
+          } else if (method == "remoteControl.clipboardReadFormat" && parameters.Count == 2 && parameters.ContainsKey("format") && parameters["format"] is string) {
+            result = await remoteControl.ReadClipboardFormat(sessionId, (string)parameters["format"]);
+          } else if (method == "remoteControl.clipboardReadChunk" && parameters.Count == 4 && parameters.ContainsKey("token") && parameters["token"] is string
+              && parameters.ContainsKey("offset") && parameters.ContainsKey("length")) {
+            result = remoteControl.ReadClipboardChunk(sessionId, (string)parameters["token"], Convert.ToInt32(parameters["offset"]), Convert.ToInt32(parameters["length"]));
+          } else if (method == "remoteControl.fileOffer") {
+            result = remoteControl.FileOffer(sessionId, parameters);
+          } else if (method == "remoteControl.fileChunk") {
+            result = remoteControl.FileChunk(sessionId, parameters);
+          } else if (method == "remoteControl.fileComplete" && parameters.Count == 2 && parameters.ContainsKey("transferId") && parameters["transferId"] is string) {
+            result = await remoteControl.FileComplete(sessionId, (string)parameters["transferId"]);
+          } else if (method == "remoteControl.fileCancel" && parameters.Count == 2 && parameters.ContainsKey("transferId") && parameters["transferId"] is string) {
+            result = remoteControl.FileCancel(sessionId, (string)parameters["transferId"]);
+          } else if (method == "remoteControl.filePullOpen" && parameters.Count == 3 && parameters.ContainsKey("transferId") && parameters["transferId"] is string
+              && parameters.ContainsKey("fileIndices") && parameters["fileIndices"] is System.Collections.ArrayList) {
+            var rawIndices = (System.Collections.ArrayList)parameters["fileIndices"];
+            var indices = new List<int>(rawIndices.Count);
+            for (int i = 0; i < rawIndices.Count; i++) indices.Add(Convert.ToInt32(rawIndices[i]));
+            result = remoteControl.FilePullOpen(sessionId, (string)parameters["transferId"], indices);
+          } else if (method == "remoteControl.filePullChunk" && parameters.Count == 5 && parameters.ContainsKey("transferId") && parameters["transferId"] is string
+              && parameters.ContainsKey("fileIndex") && parameters.ContainsKey("offset") && parameters.ContainsKey("length")) {
+            result = remoteControl.FilePullChunk(sessionId, (string)parameters["transferId"], Convert.ToInt32(parameters["fileIndex"]),
+              Convert.ToInt64(parameters["offset"]), Convert.ToInt32(parameters["length"]));
+          } else if (method == "remoteControl.filePullClose" && parameters.Count == 2 && parameters.ContainsKey("transferId") && parameters["transferId"] is string) {
+            result = remoteControl.FilePullClose(sessionId, (string)parameters["transferId"]);
           } else if (method == "remoteControl.stop" && parameters.Count == 1) {
             remoteControl.Stop(sessionId); result = new { ok = true };
           } else throw new InvalidDataException();

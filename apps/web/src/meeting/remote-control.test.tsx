@@ -519,4 +519,156 @@ describe('remote-control viewer lease', () => {
       await expect(writing).resolves.toBeUndefined();
     } finally { dispose(); }
   });
+
+  it('validates cursor-hint, dual-track clipboard, and file-transfer messages strictly', () => {
+    expect(parseRemoteControlMessage(JSON.stringify({
+      type: 'cursor-hint', id: ID, cursorType: 32_513, shape: 'text', x: 10_000, y: 20_000
+    }))).toEqual({ type: 'cursor-hint', id: ID, cursorType: 32_513, shape: 'text', x: 10_000, y: 20_000 });
+    expect(parseRemoteControlMessage(JSON.stringify({
+      type: 'cursor-hint', id: ID, cursorType: 99_999, shape: 'text', x: 0, y: 0
+    }))).toBeUndefined();
+
+    expect(parseRemoteControlMessage(JSON.stringify({
+      type: 'clipboard-format-list', id: ID, seq: 2, formats: ['files'],
+      files: [{ index: 0, name: 'report.pdf', size: 1024 }]
+    }))).toEqual({
+      type: 'clipboard-format-list', id: ID, seq: 2, formats: ['files'],
+      files: [{ index: 0, name: 'report.pdf', size: 1024 }]
+    });
+    // Reject path traversal and reserved Windows filenames on the wire.
+    for (const badName of ['../secret.txt', 'dir/file.txt', 'dir\\file.txt', 'CON.txt', 'nul', 'bad.']) {
+      expect(parseRemoteControlMessage(JSON.stringify({
+        type: 'file-offer', id: ID, transferId: otherId, mode: 'auto-save',
+        files: [{ fileIndex: 0, name: badName, size: 10 }]
+      }))).toBeUndefined();
+    }
+  });
+});
+
+describe('remote-control cursor-hint, clipboard v2, and file transfer end-to-end', () => {
+  it('relays cursor-hint, dual-track delayed clipboard, file upload/resume, and clipboard file pull end-to-end', async () => {
+    const flush = () => new Promise<void>(resolve => setTimeout(resolve, 0));
+    // Pair a real RemoteControlHost and RemoteControlViewer over an in-memory duplex channel.
+    const hostChannel = new Channel();
+    const viewerChannel = new Channel();
+    const wireChannel = (src: Channel, dst: Channel) => {
+      const origSend = src.send.bind(src);
+      src.send = (message: string) => {
+        origSend(message);
+        queueMicrotask(() => dst.dispatchEvent(new MessageEvent('message', { data: message })));
+      };
+    };
+    wireChannel(hostChannel, viewerChannel);
+    wireChannel(viewerChannel, hostChannel);
+
+    let emitNative!: (event: Record<string, unknown>) => void;
+    const writtenFiles = new Map<string, Uint8Array>();
+    const nativeRequests: Array<[string, Record<string, unknown> | undefined]> = [];
+    const nativeHost = {
+      platform: 'windows',
+      request: vi.fn(async (method: string, params?: Record<string, unknown>) => {
+        nativeRequests.push([method, params]);
+        if (method === 'remoteControl.request') {
+          return { allowed: true, clipboard: true, clipboardV2: true, fileTransfer: true, cursorHint: true };
+        }
+        if (method === 'remoteControl.clipboardReadFormat') {
+          return { ok: true, totalSize: 4, data: btoa('PNG!') };
+        }
+        if (method === 'remoteControl.fileOffer') {
+          return { ok: true, resumeOffsets: [2] }; // Resume from byte 2 of 5-byte file!
+        }
+        if (method === 'remoteControl.fileChunk') {
+          const prev = writtenFiles.get(String(params?.transferId)) ?? new Uint8Array(0);
+          const part = Uint8Array.from(atob(String(params?.data ?? '')), c => c.charCodeAt(0));
+          const merged = new Uint8Array(prev.length + part.length);
+          merged.set(prev); merged.set(part, prev.length);
+          writtenFiles.set(String(params?.transferId), merged);
+          return { ok: true, nextOffset: Number(params?.offset) + part.length };
+        }
+        if (method === 'remoteControl.fileComplete') {
+          return { ok: true, successCount: 1, totalCount: 1, savedNames: ['hello.txt'] };
+        }
+        if (method === 'remoteControl.filePullOpen') {
+          return { ok: true, files: [{ fileIndex: 0, name: 'pc.txt', size: 6 }] };
+        }
+        if (method === 'remoteControl.filePullChunk') {
+          return { ok: true, offset: 0, data: btoa('frompc'), eof: true };
+        }
+        return { ok: true };
+      }),
+      subscribe: (listener: (event: Record<string, unknown>) => void) => {
+        emitNative = listener;
+        return () => undefined;
+      }
+    } as unknown as ClientHost;
+
+    const host = new RemoteControlHost(() => nativeHost, () => 'Phone');
+    host.setSignalingAvailable(true);
+    const { pc: hostPc, track } = connection();
+    const disposeHost = host.attach('phone', hostChannel as unknown as RTCDataChannel, hostPc, track);
+
+    const viewer = new RemoteControlViewer();
+    const { pc: viewerPc } = connection();
+    const disposeViewer = viewer.attach(viewerChannel as unknown as RTCDataChannel, viewerPc, () => ({} as MediaStream));
+    viewer.setSignalingAvailable(true);
+
+    try {
+      await flush();
+      viewer.request();
+      await flush();
+      await flush();
+      expect(viewer.getSnapshot()).toMatchObject({ phase: 'active', clipboard: true, clipboardV2: true, fileTransfer: true, cursorHint: true });
+
+      const nativeSessionId = String(nativeRequests[0][1]?.sessionId);
+
+      // 1) Cursor hint relay (IDC_IBEAM)
+      const hints: unknown[] = [];
+      viewer.onCursorHint(h => hints.push(h));
+      emitNative({ v: 1, event: 'remoteControl.cursor', sessionId: nativeSessionId, cursorType: 32_513, shape: 'text', x: 12_345, y: 54_321, locked: false });
+      await flush();
+      expect(hints[0]).toMatchObject({ cursorType: 32_513, shape: 'text', x: 12_345, y: 54_321, locked: false });
+
+      // 2) Dual-track clipboard: PC -> Viewer instant text, Viewer -> PC delayed image render, and PC -> Viewer image pull
+      emitNative({ v: 1, event: 'remoteControl.clipboardChanged', sessionId: nativeSessionId, seq: 1, mode: 'text', text: 'hello from pc' });
+      await flush();
+      expect(viewer.getClipboardState().remoteText).toBe('hello from pc');
+
+      // Viewer announces a delayed PNG (0 bytes pushed until host triggers WM_RENDERFORMAT)
+      const samplePng = new Uint8Array([137, 80, 78, 71]);
+      expect(viewer.announceLocalClipboard({ imagePng: samplePng })).toBe(true);
+      await flush();
+      expect(nativeRequests.some(([m]) => m === 'remoteControl.clipboardSyncFormats')).toBe(true);
+
+      const renderReqId = crypto.randomUUID();
+      emitNative({ v: 1, event: 'remoteControl.clipboardRenderRequest', sessionId: nativeSessionId, requestId: renderReqId, format: 'image/png' });
+      await flush();
+      await flush();
+      expect(nativeRequests.some(([m, p]) => m === 'remoteControl.clipboardRenderData' && p?.requestId === renderReqId && p?.ok === true)).toBe(true);
+
+      // Viewer pulls PC image on demand
+      const pulled = await viewer.pullRemoteClipboardFormat('image/png');
+      expect(new TextDecoder().decode(pulled)).toBe('PNG!');
+
+      // 3) Upload file with resume offset (bytes 2..5 = "llo") + ole-drop target
+      const uploadFile = new File(['hello'], 'hello.txt', { type: 'text/plain' });
+      await expect(viewer.sendFiles([uploadFile], 'ole-drop', { x: 1000, y: 2000 })).resolves.toBe(true);
+      const uploadedBytes = [...writtenFiles.values()][0];
+      expect(new TextDecoder().decode(uploadedBytes)).toBe('llo');
+      expect(viewer.getFileTransfers()[0]).toMatchObject({ direction: 'upload', mode: 'ole-drop', status: 'completed', savedNames: ['hello.txt'] });
+
+      // 4) PC-copied file pull (CF_HDROP -> virtual descriptor -> viewer download)
+      emitNative({
+        v: 1, event: 'remoteControl.clipboardChanged', sessionId: nativeSessionId, seq: 2, mode: 'formats',
+        formats: ['files'], files: [{ index: 0, name: 'pc.txt', size: 6 }]
+      });
+      await flush();
+      expect(viewer.getClipboardState().remoteFiles).toEqual([{ index: 0, name: 'pc.txt', size: 6 }]);
+      await expect(viewer.downloadClipboardFiles([0])).resolves.toBe(true);
+      expect(viewer.getFileTransfers()[0]).toMatchObject({ direction: 'download', status: 'completed' });
+      expect(viewer.getFileTransfers()[0].downloads?.[0].name).toBe('pc.txt');
+    } finally {
+      disposeViewer();
+      disposeHost();
+    }
+  });
 });

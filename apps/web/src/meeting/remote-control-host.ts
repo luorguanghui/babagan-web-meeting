@@ -1,8 +1,10 @@
 import type { ClientHost } from '../client/host-bridge.js';
-import { isRemoteClipboardText, isRemotePosition, parseRemoteControlMessage, parseRemoteMotionMessage, sendRemoteControlMessage, supersedesRemoteHover,
-  REMOTE_LEASE_TIMEOUT_MS, REMOTE_REQUEST_TIMEOUT_MS, type RemoteClipboardRequest, type RemoteClipboardResult,
-  type RemoteControlMessage, type RemoteCursorShape, type RemoteEndReason, type RemoteInput, type RemoteMotionMessage,
-  type RemotePosition } from './remote-control-protocol.js';
+import { base64ToBytes, bytesToBase64, isRemoteClipboardText, isRemoteCursorShape, isRemoteInstantClipboardText, isRemotePosition, isSafeRemoteFileName,
+  isValidRemoteCursorType, parseRemoteControlMessage, parseRemoteMotionMessage, sendRemoteControlMessage, supersedesRemoteHover,
+  REMOTE_CHUNK_RAW_BYTES, REMOTE_CLIPBOARD_MAX_BYTES, REMOTE_LEASE_TIMEOUT_MS, REMOTE_REQUEST_TIMEOUT_MS,
+  type RemoteClipboardDataFormat, type RemoteClipboardFileDescriptor, type RemoteClipboardFormat, type RemoteClipboardRequest,
+  type RemoteClipboardResult, type RemoteControlMessage, type RemoteCursorShape, type RemoteEndReason, type RemoteFileOfferItem,
+  type RemoteInput, type RemoteMotionMessage, type RemotePosition } from './remote-control-protocol.js';
 
 export type RemoteCaptureCursorEvent =
   | { type: 'cursor-mode-applied'; epoch: number; showCursor: false; rtpTimestamp: number; shape: RemoteCursorShape }
@@ -58,9 +60,14 @@ interface HostSession {
   draining: boolean;
   pulsePending: boolean;
   clipboardSupported: boolean;
+  clipboardV2Supported: boolean;
+  fileTransferSupported: boolean;
+  cursorHintSupported: boolean;
   clipboardPending: boolean;
   clipboardWindow: number;
   clipboardCount: number;
+  clipboardBlockAcks: Map<string, () => void>;
+  activePulls: Map<string, { cancelled: boolean; ackWaiter?: (nextOffset: number) => void }>;
   cursor?: { phase: 'pending' | 'local' | 'resetting' | 'restoring' | 'video'; epoch: number };
   cursorResetTimer?: ReturnType<typeof setTimeout>;
   rateWindow: number;
@@ -231,6 +238,18 @@ export class RemoteControlHost {
         else if (message.type === 'input-timing-on') session.reportInputTiming = true;
         else if (message.type === 'text-focus-probe') this.enqueueTextFocus(session, message.sequence);
         else if (message.type === 'clipboard-read' || message.type === 'clipboard-write') void this.exchangeClipboard(session, message);
+        else if (message.type === 'clipboard-text-change') void this.handleClipboardTextChange(session, message.text);
+        else if (message.type === 'clipboard-format-list') void this.handleClipboardFormatList(session, message.formats);
+        else if (message.type === 'clipboard-data-ask') void this.handleClipboardDataAsk(session, message.requestId, message.format);
+        else if (message.type === 'clipboard-data-confirm') void this.handleClipboardDataConfirm(session, message.requestId, message.ok, message.totalSize);
+        else if (message.type === 'clipboard-data-block') void this.handleClipboardDataBlock(session, message.requestId, message.blockIndex, message.totalBlocks, message.data);
+        else if (message.type === 'clipboard-data-block-ack') this.resolveClipboardBlockAck(session, message.requestId, message.blockIndex);
+        else if (message.type === 'file-offer') void this.handleFileOffer(session, message);
+        else if (message.type === 'file-chunk') void this.handleFileChunk(session, message);
+        else if (message.type === 'file-chunk-ack') this.resolvePullChunkAck(session, message.transferId, message.nextOffset);
+        else if (message.type === 'file-complete') void this.handleFileComplete(session, message.transferId);
+        else if (message.type === 'file-cancel') void this.handleFileCancel(session, message.transferId);
+        else if (message.type === 'file-pull-request') void this.handleFilePullRequest(session, message.transferId, message.fileIndices);
         else if (message.type === 'cursor-ready' && !session.cursor) this.startLocalCursor(session);
         else if (message.type === 'cursor-reset-ack') this.restoreAfterCursorReset(session, message.epoch);
       }
@@ -269,12 +288,25 @@ export class RemoteControlHost {
     const session: HostSession = {
       id, nativeId, link, nickname, nativeHost, active: false, pending: [], pressedButtons: new Set(), draining: false, pulsePending: false,
       reliableInputs: 0, latestMotionSequence: 0,
-      clipboardSupported: false, clipboardPending: false, clipboardWindow: Date.now(), clipboardCount: 0,
+      clipboardSupported: false, clipboardV2Supported: false, fileTransferSupported: false, cursorHintSupported: false,
+      clipboardPending: false, clipboardWindow: Date.now(), clipboardCount: 0,
+      clipboardBlockAcks: new Map(), activePulls: new Map(),
       rateWindow: Date.now(), messageCount: 0,
       unsubscribe: nativeHost.subscribe(event => {
-        if (event.event !== 'remoteControl.stopped' || event.sessionId !== nativeId) return;
-        if (event.recoverable === true && this.onTransportLost) this.interrupt(session);
-        else this.end(session, 'ended', false);
+        if (event.sessionId !== nativeId) return;
+        if (event.event === 'remoteControl.stopped') {
+          if (event.recoverable === true && this.onTransportLost) this.interrupt(session);
+          else this.end(session, 'ended', false);
+          return;
+        }
+        if (this.current !== session || !session.active || !link.isAvailable()) return;
+        if (event.event === 'remoteControl.cursor') {
+          this.forwardCursorHint(session, event);
+        } else if (event.event === 'remoteControl.clipboardChanged') {
+          this.forwardClipboardChanged(session, event);
+        } else if (event.event === 'remoteControl.clipboardRenderRequest') {
+          this.forwardClipboardRenderRequest(session, event);
+        }
       })
     };
     this.current = session;
@@ -282,11 +314,16 @@ export class RemoteControlHost {
     let allowed = false;
     let retryable = false;
     try {
-      const result = await nativeHost.request<{ allowed: boolean; clipboard?: boolean; retryable?: boolean }>('remoteControl.request',
+      const result = await nativeHost.request<{
+        allowed: boolean; clipboard?: boolean; clipboardV2?: boolean; fileTransfer?: boolean; cursorHint?: boolean; retryable?: boolean;
+      }>('remoteControl.request',
         { sessionId: nativeId, nickname }, { timeoutMs: REMOTE_REQUEST_TIMEOUT_MS - 1_000 });
       allowed = result?.allowed === true;
       retryable = result?.retryable === true;
       session.clipboardSupported = result?.clipboard === true;
+      session.clipboardV2Supported = result?.clipboardV2 === true;
+      session.fileTransferSupported = result?.fileTransfer === true;
+      session.cursorHintSupported = result?.cursorHint === true;
     } catch {
       if (this.current === session) this.interrupt(session);
       return;
@@ -300,6 +337,14 @@ export class RemoteControlHost {
     session.active = true;
     session.rateWindow = Date.now();
     if (session.clipboardSupported) link.transport.send({ type: 'clipboard-ready', id });
+    if (session.clipboardV2Supported || session.fileTransferSupported || session.cursorHintSupported) {
+      link.transport.send({
+        type: 'features-ready', id,
+        ...(session.clipboardV2Supported ? { clipboardV2: true } : {}),
+        ...(session.fileTransferSupported ? { fileTransfer: true } : {}),
+        ...(session.cursorHintSupported ? { cursorHint: true } : {})
+      });
+    }
     this.updateStatus();
   }
 
@@ -325,6 +370,303 @@ export class RemoteControlHost {
     } catch { /* Clipboard access can fail while the input grant is still valid. */ }
     finally { session.clipboardPending = false; }
     if (this.current === session && link.isAvailable()) reply(response);
+  }
+
+  private forwardCursorHint(session: HostSession, event: Record<string, unknown>): void {
+    const { cursorType, shape, x, y, locked } = event;
+    if (!isValidRemoteCursorType(cursorType) || !isRemoteCursorShape(shape) || !isRemotePosition({ x, y })) return;
+    session.link.transport.send({
+      type: 'cursor-hint', id: session.id, cursorType, shape, x: x as number, y: y as number,
+      ...(locked === true ? { locked: true } : {})
+    });
+  }
+
+  private forwardClipboardChanged(session: HostSession, event: Record<string, unknown>): void {
+    if (!session.clipboardV2Supported) return;
+    const seq = typeof event.seq === 'number' && Number.isInteger(event.seq) && event.seq > 0 ? event.seq : 1;
+    if (event.mode === 'text' && isRemoteInstantClipboardText(event.text) && event.text.length > 0) {
+      session.link.transport.send({ type: 'clipboard-text-change', id: session.id, seq, text: event.text });
+      return;
+    }
+    if (event.mode === 'formats' && Array.isArray(event.formats)) {
+      const formats = event.formats.filter((f): f is RemoteClipboardFormat =>
+        f === 'text/plain' || f === 'text/html' || f === 'image/png' || f === 'files');
+      if (!formats.length) return;
+      let files: RemoteClipboardFileDescriptor[] | undefined;
+      if (Array.isArray(event.files) && event.files.length > 0) {
+        const parsed: RemoteClipboardFileDescriptor[] = [];
+        for (const item of event.files) {
+          if (item && typeof item === 'object' && !Array.isArray(item)) {
+            const rec = item as Record<string, unknown>;
+            if (typeof rec.index === 'number' && isSafeRemoteFileName(rec.name) && typeof rec.size === 'number' && rec.size >= 0) {
+              parsed.push({
+                index: rec.index, name: rec.name, size: rec.size,
+                ...(typeof rec.lastModified === 'number' && rec.lastModified >= 0 ? { lastModified: rec.lastModified } : {})
+              });
+            }
+          }
+        }
+        if (parsed.length) files = parsed;
+      }
+      session.link.transport.send({ type: 'clipboard-format-list', id: session.id, seq, formats, ...(files ? { files } : {}) });
+    }
+  }
+
+  private forwardClipboardRenderRequest(session: HostSession, event: Record<string, unknown>): void {
+    if (!session.clipboardV2Supported) return;
+    const { requestId, format } = event;
+    if (typeof requestId !== 'string' || (format !== 'text/plain' && format !== 'text/html' && format !== 'image/png')) return;
+    session.link.transport.send({ type: 'clipboard-data-ask', id: session.id, requestId, format });
+  }
+
+  private async handleClipboardTextChange(session: HostSession, text: string): Promise<void> {
+    if (!session.clipboardSupported || !text.length) return;
+    try {
+      await session.nativeHost.request('remoteControl.clipboardWrite', { sessionId: session.nativeId, text }, { timeoutMs: 2_000 });
+    } catch { /* Non-fatal clipboard write failure keeps input active. */ }
+  }
+
+  private async handleClipboardFormatList(session: HostSession, formats: RemoteClipboardFormat[]): Promise<void> {
+    if (!session.clipboardV2Supported) return;
+    try {
+      await session.nativeHost.request('remoteControl.clipboardSyncFormats', { sessionId: session.nativeId, formats }, { timeoutMs: 2_000 });
+    } catch { /* Non-fatal. */ }
+  }
+
+  private async handleClipboardDataConfirm(session: HostSession, requestId: string, ok: boolean, totalSize?: number): Promise<void> {
+    if (!session.clipboardV2Supported) return;
+    if (!ok || totalSize === 0) {
+      await session.nativeHost.request('remoteControl.clipboardRenderData',
+        { sessionId: session.nativeId, requestId, ok, data: '', final: true }, { timeoutMs: 2_000 }).catch(() => undefined);
+    }
+  }
+
+  private async handleClipboardDataBlock(session: HostSession, requestId: string, blockIndex: number, totalBlocks: number, data: string): Promise<void> {
+    if (!session.clipboardV2Supported) return;
+    try {
+      await session.nativeHost.request('remoteControl.clipboardRenderData',
+        { sessionId: session.nativeId, requestId, ok: true, data, final: blockIndex === totalBlocks - 1 }, { timeoutMs: 2_000 });
+      if (this.current === session && session.link.isAvailable()) {
+        session.link.transport.send({ type: 'clipboard-data-block-ack', id: session.id, requestId, blockIndex });
+      }
+    } catch { /* Non-fatal. */ }
+  }
+
+  private resolveClipboardBlockAck(session: HostSession, requestId: string, blockIndex: number): void {
+    const key = `${requestId}:${blockIndex}`;
+    const resolve = session.clipboardBlockAcks.get(key);
+    if (!resolve) return;
+    session.clipboardBlockAcks.delete(key);
+    resolve();
+  }
+
+  private waitClipboardBlockAck(session: HostSession, requestId: string, blockIndex: number): Promise<boolean> {
+    return new Promise(resolve => {
+      const key = `${requestId}:${blockIndex}`;
+      const timer = setTimeout(() => { session.clipboardBlockAcks.delete(key); resolve(false); }, 5_000);
+      session.clipboardBlockAcks.set(key, () => { clearTimeout(timer); resolve(true); });
+    });
+  }
+
+  private async handleClipboardDataAsk(session: HostSession, requestId: string, format: RemoteClipboardDataFormat): Promise<void> {
+    const { id, nativeId: sessionId, link, nativeHost } = session;
+    if (!session.clipboardV2Supported) {
+      link.transport.send({ type: 'clipboard-data-confirm', id, requestId, ok: false });
+      return;
+    }
+    try {
+      const result = await nativeHost.request<{ ok: boolean; totalSize?: number; data?: string; token?: string }>(
+        'remoteControl.clipboardReadFormat', { sessionId, format }, { timeoutMs: 3_000 });
+      if (this.current !== session || !link.isAvailable()) return;
+      if (!result?.ok || typeof result.totalSize !== 'number' || result.totalSize > REMOTE_CLIPBOARD_MAX_BYTES) {
+        link.transport.send({ type: 'clipboard-data-confirm', id, requestId, ok: false });
+        return;
+      }
+      link.transport.send({ type: 'clipboard-data-confirm', id, requestId, ok: true, totalSize: result.totalSize, format });
+      if (result.totalSize === 0) return;
+      if (typeof result.data === 'string') {
+        const bytes = base64ToBytes(result.data);
+        const totalBlocks = Math.max(1, Math.ceil(bytes.length / REMOTE_CHUNK_RAW_BYTES));
+        for (let blockIndex = 0; blockIndex < totalBlocks; blockIndex++) {
+          if (this.current !== session || !link.isAvailable()) return;
+          const slice = bytes.subarray(blockIndex * REMOTE_CHUNK_RAW_BYTES, (blockIndex + 1) * REMOTE_CHUNK_RAW_BYTES);
+          const acked = this.waitClipboardBlockAck(session, requestId, blockIndex);
+          if (!link.transport.send({ type: 'clipboard-data-block', id, requestId, blockIndex, totalBlocks, data: bytesToBase64(slice) })) return;
+          if (!await acked) return;
+        }
+        return;
+      }
+      if (typeof result.token === 'string') {
+        const totalBlocks = Math.max(1, Math.ceil(result.totalSize / REMOTE_CHUNK_RAW_BYTES));
+        for (let blockIndex = 0; blockIndex < totalBlocks; blockIndex++) {
+          if (this.current !== session || !link.isAvailable()) return;
+          const chunk = await nativeHost.request<{ ok: boolean; data?: string; done?: boolean }>(
+            'remoteControl.clipboardReadChunk',
+            { sessionId, token: result.token, offset: blockIndex * REMOTE_CHUNK_RAW_BYTES, length: REMOTE_CHUNK_RAW_BYTES },
+            { timeoutMs: 3_000 });
+          if (this.current !== session || !link.isAvailable() || !chunk?.ok || typeof chunk.data !== 'string') return;
+          const acked = this.waitClipboardBlockAck(session, requestId, blockIndex);
+          if (!link.transport.send({ type: 'clipboard-data-block', id, requestId, blockIndex, totalBlocks, data: chunk.data })) return;
+          if (!await acked) return;
+        }
+      }
+    } catch {
+      if (this.current === session && link.isAvailable()) {
+        link.transport.send({ type: 'clipboard-data-confirm', id, requestId, ok: false });
+      }
+    }
+  }
+
+  private async handleFileOffer(session: HostSession, message: Extract<RemoteControlMessage, { type: 'file-offer' }>): Promise<void> {
+    const { id, nativeId: sessionId, link, nativeHost } = session;
+    if (!session.fileTransferSupported) {
+      link.transport.send({ type: 'file-accept', id, transferId: message.transferId, ok: false, reason: 'unsupported' });
+      return;
+    }
+    try {
+      const res = await nativeHost.request<{ ok: boolean; resumeOffsets?: number[]; reason?: string }>(
+        'remoteControl.fileOffer',
+        {
+          sessionId, transferId: message.transferId, mode: message.mode, files: message.files,
+          ...(message.x !== undefined && message.y !== undefined ? { x: message.x, y: message.y } : {})
+        },
+        { timeoutMs: 5_000 });
+      if (this.current !== session || !link.isAvailable()) return;
+      link.transport.send({
+        type: 'file-accept', id, transferId: message.transferId, ok: res?.ok === true,
+        ...(Array.isArray(res?.resumeOffsets) ? { resumeOffsets: res.resumeOffsets } : {}),
+        ...(typeof res?.reason === 'string' ? { reason: res.reason } : {})
+      });
+    } catch {
+      if (this.current === session && link.isAvailable()) {
+        link.transport.send({ type: 'file-accept', id, transferId: message.transferId, ok: false, reason: 'host-error' });
+      }
+    }
+  }
+
+  private async handleFileChunk(session: HostSession, message: Extract<RemoteControlMessage, { type: 'file-chunk' }>): Promise<void> {
+    const { id, nativeId: sessionId, link, nativeHost } = session;
+    if (!session.fileTransferSupported) return;
+    try {
+      const res = await nativeHost.request<{ ok: boolean; nextOffset?: number; reason?: string }>(
+        'remoteControl.fileChunk',
+        { sessionId, transferId: message.transferId, fileIndex: message.fileIndex, offset: message.offset, data: message.data },
+        { timeoutMs: 5_000 });
+      if (this.current !== session || !link.isAvailable()) return;
+      if (res?.ok === true && typeof res.nextOffset === 'number') {
+        link.transport.send({ type: 'file-chunk-ack', id, transferId: message.transferId, fileIndex: message.fileIndex, nextOffset: res.nextOffset });
+      } else {
+        link.transport.send({ type: 'file-cancel', id, transferId: message.transferId, reason: res?.reason ?? 'write-failed' });
+      }
+    } catch {
+      if (this.current === session && link.isAvailable()) {
+        link.transport.send({ type: 'file-cancel', id, transferId: message.transferId, reason: 'host-error' });
+      }
+    }
+  }
+
+  private async handleFileComplete(session: HostSession, transferId: string): Promise<void> {
+    const { id, nativeId: sessionId, link, nativeHost } = session;
+    if (!session.fileTransferSupported) return;
+    try {
+      const res = await nativeHost.request<{ ok: boolean; successCount?: number; totalCount?: number; savedNames?: string[]; reason?: string }>(
+        'remoteControl.fileComplete', { sessionId, transferId }, { timeoutMs: 10_000 });
+      if (this.current !== session || !link.isAvailable()) return;
+      link.transport.send({
+        type: 'file-complete', id, transferId,
+        ok: res?.ok === true,
+        successCount: typeof res?.successCount === 'number' ? res.successCount : 0,
+        totalCount: typeof res?.totalCount === 'number' ? res.totalCount : 0,
+        ...(Array.isArray(res?.savedNames) ? { savedNames: res.savedNames } : {}),
+        ...(typeof res?.reason === 'string' ? { reason: res.reason } : {})
+      });
+    } catch {
+      if (this.current === session && link.isAvailable()) {
+        link.transport.send({ type: 'file-complete', id, transferId, ok: false, successCount: 0, totalCount: 0, reason: 'host-error' });
+      }
+    }
+  }
+
+  private async handleFileCancel(session: HostSession, transferId: string): Promise<void> {
+    const pull = session.activePulls.get(transferId);
+    if (pull) {
+      pull.cancelled = true;
+      pull.ackWaiter?.(-1);
+      session.activePulls.delete(transferId);
+    }
+    if (!session.fileTransferSupported) return;
+    await session.nativeHost.request('remoteControl.fileCancel', { sessionId: session.nativeId, transferId }, { timeoutMs: 2_000 }).catch(() => undefined);
+  }
+
+  private resolvePullChunkAck(session: HostSession, transferId: string, nextOffset: number): void {
+    const pull = session.activePulls.get(transferId);
+    if (!pull?.ackWaiter) return;
+    const waiter = pull.ackWaiter;
+    pull.ackWaiter = undefined;
+    waiter(nextOffset);
+  }
+
+  private async handleFilePullRequest(session: HostSession, transferId: string, fileIndices: number[]): Promise<void> {
+    const { id, nativeId: sessionId, link, nativeHost } = session;
+    if (!session.fileTransferSupported) {
+      link.transport.send({ type: 'file-pull-accept', id, transferId, ok: false, reason: 'unsupported' });
+      return;
+    }
+    const pullState: { cancelled: boolean; ackWaiter?: (nextOffset: number) => void } = { cancelled: false };
+    session.activePulls.set(transferId, pullState);
+    try {
+      const opened = await nativeHost.request<{ ok: boolean; files?: RemoteFileOfferItem[]; reason?: string }>(
+        'remoteControl.filePullOpen', { sessionId, transferId, fileIndices }, { timeoutMs: 5_000 });
+      if (this.current !== session || !link.isAvailable() || pullState.cancelled) return;
+      if (!opened?.ok || !Array.isArray(opened.files) || opened.files.length === 0) {
+        link.transport.send({ type: 'file-pull-accept', id, transferId, ok: false, reason: opened?.reason ?? 'unavailable' });
+        return;
+      }
+      link.transport.send({ type: 'file-pull-accept', id, transferId, ok: true, files: opened.files });
+      let completedCount = 0;
+      for (const file of opened.files) {
+        let offset = 0;
+        while (offset < file.size || (file.size === 0 && offset === 0)) {
+          if (this.current !== session || !link.isAvailable() || pullState.cancelled) return;
+          const chunk = await nativeHost.request<{ ok: boolean; data?: string; offset?: number; eof?: boolean; reason?: string }>(
+            'remoteControl.filePullChunk',
+            { sessionId, transferId, fileIndex: file.fileIndex, offset, length: REMOTE_CHUNK_RAW_BYTES },
+            { timeoutMs: 5_000 });
+          if (this.current !== session || !link.isAvailable() || pullState.cancelled) return;
+          if (!chunk?.ok || typeof chunk.data !== 'string') {
+            link.transport.send({ type: 'file-cancel', id, transferId, reason: chunk?.reason ?? 'read-failed' });
+            return;
+          }
+          const acked = new Promise<number>(resolve => {
+            const timer = setTimeout(() => {
+              if (pullState.ackWaiter) { pullState.ackWaiter = undefined; resolve(-1); }
+            }, 10_000);
+            pullState.ackWaiter = next => { clearTimeout(timer); resolve(next); };
+          });
+          if (!link.transport.send({ type: 'file-chunk', id, transferId, fileIndex: file.fileIndex, offset, data: chunk.data })) return;
+          const nextOffset = await acked;
+          if (nextOffset < 0 || pullState.cancelled || this.current !== session) return;
+          if (file.size === 0) break;
+          if (nextOffset <= offset) return;
+          offset = nextOffset;
+          if (chunk.eof) break;
+        }
+        completedCount++;
+      }
+      if (this.current === session && link.isAvailable() && !pullState.cancelled) {
+        link.transport.send({
+          type: 'file-complete', id, transferId, ok: true,
+          successCount: completedCount, totalCount: opened.files.length
+        });
+      }
+    } catch {
+      if (this.current === session && link.isAvailable() && !pullState.cancelled) {
+        link.transport.send({ type: 'file-cancel', id, transferId, reason: 'host-error' });
+      }
+    } finally {
+      session.activePulls.delete(transferId);
+      await nativeHost.request('remoteControl.filePullClose', { sessionId, transferId }, { timeoutMs: 2_000 }).catch(() => undefined);
+    }
   }
 
   private startLocalCursor(session: HostSession): void {
@@ -507,6 +849,13 @@ export class RemoteControlHost {
     if (this.current !== session) return;
     this.current = undefined;
     session.pending.length = 0;
+    for (const resolve of session.clipboardBlockAcks.values()) resolve();
+    session.clipboardBlockAcks.clear();
+    for (const pull of session.activePulls.values()) {
+      pull.cancelled = true;
+      pull.ackWaiter?.(-1);
+    }
+    session.activePulls.clear();
     clearTimeout(session.cursorResetTimer);
     session.unsubscribe();
     if (stopNative) void session.nativeHost.request('remoteControl.stop', { sessionId: session.nativeId }, { timeoutMs: 1_500 }).catch(() => undefined);

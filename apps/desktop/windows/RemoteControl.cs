@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Globalization;
+using System.IO;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
 using System.Text;
@@ -192,9 +193,20 @@ namespace Babagan {
     readonly LocalRemoteInputBackend localBackend = new LocalRemoteInputBackend();
     readonly Func<IRemoteInputBackend> getPrivilegedBackend;
     readonly Timer watchdog = new Timer { Interval = 250 };
+    readonly Timer cursorPoller = new Timer { Interval = 33 };
     readonly Action<string, bool> stopped;
+    readonly Action<string, RemoteInput.CursorSemanticSnapshot> onCursorHint;
+    readonly Action<string, ClipboardChangeNotification> onClipboardChanged;
+    readonly Action<string, string, string> onClipboardRenderRequest;
+    readonly RemoteFileTransfer fileTransfer = new RemoteFileTransfer();
+    readonly Dictionary<string, MemoryStream> pendingRenderChunks = new Dictionary<string, MemoryStream>(StringComparer.Ordinal);
     readonly bool normalUser;
     RemoteControlDispatch current, releasing;
+    RemoteClipboardMonitor clipboardMonitor;
+    string activeSessionId;
+    bool hasLastCursor;
+    RemoteInput.CursorSemanticSnapshot lastCursor;
+    int activeDropClipboardTaskId;
     Task<bool> releaseTask;
     DesktopConsentNotice consent;
     DesktopActivityNotice activity, personalActivity;
@@ -203,15 +215,22 @@ namespace Babagan {
     TaskCompletionSource<bool> approval;
     bool approving, disposed, clipboardBusy;
 
-    internal RemoteControl(Form meeting, Func<bool> sharing, Action<string, bool> stopped, Func<IRemoteInputBackend> privilegedBackend = null) {
+    internal RemoteControl(Form meeting, Func<bool> sharing, Action<string, bool> stopped, Func<IRemoteInputBackend> privilegedBackend = null,
+        Action<string, RemoteInput.CursorSemanticSnapshot> onCursorHint = null,
+        Action<string, ClipboardChangeNotification> onClipboardChanged = null,
+        Action<string, string, string> onClipboardRenderRequest = null) {
       this.meeting = meeting;
       this.stopped = stopped;
+      this.onCursorHint = onCursorHint;
+      this.onClipboardChanged = onClipboardChanged;
+      this.onClipboardRenderRequest = onClipboardRenderRequest;
       getPrivilegedBackend = privilegedBackend;
       normalUser = IsStandardUser();
       var clock = Stopwatch.StartNew();
       lease = new RemoteControlLease(() => !disposed && Environment.UserInteractive && sharing()
         && Screen.AllScreens.Length == 1 && SystemInformation.ScreenOrientation == ScreenOrientation.Angle0,
         () => clock.ElapsedMilliseconds, OnStopped);
+      cursorPoller.Tick += (_, e) => PollCursorSemantic();
       watchdog.Tick += async (_, e) => {
         lease.Check();
         var session = current;
@@ -255,6 +274,7 @@ namespace Babagan {
         if (personalNotice != null) {
           if (!personalNotice.Visible || !lease.Approve(id)) { lease.Stop(id); return false; }
           approval = null;
+          StartSessionAuxiliaries(id);
           return true;
         }
         var name = SanitizeDisplayName(nickname);
@@ -262,7 +282,7 @@ namespace Babagan {
         var detail = session.Privileged
           ? "请确认请求人身份。允许后，对方可用键盘和鼠标操作这台电脑（含管理员窗口与 UAC 弹窗），你可以随时停止控制。"
           : "请确认请求人身份。允许后，对方可用键盘和鼠标操作这台电脑，你可以随时停止控制。";
-        detail += "远控期间，对方也可按需交换普通桌面的纯文本剪贴板。";
+        detail += "远控期间，对方也可同步普通桌面剪贴板并传输文件。";
         consent = new DesktopConsentNotice(meeting, "允许远程控制？", detail,
           "允许远程控制", "拒绝", () => Approve(id, name, decision), () => lease.Stop(id), "请求人  " + name, "Babagan · 远程协助");
         consent.Show();
@@ -281,6 +301,7 @@ namespace Babagan {
         if (!lease.Approve(id)) return;
         DismissConsent();
         ActivityNotice().Present(name, () => lease.Stop(id));
+        StartSessionAuxiliaries(id);
         approval = null;
         decision.TrySetResult(true);
       } catch { if (session == current) lease.Stop(id); }
@@ -312,19 +333,265 @@ namespace Babagan {
     internal bool Pulse(string id) { return lease.Pulse(id); }
     internal async Task<object> ExchangeClipboard(string id, string text = null) {
       if (!lease.AcceptsInput(id) || clipboardBusy || !meeting.IsHandleCreated
-          || text != null && (!RemoteClipboard.ValidText(text) || text.Length == 0)) return new { ok = false };
+          || text != null && (!RemoteClipboard.ValidInstantText(text) || text.Length == 0)) return new { ok = false };
       var session = current;
-      var owner = meeting.Handle;
+      var monitor = clipboardMonitor;
+      var owner = monitor != null && monitor.Handle != IntPtr.Zero ? monitor.Handle : meeting.Handle;
       clipboardBusy = true;
       try {
+        if (text != null && monitor != null && monitor.Handle != IntPtr.Zero) {
+          bool wrote = monitor.WriteInstantText(text);
+          return session == current && lease.AcceptsInput(id) ? new { ok = wrote } : new { ok = false };
+        }
         var response = await Task.Run<object>(() => {
           Func<bool> authorized = () => RemoteInput.IsOrdinaryDesktop() && lease.IsUnexpired && session.AuthorizedForInput;
-          if (text != null) return new { ok = RemoteClipboard.Write(owner, text, authorized) };
+          if (text != null) return new { ok = RemoteClipboard.WriteBoundedText(owner, text, RemoteClipboard.InstantTextLimit, authorized) };
           var received = RemoteClipboard.Read(authorized);
           return new { ok = received != null, text = received };
         });
         return session == current && lease.AcceptsInput(id) ? response : new { ok = false };
       } finally { clipboardBusy = false; }
+    }
+
+    internal object SyncClipboardFormats(string id, IList<string> formats) {
+      if (!lease.AcceptsInput(id) || clipboardMonitor == null || formats == null || formats.Count == 0) return new { ok = false };
+      bool ok = clipboardMonitor.RegisterDelayedFormats(formats);
+      return new { ok };
+    }
+
+    internal object DeliverClipboardRenderData(string id, string requestId, bool ok, string dataBase64, bool finalChunk) {
+      if (!lease.AcceptsInput(id) || clipboardMonitor == null || String.IsNullOrEmpty(requestId)) return new { ok = false };
+      if (!ok) {
+        DisposePendingRender(requestId);
+        clipboardMonitor.DeliverRenderResult(requestId, false, null);
+        return new { ok = true };
+      }
+      try {
+        byte[] chunk = String.IsNullOrEmpty(dataBase64) ? new byte[0] : Convert.FromBase64String(dataBase64);
+        MemoryStream ms;
+        if (!pendingRenderChunks.TryGetValue(requestId, out ms)) {
+          if (pendingRenderChunks.Count >= 4) return new { ok = false };
+          ms = new MemoryStream();
+          pendingRenderChunks[requestId] = ms;
+        }
+        if (ms.Length + chunk.Length > RemoteClipboard.MaxPayloadBytes) {
+          DisposePendingRender(requestId);
+          clipboardMonitor.DeliverRenderResult(requestId, false, null);
+          return new { ok = false };
+        }
+        if (chunk.Length > 0) ms.Write(chunk, 0, chunk.Length);
+        if (finalChunk) {
+          byte[] payload = ms.ToArray();
+          DisposePendingRender(requestId);
+          clipboardMonitor.DeliverRenderResult(requestId, true, payload);
+        }
+        return new { ok = true };
+      } catch {
+        DisposePendingRender(requestId);
+        clipboardMonitor.DeliverRenderResult(requestId, false, null);
+        return new { ok = false };
+      }
+    }
+
+    internal async Task<object> ReadClipboardFormat(string id, string canonicalFormat) {
+      if (!lease.AcceptsInput(id) || String.IsNullOrEmpty(canonicalFormat)) return new { ok = false };
+      var session = current;
+      var payload = await Task.Run(() => {
+        Func<bool> authorized = () => RemoteInput.IsOrdinaryDesktop() && lease.IsUnexpired && session.AuthorizedForInput;
+        return RemoteClipboard.ReadCanonicalFormat(canonicalFormat, authorized);
+      });
+      if (session != current || !lease.AcceptsInput(id) || payload == null) return new { ok = false };
+      if (payload.Length <= RemoteFileTransfer.MaxChunkRawBytes) {
+        return new { ok = true, totalSize = payload.Length, data = Convert.ToBase64String(payload) };
+      }
+      string token = fileTransfer.StageBinaryBuffer(payload);
+      if (token == null) return new { ok = false };
+      return new { ok = true, totalSize = payload.Length, token };
+    }
+
+    internal object ReadClipboardChunk(string id, string token, int offset, int length) {
+      if (!lease.AcceptsInput(id) || String.IsNullOrEmpty(token)) return new { ok = false };
+      string data;
+      bool done;
+      if (!fileTransfer.ReadStagedChunk(token, offset, length, out data, out done)) return new { ok = false };
+      return new { ok = true, data, done };
+    }
+
+    internal object FileOffer(string id, Dictionary<string, object> parameters) {
+      if (!lease.AcceptsInput(id) || !RemoteInput.IsOrdinaryDesktop() || parameters == null) return new { ok = false, reason = "unauthorized" };
+      var transferId = parameters.ContainsKey("transferId") ? parameters["transferId"] as string : null;
+      var mode = parameters.ContainsKey("mode") ? parameters["mode"] as string : null;
+      var rawFiles = parameters.ContainsKey("files") ? parameters["files"] as System.Collections.ArrayList : null;
+      if (rawFiles == null) return new { ok = false, reason = "invalid-files" };
+      bool hasDrop = parameters.ContainsKey("x") && parameters.ContainsKey("y") && parameters["x"] is int && parameters["y"] is int;
+      int dropX = hasDrop ? (int)parameters["x"] : 0;
+      int dropY = hasDrop ? (int)parameters["y"] : 0;
+      var entries = new List<RemoteFileOfferEntry>(rawFiles.Count);
+      for (int i = 0; i < rawFiles.Count; i++) {
+        var item = rawFiles[i] as Dictionary<string, object>;
+        if (item == null || !item.ContainsKey("fileIndex") || !item.ContainsKey("name") || !item.ContainsKey("size")) {
+          return new { ok = false, reason = "invalid-files" };
+        }
+        entries.Add(new RemoteFileOfferEntry {
+          FileIndex = Convert.ToInt32(item["fileIndex"]),
+          Name = item["name"] as string,
+          Size = Convert.ToInt64(item["size"]),
+          LastModifiedMs = item.ContainsKey("lastModified") ? Convert.ToInt64(item["lastModified"]) : 0L
+        });
+      }
+      var res = fileTransfer.BeginOffer(transferId, mode, entries, hasDrop, dropX, dropY);
+      return new { ok = res.Ok, resumeOffsets = res.ResumeOffsets, reason = res.Reason };
+    }
+
+    internal object FileChunk(string id, Dictionary<string, object> parameters) {
+      if (!lease.AcceptsInput(id) || !RemoteInput.IsOrdinaryDesktop() || parameters == null) return new { ok = false, reason = "unauthorized" };
+      var transferId = parameters.ContainsKey("transferId") ? parameters["transferId"] as string : null;
+      var data = parameters.ContainsKey("data") ? parameters["data"] as string : null;
+      if (!parameters.ContainsKey("fileIndex") || !parameters.ContainsKey("offset")) return new { ok = false, reason = "invalid-chunk" };
+      int fileIndex = Convert.ToInt32(parameters["fileIndex"]);
+      long offset = Convert.ToInt64(parameters["offset"]);
+      var res = fileTransfer.WriteChunk(transferId, fileIndex, offset, data);
+      return new { ok = res.Ok, nextOffset = res.NextOffset, reason = res.Reason };
+    }
+
+    internal async Task<object> FileComplete(string id, string transferId) {
+      if (!lease.AcceptsInput(id) || !RemoteInput.IsOrdinaryDesktop()) return new { ok = false, successCount = 0, totalCount = 0, reason = "unauthorized" };
+      var session = current;
+      var res = await Task.Run(() => fileTransfer.CompleteTransfer(transferId));
+      if (!res.Ok || session != current || !lease.AcceptsInput(id)) {
+        return new { ok = false, successCount = res.SuccessCount, totalCount = res.TotalCount, reason = res.Reason ?? "cancelled" };
+      }
+      if (res.Mode == "ole-drop" && res.SavedPaths != null && res.SavedPaths.Count > 0 && clipboardMonitor != null) {
+        int dropTaskId;
+        if (clipboardMonitor.WriteDropFiles(res.SavedPaths, out dropTaskId)) {
+          activeDropClipboardTaskId = dropTaskId;
+          int pasteX = res.HasDropTarget ? res.DropX : (hasLastCursor ? lastCursor.NormX : 32768);
+          int pasteY = res.HasDropTarget ? res.DropY : (hasLastCursor ? lastCursor.NormY : 32768);
+          var notice = personalActivity ?? activity;
+          await session.Apply(new Dictionary<string, object> {
+            { "kind", "drag-drop-paste" }, { "x", pasteX }, { "y", pasteY }
+          }, notice != null && notice.HasStopHotkey);
+        }
+      }
+      return new {
+        ok = true,
+        successCount = res.SuccessCount,
+        totalCount = res.TotalCount,
+        savedNames = res.SavedNames != null ? res.SavedNames.ToArray() : new string[0]
+      };
+    }
+
+    internal object FileCancel(string id, string transferId) {
+      if (!lease.AcceptsInput(id) || String.IsNullOrEmpty(transferId)) return new { ok = false };
+      bool cancelled = fileTransfer.CancelTransfer(transferId);
+      if (clipboardMonitor != null && activeDropClipboardTaskId != 0) {
+        clipboardMonitor.ClearBrokenClipboardObject(activeDropClipboardTaskId);
+        activeDropClipboardTaskId = 0;
+      }
+      return new { ok = cancelled };
+    }
+
+    internal object FilePullOpen(string id, string transferId, IList<int> fileIndices) {
+      if (!lease.AcceptsInput(id) || !RemoteInput.IsOrdinaryDesktop() || clipboardMonitor == null
+          || fileIndices == null || fileIndices.Count == 0) {
+        return new { ok = false, reason = "unavailable" };
+      }
+      var selected = new List<ClipboardFileEntry>(fileIndices.Count);
+      for (int i = 0; i < fileIndices.Count; i++) {
+        ClipboardFileEntry entry;
+        if (!clipboardMonitor.TryGetClipboardFile(fileIndices[i], out entry)) {
+          return new { ok = false, reason = "file-not-in-clipboard" };
+        }
+        selected.Add(entry);
+      }
+      var res = fileTransfer.OpenPullFromClipboard(transferId, selected);
+      if (!res.Ok) return new { ok = false, reason = res.Reason };
+      var wireFiles = new List<object>(res.Files.Count);
+      for (int i = 0; i < res.Files.Count; i++) {
+        var f = res.Files[i];
+        wireFiles.Add(new { fileIndex = f.FileIndex, name = f.Name, size = f.Size, lastModified = f.LastModifiedMs });
+      }
+      return new { ok = true, files = wireFiles };
+    }
+
+    internal object FilePullChunk(string id, string transferId, int fileIndex, long offset, int length) {
+      if (!lease.AcceptsInput(id) || !RemoteInput.IsOrdinaryDesktop()) return new { ok = false, reason = "unauthorized" };
+      var res = fileTransfer.ReadPullChunk(transferId, fileIndex, offset, length);
+      return new { ok = res.Ok, offset = res.Offset, data = res.DataBase64, eof = res.Eof, reason = res.Reason };
+    }
+
+    internal object FilePullClose(string id, string transferId) {
+      if (!lease.AcceptsInput(id) || String.IsNullOrEmpty(transferId)) return new { ok = false };
+      fileTransfer.ClosePull(transferId);
+      return new { ok = true };
+    }
+
+    void StartSessionAuxiliaries(string id) {
+      StopSessionAuxiliaries();
+      activeSessionId = id;
+      hasLastCursor = false;
+      var session = current;
+      if (meeting.IsHandleCreated && (onClipboardChanged != null || onClipboardRenderRequest != null)) {
+        clipboardMonitor = new RemoteClipboardMonitor(
+          () => !disposed && session != null && session == current && lease.AcceptsInput(id) && session.AuthorizedForInput && RemoteInput.IsOrdinaryDesktop(),
+          note => { if (onClipboardChanged != null && activeSessionId == id) onClipboardChanged(id, note); },
+          (reqId, format) => { if (onClipboardRenderRequest != null && activeSessionId == id) onClipboardRenderRequest(id, reqId, format); }
+        );
+      }
+      if (onCursorHint != null) {
+        cursorPoller.Interval = 33;
+        cursorPoller.Start();
+        PollCursorSemantic();
+      }
+    }
+
+    void StopSessionAuxiliaries() {
+      cursorPoller.Stop();
+      activeSessionId = null;
+      hasLastCursor = false;
+      fileTransfer.CancelAll();
+      foreach (var ms in pendingRenderChunks.Values) { try { ms.Dispose(); } catch {} }
+      pendingRenderChunks.Clear();
+      var monitor = clipboardMonitor;
+      clipboardMonitor = null;
+      if (monitor != null) {
+        if (activeDropClipboardTaskId != 0) {
+          monitor.ClearBrokenClipboardObject(activeDropClipboardTaskId);
+          activeDropClipboardTaskId = 0;
+        }
+        monitor.Dispose();
+      }
+    }
+
+    void DisposePendingRender(string requestId) {
+      MemoryStream ms;
+      if (pendingRenderChunks.TryGetValue(requestId, out ms)) {
+        pendingRenderChunks.Remove(requestId);
+        try { ms.Dispose(); } catch {}
+      }
+    }
+
+    void PollCursorSemantic() {
+      string id = activeSessionId;
+      if (disposed || id == null || !lease.AcceptsInput(id) || onCursorHint == null) {
+        cursorPoller.Stop();
+        return;
+      }
+      if (!RemoteInput.IsOrdinaryDesktop()) {
+        if (cursorPoller.Interval != 200) cursorPoller.Interval = 200; // Standby/secure desktop tier (16 §1.2(2)).
+        return;
+      }
+      if (cursorPoller.Interval != 33) cursorPoller.Interval = 33; // Active 30Hz tier.
+      RemoteInput.CursorSemanticSnapshot snap;
+      if (!RemoteInput.TrySampleCursorSemantic(out snap)) return;
+      bool shapeChanged = !hasLastCursor || lastCursor.CursorType != snap.CursorType || lastCursor.Locked != snap.Locked;
+      bool posMoved = hasLastCursor && snap.CursorType == RemoteInput.IdcIBeam
+        && (Math.Abs(snap.NormX - lastCursor.NormX) > 256 || Math.Abs(snap.NormY - lastCursor.NormY) > 256);
+      if (shapeChanged || posMoved) {
+        lastCursor = snap;
+        hasLastCursor = true;
+        onCursorHint(id, snap);
+      }
     }
     internal void Stop(string id = null) { lease.Stop(id); }
     internal bool IsReleasePending { get { return releasing != null; } }
@@ -368,6 +635,7 @@ namespace Babagan {
     }
 
     void OnStopped(string id, bool transportRecovery) {
+      StopSessionAuxiliaries();
       var session = current;
       current = null;
       approving = false;
@@ -410,7 +678,10 @@ namespace Babagan {
     public void Dispose() {
       if (disposed) return;
       disposed = true;
+      StopSessionAuxiliaries();
       lease.Stop();
+      cursorPoller.Dispose();
+      fileTransfer.Dispose();
       watchdog.Dispose();
     }
   }

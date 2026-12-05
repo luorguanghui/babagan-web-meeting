@@ -3,11 +3,60 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading;
 
 namespace Babagan {
   internal sealed class RemoteInput {
+    internal const int IdcArrow = 32512;
+    internal const int IdcIBeam = 32513;
+    internal const int IdcWait = 32514;
+    internal const int IdcCross = 32515;
+    internal const int IdcUpArrow = 32516;
+    internal const int IdcSizeNwse = 32642;
+    internal const int IdcSizeNesw = 32643;
+    internal const int IdcSizeWe = 32644;
+    internal const int IdcSizeNs = 32645;
+    internal const int IdcSizeAll = 32646;
+    internal const int IdcNo = 32648;
+    internal const int IdcHand = 32649;
+    internal const int IdcAppStarting = 32650;
+    internal const int IdcHelp = 32651;
+    internal const int IdcPin = 32671;
+    internal const int IdcPerson = 32672;
+
+    internal struct MonitorLayout {
+      internal int ScreenId;
+      internal int Left;
+      internal int Top;
+      internal int Width;
+      internal int Height;
+    }
+
+    internal struct CursorSemanticSnapshot {
+      internal int CursorType; // -1=hidden, 0=custom, 32512..32672=standard Win32 IDC_*
+      internal string Shape;
+      internal int ScreenId;
+      internal double ScaleX;
+      internal double ScaleY;
+      internal int NormX;
+      internal int NormY;
+      internal bool Locked;
+    }
+
+    static readonly int[] StandardCursorIds = {
+      IdcArrow, IdcIBeam, IdcWait, IdcCross, IdcUpArrow,
+      IdcSizeNwse, IdcSizeNesw, IdcSizeWe, IdcSizeNs, IdcSizeAll,
+      IdcNo, IdcHand, IdcAppStarting, IdcHelp, IdcPin, IdcPerson
+    };
+    static readonly object StandardCursorMapLock = new object();
+    static Dictionary<IntPtr, int> standardCursorMap;
+
     const uint KeyUp = 2, Unicode = 4, Extended = 1, ScanCode = 8;
-    const uint MoveAbsolute = 0x8001, VerticalWheel = 0x0800, HorizontalWheel = 0x1000;
+    const uint MoveAbsolute = 0x8001, MoveVirtualDeskAbsolute = 0xC001, VerticalWheel = 0x0800, HorizontalWheel = 0x1000;
+    const int EsPassword = 0x0020;
+    const uint WmImeControl = 0x0283;
+    const int ImcGetOpenStatus = 0x0005;
+    const ushort VkShift = 0x10, VkCapital = 0x14;
     static readonly uint[] ButtonFlags = { 0x0002, 0x0020, 0x0008 };
     // KeyboardEvent.code names physical positions. Windows translates the
     // matching set-1 scan code through the layout of the remote application.
@@ -30,13 +79,17 @@ namespace Babagan {
     };
     readonly Func<NativeInput[], uint> inject;
     readonly Func<int, bool> modifierDown;
+    readonly Action<int> sleep;
+    readonly bool liveInjector;
     readonly HashSet<ushort> heldKeys = new HashSet<ushort>();
     readonly HashSet<int> heldButtons = new HashSet<int>();
     NativeInput? pendingTextRelease;
 
-    internal RemoteInput(Func<NativeInput[], uint> send = null, Func<int, bool> modifierDown = null) {
+    internal RemoteInput(Func<NativeInput[], uint> send = null, Func<int, bool> modifierDown = null, Action<int> sleep = null) {
+      liveInjector = send == null;
       inject = send ?? (events => SendInput((uint)events.Length, events, Marshal.SizeOf(typeof(NativeInput))));
       this.modifierDown = modifierDown ?? (key => GetAsyncKeyState(key) < 0);
+      this.sleep = sleep ?? Thread.Sleep;
     }
     internal bool HasHeldInput { get { return pendingTextRelease.HasValue || heldKeys.Count != 0 || heldButtons.Count != 0; } }
 
@@ -65,6 +118,7 @@ namespace Babagan {
       var move = Mouse(MoveAbsolute, x, y);
       switch (kind) {
         case "move": return input.Count == 3 && Send(move);
+        case "drag-drop-paste": return input.Count == 3 && ExecDragDropPaste(x, y);
         case "button":
           int button; bool buttonDown;
           if (input.Count != 5 || !IntegerValue(input, "button", 0, 2, out button) || !BooleanValue(input, "down", out buttonDown)) return false;
@@ -99,22 +153,177 @@ namespace Babagan {
     }
 
     bool SendText(string text) {
-      var events = new List<NativeInput>(text.Length * 2);
-      foreach (char character in text.Replace("\r\n", "\n").Replace('\r', '\n')) {
+      var normalized = text.Replace("\r\n", "\n").Replace('\r', '\n');
+      // 3-level text injection compatibility (16 §1.4 & 02 §5.3):
+      // Level 1: Winlogon / secure desktop -> direct KEYEVENTF_UNICODE.
+      // Level 2: Protected password edit controls -> VkKeyScanExW physical scan codes with throttling.
+      // Level 3: Third-party Chinese IME conflict -> CapsLock sandwich bypass when IME is open.
+      if (liveInjector && IsOrdinaryDesktop()) {
+        if (IsProtectedPasswordFocus() && IsPureAsciiPrintable(normalized)) {
+          return SendProtectedPasswordText(normalized);
+        }
+        bool toggleCaps = ShouldUseCapsLockSandwich(normalized);
+        if (toggleCaps) {
+          return SendTextWithCapsLockSandwich(normalized);
+        }
+      }
+      return SendUnicodeBatch(normalized);
+    }
+
+    internal bool ExecDragDropPaste(int normX, int normY) {
+      if (normX < 0 || normX > 65535 || normY < 0 || normY > 65535) return false;
+      var click = new[] {
+        Mouse(MoveAbsolute, normX, normY),
+        Mouse(ButtonFlags[0]),
+        Mouse(ButtonFlags[0] << 1)
+      };
+      if (!Send(click)) return false;
+      sleep(100);
+      var pasteDown = new[] {
+        Key(Keys["ControlLeft"], true),
+        Key(Letters['V' - 'A'], true)
+      };
+      if (!Send(pasteDown)) return false;
+      sleep(50);
+      var pasteUp = new[] {
+        Key(Letters['V' - 'A'], false),
+        Key(Keys["ControlLeft"], false)
+      };
+      return Send(pasteUp);
+    }
+
+    internal static NativeInput[] BuildUnicodeTextInputs(string normalized) {
+      var events = new List<NativeInput>(normalized.Length * 2);
+      for (int i = 0; i < normalized.Length; i++) {
+        char character = normalized[i];
         if (character == '\n' || character == '\t') {
           ushort key = Keys[character == '\n' ? "Enter" : "Tab"];
           events.Add(Key(key, true));
           events.Add(Key(key, false));
+        } else if (Char.IsHighSurrogate(character) && i + 1 < normalized.Length && Char.IsLowSurrogate(normalized[i + 1])) {
+          // Pair surrogate keydowns before keyups so emoji/CJK Ext-B stay intact (02 §5.3).
+          char high = character;
+          char low = normalized[++i];
+          events.Add(Keyboard(0, high, Unicode));
+          events.Add(Keyboard(0, low, Unicode));
+          events.Add(Keyboard(0, high, Unicode | KeyUp));
+          events.Add(Keyboard(0, low, Unicode | KeyUp));
         } else {
           events.Add(Keyboard(0, character, Unicode));
           events.Add(Keyboard(0, character, Unicode | KeyUp));
         }
       }
-      var batch = events.ToArray();
+      return events.ToArray();
+    }
+
+    bool SendUnicodeBatch(string normalized) {
+      var batch = BuildUnicodeTextInputs(normalized);
       uint sent = inject(batch);
       // SendInput can insert only part of a sequence. Release the final down if its up was dropped.
       if (sent < batch.Length && (sent & 1) != 0 && !Send(batch[sent])) pendingTextRelease = batch[sent];
       return sent == batch.Length;
+    }
+
+    internal static bool IsProtectedPasswordWindowClass(string className, int style) {
+      if (String.IsNullOrEmpty(className)) return false;
+      if ((style & EsPassword) != 0) return true;
+      string upper = className.ToUpperInvariant();
+      return upper == "QQEDIT" || upper == "ATL:EDIT" || upper.Contains("PASSWORD");
+    }
+
+    static bool IsProtectedPasswordFocus() {
+      var gui = new GuiThreadInfo { Size = Marshal.SizeOf(typeof(GuiThreadInfo)) };
+      IntPtr target = GetGUIThreadInfo(0, ref gui) && gui.Focus != IntPtr.Zero ? gui.Focus : GetForegroundWindow();
+      if (target == IntPtr.Zero) return false;
+      var className = new StringBuilder(64);
+      if (RealGetWindowClass(target, className, (uint)className.Capacity) == 0) return false;
+      return IsProtectedPasswordWindowClass(className.ToString(), GetWindowLong(target, -16));
+    }
+
+    static bool IsPureAsciiPrintable(string text) {
+      for (int i = 0; i < text.Length; i++) {
+        char c = text[i];
+        if (c == '\n' || c == '\t') continue;
+        if (c < 0x20 || c > 0x7E) return false;
+      }
+      return true;
+    }
+
+    internal static bool TryBuildProtectedPasswordCharInputs(char character, IntPtr layout, out NativeInput[] inputs) {
+      inputs = null;
+      if (character == '\n' || character == '\t') {
+        ushort special = Keys[character == '\n' ? "Enter" : "Tab"];
+        inputs = new[] { Key(special, true), Key(special, false) };
+        return true;
+      }
+      short packed = VkKeyScanEx(character, layout);
+      if (packed == -1) return false;
+      byte vk = (byte)(packed & 0xFF);
+      byte shiftState = (byte)((packed >> 8) & 0xFF);
+      // Skip Alt/Ctrl combinations to avoid invoking unintended shortcuts in password controls.
+      if ((shiftState & 0x06) != 0) return false;
+      uint scan = MapVirtualKeyEx(vk, 0, layout);
+      if (scan == 0) return false;
+      bool needShift = (shiftState & 0x01) != 0;
+      var seq = new List<NativeInput>(needShift ? 4 : 2);
+      if (needShift) seq.Add(Key(Keys["ShiftLeft"], true));
+      seq.Add(Key((ushort)scan, true));
+      seq.Add(Key((ushort)scan, false));
+      if (needShift) seq.Add(Key(Keys["ShiftLeft"], false));
+      inputs = seq.ToArray();
+      return true;
+    }
+
+    bool SendProtectedPasswordText(string normalized) {
+      IntPtr fg = GetForegroundWindow();
+      uint unusedPid;
+      uint tid = fg != IntPtr.Zero ? GetWindowThreadProcessId(fg, out unusedPid) : 0;
+      IntPtr layout = GetKeyboardLayout(tid);
+      for (int i = 0; i < normalized.Length; i++) {
+        NativeInput[] charInputs;
+        if (TryBuildProtectedPasswordCharInputs(normalized[i], layout, out charInputs)) {
+          if (!Send(charInputs)) return false;
+        } else {
+          if (!Send(Keyboard(0, normalized[i], Unicode), Keyboard(0, normalized[i], Unicode | KeyUp))) return false;
+        }
+        if (i + 1 < normalized.Length) sleep(20);
+      }
+      return true;
+    }
+
+    static bool ShouldUseCapsLockSandwich(string normalized) {
+      bool hasAsciiLetter = false;
+      for (int i = 0; i < normalized.Length; i++) {
+        char c = normalized[i];
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) { hasAsciiLetter = true; break; }
+      }
+      if (!hasAsciiLetter) return false;
+      // Only toggle CapsLock if CapsLock is currently OFF and a CJK IME is actively open.
+      if ((GetKeyState(VkCapital) & 1) != 0) return false;
+      IntPtr fg = GetForegroundWindow();
+      if (fg == IntPtr.Zero) return false;
+      uint unusedPid;
+      uint tid = GetWindowThreadProcessId(fg, out unusedPid);
+      int langId = (int)(GetKeyboardLayout(tid).ToInt64() & 0xFFFF);
+      int primaryLang = langId & 0x3FF;
+      // Primary language 0x04 = Chinese, 0x11 = Japanese, 0x12 = Korean.
+      if (primaryLang != 0x04 && primaryLang != 0x11 && primaryLang != 0x12) return false;
+      IntPtr imeWnd = ImmGetDefaultIMEWnd(fg);
+      if (imeWnd == IntPtr.Zero) return false;
+      IntPtr openStatus;
+      return SendMessageTimeout(imeWnd, WmImeControl, new IntPtr(ImcGetOpenStatus), IntPtr.Zero, 0x0002 /* SMTO_ABORTIFHUNG */, 40, out openStatus) != IntPtr.Zero
+        && openStatus != IntPtr.Zero;
+    }
+
+    bool SendTextWithCapsLockSandwich(string normalized) {
+      ushort caps = Keys["CapsLock"];
+      if (!Send(Key(caps, true), Key(caps, false))) return SendUnicodeBatch(normalized);
+      try {
+        sleep(5);
+        return SendUnicodeBatch(normalized);
+      } finally {
+        Send(Key(caps, true), Key(caps, false));
+      }
     }
 
     bool Send(params NativeInput[] events) { return inject(events) == events.Length; }
@@ -164,42 +373,157 @@ namespace Babagan {
       } finally { CloseDesktop(desktop); }
     }
 
-    // Sample only cursor and caret geometry. Restrict hints to text edits whose protection
-    // and read-only styles can be checked without cross-process messages or accessibility hooks.
-    internal static bool TryGetTextFocus(int x, int y, out int focusX, out int focusY) {
-      const uint cursorShowing = 1, guiBusy = 0x1e;
-      const int editPassword = 0x0020, editReadOnly = 0x0800;
-      focusX = focusY = 0;
+    internal static int LookupStandardCursorId(IntPtr handle) {
+      if (handle == IntPtr.Zero) return -1;
+      var map = GetStandardCursorIdMap();
+      int id;
+      return map.TryGetValue(handle, out id) ? id : 0;
+    }
+
+    static Dictionary<IntPtr, int> GetStandardCursorIdMap() {
+      var map = standardCursorMap;
+      if (map != null) return map;
+      lock (StandardCursorMapLock) {
+        if (standardCursorMap != null) return standardCursorMap;
+        var built = new Dictionary<IntPtr, int>(StandardCursorIds.Length);
+        for (int i = 0; i < StandardCursorIds.Length; i++) {
+          int id = StandardCursorIds[i];
+          IntPtr h = LoadCursor(IntPtr.Zero, new IntPtr(id));
+          if (h != IntPtr.Zero && !built.ContainsKey(h)) built[h] = id;
+        }
+        standardCursorMap = built;
+        return built;
+      }
+    }
+
+    internal static string CursorShapeFromId(int cursorType) {
+      switch (cursorType) {
+        case -1: return "hidden";
+        case IdcIBeam: return "text";
+        case IdcWait: return "wait";
+        case IdcCross: return "crosshair";
+        case IdcSizeNwse: return "nwse-resize";
+        case IdcSizeNesw: return "nesw-resize";
+        case IdcSizeWe: return "ew-resize";
+        case IdcSizeNs: return "ns-resize";
+        case IdcSizeAll: return "move";
+        case IdcNo: return "not-allowed";
+        case IdcHand: return "hand";
+        case IdcAppStarting: return "progress";
+        default: return "arrow";
+      }
+    }
+
+    // Multi-monitor & single-monitor normalized coordinate projection (16 §2.1), supporting negative monitor offsets.
+    internal static bool PopulateCursorNormalizedCoords(IList<MonitorLayout> monitors, MonitorLayout activeRect,
+        int cursorX, int cursorY, out int screenId, out double scaleX, out double scaleY) {
+      screenId = activeRect.ScreenId;
+      scaleX = 0.5;
+      scaleY = 0.5;
+      if (monitors == null || monitors.Count < 2) {
+        if (activeRect.Width > 0 && activeRect.Height > 0
+            && cursorX >= activeRect.Left && cursorX <= activeRect.Left + activeRect.Width
+            && cursorY >= activeRect.Top && cursorY <= activeRect.Top + activeRect.Height) {
+          scaleX = Clamp01((double)(cursorX - activeRect.Left) / activeRect.Width);
+          scaleY = Clamp01((double)(cursorY - activeRect.Top) / activeRect.Height);
+          return true;
+        }
+        return false;
+      }
+      for (int i = 0; i < monitors.Count; i++) {
+        var mon = monitors[i];
+        if (mon.Width > 0 && mon.Height > 0
+            && cursorX >= mon.Left && cursorX <= mon.Left + mon.Width
+            && cursorY >= mon.Top && cursorY <= mon.Top + mon.Height) {
+          screenId = mon.ScreenId;
+          scaleX = Clamp01((double)(cursorX - mon.Left) / mon.Width);
+          scaleY = Clamp01((double)(cursorY - mon.Top) / mon.Height);
+          return true;
+        }
+      }
+      return false;
+    }
+
+    static double Clamp01(double value) {
+      return value < 0.0 ? 0.0 : value > 1.0 ? 1.0 : value;
+    }
+
+    internal static bool TrySampleCursorSemantic(out CursorSemanticSnapshot snapshot) {
+      snapshot = new CursorSemanticSnapshot { CursorType = IdcArrow, Shape = "arrow", ScreenId = 0, ScaleX = 0.5, ScaleY = 0.5, NormX = 32768, NormY = 32768 };
       var cursor = new CursorInfo { Size = Marshal.SizeOf(typeof(CursorInfo)) };
-      var gui = new GuiThreadInfo { Size = Marshal.SizeOf(typeof(GuiThreadInfo)) };
       int width = GetSystemMetrics(0), height = GetSystemMetrics(1);
-      if (width <= 1 || height <= 1 || !GetCursorInfo(ref cursor) || cursor.Flags != cursorShowing
-          || cursor.Handle != LoadCursor(IntPtr.Zero, new IntPtr(32513))) return false;
-      // SendInput absolute coordinates are relative to the primary display in this input backend.
-      if (Math.Abs(cursor.Position.X - (long)x * width / 65536) > 2
-          || Math.Abs(cursor.Position.Y - (long)y * height / 65536) > 2) return false;
+      if (width <= 1 || height <= 1 || !GetCursorInfo(ref cursor)) return false;
+
+      bool showing = (cursor.Flags & 1) != 0;
+      bool suppressed = (cursor.Flags & 2) != 0;
+      int cursorType;
+      if (suppressed && cursor.Handle != IntPtr.Zero) {
+        cursorType = LookupStandardCursorId(cursor.Handle);
+        if (cursorType == 0) cursorType = IdcArrow;
+      } else if (!showing || cursor.Handle == IntPtr.Zero) {
+        cursorType = -1;
+      } else {
+        cursorType = LookupStandardCursorId(cursor.Handle);
+      }
+
+      bool locked = false;
       Rect clip;
-      if (!GetClipCursor(out clip) || clip.Left != GetSystemMetrics(76) || clip.Top != GetSystemMetrics(77)
-          || clip.Right - clip.Left != GetSystemMetrics(78) || clip.Bottom - clip.Top != GetSystemMetrics(79)) return false;
-      if (!GetGUIThreadInfo(0, ref gui) || (gui.Flags & guiBusy) != 0 || gui.Capture != IntPtr.Zero
-          || gui.Focus == IntPtr.Zero || gui.Caret != gui.Focus || gui.Active != GetForegroundWindow()
-          || WindowFromPoint(cursor.Position) != gui.Focus || !IsWindowEnabled(gui.Focus) || !IsWindowVisible(gui.Focus)) return false;
-      var className = new StringBuilder(64);
-      if (RealGetWindowClass(gui.Focus, className, (uint)className.Capacity) == 0 || !IsWritableEdit(className.ToString(),
-          GetWindowLong(gui.Focus, -16), editPassword | editReadOnly)) return false;
-      var caret = new NativePoint { X = gui.CaretRect.Left, Y = gui.CaretRect.Bottom };
-      if (!ClientToScreen(gui.Focus, ref caret) || caret.X < 0 || caret.X >= width || caret.Y < 0 || caret.Y >= height) return false;
-      focusX = (int)Math.Round(caret.X * 65535.0 / (width - 1));
-      focusY = (int)Math.Round(caret.Y * 65535.0 / (height - 1));
+      if (GetClipCursor(out clip)) {
+        int vx = GetSystemMetrics(76), vy = GetSystemMetrics(77), vw = GetSystemMetrics(78), vh = GetSystemMetrics(79);
+        if (vw > 0 && vh > 0 && (clip.Left > vx || clip.Top > vy || (clip.Right - clip.Left) < vw || (clip.Bottom - clip.Top) < vh)) {
+          locked = true;
+        }
+      }
+
+      var primary = new MonitorLayout { ScreenId = 0, Left = 0, Top = 0, Width = width, Height = height };
+      int screenId;
+      double sx, sy;
+      if (!PopulateCursorNormalizedCoords(null, primary, cursor.Position.X, cursor.Position.Y, out screenId, out sx, out sy)) {
+        sx = Clamp01((double)cursor.Position.X / (width - 1));
+        sy = Clamp01((double)cursor.Position.Y / (height - 1));
+      }
+      snapshot = new CursorSemanticSnapshot {
+        CursorType = cursorType,
+        Shape = CursorShapeFromId(cursorType),
+        ScreenId = screenId,
+        ScaleX = sx,
+        ScaleY = sy,
+        NormX = (int)Math.Round(sx * 65535.0),
+        NormY = (int)Math.Round(sy * 65535.0),
+        Locked = locked || cursorType == -1
+      };
       return true;
     }
 
-    static bool IsWritableEdit(string className, int style, int protectedStyles) {
-      if (style == 0 || (style & protectedStyles) != 0) return false;
-      switch (className.ToUpperInvariant()) {
-        case "EDIT": case "RICHEDIT20A": case "RICHEDIT20W": case "RICHEDIT50W": return true;
-        default: return false;
+    // Zero-blocking cursor semantic text focus check (16 §1.1-1.3 & §2.1):
+    // Uses IDC_IBEAM (32513) + spatial consistency + unlocked cursor gate so modern browsers,
+    // Electron apps, WeChat, VS Code, terminals and Win32 edits all trigger mobile IME reliably.
+    internal static bool TryGetTextFocus(int x, int y, out int focusX, out int focusY) {
+      focusX = focusY = 0;
+      CursorSemanticSnapshot snap;
+      if (!TrySampleCursorSemantic(out snap) || snap.Locked || snap.CursorType != IdcIBeam) return false;
+      double tapU = x / 65535.0, tapV = y / 65535.0;
+      double du = snap.ScaleX - tapU, dv = snap.ScaleY - tapV;
+      // Spatial consistency guard (epsilon = 0.04 normalized screen distance).
+      if (du * du + dv * dv > 0.04 * 0.04) return false;
+
+      // Default anchor is the authoritative normalized cursor position; refine with Win32 caret if available and nearby.
+      focusX = snap.NormX;
+      focusY = snap.NormY;
+      int width = GetSystemMetrics(0), height = GetSystemMetrics(1);
+      var gui = new GuiThreadInfo { Size = Marshal.SizeOf(typeof(GuiThreadInfo)) };
+      if (width > 1 && height > 1 && GetGUIThreadInfo(0, ref gui) && gui.Focus != IntPtr.Zero && gui.Caret == gui.Focus) {
+        var caret = new NativePoint { X = gui.CaretRect.Left, Y = gui.CaretRect.Bottom };
+        if (ClientToScreen(gui.Focus, ref caret) && caret.X >= 0 && caret.X < width && caret.Y >= 0 && caret.Y < height) {
+          double cu = (double)caret.X / (width - 1), cv = (double)caret.Y / (height - 1);
+          double cdu = cu - tapU, cdv = cv - tapV;
+          if (cdu * cdu + cdv * cdv <= 0.12 * 0.12) {
+            focusX = (int)Math.Round(cu * 65535.0);
+            focusY = (int)Math.Round(cv * 65535.0);
+          }
+        }
       }
+      return true;
     }
 
     [StructLayout(LayoutKind.Sequential)] internal struct NativeInput { internal uint Type; internal InputData Data; }
@@ -235,6 +559,13 @@ namespace Babagan {
 
     [DllImport("user32.dll")] static extern uint SendInput(uint count, NativeInput[] input, int size);
     [DllImport("user32.dll")] static extern short GetAsyncKeyState(int key);
+    [DllImport("user32.dll")] static extern short GetKeyState(int key);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
+    [DllImport("user32.dll")] static extern IntPtr GetKeyboardLayout(uint threadId);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern short VkKeyScanEx(char ch, IntPtr layout);
+    [DllImport("user32.dll")] static extern uint MapVirtualKeyEx(uint code, uint mapType, IntPtr layout);
+    [DllImport("user32.dll", SetLastError = true)] static extern IntPtr SendMessageTimeout(IntPtr window, uint msg, IntPtr wParam, IntPtr lParam, uint flags, uint timeout, out IntPtr result);
+    [DllImport("imm32.dll")] static extern IntPtr ImmGetDefaultIMEWnd(IntPtr window);
     [DllImport("user32.dll")] static extern IntPtr OpenInputDesktop(uint flags, bool inherit, uint access);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool GetUserObjectInformation(IntPtr handle, int index, StringBuilder name, int length, out uint requiredLength);
     [DllImport("user32.dll")] static extern bool CloseDesktop(IntPtr desktop);
@@ -244,9 +575,6 @@ namespace Babagan {
     [DllImport("user32.dll")] static extern bool GetClipCursor(out Rect rect);
     [DllImport("user32.dll")] static extern bool GetGUIThreadInfo(uint thread, ref GuiThreadInfo info);
     [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
-    [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(NativePoint point);
-    [DllImport("user32.dll")] static extern bool IsWindowEnabled(IntPtr window);
-    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern uint RealGetWindowClass(IntPtr window, StringBuilder name, uint size);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowLong(IntPtr window, int index);
     [DllImport("user32.dll")] static extern bool ClientToScreen(IntPtr window, ref NativePoint point);

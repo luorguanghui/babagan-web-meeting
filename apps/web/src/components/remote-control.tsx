@@ -1,19 +1,25 @@
-import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type CSSProperties, type HTMLAttributes,
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore,
+  type ClipboardEvent, type CSSProperties, type DragEvent, type HTMLAttributes,
   type PointerEvent, type ReactNode, type RefObject } from 'react';
 import { flushSync } from 'react-dom';
-import { Clipboard, Gamepad2, Keyboard, MousePointer2, MoveVertical, Pointer, SlidersHorizontal, Square, Touchpad, X } from 'lucide-react';
+import { Clipboard, Crosshair, Download, FolderUp, Gamepad2, Image as ImageIcon, Keyboard, MousePointer2,
+  MoveVertical, Pointer, SlidersHorizontal, Square, Touchpad, Upload, X } from 'lucide-react';
 
+import { getClientHost } from '../client/client-host.js';
 import { useI18n, type MessageKey } from '../i18n/i18n.js';
 import type { RemoteControlHostStatus } from '../meeting/remote-control-host.js';
-import { isRemoteClipboardText, isRemoteKeyCode, remotePositionFromFraction, remoteScreenBounds, remoteScreenPosition,
-  REMOTE_CLIPBOARD_TEXT_LIMIT, REMOTE_MAX_COORDINATE, REMOTE_TEXT_LIMIT,
-  type RemoteCursorShape, type RemoteEndReason, type RemoteInput, type RemotePosition, type RemoteScreenBounds } from '../meeting/remote-control-protocol.js';
+import { isRemoteClipboardText, isRemoteInstantClipboardText, isRemoteKeyCode, remotePositionFromFraction, remoteScreenBounds, remoteScreenPosition,
+  REMOTE_CLIPBOARD_INSTANT_TEXT_LIMIT, REMOTE_CLIPBOARD_TEXT_LIMIT, REMOTE_MAX_COORDINATE, REMOTE_TEXT_LIMIT,
+  type RemoteCursorShape, type RemoteEndReason, type RemoteFileTransferMode, type RemoteInput,
+  type RemotePosition, type RemoteScreenBounds } from '../meeting/remote-control-protocol.js';
 import type { RemoteControlViewer, RemoteControlViewerStatus } from '../meeting/remote-control-viewer.js';
+import type { MobileControlMode } from './mobile-ime-controller.js';
 import './remote-control.css';
 
-export type RemoteTouchMode = 'pointer' | 'right' | 'scroll';
-export type RemoteKeyboardControl = { open(focus: boolean): void };
+export type RemoteTouchMode = 'pointer' | 'direct' | 'right' | 'scroll';
+export type RemoteKeyboardControl = { open(focus: boolean): void; close(): void };
 
+const IME_SENTINEL = '\u200B';
 const reasonLabels: Record<RemoteEndReason, MessageKey> = {
   declined: 'remote.declined', busy: 'remote.busy', unavailable: 'remote.disconnected', timeout: 'remote.timeout', ended: 'remote.ended'
 };
@@ -22,6 +28,85 @@ const quickKeys = [
   ['Delete', 'remote.delete'], ['ArrowLeft', 'remote.left'], ['ArrowUp', 'remote.up'],
   ['ArrowDown', 'remote.down'], ['ArrowRight', 'remote.right']
 ] as const;
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function legacyCopyText(text: string): boolean {
+  const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  const field = Object.assign(document.createElement('textarea'), { value: text });
+  field.setAttribute('readonly', '');
+  field.style.cssText = 'position:fixed;inset-block-start:0;opacity:0';
+  document.body.append(field);
+  field.select();
+  try {
+    return typeof document.execCommand === 'function' && document.execCommand('copy');
+  } catch {
+    return false;
+  } finally {
+    field.remove();
+    previousFocus?.focus({ preventScroll: true });
+  }
+}
+
+async function readNativeOrWebClipboardText(): Promise<string | undefined> {
+  const host = getClientHost();
+  if (host?.platform === 'android') {
+    try {
+      const res = await host.request<{ ok?: boolean; text?: string }>('clipboard.read', undefined, { timeoutMs: 1_500 });
+      if (res?.ok && typeof res.text === 'string') return res.text;
+    } catch { /* Fall back to Web Clipboard API. */ }
+  }
+  if (navigator.clipboard?.readText) {
+    return await navigator.clipboard.readText();
+  }
+  return undefined;
+}
+
+async function writeNativeOrWebClipboardText(text: string): Promise<boolean> {
+  const host = getClientHost();
+  if (host?.platform === 'android') {
+    try {
+      const res = await host.request<{ ok?: boolean }>('clipboard.write', { text }, { timeoutMs: 1_500 });
+      if (res?.ok) return true;
+    } catch { /* Fall back to Web Clipboard API. */ }
+  }
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch { /* Try legacy fallback below. */ }
+  return legacyCopyText(text);
+}
+
+async function fileToPngBytes(file: Blob): Promise<Uint8Array | undefined> {
+  if (file.type === 'image/png') {
+    return new Uint8Array(await file.arrayBuffer());
+  }
+  if (typeof createImageBitmap !== 'function') return undefined;
+  try {
+    const bitmap = await createImageBitmap(file);
+    try {
+      const canvas = document.createElement('canvas');
+      canvas.width = bitmap.width;
+      canvas.height = bitmap.height;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return undefined;
+      ctx.drawImage(bitmap, 0, 0);
+      const blob = await new Promise<Blob | null>(resolve => canvas.toBlob(resolve, 'image/png'));
+      if (!blob) return undefined;
+      return new Uint8Array(await blob.arrayBuffer());
+    } finally {
+      bitmap.close();
+    }
+  } catch {
+    return undefined;
+  }
+}
 
 export function RemoteControlHostNotice({ status, stop }: { status: RemoteControlHostStatus; stop: () => void }) {
   const { t } = useI18n();
@@ -43,7 +128,8 @@ function RemoteControlFeedback({ reason, fullscreen }: { reason: RemoteEndReason
 }
 
 export function RemoteControlBar({ viewer, status, touchMode, onTouchMode, stopRef, toolsRef, touchpad, extraActions,
-  fullscreen = false, touchControls = false, compactFullscreenTools = false, keyboardControl, onImePanel, onImeFocus }: {
+  fullscreen = false, touchControls = false, compactFullscreenTools = false, keyboardControl, onImePanel, onImeFocus,
+  onManualKeyboard }: {
   viewer: RemoteControlViewer;
   status: RemoteControlViewerStatus;
   touchMode: RemoteTouchMode;
@@ -58,42 +144,115 @@ export function RemoteControlBar({ viewer, status, touchMode, onTouchMode, stopR
   keyboardControl?: RefObject<RemoteKeyboardControl | null>;
   onImePanel?: (element: HTMLFormElement | null) => void;
   onImeFocus?: (focused: boolean) => void;
+  onManualKeyboard?: () => void;
 }) {
   const { t } = useI18n();
   const toolPanelId = useId();
   const [toolsOpen, setToolsOpen] = useState(false);
-  const [panel, setPanel] = useState<'keyboard' | 'clipboard'>();
+  const [panel, setPanel] = useState<'keyboard' | 'clipboard' | 'files'>();
   const [text, setText] = useState('');
+  const [liveImeValue, setLiveImeValue] = useState(IME_SENTINEL);
   const [textSent, setTextSent] = useState(false);
   const cursor = useSyncExternalStore(viewer.subscribe, viewer.getCursorSnapshot);
   const gameCursorOnly = useSyncExternalStore(viewer.subscribe, viewer.getGameCursorOnly);
+  const clipboardState = useSyncExternalStore(viewer.subscribe, viewer.getClipboardState);
+  const fileTransfers = useSyncExternalStore(viewer.subscribe, viewer.getFileTransfers);
   const composing = useRef(false);
+  const lastBackspaceKeyAt = useRef(-Infinity);
+  const lastSyncedLocalText = useRef('');
   const textInput = useRef<HTMLTextAreaElement>(null);
   const keyboardButton = useRef<HTMLButtonElement>(null);
   const bar = fullscreen ? 'remote-control-floating' : 'remote-control-bar';
   const compact = fullscreen && (touchControls || compactFullscreenTools);
   const touchAttribute = touchControls || undefined;
-  const ToolIcon = touchMode === 'right' ? Pointer : touchMode === 'scroll' ? MoveVertical : SlidersHorizontal;
+  const ToolIcon = touchMode === 'right' ? Pointer : touchMode === 'scroll' ? MoveVertical
+    : touchMode === 'direct' ? Crosshair : SlidersHorizontal;
   const feedback = status.reason && <RemoteControlFeedback key={status.reason} reason={status.reason} fullscreen={fullscreen} />;
   const keyboard = panel === 'keyboard';
+  const activeTransferCount = fileTransfers.filter(item => item.status === 'offering' || item.status === 'transferring').length;
+  const remoteFileCount = clipboardState.remoteFiles.length;
+
   useEffect(() => { setToolsOpen(false); }, [compact]);
   useLayoutEffect(() => {
     if (!keyboard) return;
     return () => onImeFocus?.(false);
   }, [keyboard, onImeFocus]);
+
+  // Bidirectional automatic clipboard inheritance (16 §4.2 Track A):
+  // - PC -> local device on remote clipboard update
+  // - Local device -> PC on window focus return
+  useEffect(() => {
+    if (status.phase !== 'active' || !status.clipboardV2 || !clipboardState.autoSync) return;
+    const unsubscribe = viewer.onClipboardRemoteChange(state => {
+      if (!state.remoteText || state.remoteText === lastSyncedLocalText.current) return;
+      lastSyncedLocalText.current = state.remoteText;
+      if (document.hasFocus()) {
+        void writeNativeOrWebClipboardText(state.remoteText);
+      }
+    });
+    const syncLocalToRemote = () => {
+      if (document.visibilityState === 'hidden') return;
+      void readNativeOrWebClipboardText().then(localText => {
+        if (!localText || localText === lastSyncedLocalText.current || !isRemoteInstantClipboardText(localText)) return;
+        lastSyncedLocalText.current = localText;
+        viewer.pushClipboardText(localText);
+      }).catch(() => undefined);
+    };
+    window.addEventListener('focus', syncLocalToRemote);
+    return () => {
+      unsubscribe();
+      window.removeEventListener('focus', syncLocalToRemote);
+    };
+  }, [clipboardState.autoSync, status.clipboardV2, status.phase, viewer]);
+
+  const placeSentinelCaret = useCallback(() => {
+    const input = textInput.current;
+    if (!input || !touchControls) return;
+    try { input.setSelectionRange(input.value.length, input.value.length); } catch { /* Ignore */ }
+  }, [touchControls]);
+
+  const sendTextChunked = useCallback((raw: string): boolean => {
+    const clean = raw.replaceAll(IME_SENTINEL, '').replaceAll('\0', '');
+    if (!clean) return false;
+    let ok = true;
+    for (let i = 0; i < clean.length; i += REMOTE_TEXT_LIMIT) {
+      const chunk = clean.slice(i, i + REMOTE_TEXT_LIMIT);
+      if (!viewer.sendInput({ kind: 'text', text: chunk })) { ok = false; break; }
+    }
+    return ok;
+  }, [viewer]);
+
+  const sendTapKey = useCallback((code: string) => {
+    if (viewer.sendInput({ kind: 'key', code, down: true })) {
+      viewer.sendInput({ kind: 'key', code, down: false });
+    }
+  }, [viewer]);
+
   const openKeyboard = useCallback((focus: boolean) => {
     if (status.phase !== 'active') return;
     flushSync(() => {
+      if (touchControls) setLiveImeValue(IME_SENTINEL);
       setPanel('keyboard');
       if (touchControls && compact) setToolsOpen(false);
     });
-    if (focus) textInput.current?.focus({ preventScroll: true });
-  }, [compact, status.phase, touchControls]);
+    if (focus) {
+      textInput.current?.focus({ preventScroll: true });
+      if (touchControls) placeSentinelCaret();
+    }
+  }, [compact, placeSentinelCaret, status.phase, touchControls]);
+
+  const closeKeyboard = useCallback(() => {
+    viewer.cancelTextFocus();
+    textInput.current?.blur();
+    setPanel(current => current === 'keyboard' ? undefined : current);
+  }, [viewer]);
+
   useLayoutEffect(() => {
     if (!keyboardControl) return;
-    keyboardControl.current = { open: openKeyboard };
+    keyboardControl.current = { open: openKeyboard, close: closeKeyboard };
     return () => { keyboardControl.current = null; };
-  }, [keyboardControl, openKeyboard]);
+  }, [closeKeyboard, keyboardControl, openKeyboard]);
+
   const dismissKeyboard = () => {
     viewer.cancelTextFocus();
     textInput.current?.blur();
@@ -115,7 +274,8 @@ export function RemoteControlBar({ viewer, status, touchMode, onTouchMode, stopR
     viewer.cancelTextFocus();
     if (keyboard && !touchControls) { dismissKeyboard(); return; }
     if (touchControls && textInput.current === document.activeElement) textInput.current?.blur();
-    // Focus within the button's user gesture so mobile browsers can open the IME.
+    onManualKeyboard?.();
+    // Focus within the button's user gesture so mobile browsers open the IME immediately.
     openKeyboard(true);
   };
   const keepKeyboardFocus = (event: PointerEvent<HTMLButtonElement>) => {
@@ -136,43 +296,133 @@ export function RemoteControlBar({ viewer, status, touchMode, onTouchMode, stopR
       aria-label={t('remote.cancel')} title={t('remote.cancel')}><X size={18} aria-hidden="true" /><span>{t('remote.cancel')}</span></button>
   </div>;
 
-  const keyboardPanel = keyboard && <form ref={touchControls ? onImePanel : undefined}
-    className={touchControls ? 'remote-control-ime' : 'remote-control-keyboard remote-control-panel'} onSubmit={event => {
+  const isImeComposingKey = (event: React.KeyboardEvent<HTMLTextAreaElement>) =>
+    event.nativeEvent.isComposing || composing.current || event.keyCode === 229;
+
+  const quickKeyStrip = <div className="remote-control-actions" aria-label={t('remote.quickKeys')} role="group">
+    {quickKeys.map(([code, label]) => <button key={code} type="button" className="secondary" onPointerDown={keepKeyboardFocus} onClick={() => {
+      sendTapKey(code);
+    }}>{t(label)}</button>)}
+    {(['A', 'C', 'V', 'Z'] as const).map(letter => <button key={letter} type="button" className="secondary" onPointerDown={keepKeyboardFocus} onClick={() => {
+      if (!viewer.sendInput({ kind: 'key', code: 'ControlLeft', down: true })) return;
+      sendTapKey('Key' + letter);
+      viewer.sendInput({ kind: 'key', code: 'ControlLeft', down: false });
+    }}>Ctrl+{letter}</button>)}
+  </div>;
+
+  // Mobile uses direct live-streaming IME (no intermediate box + Send button needed).
+  // Desktop keeps submit-on-Enter/button panel for manual fallback text entry.
+  const keyboardPanel = keyboard && (touchControls ? <form ref={onImePanel}
+    className="remote-control-ime" onSubmit={event => {
+      event.preventDefault();
+      if (composing.current) return;
+      const pending = liveImeValue.replaceAll(IME_SENTINEL, '');
+      if (pending) {
+        sendTextChunked(pending);
+        setLiveImeValue(IME_SENTINEL);
+        requestAnimationFrame(placeSentinelCaret);
+      } else {
+        sendTapKey('Enter');
+      }
+    }}>
+      {quickKeyStrip}
+      <div className="remote-control-ime-live-row">
+        <label className="remote-control-text remote-control-ime-live-field">
+          <span className="remote-control-sr-only">{t('remote.text')}</span>
+          <textarea ref={textInput} value={liveImeValue} rows={1} autoComplete="off" autoCorrect="off"
+            autoCapitalize="off" enterKeyHint="send" spellCheck={false}
+            placeholder={t('remote.imePlaceholder')}
+            onCompositionStart={() => { composing.current = true; }}
+            onCompositionEnd={event => {
+              composing.current = false;
+              const committed = event.currentTarget.value.replaceAll(IME_SENTINEL, '');
+              if (committed) sendTextChunked(committed);
+              setLiveImeValue(IME_SENTINEL);
+              requestAnimationFrame(placeSentinelCaret);
+            }}
+            onFocus={() => {
+              onImeFocus?.(true);
+              requestAnimationFrame(placeSentinelCaret);
+            }}
+            onBlur={() => { composing.current = false; onImeFocus?.(false); }}
+            onPaste={event => {
+              const pasted = event.clipboardData?.getData('text/plain');
+              if (!pasted) return;
+              event.preventDefault();
+              sendTextChunked(pasted);
+              setLiveImeValue(IME_SENTINEL);
+              requestAnimationFrame(placeSentinelCaret);
+            }}
+            onKeyDown={event => {
+              if (event.key === 'Enter' && !event.shiftKey) {
+                event.preventDefault();
+                if (isImeComposingKey(event)) return;
+                sendTapKey('Enter');
+                return;
+              }
+              if (event.key === 'Backspace') {
+                if (isImeComposingKey(event)) return;
+                event.preventDefault();
+                lastBackspaceKeyAt.current = performance.now();
+                sendTapKey('Backspace');
+                return;
+              }
+              if (!isImeComposingKey(event) && (event.key === 'Tab' || event.key === 'Escape' || event.key === 'Delete' || event.key.startsWith('Arrow'))) {
+                event.preventDefault();
+                sendTapKey(event.key);
+              }
+            }}
+            onChange={event => {
+              const raw = event.target.value;
+              if (composing.current) {
+                setLiveImeValue(raw);
+                return;
+              }
+              if (raw.length === 0) {
+                // Mobile virtual keyboards often signal Backspace by deleting the sentinel character.
+                if (performance.now() - lastBackspaceKeyAt.current > 40) sendTapKey('Backspace');
+                setLiveImeValue(IME_SENTINEL);
+                requestAnimationFrame(placeSentinelCaret);
+                return;
+              }
+              const delta = raw.replaceAll(IME_SENTINEL, '').replaceAll('\0', '');
+              if (delta === '\n') {
+                sendTapKey('Enter');
+              } else if (delta.length > 0) {
+                sendTextChunked(delta);
+              }
+              setLiveImeValue(IME_SENTINEL);
+              requestAnimationFrame(placeSentinelCaret);
+            }} />
+        </label>
+        <button type="button" className="secondary" aria-label={t('controls.closePanel')} onClick={dismissKeyboard}>
+          <X size={18} aria-hidden="true" />
+        </button>
+      </div>
+    </form> : <form className="remote-control-keyboard remote-control-panel" onSubmit={event => {
       event.preventDefault();
       if (!composing.current && text && viewer.sendInput({ kind: 'text', text })) { setText(''); setTextSent(true); }
     }}>
-      <div className="remote-control-actions" aria-label={t('remote.quickKeys')} role="group">
-        {quickKeys.map(([code, label]) => <button key={code} type="button" className="secondary" onPointerDown={keepKeyboardFocus} onClick={() => {
-          if (viewer.sendInput({ kind: 'key', code, down: true })) viewer.sendInput({ kind: 'key', code, down: false });
-        }}>{t(label)}</button>)}
-        {(['A', 'C', 'V', 'Z'] as const).map(letter => <button key={letter} type="button" className="secondary" onPointerDown={keepKeyboardFocus} onClick={() => {
-          if (!viewer.sendInput({ kind: 'key', code: 'ControlLeft', down: true })) return;
-          const code = 'Key' + letter;
-          if (viewer.sendInput({ kind: 'key', code, down: true })) viewer.sendInput({ kind: 'key', code, down: false });
-          viewer.sendInput({ kind: 'key', code: 'ControlLeft', down: false });
-        }}>Ctrl+{letter}</button>)}
-      </div>
+      {quickKeyStrip}
       <label className="remote-control-text"><span>{t('remote.text')}</span>
-        <textarea ref={textInput} value={text} rows={touchControls ? 1 : 2} maxLength={REMOTE_TEXT_LIMIT} autoComplete="off" autoCorrect="off"
+        <textarea ref={textInput} value={text} rows={2} maxLength={REMOTE_TEXT_LIMIT} autoComplete="off" autoCorrect="off"
           autoCapitalize="off" enterKeyHint="send" spellCheck={false}
           onCompositionStart={() => { composing.current = true; }}
           onCompositionEnd={() => { composing.current = false; }}
           onFocus={() => onImeFocus?.(true)}
           onBlur={() => { composing.current = false; onImeFocus?.(false); }}
           onKeyDown={event => {
-            if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing && !composing.current) {
+            if (event.key === 'Enter' && !event.shiftKey) {
               event.preventDefault();
+              if (isImeComposingKey(event)) return;
               event.currentTarget.form?.requestSubmit();
             }
           }}
           onChange={event => { setText(event.target.value.replaceAll('\0', '')); setTextSent(false); }} />
       </label>
       <button type="submit" disabled={!text} onPointerDown={keepKeyboardFocus}>{t('remote.sendText')}</button>
-      {touchControls && <button type="button" className="secondary" aria-label={t('controls.closePanel')} onClick={dismissKeyboard}>
-        <X size={18} aria-hidden="true" />
-      </button>}
       {textSent && <p role="status">{t('remote.textSent')}</p>}
-    </form>;
+    </form>);
 
   const controls = <>
     <div className="remote-control-actions">
@@ -180,26 +430,35 @@ export function RemoteControlBar({ viewer, status, touchMode, onTouchMode, stopR
       {cursor && cursor !== 'video' && <button type="button" className="secondary remote-control-toolbar-button" aria-pressed={gameCursorOnly}
         aria-label={t('remote.gameCursorOnly')} title={t('remote.gameCursorOnly')} onClick={() => viewer.setGameCursorOnly(!gameCursorOnly)}>
         <Gamepad2 size={18} aria-hidden="true" /><span>{t('remote.gameCursorOnly')}</span></button>}
-      {touchControls && <><button type="button" className="secondary remote-control-toolbar-button" aria-pressed={touchMode === 'right'}
+      {touchControls && <><button type="button" className="secondary remote-control-toolbar-button" aria-pressed={touchMode === 'direct'}
+        aria-label={t('remote.directTap')} title={t('remote.directTap')} onClick={() => selectTouchMode('direct')}>
+        <Crosshair size={18} aria-hidden="true" /><span>{t('remote.directTap')}</span></button>
+      <button type="button" className="secondary remote-control-toolbar-button" aria-pressed={touchMode === 'right'}
         aria-label={t('remote.rightClick')} title={t('remote.rightClick')} onClick={() => selectTouchMode('right')}>
         <Pointer size={18} aria-hidden="true" /><span>{t('remote.rightClick')}</span></button>
       <button type="button" className="secondary remote-control-toolbar-button" aria-pressed={touchMode === 'scroll'}
         aria-label={t('remote.scroll')} title={t('remote.scroll')} onClick={() => selectTouchMode('scroll')}>
         <MoveVertical size={18} aria-hidden="true" /><span>{t('remote.scroll')}</span></button></>}
-      <button ref={keyboardButton} type="button" className="secondary remote-control-toolbar-button" aria-expanded={keyboard}
+      {!(compact && touchControls) && <button ref={keyboardButton} type="button" className="secondary remote-control-toolbar-button" aria-expanded={keyboard}
         aria-label={t('remote.keyboard')} title={t('remote.keyboard')} onClick={toggleKeyboard}>
-        <Keyboard size={18} aria-hidden="true" /><span>{t('remote.keyboard')}</span></button>
+        <Keyboard size={18} aria-hidden="true" /><span>{t('remote.keyboard')}</span></button>}
       {status.clipboard && <button type="button" className="secondary remote-control-toolbar-button" aria-expanded={panel === 'clipboard'}
         aria-label={t('remote.clipboard')} title={t('remote.clipboard')} onClick={() => {
           viewer.cancelTextFocus();
           setPanel(current => current === 'clipboard' ? undefined : 'clipboard');
         }}><Clipboard size={18} aria-hidden="true" /><span>{t('remote.clipboard')}</span></button>}
+      {status.fileTransfer && <button type="button" className="secondary remote-control-toolbar-button" aria-expanded={panel === 'files'}
+        aria-label={t('remote.files')} title={t('remote.files')} onClick={() => {
+          viewer.cancelTextFocus();
+          setPanel(current => current === 'files' ? undefined : 'files');
+        }}><FolderUp size={18} aria-hidden="true" /><span>{t('remote.files')}{activeTransferCount > 0 ? ` (${activeTransferCount})` : remoteFileCount > 0 ? ` (${remoteFileCount})` : ''}</span></button>}
       {extraActions}
       <button ref={stopRef} type="button" className="danger remote-control-toolbar-button" onClick={viewer.stop}
         aria-label={t('remote.stop')} title={t('remote.stop')}><Square size={18} aria-hidden="true" /><span>{t('remote.stop')}</span></button>
     </div>
     {touchpad}
-    {status.clipboard && panel === 'clipboard' && <RemoteClipboardPanel viewer={viewer} />}
+    {status.clipboard && panel === 'clipboard' && <RemoteClipboardPanel viewer={viewer} status={status} />}
+    {status.fileTransfer && panel === 'files' && <RemoteFileTransferPanel viewer={viewer} />}
     {!touchControls && keyboardPanel}
   </>;
 
@@ -212,6 +471,10 @@ export function RemoteControlBar({ viewer, status, touchMode, onTouchMode, stopR
   }}>
     {compact ? <>
       <p className="remote-control-compact-status" role="status">{t('remote.active')}</p>
+      {touchControls && <button ref={keyboardButton} type="button" className="secondary remote-control-toolbar-button" aria-expanded={keyboard}
+        aria-label={t('remote.keyboard')} title={t('remote.keyboard')} onClick={toggleKeyboard}>
+        <Keyboard size={18} aria-hidden="true" />
+      </button>}
       <button ref={toolsRef} type="button" className="secondary remote-control-toolbar-button" aria-expanded={toolsOpen}
         aria-controls={toolsOpen ? toolPanelId : undefined} aria-label={t('remote.tools')} title={t('remote.tools')}
         onClick={() => {
@@ -226,67 +489,275 @@ export function RemoteControlBar({ viewer, status, touchMode, onTouchMode, stopR
   </div>{touchControls && keyboardPanel}</>;
 }
 
-function RemoteClipboardPanel({ viewer }: { viewer: RemoteControlViewer }) {
+function RemoteClipboardPanel({ viewer, status }: { viewer: RemoteControlViewer; status: RemoteControlViewerStatus }) {
   const { t } = useI18n();
-  const [text, setText] = useState('');
+  const clipboardState = useSyncExternalStore(viewer.subscribe, viewer.getClipboardState);
+  const [text, setText] = useState(clipboardState.remoteText ?? '');
   const [busy, setBusy] = useState(false);
-  const [status, setStatus] = useState<MessageKey>();
+  const [feedback, setFeedback] = useState<MessageKey>();
+  const [loadingImage, setLoadingImage] = useState(false);
   const input = useRef<HTMLTextAreaElement>(null);
+  const imagePicker = useRef<HTMLInputElement>(null);
   const mounted = useRef(false);
+  const lastAppliedSeq = useRef(clipboardState.remoteSeq);
+  const maxChars = status.clipboardV2 ? REMOTE_CLIPBOARD_INSTANT_TEXT_LIMIT : REMOTE_CLIPBOARD_TEXT_LIMIT;
+
   useLayoutEffect(() => {
     mounted.current = true;
     return () => { mounted.current = false; };
   }, []);
 
+  useEffect(() => {
+    if (clipboardState.remoteSeq !== lastAppliedSeq.current) {
+      lastAppliedSeq.current = clipboardState.remoteSeq;
+      if (clipboardState.remoteText !== undefined) {
+        setText(clipboardState.remoteText);
+        setFeedback('remote.clipboardRemoteUpdated');
+      }
+    }
+  }, [clipboardState.remoteSeq, clipboardState.remoteText]);
+
   const transfer = async (sending: boolean) => {
     setBusy(true);
-    setStatus(undefined);
+    setFeedback(undefined);
     try {
       let value = sending ? text : undefined;
       if (value === '') {
         try {
-          value = await navigator.clipboard.readText();
+          value = await readNativeOrWebClipboardText();
         } catch {
-          setStatus('remote.clipboardPasteHere');
+          setFeedback('remote.clipboardPasteHere');
           input.current?.focus({ preventScroll: true });
           return;
         }
-        if (!value) { setStatus('remote.clipboardEmpty'); return; }
+        if (!value) { setFeedback('remote.clipboardEmpty'); return; }
       }
       if (!mounted.current) return;
-      if (value !== undefined && !isRemoteClipboardText(value)) { setStatus('remote.clipboardInvalid'); return; }
+      if (value !== undefined) {
+        if (status.clipboardV2 && isRemoteInstantClipboardText(value)) {
+          if (viewer.pushClipboardText(value)) setFeedback('remote.clipboardSent');
+          else setFeedback('remote.clipboardFailed');
+          return;
+        }
+        if (!isRemoteClipboardText(value)) { setFeedback('remote.clipboardInvalid'); return; }
+      }
       const result = await viewer.exchangeClipboard(value);
-      if (!result?.ok) setStatus('remote.clipboardFailed');
-      else if (sending) setStatus('remote.clipboardSent');
+      if (!result?.ok) setFeedback('remote.clipboardFailed');
+      else if (sending) setFeedback('remote.clipboardSent');
       else {
         setText(result.text ?? '');
-        if (!result.text) setStatus('remote.clipboardEmpty');
+        if (!result.text) setFeedback('remote.clipboardEmpty');
       }
     } finally { setBusy(false); }
   };
 
   const copy = async () => {
-    try {
-      await navigator.clipboard.writeText(text);
-      setStatus('remote.clipboardCopied');
-    } catch {
+    const ok = await writeNativeOrWebClipboardText(text);
+    if (ok) {
+      setFeedback('remote.clipboardCopied');
+    } else {
       input.current?.focus({ preventScroll: true });
       input.current?.select();
-      setStatus('remote.clipboardCopyHere');
+      setFeedback('remote.clipboardCopyHere');
     }
   };
 
-  return <div className="remote-control-panel" role="group" aria-label={t('remote.clipboard')}>
+  const sendImageBlob = async (blob: Blob) => {
+    setBusy(true);
+    setFeedback(undefined);
+    try {
+      const png = await fileToPngBytes(blob);
+      if (!mounted.current) return;
+      if (png && viewer.announceLocalClipboard({ imagePng: png })) {
+        setFeedback('remote.clipboardImageSent');
+      } else {
+        setFeedback('remote.clipboardFailed');
+      }
+    } finally { setBusy(false); }
+  };
+
+  const handlePaste = (event: ClipboardEvent<HTMLTextAreaElement>) => {
+    if (!status.clipboardV2) return;
+    const items = event.clipboardData?.items;
+    if (!items) return;
+    for (const item of items) {
+      if (item.type.startsWith('image/')) {
+        const blob = item.getAsFile();
+        if (blob) {
+          event.preventDefault();
+          void sendImageBlob(blob);
+          return;
+        }
+      }
+    }
+  };
+
+  const loadRemoteImage = async () => {
+    setLoadingImage(true);
+    setFeedback(undefined);
+    try {
+      const bytes = await viewer.pullRemoteClipboardFormat('image/png');
+      if (mounted.current && !bytes) setFeedback('remote.clipboardFailed');
+    } finally {
+      if (mounted.current) setLoadingImage(false);
+    }
+  };
+
+  return <div className="remote-control-panel remote-clipboard-panel" role="group" aria-label={t('remote.clipboard')}>
+    {status.clipboardV2 && <label className="remote-clipboard-toggle">
+      <input type="checkbox" checked={clipboardState.autoSync}
+        onChange={event => viewer.setClipboardAutoSync(event.target.checked)} />
+      <span>{t('remote.clipboardAutoSync')}</span>
+    </label>}
     <label className="remote-control-text"><span>{t('remote.clipboardText')}</span>
-      <textarea ref={input} rows={2} value={text} maxLength={REMOTE_CLIPBOARD_TEXT_LIMIT + 1} readOnly={busy}
-        onChange={event => { setText(event.target.value); setStatus(undefined); }} />
+      <textarea ref={input} rows={2} value={text} maxLength={maxChars + 1} readOnly={busy}
+        onPaste={handlePaste}
+        onChange={event => { setText(event.target.value); setFeedback(undefined); }} />
     </label>
     <div className="remote-control-actions">
       <button type="button" className="secondary" disabled={busy} onClick={() => { void transfer(true); }}>{t('remote.clipboardSend')}</button>
       <button type="button" className="secondary" disabled={busy} onClick={() => { void transfer(false); }}>{t('remote.clipboardRead')}</button>
       <button type="button" className="secondary" disabled={busy || !text} onClick={() => { void copy(); }}>{t('remote.clipboardCopy')}</button>
+      {status.clipboardV2 && <>
+        <input ref={imagePicker} type="file" accept="image/*" hidden onChange={event => {
+          const picked = event.target.files?.[0];
+          event.target.value = '';
+          if (picked) void sendImageBlob(picked);
+        }} />
+        <button type="button" className="secondary" disabled={busy} onClick={() => imagePicker.current?.click()}>
+          <ImageIcon size={16} aria-hidden="true" /><span>{t('remote.clipboardImageSend')}</span>
+        </button>
+      </>}
     </div>
-    {status && <p role="status">{t(status)}</p>}
+    {status.clipboardV2 && clipboardState.remoteFormats.includes('image/png') && <div className="remote-clipboard-image-box">
+      <div className="remote-control-actions">
+        <span>{t('remote.clipboardImageReady')}</span>
+        <button type="button" className="secondary" disabled={loadingImage} onClick={() => { void loadRemoteImage(); }}>
+          {t('remote.clipboardImageLoad')}
+        </button>
+      </div>
+      {clipboardState.remoteImageUrl && <img className="remote-clipboard-preview" src={clipboardState.remoteImageUrl} alt={t('remote.clipboardImageReady')} />}
+    </div>}
+    {status.fileTransfer && clipboardState.remoteFiles.length > 0 && <div className="remote-clipboard-files">
+      <span>{t('remote.filesRemoteCopied')} ({clipboardState.remoteFiles.length})</span>
+      <button type="button" className="secondary" onClick={() => { void viewer.downloadClipboardFiles(); }}>
+        <Download size={16} aria-hidden="true" /><span>{t('remote.filesDownloadAll')}</span>
+      </button>
+    </div>}
+    <p role="status" className="remote-clipboard-status">{feedback ? t(feedback) : ''}</p>
+  </div>;
+}
+
+function RemoteFileTransferPanel({ viewer }: { viewer: RemoteControlViewer }) {
+  const { t } = useI18n();
+  const clipboardState = useSyncExternalStore(viewer.subscribe, viewer.getClipboardState);
+  const transfers = useSyncExternalStore(viewer.subscribe, viewer.getFileTransfers);
+  const [mode, setMode] = useState<RemoteFileTransferMode>('auto-save');
+  const [draggingOver, setDraggingOver] = useState(false);
+  const fileInput = useRef<HTMLInputElement>(null);
+  const triggeredDownloads = useRef(new Set<string>());
+
+  useEffect(() => {
+    for (const item of transfers) {
+      if (item.direction !== 'download' || item.status !== 'completed' || !item.downloads?.length) continue;
+      if (triggeredDownloads.current.has(item.transferId)) continue;
+      triggeredDownloads.current.add(item.transferId);
+      for (const file of item.downloads) {
+        if (!file.url) continue;
+        const a = document.createElement('a');
+        a.href = file.url;
+        a.download = file.name;
+        a.style.display = 'none';
+        document.body.append(a);
+        a.click();
+        a.remove();
+      }
+    }
+  }, [transfers]);
+
+  const sendSelectedFiles = (list: FileList | null) => {
+    if (!list || list.length === 0) return;
+    void viewer.sendFiles(Array.from(list), mode);
+  };
+
+  const hasFinished = transfers.some(item => item.status !== 'offering' && item.status !== 'transferring');
+
+  return <div className="remote-control-panel remote-files-panel" role="group" aria-label={t('remote.files')}>
+    <div className="remote-files-modes" role="radiogroup" aria-label={t('remote.files')}>
+      <label className="remote-files-mode-option">
+        <input type="radio" name="remote-file-mode" checked={mode === 'auto-save'} onChange={() => setMode('auto-save')} />
+        <span>{t('remote.filesModeAutoSave')}</span>
+      </label>
+      <label className="remote-files-mode-option">
+        <input type="radio" name="remote-file-mode" checked={mode === 'ole-drop'} onChange={() => setMode('ole-drop')} />
+        <span>{t('remote.filesModeOleDrop')}</span>
+      </label>
+    </div>
+    <div className={`remote-files-dropzone${draggingOver ? ' is-dragging' : ''}`}
+      onDragOver={event => { event.preventDefault(); setDraggingOver(true); }}
+      onDragLeave={() => setDraggingOver(false)}
+      onDrop={event => {
+        event.preventDefault();
+        setDraggingOver(false);
+        sendSelectedFiles(event.dataTransfer?.files ?? null);
+      }}>
+      <input ref={fileInput} type="file" multiple hidden onChange={event => {
+        sendSelectedFiles(event.target.files);
+        event.target.value = '';
+      }} />
+      <p>{t('remote.filesDropHint')}</p>
+      <button type="button" className="secondary" onClick={() => fileInput.current?.click()}>
+        <Upload size={16} aria-hidden="true" /><span>{t('remote.filesChoose')}</span>
+      </button>
+    </div>
+    {clipboardState.remoteFiles.length > 0 && <div className="remote-files-remote-list">
+      <div className="remote-control-actions">
+        <strong>{t('remote.filesRemoteCopied')}</strong>
+        <button type="button" className="secondary" onClick={() => { void viewer.downloadClipboardFiles(); }}>
+          <Download size={16} aria-hidden="true" /><span>{t('remote.filesDownloadAll')}</span>
+        </button>
+      </div>
+      <ul>
+        {clipboardState.remoteFiles.map(file => <li key={file.index}>
+          <span>{file.name} ({formatBytes(file.size)})</span>
+          <button type="button" className="secondary" onClick={() => { void viewer.downloadClipboardFiles([file.index]); }}>
+            <Download size={14} aria-hidden="true" />
+          </button>
+        </li>)}
+      </ul>
+    </div>}
+    {transfers.length > 0 && <div className="remote-files-transfers">
+      <div className="remote-control-actions">
+        <strong>{t('remote.filesProgress')}</strong>
+        {hasFinished && <button type="button" className="secondary" onClick={viewer.clearFinishedFileTransfers}>{t('remote.filesClear')}</button>}
+      </div>
+      <ul>
+        {transfers.map(item => {
+          const active = item.status === 'offering' || item.status === 'transferring';
+          const label = item.files.length === 1 ? item.files[0].name : `${item.files[0]?.name ?? ''} (+${item.files.length - 1})`;
+          const max = Math.max(1, item.totalBytes);
+          const pct = item.totalBytes > 0 ? Math.min(100, Math.round((item.transferredBytes / item.totalBytes) * 100))
+            : (item.status === 'completed' ? 100 : 0);
+          return <li key={item.transferId} className="remote-files-transfer-item">
+            <div className="remote-files-transfer-head">
+              <span className="remote-files-name">{label}</span>
+              <span className="remote-files-meta">{formatBytes(item.transferredBytes)} / {formatBytes(item.totalBytes)} ({pct}%)</span>
+              {active && <button type="button" className="secondary" onClick={() => viewer.cancelFileTransfer(item.transferId)}>
+                <X size={14} aria-hidden="true" />
+              </button>}
+            </div>
+            <progress className="remote-files-progress" value={item.status === 'completed' ? max : item.transferredBytes} max={max}
+              aria-label={`${label} ${pct}%`} />
+            {item.status === 'completed' && <p role="status">
+              {t('remote.filesCompleted')}
+              {item.downloads?.map(d => d.url ? <a key={d.name} href={d.url} download={d.name} className="remote-files-download-link"> {d.name}</a> : null)}
+            </p>}
+            {item.status === 'cancelled' && <p role="status">{t('remote.filesCancelled')}</p>}
+            {item.status === 'failed' && <p role="status">{t('remote.filesFailed')}</p>}
+          </li>;
+        })}
+      </ul>
+    </div>}
   </div>;
 }
 
@@ -300,7 +771,7 @@ interface PointerPress {
   pressed: boolean;
 }
 
-type TouchPress = PointerPress & { kind: 'touch'; moved: boolean; hold?: ReturnType<typeof setTimeout> };
+type TouchPress = PointerPress & { kind: 'touch'; moved: boolean; directTap: boolean; hold?: ReturnType<typeof setTimeout> };
 type RemotePointer = TouchPress | (PointerPress & { kind: 'pointer' | 'scroll' });
 
 const TOUCH_SLOP = 6;
@@ -348,18 +819,21 @@ function clampFraction(value: number): number { return Math.max(0, Math.min(1, v
 function wheelAmount(delta: number): number { return Math.round(Math.max(-1_200, Math.min(1_200, delta))); }
 
 export function useRemoteControlInput({ videoRef, viewer, touchMode, touchControls, fullscreen, onReleaseFocus,
-  onTextTap, cursorViewport }: {
+  onTextTap, onDragOrScroll, cursorViewport }: {
   videoRef: RefObject<HTMLVideoElement | null>;
   viewer?: RemoteControlViewer;
   touchMode: RemoteTouchMode;
   touchControls: boolean;
   fullscreen: boolean;
   onReleaseFocus: () => void;
-  onTextTap?: (point: RemotePosition) => void;
+  onTextTap?: (point: RemotePosition, mode: MobileControlMode) => void;
+  onDragOrScroll?: () => void;
   cursorViewport?: RefObject<HTMLDivElement | null>;
 }) {
   const { t } = useI18n();
   const localCursor = useSyncExternalStore(viewer?.subscribe ?? subscribeToNoCursor, viewer?.getCursorSnapshot ?? readNoCursor);
+  const viewerStatus = useSyncExternalStore(viewer?.subscribe ?? subscribeToNoCursor, viewer?.getSnapshot ?? readNoCursor);
+  const [screenFileDropActive, setScreenFileDropActive] = useState(false);
   const surface = useRef<HTMLDivElement>(null);
   const cursorMarker = useRef<HTMLSpanElement>(null);
   const cursor = useRef({ x: 0.5, y: 0.5 });
@@ -446,6 +920,7 @@ export function useRemoteControlInput({ videoRef, viewer, touchMode, touchContro
       const point = position(event.clientX, event.clientY);
       if (!point) return;
       event.preventDefault();
+      onDragOrScroll?.();
       const multiplier = event.deltaMode === 1 ? 40 : event.deltaMode === 2 ? 120 : 1;
       const dx = wheelAmount(event.deltaX * multiplier), dy = wheelAmount(event.deltaY * multiplier);
       if (dx || dy) { cancelMove(); sendInput({ kind: 'wheel', ...point, dx, dy }, true); }
@@ -488,7 +963,7 @@ export function useRemoteControlInput({ videoRef, viewer, touchMode, touchContro
       if (frameCallback !== undefined) video?.cancelVideoFrameCallback(frameCallback);
       clearInterval(timer);
     };
-  }, [cancelMove, paintCursor, position, release, selectCursorInput, sendInput, videoBounds, videoRef, viewer]);
+  }, [cancelMove, onDragOrScroll, paintCursor, position, release, selectCursorInput, sendInput, videoBounds, videoRef, viewer]);
 
   const sendButton = (press: RemotePointer, point: RemotePosition, down: boolean) =>
     sendInput({ kind: 'button', ...point, button: press.button, down }, press.kind === 'pointer');
@@ -518,11 +993,19 @@ export function useRemoteControlInput({ videoRef, viewer, touchMode, touchContro
     const dx = x - press.x, dy = y - press.y;
     if ((!dx && !dy) || (!press.moved && Math.hypot(dx, dy) < TOUCH_SLOP)) return;
     press.moved = true;
+    onDragOrScroll?.();
     clearTimeout(press.hold);
     press.hold = undefined;
     press.x = x; press.y = y;
     const bounds = videoBounds();
     if (!bounds) return;
+    if (press.directTap) {
+      const nextPos = position(x, y, true);
+      if (!nextPos) return;
+      placeCursor(nextPos);
+      moveTo(nextPos);
+      return;
+    }
     const next = {
       x: clampFraction(cursor.current.x + dx / bounds.width),
       y: clampFraction(cursor.current.y + dy / bounds.height)
@@ -536,16 +1019,22 @@ export function useRemoteControlInput({ videoRef, viewer, touchMode, touchContro
   const pointerDown = (event: PointerEvent<HTMLDivElement>) => {
     const touch = event.pointerType === 'touch';
     const screen = event.currentTarget === surface.current;
-    if (touch ? screen !== fullscreen : !screen) return;
-    if (!event.isPrimary && event.pointerType !== 'mouse') { release(); return; }
+    const isDirectTapMode = touch && touchMode === 'direct' && screen;
+    if (touch && !isDirectTapMode ? screen !== fullscreen : !screen) return;
+    if (!event.isPrimary && event.pointerType !== 'mouse') { onDragOrScroll?.(); release(); return; }
     if (pointer.current) return;
     if (!touch) selectCursorInput('direct');
-    const origin = touch ? (videoBounds() && cursorPosition()) : position(event.clientX, event.clientY);
+    const origin = isDirectTapMode
+      ? position(event.clientX, event.clientY)
+      : touch ? (videoBounds() && cursorPosition()) : position(event.clientX, event.clientY);
     if (!origin || event.button < 0 || event.button > 2) return;
     viewer?.cancelTextFocus();
     event.preventDefault();
     event.currentTarget.focus({ preventScroll: true });
-    if (touch) selectCursorInput('touch');
+    if (touch) {
+      selectCursorInput('touch');
+      if (isDirectTapMode) placeCursor(origin);
+    }
     cancelMove();
     const mode = touch ? touchMode : 'pointer';
     const base: PointerPress = {
@@ -553,7 +1042,7 @@ export function useRemoteControlInput({ videoRef, viewer, touchMode, touchContro
       origin, x: event.clientX, y: event.clientY, pressed: false
     };
     const press: RemotePointer = mode === 'scroll' ? { ...base, kind: 'scroll' }
-      : touch ? { ...base, kind: 'touch', moved: false } : { ...base, kind: 'pointer' };
+      : touch ? { ...base, kind: 'touch', moved: false, directTap: isDirectTapMode } : { ...base, kind: 'pointer' };
     try { event.currentTarget.setPointerCapture(event.pointerId); } catch { /* The pointer may already have ended. */ }
     pointer.current = press;
     if (event.pointerType === 'mouse') press.pressed = sendButton(press, origin, true);
@@ -561,6 +1050,7 @@ export function useRemoteControlInput({ videoRef, viewer, touchMode, touchContro
       press.hold = setTimeout(() => {
         press.hold = undefined;
         if (pointer.current !== press || !videoBounds()) return;
+        onDragOrScroll?.();
         press.pressed = sendButton(press, origin, true);
       }, TOUCH_HOLD_MS);
     }
@@ -579,6 +1069,7 @@ export function useRemoteControlInput({ videoRef, viewer, touchMode, touchContro
       if (!videoBounds()) return;
       const dx = wheelAmount((press.x - event.clientX) * 2.5), dy = wheelAmount((press.y - event.clientY) * 2.5);
       if (dx || dy) {
+        onDragOrScroll?.();
         press.x = event.clientX; press.y = event.clientY;
         sendInput({ kind: 'wheel', ...press.origin, dx, dy });
       }
@@ -588,6 +1079,7 @@ export function useRemoteControlInput({ videoRef, viewer, touchMode, touchContro
     if (!point) return;
     if (press && !press.pressed) {
       if (Math.hypot(event.clientX - press.x, event.clientY - press.y) < TOUCH_SLOP) return;
+      onDragOrScroll?.();
       press.pressed = sendButton(press, press.origin, true);
     }
     moveTo(point, true);
@@ -606,11 +1098,15 @@ export function useRemoteControlInput({ videoRef, viewer, touchMode, touchContro
         lastMoveAt.current = performance.now();
         sendInput({ kind: 'move', ...latest.point }, latest.updateCursor);
       }
-      const point = cursorPosition();
+      const point = press.directTap ? (position(event.clientX, event.clientY, true) ?? press.origin) : cursorPosition();
       if (press.pressed) sendButton(press, point, false);
       else if (!press.moved && videoBounds()) {
+        if (press.directTap) {
+          placeCursor(point);
+          sendInput({ kind: 'move', ...point });
+        }
         if (sendButton(press, point, true) && sendButton(press, point, false) && touchControls && press.button === 0) {
-          onTextTap?.(point);
+          onTextTap?.(point, press.directTap ? 'direct' : 'touchpad');
         }
       }
       return;
@@ -628,6 +1124,23 @@ export function useRemoteControlInput({ videoRef, viewer, touchMode, touchContro
     if (sendInput(input)) {
       if (down) keys.current.add(code); else keys.current.delete(code);
     }
+  };
+
+  const handleScreenDragOver = (event: DragEvent<HTMLDivElement>) => {
+    if (!viewerStatus?.fileTransfer || !event.dataTransfer?.types.includes('Files')) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = 'copy';
+    setScreenFileDropActive(true);
+  };
+
+  const handleScreenDrop = (event: DragEvent<HTMLDivElement>) => {
+    setScreenFileDropActive(false);
+    if (!viewerStatus?.fileTransfer) return;
+    const files = event.dataTransfer?.files;
+    if (!files || files.length === 0) return;
+    event.preventDefault();
+    const dropPoint = position(event.clientX, event.clientY, true) ?? cursorPosition();
+    void viewer?.sendFiles(Array.from(files), 'ole-drop', dropPoint);
   };
 
   if (!viewer) return {};
@@ -650,7 +1163,10 @@ export function useRemoteControlInput({ videoRef, viewer, touchMode, touchContro
     : localCursor === 'arrow' ? 'default' : localCursor === 'hand' ? 'pointer' : localCursor;
   return {
     screen: <div {...inputHandlers} ref={surface} className="remote-control-surface" data-touch-mode={touchMode}
-      data-touchpad={fullscreen || undefined}
+      data-touchpad={(fullscreen || touchMode === 'direct') || undefined}
+      onDragOver={handleScreenDragOver}
+      onDragLeave={() => setScreenFileDropActive(false)}
+      onDrop={handleScreenDrop}
       onPointerEnter={event => {
         if (!pointer.current && (event.pointerType === 'mouse' || event.pointerType === 'pen')) selectCursorInput('direct');
       }}
@@ -659,8 +1175,9 @@ export function useRemoteControlInput({ videoRef, viewer, touchMode, touchContro
       <span ref={cursorMarker} className="remote-control-cursor" aria-hidden="true" hidden>
         {cursorShape && <RemoteCursorGlyph shape={cursorShape} />}
       </span>
+      {screenFileDropActive && <div className="remote-control-drop-overlay" role="status">{t('remote.filesScreenDrop')}</div>}
     </div>,
-    touchpad: !touchControls || fullscreen ? undefined : <div {...inputHandlers} className="remote-control-touchpad" aria-label={t('remote.touchpad')}>
+    touchpad: !touchControls || fullscreen || touchMode === 'direct' ? undefined : <div {...inputHandlers} className="remote-control-touchpad" aria-label={t('remote.touchpad')}>
       <Touchpad size={20} aria-hidden="true" /> {t('remote.touchpad')}
     </div>
   };

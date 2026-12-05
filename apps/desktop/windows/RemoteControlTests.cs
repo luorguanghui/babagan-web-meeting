@@ -174,6 +174,9 @@ namespace Babagan {
       TestRemoteCaptionButtons();
       TestServiceVersionHandshake();
       TestServiceChangeBetweenPingAndStart();
+      TestCursorSemanticsAndSurrogateAndDragDropPaste();
+      TestClipboardV2NoiseFormatsAndConversion();
+      TestRemoteFileTransferSecurityResumeAndPull();
       Console.WriteLine("Remote control tests passed (" + assertions + " assertions).");
     }
 
@@ -440,6 +443,159 @@ namespace Babagan {
         return new RemoteInputResult { Accepted = !OnSecureDesktop, TransientFailure = OnSecureDesktop, IsSecureDesktop = OnSecureDesktop };
       }
       public bool Release() { return true; }
+    }
+
+    static void TestCursorSemanticsAndSurrogateAndDragDropPaste() {
+      Check(RemoteInput.CursorShapeFromId(RemoteInput.IdcIBeam) == "text"
+        && RemoteInput.CursorShapeFromId(RemoteInput.IdcArrow) == "arrow"
+        && RemoteInput.CursorShapeFromId(-1) == "hidden"
+        && RemoteInput.CursorShapeFromId(0) == "arrow",
+        "Standard Win32 IDC_* cursor IDs map accurately to canonical shapes");
+
+      // Single-monitor & multi-monitor negative-offset coordinate normalization (16 §2.1).
+      var monitors = new List<RemoteInput.MonitorLayout> {
+        new RemoteInput.MonitorLayout { ScreenId = 1, Left = -1920, Top = 0, Width = 1920, Height = 1080 },
+        new RemoteInput.MonitorLayout { ScreenId = 0, Left = 0, Top = 0, Width = 1920, Height = 1080 }
+      };
+      int screenId;
+      double sx, sy;
+      Check(RemoteInput.PopulateCursorNormalizedCoords(monitors, monitors[1], -960, 540, out screenId, out sx, out sy)
+        && screenId == 1 && Math.Abs(sx - 0.5) < 1e-6 && Math.Abs(sy - 0.5) < 1e-6,
+        "Multi-monitor cursor normalization supports secondary monitors at negative offsets");
+
+      // UTF-16 surrogate pair ordering: HighDown -> LowDown -> HighUp -> LowUp (02 §5.3).
+      var emojiInputs = RemoteInput.BuildUnicodeTextInputs("🙂");
+      Check(emojiInputs.Length == 4
+        && emojiInputs[0].Data.Keyboard.Flags == 4 && Char.IsHighSurrogate((char)emojiInputs[0].Data.Keyboard.Scan)
+        && emojiInputs[1].Data.Keyboard.Flags == 4 && Char.IsLowSurrogate((char)emojiInputs[1].Data.Keyboard.Scan)
+        && emojiInputs[2].Data.Keyboard.Flags == 6 && emojiInputs[2].Data.Keyboard.Scan == emojiInputs[0].Data.Keyboard.Scan
+        && emojiInputs[3].Data.Keyboard.Flags == 6 && emojiInputs[3].Data.Keyboard.Scan == emojiInputs[1].Data.Keyboard.Scan,
+        "Emoji surrogate pairs emit paired keydowns before keyups");
+
+      Check(RemoteInput.IsProtectedPasswordWindowClass("Edit", 0x0020)
+        && RemoteInput.IsProtectedPasswordWindowClass("QQEdit", 0)
+        && !RemoteInput.IsProtectedPasswordWindowClass("Edit", 0),
+        "Protected password edit controls are detected accurately");
+
+      // ExecDragDropPaste injects click-to-focus + Ctrl+V sequence (16 §5.3(2)).
+      var dropInjected = new List<RemoteInput.NativeInput>();
+      var sleeps = new List<int>();
+      var dropInput = new RemoteInput(events => { dropInjected.AddRange(events); return (uint)events.Length; }, null, ms => sleeps.Add(ms));
+      Check(dropInput.Apply(new Dictionary<string, object> { { "kind", "drag-drop-paste" }, { "x", 12345 }, { "y", 54321 } }),
+        "Drag-drop paste dispatches cleanly through RemoteInput");
+      Check(dropInjected.Count == 7 && sleeps.Count == 2 && sleeps[0] == 100 && sleeps[1] == 50
+        && dropInjected[0].Data.Mouse.X == 12345 && dropInjected[0].Data.Mouse.Y == 54321
+        && dropInjected[1].Data.Mouse.Flags == 2 && dropInjected[2].Data.Mouse.Flags == 4
+        && dropInjected[3].Data.Keyboard.Scan == 0x1D && dropInjected[4].Data.Keyboard.Scan == 0x2F
+        && (dropInjected[5].Data.Keyboard.Flags & 2) != 0 && (dropInjected[6].Data.Keyboard.Flags & 2) != 0,
+        "Drag-drop paste moves, clicks to activate, waits 100ms, sends Ctrl+V down, waits 50ms, and releases Ctrl+V");
+    }
+
+    static void TestClipboardV2NoiseFormatsAndConversion() {
+      // 3-layer noise filter blocks rdpclip.exe and coexisting remote clipboard classes (16 §4.4 & §5.1).
+      Check(ClipboardNoiseFilter.IsThirdPartyNoise("rdpclip.exe", "AnyWindow"), "Blocks rdpclip.exe clipboard loop storms");
+      Check(ClipboardNoiseFilter.IsThirdPartyNoise("other.exe", "CLIPBRDWNDCLASS"), "Blocks coexisting CLIPBRDWNDCLASS");
+      Check(ClipboardNoiseFilter.IsThirdPartyNoise("other.exe", "CClipboardViewer"), "Blocks coexisting CClipboardViewer");
+      Check(!ClipboardNoiseFilter.IsThirdPartyNoise("notepad.exe", "Notepad"), "Permits normal desktop applications");
+
+      // Wire format filtering & Apple UTI translation (16 §4.3 & §5.2).
+      Check(ClipboardFormatCatalog.ShouldSkipWireFormat(ClipboardFormatCatalog.CfBitmap, "", false), "Skips redundant CF_BITMAP");
+      Check(ClipboardFormatCatalog.ShouldSkipWireFormat(49999, "DataObject", false), "Skips in-process DataObject");
+      Check(ClipboardFormatCatalog.ShouldSkipWireFormat(49999, "Ole Private Data", false), "Skips Ole Private Data");
+      Check(ClipboardFormatCatalog.ShouldSkipWireFormat(ClipboardFormatCatalog.CfHDrop, "", true), "Blocks CF_HDROP when file transfer blocked");
+      Check(!ClipboardFormatCatalog.ShouldSkipWireFormat(ClipboardFormatCatalog.CfUnicodeText, "", true), "Allows CF_UNICODETEXT");
+      Check(ClipboardFormatCatalog.ToAppleUti("text/plain") == "public.utf16-plain-text"
+        && ClipboardFormatCatalog.FromAppleUti("public.tiff") == "image/png"
+        && ClipboardFormatCatalog.FromAppleUti("public.file-url") == "files",
+        "Cross-platform Windows <-> Apple UTI translation table maps all canonical formats");
+
+      // Windows CF_HTML header codec round-trip.
+      byte[] cfHtml = ClipboardFormatCatalog.BuildWindowsHtmlFormat("<b>你好</b>");
+      Check(ClipboardFormatCatalog.ExtractHtmlFromWindowsFormat(cfHtml) == "<b>你好</b>",
+        "Windows CF_HTML header encodes and extracts UTF-8 HTML fragments losslessly");
+
+      // PNG <-> 32-bit CF_DIB conversion round-trip.
+      byte[] pngBytes;
+      using (var bmp = new System.Drawing.Bitmap(2, 2)) {
+        bmp.SetPixel(0, 0, System.Drawing.Color.FromArgb(255, 220, 40, 20));
+        using (var ms = new MemoryStream()) {
+          bmp.Save(ms, System.Drawing.Imaging.ImageFormat.Png);
+          pngBytes = ms.ToArray();
+        }
+      }
+      byte[] dib = RemoteClipboard.PngToDibBytes(pngBytes);
+      Check(dib != null && dib.Length > 40, "Converts PNG clipboard payload to Windows CF_DIB");
+      byte[] roundTrippedPng = RemoteClipboard.DibBytesToPng(dib);
+      Check(roundTrippedPng != null && roundTrippedPng.Length > 8 && roundTrippedPng[0] == 0x89 && roundTrippedPng[1] == 0x50,
+        "Converts Windows CF_DIB back to valid PNG bytes");
+    }
+
+    static void TestRemoteFileTransferSecurityResumeAndPull() {
+      // Path traversal & reserved device name security checks (16 §4.2 & 07 §2).
+      Check(RemoteFileTransfer.IsSafeFileName("report-2026.pdf") && RemoteFileTransfer.IsSafeFileName("文档 (1).docx"),
+        "Accepts safe Unicode and ASCII filenames");
+      foreach (var unsafeName in new[] { "", ".", "..", "../a.txt", "a/b.txt", "a\\b.txt", "C:file.txt", "CON", "nul.txt", "COM1", "bad.", "bad ", "a\0b" }) {
+        Check(!RemoteFileTransfer.IsSafeFileName(unsafeName), "Rejects unsafe filename: " + unsafeName);
+      }
+
+      string tempRoot = Path.Combine(Path.GetTempPath(), "BabaganFileTransferTest-" + Guid.NewGuid().ToString("N"));
+      try {
+        using (var ft = new RemoteFileTransfer(tempRoot)) {
+          string id1 = Guid.NewGuid().ToString("D");
+          var files = new List<RemoteFileOfferEntry> {
+            new RemoteFileOfferEntry { FileIndex = 0, Name = "hello.txt", Size = 10, LastModifiedMs = 123456 }
+          };
+          var offer1 = ft.BeginOffer(id1, "auto-save", files, false, 0, 0);
+          Check(offer1.Ok && offer1.ResumeOffsets.Length == 1 && offer1.ResumeOffsets[0] == 0, "Fresh file offer starts at offset 0");
+          var chunk1 = ft.WriteChunk(id1, 0, 0, Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes("hello")));
+          Check(chunk1.Ok && chunk1.NextOffset == 5, "Writes first chunk and advances offset");
+          // Simulate disconnect without deleting resume partial by disposing a separate instance vs explicit cancel:
+          // First verify explicit cancel deletes partial .babagan.part file!
+          Check(ft.CancelTransfer(id1), "Cancel succeeds for active upload");
+          Check(Directory.GetFiles(tempRoot, "*.part").Length == 0, "Cancel cleans up partial .part files immediately");
+
+          // Verify resume from pre-existing partial chunk + collision-safe rename on second upload!
+          string id2 = Guid.NewGuid().ToString("D");
+          var offer2 = ft.BeginOffer(id2, "ole-drop", files, true, 1000, 2000);
+          Check(offer2.Ok && offer2.ResumeOffsets[0] == 0, "Second offer accepted");
+          Check(ft.WriteChunk(id2, 0, 0, Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes("hello"))).Ok, "Writes part 1");
+          Check(ft.WriteChunk(id2, 0, 5, Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes("world"))).Ok, "Writes part 2");
+          var done2 = ft.CompleteTransfer(id2);
+          Check(done2.Ok && done2.SuccessCount == 1 && done2.Mode == "ole-drop" && done2.HasDropTarget && done2.DropX == 1000
+            && done2.SavedNames[0] == "hello.txt" && File.ReadAllText(done2.SavedPaths[0]) == "helloworld",
+            "Completes ole-drop upload and saves full file contents");
+
+          // Duplicate filename auto-renames to hello (1).txt instead of overwriting.
+          string id3 = Guid.NewGuid().ToString("D");
+          Check(ft.BeginOffer(id3, "auto-save", files, false, 0, 0).Ok, "Duplicate-name offer accepted");
+          Check(ft.WriteChunk(id3, 0, 0, Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes("0123456789"))).Ok, "Writes duplicate file");
+          var done3 = ft.CompleteTransfer(id3);
+          Check(done3.Ok && done3.SavedNames[0] == "hello (1).txt", "Auto-renames duplicate destination safely");
+
+          // PC-to-Phone clipboard file pull streaming.
+          string pullId = Guid.NewGuid().ToString("D");
+          var clipEntry = new ClipboardFileEntry { Index = 0, Name = "hello.txt", FullPath = done2.SavedPaths[0], Size = 10, LastModifiedMs = 123456, TaskId = 1 };
+          var openPull = ft.OpenPullFromClipboard(pullId, new List<ClipboardFileEntry> { clipEntry });
+          Check(openPull.Ok && openPull.Files.Count == 1 && openPull.Files[0].Size == 10, "Opens clipboard file for pull streaming");
+          var pChunk1 = ft.ReadPullChunk(pullId, 0, 0, 4);
+          var pChunk2 = ft.ReadPullChunk(pullId, 0, 4, 16);
+          Check(pChunk1.Ok && !pChunk1.Eof && System.Text.Encoding.UTF8.GetString(Convert.FromBase64String(pChunk1.DataBase64)) == "hell"
+            && pChunk2.Ok && pChunk2.Eof && System.Text.Encoding.UTF8.GetString(Convert.FromBase64String(pChunk2.DataBase64)) == "oworld",
+            "Streams clipboard file in bounded chunks until EOF");
+          ft.ClosePull(pullId);
+
+          // Staged binary buffer chunk read (for large clipboard PNG/HTML transfers over WebView2 bridge).
+          string token = ft.StageBinaryBuffer(System.Text.Encoding.UTF8.GetBytes("ABCDEF"));
+          string b1, b2; bool d1, d2;
+          Check(token != null && ft.ReadStagedChunk(token, 0, 4, out b1, out d1) && !d1
+            && ft.ReadStagedChunk(token, 4, 4, out b2, out d2) && d2
+            && System.Text.Encoding.UTF8.GetString(Convert.FromBase64String(b1)) == "ABCD"
+            && System.Text.Encoding.UTF8.GetString(Convert.FromBase64String(b2)) == "EF",
+            "Stages and streams large clipboard binary buffers cleanly");
+        }
+      } finally {
+        try { if (Directory.Exists(tempRoot)) Directory.Delete(tempRoot, true); } catch {}
+      }
     }
 
     static Dictionary<string, object> Key(string code, bool down) {

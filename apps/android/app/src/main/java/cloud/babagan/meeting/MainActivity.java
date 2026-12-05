@@ -35,6 +35,9 @@ public final class MainActivity extends Activity implements ScreenCaptureService
     private volatile boolean joined,visible;
     private boolean personalSessionActive;
     private boolean microphoneEnabled;
+    private int lastImeCssHeight = -1;
+    private ValueCallback<Uri[]> fileChooserCallback;
+    private static final int FILE_CHOOSER_REQUEST = 41;
     private final CaptureGate gate=new CaptureGate();
     private String pendingId,pendingSession;
     private JSONObject pendingParams;
@@ -114,6 +117,9 @@ public final class MainActivity extends Activity implements ScreenCaptureService
             int[] edges=WindowViewportInsets.resolve(pictureInPicture!=null&&pictureInPicture.occupiesWindow(),fullscreenActive,left,top,right,bottom,
                 cutLeft,cutTop,cutRight,cutBottom,keyboard);
             if(fullscreenActive){fullscreen.fitKeyboard(edges[3]);edges[3]=0;}
+            float density=getResources().getDisplayMetrics().density;
+            int imeCss=density>0f?Math.round(Math.max(0,keyboard)/density):0;
+            if(imeCss!=lastImeCssHeight){lastImeCssHeight=imeCss;send(Json.object("v",1,"event","viewport.ime","height",imeCss,"visible",imeCss>0));}
             android.widget.FrameLayout.LayoutParams layout=(android.widget.FrameLayout.LayoutParams)viewport.getLayoutParams();
             if(layout.leftMargin!=edges[0]||layout.topMargin!=edges[1]||layout.rightMargin!=edges[2]||layout.bottomMargin!=edges[3]){layout.setMargins(edges[0],edges[1],edges[2],edges[3]);viewport.setLayoutParams(layout);}
             // The native container already reserves these insets. Deliver zeroes
@@ -156,6 +162,7 @@ public final class MainActivity extends Activity implements ScreenCaptureService
                 personalSessionActive=false;
                 p2p.reset(null);
                 loadingPage=url;loadingNetworkRevision=appNetwork.revision();failedNetworkPage=null;
+                lastImeCssHeight=-1;cancelFileChooser();
                 if(pictureInPicture!=null)pictureInPicture.release("navigation");if(fullscreen!=null)fullscreen.exit();joined=false;cancelMeetingPermissions("navigation");microphoneState(false);reply=null;updateBusyState();
             }
             @Override public void onReceivedError(WebView view,WebResourceRequest request,WebResourceError error){
@@ -192,6 +199,20 @@ public final class MainActivity extends Activity implements ScreenCaptureService
                         catch(IllegalStateException ignored){/* WebView cancelled the owning document. */}
                     });
                 });
+            }
+            @Override public boolean onShowFileChooser(WebView view,ValueCallback<Uri[]> callback,FileChooserParams params){
+                if(web==null||!trusted(web.getUrl())||isFinishing()||isDestroyed()){callback.onReceiveValue(null);return true;}
+                cancelFileChooser();
+                fileChooserCallback=callback;
+                try{
+                    Intent intent=params.createIntent();
+                    if(params.getMode()==FileChooserParams.MODE_OPEN_MULTIPLE)intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE,true);
+                    startActivityForResult(intent,FILE_CHOOSER_REQUEST);
+                    return true;
+                }catch(ActivityNotFoundException|SecurityException error){
+                    cancelFileChooser();
+                    return false;
+                }
             }
             @Override public void onPermissionRequestCanceled(PermissionRequest request){runOnUiThread(()->{if(microphoneRequest==request)microphoneRequest=null;runtimePermissions.cancel(request);});}
         });
@@ -260,9 +281,34 @@ public final class MainActivity extends Activity implements ScreenCaptureService
             JSONObject params=message.optJSONObject("params");if(params==null)params=new JSONObject();
             switch(message.getString("method")){
                 case "client.info":{
-                    JSONObject info=Json.object("platform","android","appVersion",BuildConfig.VERSION_NAME,"protocol",1,"screenCapture",true,"systemAudio",Build.VERSION.SDK_INT>=29,"maxScreenFrameRate",60,"pictureInPicture",pictureInPicture!=null&&pictureInPicture.supported(),"audioRouting",audioRoutes!=null&&audioRoutes.supported(),"updateState",updater==null?Json.object("state","idle"):updater.currentState());
+                    JSONObject info=Json.object("platform","android","appVersion",BuildConfig.VERSION_NAME,"protocol",1,"screenCapture",true,"systemAudio",Build.VERSION.SDK_INT>=29,"maxScreenFrameRate",60,"pictureInPicture",pictureInPicture!=null&&pictureInPicture.supported(),"audioRouting",audioRoutes!=null&&audioRoutes.supported(),"nativeClipboard",true,"nativeImeInsets",true,"updateState",updater==null?Json.object("state","idle"):updater.currentState());
                     if(p2p.available()){info.put("p2pTransport",1);info.put("personalP2pTransport",1);info.put("p2pProbeRound",1);}
                     success(id,info);break;
+                }
+                case "clipboard.read":{
+                    if(!visible)throw new IllegalStateException("Clipboard access requires the app in foreground");
+                    ClipboardManager cm=getSystemService(ClipboardManager.class);
+                    String clipText="";
+                    if(cm!=null&&cm.hasPrimaryClip()){
+                        ClipData data=cm.getPrimaryClip();
+                        if(data!=null&&data.getItemCount()>0){
+                            CharSequence cs=data.getItemAt(0).coerceToText(this);
+                            if(cs!=null){
+                                String raw=cs.toString().replace("\0","");
+                                clipText=raw.length()>8192?raw.substring(0,8192):raw;
+                            }
+                        }
+                    }
+                    success(id,Json.object("ok",true,"text",clipText));break;
+                }
+                case "clipboard.write":{
+                    if(!visible)throw new IllegalStateException("Clipboard access requires the app in foreground");
+                    String value=params.getString("text");
+                    if(value.length()>8192||value.indexOf('\0')>=0)throw new IllegalArgumentException("Invalid clipboard text");
+                    ClipboardManager cm=getSystemService(ClipboardManager.class);
+                    if(cm==null)throw new IllegalStateException("Clipboard unavailable");
+                    cm.setPrimaryClip(ClipData.newPlainText("Babagan",value));
+                    success(id,Json.object("ok",true));break;
                 }
                 case "meeting.state":
                     joined=params.getBoolean("joined");
@@ -407,8 +453,31 @@ public final class MainActivity extends Activity implements ScreenCaptureService
         catch(RuntimeException error){projectionPromptActive=false;consentSession=null;cancelCapture("permission-error");runtimePermissions.pause(false);}
     }
 
+    private void cancelFileChooser(){
+        ValueCallback<Uri[]> cb=fileChooserCallback;
+        fileChooserCallback=null;
+        if(cb!=null)try{cb.onReceiveValue(null);}catch(RuntimeException ignored){}
+    }
+
     @Override protected void onActivityResult(int request,int result,Intent data){
         super.onActivityResult(request,result,data);
+        if(request==FILE_CHOOSER_REQUEST){
+            ValueCallback<Uri[]> cb=fileChooserCallback;
+            fileChooserCallback=null;
+            if(cb==null)return;
+            Uri[] uris=null;
+            if(result==RESULT_OK&&data!=null){
+                ClipData clip=data.getClipData();
+                if(clip!=null&&clip.getItemCount()>0){
+                    uris=new Uri[clip.getItemCount()];
+                    for(int i=0;i<clip.getItemCount();i++)uris[i]=clip.getItemAt(i).getUri();
+                }else{
+                    uris=WebChromeClient.FileChooserParams.parseResult(result,data);
+                }
+            }
+            try{cb.onReceiveValue(uris);}catch(RuntimeException ignored){}
+            return;
+        }
         if(request!=40)return;
         String session=consentSession;consentSession=null;projectionPromptActive=false;
         try{
@@ -457,5 +526,5 @@ public final class MainActivity extends Activity implements ScreenCaptureService
     private void handleBack(){if(fullscreen!=null&&fullscreen.exit())return;if(web!=null&&web.canGoBack())web.goBack();else if(joined)new AlertDialog.Builder(this).setMessage("Leave the meeting and close Babagan?").setPositiveButton("Leave",(dialog,which)->finish()).setNegativeButton("Stay",null).show();else finish();}
     // API 33+ uses the registered predictive-back callback above; retain this only for API 26–32.
     @android.annotation.SuppressLint("GestureBackNavigation") @Override public void onBackPressed(){handleBack();}
-    @Override protected void onDestroy(){updateTimer.removeCallbacks(periodicUpdate);runtimePermissions.close();if(!ownsActivity){super.onDestroy();return;}if(appNetwork!=null)appNetwork.removeListener(networkListener);if(p2p!=null)p2p.close();if(transportVerifier!=null)transportVerifier.close();cancelWebMicrophonePermission();releaseAudioRouting();if(audioRoutes!=null)audioRoutes.close();if(pictureInPicture!=null)pictureInPicture.destroy();if(fullscreen!=null)fullscreen.destroy();if(Build.VERSION.SDK_INT>=33&&backCallback!=null)getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(backCallback);if(active.get()==this)active.clear();MicrophoneService.disable(this);cancelCapture("app-closed");if(capture!=null)capture.detachListener(this);if(bound)unbindService(connection);if(updater!=null)updater.close();if(web!=null){web.stopLoading();web.destroy();web=null;}super.onDestroy();}
+    @Override protected void onDestroy(){updateTimer.removeCallbacks(periodicUpdate);runtimePermissions.close();cancelFileChooser();if(!ownsActivity){super.onDestroy();return;}if(appNetwork!=null)appNetwork.removeListener(networkListener);if(p2p!=null)p2p.close();if(transportVerifier!=null)transportVerifier.close();cancelWebMicrophonePermission();releaseAudioRouting();if(audioRoutes!=null)audioRoutes.close();if(pictureInPicture!=null)pictureInPicture.destroy();if(fullscreen!=null)fullscreen.destroy();if(Build.VERSION.SDK_INT>=33&&backCallback!=null)getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(backCallback);if(active.get()==this)active.clear();MicrophoneService.disable(this);cancelCapture("app-closed");if(capture!=null)capture.detachListener(this);if(bound)unbindService(connection);if(updater!=null)updater.close();if(web!=null){web.stopLoading();web.destroy();web=null;}super.onDestroy();}
 }

@@ -27,6 +27,10 @@ export interface ClientHostInfo {
   personalP2pTransport?: 1;
   /** Supports selecting a specific native birthday-probe round on a fresh ICE generation. */
   p2pProbeRound?: 1;
+  /** Native Android clipboard read/write bridge support. */
+  nativeClipboard?: boolean;
+  /** Native Android IME inset height notifications. */
+  nativeImeInsets?: boolean;
 }
 export type ClientAudioDeviceType = 'default' | 'speaker' | 'earpiece' | 'bluetooth' | 'wired' | 'usb';
 export interface ClientAudioDevice { id: string; label: string; type: ClientAudioDeviceType; }
@@ -49,6 +53,11 @@ export interface ClientHostRequest {
     | 'audio.routes' | 'audio.select' | 'audio.bluetoothPermission' | 'p2p.command'
     | 'remoteControl.request' | 'remoteControl.input' | 'remoteControl.textFocus' | 'remoteControl.pulse' | 'remoteControl.stop'
     | 'remoteControl.clipboardRead' | 'remoteControl.clipboardWrite'
+    | 'remoteControl.clipboardSyncFormats' | 'remoteControl.clipboardRenderData'
+    | 'remoteControl.clipboardReadFormat' | 'remoteControl.clipboardReadChunk'
+    | 'remoteControl.fileOffer' | 'remoteControl.fileChunk' | 'remoteControl.fileComplete' | 'remoteControl.fileCancel'
+    | 'remoteControl.filePullOpen' | 'remoteControl.filePullChunk' | 'remoteControl.filePullClose'
+    | 'clipboard.read' | 'clipboard.write'
     | 'personal.status' | 'personal.enroll' | 'personal.cancelEnrollment' | 'personal.capture' | 'personal.request'
     | 'personal.releaseControl' | 'personal.stop' | 'personal.forget' | 'personal.transport' | 'personal.sessionState';
   params?: Record<string, unknown>;

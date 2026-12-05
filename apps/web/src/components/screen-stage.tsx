@@ -7,8 +7,9 @@ import './screen-stage.css';
 import { ScreenAudio } from './screen-audio.js';
 import { getClientHost } from '../client/client-host.js';
 import { RemoteControlBar, useRemoteControlInput, type RemoteKeyboardControl, type RemoteTouchMode } from './remote-control.js';
+import { MobileImeTriggerController, normalizedToRemotePosition, type MobileControlMode } from './mobile-ime-controller.js';
 import { useRemoteImeViewport } from './remote-ime-viewport.js';
-import type { RemotePosition } from '../meeting/remote-control-protocol.js';
+import { REMOTE_MAX_COORDINATE, type RemotePosition } from '../meeting/remote-control-protocol.js';
 import type { RemoteControlViewer, RemoteControlViewerStatus } from '../meeting/remote-control-viewer.js';
 
 type StageTrack = Pick<LiveKitTrackAdapter, 'attach' | 'detach'>;
@@ -152,20 +153,92 @@ export function ScreenStage({
   const isFullscreen = nativeFullscreen || viewportFullscreen;
   const windowsFullscreen = isFullscreen && platform === 'windows';
   const inputViewer = remoteActive && !pipKind && !pipBusy ? remoteController : undefined;
-  const { setPanel, setAnchor, onFocus: onImeFocus } = useRemoteImeViewport(Boolean(inputViewer && touchControls),
+  const { setPanel, setAnchor, onFocus: onImeFocus, onManualPan } = useRemoteImeViewport(Boolean(inputViewer && touchControls),
     stageRef, mediaHostRef, videoRef);
-  const onTextTap = useCallback((point: RemotePosition) => {
-    setAnchor(point);
-    inputViewer?.probeTextFocus(focus => {
-      setAnchor(focus);
-      // The input panel also remains directly tappable on browsers that require a synchronous gesture.
-      keyboardControl.current?.open(navigator.userActivation?.isActive === true);
+  const imeTriggerRef = useRef<MobileImeTriggerController | null>(null);
+  if (!imeTriggerRef.current) {
+    imeTriggerRef.current = new MobileImeTriggerController({
+      onRequestShow: (u, v) => {
+        setAnchor(normalizedToRemotePosition(u, v));
+        // Synchronous trigger inside pointerUp has user activation; async echo opens the IME strip ready for focus.
+        keyboardControl.current?.open(navigator.userActivation?.isActive === true);
+      },
+      onRequestHide: () => {
+        keyboardControl.current?.close();
+      }
     });
+  }
+  useEffect(() => {
+    const controller = imeTriggerRef.current!;
+    controller.reset();
+    if (!inputViewer || !touchControls) return;
+    const syncCursorHint = () => {
+      const hint = inputViewer.getCursorHintSnapshot();
+      if (hint) {
+        controller.onRemoteCursorShape({
+          cursorType: hint.cursorType,
+          u: hint.x / REMOTE_MAX_COORDINATE,
+          v: hint.y / REMOTE_MAX_COORDINATE,
+          locked: hint.locked,
+          recvTsMs: hint.recvTsMs
+        }, performance.now());
+      }
+    };
+    syncCursorHint();
+    const unsubCursor = inputViewer.onCursorHint(hint => {
+      controller.onRemoteCursorShape({
+        cursorType: hint.cursorType,
+        u: hint.x / REMOTE_MAX_COORDINATE,
+        v: hint.y / REMOTE_MAX_COORDINATE,
+        locked: hint.locked,
+        recvTsMs: hint.recvTsMs
+      }, performance.now());
+    });
+    const unsubViewer = inputViewer.subscribe(() => {
+      controller.onSpecialGameMouse(inputViewer.getGameCursorOnly());
+    });
+    return () => {
+      unsubCursor();
+      unsubViewer();
+      controller.reset();
+    };
+  }, [inputViewer, touchControls]);
+  const onTextTap = useCallback((point: RemotePosition, mode: MobileControlMode) => {
+    setAnchor(point);
+    if (!inputViewer) return;
+    const trigger = imeTriggerRef.current!;
+    const decision = trigger.onLeftClickCommitted(
+      mode,
+      point.x / REMOTE_MAX_COORDINATE,
+      point.y / REMOTE_MAX_COORDINATE,
+      performance.now(),
+      inputViewer.getEstimatedRttMs()
+    );
+    if (decision.action === 'show-now') {
+      // Branch A / cached IDC_IBEAM: focus synchronously inside the tap gesture so mobile OS opens the IME at 0 ms!
+      setAnchor(normalizedToRemotePosition(decision.u, decision.v));
+      keyboardControl.current?.open(true);
+      return;
+    }
+    if (decision.action === 'wait-echo') {
+      inputViewer.probeTextFocus(focus => {
+        setAnchor(focus);
+        keyboardControl.current?.open(navigator.userActivation?.isActive === true);
+      });
+    }
   }, [inputViewer, setAnchor]);
+  const onDragOrScroll = useCallback(() => {
+    imeTriggerRef.current?.onPointerDragOrScroll();
+    onManualPan();
+  }, [onManualPan]);
+  const onManualKeyboard = useCallback(() => {
+    const pos = imeTriggerRef.current?.onManualKeyboardButtonClicked();
+    if (pos) setAnchor(normalizedToRemotePosition(pos.u, pos.v));
+  }, [setAnchor]);
   useEffect(() => { setTouchMode('pointer'); }, [isFullscreen, remoteActive]);
   const remoteInput = useRemoteControlInput({ videoRef, viewer: inputViewer,
     touchMode, touchControls, fullscreen: isFullscreen, onReleaseFocus: releaseRemoteFocus,
-    onTextTap, cursorViewport: touchControls ? mediaHostRef : undefined });
+    onTextTap, onDragOrScroll, cursorViewport: touchControls ? mediaHostRef : undefined });
   const [displayMessage, setDisplayMessage] = useState<string | null>(null);
   const [dimensions, setDimensions] = useState<{ width: number; height: number } | null>(null);
   const hasSource = Boolean(stream || track);
@@ -582,6 +655,7 @@ export function ScreenStage({
       viewer={remoteControl.viewer} status={remoteControl.status} touchMode={touchMode} onTouchMode={setTouchMode}
       stopRef={remoteStopRef} toolsRef={remoteToolsRef} touchpad={remoteInput.touchpad}
       keyboardControl={keyboardControl} onImePanel={setPanel} onImeFocus={touchControls ? onImeFocus : undefined}
+      onManualKeyboard={touchControls ? onManualKeyboard : undefined}
       extraActions={windowsFullscreen ? undefined : remoteControl.extraActions}
       fullscreen={isFullscreen} touchControls={touchControls} compactFullscreenTools={windowsFullscreen} />}
     {displayMessage && <p className="screen-stage-display-message" role="status">{displayMessage}</p>}

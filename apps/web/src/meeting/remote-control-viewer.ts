@@ -1,11 +1,78 @@
-import { isRemoteClipboardText, parseRemoteControlMessage, sendRemoteControlMessage, supersedesRemoteHover, REMOTE_LEASE_TIMEOUT_MS, REMOTE_PULSE_INTERVAL_MS,
-  REMOTE_REQUEST_TIMEOUT_MS, type RemoteClipboardRequest, type RemoteClipboardResult, type RemoteCursorModeMessage, type RemoteEndReason,
+import { base64ToBytes, bytesToBase64, isRemoteClipboardText, isRemoteInstantClipboardText, isSafeRemoteFileName, parseRemoteControlMessage,
+  sendRemoteControlMessage, supersedesRemoteHover, REMOTE_CHUNK_RAW_BYTES, REMOTE_CLIPBOARD_MAX_BYTES, REMOTE_FILE_MAX_BYTES,
+  REMOTE_FILE_MAX_COUNT, REMOTE_IDC_ARROW, REMOTE_IDC_IBEAM, REMOTE_LEASE_TIMEOUT_MS, REMOTE_PULSE_INTERVAL_MS,
+  REMOTE_REQUEST_TIMEOUT_MS, type RemoteClipboardDataFormat, type RemoteClipboardFileDescriptor, type RemoteClipboardFormat,
+  type RemoteClipboardRequest, type RemoteClipboardResult, type RemoteControlMessage, type RemoteCursorModeMessage,
+  type RemoteCursorShape, type RemoteEndReason, type RemoteFileOfferItem, type RemoteFileTransferMode,
   type RemoteInput, type RemoteMotionMessage, type RemotePosition } from './remote-control-protocol.js';
 
 import { RemoteInputTiming, type RemoteInputTimingSnapshot } from './remote-input-timing.js';
 
 const MOTION_SETTLE_MS = 80;
 const TEXT_FOCUS_MAX_AGE_MS = 750;
+
+export interface RemoteCursorHint {
+  cursorType: number;
+  shape: RemoteCursorShape;
+  x: number;
+  y: number;
+  locked: boolean;
+  recvTsMs: number;
+}
+
+export interface RemoteViewerClipboardState {
+  autoSync: boolean;
+  remoteSeq: number;
+  remoteText?: string;
+  remoteHtml?: string;
+  remoteImageUrl?: string;
+  remoteFormats: readonly RemoteClipboardFormat[];
+  remoteFiles: readonly RemoteClipboardFileDescriptor[];
+  lastUpdatedAt?: number;
+}
+
+export interface RemoteFileTransferProgress {
+  transferId: string;
+  direction: 'upload' | 'download';
+  mode: RemoteFileTransferMode | 'pull';
+  status: 'offering' | 'transferring' | 'completed' | 'cancelled' | 'failed';
+  files: ReadonlyArray<{ name: string; size: number; transferredBytes: number }>;
+  totalBytes: number;
+  transferredBytes: number;
+  savedNames?: readonly string[];
+  downloads?: ReadonlyArray<{ name: string; url: string; size: number }>;
+  error?: string;
+}
+
+async function readBlobBytes(blob: Blob): Promise<Uint8Array> {
+  if (typeof blob.arrayBuffer === 'function') {
+    return new Uint8Array(await blob.arrayBuffer());
+  }
+  return await new Promise<Uint8Array>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(new Uint8Array(reader.result as ArrayBuffer));
+    reader.onerror = () => reject(reader.error ?? new Error('Unable to read file chunk'));
+    reader.readAsArrayBuffer(blob);
+  });
+}
+
+function cursorTypeFromShape(shape: RemoteCursorShape): number {
+  switch (shape) {
+    case 'hidden': return -1;
+    case 'text': return REMOTE_IDC_IBEAM;
+    case 'wait': return 32_514;
+    case 'crosshair': return 32_515;
+    case 'nwse-resize': return 32_642;
+    case 'nesw-resize': return 32_643;
+    case 'ew-resize': return 32_644;
+    case 'ns-resize': return 32_645;
+    case 'move': return 32_646;
+    case 'not-allowed': return 32_648;
+    case 'hand': return 32_649;
+    case 'progress': return 32_650;
+    default: return REMOTE_IDC_ARROW;
+  }
+}
 
 interface ViewerLink {
   channel: RTCDataChannel;
@@ -21,11 +88,16 @@ export interface RemoteControlViewerStatus {
   phase: 'unavailable' | 'ready' | 'requesting' | 'active';
   reason?: RemoteEndReason;
   clipboard?: true;
+  clipboardV2?: true;
+  fileTransfer?: true;
+  cursorHint?: true;
   inputTiming?: RemoteInputTimingSnapshot;
 }
 
 export class RemoteControlViewer {
   private readonly listeners = new Set<() => void>();
+  private readonly cursorHintListeners = new Set<(hint: RemoteCursorHint) => void>();
+  private readonly clipboardListeners = new Set<(state: RemoteViewerClipboardState) => void>();
   private link?: ViewerLink;
   private status?: RemoteControlViewerStatus;
   private id?: string;
@@ -34,6 +106,32 @@ export class RemoteControlViewer {
   private pulse?: ReturnType<typeof setInterval>;
   private lastAck = 0;
   private clipboard?: { requestId: string; reading: boolean; resolve: (result?: RemoteClipboardResult) => void; timer: ReturnType<typeof setTimeout> };
+  private clipboardSeq = 0;
+  private clipboardState: RemoteViewerClipboardState = { autoSync: true, remoteSeq: 0, remoteFormats: [], remoteFiles: [] };
+  private localDelayedPayloads = new Map<RemoteClipboardDataFormat, Uint8Array>();
+  private clipboardBlockAcks = new Map<string, () => void>();
+  private clipboardPulls = new Map<string, {
+    format: RemoteClipboardDataFormat;
+    totalSize?: number;
+    chunks: Map<number, Uint8Array>;
+    totalBlocks?: number;
+    timer: ReturnType<typeof setTimeout>;
+    resolve: (bytes?: Uint8Array) => void;
+  }>();
+  private fileTransfers: RemoteFileTransferProgress[] = [];
+  private fileUploadWaiters = new Map<string, {
+    cancelled: boolean;
+    accept?: (msg: Extract<RemoteControlMessage, { type: 'file-accept' }>) => void;
+    chunkAck?: (nextOffset: number) => void;
+    complete?: (msg: Extract<RemoteControlMessage, { type: 'file-complete' }>) => void;
+  }>();
+  private fileDownloads = new Map<string, {
+    cancelled: boolean;
+    files: Array<{ fileIndex: number; name: string; size: number; chunks: Uint8Array[]; received: number }>;
+    resolve: (ok: boolean) => void;
+    timer: ReturnType<typeof setTimeout>;
+  }>();
+  private cursorHint?: RemoteCursorHint;
   private pendingMove?: Extract<RemoteInput, { kind: 'move' }>;
   private lastFastMove?: Extract<RemoteInput, { kind: 'move' }>;
   private motionSettle?: ReturnType<typeof setTimeout>;
@@ -62,6 +160,26 @@ export class RemoteControlViewer {
 
   getSnapshot = () => this.status;
   getCursorResetSnapshot = () => this.cursorResetEpoch;
+  getCursorHintSnapshot = () => this.cursorHint;
+  getClipboardState = () => this.clipboardState;
+  getFileTransfers = () => this.fileTransfers;
+  getEstimatedRttMs = (): number => {
+    const rtt = this.status?.inputTiming?.p90Ms;
+    return typeof rtt === 'number' && Number.isFinite(rtt) && rtt > 0 ? rtt : 60;
+  };
+  onCursorHint = (listener: (hint: RemoteCursorHint) => void): (() => void) => {
+    this.cursorHintListeners.add(listener);
+    return () => { this.cursorHintListeners.delete(listener); };
+  };
+  onClipboardRemoteChange = (listener: (state: RemoteViewerClipboardState) => void): (() => void) => {
+    this.clipboardListeners.add(listener);
+    return () => { this.clipboardListeners.delete(listener); };
+  };
+  setClipboardAutoSync = (enabled: boolean): void => {
+    if (this.clipboardState.autoSync === enabled) return;
+    this.clipboardState = { ...this.clipboardState, autoSync: enabled };
+    for (const listener of this.listeners) listener();
+  };
   getGameCursorOnly = () => this.gameCursorOnly;
   setGameCursorOnly = (enabled: boolean) => {
     if (this.status?.phase !== 'active' || enabled === this.gameCursorOnly) return;
@@ -167,6 +285,19 @@ export class RemoteControlViewer {
         }
         return;
       }
+      if (message.type === 'cursor-hint' && this.status?.phase === 'active') {
+        const hint: RemoteCursorHint = {
+          cursorType: message.cursorType,
+          shape: message.shape,
+          x: message.x,
+          y: message.y,
+          locked: message.locked === true || message.cursorType === -1,
+          recvTsMs: performance.now()
+        };
+        this.cursorHint = hint;
+        for (const listener of this.cursorHintListeners) listener(hint);
+        return;
+      }
       if (message.type === 'cursor-mode' || message.type === 'cursor-state') {
         if (!link.supportsLocalCursor || this.status?.phase !== 'active') return;
         const stream = link.getStream();
@@ -181,6 +312,19 @@ export class RemoteControlViewer {
           this.cursorMode = { ...current, shape: message.shape };
         }
         this.updatePresentedCursor();
+        const shape = message.type === 'cursor-state' ? message.shape : (message.mode === 'local' ? message.shape : undefined);
+        if (shape) {
+          const hint: RemoteCursorHint = {
+            cursorType: cursorTypeFromShape(shape),
+            shape,
+            x: this.cursorHint?.x ?? 32_768,
+            y: this.cursorHint?.y ?? 32_768,
+            locked: shape === 'hidden',
+            recvTsMs: performance.now()
+          };
+          this.cursorHint = hint;
+          for (const listener of this.cursorHintListeners) listener(hint);
+        }
         return;
       }
       if (message.type === 'ended') this.finish(message.reason, false);
@@ -195,10 +339,60 @@ export class RemoteControlViewer {
       if (message.type === 'clipboard-ready' && this.status?.phase === 'active') {
         this.update({ ...this.status, clipboard: true });
       }
+      if (message.type === 'features-ready' && this.status?.phase === 'active') {
+        this.update({
+          ...this.status,
+          ...(message.clipboardV2 ? { clipboardV2: true } : {}),
+          ...(message.fileTransfer ? { fileTransfer: true } : {}),
+          ...(message.cursorHint ? { cursorHint: true } : {})
+        });
+      }
       if (message.type === 'clipboard-result' && this.clipboard?.requestId === message.requestId) {
         if (!message.ok) this.finishClipboard({ ok: false });
         else if (this.clipboard.reading && message.text !== undefined) this.finishClipboard({ ok: true, text: message.text });
         else if (!this.clipboard.reading && message.text === undefined) this.finishClipboard({ ok: true });
+      }
+      if (message.type === 'clipboard-text-change' && this.status?.phase === 'active') {
+        this.handleRemoteClipboardTextChange(message.seq, message.text);
+      }
+      if (message.type === 'clipboard-format-list' && this.status?.phase === 'active') {
+        this.handleRemoteClipboardFormatList(message.seq, message.formats, message.files);
+      }
+      if (message.type === 'clipboard-data-ask' && this.status?.phase === 'active') {
+        void this.answerClipboardDataAsk(message.requestId, message.format);
+      }
+      if (message.type === 'clipboard-data-confirm' && this.status?.phase === 'active') {
+        this.handleClipboardDataConfirm(message.requestId, message.ok, message.totalSize);
+      }
+      if (message.type === 'clipboard-data-block' && this.status?.phase === 'active') {
+        this.handleClipboardDataBlock(message.requestId, message.blockIndex, message.totalBlocks, message.data);
+      }
+      if (message.type === 'clipboard-data-block-ack' && this.status?.phase === 'active') {
+        const key = `${message.requestId}:${message.blockIndex}`;
+        const resolve = this.clipboardBlockAcks.get(key);
+        if (resolve) { this.clipboardBlockAcks.delete(key); resolve(); }
+      }
+      if (message.type === 'file-accept' && this.status?.phase === 'active') {
+        const waiter = this.fileUploadWaiters.get(message.transferId);
+        if (waiter?.accept) { const fn = waiter.accept; waiter.accept = undefined; fn(message); }
+      }
+      if (message.type === 'file-chunk-ack' && this.status?.phase === 'active') {
+        const waiter = this.fileUploadWaiters.get(message.transferId);
+        if (waiter?.chunkAck) { const fn = waiter.chunkAck; waiter.chunkAck = undefined; fn(message.nextOffset); }
+      }
+      if (message.type === 'file-pull-accept' && this.status?.phase === 'active') {
+        this.handleFilePullAccept(message);
+      }
+      if (message.type === 'file-chunk' && this.status?.phase === 'active') {
+        this.handleIncomingFileChunk(message);
+      }
+      if (message.type === 'file-complete' && this.status?.phase === 'active') {
+        const waiter = this.fileUploadWaiters.get(message.transferId);
+        if (waiter?.complete) { const fn = waiter.complete; waiter.complete = undefined; fn(message); }
+        else this.handleIncomingFileComplete(message);
+      }
+      if (message.type === 'file-cancel' && this.status?.phase === 'active') {
+        this.handleRemoteFileCancel(message.transferId, message.reason);
       }
       if (message.type === 'granted' && this.status?.phase === 'requesting') {
         clearTimeout(this.timeout);
@@ -394,6 +588,511 @@ export class RemoteControlViewer {
     pending.resolve(result);
   }
 
+  pushClipboardText = (text: string): boolean => {
+    const { id, link } = this;
+    if (!id || !link || this.status?.phase !== 'active' || !this.available() || !text.length) return false;
+    if (this.status.clipboardV2 && isRemoteInstantClipboardText(text)) {
+      return sendRemoteControlMessage(link.channel, { type: 'clipboard-text-change', id, seq: ++this.clipboardSeq, text });
+    }
+    if (this.status.clipboard && isRemoteClipboardText(text)) {
+      void this.exchangeClipboard(text);
+      return true;
+    }
+    return false;
+  };
+
+  announceLocalClipboard = (payload: { text?: string; html?: string; imagePng?: Uint8Array }): boolean => {
+    const { id, link } = this;
+    if (!id || !link || this.status?.phase !== 'active' || !this.available()) return false;
+    // Track A: plain text <= 8192 chars pushes instantly without waiting for Ctrl+V.
+    if (payload.text && !payload.html && !payload.imagePng && isRemoteInstantClipboardText(payload.text) && this.status.clipboardV2) {
+      this.localDelayedPayloads.clear();
+      this.localDelayedPayloads.set('text/plain', new TextEncoder().encode(payload.text));
+      return sendRemoteControlMessage(link.channel, { type: 'clipboard-text-change', id, seq: ++this.clipboardSeq, text: payload.text });
+    }
+    if (!this.status.clipboardV2) {
+      return payload.text ? this.pushClipboardText(payload.text) : false;
+    }
+    // Track B: delayed rendering — cache bytes locally and send 0-byte format announcement.
+    const formats: RemoteClipboardFormat[] = [];
+    this.localDelayedPayloads.clear();
+    if (payload.imagePng && payload.imagePng.byteLength > 0 && payload.imagePng.byteLength <= REMOTE_CLIPBOARD_MAX_BYTES) {
+      this.localDelayedPayloads.set('image/png', payload.imagePng);
+      formats.push('image/png');
+    }
+    if (payload.html && payload.html.length > 0) {
+      const encoded = new TextEncoder().encode(payload.html);
+      if (encoded.byteLength <= REMOTE_CLIPBOARD_MAX_BYTES) {
+        this.localDelayedPayloads.set('text/html', encoded);
+        formats.push('text/html');
+      }
+    }
+    if (payload.text && payload.text.length > 0) {
+      const encoded = new TextEncoder().encode(payload.text);
+      if (encoded.byteLength <= REMOTE_CLIPBOARD_MAX_BYTES) {
+        this.localDelayedPayloads.set('text/plain', encoded);
+        formats.push('text/plain');
+      }
+    }
+    if (!formats.length) return false;
+    return sendRemoteControlMessage(link.channel, { type: 'clipboard-format-list', id, seq: ++this.clipboardSeq, formats });
+  };
+
+  pullRemoteClipboardFormat = (format: RemoteClipboardDataFormat): Promise<Uint8Array | undefined> => {
+    const { id, link } = this;
+    if (!id || !link || this.status?.phase !== 'active' || !this.status.clipboardV2 || !this.available()) {
+      return Promise.resolve(undefined);
+    }
+    const requestId = crypto.randomUUID();
+    return new Promise(resolve => {
+      const timer = setTimeout(() => {
+        this.clipboardPulls.delete(requestId);
+        resolve(undefined);
+      }, 10_000);
+      this.clipboardPulls.set(requestId, { format, chunks: new Map(), timer, resolve });
+      if (!sendRemoteControlMessage(link.channel, { type: 'clipboard-data-ask', id, requestId, format })) {
+        clearTimeout(timer);
+        this.clipboardPulls.delete(requestId);
+        resolve(undefined);
+      }
+    });
+  };
+
+  private handleRemoteClipboardTextChange(seq: number, text: string): void {
+    this.revokeRemoteImageUrl();
+    this.clipboardState = {
+      ...this.clipboardState,
+      remoteSeq: seq,
+      remoteText: text,
+      remoteHtml: undefined,
+      remoteImageUrl: undefined,
+      remoteFormats: ['text/plain'],
+      remoteFiles: [],
+      lastUpdatedAt: Date.now()
+    };
+    this.notifyClipboardState();
+  }
+
+  private handleRemoteClipboardFormatList(seq: number, formats: RemoteClipboardFormat[], files?: RemoteClipboardFileDescriptor[]): void {
+    this.revokeRemoteImageUrl();
+    this.clipboardState = {
+      ...this.clipboardState,
+      remoteSeq: seq,
+      remoteText: formats.includes('text/plain') ? this.clipboardState.remoteText : undefined,
+      remoteHtml: undefined,
+      remoteImageUrl: undefined,
+      remoteFormats: formats,
+      remoteFiles: files ?? [],
+      lastUpdatedAt: Date.now()
+    };
+    this.notifyClipboardState();
+  }
+
+  private notifyClipboardState(): void {
+    for (const listener of this.clipboardListeners) listener(this.clipboardState);
+    for (const listener of this.listeners) listener();
+  }
+
+  private revokeRemoteImageUrl(): void {
+    if (this.clipboardState.remoteImageUrl && typeof URL.revokeObjectURL === 'function') {
+      try { URL.revokeObjectURL(this.clipboardState.remoteImageUrl); } catch { /* Ignore */ }
+    }
+  }
+
+  private async answerClipboardDataAsk(requestId: string, format: RemoteClipboardDataFormat): Promise<void> {
+    const { id, link } = this;
+    if (!id || !link || !this.available()) return;
+    const payload = this.localDelayedPayloads.get(format);
+    if (!payload || payload.byteLength > REMOTE_CLIPBOARD_MAX_BYTES) {
+      sendRemoteControlMessage(link.channel, { type: 'clipboard-data-confirm', id, requestId, ok: false });
+      return;
+    }
+    if (!sendRemoteControlMessage(link.channel, { type: 'clipboard-data-confirm', id, requestId, ok: true, totalSize: payload.byteLength, format })) return;
+    if (payload.byteLength === 0) return;
+    const totalBlocks = Math.max(1, Math.ceil(payload.byteLength / REMOTE_CHUNK_RAW_BYTES));
+    for (let blockIndex = 0; blockIndex < totalBlocks; blockIndex++) {
+      if (this.id !== id || this.link !== link || !this.available()) return;
+      await this.waitForLowChannelBuffer(link.channel);
+      if (this.id !== id || this.link !== link || !this.available()) return;
+      const slice = payload.subarray(blockIndex * REMOTE_CHUNK_RAW_BYTES, (blockIndex + 1) * REMOTE_CHUNK_RAW_BYTES);
+      const acked = new Promise<boolean>(resolve => {
+        const key = `${requestId}:${blockIndex}`;
+        const timer = setTimeout(() => { this.clipboardBlockAcks.delete(key); resolve(false); }, 5_000);
+        this.clipboardBlockAcks.set(key, () => { clearTimeout(timer); resolve(true); });
+      });
+      if (!sendRemoteControlMessage(link.channel, {
+        type: 'clipboard-data-block', id, requestId, blockIndex, totalBlocks, data: bytesToBase64(slice)
+      })) return;
+      if (!await acked) return;
+    }
+  }
+
+  private handleClipboardDataConfirm(requestId: string, ok: boolean, totalSize?: number): void {
+    const pending = this.clipboardPulls.get(requestId);
+    if (!pending) return;
+    if (!ok || totalSize === undefined) {
+      clearTimeout(pending.timer);
+      this.clipboardPulls.delete(requestId);
+      pending.resolve(undefined);
+      return;
+    }
+    pending.totalSize = totalSize;
+    if (totalSize === 0) {
+      clearTimeout(pending.timer);
+      this.clipboardPulls.delete(requestId);
+      pending.resolve(new Uint8Array(0));
+    }
+  }
+
+  private handleClipboardDataBlock(requestId: string, blockIndex: number, totalBlocks: number, data: string): void {
+    const pending = this.clipboardPulls.get(requestId);
+    const { id, link } = this;
+    if (!pending || !id || !link) return;
+    try {
+      const bytes = base64ToBytes(data);
+      pending.chunks.set(blockIndex, bytes);
+      pending.totalBlocks = totalBlocks;
+      sendRemoteControlMessage(link.channel, { type: 'clipboard-data-block-ack', id, requestId, blockIndex });
+      if (pending.chunks.size === totalBlocks) {
+        clearTimeout(pending.timer);
+        this.clipboardPulls.delete(requestId);
+        let totalLen = 0;
+        for (let i = 0; i < totalBlocks; i++) totalLen += pending.chunks.get(i)?.byteLength ?? 0;
+        const merged = new Uint8Array(totalLen);
+        let offset = 0;
+        for (let i = 0; i < totalBlocks; i++) {
+          const part = pending.chunks.get(i);
+          if (part) { merged.set(part, offset); offset += part.byteLength; }
+        }
+        if (pending.format === 'text/plain') {
+          this.clipboardState = { ...this.clipboardState, remoteText: new TextDecoder().decode(merged), lastUpdatedAt: Date.now() };
+          this.notifyClipboardState();
+        } else if (pending.format === 'text/html') {
+          this.clipboardState = { ...this.clipboardState, remoteHtml: new TextDecoder().decode(merged), lastUpdatedAt: Date.now() };
+          this.notifyClipboardState();
+        } else if (pending.format === 'image/png') {
+          this.revokeRemoteImageUrl();
+          const url = typeof URL.createObjectURL === 'function'
+            ? URL.createObjectURL(new Blob([merged], { type: 'image/png' }))
+            : `data:image/png;base64,${bytesToBase64(merged)}`;
+          this.clipboardState = { ...this.clipboardState, remoteImageUrl: url, lastUpdatedAt: Date.now() };
+          this.notifyClipboardState();
+        }
+        pending.resolve(merged);
+      }
+    } catch {
+      clearTimeout(pending.timer);
+      this.clipboardPulls.delete(requestId);
+      pending.resolve(undefined);
+    }
+  }
+
+  private waitForLowChannelBuffer(channel: RTCDataChannel): Promise<void> {
+    if (channel.bufferedAmount === 0 || channel.readyState !== 'open') return Promise.resolve();
+    return new Promise(resolve => {
+      const done = () => {
+        clearTimeout(timer);
+        channel.removeEventListener('bufferedamountlow', done);
+        channel.removeEventListener('close', done);
+        resolve();
+      };
+      const timer = setTimeout(done, 120);
+      channel.addEventListener('bufferedamountlow', done, { once: true });
+      channel.addEventListener('close', done, { once: true });
+    });
+  }
+
+  private upsertFileTransfer(next: RemoteFileTransferProgress): void {
+    const idx = this.fileTransfers.findIndex(item => item.transferId === next.transferId);
+    this.fileTransfers = idx >= 0
+      ? this.fileTransfers.map((item, i) => i === idx ? next : item)
+      : [next, ...this.fileTransfers.slice(0, 15)];
+    for (const listener of this.listeners) listener();
+  }
+
+  sendFiles = async (files: readonly File[], mode: RemoteFileTransferMode = 'auto-save', dropPoint?: RemotePosition): Promise<boolean> => {
+    const { id, link } = this;
+    if (!id || !link || this.status?.phase !== 'active' || !this.status.fileTransfer || !this.available()) return false;
+    if (!files.length || files.length > REMOTE_FILE_MAX_COUNT) return false;
+    const offerItems: RemoteFileOfferItem[] = [];
+    for (let i = 0; i < files.length; i++) {
+      const f = files[i];
+      if (!isSafeRemoteFileName(f.name) || f.size < 0 || f.size > REMOTE_FILE_MAX_BYTES) return false;
+      offerItems.push({
+        fileIndex: i, name: f.name, size: f.size,
+        ...(Number.isInteger(f.lastModified) && f.lastModified >= 0 ? { lastModified: f.lastModified } : {}),
+        ...(f.type && f.type.length <= 128 ? { mime: f.type } : {})
+      });
+    }
+    const transferId = crypto.randomUUID();
+    const totalBytes = files.reduce((sum, f) => sum + f.size, 0);
+    const fileProgress = files.map(f => ({ name: f.name, size: f.size, transferredBytes: 0 }));
+    const waiter: {
+      cancelled: boolean;
+      accept?: (msg: Extract<RemoteControlMessage, { type: 'file-accept' }>) => void;
+      chunkAck?: (nextOffset: number) => void;
+      complete?: (msg: Extract<RemoteControlMessage, { type: 'file-complete' }>) => void;
+    } = { cancelled: false };
+    this.fileUploadWaiters.set(transferId, waiter);
+    this.upsertFileTransfer({
+      transferId, direction: 'upload', mode, status: 'offering',
+      files: fileProgress.map(f => ({ ...f })), totalBytes, transferredBytes: 0
+    });
+    try {
+      const acceptPromise = new Promise<Extract<RemoteControlMessage, { type: 'file-accept' }> | undefined>(resolve => {
+        const timer = setTimeout(() => { waiter.accept = undefined; resolve(undefined); }, 10_000);
+        waiter.accept = msg => { clearTimeout(timer); resolve(msg); };
+      });
+      if (!sendRemoteControlMessage(link.channel, {
+        type: 'file-offer', id, transferId, mode, files: offerItems,
+        ...(dropPoint ? { x: dropPoint.x, y: dropPoint.y } : {})
+      })) {
+        this.upsertFileTransfer({
+          transferId, direction: 'upload', mode, status: 'failed',
+          files: fileProgress.map(f => ({ ...f })), totalBytes, transferredBytes: 0, error: 'send-failed'
+        });
+        return false;
+      }
+      const accepted = await acceptPromise;
+      if (!accepted?.ok || waiter.cancelled || this.id !== id || this.link !== link) {
+        this.upsertFileTransfer({
+          transferId, direction: 'upload', mode, status: waiter.cancelled ? 'cancelled' : 'failed',
+          files: fileProgress.map(f => ({ ...f })), totalBytes, transferredBytes: 0, error: accepted?.reason ?? 'rejected'
+        });
+        return false;
+      }
+      const resumeOffsets = accepted.resumeOffsets ?? files.map(() => 0);
+      let transferredTotal = 0;
+      for (let i = 0; i < files.length; i++) {
+        const startOffset = Math.min(files[i].size, Math.max(0, resumeOffsets[i] ?? 0));
+        fileProgress[i].transferredBytes = startOffset;
+        transferredTotal += startOffset;
+      }
+      this.upsertFileTransfer({
+        transferId, direction: 'upload', mode, status: 'transferring',
+        files: fileProgress.map(f => ({ ...f })), totalBytes, transferredBytes: transferredTotal
+      });
+
+      for (let fileIndex = 0; fileIndex < files.length; fileIndex++) {
+        const file = files[fileIndex];
+        let offset = fileProgress[fileIndex].transferredBytes;
+        while (offset < file.size || (file.size === 0 && offset === 0)) {
+          if (waiter.cancelled || this.id !== id || this.link !== link || !this.available()) {
+            this.upsertFileTransfer({
+              transferId, direction: 'upload', mode, status: waiter.cancelled ? 'cancelled' : 'failed',
+              files: fileProgress.map(f => ({ ...f })), totalBytes, transferredBytes: transferredTotal
+            });
+            return false;
+          }
+          await this.waitForLowChannelBuffer(link.channel);
+          if (waiter.cancelled || this.id !== id || this.link !== link || !this.available()) return false;
+          const end = Math.min(file.size, offset + REMOTE_CHUNK_RAW_BYTES);
+          const bytes = file.size === 0 ? new Uint8Array(0) : await readBlobBytes(file.slice(offset, end));
+          const data = bytesToBase64(bytes);
+          const ackPromise = new Promise<number>(resolve => {
+            const timer = setTimeout(() => { waiter.chunkAck = undefined; resolve(-1); }, 10_000);
+            waiter.chunkAck = next => { clearTimeout(timer); resolve(next); };
+          });
+          if (!sendRemoteControlMessage(link.channel, { type: 'file-chunk', id, transferId, fileIndex, offset, data })) {
+            return false;
+          }
+          const nextOffset = await ackPromise;
+          if (nextOffset < 0 || waiter.cancelled) {
+            this.upsertFileTransfer({
+              transferId, direction: 'upload', mode, status: waiter.cancelled ? 'cancelled' : 'failed',
+              files: fileProgress.map(f => ({ ...f })), totalBytes, transferredBytes: transferredTotal
+            });
+            return false;
+          }
+          const delta = Math.max(0, nextOffset - offset);
+          offset = nextOffset;
+          fileProgress[fileIndex].transferredBytes = offset;
+          transferredTotal += delta;
+          this.upsertFileTransfer({
+            transferId, direction: 'upload', mode, status: 'transferring',
+            files: fileProgress.map(f => ({ ...f })), totalBytes, transferredBytes: transferredTotal
+          });
+          if (file.size === 0) break;
+        }
+      }
+
+      const completePromise = new Promise<Extract<RemoteControlMessage, { type: 'file-complete' }> | undefined>(resolve => {
+        const timer = setTimeout(() => { waiter.complete = undefined; resolve(undefined); }, 15_000);
+        waiter.complete = msg => { clearTimeout(timer); resolve(msg); };
+      });
+      if (!sendRemoteControlMessage(link.channel, {
+        type: 'file-complete', id, transferId, ok: true, successCount: files.length, totalCount: files.length
+      })) return false;
+      const done = await completePromise;
+      const ok = done?.ok === true;
+      this.upsertFileTransfer({
+        transferId, direction: 'upload', mode, status: ok ? 'completed' : 'failed',
+        files: fileProgress.map(f => ({ ...f })), totalBytes, transferredBytes: transferredTotal,
+        savedNames: done?.savedNames, error: ok ? undefined : (done?.reason ?? 'finalize-failed')
+      });
+      return ok;
+    } finally {
+      this.fileUploadWaiters.delete(transferId);
+    }
+  };
+
+  downloadClipboardFiles = (fileIndices?: number[]): Promise<boolean> => {
+    const { id, link } = this;
+    const remoteFiles = this.clipboardState.remoteFiles;
+    if (!id || !link || this.status?.phase !== 'active' || !this.status.fileTransfer || !this.available() || !remoteFiles.length) {
+      return Promise.resolve(false);
+    }
+    const indices = fileIndices && fileIndices.length > 0 ? fileIndices : remoteFiles.map(f => f.index);
+    const transferId = crypto.randomUUID();
+    return new Promise(resolve => {
+      const timer = setTimeout(() => {
+        this.fileDownloads.delete(transferId);
+        resolve(false);
+      }, 60_000);
+      this.fileDownloads.set(transferId, { cancelled: false, files: [], resolve, timer });
+      const selected = remoteFiles.filter(f => indices.includes(f.index));
+      this.upsertFileTransfer({
+        transferId, direction: 'download', mode: 'pull', status: 'offering',
+        files: selected.map(f => ({ name: f.name, size: f.size, transferredBytes: 0 })),
+        totalBytes: selected.reduce((s, f) => s + f.size, 0), transferredBytes: 0
+      });
+      if (!sendRemoteControlMessage(link.channel, { type: 'file-pull-request', id, transferId, fileIndices: indices })) {
+        clearTimeout(timer);
+        this.fileDownloads.delete(transferId);
+        resolve(false);
+      }
+    });
+  };
+
+  cancelFileTransfer = (transferId: string): void => {
+    const { id, link } = this;
+    const upload = this.fileUploadWaiters.get(transferId);
+    if (upload) {
+      upload.cancelled = true;
+      upload.accept?.({ type: 'file-accept', id: id ?? '', transferId, ok: false, reason: 'cancelled' });
+      upload.chunkAck?.(-1);
+      upload.complete?.({ type: 'file-complete', id: id ?? '', transferId, ok: false, successCount: 0, totalCount: 0, reason: 'cancelled' });
+    }
+    const download = this.fileDownloads.get(transferId);
+    if (download) {
+      download.cancelled = true;
+      clearTimeout(download.timer);
+      this.fileDownloads.delete(transferId);
+      download.resolve(false);
+    }
+    const existing = this.fileTransfers.find(t => t.transferId === transferId);
+    if (existing && (existing.status === 'offering' || existing.status === 'transferring')) {
+      this.upsertFileTransfer({ ...existing, status: 'cancelled' });
+    }
+    if (id && link && this.available()) {
+      sendRemoteControlMessage(link.channel, { type: 'file-cancel', id, transferId, reason: 'user-cancelled' });
+    }
+  };
+
+  clearFinishedFileTransfers = (): void => {
+    for (const item of this.fileTransfers) {
+      if (item.status !== 'offering' && item.status !== 'transferring' && item.downloads && typeof URL.revokeObjectURL === 'function') {
+        for (const d of item.downloads) { try { URL.revokeObjectURL(d.url); } catch { /* Ignore */ } }
+      }
+    }
+    this.fileTransfers = this.fileTransfers.filter(item => item.status === 'offering' || item.status === 'transferring');
+    for (const listener of this.listeners) listener();
+  };
+
+  private handleFilePullAccept(message: Extract<RemoteControlMessage, { type: 'file-pull-accept' }>): void {
+    const dl = this.fileDownloads.get(message.transferId);
+    if (!dl || dl.cancelled) return;
+    if (!message.ok || !message.files?.length) {
+      clearTimeout(dl.timer);
+      this.fileDownloads.delete(message.transferId);
+      const existing = this.fileTransfers.find(t => t.transferId === message.transferId);
+      if (existing) this.upsertFileTransfer({ ...existing, status: 'failed', error: message.reason ?? 'rejected' });
+      dl.resolve(false);
+      return;
+    }
+    dl.files = message.files.map(f => ({ fileIndex: f.fileIndex, name: f.name, size: f.size, chunks: [], received: 0 }));
+    this.upsertFileTransfer({
+      transferId: message.transferId, direction: 'download', mode: 'pull', status: 'transferring',
+      files: dl.files.map(f => ({ name: f.name, size: f.size, transferredBytes: 0 })),
+      totalBytes: dl.files.reduce((s, f) => s + f.size, 0), transferredBytes: 0
+    });
+  }
+
+  private handleIncomingFileChunk(message: Extract<RemoteControlMessage, { type: 'file-chunk' }>): void {
+    const dl = this.fileDownloads.get(message.transferId);
+    const { id, link } = this;
+    if (!dl || dl.cancelled || !id || !link) return;
+    const entry = dl.files.find(f => f.fileIndex === message.fileIndex);
+    if (!entry || message.offset !== entry.received) {
+      this.cancelFileTransfer(message.transferId);
+      return;
+    }
+    try {
+      const bytes = base64ToBytes(message.data);
+      if (bytes.byteLength > 0) {
+        entry.chunks.push(bytes);
+        entry.received += bytes.byteLength;
+      }
+      sendRemoteControlMessage(link.channel, {
+        type: 'file-chunk-ack', id, transferId: message.transferId, fileIndex: message.fileIndex, nextOffset: entry.received
+      });
+      const totalBytes = dl.files.reduce((s, f) => s + f.size, 0);
+      const transferredBytes = dl.files.reduce((s, f) => s + f.received, 0);
+      this.upsertFileTransfer({
+        transferId: message.transferId, direction: 'download', mode: 'pull', status: 'transferring',
+        files: dl.files.map(f => ({ name: f.name, size: f.size, transferredBytes: f.received })),
+        totalBytes, transferredBytes
+      });
+    } catch {
+      this.cancelFileTransfer(message.transferId);
+    }
+  }
+
+  private handleIncomingFileComplete(message: Extract<RemoteControlMessage, { type: 'file-complete' }>): void {
+    const dl = this.fileDownloads.get(message.transferId);
+    if (!dl) return;
+    clearTimeout(dl.timer);
+    this.fileDownloads.delete(message.transferId);
+    const downloads: Array<{ name: string; url: string; size: number }> = [];
+    if (message.ok) {
+      for (const f of dl.files) {
+        const blob = new Blob(f.chunks as BlobPart[]);
+        const url = typeof URL.createObjectURL === 'function' ? URL.createObjectURL(blob) : '';
+        downloads.push({ name: f.name, url, size: f.received });
+      }
+    }
+    const totalBytes = dl.files.reduce((s, f) => s + f.size, 0);
+    const transferredBytes = dl.files.reduce((s, f) => s + f.received, 0);
+    this.upsertFileTransfer({
+      transferId: message.transferId, direction: 'download', mode: 'pull',
+      status: message.ok ? 'completed' : 'failed',
+      files: dl.files.map(f => ({ name: f.name, size: f.size, transferredBytes: f.received })),
+      totalBytes, transferredBytes, downloads, error: message.ok ? undefined : message.reason
+    });
+    dl.resolve(message.ok);
+  }
+
+  private handleRemoteFileCancel(transferId: string, reason?: string): void {
+    const upload = this.fileUploadWaiters.get(transferId);
+    if (upload) {
+      upload.cancelled = true;
+      upload.chunkAck?.(-1);
+      upload.accept?.({ type: 'file-accept', id: this.id ?? '', transferId, ok: false, reason });
+      upload.complete?.({ type: 'file-complete', id: this.id ?? '', transferId, ok: false, successCount: 0, totalCount: 0, reason });
+    }
+    const dl = this.fileDownloads.get(transferId);
+    if (dl) {
+      dl.cancelled = true;
+      clearTimeout(dl.timer);
+      this.fileDownloads.delete(transferId);
+      dl.resolve(false);
+    }
+    const existing = this.fileTransfers.find(t => t.transferId === transferId);
+    if (existing && (existing.status === 'offering' || existing.status === 'transferring')) {
+      this.upsertFileTransfer({ ...existing, status: 'cancelled', error: reason });
+    }
+  }
+
   private available(): boolean {
     return this.signalingAvailable && this.link?.advertised === true && this.link.pc.connectionState === 'connected'
       && this.link.channel.readyState === 'open';
@@ -418,6 +1117,23 @@ export class RemoteControlViewer {
     this.id = undefined;
     this.cancelTextFocus();
     this.finishClipboard();
+    this.cursorHint = undefined;
+    this.localDelayedPayloads.clear();
+    for (const resolve of this.clipboardBlockAcks.values()) resolve();
+    this.clipboardBlockAcks.clear();
+    for (const pull of this.clipboardPulls.values()) { clearTimeout(pull.timer); pull.resolve(undefined); }
+    this.clipboardPulls.clear();
+    for (const [transferId, upload] of this.fileUploadWaiters) {
+      upload.cancelled = true;
+      upload.chunkAck?.(-1);
+      upload.accept?.({ type: 'file-accept', id: id ?? '', transferId, ok: false, reason: 'ended' });
+      upload.complete?.({ type: 'file-complete', id: id ?? '', transferId, ok: false, successCount: 0, totalCount: 0, reason: 'ended' });
+    }
+    this.fileUploadWaiters.clear();
+    for (const dl of this.fileDownloads.values()) { clearTimeout(dl.timer); dl.cancelled = true; dl.resolve(false); }
+    this.fileDownloads.clear();
+    this.revokeRemoteImageUrl();
+    this.clipboardState = { autoSync: this.clipboardState.autoSync, remoteSeq: 0, remoteFormats: [], remoteFiles: [] };
     this.gameCursorOnly = false;
     this.pendingMove = undefined;
     this.lastFastMove = undefined;
@@ -453,6 +1169,9 @@ export class RemoteControlViewer {
     if (this.status?.phase === status?.phase
       && this.status?.reason === status?.reason
       && this.status?.clipboard === status?.clipboard
+      && this.status?.clipboardV2 === status?.clipboardV2
+      && this.status?.fileTransfer === status?.fileTransfer
+      && this.status?.cursorHint === status?.cursorHint
       && this.status?.inputTiming === status?.inputTiming) return;
     this.status = status;
     for (const listener of this.listeners) listener();

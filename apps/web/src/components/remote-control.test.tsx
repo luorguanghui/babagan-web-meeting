@@ -408,3 +408,93 @@ it('sends a complete remote shortcut and commits composed text only on submissio
     expect(send.mock.calls).toEqual([[{ kind: 'text', text: '你好' }]]);
   } finally { view.unmount(); }
 });
+
+it('streams mobile IME characters, compositions, Backspace and Enter directly without a Send button', () => {
+  const viewer = new RemoteControlViewer();
+  const send = vi.spyOn(viewer, 'sendInput').mockReturnValue(true);
+  const view = render(<RemoteControlBar viewer={viewer} status={{ phase: 'active', clipboard: true, clipboardV2: true, fileTransfer: true }}
+    touchMode="pointer" touchControls onTouchMode={() => undefined} stopRef={{ current: null }} />);
+  try {
+    fireEvent.click(screen.getByRole('button', { name: /keyboard/i }));
+    expect(screen.queryByRole('button', { name: /send text/i })).toBeNull();
+    const edit = screen.getByRole('textbox') as HTMLTextAreaElement;
+    expect(document.activeElement).toBe(edit);
+
+    // Direct ASCII typing streams immediately without pressing Send.
+    fireEvent.change(edit, { target: { value: '\u200Ba' } });
+    expect(send).toHaveBeenLastCalledWith({ kind: 'text', text: 'a' });
+
+    // IME composition waits until compositionEnd, then streams committed Chinese immediately.
+    send.mockClear();
+    fireEvent.compositionStart(edit);
+    fireEvent.change(edit, { target: { value: '\u200Bni' } });
+    expect(send).not.toHaveBeenCalled();
+    fireEvent.keyDown(edit, { key: 'Enter', keyCode: 229 });
+    expect(send).not.toHaveBeenCalled();
+    fireEvent.change(edit, { target: { value: '\u200B你好' } });
+    fireEvent.compositionEnd(edit);
+    expect(send).toHaveBeenCalledWith({ kind: 'text', text: '你好' });
+
+    // Deleting the sentinel character emits a remote Backspace key tap.
+    send.mockClear();
+    fireEvent.change(edit, { target: { value: '' } });
+    expect(send.mock.calls.map(([e]) => e)).toEqual([
+      { kind: 'key', code: 'Backspace', down: true },
+      { kind: 'key', code: 'Backspace', down: false }
+    ]);
+
+    // Non-composing Enter immediately emits remote Enter.
+    send.mockClear();
+    fireEvent.keyDown(edit, { key: 'Enter', keyCode: 13 });
+    expect(send.mock.calls.map(([e]) => e)).toEqual([
+      { kind: 'key', code: 'Enter', down: true },
+      { kind: 'key', code: 'Enter', down: false }
+    ]);
+  } finally { view.unmount(); }
+});
+
+it('supports direct tap mode on mobile and opens the file transfer panel with semantic progress', () => {
+  const viewer = new RemoteControlViewer();
+  const send = vi.spyOn(viewer, 'sendInput').mockReturnValue(true);
+  const sendFiles = vi.spyOn(viewer, 'sendFiles').mockResolvedValue(true);
+  const onTextTap = vi.fn();
+  const video = document.createElement('video');
+  Object.defineProperties(video, {
+    readyState: { value: HTMLMediaElement.HAVE_CURRENT_DATA }, paused: { value: false },
+    videoWidth: { value: 1920 }, videoHeight: { value: 1080 }
+  });
+  vi.spyOn(video, 'getBoundingClientRect').mockReturnValue(new DOMRect(60, 20, 400, 300));
+  function Harness() {
+    const input = useRemoteControlInput({
+      videoRef: { current: video }, viewer, touchMode: 'direct', touchControls: true,
+      fullscreen: false, onReleaseFocus: vi.fn(), onTextTap
+    });
+    return <>
+      {input.screen}
+      <RemoteControlBar viewer={viewer} status={{ phase: 'active', clipboard: true, clipboardV2: true, fileTransfer: true }}
+        touchMode="direct" touchControls onTouchMode={() => undefined} stopRef={{ current: null }} />
+    </>;
+  }
+  const view = render(<Harness />);
+  try {
+    const surface = screen.getByRole('application', { name: /^Remote desktop/ });
+    for (const phase of ['down', 'up']) {
+      fireEvent(surface, Object.assign(
+        new MouseEvent(`pointer${phase}`, { bubbles: true, clientX: 160, clientY: 170 }),
+        { isPrimary: true, pointerId: 1, pointerType: 'touch' }
+      ));
+    }
+    expect(send.mock.calls.map(([e]) => e)).toEqual([
+      { kind: 'move', x: 16_384, y: 32_768 },
+      { kind: 'button', x: 16_384, y: 32_768, button: 0, down: true },
+      { kind: 'button', x: 16_384, y: 32_768, button: 0, down: false }
+    ]);
+    expect(onTextTap).toHaveBeenCalledExactlyOnceWith({ x: 16_384, y: 32_768 }, 'direct');
+
+    fireEvent.click(screen.getByRole('button', { name: /^Files/i }));
+    const fileInput = view.container.querySelector<HTMLInputElement>('input[type="file"]')!;
+    const sample = new File(['hello'], 'note.txt', { type: 'text/plain' });
+    fireEvent.change(fileInput, { target: { files: [sample] } });
+    expect(sendFiles).toHaveBeenCalledWith([sample], 'auto-save');
+  } finally { view.unmount(); }
+});
