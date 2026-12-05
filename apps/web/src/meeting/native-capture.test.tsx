@@ -248,18 +248,26 @@ describe('standalone Windows screen consent', () => {
 
 function httpStream(parts: Uint8Array[]) {
   const cancel = vi.fn(); let index = 0;
-  const stream = new ReadableStream({ type: 'bytes', pull(controller: ReadableByteStreamController) {
-    if (index < parts.length) controller.enqueue(parts[index++].slice());
-  }, cancel });
-  return { response: new Response(stream), cancel };
+  let source!: ReadableByteStreamController;
+  const stream = new ReadableStream({ type: 'bytes',
+    start(controller: ReadableByteStreamController) { source = controller; },
+    pull(controller: ReadableByteStreamController) {
+      if (index < parts.length) controller.enqueue(parts[index++].slice());
+    }, cancel });
+  return { response: new Response(stream), cancel, end: () => {
+    source.close();
+    source.byobRequest?.respond(0);
+  } };
 }
 describe('personal Windows capture', () => {
   it('prefers the same metadata-only D3D11 lease and starts native raw frames only for a browser fallback', async () => {
     const carrier = nativeHarness();
     const raw = nativeHarness();
+    const next = nativeHarness();
     const generate = vi.fn()
       .mockImplementationOnce(() => carrier.track)
-      .mockImplementationOnce(() => Object.assign(raw.track, { writable: { getWriter: () => raw.writer } }));
+      .mockImplementationOnce(() => Object.assign(raw.track, { writable: { getWriter: () => raw.writer } }))
+      .mockImplementationOnce(() => Object.assign(next.track, { writable: { getWriter: () => next.writer } }));
     vi.stubGlobal('MediaStreamTrackGenerator', function () { return generate(); });
     vi.stubGlobal('MediaStream', class { constructor(private tracks: MediaStreamTrack[]) {} getVideoTracks() { return this.tracks; } });
     vi.stubGlobal('VideoFrame', class extends FakeVideoFrame {
@@ -275,9 +283,11 @@ describe('personal Windows capture', () => {
     const statsId = 'b'.repeat(32);
     const gpu = httpStream([metadata({ ...JSON.parse(attestedFormat), format: 'D3D11',
       width: 1920, height: 1080, statsId, nativeRtpCodecs: ['av1', 'h264'] })]);
-    const preview = httpStream([metadata(JSON.parse(attestedFormat)),
+    const openPreview = () => httpStream([metadata(JSON.parse(attestedFormat)),
       new Uint8Array(packet(1, Math.floor(Date.now() * 1_000)))]);
-    const request = vi.fn<typeof fetch>().mockResolvedValueOnce(gpu.response).mockResolvedValueOnce(preview.response);
+    const preview = openPreview();
+    const request = vi.fn<typeof fetch>().mockResolvedValueOnce(gpu.response).mockResolvedValueOnce(preview.response)
+      .mockImplementationOnce(async () => openPreview().response);
     vi.stubGlobal('fetch', request);
     const grant = { accountId: 'account', deviceId: 'device', ticket: token, sessionId: 'personal' };
     const call = vi.fn(async () => ({ ...connection, mode: 'native', sessionId: grant.sessionId, personalGpuPreview: true }));
@@ -301,8 +311,14 @@ describe('personal Windows capture', () => {
       }));
       // Chromium may discard a frame written before the browser sender is connected.
       await vi.waitFor(() => expect(raw.writer.write).toHaveBeenCalledTimes(2), { timeout: 3000 });
+      preview.end();
+      await vi.waitFor(() => expect(raw.stop).toHaveBeenCalledOnce());
+      expect(getNativeRtpSource(track)).toBe(binding);
+      expect(binding.signal.aborted).toBe(false);
+      expect(call).not.toHaveBeenCalledWith('personal.stop', expect.anything(), expect.anything());
+      expect(await binding.openBrowserVideo?.()).toBe(next.track);
     } finally { track.stop(); }
-    expect(raw.stop).toHaveBeenCalledOnce();
+    expect(next.stop).toHaveBeenCalledOnce();
     expect(call).toHaveBeenLastCalledWith('personal.stop', { sessionId: 'personal' }, expect.any(Object));
   });
 });

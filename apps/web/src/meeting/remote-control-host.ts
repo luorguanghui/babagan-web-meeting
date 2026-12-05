@@ -77,6 +77,8 @@ function eligibleConnection(pc: RTCPeerConnection, allowRelay: boolean): boolean
 }
 
 /** Each grant belongs to a single authenticated attendee's current screen peer connection. */
+type HostControlLoss = 'transport' | 'preview-ended' | 'input-unavailable' | 'request-cancelled';
+
 export class RemoteControlHost {
   private readonly inputTimingSequences = new WeakMap<RemoteInput, number>();
   private readonly links = new Set<HostLink>();
@@ -91,7 +93,7 @@ export class RemoteControlHost {
   constructor(private readonly getNativeHost: () => ClientHost | undefined,
     private readonly getNickname: (identity: string) => string | undefined,
     private readonly allowRelay = false,
-    private readonly onTransportLost?: () => void) {}
+    private readonly onTransportLost?: (reason: HostControlLoss) => void) {}
 
   getSnapshot = () => this.status;
   isEngagedOn = (peer: object): boolean => this.current?.link.transport.key === peer;
@@ -164,6 +166,7 @@ export class RemoteControlHost {
       const current = this.current;
       if (!current || current.link !== link) return;
       if (track.readyState === 'live') this.interrupt(current);
+      else if (this.allowRelay) this.interrupt(current, undefined, 'preview-ended');
       else this.end(current, 'unavailable');
     };
     const link: HostLink = {
@@ -199,6 +202,7 @@ export class RemoteControlHost {
       const session = this.current;
       if (!session || session.link !== link || session.id !== message.id) return;
       if (message.type === 'cancel') this.end(session, 'ended');
+      else if (message.type === 'cancel-request' && this.allowRelay) this.interrupt(session, undefined, 'request-cancelled');
       else if (session.active) {
         if (message.type === 'input' || message.type === 'pulse') {
           if (!this.acceptInputMessage(session)) return;
@@ -465,6 +469,7 @@ export class RemoteControlHost {
   private async drain(session: HostSession): Promise<void> {
     session.draining = true;
     const { link, nativeHost, nativeId } = session;
+    const inputUnavailable = () => this.interrupt(session, undefined, link.isAvailable() ? 'input-unavailable' : 'transport');
     try {
       while (this.current === session && session.pending.length) {
         if (!link.isAvailable()) { this.interrupt(session); return; }
@@ -473,7 +478,7 @@ export class RemoteControlHost {
         const result = await nativeHost.request<{ ok: boolean }>('remoteControl.input', { sessionId: nativeId, event }, { timeoutMs: 1_500 });
         if (this.current !== session) return;
         if (result?.ok !== true) {
-          this.end(session, 'unavailable');
+          inputUnavailable();
           return;
         }
         const sequence = this.inputTimingSequences.get(event);
@@ -483,15 +488,16 @@ export class RemoteControlHost {
           catch { /* Input has already been applied. */ }
         }
       }
-    } catch { if (this.current === session) this.interrupt(session); }
+    } catch { if (this.current === session) inputUnavailable(); }
     finally { session.draining = false; }
   }
 
-  private interrupt(session: HostSession, cursorEnd?: 'reset-failed'): void {
+  private interrupt(session: HostSession, cursorEnd?: 'reset-failed',
+    reason: HostControlLoss = 'transport'): void {
     if (this.current !== session) return;
     if (this.signalingAvailable && this.onTransportLost) {
       this.nextPromptAt = 0;
-      this.onTransportLost();
+      this.onTransportLost(reason);
     }
     this.end(session, 'unavailable', true, cursorEnd);
   }

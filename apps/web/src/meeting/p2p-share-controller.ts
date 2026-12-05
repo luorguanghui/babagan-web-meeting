@@ -147,7 +147,17 @@ export interface P2pShareSignaling extends PunchHooks {
   sendBye(to: string, reason?: string): void;
 }
 
+export interface NativeEncodingDiagnostic {
+  event: 'native-encoder-error' | 'native-encoder-retry' | 'browser-encoder-fallback';
+  generation: string;
+  route?: P2pHandoverRoute;
+  codec: NativeVideoCodec;
+  reason?: 'pipeline-error' | 'helper-exited' | 'local-connection-lost' | 'sender-error';
+}
+
 export interface P2pShareControllerDependencies {
+  onNativeEncoding?: (diagnostic: NativeEncodingDiagnostic) => void;
+  onMediaRecovery?: (reason: ScreenIceRetryReason, generation: string) => void;
   attachRemoteControl?: (identity: string, channel: RTCDataChannel, pc: RTCPeerConnection, track: MediaStreamTrack,
     motion?: RTCDataChannel) => () => void;
   attachNativeRemoteControl?: (identity: string, control: RemoteControlTransport, track: MediaStreamTrack) => () => void;
@@ -1129,9 +1139,20 @@ class P2pShareControllerImpl implements P2pShareController {
           session.connected = state;
           this.refreshNativeState(session);
         },
-        error: () => {
+        error: message => {
           if (!ownsSession()) return;
-          if (!session.offerSent && !session.source.signal.aborted) {
+          let reason: NativeEncodingDiagnostic['reason'] = 'sender-error';
+          switch (message) {
+            case 'GStreamer sender pipeline error': reason = 'pipeline-error'; break;
+            case 'Native RTP peer disconnected': reason = 'local-connection-lost'; break;
+            case 'The native GStreamer RTP sender exited.':
+            case 'The native GStreamer RTP sender stopped.': reason = 'helper-exited'; break;
+          }
+          this.reportNativeEncoding(session, 'native-encoder-error', reason);
+          if (this.deps.allowRelayedControl && this.activeSender(identity) === session
+            && session.ready && !source.signal.aborted && this.canRetryNativeSession(session)) {
+            void this.replaceNativeSession(session, [codec, ...session.remainingCodecs], true);
+          } else if (!session.offerSent && !session.source.signal.aborted) {
             if (handover) this.fallbackSupplementalNative(session, handover);
             else void this.replaceNativeSession(session, session.remainingCodecs);
           } else this.fallbackNative(session);
@@ -1159,6 +1180,11 @@ class P2pShareControllerImpl implements P2pShareController {
     }
   }
 
+  private reportNativeEncoding(session: NativeRtpSession, event: NativeEncodingDiagnostic['event'],
+    reason?: NativeEncodingDiagnostic['reason']): void {
+    this.deps.onNativeEncoding?.({ event, reason, generation: session.generation, route: session.route, codec: session.codec });
+  }
+
   private fallbackSupplementalNative(session: NativeRtpSession, handover: HandoverPrepare): void {
     const { identity } = session;
     if (this.handoverAlternates.get(identity) !== session) return;
@@ -1170,6 +1196,7 @@ class P2pShareControllerImpl implements P2pShareController {
     try {
       const browser = this.createSession(identity, stream, options, this.iceConfiguration ?? session.configuration,
         'encoder-recovery', handover);
+      this.reportNativeEncoding(session, 'browser-encoder-fallback');
       void this.rebalanceBitrates().then(() => this.establishSession(browser));
     } catch {
       // The selected sender keeps running if browser setup also fails.
@@ -1225,11 +1252,15 @@ class P2pShareControllerImpl implements P2pShareController {
     }
     if (!session.ready && session.offerSent && (!session.answerSent || session.connected?.connectionState === 'connected')) {
       void this.replaceNativeSession(session, session.remainingCodecs);
-    } else if (!session.retried || (session.ready && this.nowMs() - session.startedAt >= P2P_ICE_NEGOTIATION_MAX_MS)) {
+    } else if (this.canRetryNativeSession(session)) {
       void this.replaceNativeSession(session, [session.codec, ...session.remainingCodecs], true);
     } else {
       this.fallbackNative(session);
     }
+  }
+
+  private canRetryNativeSession(session: NativeRtpSession): boolean {
+    return !session.retried || (session.ready && this.nowMs() - session.startedAt >= P2P_ICE_NEGOTIATION_MAX_MS);
   }
 
   private async replaceNativeSession(session: NativeRtpSession, codecs: readonly NativeVideoCodec[], retried = false): Promise<void> {
@@ -1239,6 +1270,7 @@ class P2pShareControllerImpl implements P2pShareController {
       return;
     }
     session.replacing = true;
+    this.reportNativeEncoding(session, 'native-encoder-retry');
     this.deps.signaling.releasePunch?.(session.identity,session.generation);
     clearTimeout(session.timeout);
     clearTimeout(session.disconnectTimer);
@@ -1266,12 +1298,15 @@ class P2pShareControllerImpl implements P2pShareController {
     const stream = this.activeStream, options = this.activeOptions;
     const canFallback = stream && options && !session.source.signal.aborted
       && stream.getVideoTracks()[0] === session.track && session.track.readyState !== 'ended';
+    const recoveringTurn = session.route === 'turn' || session.state === 'turn';
     if (canFallback) this.deps.onPeerRecovery?.(session.identity);
     this.closeNativeSession(session);
     this.stopUnusedNativeAudio();
     if (!canFallback) { this.emit(); return; }
     try {
       const browser = this.createSession(session.identity, stream, options, this.iceConfiguration ?? session.configuration, 'encoder-recovery');
+      browser.recoveringTurn = recoveringTurn;
+      this.reportNativeEncoding(session, 'browser-encoder-fallback');
       this.nativeSessions.delete(session.identity);
       this.emit();
       void this.rebalanceBitrates().then(() => this.establishSession(browser));
@@ -1798,6 +1833,7 @@ class P2pShareControllerImpl implements P2pShareController {
   private fallback(session: ViewerSession, reason: ScreenIceRetryReason): void {
     if (session.pcClosed || session.state === 'closed' || session.state === 'livekit-fallback'
       || this.suppressSenderRecovery(session)) return;
+    this.deps.onMediaRecovery?.(reason, session.generation);
     if (session.route === 'ipv4-direct') {
       this.handleRetry(session.identity, session.generation, 'turn');
       return;

@@ -5,6 +5,8 @@ import { iceCredentialsExpireSoon, turnCredentialsExpirySeconds } from '../meeti
 import { capturePersonalWindowsScreen, getNativeCaptureVideoHeight } from '../meeting/native-capture.js';
 import { createP2pShareController, type P2pShareController } from '../meeting/p2p-share-controller.js';
 import { P2pViewerController, type P2pViewerVideoStatsSource, type ViewerP2pState } from '../meeting/p2p-viewer-controller.js';
+import { readRtpVideoEncoder } from '../meeting/native-screen-sdp.js';
+import { readRecoveryRoute } from '../meeting/p2p-ice.js';
 import { RemoteControlHost } from '../meeting/remote-control-host.js';
 import { REMOTE_CONTROL_RETRY_DELAY_MS } from '../meeting/remote-control-protocol.js';
 import { RemoteControlViewer, type RemoteControlViewerStatus } from '../meeting/remote-control-viewer.js';
@@ -12,6 +14,7 @@ import { readScreenBitrate } from '../meeting/screen-bitrate-preference.js';
 import { screenShareQualityPresets } from '../meeting/screen-share.js';
 import type { PunchCoordinator } from '../meeting/p2p-punch.js';
 import { PersonalPunch } from './personal-punch.js';
+import { PersonalRemoteLog } from './personal-remote-log.js';
 
 type PersonalDescription = Extract<PersonalSignal, { type: 'offer' | 'answer' }>;
 type PersonalIce = Extract<PersonalSignal, { type: 'ice' }>;
@@ -51,6 +54,9 @@ export class PersonalRemoteSession {
   readonly id: string;
   readonly role: PersonalSession['role'];
   readonly peer: PersonalDevice;
+  readonly log: PersonalRemoteLog;
+  private lastLoggedControl?: string;
+  private lastLoggedRoute?: string;
   private readonly lifetime = new AbortController();
   private viewer?: P2pViewerController;
   private remoteViewer?: RemoteControlViewer;
@@ -94,6 +100,8 @@ export class PersonalRemoteSession {
     this.id = attachment.sessionId;
     this.role = attachment.role;
     this.peer = attachment.peer;
+    this.log = new PersonalRemoteLog(this.id, this.role, options.device.platform);
+    this.log.record('session-start', { route: attachment.relayOnly ? 'turn' : 'auto' });
     this.iceServers = attachment.iceServers;
     if (attachment.punch && !attachment.relayOnly && options.transportHost) {
       this.punch = new PersonalPunch(this.id, options.device.id, this.peer.id, this.role, options.transportHost,
@@ -116,6 +124,7 @@ export class PersonalRemoteSession {
   pauseNetwork(): void {
     if (this.networkPaused || this.lifetime.signal.aborted) return;
     this.networkPaused = true;
+    this.log.record('signaling-paused');
     this.pauseControl(true);
     this.punch?.coordinator.pauseSignaling();
   }
@@ -123,6 +132,7 @@ export class PersonalRemoteSession {
   resumeNetwork(): void {
     if (!this.networkPaused || this.lifetime.signal.aborted) return;
     this.networkPaused = false;
+    this.log.record('signaling-resumed');
     if (this.role === 'host' && this.resumable) {
       this.options.send({ type: 'desktop-lock', sessionId: this.id, locked: this.desktopLocked });
     }
@@ -138,8 +148,7 @@ export class PersonalRemoteSession {
       this.presentedStream = undefined;
     }
     clearTimeout(this.deadline);
-    clearTimeout(this.controlRetryTimer);
-    this.controlRetryTimer = undefined;
+    this.clearControlRetry();
     this.remoteViewer?.setSignalingAvailable(false);
     this.remoteHost?.setSignalingAvailable(false);
     this.options.changed();
@@ -152,18 +161,17 @@ export class PersonalRemoteSession {
       && this.remoteViewer?.matchesStream(stream) && (route === 'p2p' || route === 'turn');
     clearTimeout(this.deadline);
     this.deadline = setTimeout(this.controlRecoveryDeadline, CONTROL_RECOVERY_TIMEOUT_MS);
-    if (this.role === 'viewer') {
-      if (canReuse) {
-        this.controlRetryTimer = setTimeout(() => {
-          this.controlRetryTimer = undefined;
-          if (!this.requested && this.recovering && !this.controlBlocked && !this.networkPaused && !this.desktopLocked) {
-            this.requestReplacement();
-          }
-        }, REMOTE_CONTROL_RETRY_DELAY_MS);
-      } else this.requestReplacement();
-    }
+    if (this.role === 'viewer' && !canReuse) this.requestReplacement();
     this.remoteHost?.setSignalingAvailable(true);
     this.remoteViewer?.setSignalingAvailable(true);
+    if (canReuse && !this.requested && this.controlRetryTimer === undefined) {
+      this.controlRetryTimer = setTimeout(() => {
+        this.controlRetryTimer = undefined;
+        if (!this.requested && this.recovering && !this.controlBlocked && !this.networkPaused && !this.desktopLocked) {
+          this.requestReplacement();
+        }
+      }, REMOTE_CONTROL_RETRY_DELAY_MS);
+    }
     this.options.changed();
   }
 
@@ -177,6 +185,7 @@ export class PersonalRemoteSession {
   private setDesktopLocked(locked: boolean): void {
     if (this.desktopLocked === locked || this.lifetime.signal.aborted) return;
     this.desktopLocked = locked;
+    this.log.record(locked ? 'desktop-locked' : 'desktop-unlocked');
     if (this.role === 'host' && this.resumable && !this.networkPaused) {
       this.options.send({ type: 'desktop-lock', sessionId: this.id, locked });
     }
@@ -206,10 +215,12 @@ export class PersonalRemoteSession {
           if (this.role === 'viewer' && this.resumable) this.setDesktopLocked(message.locked);
           break;
         case 'offer':
+          this.logDescription(message, 'received');
           this.punch?.offer(message);
           await this.viewer?.acceptOffer(from, message.sdp, message.generation);
           break;
         case 'answer':
+          this.logDescription(message, 'received');
           if (this.punch?.answer(message) !== false) await this.share?.handleAnswer(from, message.sdp, message.generation);
           break;
         case 'ice': {
@@ -218,7 +229,7 @@ export class PersonalRemoteSession {
             if (this.viewer) await this.viewer.handleIce(from, candidate, message.generation);
             else await this.share?.handleIce(from, candidate, message.generation);
           };
-          if (!this.punch?.deferIce(message, () => { void deliver(null).catch(() => this.end('unavailable')); })) {
+          if (!this.punch?.deferIce(message, () => { void deliver(null).catch(() => this.end('unavailable', 'ice-delivery-failed')); })) {
             await deliver(message.candidate);
           }
           break;
@@ -226,11 +237,20 @@ export class PersonalRemoteSession {
         case 'punch':
           this.punch?.receive(message);
           break;
-        case 'media-ready': this.share?.handleMediaReady(from, message.generation); break;
+        case 'media-ready':
+          this.log.record('media-ready', { direction: 'received', generation: message.generation });
+          this.share?.handleMediaReady(from, message.generation);
+          break;
         case 'route-handover':
+          this.logHandover(message, 'received');
           this.share?.handleHandover?.(from, message);
           break;
-        case 'retry': this.share?.handleRetry(from, message.iceRestartGeneration, 'route' in message ? message.route : undefined); break;
+        case 'retry': {
+          const route = 'route' in message ? message.route : undefined;
+          this.log.record('peer-retry', { direction: 'received', route, generation: message.iceRestartGeneration });
+          this.share?.handleRetry(from, message.iceRestartGeneration, route);
+          break;
+        }
         case 'video-resolution':
           if (this.role === 'host') await this.applyVideoHeight(message.videoHeight);
           break;
@@ -252,14 +272,14 @@ export class PersonalRemoteSession {
           this.scheduleIceRefresh();
           break;
       }
-    } catch { this.end('unavailable'); }
+    } catch { this.end('unavailable', 'signal-processing-failed'); }
   }
 
   close(): void {
     if (this.lifetime.signal.aborted) return;
     this.lifetime.abort();
     clearTimeout(this.deadline);
-    clearTimeout(this.controlRetryTimer);
+    this.clearControlRetry();
     clearTimeout(this.iceRefreshTimer);
     clearTimeout(this.videoHeightTimer);
     this.iceRefresh?.finish();
@@ -279,8 +299,34 @@ export class PersonalRemoteSession {
   private send = (message: PersonalSignal): boolean => {
     if (this.lifetime.signal.aborted || this.networkPaused) return false;
     const sent = this.options.send(message);
+    const direction = sent ? 'sent' : 'send-failed';
+    if (message.type === 'offer' || message.type === 'answer') this.logDescription(message, direction);
+    else if (message.type === 'retry') {
+      this.log.record('peer-retry', { direction, route: 'route' in message ? message.route : undefined,
+        generation: message.iceRestartGeneration });
+    } else if (message.type === 'media-ready') this.log.record('media-ready', { direction, generation: message.generation });
     return sent;
   };
+
+  private logDescription(message: PersonalDescription, direction: 'sent' | 'received' | 'send-failed'): void {
+    this.log.record(message.type, { direction, route: readRecoveryRoute(message.sdp),
+      encoder: readRtpVideoEncoder(message.sdp), generation: message.generation });
+  }
+
+  private logHandover(handover: P2pHandover, direction: 'sent' | 'received' | 'send-failed'): void {
+    this.log.record(handover.action === 'prepare' ? 'handover-prepare' : 'handover-select', {
+      direction, generation: handover.generation,
+      route: handover.action === 'prepare' ? handover.route : undefined
+    });
+  }
+
+  private logControl(status?: { phase: string; reason?: string }): void {
+    const phase = status?.phase ?? 'detached';
+    const key = phase + ':' + (status?.reason ?? '');
+    if (key === this.lastLoggedControl) return;
+    this.lastLoggedControl = key;
+    this.log.record('control-state', { phase, reason: status?.reason });
+  }
 
   private sendDescription(type: PersonalDescription['type'], sdp: string, generation?: string): void {
     const message = { type, sessionId: this.id, sdp, generation };
@@ -294,21 +340,26 @@ export class PersonalRemoteSession {
     else this.send(message);
   }
 
-  private sendHandover = (_peer: string, handover: P2pHandover): boolean =>
-    !this.lifetime.signal.aborted && !this.networkPaused && !!this.attachment.routeHandover &&
-    (handover.action !== 'prepare' || (!handover.qualityProbe && !handover.nativeOnly && handover.route !== 'ipv6-direct')
-      || !!this.attachment.qualityHandover) &&
-    this.options.send({ type: 'route-handover', sessionId: this.id, ...handover });
+  private sendHandover = (_peer: string, handover: P2pHandover): boolean => {
+    if (this.lifetime.signal.aborted || this.networkPaused || !this.attachment.routeHandover
+      || (handover.action === 'prepare' && (handover.qualityProbe || handover.nativeOnly || handover.route === 'ipv6-direct')
+        && !this.attachment.qualityHandover)) return false;
+    const sent = this.options.send({ type: 'route-handover', sessionId: this.id, ...handover });
+    this.logHandover(handover, sent ? 'sent' : 'send-failed');
+    return sent;
+  };
 
-  private end(reason: 'stopped' | 'unavailable'): void {
-    if (!this.lifetime.signal.aborted) this.options.ended(reason);
+  private end(reason: 'stopped' | 'unavailable', detail: string): void {
+    if (this.lifetime.signal.aborted) return;
+    this.log.record('session-ending', { reason, detail });
+    this.options.ended(reason);
   }
 
   private connectionDeadline = (): void => {
     // Honor the shared probe's bounded rounds while the original personal
     // session is still negotiating. Control recovery keeps its own deadline.
     if (this.punch?.probing()) this.deadline = setTimeout(this.connectionDeadline, REMOTE_CONTROL_RETRY_DELAY_MS);
-    else this.end('unavailable');
+    else this.end('unavailable', 'initial-connection-timeout');
   };
 
   private controlRecoveryDeadline = (waitedForIpv4 = false): void => {
@@ -316,8 +367,26 @@ export class PersonalRemoteSession {
       this.deadline = setTimeout(() => this.controlRecoveryDeadline(true), REMOTE_CONTROL_RETRY_DELAY_MS);
     } else if (waitedForIpv4) {
       // The viewer may now be opening the fallback peer and requesting a fresh grant.
-      this.deadline = setTimeout(() => this.end('unavailable'), CONTROL_RECOVERY_TIMEOUT_MS);
-    } else this.end('unavailable');
+      this.deadline = setTimeout(this.finishControlRecovery, CONTROL_RECOVERY_TIMEOUT_MS);
+    } else this.finishControlRecovery();
+  };
+
+  private finishControlRecovery = (): void => {
+    const senderRoute = this.share?.getViewerStates().get(this.peer.id);
+    const playing = this.viewer ? this.viewer.hasRecentVideo() : senderRoute === 'p2p' || senderRoute === 'turn';
+    if (!this.controlled || !playing) {
+      this.end('unavailable', 'control-recovery-timeout');
+      return;
+    }
+    this.log.record('view-only', { reason: 'control-recovery-timeout' });
+    this.clearControlRetry();
+    if (this.viewer) {
+      this.requested = false;
+      this.recovering = false;
+      this.controlBlocked = true;
+      this.remoteViewer?.cancelPendingRequest();
+    }
+    this.options.changed();
   };
 
   private getVideoStatsSource = () => this.viewer?.getVideoStatsSource();
@@ -358,7 +427,12 @@ export class PersonalRemoteSession {
     return this.attachment.relayOnly ? 'relay' : 'all';
   }
 
-  private markTransportLoss = (): void => {
+  private clearControlRetry(): void {
+    clearTimeout(this.controlRetryTimer);
+    this.controlRetryTimer = undefined;
+  }
+
+  private markTransportLoss = (reason = 'control-channel-unavailable'): void => {
     const hostGrant = this.role === 'host' && this.remoteHost?.getSnapshot() !== undefined;
     if (this.lifetime.signal.aborted || this.networkPaused || this.desktopLocked || this.controlBlocked
       || (!this.requested && !this.controlled && !this.recovering && !hostGrant)) return;
@@ -368,25 +442,42 @@ export class PersonalRemoteSession {
       this.deadline = setTimeout(this.controlRecoveryDeadline, CONTROL_RECOVERY_TIMEOUT_MS);
     }
     this.requested = false;
-    this.mediaReady = false;
-    this.presentedStream = undefined;
+    this.log.record('control-interrupted', { reason });
+    // The viewer can renew authorization on this peer when its channel still works.
+    if (this.role === 'host' && (reason === 'input-unavailable' || reason === 'request-cancelled')) {
+      this.options.changed();
+      return;
+    }
     if (this.controlRetryTimer !== undefined) return;
     this.controlRetryTimer = setTimeout(() => {
       this.controlRetryTimer = undefined;
+      if (this.viewer && this.requestControlOnPlayback()) return;
+      this.log.record('control-retry', { detail: 'rebuild-peer' });
       if (this.viewer) this.viewer.recoverControlLink();
       else this.share?.recoverControlLink?.(this.peer.id);
     }, REMOTE_CONTROL_RETRY_DELAY_MS);
     this.options.changed();
   };
 
+  private requestControlOnPlayback(view = this.getPlayback()): boolean {
+    if (this.networkPaused || this.desktopLocked || this.requested || this.controlBlocked
+      || !this.mediaReady || view?.control?.phase !== 'ready' || !view.stream || view.stream !== this.presentedStream
+      || !view.controller.matchesStream(view.stream)) return false;
+    this.clearControlRetry();
+    this.requested = true;
+    this.log.record('control-requested', { generation: view.getVideoStatsSource()?.generation });
+    view.controller.request();
+    return true;
+  }
+
   private retryControl = (): void => {
     const view = this.getPlayback();
     if (!view || !this.controlBlocked || this.lifetime.signal.aborted) return;
     this.controlBlocked = false;
-    this.requested = true;
-    if (this.mediaReady && view.control?.phase === 'ready' && view.stream === this.presentedStream && view.stream) {
-      view.controller.request();
-    } else this.markTransportLoss();
+    if (!this.requestControlOnPlayback(view)) {
+      this.requested = true;
+      this.markTransportLoss();
+    }
     this.options.changed();
   };
 
@@ -395,8 +486,7 @@ export class PersonalRemoteSession {
     this.controlled = true;
     this.recovering = false;
     clearTimeout(this.deadline);
-    clearTimeout(this.controlRetryTimer);
-    this.controlRetryTimer = undefined;
+    this.clearControlRetry();
   }
 
   private scheduleIceRefresh(delayMs?: number): void {
@@ -431,7 +521,7 @@ export class PersonalRemoteSession {
   private startViewer(): void {
     const sessionId = this.id;
     const remote = this.remoteViewer = new RemoteControlViewer({
-      onTransportLost: this.markTransportLoss,
+      onTransportLost: () => this.markTransportLoss(),
       preserveSessionOnTransportLoss: true
     });
     this.viewer = new P2pViewerController({
@@ -449,23 +539,24 @@ export class PersonalRemoteSession {
       supportsQualityHandover: () => !!this.attachment.qualityHandover,
       sendHandover: this.sendHandover,
       sendIceRestart: (_to, iceRestartGeneration) => this.send({ type: 'retry', sessionId, iceRestartGeneration }),
-      sendBye: () => this.end('unavailable')
+      sendBye: () => this.end('unavailable', 'video-recovery-exhausted')
     }, this.iceServers, {
       iceTransportPolicy: this.iceTransportPolicy,
       attachRemoteControl: (channel, pc, getStream, options) => remote.attach(channel, pc, getStream, options),
       isRemoteControlEngaged: remote.isEngagedOn,
+      onMediaRecovery: (reason, generation) => this.log.record('media-recovery', { reason, generation }),
       onPeerRecovery: details => {
         const revision = ++this.peerRecoveryRevision;
         this.mediaReady = false;
         this.presentedStream = undefined;
-        this.markTransportLoss();
+        this.markTransportLoss('peer-replaced');
         if (details?.hasDecodedVideo) queueMicrotask(() => {
           if (this.lifetime.signal.aborted || revision !== this.peerRecoveryRevision) return;
           this.mediaReady = true;
           update();
         });
       },
-      onFallback: () => { if (!this.networkPaused && !this.desktopLocked) this.end('unavailable'); }
+      onFallback: () => { if (!this.networkPaused && !this.desktopLocked) this.end('unavailable', 'video-recovery-exhausted'); }
     });
     const update = () => {
       if (this.lifetime.signal.aborted) return;
@@ -479,36 +570,43 @@ export class PersonalRemoteSession {
           // re-requesting Windows input unless the viewer explicitly retries.
           this.requested = false;
           this.controlBlocked = true;
-          clearTimeout(this.controlRetryTimer);
-          this.controlRetryTimer = undefined;
+          this.clearControlRetry();
         } else if (reason === 'unavailable' || reason === 'busy' || reason === 'timeout') {
-          this.markTransportLoss();
+          this.markTransportLoss(reason);
         } else if (reason === 'ended' || (this.controlled && !this.recovering && view?.control?.phase !== 'requesting')) {
-          this.end('stopped');
+          this.end('stopped', 'control-stopped');
           return;
         }
       }
-      if (!this.networkPaused && !this.desktopLocked && !this.requested && !this.controlBlocked
-        && this.mediaReady && view?.control?.phase === 'ready' && view.stream && view.stream === this.presentedStream
-        && remote.matchesStream(view.stream)) {
-        this.requested = true;
-        remote.request();
-      }
+      if (this.controlRetryTimer === undefined || view?.control?.reason === undefined) this.requestControlOnPlayback(view);
       this.options.changed();
     };
     this.confirmPlayback = stream => {
       if (this.lifetime.signal.aborted || this.viewer?.getStream() !== stream || this.presentedStream === stream) return;
       this.presentedStream = stream;
+      const source = this.viewer.getVideoStatsSource();
+      this.log.record('playback-confirmed', { generation: source?.generation, encoder: source?.rtpVideoEncoder });
       update();
     };
-    this.unsubscribe.push(remote.subscribe(update), this.viewer.subscribe(update));
+    this.unsubscribe.push(remote.subscribe(() => { this.logControl(remote.getSnapshot()); update(); }),
+      this.viewer.subscribe(state => {
+        if (state === 'p2p' || state === 'turn') {
+          const source = this.viewer?.getVideoStatsSource();
+          const key = [state, source?.generation, source?.rtpVideoEncoder].join(':');
+          if (key !== this.lastLoggedRoute) {
+            this.lastLoggedRoute = key;
+            this.log.record('media-route', { route: state, generation: source?.generation, encoder: source?.rtpVideoEncoder });
+          }
+        }
+        update();
+      }));
     remote.setSignalingAvailable(true);
     this.options.changed();
   }
 
   private async startHost(attachment: Extract<PersonalSession, { role: 'host' }>): Promise<void> {
     const { host, account, device } = this.options;
-    if (host?.platform !== 'windows') { this.end('unavailable'); return; }
+    if (host?.platform !== 'windows') { this.end('unavailable', 'windows-capture-unavailable'); return; }
     const sessionId = this.id;
     this.unsubscribe.push(host.subscribe(event => {
       if (event.event === 'personal.desktop' && event.sessionId === sessionId && typeof event.locked === 'boolean') {
@@ -522,6 +620,7 @@ export class PersonalRemoteSession {
       }, { video: { frameRate: profile.frameRate } }, this.lifetime.signal);
       if (this.lifetime.signal.aborted) { stream.getTracks().forEach(track => track.stop()); return; }
       this.stream = stream;
+      this.log.record('capture-ready');
       const track = stream.getVideoTracks()[0];
       track.contentHint = profile.contentHint;
       this.maxVideoHeight = getNativeCaptureVideoHeight(track) ?? 1080;
@@ -557,7 +656,7 @@ export class PersonalRemoteSession {
           controlRelease = released.then(result => {
             if (!result.ok) throw new Error('The previous control grant could not be released');
           });
-          void controlRelease.catch(() => this.end('unavailable'));
+          void controlRelease.catch(() => this.end('unavailable', 'previous-control-release-failed'));
           return await released as T;
         },
         subscribe: listener => host.subscribe(listener)
@@ -566,11 +665,13 @@ export class PersonalRemoteSession {
         () => controlHost, identity => identity === this.peer.id ? this.peer.label : undefined, true, this.markTransportLoss
       );
       this.unsubscribe.push(remote.subscribe(() => {
-        if (remote.getSnapshot()?.phase === 'active') {
+        const status = remote.getSnapshot();
+        this.logControl(status);
+        if (status?.phase === 'active') {
           this.markControlActive();
-        } else if (this.controlled && !this.recovering && !remote.getSnapshot()) this.end('stopped');
+        } else if (this.controlled && !this.recovering && !status) this.end('stopped', 'control-stopped');
       }));
-      this.screenEnded = () => this.end('stopped');
+      this.screenEnded = () => this.end('stopped', 'capture-ended');
       track.addEventListener('ended', this.screenEnded, { once: true });
       remote.setSignalingAvailable(!this.networkPaused && !this.desktopLocked);
       this.share = createP2pShareController({
@@ -586,14 +687,24 @@ export class PersonalRemoteSession {
           supportsIceRestart: () => true,
           sendOffer: (_to, sdp, generation) => this.sendDescription('offer', sdp, generation),
           sendIce: (_to, candidate, generation) => this.sendIce(candidate, generation),
-          sendBye: () => this.end('stopped')
+          sendBye: () => this.end('stopped', 'sender-stopped')
         },
-        attachRemoteControl: (...args) => remote.attach(...args),
-        attachNativeRemoteControl: (...args) => remote.attachTransport(...args),
+        attachRemoteControl: (...args) => {
+          const detach = remote.attach(...args);
+          this.clearControlRetry();
+          return detach;
+        },
+        attachNativeRemoteControl: (...args) => {
+          const detach = remote.attachTransport(...args);
+          this.clearControlRetry();
+          return detach;
+        },
         isRemoteControlEngaged: remote.isEngagedOn,
         allowRelayedControl: true,
-        onPeerRecovery: this.markTransportLoss,
-        onViewerFallback: () => { if (!this.networkPaused && !this.desktopLocked) this.end('unavailable'); }
+        onNativeEncoding: ({ event, ...details }) => this.log.record(event, details),
+        onMediaRecovery: (reason, generation) => this.log.record('media-recovery', { reason, generation }),
+        onPeerRecovery: () => this.markTransportLoss('peer-replaced'),
+        onViewerFallback: () => { if (!this.networkPaused && !this.desktopLocked) this.end('unavailable', 'video-recovery-exhausted'); }
       });
       await this.share.setExternalRawVideoDemand?.(false);
       if (this.lifetime.signal.aborted) return;
@@ -603,6 +714,6 @@ export class PersonalRemoteSession {
         degradationPreference: profile.degradationPreference
       }, [{ identity: this.peer.id, nickname: this.peer.label }]);
       this.sendVideoHeight();
-    } catch { this.end('unavailable'); }
+    } catch { this.end('unavailable', 'capture-or-sender-start-failed'); }
   }
 }

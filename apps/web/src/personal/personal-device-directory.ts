@@ -7,6 +7,7 @@ import { Value } from '@sinclair/typebox/value';
 import { ApiRequestError, apiNoContent, apiRequest } from '../api/client.js';
 import type { ClientHost } from '../client/host-bridge.js';
 import { PersonalRemoteSession, type PersonalViewerSnapshot } from './personal-remote-session.js';
+import { PERSONAL_LOG_MAX_LENGTH, type PersonalRemoteLog } from './personal-remote-log.js';
 
 export type DeviceDirectoryError = Extract<PersonalServerMessage, { type: 'error' }>['code'] | 'revoked' | 'auth';
 export interface PersonalDeviceSnapshot {
@@ -19,14 +20,16 @@ export interface PersonalDeviceSnapshot {
   enrolling: boolean;
   error?: DeviceDirectoryError;
   sessionEnded?: 'offline' | 'stopped' | 'unavailable';
+  lastRemoteLog?: string;
   active?: { peer: PersonalDevice; role: 'host' | 'viewer'; viewer?: PersonalViewerSnapshot;
-    reconnecting?: boolean; locked?: boolean };
+    log: PersonalRemoteLog; reconnecting?: boolean; locked?: boolean };
 }
 
 export class PersonalDeviceDirectory {
   private readonly listeners = new Set<() => void>();
   private readonly lifetime = new AbortController();
   private snapshot: PersonalDeviceSnapshot;
+  private readonly remoteLogKey: string;
   private registration?: { device: PersonalDevice; key: string };
   private socket?: WebSocket;
   private session?: PersonalRemoteSession;
@@ -43,6 +46,11 @@ export class PersonalDeviceDirectory {
   constructor(private readonly account: PersonalAccount, private readonly platform: PersonalDevice['platform'],
     private readonly options: { label?: string; nativeHost?: ClientHost; transportHost?: ClientHost; expired(): void }) {
     this.snapshot = { devices: [], nativeSupported: !!options.nativeHost, online: false, connecting: false, enrolling: false };
+    this.remoteLogKey = 'babagan.personal-remote-log.' + account.id;
+    try {
+      const stored = localStorage.getItem(this.remoteLogKey);
+      if (stored && stored.length <= PERSONAL_LOG_MAX_LENGTH) this.snapshot.lastRemoteLog = stored;
+    } catch { /* Diagnostics remain available in memory when storage is disabled. */ }
   }
 
   getSnapshot = () => this.snapshot;
@@ -78,7 +86,7 @@ export class PersonalDeviceDirectory {
     this.connectTimer = setTimeout(() => this.set({ connecting: false, error: 'offline' }), 12_000);
   }
 
-  stop(): void { this.endSession('stopped', true, true); }
+  stop(): void { this.endSession('stopped', 'user-stopped', true, true); }
 
   async enroll(): Promise<void> {
     const { nativeHost } = this.options, current = this.registration;
@@ -223,8 +231,9 @@ export class PersonalDeviceDirectory {
       if (this.socket !== socket) return;
       this.socket = undefined;
       const transient = ![4003, 4004, 4009, 1008].includes(event.code);
+      this.session?.log.record('signaling-closed', { code: event.code });
       if (transient && this.session?.resumable) this.waitForSessionNetwork();
-      else this.endSession('offline', false);
+      else this.endSession('offline', 'signaling-closed');
       clearTimeout(this.connectTimer);
       this.set({ online: false, connecting: false, error: this.session ? undefined : 'offline' });
       if (event.code === 4004) { this.removeLocalRegistration(registration.device.id); return; }
@@ -238,7 +247,9 @@ export class PersonalDeviceDirectory {
   private receive(frame: PersonalServerMessage, resuming?: string): void {
     switch (frame.type) {
       case 'ready':
-        if (resuming && this.session?.id === resuming && frame.resumedSessionId !== resuming) this.endSession('offline', false);
+        if (resuming && this.session?.id === resuming && frame.resumedSessionId !== resuming) {
+          this.endSession('offline', 'signaling-resume-refused');
+        }
         this.retryDelay = 500;
         this.set({ online: true, error: undefined });
         if (this.options.nativeHost) this.send({ type: 'availability', acceptsControl: this.snapshot.nativeStatus?.ready === true });
@@ -265,7 +276,7 @@ export class PersonalDeviceDirectory {
           device, account: this.account, host: this.options.nativeHost, transportHost: this.options.transportHost,
           send: data => this.send(data),
           changed: () => this.publishSession(),
-          ended: reason => this.endSession(reason, true)
+          ended: reason => this.endSession(reason, 'local-session', true)
         });
         this.set({ connecting: false, error: undefined, sessionEnded: undefined });
         this.setNativeSessionActive(true);
@@ -274,7 +285,7 @@ export class PersonalDeviceDirectory {
         return;
       }
       case 'ended':
-        if (this.session?.id === frame.sessionId) this.endSession(frame.reason, false);
+        if (this.session?.id === frame.sessionId) this.endSession(frame.reason, 'peer-or-server-ended');
         return;
       case 'error':
         clearTimeout(this.connectTimer);
@@ -288,12 +299,12 @@ export class PersonalDeviceDirectory {
   private publishSession(): void {
     const session = this.session;
     this.set({ active: session && { role: session.role, peer: session.peer, viewer: session.getPlayback(),
-      reconnecting: session.pausedNetwork, locked: session.lockedDesktop } });
+      log: session.log, reconnecting: session.pausedNetwork, locked: session.lockedDesktop } });
   }
 
   private waitForSessionNetwork(): void {
     this.session?.pauseNetwork();
-    this.reconnectDeadline ??= setTimeout(() => this.endSession('offline', false), 25_000);
+    this.reconnectDeadline ??= setTimeout(() => this.endSession('offline', 'signaling-recovery-timeout'), 25_000);
   }
 
   private setNativeSessionActive(active: boolean): void {
@@ -301,16 +312,20 @@ export class PersonalDeviceDirectory {
     void host?.request('personal.sessionState', { active }).catch(() => undefined);
   }
 
-  private endSession(reason: 'offline' | 'stopped' | 'unavailable', notify: boolean, quiet = false): void {
+  private endSession(reason: 'offline' | 'stopped' | 'unavailable', detail: string, notify = false, quiet = false): void {
     const session = this.session;
     if (!session) return;
     this.session = undefined;
     clearTimeout(this.reconnectDeadline);
     this.reconnectDeadline = undefined;
     if (notify && reason !== 'offline') this.send({ type: 'end', sessionId: session.id, reason });
+    session.log.record('session-ended', { reason, detail });
     session.close();
+    const lastRemoteLog = session.log.toJson();
+    try { localStorage.setItem(this.remoteLogKey, lastRemoteLog); }
+    catch { /* Keep the completed log on the device page even if storage is full. */ }
     this.setNativeSessionActive(false);
-    this.set({ active: undefined, connecting: false, sessionEnded: quiet ? undefined : reason });
+    this.set({ active: undefined, connecting: false, sessionEnded: quiet ? undefined : reason, lastRemoteLog });
   }
 
   private send(data: PersonalClientMessage): boolean {
@@ -322,7 +337,7 @@ export class PersonalDeviceDirectory {
   private removeLocalRegistration(id: string): void {
     if (this.registration?.device.id !== id) return;
     this.registration = undefined;
-    this.endSession('stopped', false);
+    this.endSession('stopped', 'device-revoked');
     const socket = this.socket;
     this.socket = undefined;
     socket?.close();
@@ -342,7 +357,7 @@ export class PersonalDeviceDirectory {
         accountId: this.account.id, deviceId: this.registration.device.id
       }, { timeoutMs: 3_000 }).catch(() => undefined);
     }
-    this.endSession('stopped', true, true);
+    this.endSession('stopped', 'page-suspended', true, true);
     const socket = this.socket;
     this.socket = undefined;
     socket?.close();

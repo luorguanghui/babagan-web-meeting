@@ -745,6 +745,16 @@ sudo docker logs --since 30m babagan-meeting-api-1 2>&1 | grep -F '"event":"scre
 
 接收端 WebRTC 面板的「实际接收视频码率」对应观看者的 `rtc.bitrateMbps`。ICE `availableOutgoingBitrate` 估计当前端朝对端的发送方向，接收端面板已隐藏该值。平均抖动缓冲时长按已出缓冲的视频帧计算，从该帧首包进入缓冲区到完整帧离开缓冲区。[WebRTC 统计定义](https://www.w3.org/TR/webrtc-stats/)
 
+### 我的设备远控排障
+
+主控端在「画质与连接」展开「远控日志」。被控端在「我的设备」的会话区域展开日志。会话结束后，两端都可以在设备列表复制本机最近一次结束的会话日志。按 `sessionId` 对齐两端，按 ICE 代次 `generation` 区分同一远控中的不同连接。
+
+- `native-encoder-error`、`native-encoder-retry` 和 `browser-encoder-fallback` 分别记录原生发送故障、重试和浏览器编码接管。原生助手报告的错误归纳为管线错误、本机连接断开、助手退出和其他发送错误。
+- `media-route` 记录观看端实际确认的直连或 TURN 和编码器。`handover-select` 记录线路选择信令，`playback-confirmed` 记录画面呈现。
+- `control-state` 记录输入授权阶段。若媒体仍在解码而新授权恢复超时，`view-only` 会标出保留画面的状态。查看 `session-ending` 的本端触发点和最终 `session-ended` 的结束原因。
+
+日志由用户复制，保存在当前浏览器或客户端的账户上下文。每份最多保留最近 128 条状态事件。
+
 ### Windows 高权限远控排障
 
 复测点击会议页面后远控断开的情况时，先核对被控端客户端与系统级高权限服务的版本。自动更新会切换客户端。已有服务通过新版安装器的高权限服务选项和本机 UAC 确认升级。0.1.33 把输入检查和提交移到后台串行处理。本机撤销立即使授权失效，排队输入会丢弃，已经提交的输入随后清理。

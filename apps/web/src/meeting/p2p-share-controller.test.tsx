@@ -914,6 +914,50 @@ describe('p2p share controller', () => {
     } finally { await controller.stop(); binding.mockRestore(); }
   });
 
+  it('retries a failed live personal NVENC sender before opening browser TURN recovery', async () => {
+    const { binding, sockets } = mockNativeRtp();
+    const { controller, signaling, onViewerFallback } = makeHarness({
+      allowRelayedControl: true, onPcCreated: pc => { pc.createOffer.mockResolvedValue({ type: 'offer', sdp: mediaSdp }); }
+    });
+    const { identity } = viewers[0];
+    signaling.supportsRouteRetry = () => true;
+    const relayState = { ...connectedState, direct: false, localCandidateType: 'relay' };
+    try {
+      await controller.start(makeStream(true, false), { ...nativeShareOptions, codec: 'h264' }, [viewers[0]]);
+      sockets[0].open();
+      sockets[0].receive({ type: 'offer', sdp: mediaSdp });
+      const initial = vi.mocked(signaling.sendOffer).mock.lastCall![2];
+      controller.handleRetry(identity, initial, 'turn');
+      await vi.advanceTimersByTimeAsync(0);
+      sockets[1].open();
+      sockets[1].receive({ type: 'offer', sdp: mediaSdp });
+      const generation = vi.mocked(signaling.sendOffer).mock.lastCall![2];
+      await controller.handleAnswer(identity, mediaSdp, generation);
+      sockets[1].receive(relayState);
+      controller.handleMediaReady(identity, generation);
+      expect(controller.getViewerStates().get(identity)).toBe('turn');
+
+      sockets[1].receive({ type: 'error', message: 'GStreamer sender pipeline error' });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(FakeRTCPeerConnection.instances).toHaveLength(0);
+      expect(sockets).toHaveLength(3);
+      sockets[2].open();
+      expect(sockets[2].commands[0]).toMatchObject({ type: 'start', codec: 'h264' });
+      sockets[2].receive({ type: 'offer', sdp: mediaSdp });
+      expect(vi.mocked(signaling.sendOffer).mock.lastCall![1]).toContain('a=x-babagan-ice-route:turn');
+
+      sockets[2].receive({ type: 'error', message: 'GStreamer sender pipeline error' });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(sockets).toHaveLength(3);
+      const [browser] = FakeRTCPeerConnection.instances;
+      expect(browser).toBeDefined();
+      expect(vi.mocked(signaling.sendOffer).mock.lastCall![1]).toContain('a=x-babagan-rtp-video-encoder:browser');
+      expect(vi.mocked(signaling.sendOffer).mock.lastCall![1]).toContain('a=x-babagan-ice-route:turn');
+      browser.setIceConnectionState('failed');
+      expect(onViewerFallback).not.toHaveBeenCalled();
+    } finally { await controller.stop(); binding.mockRestore(); }
+  });
+
   it('tries a compatible native codec when a connected viewer receives no decodable video', async () => {
     const { binding, sockets } = mockNativeRtp();
     const { controller, signaling } = makeHarness();

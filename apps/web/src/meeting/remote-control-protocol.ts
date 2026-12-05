@@ -87,7 +87,7 @@ export type RemoteClipboardRequest =
 export type RemoteClipboardResult = { ok: true; text?: string } | { ok: false };
 export type RemoteControlMessage =
   | { type: 'availability'; available: boolean }
-  | { type: 'request' | 'cancel' | 'granted' | 'pulse' | 'ack' | 'cursor-ready' | 'clipboard-ready'; id: string }
+  | { type: 'request' | 'cancel' | 'cancel-request' | 'granted' | 'pulse' | 'ack' | 'cursor-ready' | 'clipboard-ready'; id: string }
   | { type: 'input-timing-ready' | 'input-timing-on'; id: string }
   | { type: 'input-applied'; id: string; sequence: number }
   | { type: 'ended'; id: string; reason: RemoteEndReason }
@@ -180,8 +180,8 @@ export function parseRemoteControlMessage(data: unknown): RemoteControlMessage |
     if (type === 'text-focus-probe' && count === 3) return { type, id, sequence };
     if (type === 'text-focus' && count === 5 && isRemotePosition(value)) return { type, id, sequence, x: value.x, y: value.y };
   }
-  if (count === 2 && (type === 'request' || type === 'cancel' || type === 'granted' || type === 'pulse' || type === 'ack'
-    || type === 'cursor-ready' || type === 'clipboard-ready')) return { type, id };
+  if (count === 2 && (type === 'request' || type === 'cancel' || type === 'cancel-request' || type === 'granted'
+    || type === 'pulse' || type === 'ack' || type === 'cursor-ready' || type === 'clipboard-ready')) return { type, id };
   if ((type === 'cursor-reset' || type === 'cursor-reset-ack') && count === 3 && integer(value.epoch, 1, MAX_CURSOR_EPOCH)) {
     return { type, id, epoch: value.epoch };
   }

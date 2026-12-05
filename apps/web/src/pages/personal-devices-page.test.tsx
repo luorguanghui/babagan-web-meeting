@@ -7,6 +7,7 @@ import type { ClientHost } from '../client/host-bridge.js';
 import { LanguageProvider } from '../i18n/i18n.js';
 import { RemoteControlHost, type RemoteCaptureCursorEvent, type RemoteControlTransport, type RemoteCursorTransport } from '../meeting/remote-control-host.js';
 import { RemoteControlViewer } from '../meeting/remote-control-viewer.js';
+import { PersonalRemoteLog } from '../personal/personal-remote-log.js';
 import { PersonalDevicesPage } from './personal-devices-page.js';
 
 const remote = vi.hoisted(() => ({
@@ -14,6 +15,8 @@ const remote = vi.hoisted(() => ({
   controller: undefined as RemoteControlViewer | undefined,
   stream: {} as MediaStream,
   getVideoStatsSource: vi.fn(),
+  lastLog: undefined as string | undefined,
+  log: undefined as PersonalRemoteLog | undefined,
   readStats: vi.fn(() => ({
     mode: 'turn',
     snapshot: { receiver: { frameWidth: 1920, frameHeight: 1080, roundTripTimeMs: 15 } },
@@ -25,10 +28,14 @@ vi.mock('../account/account-context.js', () => ({ useAccount: () => ({ state: { 
 vi.mock('../client/client-host.js', () => ({ useClientHost: () => ({ host: { platform: 'android' } }) }));
 vi.mock('../personal/personal-devices-context.js', () => ({
   usePersonalDevices: () => ({
-    directory: {}, snapshot: { devices: [], active: { role: 'viewer', peer: { id: 'pc', label: 'Office PC' }, viewer: {
-      stream: remote.stream, transport: 'turn', control: { phase: 'active' }, videoHeight: 1080, maxVideoHeight: 2160,
-      controller: remote.controller, setVideoHeight: remote.setVideoHeight, getVideoStatsSource: remote.getVideoStatsSource
-    } } }
+    directory: {}, snapshot: { devices: [],
+      lastRemoteLog: remote.lastLog,
+      sessionEnded: remote.lastLog ? 'unavailable' : undefined,
+      active: remote.lastLog ? undefined : { role: 'viewer', peer: { id: 'pc', label: 'Office PC' }, log: remote.log, viewer: {
+        stream: remote.stream, transport: 'turn', control: { phase: 'active' }, videoHeight: 1080, maxVideoHeight: 2160,
+        controller: remote.controller, setVideoHeight: remote.setVideoHeight, getVideoStatsSource: remote.getVideoStatsSource
+      } }
+    }
   })
 }));
 vi.mock('../components/screen-stage.js', () => ({
@@ -37,8 +44,13 @@ vi.mock('../components/screen-stage.js', () => ({
 }));
 vi.mock('../personal/use-personal-rtc-stats.js', () => ({ usePersonalRtcStats: remote.readStats }));
 
-beforeEach(() => { remote.controller = new RemoteControlViewer(); });
-afterEach(() => { cleanup(); vi.useRealTimers(); });
+beforeEach(() => {
+  remote.controller = new RemoteControlViewer();
+  remote.lastLog = undefined;
+  remote.log = new PersonalRemoteLog('test-session', 'viewer', 'android');
+  remote.log.record('session-start');
+});
+afterEach(() => { cleanup(); vi.useRealTimers(); vi.unstubAllGlobals(); });
 
 function renderDevices() {
   return render(<LanguageProvider initialLocale="en"><MemoryRouter><PersonalDevicesPage /></MemoryRouter></LanguageProvider>);
@@ -58,6 +70,25 @@ it('shows connection and encoder statistics on demand and can request 2160p from
   expect(remote.setVideoHeight).toHaveBeenCalledExactlyOnceWith(2160);
   fireEvent.click(screen.getByRole('button', { name: 'Close panel' }));
   expect(remote.readStats).toHaveBeenLastCalledWith(false, remote.getVideoStatsSource);
+});
+
+it('keeps the completed connection log accessible and copyable on the device list', async () => {
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  vi.stubGlobal('navigator', { clipboard: { writeText } });
+  const { rerender } = renderDevices();
+
+  fireEvent.click(screen.getByRole('button', { name: 'Video quality and connection' }));
+  expect(screen.getByLabelText('Remote control log')).toHaveValue(remote.log!.toJson());
+
+  remote.log!.record('session-ended', { reason: 'unavailable', detail: 'control-recovery-timeout' });
+  remote.lastLog = remote.log!.toJson();
+  rerender(<LanguageProvider initialLocale="en"><MemoryRouter><PersonalDevicesPage /></MemoryRouter></LanguageProvider>);
+  expect(screen.getByRole('heading', { name: 'My devices' })).toBeVisible();
+  fireEvent.click(screen.getByText('Remote control log'));
+  expect(screen.getByLabelText('Remote control log')).toHaveValue(remote.lastLog);
+  fireEvent.click(screen.getByRole('button', { name: 'Copy log' }));
+  expect(await screen.findByText('Log copied.')).toBeVisible();
+  expect(writeText).toHaveBeenCalledExactlyOnceWith(remote.lastLog);
 });
 
 it('acknowledges a secure desktop cursor reset and restores the local cursor on the same grant', async () => {

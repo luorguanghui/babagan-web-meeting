@@ -91,6 +91,7 @@ export interface P2pViewerControllerDependencies {
   onFallbackRequested?: (complete: () => void) => void;
   /** Called before replacing an accepted peer connection or requesting recovery. */
   onPeerRecovery?: (details?: { hasDecodedVideo: true }) => void;
+  onMediaRecovery?: (reason: ScreenIceRetryReason, generation?: string) => void;
   healthSampleIntervalMs?: number;
   now?: () => number;
   scheduleHealthChecks?: (check: () => Promise<void>, intervalMs: number) => () => void;
@@ -242,6 +243,7 @@ export class P2pViewerController {
   private readonly onFallback?: () => void;
   private readonly onFallbackRequested?: (complete: () => void) => void;
   private readonly onPeerRecovery?: P2pViewerControllerDependencies['onPeerRecovery'];
+  private readonly onMediaRecovery?: P2pViewerControllerDependencies['onMediaRecovery'];
   private readonly healthSampleIntervalMs: number;
   private readonly now: () => number;
   private readonly scheduleHealthChecks: (check: () => Promise<void>, intervalMs: number) => () => void;
@@ -285,6 +287,7 @@ export class P2pViewerController {
     this.isRemoteControlEngaged = dependencies.isRemoteControlEngaged;
     this.onFallbackRequested = dependencies.onFallbackRequested;
     this.onPeerRecovery = dependencies.onPeerRecovery;
+    this.onMediaRecovery = dependencies.onMediaRecovery;
     this.healthSampleIntervalMs = dependencies.healthSampleIntervalMs ?? 1_000;
     this.now = dependencies.now ?? Date.now;
     this.scheduleHealthChecks = dependencies.scheduleHealthChecks ?? ((check, intervalMs) => {
@@ -578,6 +581,12 @@ export class P2pViewerController {
   getStream(): MediaStream | null {
     return this.stream;
   }
+  hasRecentVideo(): boolean {
+    const session = this.session;
+    return Boolean(session?.mediaReadySent && !session.pcClosed && !session.fallbackPending
+      && session.stream && session.stream === this.stream && this.now() - session.lastProgressAt < P2P_RTP_STALL_TIMEOUT_MS);
+  }
+
   getProjectStats(): ProjectStats | undefined { return this.session?.project?.getStats(); }
   resumeProjectAudio(): Promise<void> { return this.session?.project?.resumeAudio() ?? Promise.resolve(); }
 
@@ -1184,7 +1193,9 @@ export class P2pViewerController {
     this.clearRecoveryTimer(session);
     this.clearAutoRetry();
     clearTimeout(session.routeTimer);
-    this.lastIceRetry = { reason: route === 'ipv4-direct' ? 'ipv4-probe' : 'ipv4-unreachable', at: this.now() };
+    const reason = route === 'ipv4-direct' ? 'ipv4-probe' : 'ipv4-unreachable';
+    this.lastIceRetry = { reason, at: this.now() };
+    this.onMediaRecovery?.(reason, generation);
     this.signaling.resumeConnection?.();
     this.onPeerRecovery?.();
     const sent = this.signaling.sendRouteRetry(this.sharerIdentity, generation, route);
@@ -1690,6 +1701,7 @@ export class P2pViewerController {
       this.emit();
     }
     if (session.requestedRoute) return;
+    if (!session.recoveringPeer || session.recoveryReason !== reason) this.onMediaRecovery?.(reason, session.generation);
     if ((session.route === 'ipv4-direct' || session.route === 'turn') && this.requestRecoveryRoute(session, 'turn')) return;
     if (session.route === 'ipv6-direct' && this.requestRecoveryRoute(session, 'ipv4-direct')) return;
     if (session.lastIpv6Pair && this.requestRecoveryRoute(session, 'ipv4-direct')) return;

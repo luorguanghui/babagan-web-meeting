@@ -223,6 +223,52 @@ it('keeps the authorized capture and rebuilds control when the first native puls
   } finally { session.close(); }
 });
 
+it.each(['input', 'preview', 'cancelled-request'] as const)('recovers personal control after %s interruption', async failure => {
+  vi.useFakeTimers();
+  const track = Object.assign(new EventTarget(), { readyState: 'live', stop: vi.fn() }) as unknown as MediaStreamTrack;
+  vi.mocked(capturePersonalWindowsScreen).mockResolvedValue({ getTracks: () => [track], getVideoTracks: () => [track] } as MediaStream);
+  const share = { start: vi.fn(async () => undefined), stop: vi.fn(async () => undefined), recoverControlLink: vi.fn() };
+  vi.mocked(createP2pShareController).mockReturnValue(share as unknown as P2pShareController);
+  const request = vi.fn<(method: string) => Promise<unknown>>(async method => {
+    if (method === 'personal.request') return { allowed: true };
+    return { ok: method !== 'remoteControl.input' };
+  });
+  const host = { platform: 'windows', request, subscribe: () => () => undefined } as unknown as ClientHost;
+  const ended = vi.fn();
+  const session = new PersonalRemoteSession(attachment, { account: user, device: windows, host, ended, changed: vi.fn(), send: () => true });
+  try {
+    session.start();
+    await vi.advanceTimersByTimeAsync(0);
+    const dependencies = vi.mocked(createP2pShareController).mock.lastCall![0];
+    const link = controlLink();
+    const preview = Object.assign(new EventTarget(), { readyState: 'live' as MediaStreamTrackState });
+    dependencies.attachNativeRemoteControl!(viewer.id, link.transport,
+      failure === 'preview' ? preview as unknown as MediaStreamTrack : track);
+    link.receive({ type: 'request', id: firstGrant });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(link.messages).toContainEqual({ type: 'granted', id: firstGrant });
+
+    if (failure === 'input') link.receive({ type: 'input', id: firstGrant, event: { kind: 'move', x: 1, y: 1 } });
+    else if (failure === 'cancelled-request') link.receive({ type: 'cancel-request', id: firstGrant });
+    else {
+      preview.readyState = 'ended';
+      preview.dispatchEvent(new Event('ended'));
+    }
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(ended).not.toHaveBeenCalled();
+    expect(request.mock.calls.map(([method]) => method)).toEqual([
+      'personal.request', ...(failure === 'input' ? ['remoteControl.input'] : []), 'personal.releaseControl'
+    ]);
+    if (failure === 'preview') expect(share.recoverControlLink).toHaveBeenCalledExactlyOnceWith(viewer.id);
+    else {
+      expect(share.recoverControlLink).not.toHaveBeenCalled();
+      link.receive({ type: 'request', id: nextGrant });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(link.messages).toContainEqual({ type: 'granted', id: nextGrant });
+    }
+  } finally { session.close(); }
+});
+
 it('waits for a pending native request before releasing its grant on the old transport', async () => {
   vi.useFakeTimers();
   const track = Object.assign(new EventTarget(), { readyState: 'live', stop: vi.fn() }) as unknown as MediaStreamTrack;
@@ -248,8 +294,9 @@ it('waits for a pending native request before releasing its grant on the old tra
     const second = controlLink();
     dependencies.attachNativeRemoteControl!(viewer.id, second.transport, track);
     second.receive({ type: 'request', id: nextGrant });
-    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(2_000);
     expect(request.mock.calls.map(([method]) => method)).toEqual(['personal.request']);
+    expect(share.recoverControlLink).not.toHaveBeenCalled();
 
     respond({ allowed: true });
     await vi.advanceTimersByTimeAsync(0);

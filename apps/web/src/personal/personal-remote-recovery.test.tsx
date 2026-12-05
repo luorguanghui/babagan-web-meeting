@@ -3,7 +3,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 
 import type { ClientHost } from '../client/host-bridge.js';
 import { advertiseRtpVideoEncoder } from '../meeting/native-screen-sdp.js';
-import { advertiseRemoteControl, parseRemoteControlMessage, type RemoteControlMessage } from '../meeting/remote-control-protocol.js';
+import { advertiseRemoteControl, parseRemoteControlMessage, REMOTE_REQUEST_TIMEOUT_MS, type RemoteControlMessage } from '../meeting/remote-control-protocol.js';
 import { PersonalRemoteSession } from './personal-remote-session.js';
 
 const sessionId = '85e03161-5d31-4639-a271-a07f7044ce7a';
@@ -21,10 +21,12 @@ class ControlChannel extends EventTarget {
   readyState: RTCDataChannelState = 'open';
   bufferedAmount = 0;
   readonly requests: { id: string }[] = [];
+  readonly cancellations: string[] = [];
 
   send(payload: string): void {
     const message = parseRemoteControlMessage(payload);
     if (message?.type === 'request') this.requests.push({ id: message.id });
+    if (message?.type === 'cancel-request') this.cancellations.push(message.id);
   }
 
   receive(message: RemoteControlMessage): void {
@@ -40,6 +42,7 @@ class VideoPeer extends EventTarget {
   remoteDescription: RTCSessionDescriptionInit | null = null;
   ontrack?: (event: RTCTrackEvent) => void;
   readonly control = new ControlChannel();
+  relay = false;
   private framesDecoded = 0;
 
   createDataChannel(): ControlChannel { return this.control; }
@@ -55,7 +58,7 @@ class VideoPeer extends EventTarget {
       ['transport', { id: 'transport', type: 'transport', selectedCandidatePairId: 'pair' }],
       ['pair', { id: 'pair', type: 'candidate-pair', localCandidateId: 'local', remoteCandidateId: 'remote' }],
       ['local', { id: 'local', type: 'local-candidate', candidateType: 'host' }],
-      ['remote', { id: 'remote', type: 'remote-candidate', candidateType: 'host' }]
+      ['remote', { id: 'remote', type: 'remote-candidate', candidateType: this.relay ? 'relay' : 'host' }]
     ]) as unknown as RTCStatsReport;
   }
 
@@ -83,10 +86,12 @@ function viewerSession(transportHost?: ClientHost, resumable = false) {
   ended.mockImplementation(() => session.close());
   session.start();
 
-  async function offer(generation: string, route?: P2pRecoveryRoute): Promise<VideoPeer> {
-    const sdp = route ? nativeOffer.replace(/^(v=0\r\n)/, '$1a=x-babagan-ice-route:' + route + '\r\n') : nativeOffer;
+  async function offer(generation: string, route?: P2pRecoveryRoute, encoder: 'nvenc' | 'browser' = 'nvenc'): Promise<VideoPeer> {
+    const description = encoder === 'nvenc' ? nativeOffer : advertiseRemoteControl(advertiseRtpVideoEncoder(videoSdp, 'browser'));
+    const sdp = route ? description.replace(/^(v=0\r\n)/, '$1a=x-babagan-ice-route:' + route + '\r\n') : description;
     await session.receive({ type: 'offer', sessionId, generation, sdp, ...(transportHost && { punch: true as const }) });
     const peer = peers.at(-1)!;
+    peer.relay = route === 'turn';
     peer.control.receive({ type: 'availability', available: true });
     return peer;
   }
@@ -216,6 +221,89 @@ it('renews the input grant on the existing playable peer after a signaling-only 
     expect(session.getPlayback()?.control?.phase).toBe('active');
     expect(send).not.toHaveBeenCalledWith({ type: 'retry', sessionId });
     expect(ended).not.toHaveBeenCalled();
+  } finally { session.close(); }
+});
+
+it('retries input on the displayed browser TURN peer after its first grant is busy', async () => {
+  const { session, offer, present, ended, send } = viewerSession();
+  try {
+    const directGeneration = 'share-' + 'a'.repeat(32) + '-1';
+    const relayGeneration = 'share-' + 'a'.repeat(32) + '-2';
+    const direct = await offer(directGeneration, 'ipv4-direct');
+    await present(direct, directGeneration);
+    direct.control.receive({ type: 'granted', id: direct.control.requests[0].id });
+
+    const relay = await offer(relayGeneration, 'turn', 'browser');
+    const stream = await present(relay, relayGeneration);
+    expect(session.getPlayback()?.transport).toBe('turn');
+    const first = relay.control.requests[0].id;
+    relay.control.receive({ type: 'ended', id: first, reason: 'busy' });
+    send.mockClear();
+
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(send).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'retry' }));
+    expect(relay.control.requests).toHaveLength(2);
+    const next = relay.control.requests[1].id;
+    expect(next).not.toBe(first);
+    relay.control.receive({ type: 'granted', id: first });
+    expect(session.getPlayback()?.control?.phase).toBe('requesting');
+    relay.control.receive({ type: 'granted', id: next });
+
+    expect(session.getPlayback()?.stream).toBe(stream);
+    expect(session.getPlayback()?.control?.phase).toBe('active');
+    expect(ended).not.toHaveBeenCalled();
+    const exported = session.log.toJson();
+    expect(JSON.parse(exported)).toMatchObject({ sessionId, role: 'viewer', events: expect.arrayContaining([
+      expect.objectContaining({ event: 'media-route', route: 'p2p', encoder: 'nvenc', generation: directGeneration }),
+      expect.objectContaining({ event: 'media-route', route: 'turn', encoder: 'browser', generation: relayGeneration }),
+      expect.objectContaining({ event: 'control-state', phase: 'ready', reason: 'busy' }),
+      expect.objectContaining({ event: 'control-state', phase: 'active' })
+    ]) });
+    expect(exported).not.toContain('a=ice-pwd');
+    expect(exported).not.toContain(first);
+
+  } finally { session.close(); }
+});
+
+it('keeps a verified replacement during the input request and cancels an unanswered grant on that channel', async () => {
+  const { session, offer, present, ended, send } = viewerSession();
+  try {
+    const direct = await offer('direct', 'ipv4-direct');
+    await present(direct, 'direct');
+    direct.control.receive({ type: 'granted', id: direct.control.requests[0].id });
+
+    const relay = await offer('relay', 'turn', 'browser');
+    const stream = await present(relay, 'relay');
+    const pending = relay.control.requests[0].id;
+    send.mockClear();
+    await vi.advanceTimersByTimeAsync(REMOTE_REQUEST_TIMEOUT_MS);
+    expect(send).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'retry' }));
+    expect(relay.control.cancellations).toEqual([pending]);
+
+    relay.control.receive({ type: 'granted', id: pending });
+    expect(session.getPlayback()?.control?.phase).not.toBe('active');
+    expect(session.getPlayback()?.stream).toBe(stream);
+    expect(ended).not.toHaveBeenCalled();
+  } finally { session.close(); }
+});
+
+it('keeps verified TURN playback when renewed input remains unavailable after the recovery deadline', async () => {
+  const { session, offer, present, ended } = viewerSession();
+  try {
+    const direct = await offer('direct', 'ipv4-direct');
+    await present(direct, 'direct');
+    direct.control.receive({ type: 'granted', id: direct.control.requests[0].id });
+
+    const relay = await offer('relay', 'turn', 'browser');
+    const stream = await present(relay, 'relay');
+    relay.control.receive({ type: 'availability', available: false });
+    await vi.advanceTimersByTimeAsync(31_000);
+
+    expect(ended).not.toHaveBeenCalled();
+    expect(session.getPlayback()?.stream).toBe(stream);
+    expect(session.getPlayback()?.control?.phase).not.toBe('active');
+    expect(session.getPlayback()?.controlBlocked).toBe(true);
+    expect(session.getPlayback()?.recovering).toBe(false);
   } finally { session.close(); }
 });
 

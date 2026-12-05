@@ -277,8 +277,19 @@ export class RemoteControlViewer {
     if (!sendRemoteControlMessage(link.channel, { type: 'request', id })) { this.interrupt(); return; }
     this.id = id;
     this.update({ phase: 'requesting' });
-    this.timeout = setTimeout(() => this.interrupt('timeout'), REMOTE_REQUEST_TIMEOUT_MS);
+    this.timeout = setTimeout(() => {
+      if (this.options.preserveSessionOnTransportLoss) this.cancelPendingRequest();
+      else this.interrupt('timeout');
+    }, REMOTE_REQUEST_TIMEOUT_MS);
   };
+
+  cancelPendingRequest(): void {
+    if (this.status?.phase !== 'requesting') return;
+    const { id, link } = this;
+    const keepVideo = this.options.preserveSessionOnTransportLoss === true;
+    this.finish('timeout', !keepVideo);
+    if (keepVideo && id && link) sendRemoteControlMessage(link.channel, { type: 'cancel-request', id });
+  }
 
   sendInput = (event: RemoteInput): boolean => {
     this.cancelTextFocus();

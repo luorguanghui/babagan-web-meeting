@@ -403,11 +403,17 @@ function openGpuRtpTrack(connection: NativeCaptureConnection, frameRate: 30 | 60
         const openBrowserVideo = () => rawVideo ??= openNativeVideoTrack(connection, frameRate, {
           signal: lifetime.signal, sourcePolicy: 'single-active-monitor', previewId: statsId, captureHeight: maxVideoHeight
         }).then(raw => {
+          if (raw.readyState === 'ended') throw new NativeCaptureError('unavailable', 'Browser fallback video ended.');
           const settings = raw.getSettings.bind(raw);
           raw.getSettings = () => ({ ...settings(), displaySurface: 'monitor' });
           raw.contentHint = track.contentHint;
-          raw.addEventListener('ended', () => close(undefined, true), { once: true });
+          // The optional raw preview may stop while the authorized D3D11
+          // capture is still usable. Let the next video attempt reopen it.
+          raw.addEventListener('ended', () => { rawVideo = undefined; }, { once: true });
           return raw;
+        }).catch(error => {
+          rawVideo = undefined;
+          throw error;
         });
         nativeSources.set(track, format.source);
         if (maxVideoHeight) nativeVideoHeights.set(track, maxVideoHeight);

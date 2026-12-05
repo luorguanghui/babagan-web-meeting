@@ -552,6 +552,15 @@ try {
     );
   await pages[1].evaluate(() => window.directory.stop());
   await wait('host session released', () => pages[0].evaluate(() => !window.directory.getSnapshot().active));
+  const reports = await Promise.all(pages.map(page => page.evaluate(() => window.directory.getSnapshot().lastRemoteLog)));
+  for (const [i, json] of reports.entries()) {
+    assert(json && !json.includes(captureToken) && !json.includes('a=ice-pwd:'));
+    const report = JSON.parse(json);
+    assert.equal(report.sessionId, sessionId);
+    assert.equal(report.role, i === 0 ? 'host' : 'viewer');
+    assert(report.events.some(event => event.event === 'control-state' && event.phase === 'active'));
+    assert.equal(report.events.at(-1).event, 'session-ended');
+  }
   if (!relayOnly && scenario !== 'blackhole')
     await wait('native workers released', () => events.every((rows) => rows.some((e) => e.event === 'closed')));
   assert.deepEqual(errors, []);

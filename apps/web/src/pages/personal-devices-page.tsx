@@ -1,5 +1,5 @@
 import { Monitor, Smartphone, Globe2, Settings2 } from 'lucide-react';
-import { useRef, useState } from 'react';
+import { useRef, useState, useSyncExternalStore } from 'react';
 import { Link } from 'react-router-dom';
 import type { PersonalDevice } from '@meeting/contracts';
 
@@ -12,6 +12,7 @@ import { WebRtcStatsPanel } from '../components/webrtc-stats-panel.js';
 import { useI18n } from '../i18n/i18n.js';
 import { usePersonalDevices } from '../personal/personal-devices-context.js';
 import type { PersonalViewerSnapshot } from '../personal/personal-remote-session.js';
+import type { PersonalRemoteLog } from '../personal/personal-remote-log.js';
 import { usePersonalRtcStats } from '../personal/use-personal-rtc-stats.js';
 import './personal-devices-page.css';
 
@@ -98,9 +99,11 @@ export function PersonalDevicesPage() {
                 </div>
                 <WebRtcStatsPanel embedded requestedCodec="auto" snapshot={rtcStats} actualVideo={actualVideo} punch={viewer.punch}
                   mode={rtcMode} turnProvider={turnProvider} inputTiming={control?.inputTiming} />
+                <RemoteLogPanel log={active.log} />
               </MeetingDrawer>
             </div>}
           </ScreenStage>}
+          {(active.role === 'host' || !viewer?.stream) && <RemoteLogPanel log={active.log} />}
         </section>}
         {!active && <section className="personal-list" aria-label={t('personal.heading')}>
           <div className="personal-section-header">
@@ -143,6 +146,7 @@ export function PersonalDevicesPage() {
           </button>}
         </section>}
         {snapshot.sessionEnded && <p className="message notice" role="alert">{t(`personal.ended.${snapshot.sessionEnded}`)}</p>}
+        {!active && snapshot.lastRemoteLog && <RemoteLogPanel archived={snapshot.lastRemoteLog} />}
         {snapshot.error && <div className="message error" role="alert">
           <p>{t(`personal.error.${snapshot.error}`)}</p>
           {snapshot.error === 'revoked' ? <button className="secondary" type="button"
@@ -154,4 +158,39 @@ export function PersonalDevicesPage() {
         {removeError && <p className="message error" role="alert">{t('personal.removeFailed')}</p>}
       </>}
   </main>;
+}
+
+const subscribeWithoutLog = () => () => {};
+const emptyLogSnapshot = () => undefined;
+
+function RemoteLogPanel({ log, archived }: { log?: PersonalRemoteLog; archived?: string }) {
+  const { t } = useI18n();
+  const text = useRef<HTMLTextAreaElement>(null);
+  const [copyStatus, setCopyStatus] = useState<'copied' | 'selected'>();
+  useSyncExternalStore(log?.subscribe ?? subscribeWithoutLog, log?.getSnapshot ?? emptyLogSnapshot, emptyLogSnapshot);
+  const json = log?.toJson() ?? archived;
+  if (!json) return null;
+
+  async function copy(value: string) {
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopyStatus('copied');
+    } catch {
+      text.current?.focus();
+      text.current?.select();
+      setCopyStatus('selected');
+    }
+  }
+
+  return <details className="personal-remote-log">
+    <summary>{t('personal.remoteLog')}</summary>
+    <div className="personal-remote-log-content">
+      <textarea ref={text} readOnly wrap="off" spellCheck={false} rows={8}
+        aria-label={t('personal.remoteLog')} value={json} />
+      <div className="personal-actions">
+        <button type="button" className="secondary" onClick={() => void copy(json)}>{t('personal.copyLog')}</button>
+        {copyStatus && <span role="status">{t(copyStatus === 'copied' ? 'personal.logCopied' : 'personal.logSelected')}</span>}
+      </div>
+    </div>
+  </details>;
 }
