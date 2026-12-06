@@ -1,4 +1,4 @@
-import { Navigate, Route, Routes, useLocation, useParams } from 'react-router-dom';
+import { Navigate, Route, Routes, useParams } from 'react-router-dom';
 
 import { CreateMeetingPage } from './pages/create-meeting-page.js';
 import { JoinLobbyPage } from './pages/join-lobby-page.js';
@@ -21,9 +21,8 @@ function MeetingLobbyRoute() {
 
 export function App() {
   const { host } = useClientHost();
-  const { pathname } = useLocation();
   const start = host ? '/client' : '/create';
-  return <LanguageProvider><AccountProvider><PersonalDevicesProvider><AppShell showClientUpdate={pathname !== '/client'}><MeetingErrorBoundary><Routes>
+  return <LanguageProvider><AccountProvider><PersonalDevicesProvider><AppShell><MeetingErrorBoundary><Routes>
     <Route path="/" element={host ? <Navigate to="/client" replace /> : <HomePage />} />
     <Route path="/download" element={<HomePage downloadsOnly />} />
     <Route path="/client" element={<ClientWorkspacePage />} />

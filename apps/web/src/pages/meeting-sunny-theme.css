@@ -1,15 +1,15 @@
 /* Sunny companions: presentation only. Media fitting, native fullscreen and
    picture-in-picture continue to be owned by ScreenStage. */
 .meeting-room.meeting-room {
-  --canvas: #fffcf8;
-  --surface: #ffffff;
-  --border: #e9e0d8;
-  --text: #332923;
-  --muted: #766d66;
-  --accent: #c75400;
-  --accent-hover: #a94300;
-  --accent-soft: #fff0df;
-  --sunny-orange: #ff8a24;
+  --canvas: var(--bg-canvas);
+  --surface: var(--bg-surface);
+  --border: var(--border-subtle);
+  --text: var(--text-primary);
+  --muted: var(--text-secondary);
+  --accent: #EA6D18;
+  --accent-hover: #D45C0E;
+  --accent-soft: var(--bg-apricot);
+  --sunny-orange: #EA6D18;
   --sunny-stage-chrome: 152px;
   color: var(--text);
   background: var(--canvas);
@@ -35,8 +35,39 @@
 .meeting-room .meeting-room-metadata { display: flex; align-items: center; gap: 18px; min-width: 0; }
 .meeting-room .meeting-duration { font-size: 16px; color: var(--muted); }
 .meeting-room .meeting-connection .connection-banner { font-size: 16px; }
-.meeting-room .meeting-topbar-action { gap: 10px; min-height: 44px; font-size: 17px; border-radius: 12px; }
-.meeting-room .meeting-topbar-action svg { width: 24px; height: 24px; }
+.meeting-room .meeting-topbar-action {
+  gap: 8px;
+  min-height: 40px;
+  padding: 7px 13px;
+  font-size: 15px;
+  font-weight: 600;
+  border: 1px solid var(--border-subtle);
+  border-radius: 12px;
+  background: linear-gradient(180deg, #FFFFFF 0%, #FAF7F3 100%);
+  box-shadow: var(--shadow-xs);
+  color: var(--text-primary);
+  transition: background var(--motion-quick) var(--ease-out),
+    border-color var(--motion-quick) var(--ease-out),
+    color var(--motion-quick) var(--ease-out),
+    box-shadow var(--motion-quick) var(--ease-out),
+    scale 220ms var(--ease-spring);
+}
+.meeting-room .meeting-topbar-action:hover:not(:disabled) {
+  background: var(--bg-apricot);
+  border-color: var(--border-warm);
+  color: var(--accent-strong);
+  box-shadow: var(--shadow-xs);
+}
+.meeting-room .meeting-topbar-action[aria-pressed='true'] {
+  background: var(--bg-apricot);
+  border-color: rgba(234, 109, 24, 0.34);
+  color: var(--accent-strong);
+}
+.meeting-room .meeting-topbar-action:active:not(:disabled) {
+  scale: 0.965;
+  transition-duration: var(--motion-press);
+}
+.meeting-room .meeting-topbar-action svg { width: 19px; height: 19px; stroke-width: 2; }
 .meeting-room .meeting-nav-stats { margin-right: 5px; }
 .meeting-room .meeting-topbar-status { display: none; }
 .meeting-room .meeting-workspace { grid-template-columns: minmax(0, 1fr) clamp(280px, 25.8vw, 390px); }
@@ -91,25 +122,47 @@
 }
 .meeting-room .screen-stage-tools[hidden] { display: none; }
 .meeting-room .screen-stage-tools > button {
-  min-height: 42px;
-  padding: 8px 16px;
-  border-radius: 24px;
-  font-size: 16px;
-  color: var(--text);
-  border-color: var(--border);
-  background: var(--surface);
-  gap: 8px;
+  min-height: 40px;
+  padding: 7px 15px;
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  font-size: 14px;
+  font-weight: 620;
+  color: var(--text-primary);
+  background: linear-gradient(180deg, #FFFFFF 0%, #FAF7F3 100%);
+  box-shadow: var(--shadow-xs);
+  gap: 7px;
+  transition: background var(--motion-quick) var(--ease-out),
+    border-color var(--motion-quick) var(--ease-out),
+    color var(--motion-quick) var(--ease-out),
+    box-shadow var(--motion-quick) var(--ease-out),
+    scale 220ms var(--ease-spring);
 }
-.meeting-room .screen-stage-tools > button:hover { background: var(--accent-soft); border-color: #e3b78c; }
+.meeting-room .screen-stage-tools > button:hover:not(:disabled) {
+  background: var(--bg-apricot);
+  border-color: var(--border-warm);
+  color: var(--accent-strong);
+  box-shadow: var(--shadow-xs);
+}
+.meeting-room .screen-stage-tools > button:active:not(:disabled) {
+  scale: 0.965;
+  transition-duration: var(--motion-press);
+}
 .meeting-room .screen-stage-tools .screen-stage-fullscreen {
   position: static;
   display: inline-flex;
-  background: var(--sunny-orange);
-  border-color: var(--sunny-orange);
-  color: #402206;
-  font-weight: 700;
+  background: var(--accent-gradient);
+  border-color: rgba(212, 92, 14, 0.35);
+  box-shadow: var(--shadow-accent);
+  color: var(--on-accent);
+  font-weight: 660;
 }
-.meeting-room .screen-stage-tools .screen-stage-fullscreen:hover { background: #f57b12; border-color: #f57b12; }
+.meeting-room .screen-stage-tools .screen-stage-fullscreen:hover:not(:disabled) {
+  background: var(--accent-gradient-hover);
+  border-color: rgba(212, 92, 14, 0.45);
+  box-shadow: var(--shadow-accent);
+  color: var(--on-accent);
+}
 .meeting-room .screen-stage-tools > button:focus-visible { outline-color: var(--accent); }
 .meeting-room .screen-stage-pip-placeholder { background: var(--canvas); color: var(--muted); }
 .meeting-room .screen-stage:not(:fullscreen):not(:-webkit-full-screen):not([data-fullscreen]) .screen-stage-display-message {

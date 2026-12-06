@@ -1,26 +1,497 @@
-.account-tools, .account-invites, .account-invite-output { display: grid; gap: 1rem; justify-items: start; }
-.account-invites { width: 100%; padding-top: 1rem; border-top: 1px solid #ddd3c5; }
-.account-invite-output { width: 100%; }
-.account-invite-output output { max-width: 100%; overflow-wrap: anywhere; padding: .75rem; border-radius: .45rem; background: #f2ede4; }
-.personal-devices-page { width: min(100% - 2rem, 68rem); margin: 0 auto; padding: 2rem 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 1.25rem; }
-.personal-devices-page:has(.personal-session) { padding-block: 1rem; }
-.personal-heading, .personal-section-header, .personal-enrollment { display: flex; align-items: center; justify-content: space-between; gap: 1rem; flex-wrap: wrap; }
-.personal-heading h1, .personal-section-header h2, .personal-enrollment h2, .personal-device h3 { margin: 0; }
-.personal-heading p, .personal-section-header p, .personal-enrollment p, .personal-device p { margin: .35rem 0 0; }
-.personal-list, .personal-session, .personal-enrollment { padding: 1rem; border: 1px solid #ddd3c5; border-radius: .85rem; background: #fffaf2; }
-.personal-list, .personal-session { display: grid; gap: 1rem; }
-.personal-session { grid-template-columns: minmax(0, 1fr); }
-.personal-session h1 { font-size: 1.1rem; font-weight: 700; letter-spacing: normal; }
-.personal-device { display: flex; gap: .9rem; align-items: center; border-top: 1px solid #e4dbce; padding: .9rem 0 0; }
-.personal-device-info { flex: 1; min-width: 0; }
-.personal-device-info h3 { overflow-wrap: anywhere; }
-.personal-device-info p, .personal-actions { display: flex; gap: .65rem; align-items: center; flex-wrap: wrap; }
-.personal-device-info p { color: #62594d; font-size: .875rem; }
-.personal-presence { display: inline-flex; gap: .35rem; align-items: center; }
-.personal-presence::before { content: ''; width: .5rem; height: .5rem; background: #8c8174; border-radius: 50%; }
-.personal-presence[data-online="true"]::before { background: #487b4d; }
-.personal-relay-toggle { display: inline-flex; align-items: center; gap: .5rem; }
-.personal-relay-toggle input { width: auto; }
+/* Warm Studio Native Personal Devices — unified tokens & desktop density */
+.personal-devices-page {
+  width: 100%;
+  max-width: 1120px;
+  margin: 0 auto;
+  padding: 28px clamp(20px, 3vw, 36px) 44px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 18px;
+  color: var(--text-primary);
+}
+
+.personal-devices-page:has(.personal-session) {
+  padding-block: 18px 24px;
+}
+
+.personal-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.personal-heading h1 {
+  margin: 0;
+  font-size: 1.5rem;
+  font-weight: 720;
+  letter-spacing: -0.025em;
+  line-height: 1.25;
+}
+
+.personal-heading p {
+  margin: 4px 0 0;
+  color: var(--text-secondary);
+  font-size: 0.875rem;
+  line-height: 1.5;
+}
+
+/* Native Elastic Toggle Switch for TURN Relay */
+.personal-relay-toggle {
+  display: inline-flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 12px 7px 14px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-pill);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-xs);
+  cursor: pointer;
+  user-select: none;
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: var(--text-secondary);
+  transition: border-color var(--motion-quick) var(--ease-out), color var(--motion-quick) var(--ease-out);
+}
+
+.personal-relay-toggle:hover {
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.personal-relay-label {
+  white-space: nowrap;
+}
+
+.personal-switch {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  width: 38px;
+  height: 22px;
+  flex: none;
+}
+
+.personal-switch input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  opacity: 0;
+  cursor: pointer;
+  z-index: 1;
+}
+
+.personal-switch-track {
+  display: flex;
+  align-items: center;
+  width: 38px;
+  height: 22px;
+  padding: 2px;
+  border-radius: var(--radius-pill);
+  background: #DCD4CA;
+  transition: background-color 180ms var(--ease-out), box-shadow 180ms var(--ease-out);
+}
+
+.personal-switch-thumb {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: #FFFFFF;
+  box-shadow: 0 1px 3px rgba(34, 27, 22, 0.22);
+  transform: translateX(0);
+  transition: transform 240ms var(--ease-spring);
+}
+
+.personal-switch input:checked + .personal-switch-track {
+  background: var(--accent);
+}
+
+.personal-switch input:checked + .personal-switch-track .personal-switch-thumb {
+  transform: translateX(16px);
+}
+
+.personal-switch input:focus-visible + .personal-switch-track {
+  outline: 2.5px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* Enrollment Status Banner */
+.personal-enrollment {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+  padding: 15px 18px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-lg);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-sm);
+}
+
+.personal-enrollment[data-status='elevated'] {
+  background: linear-gradient(135deg, #EEF8F2 0%, #FAFDFB 100%);
+  border-color: var(--success-border);
+}
+
+.personal-enrollment[data-status='ready'] {
+  background: linear-gradient(135deg, #F5FBF7 0%, #FFFFFF 100%);
+  border-color: var(--success-border);
+}
+
+.personal-enrollment[data-status='pending'] {
+  background: linear-gradient(135deg, #FFF6EC 0%, #FFFFFF 100%);
+  border-color: var(--border-warm);
+}
+
+.personal-enrollment-info {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  flex: 1 1 240px;
+}
+
+.personal-enrollment-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 38px;
+  height: 38px;
+  flex: none;
+  border-radius: 11px;
+  background: var(--success-soft);
+  color: var(--success);
+}
+
+.personal-enrollment[data-status='pending'] .personal-enrollment-icon {
+  background: #FFEBD5;
+  color: var(--accent);
+}
+
+.personal-enrollment h2 {
+  margin: 0;
+  font-size: 0.94rem;
+  font-weight: 680;
+  color: var(--text-primary);
+}
+
+.personal-enrollment p {
+  margin: 3px 0 0;
+  color: var(--text-secondary);
+  font-size: 0.8rem;
+  line-height: 1.5;
+}
+
+.personal-enroll-cta {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 38px;
+  padding: 0 16px;
+  font-size: 0.82rem;
+  border-radius: 10px;
+}
+
+.personal-enroll-button {
+  min-height: 36px;
+  padding: 6px 14px;
+  font-size: 0.8rem;
+  border-radius: 10px;
+}
+
+/* Signed-out / Loading State Card */
+.personal-state-card {
+  display: grid;
+  justify-items: start;
+  gap: 12px;
+  padding: 24px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-lg);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-sm);
+}
+
+.personal-state-card p {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 0.88rem;
+}
+
+.personal-state-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 42px;
+  height: 42px;
+  border-radius: 12px;
+  background: var(--bg-apricot);
+  color: var(--accent);
+}
+
+.personal-signin-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 40px;
+  padding: 0 18px;
+  font-size: 0.875rem;
+}
+
+/* Device Library Card */
+.personal-list,
+.personal-session {
+  display: grid;
+  gap: 14px;
+  padding: 20px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-lg);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-sm);
+}
+
+.personal-session {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.personal-section-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.personal-list-title {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.personal-section-header h2 {
+  margin: 0;
+  font-size: 1rem;
+  font-weight: 680;
+  color: var(--text-primary);
+}
+
+.personal-online-pill {
+  padding: 2px 9px;
+  border-radius: var(--radius-pill);
+  background: var(--success-soft);
+  color: var(--success);
+  font-size: 0.72rem;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+}
+
+.personal-session h1 {
+  margin: 0;
+  font-size: 1.15rem;
+  font-weight: 700;
+  letter-spacing: -0.015em;
+}
+
+.personal-session .personal-section-header p {
+  margin: 3px 0 0;
+  color: var(--text-secondary);
+  font-size: 0.84rem;
+}
+
+.personal-empty {
+  padding: 18px 16px;
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--bg-canvas);
+}
+
+.personal-empty p {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 0.85rem;
+}
+
+.personal-device-rows {
+  display: grid;
+  gap: 10px;
+}
+
+.personal-device {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 13px 15px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 13px;
+  background: var(--bg-canvas);
+  transition: background-color var(--motion-quick) var(--ease-out),
+    border-color var(--motion-quick) var(--ease-out),
+    box-shadow var(--motion-quick) var(--ease-out);
+}
+
+.personal-device:hover {
+  background: var(--bg-surface);
+  border-color: var(--border-strong);
+  box-shadow: var(--shadow-xs);
+}
+
+.personal-device-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 40px;
+  height: 40px;
+  flex: none;
+  border-radius: 11px;
+  background: var(--bg-soft);
+  color: var(--text-muted);
+}
+
+.personal-device-icon[data-online='true'] {
+  background: var(--bg-apricot);
+  color: var(--accent);
+}
+
+.personal-device-info {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: grid;
+  gap: 4px;
+}
+
+.personal-device-title-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.personal-device-info h3 {
+  margin: 0;
+  font-size: 0.94rem;
+  font-weight: 660;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+
+.personal-current-badge {
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-soft);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+  font-size: 0.7rem;
+  font-weight: 600;
+}
+
+.personal-device-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 0.78rem;
+}
+
+.personal-presence {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-weight: 550;
+  color: var(--text-muted);
+}
+
+.personal-presence::before {
+  content: '';
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #A99E93;
+}
+
+.personal-presence[data-online='true'] {
+  color: var(--success);
+}
+
+.personal-presence[data-online='true']::before {
+  background: var(--success);
+}
+
+.personal-device-id {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.02em;
+}
+
+.personal-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.personal-connect-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 36px;
+  padding: 6px 14px;
+  font-size: 0.82rem;
+  border-radius: 10px;
+}
+
+.personal-remove-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 36px;
+  padding: 6px 12px;
+  font-size: 0.8rem;
+  border-radius: 10px;
+  color: var(--text-secondary);
+}
+
+.personal-remove-button:hover:not(:disabled) {
+  background: var(--danger-soft);
+  border-color: var(--danger-border);
+  color: var(--danger);
+}
+
+.personal-stop-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 36px;
+  padding: 6px 12px;
+  font-size: 0.8rem;
+  border-radius: 10px;
+}
+
+.personal-error-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 14px 16px;
+  border: 1px solid var(--danger-border);
+  border-radius: var(--radius-md);
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.personal-error-card p {
+  margin: 0;
+  font-size: 0.84rem;
+}
+
 /* Size the media by the source ratio. Let the controls reserve their own rows. */
 .personal-session .screen-stage:not(:fullscreen, [data-fullscreen]) {
   display: grid;
@@ -42,6 +513,7 @@
   width: var(--remote-ime-media-width, min(100%, calc(58dvh * var(--stage-aspect-ratio))));
   aspect-ratio: var(--stage-aspect-ratio);
   outline: 1px solid var(--border);
+  border-radius: 12px;
 }
 .personal-session .screen-stage-header { grid-area: 2 / 1; padding: 0; min-height: 0; }
 .personal-session .screen-stage-sharer { display: none; }
@@ -51,11 +523,11 @@
   position: static;
   min-width: 44px;
   min-height: 44px;
-  border-color: var(--border);
+  border-color: var(--border-strong);
   background: var(--surface);
   color: var(--text);
 }
-.personal-session .screen-stage-tools .screen-stage-fullscreen:hover { background: var(--accent-soft); }
+.personal-session .screen-stage-tools .screen-stage-fullscreen:hover { background: var(--accent-soft); border-color: var(--border-warm); color: var(--accent-strong); }
 .personal-session .screen-stage-tools .screen-stage-fullscreen:focus-visible { outline-color: var(--accent); }
 .personal-session .screen-empty-content { grid-column: 1 / -1; margin: 0 auto; padding: 1rem; }
 .personal-session .screen-stage:not(:fullscreen, [data-fullscreen]) .screen-stage-display-message {
@@ -74,18 +546,54 @@
 .personal-session-settings { --panel-width: 26rem; --mobile-status-height: 0px; }
 .personal-session-settings .meeting-drawer { width: min(100%, var(--panel-width)); }
 .personal-resolution-settings { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .5rem 1rem; align-items: center; padding: 0 24px 1rem; }
-.personal-remote-log { min-width: 0; }
-.personal-remote-log summary { cursor: pointer; }
-.personal-remote-log-content { display: grid; gap: .5rem; margin-top: .5rem; }
-.personal-remote-log textarea { width: 100%; max-width: 100%; resize: vertical; }
+
+.personal-remote-log {
+  min-width: 0;
+  padding: 12px 16px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+}
+
+.personal-remote-log summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  list-style: none;
+  font-size: 0.84rem;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.personal-remote-log summary::-webkit-details-marker { display: none; }
+.personal-remote-log[open] summary svg { transform: rotate(180deg); }
+.personal-remote-log summary svg { transition: transform var(--motion-quick) var(--ease-out); }
+
+.personal-remote-log-content { display: grid; gap: .6rem; margin-top: .75rem; }
+.personal-remote-log textarea {
+  width: 100%;
+  max-width: 100%;
+  resize: vertical;
+  padding: 10px 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 0.76rem;
+}
 .personal-session-settings .personal-remote-log { margin: 0 24px 1rem; }
 .personal-resolution-settings select { min-height: 44px; }
 .personal-resolution-settings p { grid-column: 1 / -1; margin: 0; color: var(--muted); font-size: .8rem; }
+
 /* Mobile control sits next to the preview as a separate surface. */
 .personal-session:has(.screen-stage[data-mobile-remote-controls]) {
   padding: 0;
   border: 0;
   background: transparent;
+  box-shadow: none;
 }
 .personal-session:has(.screen-stage[data-mobile-remote-controls]) .personal-section-header {
   padding: 0 2px;
@@ -123,14 +631,15 @@
     max-height: 68dvh;
   }
 }
-.app-personal-active { font-size: .9rem; align-self: center; }
+
+.app-personal-active { font-size: .84rem; align-self: center; }
+
 @media (max-width: 620px) {
-  .app-bar:has(.app-account-link) { flex-wrap: wrap; gap: .5rem 1rem; }
-  .app-bar:has(.app-account-link) .app-bar-actions { flex-wrap: wrap; gap: .4rem .7rem; }
-  .personal-devices-page { width: calc(100% - 1.2rem); padding: 1rem 0; }
+  .personal-devices-page { padding: 18px 14px 32px; gap: 14px; }
+  .personal-list, .personal-enrollment { padding: 16px; }
   .personal-device { display: grid; grid-template-columns: auto minmax(0, 1fr); }
-  .personal-device .personal-actions { grid-column: 2; }
-  .personal-session { padding: .6rem; }
+  .personal-device .personal-actions { grid-column: 1 / -1; justify-content: flex-end; }
+  .personal-session { padding: .75rem; }
   .personal-session-settings .meeting-drawer { bottom: env(safe-area-inset-bottom); max-height: 85dvh; width: 100%; }
   .personal-resolution-settings { padding-inline: 20px; }
 }
