@@ -6,7 +6,7 @@ Minimizing the meeting window keeps it available from the Windows taskbar. Closi
 
 The native updater resolves the HTTPS origin on available Ethernet and Wi-Fi adapters, including the Windows PPPoE interface when the active dial-up entry and its negotiated address match that interface. Each outbound connection is bound to the adapter that resolved the origin. This supports TUN setups that own the default route and return synthetic DNS addresses. Certificate validation and signed update verification use the official Babagan origin. The updater reports a connection error when Windows requires a proxy for the request or no eligible adapter can reach the origin. The home page, API, and signaling connections follow WebView2's Windows routing. [Windows PPPoE connections](https://learn.microsoft.com/en-us/windows/win32/rras/point-to-point-protocol-over-ethernet-connections) · [Windows interface-scoped DNS](https://learn.microsoft.com/en-us/windows/desktop/api/windns/ns-windns-dns_query_request) · [Windows VPN routing](https://learn.microsoft.com/en-us/windows/security/operating-system-security/network-security/vpn/vpn-routing)
 
-Build the Windows 0.1.62 package from the repository root with PowerShell 7. Install Go 1.23 or later and Visual Studio C++ x64 Build Tools. Add `go.exe` to PATH or set `BABAGAN_GO` to its absolute path. For a new release, choose a sequence above the current signed feed.
+Build the Windows 0.1.63 package from the repository root with PowerShell 7. Install Go 1.23 or later and Visual Studio C++ x64 Build Tools. Add `go.exe` to PATH or set `BABAGAN_GO` to its absolute path. For a new release, choose a sequence above the current signed feed.
 
 ```powershell
 ./scripts/prepare-gstreamer-runtime.ps1
@@ -19,7 +19,7 @@ The build pins and verifies the WebView2 SDK NuGet archive and embeds the reposi
 
 Outputs under `output/desktop-client/`:
 
-- `BabaganClientSetup-0.1.62.exe` installs the embedded client payload for the current Windows user and can install or upgrade the optional privileged remote assistance service.
+- `BabaganClientSetup-0.1.63.exe` installs the embedded client payload for the current Windows user and can install or upgrade the optional privileged remote assistance service.
 - `client.zip`: immutable update payload, without Node/FFmpeg or mutable WebView profile data.
 - `release.json`: artifact hashes, sizes, source commit, dirty flag, and release sequence.
 
@@ -46,7 +46,7 @@ The dedicated `/client` meeting workspace carries the app version in its URL to 
 The build tests update verification and rollback, remote control authorization, and the input events passed to Win32. To verify the installer in an isolated directory:
 
 ```powershell
-./output/desktop-client/BabaganClientSetup-0.1.62.exe --verify-package <isolated-test-root> <download-cache>
+./output/desktop-client/BabaganClientSetup-0.1.63.exe --verify-package <isolated-test-root> <download-cache>
 ```
 
 This checks dependency reuse and starts/stops the actual helper without requesting frames. Performance acceptance must additionally run the existing synthetic 1080p60 pipeline in WebView2, including background/minimized windows and DXGI recovery; a successful build or smoke test does not establish a framerate claim.
