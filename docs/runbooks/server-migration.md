@@ -9,6 +9,7 @@
 | 源码与运行基线 | 记录 `current-update.json` 中分别运行的 Web 和 API 提交、实际容器镜像、Compose 文件顺序。只有完整部署记录时读取 `current-release.env`。选择已审查、包含源站当前 Web 与 API 提交的 Git 版本，在目标站建立自己的发布记录。 |
 | SQLite | 从 `babagan-meeting_api-data` 取 `meetings.sqlite` 的一致备份与 `.sha256`。账号、邀请、设备注册和会议记录随数据库迁移。已开始的会议与远控会话须结束后重建。 |
 | 生产配置 | 通过受限渠道传递 `infra/.env.production`、实际 Compose override、防火墙与 DNS 记录。保留需要延续的凭据，替换新主机的 LiveKit 公网 IP、TURN 公网及中继地址。确认 Cloudflare SFU/MoQ 网关或 API 权限、STUN 列表和 UDP 地址见证配置。 |
+| 独立 STUN VPS | 保留节点时继续使用原 STUN 名称和地址。节点也换机时，先用新公网 IPv4／IPv6 地址验证 UDP Binding，再按[独立 STUN VPS 迁移手册](standalone-stun-vps.md#5-迁移独立-stun-vps)切换 DNS 和复验。 |
 | 客户端下载 | 备份实际挂载到 `/srv/downloads` 的整个目录，包含 `clients/`、`runtime/` 和原生共享组件。保留稳定渠道、旧客户端仍使用的渠道及各自引用的制品。现行发布状态有 pending 时先恢复事务。 |
 | 证书与定时任务 | 记录实际 Caddy 证书签发方式、coturn 读取权限及 TURN 续期同步任务。目标主机重新签发证书，或通过受限备份流程迁移 ACME 状态。重新核对 Docker 内部网桥到 7880/TCP 的防火墙规则。 |
 | 客户端签名 | Windows 更新签名私钥、Android 更新签名私钥和 APK 安装签名密钥保存在发布机。迁移源站只需原签名制品和公钥。若同时更换发布机，从受限备份恢复原签名身份，并先离线验签。 |

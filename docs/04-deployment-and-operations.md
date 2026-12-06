@@ -6,6 +6,7 @@
 | 保留账号、设备和下载渠道换主机 | [跨主机迁移](runbooks/server-migration.md)，在新站建立发布基线后恢复数据库与下载目录 |
 | 同一生产站更新 Web 或 API | [增量更新](#4-已有服务器一键更新)，只改 Web 时使用 `--web-only` |
 | 发布 Windows／Android 原生包 | [客户端签名发布](runbooks/client-releases.md)，使用已挂载的持久下载目录 |
+| 从零安装或迁移独立 IPv6／双栈 STUN | [独立 STUN VPS 手册](runbooks/standalone-stun-vps.md) |
 
 默认域名是 meet.babagan.cloud、rtc.babagan.cloud、turn.babagan.cloud。命令中的 APP_DIR、TARGET_IP、TURN_RELAY_IP 和仓库地址必须替换成目标环境值。真实密码、Token、API secret 和公网 IP 只放在服务器受保护文件中，不进入 Git、命令历史或本文档。
 
@@ -407,9 +408,7 @@ Host TURN IPv6 firewall: TCP 80,443,3478,5349; UDP 3478,49160-49200; default den
 
 #### 独立双栈 STUN 节点
 
-生产会议主机与 STUN 节点分开部署时，在独立 VPS 启用 coturn 的 `stun-only` 模式，用该 VPS 的 IPv4 和 IPv6 创建同一 STUN 主机名的 DNS-only A 和 AAAA 记录。将该地址追加到 `P2P_STUN_URLS`，例如 `stun:stun-dual.example.com:3478`。现有 coturn 继续提供经认证的 TURN 兜底。Windows 原生 ICE 的单 STUN 配置可通过这个主机名获得两种地址族。
-
-用 IPv4 和 IPv6 网络分别验证 VPS 的 STUN Binding 响应；入会后确认已认证 ICE 响应包含新增地址，再从不同网络验证共享实际选中的地址族与候选类型。独立 VPS 的地址填在 STUN/TURN URL 中。同机 coturn 的 `TURN_EXTERNAL_IPV6` 和 `TURN_RELAY_IPV6` 指本部署主机的地址。
+独立 VPS 提供标准 UDP STUN Binding，会议主机仍负责 TURN 中继和已配置的鉴权地址见证。安装 coturn、设置完整 `stun-only` 配置、开机启动、放行 UDP 3478、切换 DNS、接入 Babagan 和验证两种地址族，统一见[独立 STUN VPS 操作手册](runbooks/standalone-stun-vps.md)。
 
 deploy.sh 仍要求非空的 mode-600 smoke-token-file，主要兼容 rollback；正常 deployment smoke 会现场创建临时会议并签发新 Token，验证服务器coturn。配置了Cloudflare SFU时还会直连验证其App Secret及项目SFU能力接口。准备一个24小时Token：
 

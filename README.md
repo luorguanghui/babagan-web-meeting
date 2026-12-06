@@ -12,6 +12,7 @@ Windows 客户端可用 DXGI 原生整屏采集。有兼容 NVIDIA GPU 时，原
 
 - [空白主机首次部署](docs/04-deployment-and-operations.md#3-从零部署-debian-12--debian-13)
 - [保留数据库和签名下载的跨主机迁移](docs/runbooks/server-migration.md)
+- [独立 IPv6／双栈 VPS 的 STUN 部署与迁移](docs/runbooks/standalone-stun-vps.md)
 - [客户端签名发布](docs/runbooks/client-releases.md)
 - [当前生产版本与交接](docs/runbooks/babagan-handoff.md#接手基线)
 
