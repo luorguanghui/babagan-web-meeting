@@ -615,7 +615,7 @@ export function ScreenStage({
       aria-label={t('screen.exitFullscreen')}
       title={t('screen.exitFullscreen')}
       onClick={() => { void toggleFullscreen(); }}
-    ><Minimize size={20} aria-hidden="true" /></button>}
+    ><Minimize size={20} strokeWidth={2} aria-hidden="true" /></button>}
     {!hasSource && <div className="screen-empty-content">
       <span className="screen-empty-icon"><MonitorUp aria-hidden="true" size={28} /></span>
       <h2>{t('screen.emptyTitle')}</h2>
@@ -648,10 +648,10 @@ export function ScreenStage({
     </div>
     {hasSource && !mobileControls && <div className="screen-stage-actions screen-stage-tools" hidden={isFullscreen}>
       {pipAllowed && <button type="button" className="screen-stage-pip" aria-label={pipKind ? t('screen.pipReturn') : t('screen.pip')} title={pipKind ? t('screen.pipReturn') : t('screen.pip')} aria-pressed={Boolean(pipKind)} disabled={pipBusy || remoteRequested || remoteActive || (sourcePending && !pipKind)} onClick={() => { void togglePip(); }}>
-        <PictureInPicture2 size={18} aria-hidden="true" /><span>{pipKind ? t('screen.pipReturnAction') : t('screen.pipAction')}</span>
+        <PictureInPicture2 size={17} strokeWidth={2} aria-hidden="true" /><span>{pipKind ? t('screen.pipReturnAction') : t('screen.pipAction')}</span>
       </button>}
       <button ref={fullscreenButtonRef} type="button" className="screen-stage-fullscreen" disabled={pipBusy} aria-label={t('screen.fullscreen')} title={t('screen.fullscreen')} onClick={() => { void toggleFullscreen(); }}>
-        <Maximize size={18} aria-hidden="true" /><span>{t('screen.fullscreenAction')}</span>
+        <Maximize size={17} strokeWidth={2} aria-hidden="true" /><span>{t('screen.fullscreenAction')}</span>
       </button>
     </div>}
     {hasSource && remoteControl && !pipKind && !pipBusy && <RemoteControlBar key={remoteControl.status.phase}

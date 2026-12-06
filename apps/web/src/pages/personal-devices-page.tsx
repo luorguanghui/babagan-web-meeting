@@ -1,4 +1,17 @@
-import { Monitor, Smartphone, Globe2, Settings2 } from 'lucide-react';
+import {
+  ChevronDown,
+  Copy,
+  Globe2,
+  LogIn,
+  Monitor,
+  Play,
+  Settings2,
+  ShieldAlert,
+  ShieldCheck,
+  Smartphone,
+  Square,
+  Trash2
+} from 'lucide-react';
 import { useRef, useState, useSyncExternalStore } from 'react';
 import { Link } from 'react-router-dom';
 import type { PersonalDevice } from '@meeting/contracts';
@@ -45,20 +58,36 @@ export function PersonalDevicesPage() {
   const rtcMode = mode ?? (viewer?.transport === 'p2p' || viewer?.transport === 'turn' ? viewer.transport : 'negotiating');
   const control = viewer?.control;
   const hasControlBar = viewer?.stream && control?.phase === 'active';
+  const onlineCount = snapshot.devices.filter(device => device.online).length;
+  const enrollmentState = !snapshot.nativeSupported ? 'pending'
+    : readiness?.ready && readiness.privileged ? 'elevated'
+    : readiness?.ready ? 'ready' : 'pending';
   const settingsAction = viewer?.stream && <button ref={settingsButton} type="button" className="secondary remote-control-toolbar-button"
     aria-label={t('personal.videoSettings')} aria-haspopup="dialog" title={t('personal.videoSettings')}
     onClick={() => setSettingsFor(viewer.controller)}>
-    <Settings2 size={18} aria-hidden="true" /><span>{t('personal.videoSettings')}</span>
+    <span className="t-ico" aria-hidden="true"><Settings2 size={17} strokeWidth={2} /></span><span>{t('personal.videoSettings')}</span>
   </button>;
 
   return <main className="personal-devices-page" aria-labelledby="device-library-heading">
     {!active && <header className="personal-heading">
-      <div><h1 id="device-library-heading">{t('personal.heading')}</h1>
-        <p>{state.account ? t('personal.intro') : t('personal.signInHint')}</p></div>
-      {state.account && <Link to="/account" className="host-link">{state.account.username}</Link>}
+      <div>
+        <h1 id="device-library-heading">{t('personal.heading')}</h1>
+        <p>{state.account ? t('personal.intro') : t('personal.signInHint')}</p>
+      </div>
+      {state.account && <label className="personal-relay-toggle">
+        <span className="personal-relay-label">{t('personal.forceRelay')}</span>
+        <span className="personal-switch">
+          <input type="checkbox" checked={relayOnly} onChange={event => setRelayOnly(event.target.checked)} />
+          <span className="personal-switch-track" aria-hidden="true"><span className="personal-switch-thumb" /></span>
+        </span>
+      </label>}
     </header>}
-    {state.kind === 'loading' ? <p role="status">{t('account.loading')}</p>
-      : !state.account ? <Link className="host-link" to="/account">{t('account.signIn')}</Link>
+    {state.kind === 'loading' ? <div className="personal-state-card"><p role="status">{t('account.loading')}</p></div>
+      : !state.account ? <div className="personal-state-card">
+        <span className="personal-state-icon" aria-hidden="true"><Monitor size={22} strokeWidth={1.9} /></span>
+        <p>{t('personal.signInHint')}</p>
+        <Link className="host-link personal-signin-link" to="/account"><LogIn size={16} strokeWidth={2} aria-hidden="true" /><span>{t('account.signIn')}</span></Link>
+      </div>
       : <>
         {active && <section className="personal-session" aria-label={t('personal.session')}>
           <div className="personal-section-header">
@@ -73,7 +102,9 @@ export function PersonalDevicesPage() {
               {viewer?.controlBlocked && <button className="secondary" type="button" onClick={viewer.retryControl}>
                 {t('personal.retryControl')}
               </button>}
-              <button className="secondary" type="button" onClick={() => directory?.stop()}>{t('personal.stop')}</button>
+              <button className="danger personal-stop-button" type="button" onClick={() => directory?.stop()}>
+                <Square size={14} strokeWidth={2.2} aria-hidden="true" /><span>{t('personal.stop')}</span>
+              </button>
             </div>}
           </div>
           {active.role === 'viewer' && <ScreenStage stream={viewer?.stream} shareIdentity={active.peer.id}
@@ -105,49 +136,81 @@ export function PersonalDevicesPage() {
           </ScreenStage>}
           {(active.role === 'host' || !viewer?.stream) && <RemoteLogPanel log={active.log} />}
         </section>}
-        {!active && <section className="personal-list" aria-label={t('personal.heading')}>
-          <div className="personal-section-header">
-            <h2>{t('personal.devices')}</h2>
-            <label className="personal-relay-toggle">
-              <input type="checkbox" checked={relayOnly} onChange={event => setRelayOnly(event.target.checked)} />
-              {t('personal.forceRelay')}
-            </label>
+
+        {current && host?.platform === 'windows' && !active && <section className="personal-enrollment" data-status={enrollmentState}>
+          <div className="personal-enrollment-info">
+            <span className="personal-enrollment-icon" aria-hidden="true">
+              {enrollmentState === 'elevated' || enrollmentState === 'ready'
+                ? <ShieldCheck size={19} strokeWidth={2} />
+                : <ShieldAlert size={19} strokeWidth={2} />}
+            </span>
+            <div>
+              <h2>{t('personal.thisDevice')}</h2>
+              <p>{t(!snapshot.nativeSupported ? 'personal.upgradeHost'
+                : readiness?.ready && readiness.privileged ? 'personal.elevatedReady'
+                : readiness?.ready ? 'personal.ready'
+                : readiness?.enrolled ? 'personal.enrolledWaiting' : 'personal.enrollHint')}</p>
+            </div>
           </div>
-          {!snapshot.devices.length && !snapshot.error && <p role="status">{t(current ? 'personal.empty' : 'personal.registering')}</p>}
-          {snapshot.devices.map(device => {
-            const isCurrent = device.id === current?.id;
-            const Icon = device.platform === 'windows' ? Monitor : device.platform === 'android' ? Smartphone : Globe2;
-            const canConnect = !isCurrent && device.platform === 'windows';
-            return <article key={device.id} className="personal-device" aria-label={device.label}>
-              <Icon size={22} aria-hidden="true" />
-              <div className="personal-device-info"><h3>{device.label}</h3>
-                <p><span className="personal-presence" data-online={device.online}>{t(device.online ? 'personal.online' : 'personal.offline')}</span>
-                  <span>{device.id.slice(-6)}</span>{isCurrent && <span>{t('personal.thisDevice')}</span>}</p></div>
-              <div className="personal-actions">
-                {canConnect && <button type="button" disabled={!snapshot.online || !device.online || !device.acceptsControl || snapshot.connecting}
-                  onClick={() => directory?.connect(device.id, relayOnly)}>{t('personal.connect')}</button>}
-                <button className="secondary" type="button" disabled={removing !== undefined}
-                  aria-label={t('personal.removeLabel', { name: device.label })}
-                  onClick={() => void remove(device)}>{t('personal.remove')}</button>
-              </div>
-            </article>;
-          })}
-        </section>}
-        {snapshot.connecting && <p role="status" className="message notice">{t('personal.connecting')}</p>}
-        {current && host?.platform === 'windows' && !active && <section className="personal-enrollment">
-          <div><h2>{t('personal.thisDevice')}</h2>
-            <p>{t(!snapshot.nativeSupported ? 'personal.upgradeHost'
-              : readiness?.ready && readiness.privileged ? 'personal.elevatedReady'
-              : readiness?.ready ? 'personal.ready'
-              : readiness?.enrolled ? 'personal.enrolledWaiting' : 'personal.enrollHint')}</p></div>
-          {snapshot.nativeSupported && (!readiness?.enrolled || !readiness.privileged) && <button className="secondary" type="button"
-            disabled={snapshot.enrolling} onClick={() => void directory?.enroll()}>
+          {snapshot.nativeSupported && (!readiness?.enrolled || !readiness.privileged) && <button
+            className={enrollmentState === 'pending' ? 'personal-enroll-cta' : 'secondary personal-enroll-button'}
+            type="button" disabled={snapshot.enrolling} onClick={() => void directory?.enroll()}>
             {t(snapshot.enrolling ? 'personal.enrolling' : readiness?.enrolled ? 'personal.finishSetup' : 'personal.enroll')}
           </button>}
         </section>}
+
+        {!active && <section className="personal-list" aria-label={t('personal.heading')}>
+          <div className="personal-section-header">
+            <div className="personal-list-title">
+              <h2>{t('personal.devices')}</h2>
+              {snapshot.devices.length > 0 && <span className="personal-online-pill">{t('account.onlineDevices', { count: onlineCount })}</span>}
+            </div>
+          </div>
+          {!snapshot.devices.length && !snapshot.error && <div className="personal-empty">
+            <p role="status">{t(current ? 'personal.empty' : 'personal.registering')}</p>
+          </div>}
+          {snapshot.devices.length > 0 && <div className="personal-device-rows">
+            {snapshot.devices.map(device => {
+              const isCurrent = device.id === current?.id;
+              const Icon = device.platform === 'windows' ? Monitor : device.platform === 'android' ? Smartphone : Globe2;
+              const canConnect = !isCurrent && device.platform === 'windows';
+              return <article key={device.id} className="personal-device" aria-label={device.label}>
+                <span className="personal-device-icon" data-online={device.online} aria-hidden="true">
+                  <Icon size={19} strokeWidth={2} />
+                </span>
+                <div className="personal-device-info">
+                  <div className="personal-device-title-row">
+                    <h3>{device.label}</h3>
+                    {isCurrent && <span className="personal-current-badge">{t('personal.thisDevice')}</span>}
+                  </div>
+                  <p className="personal-device-meta">
+                    <span className="personal-presence" data-online={device.online}>{t(device.online ? 'personal.online' : 'personal.offline')}</span>
+                    <span className="personal-device-id">{device.id.slice(-6)}</span>
+                  </p>
+                </div>
+                <div className="personal-actions">
+                  {canConnect && <button type="button" className="personal-connect-button"
+                    disabled={!snapshot.online || !device.online || !device.acceptsControl || snapshot.connecting}
+                    onClick={() => directory?.connect(device.id, relayOnly)}>
+                    <Play size={13} strokeWidth={2.2} aria-hidden="true" />
+                    <span>{t('personal.connect')}</span>
+                  </button>}
+                  <button className="secondary personal-remove-button" type="button" disabled={removing !== undefined}
+                    aria-label={t('personal.removeLabel', { name: device.label })}
+                    onClick={() => void remove(device)}>
+                    <Trash2 size={14} strokeWidth={2} aria-hidden="true" />
+                    <span>{t('personal.remove')}</span>
+                  </button>
+                </div>
+              </article>;
+            })}
+          </div>}
+        </section>}
+
+        {snapshot.connecting && <p role="status" className="message notice">{t('personal.connecting')}</p>}
         {snapshot.sessionEnded && <p className="message notice" role="alert">{t(`personal.ended.${snapshot.sessionEnded}`)}</p>}
         {!active && snapshot.lastRemoteLog && <RemoteLogPanel archived={snapshot.lastRemoteLog} />}
-        {snapshot.error && <div className="message error" role="alert">
+        {snapshot.error && <div className="personal-error-card" role="alert">
           <p>{t(`personal.error.${snapshot.error}`)}</p>
           {snapshot.error === 'revoked' ? <button className="secondary" type="button"
             onClick={() => directory?.registerAgain()}>{t('personal.registerAgain')}</button>
@@ -183,12 +246,17 @@ function RemoteLogPanel({ log, archived }: { log?: PersonalRemoteLog; archived?:
   }
 
   return <details className="personal-remote-log">
-    <summary>{t('personal.remoteLog')}</summary>
+    <summary>
+      <span>{t('personal.remoteLog')}</span>
+      <ChevronDown size={15} strokeWidth={2} aria-hidden="true" />
+    </summary>
     <div className="personal-remote-log-content">
       <textarea ref={text} readOnly wrap="off" spellCheck={false} rows={8}
         aria-label={t('personal.remoteLog')} value={json} />
       <div className="personal-actions">
-        <button type="button" className="secondary" onClick={() => void copy(json)}>{t('personal.copyLog')}</button>
+        <button type="button" className="secondary" onClick={() => void copy(json)}>
+          <Copy size={14} strokeWidth={2} aria-hidden="true" /><span>{t('personal.copyLog')}</span>
+        </button>
         {copyStatus && <span role="status">{t(copyStatus === 'copied' ? 'personal.logCopied' : 'personal.logSelected')}</span>}
       </div>
     </div>

@@ -60,13 +60,13 @@ export function MeetingTopBar({
     </div>}
     <nav className="meeting-topbar-actions" aria-label={navigationLabel}>
       <button ref={participantButtonRef} type="button" className="meeting-topbar-action meeting-members-toggle" aria-label={participantLabel} aria-pressed={activePanel === 'participants'} onClick={onParticipants}>
-        <Users aria-hidden="true" size={20} /><span>{participantLabel}</span><span className="meeting-participant-count" aria-hidden="true">{participantCount}</span>
+        <Users aria-hidden="true" size={19} strokeWidth={2} /><span>{participantLabel}</span><span className="meeting-participant-count" aria-hidden="true">{participantCount}</span>
       </button>
       {onStats && <button ref={statsButtonRef} type="button" className="meeting-topbar-action meeting-nav-stats" aria-label={statsVisibleLabel ? `${statsVisibleLabel} · ${statsLabel}` : statsLabel} aria-pressed={activePanel === 'stats'} onClick={onStats}>
-        <ChartNoAxesColumnIncreasing aria-hidden="true" size={20} /><span>{statsVisibleLabel ?? statsLabel}</span>
+        <ChartNoAxesColumnIncreasing aria-hidden="true" size={19} strokeWidth={2} /><span>{statsVisibleLabel ?? statsLabel}</span>
       </button>}
       <button ref={settingsButtonRef} type="button" className="meeting-topbar-action" aria-label={settingsLabel} aria-pressed={activePanel === 'settings'} onClick={onSettings}>
-        <Settings aria-hidden="true" size={20} /><span>{settingsLabel}</span>
+        <Settings aria-hidden="true" size={19} strokeWidth={2} /><span>{settingsLabel}</span>
       </button>
     </nav>
   </header>;

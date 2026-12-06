@@ -2,7 +2,7 @@ import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, useSy
   type ClipboardEvent, type CSSProperties, type DragEvent, type HTMLAttributes,
   type PointerEvent, type ReactNode, type RefObject } from 'react';
 import { flushSync } from 'react-dom';
-import { Clipboard, Crosshair, Download, EllipsisVertical, FolderUp, Gamepad2, Image as ImageIcon, Keyboard, Maximize, Minimize, MousePointer2,
+import { Clipboard, Command, Crosshair, Download, EllipsisVertical, FolderUp, Gamepad2, Image as ImageIcon, Keyboard, Maximize, Minimize, MousePointer2,
   MoveVertical, Pointer, SlidersHorizontal, Square, Touchpad, Upload, X } from 'lucide-react';
 
 import { getClientHost } from '../client/client-host.js';
@@ -179,9 +179,13 @@ export function RemoteControlBar({ viewer, status, touchMode, onTouchMode, stopR
   const touchAttribute = touchControls || undefined;
   const ToolIcon = touchMode === 'right' ? Pointer : touchMode === 'scroll' ? MoveVertical
     : touchMode === 'direct' ? Crosshair : SlidersHorizontal;
+  const activeModeLabel = touchMode === 'right' ? t('remote.modeRight')
+    : touchMode === 'scroll' ? t('remote.modeScroll')
+    : touchMode === 'direct' ? t('remote.modeDirect') : undefined;
   const feedback = status.reason && <RemoteControlFeedback key={status.reason} reason={status.reason} fullscreen={fullscreen} />;
   const activeTransferCount = fileTransfers.filter(item => item.status === 'offering' || item.status === 'transferring').length;
   const remoteFileCount = clipboardState.remoteFiles.length;
+  const fileBadgeCount = activeTransferCount > 0 ? activeTransferCount : remoteFileCount;
 
   useLayoutEffect(() => {
     setToolsOpen(false);
@@ -491,7 +495,7 @@ export function RemoteControlBar({ viewer, status, touchMode, onTouchMode, stopR
 
   const keyboardAction = <button ref={keyboardButton} type="button" className="secondary remote-control-toolbar-button"
     aria-expanded={keyboard} aria-label={t('remote.keyboard')} title={t('remote.keyboard')} onClick={toggleKeyboard}>
-    <Keyboard size={18} aria-hidden="true" /><span>{t('remote.keyboard')}</span>
+    <span className="t-ico" aria-hidden="true"><Keyboard size={17} strokeWidth={2} /></span><span>{t('remote.keyboard')}</span>
   </button>;
 
   const controls = <>
@@ -499,37 +503,39 @@ export function RemoteControlBar({ viewer, status, touchMode, onTouchMode, stopR
       {systemKeyboardOnly && keyboardAction}
       {systemKeyboardOnly && onToggleFullscreen && <button type="button" className="secondary remote-control-toolbar-button"
         onClick={() => { closeTools(); onToggleFullscreen(); }}>
-        <Minimize size={18} aria-hidden="true" /><span>{t('screen.exitFullscreen')}</span>
+        <span className="t-ico" aria-hidden="true"><Minimize size={17} strokeWidth={2} /></span><span>{t('screen.exitFullscreen')}</span>
       </button>}
       {!compact && <p role="status" className="remote-control-active-label">{t('remote.active')}</p>}
       {cursor && cursor !== 'video' && <button type="button" className="secondary remote-control-toolbar-button" aria-pressed={gameCursorOnly}
         aria-label={t('remote.gameCursorOnly')} title={t('remote.gameCursorOnly')} onClick={() => viewer.setGameCursorOnly(!gameCursorOnly)}>
-        <Gamepad2 size={18} aria-hidden="true" /><span>{t('remote.gameCursorOnly')}</span></button>}
+        <span className="t-ico" aria-hidden="true"><Gamepad2 size={17} strokeWidth={2} /></span><span>{t('remote.gameCursorOnly')}</span></button>}
       {touchControls && <><button type="button" className="secondary remote-control-toolbar-button" aria-pressed={touchMode === 'direct'}
         aria-label={t('remote.directTap')} title={t('remote.directTap')} onClick={() => selectTouchMode('direct')}>
-        <Crosshair size={18} aria-hidden="true" /><span>{t('remote.directTap')}</span></button>
+        <span className="t-ico" aria-hidden="true"><Crosshair size={17} strokeWidth={2} /></span><span>{t('remote.directTap')}</span></button>
       <button type="button" className="secondary remote-control-toolbar-button" aria-pressed={touchMode === 'right'}
         aria-label={t('remote.rightClick')} title={t('remote.rightClick')} onClick={() => selectTouchMode('right')}>
-        <Pointer size={18} aria-hidden="true" /><span>{t('remote.rightClick')}</span></button>
+        <span className="t-ico" aria-hidden="true"><Pointer size={17} strokeWidth={2} /></span><span>{t('remote.rightClick')}</span></button>
       <button type="button" className="secondary remote-control-toolbar-button" aria-pressed={touchMode === 'scroll'}
         aria-label={t('remote.scroll')} title={t('remote.scroll')} onClick={() => selectTouchMode('scroll')}>
-        <MoveVertical size={18} aria-hidden="true" /><span>{t('remote.scroll')}</span></button></>}
+        <span className="t-ico" aria-hidden="true"><MoveVertical size={17} strokeWidth={2} /></span><span>{t('remote.scroll')}</span></button></>}
       {!touchControls && keyboardAction}
       {status.clipboard && <button type="button" className="secondary remote-control-toolbar-button" aria-haspopup="dialog"
         aria-label={t('remote.clipboard')} title={t('remote.clipboard')} onClick={event => openDetails('clipboard', event.currentTarget)}>
-        <Clipboard size={18} aria-hidden="true" /><span>{t('remote.clipboard')}</span>
+        <span className="t-ico" aria-hidden="true"><Clipboard size={17} strokeWidth={2} /></span><span>{t('remote.clipboard')}</span>
       </button>}
-      {status.fileTransfer && <button type="button" className="secondary remote-control-toolbar-button" aria-haspopup="dialog"
+      {status.fileTransfer && <button type="button" className="secondary remote-control-toolbar-button remote-control-files-button" aria-haspopup="dialog"
         aria-label={t('remote.files')} title={t('remote.files')} onClick={event => openDetails('files', event.currentTarget)}>
-        <FolderUp size={18} aria-hidden="true" /><span>{t('remote.files')}{activeTransferCount > 0 ? ` (${activeTransferCount})` : remoteFileCount > 0 ? ` (${remoteFileCount})` : ''}</span>
+        <span className="t-ico" aria-hidden="true"><FolderUp size={17} strokeWidth={2} /></span>
+        <span>{t('remote.files')}</span>
+        {fileBadgeCount > 0 && <span className="remote-control-badge" aria-hidden="true">{fileBadgeCount}</span>}
       </button>}
       {systemKeyboardOnly && <button type="button" className="secondary remote-control-toolbar-button"
         aria-expanded={keysOpen} onClick={() => setKeysOpen(!keysOpen)}>
-        <Keyboard size={18} aria-hidden="true" /><span>{t('remote.quickKeys')}</span>
+        <span className="t-ico" aria-hidden="true"><Command size={17} strokeWidth={2} /></span><span>{t('remote.quickKeys')}</span>
       </button>}
       {extraActions}
       <button ref={stopRef} type="button" className="danger remote-control-toolbar-button" onClick={viewer.stop}
-        aria-label={t('remote.stop')} title={t('remote.stop')}><Square size={18} aria-hidden="true" /><span>{t('remote.stop')}</span></button>
+        aria-label={t('remote.stop')} title={t('remote.stop')}><span className="t-ico" aria-hidden="true"><Square size={15} strokeWidth={2.2} /></span><span>{t('remote.stop')}</span></button>
     </div>
     {keysOpen && systemKeyboardOnly && quickKeyStrip}
     {!touchControls && keyboardPanel}
@@ -547,8 +553,14 @@ export function RemoteControlBar({ viewer, status, touchMode, onTouchMode, stopR
     {compact ? <>
       <p className="remote-control-compact-status" role="status">{t('remote.active')}</p>
       {touchControls && !fullscreen && keyboardAction}
-      <button ref={toolsButton} type="button" className={systemKeyboardOnly ? 'remote-control-edge-trigger' : 'secondary remote-control-toolbar-button remote-control-tools-trigger'} aria-expanded={toolsOpen}
-        aria-controls={toolsOpen ? toolPanelId : undefined} aria-label={t('remote.tools')} title={t('remote.tools')}
+      <button ref={toolsButton} type="button"
+        className={systemKeyboardOnly ? 'remote-control-edge-trigger' : 'secondary remote-control-toolbar-button remote-control-tools-trigger'}
+        data-mode-active={activeModeLabel ? 'true' : undefined}
+        data-touch-mode={touchMode}
+        aria-expanded={toolsOpen}
+        aria-controls={toolsOpen ? toolPanelId : undefined}
+        aria-label={activeModeLabel ? `${activeModeLabel} · ${t('remote.tools')}` : t('remote.tools')}
+        title={activeModeLabel ? `${activeModeLabel} · ${t('remote.tools')}` : t('remote.tools')}
         onClick={() => {
           viewer.cancelTextFocus();
           if (toolsOpen) closeTools();
@@ -557,13 +569,13 @@ export function RemoteControlBar({ viewer, status, touchMode, onTouchMode, stopR
             setToolsOpen(true);
           }
         }}>
-        {systemKeyboardOnly ? <EllipsisVertical size={18} aria-hidden="true" /> : <ToolIcon size={18} aria-hidden="true" />}
-        {!fullscreen && <span>{t('remote.tools')}</span>}
+        {systemKeyboardOnly ? <EllipsisVertical size={18} strokeWidth={2} aria-hidden="true" /> : <ToolIcon size={17} strokeWidth={2} aria-hidden="true" />}
+        {!fullscreen && <span>{activeModeLabel ?? t('remote.tools')}</span>}
       </button>
       {showFullscreenButton && <button type="button" ref={fullscreenButtonRef}
-        className="secondary remote-control-toolbar-button"
+        className="secondary remote-control-toolbar-button remote-control-fullscreen-trigger"
         aria-label={t('screen.fullscreen')} title={t('screen.fullscreen')} onClick={onToggleFullscreen}>
-        <Maximize size={18} aria-hidden="true" />
+        <Maximize size={17} strokeWidth={2} aria-hidden="true" />
       </button>}
       {toolsOpen && <div id={toolPanelId} role="group" aria-label={t('remote.tools')} className="remote-control-tool-panel">{controls}</div>}
     </> : controls}
@@ -1310,7 +1322,8 @@ export function useRemoteControlInput({ videoRef, viewer, touchMode, touchContro
       {screenFileDropActive && <div className="remote-control-drop-overlay" role="status">{t('remote.filesScreenDrop')}</div>}
     </div>,
     touchpad: !touchControls || fullscreen || touchMode === 'direct' ? undefined : <div {...inputHandlers} className="remote-control-touchpad" aria-label={t('remote.touchpad')}>
-      <Touchpad size={20} aria-hidden="true" /> {t('remote.touchpad')}
+      <span className="remote-control-touchpad-title" aria-hidden="true"><Touchpad size={18} strokeWidth={2} />{t('remote.touchpad')}</span>
+      <span className="remote-control-touchpad-hint" aria-hidden="true">{t('remote.touchpadHint')}</span>
     </div>
   };
 }
