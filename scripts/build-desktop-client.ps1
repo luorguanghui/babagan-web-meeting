@@ -199,8 +199,11 @@ $displayPicker = Join-Path $source 'DisplayPicker.cs'
 $pickerResource = "/resource:$(Join-Path $source 'display-picker.js'),display-picker.js"
 $shellIdentity = Join-Path $source 'ShellIdentity.cs'
 $desktopTray = Join-Path $source 'DesktopTray.cs'
+$desktopTaskbar = Join-Path $source 'DesktopTaskbar.cs'
 $playerWindow = Join-Path $source 'PlayerWindow.cs'
 $webViewReferences = @("/reference:$(Join-Path $payload 'Microsoft.Web.WebView2.Core.dll')", "/reference:$(Join-Path $payload 'Microsoft.Web.WebView2.WinForms.dll')")
+$wpf = Join-Path (Split-Path $compiler) 'WPF'
+$automationReferences = @("/reference:$(Join-Path $wpf 'UIAutomationClient.dll')", "/reference:$(Join-Path $wpf 'UIAutomationTypes.dll')")
 $personalDevices = Join-Path $source 'PersonalDevices.cs'
 $secureCaptureSrc = Join-Path $source 'native/Babagan.SecureCapture.cpp'
 $secureCaptureObj = Join-Path $buildRoot 'Babagan.SecureCapture.obj'
@@ -213,7 +216,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Desktop privileged service build failed.' }
 if ($LASTEXITCODE -ne 0) { throw 'Desktop privileged agent build failed.' }
 & $compiler @options "/out:$(Join-Path $payload 'Babagan.exe')" @minimal (Join-Path $source 'Bootstrap.cs')
 if ($LASTEXITCODE -ne 0) { throw 'Desktop bootstrap build failed.' }
-& $compiler @options @webViewReferences "/out:$(Join-Path $payload 'Babagan.Client.exe')" "/resource:$key,update-key.json" "/resource:$(Join-Path $source 'runtime-artifacts.json'),webview-runtime.json" $pickerResource @common @remoteControl $displayPicker $shellIdentity $desktopTray $playerWindow $personalDevices (Join-Path $source 'PersonalDeviceWindow.cs') (Join-Path $source 'Helper.cs') (Join-Path $source 'P2pTransport.cs') (Join-Path $source 'Client.cs')
+& $compiler @options @webViewReferences @automationReferences "/out:$(Join-Path $payload 'Babagan.Client.exe')" "/resource:$key,update-key.json" "/resource:$(Join-Path $source 'runtime-artifacts.json'),webview-runtime.json" $pickerResource @common @remoteControl $displayPicker $shellIdentity $desktopTray $desktopTaskbar $playerWindow $personalDevices (Join-Path $source 'PersonalDeviceWindow.cs') (Join-Path $source 'Helper.cs') (Join-Path $source 'P2pTransport.cs') (Join-Path $source 'Client.cs')
 if ($LASTEXITCODE -ne 0) { throw 'Desktop client build failed.' }
 if (-not $SkipTests) {
   $test = Join-Path $buildRoot 'P2pTransportTests.exe'
@@ -238,7 +241,7 @@ if (-not $SkipTests) {
     Copy-Item -LiteralPath (Join-Path $payload $file) -Destination $playerTests.FullName
   }
   $test = Join-Path $playerTests.FullName 'PlayerWindowTests.exe'
-  & $compiler /nologo /target:exe /platform:x64 /utf8output /reference:System.Drawing.dll /reference:System.Windows.Forms.dll @webViewReferences "/win32manifest:$(Join-Path $native 'app.manifest')" "/out:$test" $playerWindow (Join-Path $source 'PlayerWindowTests.cs')
+  & $compiler /nologo /target:exe /platform:x64 /utf8output /reference:System.Drawing.dll /reference:System.Windows.Forms.dll @webViewReferences @automationReferences "/win32manifest:$(Join-Path $native 'app.manifest')" "/out:$test" $playerWindow $desktopTaskbar (Join-Path $source 'PlayerWindowTests.cs') (Join-Path $source 'SharingTaskbarTests.cs')
   if ($LASTEXITCODE -ne 0) { throw 'Player window tests compilation failed.' }
   & $test
   if ($LASTEXITCODE -ne 0) { throw 'Player window maximize and restore tests failed.' }

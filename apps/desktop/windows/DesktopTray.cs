@@ -1,6 +1,7 @@
 using System;
 using System.Drawing;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
@@ -47,11 +48,11 @@ namespace Babagan {
   }
 
   internal sealed class DesktopTray : IDisposable {
+    const int SwRestore = 9;
     readonly Form window;
     readonly NotifyIcon icon;
     readonly ContextMenuStrip menu = new ContextMenuStrip();
     readonly ToolStripMenuItem startup = new ToolStripMenuItem("开机自启");
-    FormWindowState restoreState = FormWindowState.Normal;
     bool restoringWindow;
     bool exiting;
 
@@ -65,33 +66,25 @@ namespace Babagan {
       startup.Click += (_, e) => ToggleStartup();
       icon = new NotifyIcon { Icon = window.Icon ?? SystemIcons.Application, Text = "Babagan 客户端", ContextMenuStrip = menu, Visible = true };
       icon.MouseDoubleClick += (_, e) => { if (e.Button == MouseButtons.Left) ShowWindow(); };
-      window.Resize += OnResize;
     }
 
     internal void ShowWindow() {
       if (restoringWindow) return;
       restoringWindow = true;
       try {
-        // A hidden form can retain its native minimized placement. Show it before
-        // changing WindowState so WinForms applies the restore to the real window.
+        // Show the hidden form before restoring its native placement, including maximized state.
         window.Show();
-        if (window.WindowState == FormWindowState.Minimized) window.WindowState = restoreState;
+        if (window.WindowState == FormWindowState.Minimized) ShowWindow(window.Handle, SwRestore);
         window.Activate();
       } finally { restoringWindow = false; }
     }
 
-    internal void HideToTray() { window.Hide(); }
-
-    void OnResize(object sender, EventArgs e) {
-      if (restoringWindow) return;
-      if (window.WindowState != FormWindowState.Minimized) restoreState = window.WindowState;
-      else if (window.Visible) HideToTray();
-    }
+    [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr handle, int command);
 
     internal bool HideOnUserClosing(FormClosingEventArgs e) {
       if (e.CloseReason != CloseReason.UserClosing || exiting) return false;
       e.Cancel = true;
-      HideToTray();
+      window.Hide();
       return true;
     }
 
@@ -123,7 +116,6 @@ namespace Babagan {
     }
 
     public void Dispose() {
-      window.Resize -= OnResize;
       icon.Dispose();
       menu.Dispose();
     }

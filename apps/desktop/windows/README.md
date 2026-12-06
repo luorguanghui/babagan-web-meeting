@@ -2,7 +2,7 @@
 
 The client uses a native WinForms window with Microsoft WebView2. The meeting UI loads from `https://meet.babagan.cloud`. It uses an authenticated local capture helper and supports NVENC screen sharing over GStreamer WebRTC RTP. The public website also provides a separate native capture component for Edge.
 
-Minimizing or closing the meeting window leaves Babagan running in the Windows notification area. Double-click its icon to restore the same window, or right-click it to enable startup for the current Windows account or exit the client. With startup enabled, Babagan starts in the tray when you sign in. To apply a prepared update immediately, exit from the tray menu and then start Babagan again. [Windows sign-in startup](https://learn.microsoft.com/en-us/windows/win32/setupapi/run-and-runonce-registry-keys)
+Minimizing the meeting window keeps it available from the Windows taskbar. Closing it keeps Babagan running in the notification area. Double-click its tray icon to restore the same window, or right-click it to enable startup for the current Windows account or exit the client. With startup enabled, Babagan starts in the tray when you sign in. To apply a prepared update immediately, exit from the tray menu and then start Babagan again. [Windows sign-in startup](https://learn.microsoft.com/en-us/windows/win32/setupapi/run-and-runonce-registry-keys)
 
 The native updater resolves the HTTPS origin on available Ethernet and Wi-Fi adapters, including the Windows PPPoE interface when the active dial-up entry and its negotiated address match that interface. Each outbound connection is bound to the adapter that resolved the origin. This supports TUN setups that own the default route and return synthetic DNS addresses. Certificate validation and signed update verification use the official Babagan origin. The updater reports a connection error when Windows requires a proxy for the request or no eligible adapter can reach the origin. The home page, API, and signaling connections follow WebView2's Windows routing. [Windows PPPoE connections](https://learn.microsoft.com/en-us/windows/win32/rras/point-to-point-protocol-over-ethernet-connections) · [Windows interface-scoped DNS](https://learn.microsoft.com/en-us/windows/desktop/api/windns/ns-windns-dns_query_request) · [Windows VPN routing](https://learn.microsoft.com/en-us/windows/security/operating-system-security/network-security/vpn/vpn-routing)
 
@@ -33,7 +33,7 @@ The homepage installers since version 0.1.7 embed `scripts/windows-update-public
 
 Only a small manifest check is allowed during active meetings, screen capture, and personal-device sessions. A meeting, capture or personal session cancels an in-progress payload download. Once idle, the client hands a verified update to its bundled launcher, closes cleanly and restarts. The launcher waits for the old process to exit before switching the version pointer and restores window or tray mode. An older client must be exited and reopened once to start the first release with automatic restart.
 
-`DesktopHelper` uses private parent-owned JSONL pipes. The Share screen button opens WebView2's picker for screens, windows and computer audio. On a single display, an approved monitor track can authorize one helper token for that share. Its browser audio and Stop sharing action stay with the chosen source. The WebView2 sharing bar uses the client's taskbar grouping identity. The helper stops the matching capture when screen permission ends. External HTTPS navigation opens in the system browser. Camera and microphone requests use an explicit native permission prompt.
+`DesktopHelper` uses private parent-owned JSONL pipes. The Share screen button opens WebView2's picker for screens, windows and computer audio. On a single display, an approved monitor track can authorize one helper token for that share. Its browser audio and Stop sharing action stay with the chosen source. WebView2 creates the sharing bar as a separate top-level window, so Windows can give it its own taskbar button. The client removes that button with the Windows Shell while the sharing bar and its Stop sharing control stay visible. The helper stops the matching capture when screen permission ends. External HTTPS navigation opens in the system browser. Camera and microphone requests use an explicit native permission prompt.
 
 Remote assistance requires a single, unrotated shared display and a direct P2P connection. A modeless Windows prompt grants one per-request input lease. The native Stop button and the `Ctrl+Alt+F11` hotkey, when registered, end it locally. The watchdog expires the lease after five seconds without a heartbeat. Capture loss, display changes, and Windows session changes also revoke it.
 
@@ -50,3 +50,11 @@ The build tests update verification and rollback, remote control authorization, 
 ```
 
 This checks dependency reuse and starts/stops the actual helper without requesting frames. Performance acceptance must additionally run the existing synthetic 1080p60 pipeline in WebView2, including background/minimized windows and DXGI recovery; a successful build or smoke test does not establish a framerate claim.
+
+The build runs the taskbar and tray window lifecycle tests. Run the WebView2 sharing regression on a signed-in Windows desktop after building with tests enabled:
+
+```powershell
+./output/desktop-client/player-tests/PlayerWindowTests.exe --sharing-taskbar ./output/desktop-client
+```
+
+The fixture opens a local page and a synthetic source on an isolated Windows desktop, uses the native picker, and checks that only the WebView2 sharing notification is selected for taskbar removal. It invokes the notification's Stop sharing button and checks that the track ends and the window is destroyed. The isolated desktop has no Explorer taskbar.

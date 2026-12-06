@@ -59,6 +59,7 @@ namespace Babagan {
     readonly Label status = new Label();
     readonly LinkLabel serviceAction = new LinkLabel();
     readonly DesktopTray tray;
+    readonly SharingTaskbar sharingTaskbar = new SharingTaskbar(DesktopTaskbar.RemoveButton);
     readonly EventWaitHandle open; readonly System.Windows.Forms.Timer poll;
     readonly DisplayPicker displayPicker;
     readonly P2pTransport p2p;
@@ -193,6 +194,8 @@ namespace Babagan {
     }
 
     protected override void WndProc(ref Message message) {
+      if (message.Msg == DesktopTaskbar.CreatedMessage && DesktopTaskbar.CreatedMessage != 0 && sharingTaskbar != null)
+        sharingTaskbar.Refresh();
       if (remoteCaption != null) {
         bool pressing = remoteCaption.IsPressed;
         bool down = RemoteCaptionButtons.IsDown(message.Msg);
@@ -223,7 +226,8 @@ namespace Babagan {
           message.Result = IntPtr.Zero;
           if (action != 0) Ui(() => {
             if (!remoteControl.HasActiveGrant()) return;
-            if (action == RemoteCaptionButtons.Minimize || action == RemoteCaptionButtons.Close) tray.HideToTray();
+            if (action == RemoteCaptionButtons.Minimize) WindowState = FormWindowState.Minimized;
+            else if (action == RemoteCaptionButtons.Close) Close();
             else WindowState = WindowState == FormWindowState.Maximized ? FormWindowState.Normal : FormWindowState.Maximized;
           });
           return;
@@ -275,6 +279,7 @@ namespace Babagan {
         await web.EnsureCoreWebView2Async(environment);
         if (closing) return;
         ObservePlayerFullscreen(web.CoreWebView2);
+        web.CoreWebView2.ScreenCaptureStarting += (_, e) => sharingTaskbar.Observe(web.CoreWebView2.BrowserProcessId);
         web.CoreWebView2.Settings.AreHostObjectsAllowed = false;
         web.CoreWebView2.Settings.AreDevToolsEnabled = false;
         web.CoreWebView2.Settings.IsStatusBarEnabled = false;
@@ -617,7 +622,7 @@ namespace Babagan {
     }
     Task<bool> RestartForUpdate(CancellationToken token) {
       return UpdateRestart.Request(AppDomain.CurrentDomain.BaseDirectory, () => !closing && !UpdateBusy(),
-        () => !Visible || WindowState == FormWindowState.Minimized, tray.Exit, token);
+        () => !Visible, tray.Exit, token);
     }
     protected override void Dispose(bool disposing) {
       if (disposing && !resourcesDisposed) {
@@ -627,7 +632,7 @@ namespace Babagan {
         p2p.Dispose();
         SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged; SystemEvents.SessionSwitch -= OnSessionSwitch;
         displayPicker.Stop(null, false); captureStartup.Dispose(); remoteControl.Dispose(); cancel.Cancel();
-        helper.Dispose(); privilegedHost.Dispose(); poll.Dispose(); open.Dispose(); tray.Dispose(); web.Dispose(); cancel.Dispose();
+        helper.Dispose(); privilegedHost.Dispose(); poll.Dispose(); open.Dispose(); tray.Dispose(); sharingTaskbar.Dispose(); web.Dispose(); cancel.Dispose();
       }
       base.Dispose(disposing);
     }

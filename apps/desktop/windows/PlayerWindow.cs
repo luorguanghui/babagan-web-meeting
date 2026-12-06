@@ -1,6 +1,5 @@
 using System;
 using System.Drawing;
-using System.Runtime.InteropServices;
 using System.Windows.Forms;
 using Microsoft.Web.WebView2.Core;
 
@@ -180,26 +179,7 @@ namespace Babagan {
         (fullscreen != null || WindowState == FormWindowState.Maximized);
       if (cover == taskbarCovered) return;
       taskbarCovered = cover;
-      try {
-        var taskbar = (ITaskbarList2)new TaskbarList();
-        try {
-          taskbar.HrInit();
-          taskbar.MarkFullscreenWindow(Handle, cover);
-        } finally { Marshal.FinalReleaseComObject(taskbar); }
-      } catch (COMException) { /* Explorer can be unavailable during a session switch. */ }
-    }
-
-    [ComImport, Guid("56FDF344-FD6D-11D0-958A-006097C9A090")]
-    class TaskbarList { }
-
-    [ComImport, Guid("602D4995-B13A-429B-A66E-1935E44F4317"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    interface ITaskbarList2 {
-      void HrInit();
-      void AddTab(IntPtr hwnd);
-      void DeleteTab(IntPtr hwnd);
-      void ActivateTab(IntPtr hwnd);
-      void SetActiveAlt(IntPtr hwnd);
-      void MarkFullscreenWindow(IntPtr hwnd, [MarshalAs(UnmanagedType.Bool)] bool fullscreen);
+      DesktopTaskbar.MarkFullscreenWindow(Handle, cover);
     }
 
     protected override void Dispose(bool disposing) {

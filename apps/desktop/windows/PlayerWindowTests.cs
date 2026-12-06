@@ -13,7 +13,9 @@ namespace Babagan {
     [STAThread] static int Main(string[] args) {
       Application.EnableVisualStyles();
       try {
-        if (args.Length == 2 && args[0] == "--webview") CheckWebViewFullscreen(args[1]);
+        if (args.Length == 2 && args[0] == "--sharing-taskbar") SharingTaskbarTests.RunIsolated(args[1]);
+        else if (args.Length == 2 && args[0] == "--sharing-taskbar-child") SharingTaskbarTests.RunWebView(args[1]);
+        else if (args.Length == 2 && args[0] == "--webview") CheckWebViewFullscreen(args[1]);
         else CheckMaximize();
         return 0;
       } catch (Exception error) {
@@ -37,6 +39,12 @@ namespace Babagan {
             "The maximized client covers the monitor on the sides and bottom. Client: " + client + ", window: " + window.Bounds + ", monitor: " + screen.Bounds);
           Check(window.RestoreButton.Visible && window.RestoreButton.AccessibleName == "向下还原" && window.ShowInTaskbar,
             "The maximized window retains a discoverable Restore action and a taskbar entry.");
+          window.CaptionButton("最小化").PerformClick();
+          Check(window.Visible && window.ShowInTaskbar && window.WindowState == FormWindowState.Minimized,
+            "The maximized window's custom minimize button leaves it in the taskbar.");
+          SendMessage(window.Handle, 0x0112, new IntPtr(0xf120), IntPtr.Zero);
+          Check(window.WindowState == FormWindowState.Maximized && window.RestoreButton.Visible,
+            "The taskbar restores the maximized window and its custom caption.");
           SendMessage(window.Handle, 0x0112, new IntPtr(0xf120), IntPtr.Zero); // SC_RESTORE
           Application.DoEvents();
           Check(window.Bounds == normal && window.FormBorderStyle == FormBorderStyle.Sizable && !window.RestoreButton.Visible,
@@ -144,8 +152,9 @@ namespace Babagan {
       internal readonly WebView2 Web = new WebView2 { Dock = DockStyle.Fill };
       internal readonly Control Footer = new Panel { Dock = DockStyle.Bottom, Height = 28 };
       internal bool NoActivation;
-      internal Button RestoreButton { get { return Controls.OfType<Panel>().SelectMany(control => control.Controls.OfType<Button>())
-        .Single(button => button.AccessibleName == "向下还原"); } }
+      internal Button RestoreButton { get { return CaptionButton("向下还原"); } }
+      internal Button CaptionButton(string name) { return Controls.OfType<Panel>().SelectMany(control => control.Controls.OfType<Button>())
+        .Single(button => button.AccessibleName == name); }
 
       internal Fixture() {
         Text = "Babagan player fullscreen test";
