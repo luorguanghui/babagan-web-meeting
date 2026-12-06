@@ -4,13 +4,17 @@
 
 ## 当前版本与安装
 
-2026-12-02（香港时间）发布了 **Windows 0.1.33（发布序号 34）** 和对应 Web，构建提交为 `5d4a58a91cd62cc3a69ca4ee2e2057c4e4293116`。Windows 远控输入移出客户端 WebView2 界面线程，高权限 Agent 在独立线程执行输入。Web 走 `--web-only` 更新，日志 API 构建为 `f4505c4b0d98da77d6b17345f51c59edcee9bc03`。Android 稳定版为 0.1.6（发布序号 7）。 [Windows 0.1.33 安装包](https://meet.babagan.cloud/downloads/clients/windows/0.1.33/BabaganClientSetup-0.1.33.exe) · [发布交接](babagan-handoff.md#接手基线)
+截至 2026-12-06（香港时间），Windows 稳定版为 **0.1.62（发布序号 63）**，Android 稳定版为 **0.1.13（发布序号 14）**。Web 可以独立部署，客户端主窗口加载站点最新页面。以后发布时从各自公网签名清单读取当前序号，再分配更高序号与新版本号。 [Windows 安装包](https://meet.babagan.cloud/downloads/clients/windows/0.1.62/BabaganClientSetup-0.1.62.exe) · [Android APK](https://meet.babagan.cloud/downloads/clients/android/0.1.13/Babagan.apk) · [现网构建交接](babagan-handoff.md#接手基线)
 
-已安装高权限远控服务的受控端，退出客户端后运行完整安装器，勾选“同时安装高权限远控服务”并确认 UAC，以更新系统服务和 Agent。重开受控端客户端后重新进会、共享并授予远控。生产已验证签名清单和发布证明，安装器与更新 ZIP 的 HTTP HEAD 状态、长度与发布清单一致。真实 Windows 设备上的高权限远控复测仍待完成，重点检查点击会议内容及空白区域后授权是否保持。
+如需同步更新 Windows 高权限远控服务和 Agent，在受控端退出客户端后运行完整安装器，勾选安装高权限远控服务并按提示确认 UAC。更新后检查受控端授权、远控端输入和本地停止。
+
+### Windows 0.1.33 发布记录
+
+2026-12-02 发布 Windows 0.1.33（序号 34），构建提交为 `5d4a58a91cd62cc3a69ca4ee2e2057c4e4293116`。该版将 Windows 远控输入移出 WebView2 界面线程，高权限 Agent 在独立线程执行输入。
 
 ### Windows 0.1.32 发布记录
 
-Windows 0.1.32（发布序号 33）的构建提交为 `f4505c4b0d98da77d6b17345f51c59edcee9bc03`，涉及原生 AV1 码率恢复和诊断。其签名发布材料与 0.1.33 并存，供交接时验签和追溯。 [离线验证方法](babagan-handoff.md#签名材料与本地留存)
+Windows 0.1.32（发布序号 33）的构建提交为 `f4505c4b0d98da77d6b17345f51c59edcee9bc03`，涉及原生 AV1 码率恢复和诊断。当时的签名发布材料与 0.1.33 一并归档。 [签名材料留存](babagan-handoff.md#签名材料与本地留存)
 
 ### 较早的发布记录
 
@@ -106,7 +110,7 @@ Windows 发布器和安装器使用可信检出中的 `scripts/windows-update-pu
 
 ## 首次启用持久下载目录
 
-此步骤只需在引入下载卷时执行一次。默认宿主目录是 `/opt/babagan-web-meeting/var/downloads`；`infra/client-downloads.override.yml` 只向 `web` 容器添加 `/srv/downloads:ro` 挂载。此挂载会遮盖镜像内同一路径，所以先复制**当前运行容器中的完整下载目录**，包括原生分享组件、旧安装器以及 `runtime/`，再启用挂载。不要用空目录直接覆盖。
+首次装好应用或换机时先核对完整下载种子，迁移现站时按[跨主机迁移](server-migration.md)备份整个下载根目录。此步骤只需在引入下载卷时执行一次。默认宿主目录是 `/opt/babagan-web-meeting/var/downloads`；`infra/client-downloads.override.yml` 只向 `web` 容器添加 `/srv/downloads:ro` 挂载。此挂载会遮盖镜像内同一路径，所以先复制**当前运行容器中的完整下载目录**，包括原生分享组件、旧安装器以及 `runtime/`，再启用挂载。不要用空目录直接覆盖。
 
 下面以 Debian 服务器的既有项目为例。保持实际运行的 Compose 文件链和生产 env 文件；不得用基础 compose 文件覆盖现有部署覆盖项。命令中的 `docker cp` 从运行中的只读下载目录取种子，`cp -a -n` 保留宿主目录已有文件，不删除或覆盖它们。
 
@@ -180,6 +184,8 @@ node scripts/prepare-client-release.mjs --android-only --sequence $releaseSequen
 ## 服务器验证与发布
 
 将完整目录上传到公开下载目录之外的暂存区，例如 `/opt/babagan-web-meeting/var/client-staging/windows-9`。服务器需要 Python 3.10+ 和 `openssl`。上传使用归档时，先与本地 SHA-256 比对，再解包到暂存区。
+
+首次部署后若只有 `current-release.env`，使用该记录确认的本机检出及其配套公钥，直到首次增量更新写入 `current-update.json`。已有增量发布时按下面的命令定位可信源码。
 
 生产主检出不一定等于当前网页发布版本。应使用部署记录指向的受信任源码目录中的发布器与公钥；下面从现有发布记录定位它，不使用待发布包中的代码或公钥。首次下载卷迁移已经完成，后续客户端发布无需重启网页容器。
 

@@ -20,6 +20,10 @@ If `update-pending.json` remains, retain its referenced source, backup and logs 
 
 The guarded `.env` record procedure below belongs to `scripts/deploy.sh`, for first/full deployments. Full updates reject running images that differ from the recorded baseline and refuse an unresolved `update-pending.json`. Activation and rollback output is retained in protected logs; if both fail, `failure.json` retains both causes.
 
+## Host migration evidence
+
+Record the source site's Web and API commits, the target site's new release record, the DNS records before and after cutover, and the source-write stop time. Record both the final source SQLite backup and the target's pre-restore backup, including their verified SHA-256 files. Keep the original signed download manifests alongside the checksum for the full download archive. Record when the target first accepted user writes so a DNS rollback can preserve the authoritative database. [Migration procedure](server-migration.md)
+
 ## Required preflight evidence
 
 | Gate | Evidence to preserve | Status |

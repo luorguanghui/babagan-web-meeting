@@ -2,41 +2,28 @@
 
 ## 接手基线
 
-截至 2026-12-02（香港时间），接手前先获取最新 `origin/main`，用 `git status --short --branch` 和 `git worktree list` 检查本地状态，保留现有参考资料和其他工作树中的未提交改动。
+2026-12-06（香港时间）复核的生产版本如下。后续以服务器发布记录和公网签名清单为准。接手源码先更新 `origin/main` 并确认本机的工作树和未提交改动。
 
-| 用途 | Web 构建 | 日志 API 构建 | Windows | 发布序号 | Windows 构建 |
-| --- | --- | --- | --- | ---: | --- |
-| 生产当前 | `5d4a58a91cd62cc3a69ca4ee2e2057c4e4293116` | `f4505c4b0d98da77d6b17345f51c59edcee9bc03` | 0.1.33 | 34 | `5d4a58a91cd62cc3a69ca4ee2e2057c4e4293116` |
-| 上一签名发布 | `f4505c4b0d98da77d6b17345f51c59edcee9bc03` | `f4505c4b0d98da77d6b17345f51c59edcee9bc03` | 0.1.32 | 33 | `f4505c4b0d98da77d6b17345f51c59edcee9bc03` |
+| 运行项 | 版本／序号 | 构建提交 |
+| --- | --- | --- |
+| Web | 仅 Web 更新 | `303dc8576f567109b0bfccb115b33baf12f0b1e4` |
+| API | 沿用现有运行镜像 | `46ad0832a1d3d36a1fd9bdb50c9057cb9407823b` |
+| Windows 稳定渠道 | 0.1.62／63 | `94eafe57f52aca0b4e5b3a11071a391467373f2a` |
+| Android 稳定渠道 | 0.1.13／14 | `7a67fc75fc7533ba18433f3cd4209f0711adc8eb` |
 
-本次站点更新使用 `--web-only`，公网入口为 `/assets/index-DcsrTZH9.js`。Android 继续从原签名渠道提供 0.1.6（发布序号 7）。接手时以部署根目录的 `var/releases/current-update.json` 和公网状态为准。 [健康检查](https://meet.babagan.cloud/health/ready) · [Windows 签名更新清单](https://meet.babagan.cloud/downloads/clients/windows-current/stable.json) · [公开发布证明](https://meet.babagan.cloud/downloads/clients/windows-current/release-proof.json) · [Android 签名更新清单](https://meet.babagan.cloud/downloads/clients/android/stable.json)
-
-历史 Windows 0.1.23（序号 24）的 Web、日志 API 和客户端构建为 `40de642`，部署记录为 `var/releases/update-20261130T182002Z-2632145/release.json`。此前 Windows 0.1.22（序号 23）的 Web 和客户端构建为 `64188c3`，日志 API 为 `8704ddc`。 [原生 RTP 历史发布记录](gstreamer-native-rtp.md#生产发布)
+生产目录示例为 `/opt/babagan-web-meeting`。本次 Web 提交的发布证据在 `var/releases/update-20261205T201003Z-426768/release.json`，公网入口为 `/assets/index-h8D7_Qod.js`。当次部署验证了 Web 文件哈希及五服务健康，API、Caddy、LiveKit 和 coturn 保留原容器。查阅[生产健康检查](https://meet.babagan.cloud/health/ready)、[Windows 发布证明](https://meet.babagan.cloud/downloads/clients/windows-current/release-proof.json)、[Android 发布证明](https://meet.babagan.cloud/downloads/clients/android-current/release-proof.json)。
 
 ## 签名材料与本地留存
 
-发布机的**主仓库**下有两套已验签归档。路径相对主仓库根目录，可独立于当前 Codex 工作树保留。
+- 将 Windows、Android 稳定渠道的签名元数据与其引用的原始制品一起归档，记录版本、发布序号、公钥 ID 和哈希；位置以发布机的实际受限备份为准。生产下载挂载目录另含旧渠道、原生分享组件和运行时镜像资源，迁移时完整保存。
+- Windows 更新公钥 ID 为 `babagan-ef6f227fa1e57bfc`，Android 更新公钥 ID 为 `babagan-a487661ba62b6601`。对应私钥与 Android 安装签名密钥保留在发布机和受限备份。分发站使用固定公钥校验原有签名。 [发布流程和签名材料](client-releases.md#文件和信任边界)
+- 在独立暂存目录使用发布器的 `--dry-run` 校验传输归档。已安装客户端保存发布序号，高序号回退版本需从恢复后的源码构建并用同一身份签名。Web/API 回滚使用本次安装的受保护发布记录。 [预检和发布](client-releases.md#服务器验证与发布) · [服务器迁移](server-migration.md)
 
-- `output/windows-signed-releases/0.1.33/clients/` 保存当前安装器、`client.zip` 和四份 `windows-current` 元数据。
-- `output/windows-signed-releases/0.1.32/clients/` 保存上一版同样的六份材料。
+## 历史排障记录
 
-这两套归档由 Git 忽略。当前 Windows 签名身份为 `babagan-ef6f227fa1e57bfc`，使用仓库内固定的公钥。私钥保留在原发布机受限目录，默认位置为 `%LOCALAPPDATA%/Babagan/signing/windows-update-private.pem`。指定 `BABAGAN_WINDOWS_UPDATE_KEY` 时使用已有受保护路径。已用公钥匹配校验核对现有签名身份。发布包或交接文件只收录公钥、签名清单和产物。历史 Windows／Android 联合渠道继续使用其已有公钥。 [Windows 公钥](../../scripts/windows-update-public-key.json) · [签名与发布流程](client-releases.md#文件和信任边界)
+2026-12-02 的 Windows 0.1.33（序号 34）、Web `5d4a58a` 与 API `f4505c4` 属于历史基线。以下实测说明按实际硬件和测试版本解读。
 
-在主仓库可用现有发布器做离线核验。下面的 `--downloads-root` 指向独立的本地预检路径。
-
-```powershell
-$check = Join-Path (Resolve-Path 'output').Path 'offline-client-release-check'
-$openssl = 'C:/Program Files/Git/usr/bin/openssl.exe'
-foreach ($version in '0.1.32', '0.1.33') {
-  $clients = "output/windows-signed-releases/$version/clients"
-  python -B scripts/publish-client-release.py $clients --windows-only --dry-run --openssl $openssl --downloads-root $check
-  if ($LASTEXITCODE -ne 0) { throw "Windows release verification failed for $version" }
-}
-```
-
-预检应分别返回序号 33、34，各有两个产物。它校验 RSA 签名、发布证明、目录路径以及安装包和更新包的摘要。执行新发布时从稳定清单读取当前序号，分配更高序号和新版本，沿用现有公钥身份。已升级客户端会拒绝较低序号，因此原生客户端需要回滚时，用恢复后的源码构建更高版本并重新签名。网页和 API 的回滚使用对应受保护发布记录。 [构建下一版](client-releases.md#构建和签名-windows-下一版本) · [服务器更新流程](../04-deployment-and-operations.md#4-已有服务器一键更新)
-
-## 实测与下一步定位
+### 实测与定位
 
 - Windows 0.1.33 的本地回归覆盖远控输入排队、停止与失效路径。生产已核对签名清单及发布证明，并通过 HTTP HEAD 核对安装器与更新 ZIP 的响应和长度。完整产物的 SHA-256 在发布前核对。
 - 已安装高权限远控服务的受控 Windows 端需运行 0.1.33 完整安装器，保留高权限远控服务选项并确认 UAC。安装器完成后启动客户端，重新进入会议并授权远控。仍需在真实设备上复测普通会议内容或空白区域的点击，确认连续点击后授权保持，并检查本地停止仍可撤销。 [Windows 0.1.33 安装包](https://meet.babagan.cloud/downloads/clients/windows/0.1.33/BabaganClientSetup-0.1.33.exe)

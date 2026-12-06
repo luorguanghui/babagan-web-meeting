@@ -1,20 +1,19 @@
 # Babagan 轻量会议系统
 
-面向单个 4–5 人会议的自托管网页应用，仅提供实时语音、单人屏幕共享和电脑声音共享。系统不包含摄像头、聊天、录制、文件传输或其他协作功能。
+面向单个 4–5 人会议的自托管应用，提供实时语音、单人屏幕共享和电脑声音共享。原生客户端支持经授权的会议远程协助和个人设备远控，部分受支持的远控会话可使用剪贴板和文件传输。
 
 普通网页默认使用浏览器编码，默认请求 H.264。共享者也可选择 Cloudflare SFU，只上行一份屏幕视频和电脑声音，所有观看者从 SFU 订阅。选定 60 fps 档位后，网页向已授权的采集源请求该帧率，实际帧率以统计为准。
 
 Windows 客户端可用 DXGI 原生整屏采集。有兼容 NVIDIA GPU 时，原生自动模式通过 NVENC 和 GStreamer WebRTC RTP 依次尝试 AV1、H.265 和 H.264，具体取决于发送端硬件和接收端的协商结果。共享期间可在 WebRTC 统计中查看实际编码和传输路径。[Windows 原生共享说明](docs/runbooks/native-capture-user-guide.md)
 
-## 已确认的部署环境
+## 部署与迁移
 
-- 阿里云轻量应用服务器，华中 1（武汉）
-- Debian 12.10 或 Debian 13.x，2 核 CPU、2 GiB 内存、40 GiB 系统盘
-- 峰值公网带宽 200 Mbps，无固定月流量额度
-- 域名：`babagan.cloud`
-- `meet.babagan.cloud`：DNS only，HTTPS/WSS 直连 Caddy，用于网页、API 和 P2P 信令
-- `rtc.babagan.cloud`：DNS only，用于 LiveKit HTTPS/WSS 信令
-- `turn.babagan.cloud`：DNS only，用于 TURN/UDP
+参考环境为 Debian 12／13、Docker Engine 与 Compose v2。生产使用 `meet.babagan.cloud`（Web/API）、`rtc.babagan.cloud`（LiveKit）和 `turn.babagan.cloud`（coturn），均为 DNS only。
+
+- [空白主机首次部署](docs/04-deployment-and-operations.md#3-从零部署-debian-12--debian-13)
+- [保留数据库和签名下载的跨主机迁移](docs/runbooks/server-migration.md)
+- [客户端签名发布](docs/runbooks/client-releases.md)
+- [当前生产版本与交接](docs/runbooks/babagan-handoff.md#接手基线)
 
 ## 已有服务器一键更新
 
@@ -44,7 +43,7 @@ sudo bash scripts/update.sh --app-dir /opt/babagan-web-meeting
 12. [当前发布与排障交接](docs/runbooks/babagan-handoff.md)
 13. [发布后本机清理](docs/runbooks/local-cleanup.md)
 
-部署操作从 [部署与运维](docs/04-deployment-and-operations.md) 开始：其中分别说明已有服务器更新和 Debian 12/13 空白服务器首次部署；[部署证据记录](docs/runbooks/deployment-record.md) 与 [回滚记录](docs/runbooks/rollback-record.md) 用于保存目标服务器证据和受保护恢复记录。
+[部署与运维](docs/04-deployment-and-operations.md) 汇总各场景的操作入口。[部署证据模板](docs/runbooks/deployment-record.md) 与 [回滚记录模板](docs/runbooks/rollback-record.md) 用于填写目标服务器证据，实际记录保留在服务器受保护目录中。
 
 ## 核心技术决策
 
@@ -68,7 +67,7 @@ Windows 10/11 的 Chrome 和 Edge 可作为网页收发端，也可以使用原�
 
 ## P2P 远程协助
 
-1. 被控电脑使用官网当前版 Windows 客户端加入会议。在 P2P 模式下点 **共享屏幕**，选择一块未旋转的整屏，可同时勾选电脑声音。被控电脑已装过高权限远控服务时，运行新版安装器，保留高权限服务选项并在本机确认 Windows UAC。[Windows 0.1.33 安装包](https://meet.babagan.cloud/downloads/clients/windows/0.1.33/BabaganClientSetup-0.1.33.exe)
+1. 被控电脑使用官网当前版 Windows 客户端加入会议。在 P2P 模式下点 **共享屏幕**，选择一块未旋转的整屏，可同时勾选电脑声音。被控电脑已装过高权限远控服务时，运行新版安装器，保留高权限服务选项并在本机确认 Windows UAC。[官网下载 Windows 客户端](https://meet.babagan.cloud/#downloads)
 2. 主控从电脑或手机加入同一会议，等共享画面建立 P2P 直连，再点画面下方的 **请求远控**。被控电脑屏幕中央会显示确认框，每次连接需要本人点击 **允许远程控制**。
 3. 电脑主控可在画面上移动鼠标、点击、拖拽、滚动和使用键盘。手机全屏时直接滑动画面移动鼠标，单点或双点在触点处点击，长按后滑动可拖拽。非全屏时，画面下方的 **触控板** 用于移动虚拟光标，点击和长按作用在当前光标处。可用 **右键** 或 **滚动** 切换触控模式，用 **键盘** 发送文字或常用按键。电脑按 `Shift+Esc` 可退出画面的键盘焦点。
 4. 双方都能停止远控。被控电脑可以使用屏幕顶部的 **停止远程控制**，或在提示显示快捷键时按 `Ctrl+Alt+F11`。停共享、离开会议、屏幕连接切换或失去连接后，再次远控需要重新同意。远控过程中，仍能解码的画面卡顿或丢包会保留当前直连。
@@ -81,6 +80,6 @@ Windows 10/11 的 Chrome 和 Edge 可作为网页收发端，也可以使用原�
 
 ## 客户端与主页
 
-主页提供网页入口、Windows **0.1.33**（发布序号 **34**）、Android **0.1.6** 和供 Edge 使用的高质量共享组件。Windows 0.1.33 修复了高权限远控输入同步阻塞会议窗口、可能触发桥接超时的问题。网页的接收端统计显示实际接收视频码率和平均抖动缓冲时长。模拟回归已通过，受控电脑上点击会议页面的实际场景仍待复测。[客户端下载](https://meet.babagan.cloud/#downloads) · [当前发布与验收记录](docs/runbooks/babagan-handoff.md)
+主页提供 Web 入口、Windows 和 Android 客户端，以及 Windows 原生共享组件。现行版本由两个签名渠道提供。Web 页面调整可独立部署，涉及原生采集、签名更新或高权限服务时需要发布对应客户端包。 [客户端下载](https://meet.babagan.cloud/#downloads) · [当前发布与验收记录](docs/runbooks/babagan-handoff.md)
 
-官网 Windows 0.1.7 起使用 `windows-current/stable.json` 的独立签名渠道。客户端在空闲时下载签名更新，下次启动启用。旧签名渠道通过当前安装器迁移。自动更新覆盖用户目录中的客户端，系统级高权限服务由安装器经 UAC 授权升级。Android 0.1.6 上的远控和接收端统计随网页更新，关闭并重新打开 App 后进入会议。[发布与软件包说明](docs/runbooks/client-releases.md) · [手机验收步骤](docs/runbooks/android-client-testing.md)
+稳定客户端通过各自的签名清单检查更新。Windows 客户端在可安全切换时自动安装已下载的更新并重启。系统级高权限远控服务由完整安装器经 UAC 授权升级。Android 客户端重新打开后加载最新网页。 [发布与软件包说明](docs/runbooks/client-releases.md) · [手机验收步骤](docs/runbooks/android-client-testing.md)

@@ -1,13 +1,15 @@
 # 部署与运维
 
-本文件是 Babagan 的主部署指南，覆盖两条路径：
-
-- **已有服务器更新**：服务器已有 Docker、Compose、生产环境文件和当前 release 记录。
-- **从零部署**：全新的 Debian 12 或 Debian 13 服务器，没有 API 数据卷和当前发布记录。
+| 场景 | 操作入口 |
+| --- | --- |
+| 全新的 Debian 12 / 13 主机 | [从零部署](#3-从零部署-debian-12--debian-13)，使用 `deploy.sh --bootstrap-empty` |
+| 保留账号、设备和下载渠道换主机 | [跨主机迁移](runbooks/server-migration.md)，在新站建立发布基线后恢复数据库与下载目录 |
+| 同一生产站更新 Web 或 API | [增量更新](#4-已有服务器一键更新)，只改 Web 时使用 `--web-only` |
+| 发布 Windows／Android 原生包 | [客户端签名发布](runbooks/client-releases.md)，使用已挂载的持久下载目录 |
 
 默认域名是 meet.babagan.cloud、rtc.babagan.cloud、turn.babagan.cloud。命令中的 APP_DIR、TARGET_IP、TURN_RELAY_IP 和仓库地址必须替换成目标环境值。真实密码、Token、API secret 和公网 IP 只放在服务器受保护文件中，不进入 Git、命令历史或本文档。
 
-当前 Windows 稳定版为 **0.1.33**（发布序号 **34**）。网页与 Windows 安装包使用提交 `5d4a58a91cd62cc3a69ca4ee2e2057c4e4293116`，API 使用提交 `f4505c4b0d98da77d6b17345f51c59edcee9bc03`。按目标服务核对实际运行版本。[当前发布与排障交接](runbooks/babagan-handoff.md)
+现网 Web、API 和双端安装包可以来自不同提交。运维前分别检查 `var/releases/current-update.json` 的 `serviceCommits` 与公网签名发布清单。最近一次核验的版本见[当前发布与排障交接](runbooks/babagan-handoff.md#接手基线)。
 
 ## 1. 拓扑和固定约束
 
@@ -22,9 +24,9 @@
 | 首次／完整部署 | scripts/deploy.sh（受保护 release 事务） |
 | 数据 | Docker volume babagan-meeting_api-data 中的 SQLite |
 
-Compose 服务：caddy（80/443、ACME、反代）、api（内部 3000）、livekit（7880、7881、UDP 443、50000–60000）、coturn（3478、5349、49160–49200）和 web（内部 8080）。
+Compose 服务包括 Caddy（80/443、ACME、反代）、API（内部 3000、可选 UDP 地址见证）、LiveKit（7880、7881、UDP 443、50000–60000）、coturn（3478、5349、49160–49200）及 Web（内部 8080）。
 
-公网入站只允许 TCP 22、80、443、3478、5349、7881，以及 UDP 443、3478、49160–49200、50000–60000。LiveKit 7880 只允许 Docker bridge 内部 API/Caddy 访问，不加入公网安全组。禁止公开 API 3000、SQLite、7880、Docker 管理端口和监控端口。
+基础公网入站为 TCP 80、443、3478、5349、7881，以及 UDP 443、3478、49160–49200、50000–60000。TCP 22 按管理来源限制。启用项目 UDP 地址见证时，还需放行证据中列明的见证 UDP 端口，默认示例为 3479。LiveKit 7880 只允许 Docker bridge 内部 API/Caddy 访问，不加入公网安全组。禁止公开 API 3000、SQLite、7880、Docker 管理端口和监控端口。
 
 ## 2. 共同准备
 
@@ -141,7 +143,11 @@ git status --short
 
 ## 3. 从零部署 Debian 12 / Debian 13
 
-本节只适用于没有 current-release.env、没有 babagan-meeting_api-data volume、没有运行中的 Babagan Compose 栈。已有任一项时改用第 4 节，不得添加 --bootstrap-empty。
+本节适用于没有当前发布记录、没有 `babagan-meeting_api-data` 数据卷、没有运行中 Babagan 栈的新主机。已有栈走第 4 节，迁移旧数据走[跨主机迁移](runbooks/server-migration.md)。
+
+执行顺序为安装依赖、检出已审查提交、填生产配置及密钥、设置 DNS 与防火墙、准备 Caddy/TURN 证书、运行 `deploy.sh --bootstrap-empty`、再接入持久下载目录并验收。恢复数据时，先完成目标站空库发布，之后在维护窗口恢复 SQLite。
+
+仓库中的完整部署脚本、Caddy 路由、下载清单和已发行客户端绑定 `babagan.cloud` 上的域名。保留这些域名的换机可复用现有签名包。部署自己的其他域名时，需要一起复核服务端域名检查、Caddy 与 LiveKit/TURN 地址、客户端的可信源及下载验签 URL、Android 应用链接配置，并重新构建对应客户端。修改 `.env.production` 中的 URL 只覆盖部分设置。
 
 ### 3.1 安装依赖
 
@@ -149,7 +155,7 @@ Docker Engine 建议按 [Docker 官方 Debian 安装说明](https://docs.docker.
 
 ~~~bash
 sudo apt-get update
-sudo apt-get install -y ca-certificates curl git sqlite3 iproute2 ufw openssl
+sudo apt-get install -y ca-certificates curl git python3 sqlite3 iproute2 ufw openssl util-linux
 sudo install -m 0755 -d /etc/apt/keyrings
 sudo curl -fsSL https://download.docker.com/linux/debian/gpg -o /etc/apt/keyrings/docker.asc
 sudo chmod a+r /etc/apt/keyrings/docker.asc
@@ -373,6 +379,19 @@ Host firewall: TCP 80,443,3478,5349,7881; UDP 443,3478,49160-49200,50000-60000; 
 
 证据应对应实际规则，两行的 SSH 策略必须一致。
 
+#### 可选 UDP 地址见证（P2P）
+
+若要复用客户端增强直连路径，在生产 env 按实际 DNS-only 主机名配置如下示例。基础 ICE 和 coturn 的 3478 端口按原配置保留。
+
+~~~dotenv
+P2P_PUNCH_WITNESS_URL=stun:turn.babagan.cloud:3479
+P2P_PUNCH_WITNESS_PUBLISH=3479:3479
+~~~
+
+在云安全组及主机防火墙放行目标地址族上的 3479/UDP，并核对 Docker 的实际端口映射。将两个 IPv4 证据行的 UDP 列表改为 `443,3478,3479,49160-49200,50000-60000`；若也经 IPv6 对外启用，则把 IPv6 证据行的 UDP 列表写为 `3478,3479,49160-49200`。仅在与实际规则一致时记录。需要保留多 STUN 采样环境时另外迁移 `P2P_PUNCH_STUN_URLS`；该列表启用时必须有地址验证来源。需要 IPv6 地址见证时还要核验 AAAA、容器 IPv6 网络和宿主路由。
+
+部署后用已登录客户端验证实际直连/中继，并核对 P2P 连接记录里的探测和 ICE 选路事件。见证服务使用经鉴权的探测凭据，普通 STUN 探针或 HTTP 健康页面无法验证这条链路。
+
 #### coturn 双栈
 
 服务器已有公网 IPv6 时，可为 `turn.babagan.cloud` 增加 DNS-only AAAA 记录。将公网地址填入 `TURN_EXTERNAL_IPV6`，宿主机用于中继的地址填入 `TURN_RELAY_IPV6`，两项都使用不带方括号或接口后缀的 IPv6 地址。公网地址直接配置在宿主机时，两项使用同一地址。有独立地址映射时，IPv6 端口必须逐一对应。保留现有 IPv4 配置。
@@ -421,11 +440,13 @@ sudo bash scripts/deploy.sh \
   --bootstrap-empty
 ~~~
 
-首次失败时只能使用 rollback runbook 的 --recover-pending-deploy；成功恢复结果是“没有发布”，不会猜测 predecessor。
+首次部署成功后核对五服务、`/health/live`、`/health/ready`、公网网页和 RTC/TURN。接着按[持久下载目录和客户端发布手册](runbooks/client-releases.md#首次启用持久下载目录)恢复运行时镜像资源和签名渠道，确认主页与原生客户端下载。容器健康仅覆盖服务启动，语音、共享、TURN 及已授权远控还需从站外验收。
+
+首次失败时使用[受保护的首次部署恢复流程](runbooks/rollback-record.md)，依据 pending 里的候选 SHA 执行 `--recover-pending-deploy`。成功恢复后处于未发布状态。
 
 ## 4. 已有服务器一键更新
 
-已有安装采用 `scripts/update.sh`。它从当前安装的 Git `origin` 获取独立候选源码，默认分支 `main`；不会对 `/opt/babagan-web-meeting` 主工作树执行 reset、checkout 或 clean，因此兼容此前的热修复及多层 Compose override。首次安装或需要重建媒体配置时仍使用 `scripts/deploy.sh`，不能混用两套发布记录。
+已有安装采用 `scripts/update.sh`。它从安装检出的 Git `origin` 获取独立候选源码，默认分支为 `main`，同时沿用运行中 Web 容器标记的 Compose 文件链。首次安装需要 `deploy.sh`。基础设施变更需另外安排完整部署窗口，并按该脚本核验当前镜像和受保护基线。现网有增量热修时，旧 `current-release.env` 可能无法作为完整部署的基线。
 
 ### 4.1 旧服务器首次获取更新器
 
@@ -464,6 +485,86 @@ sudo bash scripts/update.sh --app-dir /opt/babagan-web-meeting --ref '<发布分
 版本检查按 API / web 分别进行，`--web-only` 不会把 API 冒认为网页的新版本。选中服务都已运行目标提交时打印 `ALREADY CURRENT`，不备份、不构建、不迁移、不重启。仍需读取运行状态及远端源码；这不是离线检查。其他更新要求目标为每个选中服务当前提交的 Git 后代，`--commit` 也不能绕过降级保护。已部署功能分支而 `main` 尚未包含它时，默认更新会拒绝，需显式选择包含现有版本的分支/提交；不要重置服务器工作树或强行回到旧 main。
 
 本地构建后可使用 `--commit <完整 SHA> --prebuilt-dir <已验收的产物目录>`。目录含 `web/` 静态文件、`api/` 编译输出及原始 SQL 迁移、`contracts/` 编译输出，以及记录完整提交和各文件 SHA-256 的 `manifest.json`。仅更新网页时目录只需要 `web/` 和清单。上传后应先比对归档的 SHA-256。更新器核对清单、迁移和运行镜像的依赖输入，以现有镜像离线封装候选版本，继续执行备份、发布和验收。预构建模式要求 512 MiB 可用内存。运行依赖或镜像配置变更时，使用完整镜像构建。
+
+
+#### Web 预构建与离线源码
+
+下列 Bash 命令在已安装仓库工具链的发布机上从干净检出构建静态文件；`manifest.json` 收录 `web/` 下所有文件，包括 `.well-known`。
+
+~~~bash
+set -euo pipefail
+test -z "$(git status --porcelain)"
+release_sha=$(git rev-parse HEAD)
+pnpm install --frozen-lockfile
+pnpm --filter @meeting/contracts build
+pnpm --filter @meeting/web build
+stage=$(mktemp -d)
+mkdir "$stage/web"
+cp -a apps/web/dist/. "$stage/web/"
+python3 - "$stage" "$release_sha" <<'PY'
+from hashlib import sha256
+from pathlib import Path
+import json
+import sys
+
+root = Path(sys.argv[1])
+files = {}
+for path in sorted((root / "web").rglob("*")):
+    if path.is_symlink():
+        raise SystemExit(f"Unexpected symlink: {path}")
+    if path.is_file():
+        files[path.relative_to(root).as_posix()] = sha256(path.read_bytes()).hexdigest()
+(root / "manifest.json").write_text(
+    json.dumps({"commit": sys.argv[2], "files": files}, sort_keys=True) + "\n",
+    encoding="utf-8",
+)
+PY
+archive="$PWD/output/web-$release_sha.tar"
+mkdir -p "$PWD/output"
+tar -C "$stage" -cf "$archive" manifest.json web
+(cd "$PWD/output" && sha256sum "$(basename "$archive")" > "$(basename "$archive").sha256")
+~~~
+
+传输归档和 sidecar，核对独立记录的 SHA-256，并在服务器非公开暂存目录解包。用可信更新器执行 `--web-only --commit "$RELEASE_SHA" --prebuilt-dir "$SERVER_PREBUILT_DIR"`。如果服务器无法访问 GitHub，发布机另生成增量 Git bundle。以下例子假定目标已进入 `main`，且现网记录里的 Web 提交在目标历史中。
+
+~~~bash
+test "$(git rev-parse refs/heads/main)" = "$RELEASE_SHA"
+git merge-base --is-ancestor "$CURRENT_WEB_SHA" "$RELEASE_SHA"
+git bundle create output/reviewed-source.bundle refs/heads/main "^$CURRENT_WEB_SHA"
+(cd output && sha256sum reviewed-source.bundle > reviewed-source.bundle.sha256)
+~~~
+
+上传并校验 bundle 后，从上一份受信任的发布源码创建临时裸仓库。若此次选中 API，也应确认临时仓库拥有 API 当前提交及其历史。命令只为本次更新改写 Git 的读取来源，全局 Git 配置及生产仓库的 `origin` 保持原状。
+
+~~~bash
+set -euo pipefail
+# 在生产主机设置这四个变量，使用绝对路径并核对发布记录。
+: "${APP_DIR:?}" "${RELEASE_SHA:?}" "${SERVER_STAGE:?}" "${SERVER_PREBUILT_DIR:?}"
+trusted_source=$(sudo python3 - "$APP_DIR" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+app = Path(sys.argv[1])
+record = json.loads((app / "var/releases/current-update.json").read_text())
+assert record["status"] == "deployed-and-verified"
+print(Path(record["rollbackScript"]).parent / "source")
+PY
+)
+(cd "$SERVER_STAGE" && sha256sum -c reviewed-source.bundle.sha256)
+sudo git clone --bare --local "$trusted_source" "$SERVER_STAGE/source.git"
+sudo git --git-dir "$SERVER_STAGE/source.git" bundle verify "$SERVER_STAGE/reviewed-source.bundle"
+sudo git --git-dir "$SERVER_STAGE/source.git" fetch "$SERVER_STAGE/reviewed-source.bundle" \
+  refs/heads/main:refs/heads/main
+test "$(sudo git --git-dir "$SERVER_STAGE/source.git" rev-parse refs/heads/main)" = "$RELEASE_SHA"
+origin=$(git -C "$APP_DIR" remote get-url origin)
+sudo env GIT_CONFIG_COUNT=1 "GIT_CONFIG_KEY_0=url.file://$SERVER_STAGE/source.git.insteadOf" \
+  "GIT_CONFIG_VALUE_0=$origin" bash "$trusted_source/scripts/update.sh" \
+  --app-dir "$APP_DIR" --commit "$RELEASE_SHA" --web-only --prebuilt-dir "$SERVER_PREBUILT_DIR"
+~~~
+
+验收 `UPDATE SUCCEEDED`、目标发布记录、五容器健康及公网与容器 JS 哈希后，再清理本次传输归档和暂存目录。受保护发布源码、数据库备份和回滚脚本按回滚周期保留。若 updater 共用对象目录，确认当前发布检出无指向暂存目录的 Git alternates 后再清理。
+
 
 #### 预构建 API 包中的 SQL 迁移
 
@@ -773,20 +874,7 @@ Cloudflare MoQ 是发起共享时可选的传输方式。发送端和观看端�
 
 ## 8. DNS 切换与恢复
 
-从旧源站迁移到新主机时，只改三条业务记录的目标 IP，代理状态保持不变：
-
-- `meet.babagan.cloud`：改到新公网 IP，保持 DNS only。
-- `rtc.babagan.cloud`：改到新公网 IP，保持 DNS only。
-- `turn.babagan.cloud`：改到新公网 IP，保持 DNS only。
-
-建议顺序：
-
-1. 先在新主机准备并核验源码、镜像、生产配置与防火墙，记录原三条 A 记录及代理状态；确认当前会议已结束并选择停机窗口。
-2. 按 3.4 节预启动 Caddy，然后将 `meet`、`rtc`、`turn` 三条 A 记录切到新公网 IP，保持 DNS only。确认三条记录均已更新，并分别通过 `getent ahostsv4` 等方式检查解析；DNS 缓存可能使不同客户端暂时看到不同目标。
-3. 等待新 Caddy 取得证书，核对 TURN 证书权限；按 3.4 节处理预启动可能产生的空 API 卷，然后执行首次发布与健康检查。
-4. 确认 HTTPS、coturn 和 RTC 冒烟；若配置 Cloudflare SFU，检查当前直连或 Worker 网关的鉴权与已认证能力接口。最后由用户在真实会议中验收语音、屏幕共享和多人反复进出。
-
-若切换后发现 Caddy、TURN 或 LiveKit 不可用，只回退这三条业务 DNS 记录的原始 IP 与代理状态；不要删除现有 Cloudflare TURN 应用，也不要把长期凭据导出到 Git 或聊天。
+按[跨主机迁移操作手册](runbooks/server-migration.md)执行。该流程覆盖源站停写、SQLite 备份与恢复、下载目录与签名渠道、DNS 切换、站外验收及失败回退。历史记录如下。
 
 ### 8.1 2026-11-01 新服务器迁移记录
 
