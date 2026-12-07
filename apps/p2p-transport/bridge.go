@@ -20,6 +20,8 @@ type bridge struct {
 	mu           sync.Mutex
 	pc           netip.AddrPort
 	transactions map[txID]time.Time
+	initialICE   netip.AddrPort
+	inboundICE   map[txID]time.Time
 	checked      bool
 	traffic      map[string]trafficCount
 	activity     time.Time
@@ -52,7 +54,18 @@ func (b *bridge) count(direction, kind string, length int) {
 }
 
 func newBridge(s *session, p path, adapter *net.UDPConn, remote nonce) *bridge {
-	return &bridge{session: s, winner: p, adapter: adapter, remoteNonce: remote, transactions: map[txID]time.Time{}, traffic: map[string]trafficCount{}, activity: time.Now()}
+	b := &bridge{session: s, winner: p, adapter: adapter, remoteNonce: remote, transactions: map[txID]time.Time{}, traffic: map[string]trafficCount{}, activity: time.Now()}
+	if s.cmd.Role == "sharer" && s.cmd.LocalPwd != "" {
+		localIP := adapter.LocalAddr().(*net.UDPAddr).AddrPort().Addr().Unmap()
+		for _, endpoint := range s.cmd.LocalICE {
+			if endpoint.Addr() == localIP && endpoint.Port() >= 1024 && endpoint != adapter.LocalAddr().(*net.UDPAddr).AddrPort() {
+				b.initialICE = endpoint
+				b.inboundICE = make(map[txID]time.Time)
+				break
+			}
+		}
+	}
+	return b
 }
 func (b *bridge) isLocal(ip netip.Addr) bool {
 	if ip.IsLoopback() || ip == b.adapter.LocalAddr().(*net.UDPAddr).AddrPort().Addr() {
@@ -97,8 +110,15 @@ func (b *bridge) localLoop() {
 			return
 		}
 		auth := kind == "ice" && iceAuth(data, 1, b.cmd.RemoteUfrag+":"+b.cmd.LocalUfrag, b.cmd.RemotePwd)
+		validated := false
 		if !b.pc.IsValid() && auth && b.isLocal(src.Addr()) {
 			b.pc = src
+		}
+		if !b.checked && kind == "ice" && src == b.initialICE && (!b.pc.IsValid() || b.pc == src) && b.acceptInitialResponse(data) {
+			b.pc = src
+			b.checked = true
+			b.activity = time.Now()
+			validated = true
 		}
 		ok := b.pc == src && (kind == "ice" || b.checked)
 		if ok && auth {
@@ -114,6 +134,9 @@ func (b *bridge) localLoop() {
 			}
 		}
 		b.mu.Unlock()
+		if validated {
+			b.event("ice-check", event{})
+		}
 		if !ok {
 			continue
 		}
@@ -122,6 +145,17 @@ func (b *bridge) localLoop() {
 		}
 	}
 }
+
+// Called with b.mu held. The local socket must answer a current authenticated
+// request before it can carry any traffic for this session.
+func (b *bridge) acceptInitialResponse(data []byte) bool {
+	var id txID
+	copy(id[:], data[8:20])
+	checked, ok := b.inboundICE[id]
+	return ok && time.Since(checked) < 15*time.Second &&
+		iceAuth(data, 0x101, b.cmd.LocalUfrag+":"+b.cmd.RemoteUfrag, b.cmd.LocalPwd)
+}
+
 func (b *bridge) fromNetwork(data []byte) {
 	kind := packetKind(data)
 	if kind == "" {
@@ -130,7 +164,28 @@ func (b *bridge) fromNetwork(data []byte) {
 	b.mu.Lock()
 	pc := b.pc
 	if !pc.IsValid() {
+		// A controlling ICE agent on a previously selected TURN pair may
+		// wait for a triggered check. Deliver the remote agent's authenticated
+		// request to the advertised local socket to let standard ICE proceed.
+		if kind == "ice" && b.initialICE.IsValid() &&
+			iceAuth(data, 1, b.cmd.LocalUfrag+":"+b.cmd.RemoteUfrag, b.cmd.LocalPwd) {
+			now := time.Now()
+			for id, at := range b.inboundICE {
+				if now.Sub(at) >= 15*time.Second {
+					delete(b.inboundICE, id)
+				}
+			}
+			if len(b.inboundICE) < 8 {
+				var id txID
+				copy(id[:], data[8:20])
+				b.inboundICE[id] = now
+				pc = b.initialICE
+			}
+		}
 		b.mu.Unlock()
+		if pc.IsValid() {
+			_, _ = b.adapter.WriteToUDPAddrPort(data, pc)
+		}
 		return
 	}
 	validated := false

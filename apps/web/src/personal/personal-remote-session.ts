@@ -659,7 +659,7 @@ export class PersonalRemoteSession {
       const profile = screenShareQualityPresets.motion;
       const stream = await capturePersonalWindowsScreen(host, {
         accountId: account.id, deviceId: device.id, sessionId, ticket: attachment.ticket
-      }, { video: { frameRate: profile.frameRate } }, this.lifetime.signal);
+      }, { video: { frameRate: profile.frameRate } }, this.lifetime.signal, attachment.hevcDataChannel);
       if (this.lifetime.signal.aborted) { stream.getTracks().forEach(track => track.stop()); return; }
       this.stream = stream;
       this.log.record('capture-ready');
@@ -751,7 +751,7 @@ export class PersonalRemoteSession {
       await this.share.setExternalRawVideoDemand?.(false);
       if (this.lifetime.signal.aborted) return;
       await this.share.start(stream, {
-        codec: 'auto', encodingEngine: 'native-auto', nativeCapture: true,
+        codec: 'auto', encodingEngine: 'native-auto', nativeCapture: true, hevcDataChannel: attachment.hevcDataChannel,
         frameRate: profile.frameRate, maxBitrate: readScreenBitrate(), maxVideoHeight: this.videoHeight,
         degradationPreference: profile.degradationPreference
       }, [{ identity: this.peer.id, nickname: this.peer.label }]);

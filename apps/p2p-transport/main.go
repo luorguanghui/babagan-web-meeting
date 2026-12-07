@@ -26,6 +26,8 @@ type command struct {
 	Resolved        []resolved       `json:"resolvedStun,omitempty"`
 	PhysicalSources []physicalSource `json:"physicalSources,omitempty"`
 	LocalUfrag      string           `json:"localUfrag"`
+	LocalPwd        string           `json:"localPwd,omitempty"`
+	LocalICE        []netip.AddrPort `json:"localIce,omitempty"`
 	RemoteUfrag     string           `json:"remoteUfrag"`
 	RemotePwd       string           `json:"remotePwd"`
 	IPv4Only        bool             `json:"ipv4Only,omitempty"`
@@ -193,6 +195,9 @@ func validStart(c command) bool {
 		return false
 	}
 	if len(c.LocalUfrag) < 1 || len(c.LocalUfrag) > 256 || len(c.RemoteUfrag) < 1 || len(c.RemoteUfrag) > 256 || len(c.RemotePwd) < 22 || len(c.RemotePwd) > 256 {
+		return false
+	}
+	if len(c.LocalICE) > 8 || (len(c.LocalICE) > 0 && (c.Role != "sharer" || len(c.LocalPwd) < 22 || len(c.LocalPwd) > 256)) {
 		return false
 	}
 	for _, v := range c.Stun {

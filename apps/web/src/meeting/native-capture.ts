@@ -611,8 +611,9 @@ export async function captureWindowsScreen(host: ClientHost, constraints: Displa
 
 /** The Windows helper verifies the account session ticket and its local enrollment before granting capture. */
 export async function capturePersonalWindowsScreen(host: ClientHost, grant: VerifyPersonalHost,
-  constraints: DisplayMediaStreamOptions, signal: AbortSignal): Promise<MediaStream> {
-  const track = await openWindowsTrack(host, grant.sessionId, nativeFrameRate(constraints), 12_000, { signal, personalGrant: grant });
+  constraints: DisplayMediaStreamOptions, signal: AbortSignal, hevcDataChannel?: true): Promise<MediaStream> {
+  const track = await openWindowsTrack(host, grant.sessionId, nativeFrameRate(constraints), 12_000,
+    { signal, personalGrant: grant, hevcDataChannel });
   if (!track) throw new NativeCaptureError('unavailable', 'The personal device could not start capture.');
   try { return new MediaStream([track]); }
   catch (error) { track.stop(); throw error; }
@@ -620,7 +621,8 @@ export async function capturePersonalWindowsScreen(host: ClientHost, grant: Veri
 
 async function openWindowsTrack(host: ClientHost, sessionId: string, frameRate: 30 | 60,
   consentTimeoutMs: number, deps: { signal?: AbortSignal; open?: typeof openNativeVideoTrack;
-    browserVideo?: { track: MediaStreamTrack; constraints: MediaTrackConstraints }; personalGrant?: VerifyPersonalHost }): Promise<MediaStreamTrack | undefined> {
+    browserVideo?: { track: MediaStreamTrack; constraints: MediaTrackConstraints }; personalGrant?: VerifyPersonalHost;
+    hevcDataChannel?: true }): Promise<MediaStreamTrack | undefined> {
   if (deps.signal?.aborted) throw captureAborted();
   const abort = new AbortController();
   const stop = () => abort.abort();
@@ -663,7 +665,7 @@ async function openWindowsTrack(host: ClientHost, sessionId: string, frameRate: 
       catch (error) {
         if (abort.signal.aborted || !(error instanceof NativeCaptureError) || error.code === 'protocol') throw error;
       }
-    } else if (deps.personalGrant && selection.personalGpuPreview === true) {
+    } else if (deps.personalGrant && selection.personalGpuPreview === true && !deps.hevcDataChannel) {
       let carrier: MediaStreamTrack | undefined;
       try {
         // Native RTP produces desktop frames. A browser track is opened only if

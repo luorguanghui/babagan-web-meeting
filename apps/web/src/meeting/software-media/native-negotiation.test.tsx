@@ -17,7 +17,7 @@ it.each(['', 'h264_nvenc', 'av1_nvenc', 'hevc_nvenc'])('uses a hello compatible 
   });
   vi.stubGlobal('VideoDecoder', { isConfigSupported: probe });
   const control = channel(CONTROL_LABEL, protocol);
-  const receiver = new ProjectPeerReceiver({ pc: {} as RTCPeerConnection, onStream: vi.fn(), onError: vi.fn() });
+  const receiver = new ProjectPeerReceiver({ onStream: vi.fn(), onError: vi.fn() });
   receiver.acceptChannel(control as unknown as RTCDataChannel);
   // A datachannel may already report open while its open event is still queued.
   (control as unknown as RTCDataChannel).onopen?.call(control as unknown as RTCDataChannel, new Event('open'));
@@ -33,7 +33,7 @@ it.each(['', 'h264_nvenc', 'av1_nvenc', 'hevc_nvenc'])('uses a hello compatible 
 it('reports actual unsupported configuration to the publisher before closing the viewer connection', async () => {
   vi.stubGlobal('VideoDecoder', { isConfigSupported: vi.fn(async (c: VideoDecoderConfig) => ({ supported: !c.codedWidth })) });
   const error = vi.fn(), control = channel(CONTROL_LABEL, 'hevc_nvenc');
-  const receiver = new ProjectPeerReceiver({ pc: {} as RTCPeerConnection, onStream: vi.fn(), onError: error });
+  const receiver = new ProjectPeerReceiver({ onStream: vi.fn(), onError: error });
   receiver.acceptChannel(control as unknown as RTCDataChannel);
   control.onmessage({ data: JSON.stringify({ type: 'config', codec: 'hev1.1.6.L123.90', width: 1920, height: 1080, generation: 2, audio: false }) });
   await vi.waitFor(() => expect(control.send.mock.calls.some(([s]) => parseControl(s).type === 'error')).toBe(true));
@@ -49,7 +49,7 @@ it.each(['', NATIVE_KEYFRAME_RECOVERY_PROTOCOL])('acknowledges native recovery o
     configure() {} close() { this.state = 'closed'; }
   });
   const control = channel(CONTROL_LABEL, 'av1_nvenc'), media = channel(MEDIA_LABEL, protocol);
-  const receiver = new ProjectPeerReceiver({ pc: {} as RTCPeerConnection, onStream: vi.fn(), onError: vi.fn() });
+  const receiver = new ProjectPeerReceiver({ onStream: vi.fn(), onError: vi.fn() });
   receiver.acceptChannel(control as unknown as RTCDataChannel);
   control.onmessage({ data: JSON.stringify({ type: 'config', codec: 'av01.0.09M.08', width: 1920, height: 1080, generation: 2, audio: false }) });
   await vi.advanceTimersByTimeAsync(15);
@@ -71,7 +71,7 @@ it.each([false, true])('requests only the missing keyframe fragment under sparse
     configure() {} decode() {} close() { this.state = 'closed'; }
   });
   const control = channel(CONTROL_LABEL, 'av1_nvenc'), media = channel(MEDIA_LABEL, NATIVE_KEYFRAME_RECOVERY_PROTOCOL);
-  const receiver = new ProjectPeerReceiver({ pc: {} as RTCPeerConnection, onStream: vi.fn(), onError: vi.fn() });
+  const receiver = new ProjectPeerReceiver({ onStream: vi.fn(), onError: vi.fn() });
   receiver.acceptChannel(control as unknown as RTCDataChannel);
   receiver.acceptChannel(media as unknown as RTCDataChannel);
   control.onmessage({ data: JSON.stringify({ type: 'config', codec: 'av01.0.09M.08', width: 1920, height: 1080, generation: 2, audio: false }) });
@@ -112,7 +112,7 @@ it.each([true, false])('requests fallback when the decoder rejects frames or giv
     decode() { if (throws) throw new Error('Cannot decode this profile'); }
   });
   const error = vi.fn(), control = channel(CONTROL_LABEL, 'av1_nvenc'), media = channel(MEDIA_LABEL);
-  const receiver = new ProjectPeerReceiver({ pc: {} as RTCPeerConnection, onStream: vi.fn(), onError: error });
+  const receiver = new ProjectPeerReceiver({ onStream: vi.fn(), onError: error });
   receiver.acceptChannel(control as unknown as RTCDataChannel); receiver.acceptChannel(media as unknown as RTCDataChannel);
   control.onmessage({ data: JSON.stringify({ type: 'config', codec: 'av01.0.09M.08', width: 1920, height: 1080, generation: 2, audio: false }) });
   await vi.advanceTimersByTimeAsync(1);

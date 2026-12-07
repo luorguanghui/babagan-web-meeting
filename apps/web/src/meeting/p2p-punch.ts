@@ -171,6 +171,7 @@ export type DirectQualityRecord = Omit<PunchRecord, 'at' | 'stage'> & {
 type NativeCommand = Record<string, unknown>;
 type Credentials = NonNullable<ReturnType<typeof bundleCredentials>>;
 const punchKey = (peer: string, generation: string) => JSON.stringify([peer, generation]);
+type AdapterEndpoint = { ip: string; port: number; peerIp?: string; peerPort?: number };
 interface PunchSession {
   peer: string;
   generation: string;
@@ -196,7 +197,8 @@ interface PunchSession {
   groupsSent?: boolean;
   groupsReceived?: boolean;
   responded?: boolean;
-  hit?: { ip: string; port: number; at: number; peerIp?: string; peerPort?: number };
+  hit?: AdapterEndpoint & { at: number };
+  localIce?: Set<string>;
   selected?: boolean;
   media?: boolean;
   control?: boolean;
@@ -218,6 +220,15 @@ function sameAddress(left: string | undefined, right: string): boolean {
   catch { return false; }
 }
 
+function localIpv4UdpEndpoint(raw: string): string | undefined {
+  const fields = deserializeIceCandidate(raw).candidate?.split(/\s+/);
+  if (!fields?.[0].startsWith('candidate:') || fields[1] !== '1' || fields[2]?.toLowerCase() !== 'udp'
+    || fields[6] !== 'typ' || fields[7] !== 'host') return;
+  const address = fields[4], port = Number(fields[5]);
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(address) && address.split('.').every(part => +part <= 255)
+    && Number.isInteger(port) && port >= 1024 && port <= 65535) return endpoint(address, port);
+}
+
 /** Owns only the supplementary route of a single meeting socket. The media controllers retain their PC. */
 export class PunchCoordinator {
   private entries = new Map<string, PunchSession>();
@@ -229,7 +240,8 @@ export class PunchCoordinator {
     private identity: string,
     private host: () => ClientHost | undefined,
     private signal: (message: P2pPunchClientMessage) => void,
-    private supportsNativeRounds: () => boolean = () => false
+    private supportsNativeRounds: () => boolean = () => false,
+    private personalTransport = false
   ) {}
   readonly history = () => this.records;
   readonly subscribe = (listener: () => void) => {
@@ -271,9 +283,16 @@ export class PunchCoordinator {
         && supportsNativeProbeRounds(remoteSdp) ? retryRound : undefined,
       wirePackets: 0,
       dtlsPackets: 0,
-      remote: remoteSdp ? bundleCredentials(remoteSdp) : undefined
+      remote: remoteSdp ? bundleCredentials(remoteSdp) : undefined,
+      localIce: this.personalTransport && host.platform === 'windows' && role === 'sharer' ? new Set() : undefined
     };
     this.entries.set(punchKey(peer, generation), session);
+    if (session.localIce) {
+      const media = sdp.split(/\r?\nm=/)[local.index + 1];
+      for (const line of media?.split(/\r?\n/) ?? []) {
+        if (line.startsWith('a=candidate:')) this.noteLocalIce(peer, generation, line.slice(2));
+      }
+    }
     session.startup = setTimeout(() => this.finish(session, 'capability-timeout'), capabilityTimeoutMs);
     this.unsubscribe ??= host.subscribe((message) => {
       if (message.event === 'p2p.event' && record(message.data)) this.native(message.data);
@@ -314,6 +333,18 @@ export class PunchCoordinator {
     const hit = this.entries.get(punchKey(peer, generation))?.hit;
     if (!hit?.peerIp || !hit.peerPort || hit.port !== adapterPort || !sameAddress(adapterAddress, hit.ip)) return;
     return { localAddress: hit.ip, remoteAddress: hit.peerIp, remotePort: hit.peerPort };
+  }
+
+  noteLocalIce(peer: string, generation: string | undefined, candidate: string): void {
+    if (!generation) return;
+    const session = this.entries.get(punchKey(peer, generation));
+    const local = session?.localIce;
+    if (!local || local.size >= 8 || session.active) return;
+    const init = deserializeIceCandidate(candidate);
+    if ((init.sdpMid != null && init.sdpMid !== session.local.mid)
+      || (init.sdpMLineIndex != null && init.sdpMLineIndex !== session.local.index)) return;
+    const address = localIpv4UdpEndpoint(candidate);
+    if (address) local.add(address);
   }
 
   answer(peer: string, generation: string, sdp: string) {
@@ -401,6 +432,7 @@ export class PunchCoordinator {
       stun: message.stunUrls,
       witness: message.witness,
       localUfrag: session.local.ufrag,
+      ...(session.localIce?.size && { localPwd: session.local.pwd, localIce: [...session.localIce] }),
       remoteUfrag: session.remote.ufrag,
       remotePwd: session.remote.pwd,
       ipv4Only: session.ipv4Only,

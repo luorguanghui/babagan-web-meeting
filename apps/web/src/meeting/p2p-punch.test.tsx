@@ -46,6 +46,28 @@ describe('meeting native ICE adapter', () => {
       video: 7
     });
   });
+  it('passes only the sharer BUNDLE host sockets to the private native bridge', async () => {
+    vi.useFakeTimers();
+    const request = vi.fn().mockResolvedValue({ ok: true });
+    const host = { platform: 'windows', request, subscribe: () => () => {} } as unknown as ClientHost;
+    const coordinator = new PunchCoordinator('alice', () => host, vi.fn(), undefined, true);
+    try {
+      const offer = sdp('ours').replace('m=audio', 'a=candidate:video 1 udp 1 10.0.0.2 5000 typ host\r\nm=audio');
+      coordinator.register('bob', 'g', 'sharer', offer, { inspect: async () => ({ path: 'relay' }), add: vi.fn() }, false);
+      coordinator.answer('bob', 'g', sdp('theirs'));
+      coordinator.noteLocalIce('bob', 'g', JSON.stringify({ candidate: 'candidate:host 1 udp 1 10.0.0.3 5001 typ host', sdpMid: 'v' }));
+      coordinator.noteLocalIce('bob', 'g', JSON.stringify({ candidate: 'candidate:audio 1 udp 1 10.0.0.4 5002 typ host', sdpMid: 'a' }));
+      coordinator.noteLocalIce('bob', 'g', 'candidate:relay 1 udp 1 8.8.8.8 5003 typ relay');
+      coordinator.receive(start);
+      await vi.advanceTimersByTimeAsync(700);
+      expect(request).toHaveBeenCalledWith('p2p.command', { command: expect.objectContaining({ op: 'start',
+        localUfrag: 'ours', localPwd: 'abcdefghijklmnopqrstuvwxyz012345', localIce: ['10.0.0.2:5000', '10.0.0.3:5001']
+      }) });
+    } finally {
+      coordinator.close();
+      vi.useRealTimers();
+    }
+  });
   it('drops duplicate or stale starts, cancels a closed generation and ignores a late hit', async () => {
     vi.useFakeTimers();
     try {

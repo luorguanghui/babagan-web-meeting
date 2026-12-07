@@ -32,6 +32,7 @@ export class PersonalDeviceDirectory {
   private readonly remoteLogKey: string;
   private registration?: { device: PersonalDevice; key: string };
   private socket?: WebSocket;
+  private canReceiveHevc = false;
   private session?: PersonalRemoteSession;
   private retryTimer?: ReturnType<typeof setTimeout>;
   private connectTimer?: ReturnType<typeof setTimeout>;
@@ -158,6 +159,17 @@ export class PersonalDeviceDirectory {
       this.registration = { device, key };
       this.set({ current: device });
       await this.readNativeStatus();
+      if (this.platform === 'windows' && this.options.nativeHost && typeof VideoDecoder !== 'undefined') {
+        let timeout: ReturnType<typeof setTimeout> | undefined;
+        try {
+          this.canReceiveHevc = await Promise.race([
+            VideoDecoder.isConfigSupported({ codec: 'hev1.1.6.L120.B0', codedWidth: 1728, codedHeight: 1080,
+              optimizeForLatency: true }).then(result => result.supported === true),
+            new Promise<boolean>(resolve => { timeout = setTimeout(() => resolve(false), 1000); })
+          ]);
+        } catch { this.canReceiveHevc = false; }
+        finally { clearTimeout(timeout); }
+      }
       this.openSocket();
       void this.refresh();
       if (this.options.nativeHost && !this.suspended && this.snapshot.nativeStatus && !this.snapshot.nativeStatus.enrolled
@@ -216,6 +228,10 @@ export class PersonalDeviceDirectory {
     url.searchParams.set('quality-handover', '1');
     url.searchParams.set('resume', '1');
     url.searchParams.set('diagnostics', '1');
+    if (this.platform === 'windows' && this.options.nativeHost) {
+      url.searchParams.set('hevc-dc-send', '1');
+      if (this.canReceiveHevc) url.searchParams.set('hevc-dc-receive', '1');
+    }
     if (this.options.transportHost) url.searchParams.set('punch', '1');
     const resuming = this.session?.resumable ? this.session.id : undefined;
     const socket = this.socket = new WebSocket(url);

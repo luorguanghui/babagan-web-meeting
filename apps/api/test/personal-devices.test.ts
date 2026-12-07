@@ -141,6 +141,22 @@ describe('account HTTP API', () => {
 });
 
 describe('personal device API and signaling', () => {
+  it.each([
+    ['windows', true, true, true],
+    ['windows', false, true, false],
+    ['windows', true, false, false],
+    ['android', true, true, false]
+  ] as const)('negotiates H.265 DataChannel for %s with sender=%s and receiver=%s', async (platform, send, receive, enabled) => {
+    const owner = await fixture.login();
+    const host = await fixture.connect(owner, 'windows', true, deviceKey(), false, false, false, false, false, { send });
+    const viewer = await fixture.connect(owner, platform, false, deviceKey(), false, false, false, false, false, { receive });
+    const session = await startPersonalSession(host, viewer);
+    for (const attachment of [session.host, session.viewer]) {
+      if (enabled) expect(attachment.hevcDataChannel).toBe(true);
+      else expect(attachment).not.toHaveProperty('hevcDataChannel');
+    }
+  });
+
   it('accepts opt-in diagnostics from both devices, including the final report after the session closes', async () => {
     const owner = await fixture.login();
     const host = await fixture.connect(owner, 'windows', true, deviceKey(), false, false, false, false, true);
@@ -699,7 +715,8 @@ async function createFixture() {
     return response.json().device;
   }
 
-  async function open(cookie?: string, requestOrigin: string | null = origin, punch = false, handover = false, qualityHandover = false, resume = false, diagnostics = false) {
+  async function open(cookie?: string, requestOrigin: string | null = origin, punch = false, handover = false, qualityHandover = false,
+    resume = false, diagnostics = false, hevc?: { send?: boolean; receive?: boolean }) {
     const messages: PersonalServerMessage[] = [];
     const url = new URL('/api/v1/personal/signal', 'ws://127.0.0.1:' + port);
     if (punch) url.searchParams.set('punch', '1');
@@ -707,6 +724,8 @@ async function createFixture() {
     if (qualityHandover) url.searchParams.set('quality-handover', '1');
     if (resume) url.searchParams.set('resume', '1');
     if (diagnostics) url.searchParams.set('diagnostics', '1');
+    if (hevc?.send) url.searchParams.set('hevc-dc-send', '1');
+    if (hevc?.receive) url.searchParams.set('hevc-dc-receive', '1');
     const socket = new WebSocket(url, {
       headers: { ...(requestOrigin && { origin: requestOrigin }), ...(cookie && { cookie }) }
     });
@@ -745,9 +764,10 @@ async function createFixture() {
       return { account: response.json().account, cookie: cookiePair(response.headers['set-cookie']) };
     },
     async connect(owner: SignedIn, platform: PersonalDevice['platform'], acceptsControl = platform === 'windows', key = deviceKey(),
-      punch = false, handover = false, qualityHandover = false, resume = false, diagnostics = false) {
+      punch = false, handover = false, qualityHandover = false, resume = false, diagnostics = false,
+      hevc?: { send?: boolean; receive?: boolean }) {
       const enrolled = await device(owner, platform, key);
-      const connection = await open(owner.cookie, origin, punch, handover, qualityHandover, resume, diagnostics);
+      const connection = await open(owner.cookie, origin, punch, handover, qualityHandover, resume, diagnostics, hevc);
       connection.send({ type: 'hello', deviceId: enrolled.id, key, acceptsControl });
       const ready = await connection.next('ready');
       return { ...connection, device: enrolled, key, ready };

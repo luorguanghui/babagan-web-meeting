@@ -866,7 +866,7 @@ export class P2pViewerController {
       if (!this.ownsSession(session) || (event.channel.label !== CONTROL_LABEL && event.channel.label !== MEDIA_LABEL)) {
         event.channel.close(); return;
       }
-      session.project ??= new ProjectPeerReceiver({ pc,
+      session.project ??= new ProjectPeerReceiver({
         isRemoteControlEngaged: () => this.isRemoteControlEngaged?.(pc) === true,
         onStream: stream => {
           if (!this.ownsSession(session)) return;

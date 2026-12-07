@@ -38,7 +38,7 @@ export class PersonalPunch {
     this.coordinator = new PunchCoordinator(deviceId, () => transport, message => {
       send({ type: 'punch', sessionId, message });
       if (message.type === 'punch-cancel') this.tickets.delete(message.sessionId);
-    }, () => getClientSnapshot().info?.p2pProbeRound === 1);
+    }, () => getClientSnapshot().info?.p2pProbeRound === 1, true);
   }
 
   readonly hooks: PunchHooks = {
@@ -83,6 +83,9 @@ export class PersonalPunch {
   }
 
   sendIce(message: Ice, send: (message: Ice) => boolean): void {
+    if (this.role === 'host' && message.candidate && !isGatherEnd(message.candidate)) {
+      this.coordinator.noteLocalIce(this.peerId, message.generation, message.candidate);
+    }
     if (isGatherEnd(message.candidate) &&
       this.coordinator.deferEnd(this.peerId, message.generation, () => { send({ ...message, candidate: null }); }, true)) return;
     send(message);

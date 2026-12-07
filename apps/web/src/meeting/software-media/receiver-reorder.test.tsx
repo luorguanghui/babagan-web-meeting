@@ -23,7 +23,7 @@ async function setup(modelDecoderBackpressure = false, codec: 'h264' | 'h265' = 
     configure() {} close() { this.state = 'closed'; }
     decode(chunk: EncodedVideoChunk) { decoded.push(chunk.timestamp); if (modelDecoderBackpressure) this.decodeQueueSize++; }
   });
-  const receiver = new ProjectPeerReceiver({ pc: {} as RTCPeerConnection, onStream: vi.fn(), onError: vi.fn() });
+  const receiver = new ProjectPeerReceiver({ onStream: vi.fn(), onError: vi.fn() });
   const control = { label: CONTROL_LABEL, protocol: codec === 'h265' ? 'hevc_nvenc' : 'h264_nvenc', readyState: 'open', send: vi.fn(), close: vi.fn(), onmessage: vi.fn() };
   const media = { label: MEDIA_LABEL, protocol: keyframeRecovery ? NATIVE_KEYFRAME_RECOVERY_PROTOCOL : '',
     send: vi.fn(), close: vi.fn(), onmessage: vi.fn() };

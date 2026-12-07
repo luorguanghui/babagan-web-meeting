@@ -122,7 +122,8 @@ const IceServersSchema = Type.Array(Type.Object({
 }, exact), { maxItems: 8 });
 const AttachmentFields = { type: Type.Literal('session'), ...session, peer: PersonalDeviceSchema, relayOnly: Type.Boolean(), iceServers: IceServersSchema,
   punch: Type.Optional(Type.Literal(true)), routeHandover: Type.Optional(Type.Literal(true)),
-  qualityHandover: Type.Optional(Type.Literal(true)), resumable: Type.Optional(Type.Literal(true)) };
+  qualityHandover: Type.Optional(Type.Literal(true)), resumable: Type.Optional(Type.Literal(true)),
+  hevcDataChannel: Type.Optional(Type.Literal(true)) };
 export const PersonalSessionSchema = Type.Union([
   Type.Object({ ...AttachmentFields, role: Type.Literal('host'), ticket: PersonalKeySchema }, exact),
   Type.Object({ ...AttachmentFields, role: Type.Literal('viewer') }, exact)

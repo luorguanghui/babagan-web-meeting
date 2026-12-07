@@ -61,9 +61,8 @@ export class ProjectPeerReceiver {
   private readonly sampler = new StatsSampler();
   private readonly cadence = { receiveStart: new FrameCadence(), received: new FrameCadence(),
     decoded: new FrameCadence(), drawn: new FrameCadence() };
-  constructor(private readonly deps: { pc: RTCPeerConnection; onStream: (stream: MediaStream) => void;
+  constructor(private readonly deps: { onStream: (stream: MediaStream) => void;
     onError: (message: string) => void; isRemoteControlEngaged?: () => boolean }) {
-    deps.pc.ondatachannel = event => this.acceptChannel(event.channel);
     this.timer = setInterval(() => this.tick(), 10);
   }
   acceptChannel(channel: RTCDataChannel): void {
