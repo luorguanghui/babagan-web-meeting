@@ -128,6 +128,15 @@ export function PersonalDevicesPage() {
                     : viewer.maxVideoHeight === 1080 ? <p>{t('personal.videoHeightLimited')}</p>
                     : <p>{t('personal.videoHeightHint')}</p>}
                 </div>
+                {viewer.turnSwitchState && <div className="personal-resolution-settings">
+                  {viewer.turnSwitchState === 'pinned' ? <p role="status">{t('personal.turnPinned')}</p> : <>
+                    <button className="secondary" type="button" onClick={viewer.switchToTurn}
+                      disabled={active.reconnecting || active.locked || viewer.turnSwitchState === 'switching'}>
+                      {t(viewer.turnSwitchState === 'switching' ? 'personal.switchingToTurn' : 'personal.switchToTurn')}
+                    </button>
+                    {viewer.turnSwitchState === 'failed' && <p role="status">{t('personal.turnSwitchFailed')}</p>}
+                  </>}
+                </div>}
                 <WebRtcStatsPanel embedded requestedCodec="auto" snapshot={rtcStats} actualVideo={actualVideo} punch={viewer.punch}
                   mode={rtcMode} turnProvider={turnProvider} inputTiming={control?.inputTiming} />
                 <RemoteLogPanel log={active.log} />

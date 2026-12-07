@@ -4,7 +4,7 @@ import type { ClientHost, HostRequestOptions } from '../client/host-bridge.js';
 import { iceCredentialsExpireSoon, turnCredentialsExpirySeconds } from '../meeting/ice-credentials.js';
 import { capturePersonalWindowsScreen, getNativeCaptureVideoHeight } from '../meeting/native-capture.js';
 import { createP2pShareController, type P2pShareController } from '../meeting/p2p-share-controller.js';
-import { P2pViewerController, type P2pViewerVideoStatsSource, type ViewerP2pState } from '../meeting/p2p-viewer-controller.js';
+import { P2pViewerController, type P2pViewerVideoStatsSource, type ViewerP2pState, type ViewerTurnSwitchState } from '../meeting/p2p-viewer-controller.js';
 import { readRtpVideoEncoder } from '../meeting/native-screen-sdp.js';
 import { readRecoveryRoute } from '../meeting/p2p-ice.js';
 import { RemoteControlHost } from '../meeting/remote-control-host.js';
@@ -37,6 +37,8 @@ export interface PersonalViewerSnapshot {
   control?: RemoteControlViewerStatus;
   controlBlocked: boolean;
   retryControl(): void;
+  turnSwitchState?: ViewerTurnSwitchState;
+  switchToTurn(): void;
   videoHeight: NativeCaptureVideoHeight;
   maxVideoHeight: NativeCaptureVideoHeight;
   pendingVideoHeight?: NativeCaptureVideoHeight;
@@ -78,6 +80,7 @@ export class PersonalRemoteSession {
   private desktopLocked = false;
   private deadline: ReturnType<typeof setTimeout>;
   private controlRetryTimer?: ReturnType<typeof setTimeout>;
+  private waitingForResumedControl = false;
   private iceServers: RTCIceServer[];
   private iceRefreshTimer?: ReturnType<typeof setTimeout>;
   private iceRefresh?: { result: Promise<RTCIceServer[]>; finish(servers?: RTCIceServer[]): void };
@@ -165,17 +168,28 @@ export class PersonalRemoteSession {
     this.remoteHost?.setSignalingAvailable(true);
     this.remoteViewer?.setSignalingAvailable(true);
     if (canReuse && !this.requested && this.controlRetryTimer === undefined) {
-      this.controlRetryTimer = setTimeout(() => {
-        this.controlRetryTimer = undefined;
-        if (!this.requested && this.recovering && !this.controlBlocked && !this.networkPaused && !this.desktopLocked) {
-          this.requestReplacement();
-        }
-      }, REMOTE_CONTROL_RETRY_DELAY_MS);
+      this.waitingForResumedControl = true;
+      this.controlRetryTimer = setTimeout(this.checkResumedControl, REMOTE_CONTROL_RETRY_DELAY_MS);
     }
     this.options.changed();
   }
 
+  private checkResumedControl = (): void => {
+    this.controlRetryTimer = undefined;
+    if (!this.recovering || this.controlBlocked || this.networkPaused || this.desktopLocked
+      || this.requested || this.requestControlOnPlayback()) return;
+    const stream = this.viewer?.getStream();
+    // The host can re-advertise input after signaling has resumed at the viewer.
+    if (stream && stream === this.presentedStream && this.viewer?.hasRecentVideo()
+      && this.remoteViewer?.hasOpenChannelFor(stream)) {
+      this.controlRetryTimer = setTimeout(this.checkResumedControl, REMOTE_CONTROL_RETRY_DELAY_MS);
+      return;
+    }
+    this.requestReplacement();
+  };
+
   private requestReplacement(): void {
+    this.clearControlRetry();
     this.mediaReady = false;
     this.presentedStream = undefined;
     this.viewer?.setIceTransportPolicy(this.iceTransportPolicy);
@@ -199,6 +213,7 @@ export class PersonalRemoteSession {
     return { controller: this.remoteViewer, transport: this.viewer.getState(),
       stream: this.viewer.getStream() ?? undefined, control: this.remoteViewer.getSnapshot(), confirmPlayback: this.confirmPlayback,
       controlBlocked: this.controlBlocked, retryControl: this.retryControl,
+      turnSwitchState: this.viewer.getTurnSwitchState(), switchToTurn: this.switchToTurn,
       videoHeight: this.videoHeight, maxVideoHeight: this.maxVideoHeight, pendingVideoHeight: this.pendingVideoHeight,
       videoHeightFailed: this.videoHeightFailed, setVideoHeight: this.setVideoHeight, getVideoStatsSource: this.getVideoStatsSource,
       improvingRoute: this.viewer.isImprovingRoute(),
@@ -424,12 +439,17 @@ export class PersonalRemoteSession {
   }
 
   private get iceTransportPolicy(): RTCIceTransportPolicy {
-    return this.attachment.relayOnly ? 'relay' : 'all';
+    return this.attachment.relayOnly || this.viewer?.getTurnSwitchState() === 'pinned' ? 'relay' : 'all';
   }
+
+  private switchToTurn = (): void => {
+    if (!this.networkPaused && !this.desktopLocked) this.viewer?.requestTurnSwitch();
+  };
 
   private clearControlRetry(): void {
     clearTimeout(this.controlRetryTimer);
     this.controlRetryTimer = undefined;
+    this.waitingForResumedControl = false;
   }
 
   private markTransportLoss = (reason = 'control-channel-unavailable'): void => {
@@ -522,6 +542,7 @@ export class PersonalRemoteSession {
     const sessionId = this.id;
     const remote = this.remoteViewer = new RemoteControlViewer({
       onTransportLost: () => this.markTransportLoss(),
+      onFirstInput: stage => this.log.record(`control-input-${stage}`, { generation: this.getVideoStatsSource()?.generation }),
       preserveSessionOnTransportLoss: true
     });
     this.viewer = new P2pViewerController({
@@ -578,7 +599,9 @@ export class PersonalRemoteSession {
           return;
         }
       }
-      if (this.controlRetryTimer === undefined || view?.control?.reason === undefined) this.requestControlOnPlayback(view);
+      if (this.waitingForResumedControl || this.controlRetryTimer === undefined || view?.control?.reason === undefined) {
+        this.requestControlOnPlayback(view);
+      }
       this.options.changed();
     };
     this.confirmPlayback = stream => {

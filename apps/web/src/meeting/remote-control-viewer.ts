@@ -141,6 +141,7 @@ export class RemoteControlViewer {
   private motionSettle?: ReturnType<typeof setTimeout>;
   private motionSequence = 0;
   private reliableInputs = 0;
+  private firstInputReported = false;
   private inputTimingEnabled = false;
   private readonly inputTiming = new RemoteInputTiming();
   private readonly pressedButtons = new Set<number>();
@@ -158,6 +159,7 @@ export class RemoteControlViewer {
 
   constructor(private readonly options: {
     onTransportLost?: (peer: RTCPeerConnection) => void;
+    onFirstInput?: (stage: 'sent' | 'confirmed') => void;
     /** Personal sessions resume without treating a lost peer as an explicit user stop. */
     preserveSessionOnTransportLoss?: boolean;
   } = {}) {}
@@ -199,6 +201,11 @@ export class RemoteControlViewer {
   subscribe = (listener: () => void) => { this.listeners.add(listener); return () => this.listeners.delete(listener); };
   isEngagedOn = (peer: RTCPeerConnection): boolean => this.link?.pc === peer && this.id !== undefined;
   matchesStream(stream: MediaStream | undefined): boolean { return Boolean(stream && stream === this.link?.getStream()); }
+
+  hasOpenChannelFor(stream: MediaStream): boolean {
+    return this.matchesStream(stream) && this.link?.channel.readyState === 'open'
+      && this.link.pc.connectionState === 'connected';
+  }
 
   setSignalingAvailable(available: boolean): void {
     this.signalingAvailable = available;
@@ -338,7 +345,10 @@ export class RemoteControlViewer {
       }
       if (message.type === 'input-applied' && this.status?.phase === 'active' && this.inputTimingEnabled) {
         const inputTiming = this.inputTiming.confirm(message.sequence, performance.now());
-        if (inputTiming) this.update({ ...this.status, inputTiming });
+        if (inputTiming) {
+          if (!this.status.inputTiming) this.options.onFirstInput?.('confirmed');
+          this.update({ ...this.status, inputTiming });
+        }
       }
       if (message.type === 'clipboard-ready' && this.status?.phase === 'active') {
         this.update({ ...this.status, clipboard: true });
@@ -552,8 +562,12 @@ export class RemoteControlViewer {
   private sendReliableInput(link: ViewerLink, id: string, event: RemoteInput): boolean {
     if (!sendRemoteControlMessage(link.channel, { type: 'input', id, event })) return false;
     this.reliableInputs++;
-    if (this.inputTimingEnabled && (event.kind === 'button' || event.kind === 'key' || event.kind === 'text')) {
-      this.inputTiming.track(this.reliableInputs, performance.now());
+    if (event.kind === 'button' || event.kind === 'key' || event.kind === 'text') {
+      if (this.inputTimingEnabled) this.inputTiming.track(this.reliableInputs, performance.now());
+      if (!this.firstInputReported) {
+        this.firstInputReported = true;
+        this.options.onFirstInput?.('sent');
+      }
     }
     return true;
   }
@@ -1146,6 +1160,7 @@ export class RemoteControlViewer {
     clearTimeout(this.motionSettle);
     this.motionSettle = undefined;
     this.reliableInputs = this.motionSequence = 0;
+    this.firstInputReported = false;
     this.inputTimingEnabled = false;
     this.inputTiming.reset();
     this.pressedButtons.clear();

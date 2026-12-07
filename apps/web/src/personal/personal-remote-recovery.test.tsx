@@ -224,6 +224,62 @@ it('renews the input grant on the existing playable peer after a signaling-only 
   } finally { session.close(); }
 });
 
+it('records that an authorized TURN click was sent separately from its input confirmation', async () => {
+  const { session, offer, present } = viewerSession();
+  try {
+    const generation = 'share-0123456789abcdef0123456789abcdef-1';
+    const peer = await offer(generation);
+    peer.relay = true;
+    await present(peer, generation);
+    const id = peer.control.requests[0].id;
+    peer.control.receive({ type: 'granted', id });
+    peer.control.receive({ type: 'input-timing-ready', id });
+    const events = () => session.log.getSnapshot().filter(({ event }) => event.startsWith('control-input-'));
+    expect(events()).toEqual([]);
+
+    const view = session.getPlayback()!;
+    expect(view.controller.sendInput({ kind: 'button', button: 0, down: true, x: 123, y: 456 })).toBe(true);
+    expect(view.controller.sendInput({ kind: 'button', button: 0, down: false, x: 123, y: 456 })).toBe(true);
+    expect(events().map(({ event }) => event)).toEqual(['control-input-sent']);
+
+    peer.control.receive({ type: 'input-applied', id, sequence: 1 });
+    expect(events().map(({ event }) => event)).toEqual(['control-input-sent', 'control-input-confirmed']);
+    expect(events().map(entry => Object.keys(entry).sort())).toEqual([
+      ['at', 'event', 'generation'], ['at', 'event', 'generation']
+    ]);
+  } finally { session.close(); }
+});
+
+it('waits for the Windows host to reopen control on a healthy TURN connection after signaling resumes', async () => {
+  const { session, offer, present, ended, send } = viewerSession(undefined, true);
+  try {
+    const peer = await offer('relay');
+    peer.relay = true;
+    const stream = await present(peer, 'relay');
+    const original = peer.control.requests[0].id;
+    peer.control.receive({ type: 'granted', id: original });
+    expect(session.getPlayback()?.transport).toBe('turn');
+    expect(session.getPlayback()?.control?.phase).toBe('active');
+
+    session.pauseNetwork();
+    peer.control.receive({ type: 'availability', available: false });
+    expect(session.getPlayback()?.controller.sendInput({ kind: 'button', button: 0, down: true, x: 1, y: 1 })).toBe(false);
+    session.resumeNetwork();
+    await vi.advanceTimersByTimeAsync(2_500);
+    expect(send).not.toHaveBeenCalledWith({ type: 'retry', sessionId });
+    expect(session.getPlayback()?.stream).toBe(stream);
+    expect(peer.control.requests).toHaveLength(1);
+
+    peer.control.receive({ type: 'availability', available: true });
+    expect(peer.control.requests).toHaveLength(2);
+    const renewed = peer.control.requests[1].id;
+    expect(renewed).not.toBe(original);
+    peer.control.receive({ type: 'granted', id: renewed });
+    expect(session.getPlayback()?.control?.phase).toBe('active');
+    expect(ended).not.toHaveBeenCalled();
+  } finally { session.close(); }
+});
+
 it('retries input on the displayed browser TURN peer after its first grant is busy', async () => {
   const { session, offer, present, ended, send } = viewerSession();
   try {

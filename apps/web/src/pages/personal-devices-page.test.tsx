@@ -12,6 +12,8 @@ import { PersonalDevicesPage } from './personal-devices-page.js';
 
 const remote = vi.hoisted(() => ({
   setVideoHeight: vi.fn(),
+  switchToTurn: vi.fn(),
+  turnSwitchState: 'available' as 'available' | 'switching' | 'failed' | 'pinned',
   controller: undefined as RemoteControlViewer | undefined,
   stream: {} as MediaStream,
   getVideoStatsSource: vi.fn(),
@@ -33,7 +35,8 @@ vi.mock('../personal/personal-devices-context.js', () => ({
       sessionEnded: remote.lastLog ? 'unavailable' : undefined,
       active: remote.lastLog ? undefined : { role: 'viewer', peer: { id: 'pc', label: 'Office PC' }, log: remote.log, viewer: {
         stream: remote.stream, transport: 'turn', control: { phase: 'active' }, videoHeight: 1080, maxVideoHeight: 2160,
-        controller: remote.controller, setVideoHeight: remote.setVideoHeight, getVideoStatsSource: remote.getVideoStatsSource
+        controller: remote.controller, setVideoHeight: remote.setVideoHeight, getVideoStatsSource: remote.getVideoStatsSource,
+        turnSwitchState: remote.turnSwitchState, switchToTurn: remote.switchToTurn
       } }
     }
   })
@@ -47,6 +50,7 @@ vi.mock('../personal/use-personal-rtc-stats.js', () => ({ usePersonalRtcStats: r
 beforeEach(() => {
   remote.controller = new RemoteControlViewer();
   remote.lastLog = undefined;
+  remote.turnSwitchState = 'available';
   remote.log = new PersonalRemoteLog('test-session', 'viewer', 'android');
   remote.log.record('session-start');
 });
@@ -70,6 +74,13 @@ it('shows connection and encoder statistics on demand and can request 2160p from
   expect(remote.setVideoHeight).toHaveBeenCalledExactlyOnceWith(2160);
   fireEvent.click(screen.getByRole('button', { name: 'Close panel' }));
   expect(remote.readStats).toHaveBeenLastCalledWith(false, remote.getVideoStatsSource);
+});
+
+it('lets the viewer choose TURN from the active connection panel', () => {
+  renderDevices();
+  fireEvent.click(screen.getByRole('button', { name: 'Video quality and connection' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Switch to TURN relay' }));
+  expect(remote.switchToTurn).toHaveBeenCalledTimes(1);
 });
 
 it('keeps the completed connection log accessible and copyable on the device list', async () => {

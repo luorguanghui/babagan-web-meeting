@@ -83,17 +83,19 @@ describe('inspectP2pMediaHealth', () => {
     });
   });
 
-  it('does not identify a nominated pair as the selected path when several nominations are possible', () => {
+  it.each([false, true])('only identifies a path with several nominations if one is explicitly selected (%s)', selected => {
     const common = { type: 'candidate-pair', state: 'succeeded', nominated: true,
       localCandidateId: 'local', remoteCandidateId: 'remote' };
     const stats = [
-      { id: 'pair-1', ...common }, { id: 'pair-2', ...common },
+      { id: 'pair-1', ...common, selected }, { id: 'pair-2', ...common },
       { id: 'local', type: 'local-candidate', candidateType: 'host', protocol: 'udp', address: '192.0.2.1' },
       { id: 'remote', type: 'remote-candidate', candidateType: 'host', protocol: 'udp', address: '192.0.2.2' }
     ];
     const report = new Map(stats.map(stat => [stat.id, { ...stat, timestamp: 1_000 }])) as unknown as RTCStatsReport;
 
-    expect(inspectP2pMediaHealth(report).directPath).toBeUndefined();
+    const health = inspectP2pMediaHealth(report);
+    expect(health.path).toBe(selected ? 'direct' : 'unknown');
+    expect(health.pairId).toBe(selected ? 'pair-1' : undefined);
   });
 });
 

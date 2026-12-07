@@ -74,10 +74,8 @@ type StatsRecord = RTCStats & Record<string, unknown>;
 export function inspectP2pMediaHealth(report: RTCStatsReport): P2pMediaHealth {
   let selectedPairId: string | undefined;
   let videoTransportId: string | undefined;
-  let fallbackPair: StatsRecord | undefined;
   let selectedTransportCount = 0;
   const nominatedPairs: StatsRecord[] = [];
-  const nominatedByTransport = new Map<string, StatsRecord>();
   const inboundVideo: StatsRecord[] = [];
   let bytesReceived = 0;
   let framesDecoded = 0;
@@ -94,9 +92,7 @@ export function inspectP2pMediaHealth(report: RTCStatsReport): P2pMediaHealth {
     if (stat.type === 'candidate-pair'
       && stat.state === 'succeeded'
       && (stat.nominated === true || stat.selected === true)) {
-      fallbackPair = stat;
       nominatedPairs.push(stat);
-      if (typeof stat.transportId === 'string') nominatedByTransport.set(stat.transportId, stat);
     }
     if (stat.type === 'inbound-rtp'
       && stat.isRemote !== true
@@ -114,12 +110,21 @@ export function inspectP2pMediaHealth(report: RTCStatsReport): P2pMediaHealth {
   if (videoTransportId) {
     const videoPairId = (report.get(videoTransportId) as StatsRecord | undefined)?.selectedCandidatePairId;
     selectedPairId = typeof videoPairId === 'string' ? videoPairId : undefined;
-    fallbackPair = nominatedByTransport.get(videoTransportId);
   }
-  const pair = (selectedPairId === undefined ? undefined : report.get(selectedPairId) as StatsRecord | undefined)
-    ?? fallbackPair;
   const counters = { bytesReceived, framesDecoded, packetsReceived, packetsLost, freezeCount };
+  if (!videoTransportId && selectedTransportCount > 1) return { path: 'unknown', ...counters };
+  let pair: StatsRecord | undefined;
+  if (selectedPairId !== undefined) pair = report.get(selectedPairId) as StatsRecord | undefined;
+  else {
+    const nominated = nominatedPairs.filter(stat => !videoTransportId || stat.transportId === videoTransportId);
+    const selected = nominated.filter(stat => stat.selected === true);
+    const candidates = selected.length ? selected : nominated;
+    if (candidates.length === 1) pair = candidates[0];
+  }
   if (!pair) return { path: 'unknown', ...counters };
+  if (pair.type !== 'candidate-pair' || (pair.state !== undefined && pair.state !== 'succeeded')) {
+    return { path: 'unknown', ...counters };
+  }
 
   const local = typeof pair.localCandidateId === 'string'
     ? report.get(pair.localCandidateId) as StatsRecord | undefined
@@ -136,10 +141,7 @@ export function inspectP2pMediaHealth(report: RTCStatsReport): P2pMediaHealth {
     || candidate.candidateType === 'prflx')) path = 'direct';
   const result: P2pMediaHealth = { path, pairId: pair.id,
     addressFamily: selectedCandidateAddressFamily(local, remote), ...counters };
-  const matchingNominations = nominatedPairs.filter(stat => !videoTransportId || stat.transportId === videoTransportId);
-  const actualSelection = (selectedPairId === pair.id && (videoTransportId !== undefined || selectedTransportCount === 1))
-    || (!selectedPairId && (pair.selected === true || matchingNominations.length === 1));
-  if (pair.type !== 'candidate-pair' || pair.state !== 'succeeded' || !actualSelection) return result;
+  if (pair.state !== 'succeeded') return result;
 
   const directPath = path === 'direct' ? selectedUdpPath(local, remote) : undefined;
   if (directPath) {

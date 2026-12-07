@@ -715,6 +715,143 @@ describe('p2p viewer controller', () => {
     controller.close();
   });
 
+  it('switches a live direct session to TURN only after relay playback and then pins the policy', async () => {
+    const { controller, signaling, runHealthCheck } = makeHarness();
+    const handovers = vi.fn<NonNullable<P2pViewerSignaling['sendHandover']>>().mockReturnValue(true);
+    signaling.supportsHandover = () => true;
+    signaling.sendHandover = handovers;
+    await controller.acceptOffer('host', handoverOffer('auto'), 'direct');
+    const direct = FakeRTCPeerConnection.instances[0];
+    const directStream = makeStream();
+    direct.fireTrack('video', directStream).unmute();
+    await runHealthCheck();
+    expect(controller.getState()).toBe('p2p');
+    expect(controller.getTurnSwitchState()).toBe('available');
+
+    controller.requestTurnSwitch();
+    expect(controller.getTurnSwitchState()).toBe('switching');
+    expect(handovers).toHaveBeenLastCalledWith('host', { action: 'prepare', generation: 'direct', route: 'turn' });
+    await controller.acceptOffer('host', handoverOffer('turn', 'direct'), 'relay');
+    const relay = FakeRTCPeerConnection.instances[1];
+    expect(relay.config.iceTransportPolicy).toBe('relay');
+    relay.statsCandidateType = 'relay';
+    relay.autoProgress = false;
+    relay.statsFrames = 0;
+    const relayStream = makeStream();
+    relay.fireTrack('video', relayStream).unmute();
+    await runHealthCheck();
+    expect(controller.getStream()).toBe(directStream);
+    expect(direct.closed).toBe(false);
+
+    relay.statsFrames = 1;
+    await runHealthCheck();
+    expect(controller.getStream()).toBe(relayStream);
+    expect(controller.getState()).toBe('turn');
+    expect(controller.getTurnSwitchState()).toBe('pinned');
+    expect(direct.closed).toBe(true);
+    expect(handovers).toHaveBeenLastCalledWith('host', { action: 'select', generation: 'relay' });
+    await controller.acceptOffer('host', handoverOffer('auto'), 'after-tun');
+    expect(FakeRTCPeerConnection.instances[2].config.iceTransportPolicy).toBe('relay');
+    controller.close();
+  });
+
+  it('keeps the direct connection and lets the viewer retry if manual TURN cannot connect', async () => {
+    const { controller, signaling, runHealthCheck } = makeHarness();
+    signaling.supportsHandover = () => true;
+    signaling.sendHandover = vi.fn(() => true);
+    await controller.acceptOffer('host', handoverOffer('auto'), 'direct');
+    const direct = FakeRTCPeerConnection.instances[0];
+    const displayed = makeStream();
+    direct.fireTrack('video', displayed).unmute();
+    await runHealthCheck();
+
+    controller.requestTurnSwitch();
+    await vi.advanceTimersByTimeAsync(P2P_ICE_NEGOTIATION_MAX_MS);
+    expect(controller.getState()).toBe('p2p');
+    expect(controller.getStream()).toBe(displayed);
+    expect(direct.closed).toBe(false);
+    expect(controller.getTurnSwitchState()).toBe('failed');
+    controller.requestTurnSwitch();
+    expect(controller.getTurnSwitchState()).toBe('switching');
+    controller.close();
+  });
+
+  it('clears the old TURN attempt before retrying after a signaling outage', async () => {
+    const { controller, signaling, runHealthCheck } = makeHarness();
+    let online = true, occupied = false, accepted = 0;
+    signaling.supportsHandover = () => true;
+    signaling.sendHandover = (_peer, message) => {
+      if (!online) return false;
+      if (message.action === 'select') occupied = false;
+      else if (!occupied) { occupied = true; accepted++; }
+      return true; // The signaling client only knows the message was sent.
+    };
+    await controller.acceptOffer('host', handoverOffer('auto'), 'direct');
+    FakeRTCPeerConnection.instances[0].fireTrack('video', makeStream()).unmute();
+    await runHealthCheck();
+    controller.requestTurnSwitch();
+    expect(accepted).toBe(1);
+    online = false;
+    await vi.advanceTimersByTimeAsync(P2P_ICE_NEGOTIATION_MAX_MS);
+    expect(controller.getTurnSwitchState()).toBe('failed');
+    expect(occupied).toBe(true);
+
+    online = true;
+    controller.requestTurnSwitch();
+    expect(accepted).toBe(2);
+    expect(controller.getState()).toBe('p2p');
+    controller.close();
+  });
+
+  it('only promotes a nominated direct pair after new video decodes on it', async () => {
+    const { controller, runHealthCheck } = makeHarness({ isRemoteControlEngaged: () => true });
+    await controller.acceptOffer('host', handoverOffer('auto'), 'auto');
+    const peer = FakeRTCPeerConnection.instances[0];
+    peer.statsCandidateType = 'relay';
+    peer.autoProgress = false;
+    peer.fireTrack('video', makeStream()).unmute();
+    await runHealthCheck();
+    expect(controller.getState()).toBe('turn');
+
+    peer.statsCandidateType = 'host';
+    await runHealthCheck();
+    expect(controller.getState()).toBe('turn');
+    peer.statsBytes += 1_000;
+    await runHealthCheck();
+    expect(controller.getState()).toBe('turn');
+    peer.statsFrames++;
+    await runHealthCheck();
+    expect(controller.getState()).toBe('p2p');
+    expect(peer.closed).toBe(false);
+    controller.close();
+  });
+
+  it('continues probing on a separate direct peer when the punch window arrives after TURN starts playing', async () => {
+    const { controller, signaling, runHealthCheck } = makeHarness({ isRemoteControlEngaged: () => true });
+    signaling.supportsHandover = () => true;
+    signaling.sendHandover = vi.fn(() => true);
+    await controller.acceptOffer('host', handoverOffer('auto'), 'auto');
+    const relay = FakeRTCPeerConnection.instances[0];
+    relay.statsCandidateType = 'relay';
+    const displayed = makeStream();
+    relay.fireTrack('video', displayed).unmute();
+    await runHealthCheck();
+    expect(controller.getState()).toBe('turn');
+    expect(controller.isImprovingRoute()).toBe(false);
+
+    const until = Date.now() + 2_000;
+    signaling.punchRoundWindow = () => ({ until, retryAt: until + 5_000 });
+    await runHealthCheck();
+    expect(controller.isImprovingRoute()).toBe(true);
+    await vi.advanceTimersByTimeAsync(8_000);
+    expect(signaling.sendHandover).toHaveBeenLastCalledWith('host', {
+      action: 'prepare', generation: 'auto', route: 'ipv4-direct'
+    });
+    expect(controller.getStream()).toBe(displayed);
+    expect(relay.closed).toBe(false);
+    controller.close();
+  });
+
   it('reports an active Auto probe behind naturally selected TURN only while it is running', async () => {
     const { controller, signaling, runHealthCheck } = makeHarness();
     signaling.supportsHandover = () => true;

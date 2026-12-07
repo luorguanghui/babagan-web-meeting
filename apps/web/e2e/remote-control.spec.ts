@@ -1,4 +1,4 @@
-import { expect, test, type BrowserContext, type Page } from '@playwright/test';
+import { expect, test, type BrowserContext, type Page, type WebSocketRoute } from '@playwright/test';
 
 import { createMeeting, e2eOrigin, localE2eMode, requireE2EConfiguration } from './helpers.js';
 
@@ -323,10 +323,16 @@ async function expectPersonalScreenLayout(viewer: Page, touch: boolean) {
   }
 }
 
-test('invite-only account can control its enrolled Windows device', async ({ browser, page }) => {
+for (const [name, scenario] of [
+  ['invite-only account can control its enrolled Windows device', 'default'],
+  ['personal input resumes on the same TURN peer after host signaling reconnects', 'host-reconnect'],
+  ['personal viewer switches a live direct connection to TURN', 'manual-turn']
+] as const) test(name, async ({ browser, page }) => {
   test.skip(!localE2eMode || process.env.E2E_ACCOUNTS !== '1', 'Requires the account-enabled local API and simulated clients.');
   test.setTimeout(85_000);
-  const forceRelay = !!process.env.E2E_TURN_URL;
+  const hasTurn = !!process.env.E2E_TURN_URL;
+  test.skip(scenario !== 'default' && !hasTurn, 'Requires a local TURN fixture.');
+  const forceRelay = hasTurn && scenario !== 'manual-turn';
   const hideSelectedPair = process.env.E2E_HIDE_PERSONAL_PAIR === '1';
   const desktopController = process.env.E2E_PERSONAL_PC === '1';
   const failFirstPersonalPulse = process.env.E2E_FIRST_PERSONAL_PULSE === '1';
@@ -340,6 +346,11 @@ test('invite-only account can control its enrolled Windows device', async ({ bro
   else await installAndroidViewer(viewerContext, hideSelectedPair);
   const desktop = await desktopContext.newPage();
   const viewer = await viewerContext.newPage();
+  let hostSignal: WebSocketRoute | undefined;
+  if (scenario === 'host-reconnect') await desktop.routeWebSocket('**/api/v1/personal/signal?**', socket => {
+    socket.connectToServer();
+    hostSignal = socket;
+  });
   const diagnostic: string[] = [];
   for (const [name, client] of [['host', desktop], ['viewer', viewer]] as const) {
     client.on('websocket', socket => {
@@ -369,13 +380,13 @@ test('invite-only account can control its enrolled Windows device', async ({ bro
     const invite = await page.getByLabel('Invitation code').innerText();
 
     await desktop.goto('/account');
-    await desktop.getByRole('button', { name: 'Register with an invite' }).click();
+    await desktop.getByRole('group', { name: 'Account' }).getByRole('button', { name: 'Register with an invite' }).click();
     await desktop.getByLabel('Username').fill(username);
     await desktop.getByLabel('Password', { exact: true }).fill(password);
     await desktop.getByLabel('Invitation code').fill(invite);
     await desktop.getByRole('form', { name: 'Register with an invite' }).getByRole('button', { name: 'Register with an invite' }).click();
     await expect(desktop.getByRole('heading', { name: username })).toBeVisible();
-    await desktop.getByRole('link', { name: 'Create meeting', exact: true }).click();
+    await desktop.getByRole('main').getByRole('link', { name: /^Create meeting/ }).click();
     await desktop.getByLabel('Meeting name').fill('Account-hosted meeting');
     await expect(desktop.getByRole('form', { name: 'Create meeting' }).getByLabel('Admin password', { exact: true })).toHaveCount(0);
     await desktop.getByRole('button', { name: 'Create meeting' }).click();
@@ -390,11 +401,10 @@ test('invite-only account can control its enrolled Windows device', async ({ bro
     expect(reused.status()).toBe(400);
     expect((await reused.json()).error.code).toBe('INVALID_INVITE_CODE');
 
-    await viewer.goto('/client');
-    await viewer.getByRole('link', { name: 'Sign in', exact: true }).click();
+    await viewer.goto('/account');
     await viewer.getByLabel('Username').fill(username);
     await viewer.getByLabel('Password', { exact: true }).fill(password);
-    await viewer.getByRole('button', { name: 'Sign in', exact: true }).click();
+    await viewer.getByRole('form', { name: 'Sign in', exact: true }).getByRole('button', { name: 'Sign in', exact: true }).click();
     await expect(viewer.getByRole('heading', { name: username })).toBeVisible();
     await viewer.getByRole('banner').getByRole('link', { name: 'My devices' }).click();
     const hostCard = viewer.getByRole('article', { name: 'Office Windows' });
@@ -415,8 +425,53 @@ test('invite-only account can control its enrolled Windows device', async ({ bro
     await expect(viewer.getByText(expectedPath, { exact: true })).toBeVisible({ timeout: 22_000 });
     expect(await desktop.evaluate(() => (window as unknown as HostPage).remoteControlTest.privateGpuAttempts)).toBe(1);
     expect(await desktop.evaluate(() => (window as unknown as HostPage).remoteControlTest.lastRequestedAt)).toBe(0);
-    await test.step('reports the decoder output and the actual fallback encoder', async () => {
+    await test.step('sends the first click to the Windows input bridge', async () => {
+      const before = (await readNativeInputs(desktop)).length;
+      if (desktopController) await viewer.getByRole('application', { name: /^Remote desktop/ }).click({ timeout: 5_000 });
+      else await viewer.getByRole('application', { name: 'Touchpad' }).tap({ timeout: 5_000 });
+      await expect.poll(async () => (await readNativeInputs(desktop)).slice(before)).toEqual(expect.arrayContaining([
+        expect.objectContaining({ kind: 'button', button: 0, down: true }),
+        expect.objectContaining({ kind: 'button', button: 0, down: false })
+      ]));
+    });
+    if (scenario === 'host-reconnect') {
+      const previousSocket = hostSignal;
+      if (!previousSocket) throw new Error('The host signaling socket is missing');
+      const receivedOffers = () => diagnostic.filter(line => line === 'viewer received offer').length;
+      const originalOffers = receivedOffers();
+      const before = (await readNativeInputs(desktop)).length;
+      await previousSocket.close({ code: 1012, reason: 'test signaling interruption' });
+      await expect.poll(() => Boolean(hostSignal && hostSignal !== previousSocket)).toBe(true);
+      await expect.poll(grantCounts, { timeout: 10_000 }).toEqual({
+        captures: 1, grants: initialGrants + 1, releases: initialReleases + 1, failedPulses: initialReleases
+      });
+      await expect(viewer.getByText(expectedPath, { exact: true })).toBeVisible();
+      if (desktopController) await viewer.getByRole('application', { name: /^Remote desktop/ }).click({ timeout: 5_000 });
+      else await viewer.getByRole('application', { name: 'Touchpad' }).tap({ timeout: 5_000 });
+      await expect.poll(async () => (await readNativeInputs(desktop)).length).toBeGreaterThan(before);
+      expect(receivedOffers()).toBe(originalOffers);
+      return;
+    }
+    if (scenario === 'manual-turn') {
+      if (!desktopController) await viewer.getByRole('button', { name: 'Remote control tools' }).tap();
       await viewer.getByRole('button', { name: 'Video quality and connection' }).click();
+      const panel = viewer.getByRole('dialog', { name: 'Video quality and connection' });
+      await panel.getByRole('button', { name: 'Switch to TURN relay' }).click();
+      await expect(panel.getByText('Using TURN relay for this session.')).toBeVisible();
+      await panel.getByRole('button', { name: 'Close panel' }).click();
+      await expect(viewer.getByText('Connected through TURN', { exact: true })).toBeVisible();
+      await expect.poll(grantCounts).toEqual({
+        captures: 1, grants: initialGrants + 1, releases: initialReleases + 1, failedPulses: initialReleases
+      });
+      const before = (await readNativeInputs(desktop)).length;
+      if (desktopController) await viewer.getByRole('application', { name: /^Remote desktop/ }).click();
+      else await viewer.getByRole('application', { name: 'Touchpad' }).tap();
+      await expect.poll(async () => (await readNativeInputs(desktop)).length).toBeGreaterThan(before);
+      return;
+    }
+    await test.step('reports the decoder output and the actual fallback encoder', async () => {
+      if (!desktopController) await viewer.getByRole('button', { name: 'Remote control tools' }).tap({ timeout: 5_000 });
+      await viewer.getByRole('button', { name: 'Video quality and connection' }).click({ timeout: 5_000 });
       const settings = viewer.getByRole('dialog', { name: 'Video quality and connection' });
       await expect(settings.getByText('Browser encoding', { exact: true })).toBeVisible();
       await expect(settings.getByText('320×180', { exact: true })).toBeVisible();
