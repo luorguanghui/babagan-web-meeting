@@ -13,6 +13,17 @@ import (
 	"time"
 )
 
+func TestPhysicalSessionDoesNotBindAnUnlistedSource(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s := &session{ctx: ctx, cancel: cancel, host: &host{}, sockets: map[*net.UDPConn]bool{},
+		cmd: command{PhysicalSources: []physicalSource{{IP: netip.MustParseAddr("192.0.2.2"), Index: 17}}}}
+	if conn := s.bind(netip.MustParseAddr("127.0.0.1")); conn != nil {
+		s.release(conn)
+		t.Fatal("physical P2P opened a socket on a source outside its interface list")
+	}
+}
+
 func testCommand(url string) command {
 	return command{ID: "session", Op: "start", Role: "viewer", Key: base64.RawURLEncoding.EncodeToString(make([]byte, 32)), Stun: []string{url}, LocalUfrag: "local", RemoteUfrag: "remote", RemotePwd: "abcdefghijklmnopqrstuvwxyz"}
 }

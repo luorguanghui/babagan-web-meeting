@@ -16,20 +16,21 @@ import (
 )
 
 type command struct {
-	LocalIDs    []string   `json:"localIds"`
-	Op          string     `json:"op"`
-	ID          string     `json:"id"`
-	Role        string     `json:"role"`
-	Key         string     `json:"key"`
-	Stun        []string   `json:"stun"`
-	Witness     *witness   `json:"witness,omitempty"`
-	Resolved    []resolved `json:"resolvedStun,omitempty"`
-	LocalUfrag  string     `json:"localUfrag"`
-	RemoteUfrag string     `json:"remoteUfrag"`
-	RemotePwd   string     `json:"remotePwd"`
-	IPv4Only    bool       `json:"ipv4Only,omitempty"`
-	RetryRound  int        `json:"retryRound,omitempty"`
-	Groups      []group    `json:"groups"`
+	LocalIDs        []string         `json:"localIds"`
+	Op              string           `json:"op"`
+	ID              string           `json:"id"`
+	Role            string           `json:"role"`
+	Key             string           `json:"key"`
+	Stun            []string         `json:"stun"`
+	Witness         *witness         `json:"witness,omitempty"`
+	Resolved        []resolved       `json:"resolvedStun,omitempty"`
+	PhysicalSources []physicalSource `json:"physicalSources,omitempty"`
+	LocalUfrag      string           `json:"localUfrag"`
+	RemoteUfrag     string           `json:"remoteUfrag"`
+	RemotePwd       string           `json:"remotePwd"`
+	IPv4Only        bool             `json:"ipv4Only,omitempty"`
+	RetryRound      int              `json:"retryRound,omitempty"`
+	Groups          []group          `json:"groups"`
 }
 type event map[string]any
 type host struct {
@@ -89,6 +90,18 @@ func (s *session) bind(ip netip.Addr) *net.UDPConn {
 	return s.bindUDP(ip, false)
 }
 func (s *session) bindUDP(ip netip.Addr, adapter bool) *net.UDPConn {
+	var index uint32
+	if !adapter && s.cmd.PhysicalSources != nil {
+		for _, source := range s.cmd.PhysicalSources {
+			if source.IP == ip {
+				index = source.Index
+				break
+			}
+		}
+		if index == 0 {
+			return nil
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed || len(s.sockets) >= 164 {
@@ -103,7 +116,7 @@ func (s *session) bindUDP(ip netip.Addr, adapter bool) *net.UDPConn {
 	}
 	s.host.sockets++
 	s.host.mu.Unlock()
-	conn, e := net.ListenUDP(network(ip), net.UDPAddrFromAddrPort(netip.AddrPortFrom(ip, 0)))
+	conn, e := listenPhysicalUDP(s.ctx, ip, index)
 	if e != nil {
 		s.host.mu.Lock()
 		s.host.sockets--
@@ -168,8 +181,13 @@ func (s *session) end(reason string) {
 	s.mu.Unlock()
 }
 func validStart(c command) bool {
-	if c.Role != "sharer" && c.Role != "viewer" || len(c.Stun) == 0 || len(c.Stun) > 8 || len(c.Resolved) > 64 {
+	if c.Role != "sharer" && c.Role != "viewer" || len(c.Stun) == 0 || len(c.Stun) > 8 || len(c.Resolved) > 64 || len(c.PhysicalSources) > 24 {
 		return false
+	}
+	for _, source := range c.PhysicalSources {
+		if source.Index == 0 || !source.IP.IsGlobalUnicast() || source.IP.Is4In6() || source.IP.Zone() != "" {
+			return false
+		}
 	}
 	if c.RetryRound != 0 && (!c.IPv4Only || c.RetryRound < 2 || c.RetryRound > 3) {
 		return false

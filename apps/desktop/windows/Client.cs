@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
+using System.Linq;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -60,6 +61,7 @@ namespace Babagan {
     readonly LinkLabel serviceAction = new LinkLabel();
     readonly DesktopTray tray;
     readonly SharingTaskbar sharingTaskbar = new SharingTaskbar(DesktopTaskbar.RemoveButton);
+    PhysicalWebConnection webRoute;
     readonly EventWaitHandle open; readonly System.Windows.Forms.Timer poll;
     readonly DisplayPicker displayPicker;
     readonly P2pTransport p2p;
@@ -272,13 +274,21 @@ namespace Babagan {
         if (!Package.SupportedWebView(CoreWebView2Environment.GetAvailableBrowserVersionString())) throw new IOException("WebView2 运行时过旧。");
         var launch = await helper.Start(AppDomain.CurrentDomain.BaseDirectory);
         if (closing) return;
-        var options = new CoreWebView2EnvironmentOptions("--disable-features=MediaFoundationUseSWBRCForH264Camera,MediaFoundationUseSWBRCForH264Desktop --enable-features=WebRtcAV1HWEncode --disable-background-timer-throttling --disable-renderer-backgrounding");
+        var route = webRoute = new PhysicalWebConnection(cancel.Token);
+        var options = new CoreWebView2EnvironmentOptions("--disable-features=MediaFoundationUseSWBRCForH264Camera,MediaFoundationUseSWBRCForH264Desktop --enable-features=WebRtcAV1HWEncode --disable-background-timer-throttling --disable-renderer-backgrounding --proxy-pac-url=" + route.PacUrl.AbsoluteUri);
         var environment = await CoreWebView2Environment.CreateAsync(null, Package.Child(Package.Root, "webview-profile"), options);
         if (closing) return;
         environment.NewBrowserVersionAvailable += (_, e) => Ui(() => status.Text = "浏览器组件已更新，退出并重新启动客户端后生效。");
         await web.EnsureCoreWebView2Async(environment);
         if (closing) return;
         ObservePlayerFullscreen(web.CoreWebView2);
+        Action refreshBrowserProcesses = () => {
+          if (closing) return;
+          route.SetBrowserProcesses(environment.GetProcessInfos().Where(process => process.Kind == CoreWebView2ProcessKind.Browser
+            || process.Kind == CoreWebView2ProcessKind.Utility).Select(process => process.ProcessId));
+        };
+        environment.ProcessInfosChanged += (_, e) => refreshBrowserProcesses();
+        refreshBrowserProcesses();
         web.CoreWebView2.ScreenCaptureStarting += (_, e) => sharingTaskbar.Observe(web.CoreWebView2.BrowserProcessId);
         web.CoreWebView2.Settings.AreHostObjectsAllowed = false;
         web.CoreWebView2.Settings.AreDevToolsEnabled = false;
@@ -329,7 +339,7 @@ namespace Babagan {
             captureDocumentReady = e.IsSuccess;
             RefreshPickerEpoch();
           }
-          if (!closing) status.Text = e.IsSuccess ? DefaultStatusText() : "网页连接失败，请检查网络后重新打开客户端。";
+          if (!closing) status.Text = e.IsSuccess ? DefaultStatusText() : "Babagan 网页连接失败，请检查物理网络。";
         };
         await displayPicker.Register(web.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync);
         if (closing) return;
@@ -630,6 +640,7 @@ namespace Babagan {
         InvalidatePersonalDocument();
         closing = true;
         p2p.Dispose();
+        if (webRoute != null) webRoute.Dispose();
         SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged; SystemEvents.SessionSwitch -= OnSessionSwitch;
         displayPicker.Stop(null, false); captureStartup.Dispose(); remoteControl.Dispose(); cancel.Cancel();
         helper.Dispose(); privilegedHost.Dispose(); poll.Dispose(); open.Dispose(); tray.Dispose(); sharingTaskbar.Dispose(); web.Dispose(); cancel.Dispose();

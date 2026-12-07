@@ -57,7 +57,9 @@ namespace Babagan {
             return (appProxy == null || appProxy.IsBypassed(target)) && WebRequest.GetSystemWebProxy().IsBypassed(target);
           }, deadline.Token), deadline.Token).ConfigureAwait(false);
           if (!direct) throw new PhysicalUpdateUnavailable("Windows 要求更新连接使用代理。物理网络更新暂不可用。");
-          return await OpenOnBoundAdapter(target.DnsSafeHost, deadline, token).ConfigureAwait(false);
+          var route = await ConnectOnBoundAdapter(target.DnsSafeHost, deadline, false).ConfigureAwait(false);
+          try { return new PhysicalUpdateConnection(route.Item2, route.Item1, token); }
+          catch { route.Item2.Dispose(); throw; }
         } catch (OperationCanceledException) {
           token.ThrowIfCancellationRequested();
         } catch (NetworkInformationException) {
@@ -67,12 +69,22 @@ namespace Babagan {
       }
     }
 
-    static async Task<PhysicalUpdateConnection> OpenOnBoundAdapter(string host, CancellationTokenSource deadline, CancellationToken token) {
+    internal static async Task<Socket> ConnectPhysicalHttps(string host, CancellationToken token) {
+      using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(token)) {
+        deadline.CancelAfter(TimeSpan.FromSeconds(8));
+        try { return (await ConnectOnBoundAdapter(host, deadline, true).ConfigureAwait(false)).Item2; }
+        catch (OperationCanceledException) { token.ThrowIfCancellationRequested(); }
+        catch (NetworkInformationException) { token.ThrowIfCancellationRequested(); }
+      }
+      throw new PhysicalUpdateUnavailable("Windows 未找到 Babagan 的可用物理网络路由。");
+    }
+
+    static async Task<Tuple<UpdateAdapter, Socket>> ConnectOnBoundAdapter(string host, CancellationTokenSource deadline, bool publicOnly) {
       var attempts = new List<Tuple<UpdateAdapter, Task<Socket>>>();
       var lifetime = deadline.Token;
       try {
         var adapters = await BeforeDeadline(Task.Run(() => BoundAdapters().ToArray(), lifetime), lifetime).ConfigureAwait(false);
-        foreach (var adapter in adapters) attempts.Add(Tuple.Create(adapter, Connect(adapter, host, lifetime)));
+        foreach (var adapter in adapters) attempts.Add(Tuple.Create(adapter, Connect(adapter, host, lifetime, publicOnly)));
         while (attempts.Count != 0) {
           var done = await BeforeDeadline(Task.WhenAny(attempts.Select(candidate => candidate.Item2)), lifetime).ConfigureAwait(false);
           var attempt = attempts.First(candidate => candidate.Item2 == done);
@@ -81,7 +93,7 @@ namespace Babagan {
           if (socket == null) continue;
           try {
             lifetime.ThrowIfCancellationRequested();
-            return new PhysicalUpdateConnection(socket, attempt.Item1, token);
+            return Tuple.Create(attempt.Item1, socket);
           } catch {
             socket.Dispose();
             throw;
@@ -101,13 +113,14 @@ namespace Babagan {
       }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
     }
 
-    static async Task<Socket> Connect(UpdateAdapter adapter, string host, CancellationToken token) {
+    static async Task<Socket> Connect(UpdateAdapter adapter, string host, CancellationToken token, bool publicOnly) {
       // Interface-scoped DNS resolves the same HTTPS hostname even when the TUN
       // adapter advertises synthetic answers through the system resolver.
       var addresses = await Task.Run(() => adapter.IsCurrent() ? Resolve(host, adapter) : new List<IPAddress>(), token).ConfigureAwait(false);
       foreach (var address in addresses) {
         token.ThrowIfCancellationRequested();
         if (!adapter.IsCurrent()) return null;
+        if (publicOnly && !IsPublicWebAddress(address)) continue;
         Socket socket = null;
         try {
           socket = new Socket(address.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
@@ -190,7 +203,7 @@ namespace Babagan {
       catch (OperationCanceledException) { }
     }
 
-    static async Task<string> ReadHeaders(Stream client) {
+    internal static async Task<string> ReadHeaders(Stream client) {
       var bytes = new byte[8192];
       int size = 0;
       while (size < bytes.Length) {
@@ -235,7 +248,7 @@ namespace Babagan {
       return stream.WriteAsync(bytes, 0, bytes.Length);
     }
 
-    sealed class UpdateAdapter {
+    internal sealed class UpdateAdapter {
       internal readonly int Index;
       internal readonly bool Ipv4;
       readonly ulong luid;
@@ -247,6 +260,13 @@ namespace Babagan {
       }
 
       internal bool IsCurrent() { return BoundInterfaceId(Index, sources) == luid; }
+      internal IEnumerable<IPAddress> TransportSources() {
+        return sources.Where(address => address.AddressFamily == (Ipv4 ? AddressFamily.InterNetwork : AddressFamily.InterNetworkV6)
+          && IsUpdateAddress(address));
+      }
+      internal List<IPAddress> ResolveHost(string host) {
+        return IsCurrent() ? Resolve(host, this) : new List<IPAddress>();
+      }
       internal bool Owns(Socket socket) {
         var source = socket.LocalEndPoint as IPEndPoint;
         return source != null && IsBindableSource(source.Address) && sources.Contains(source.Address) && IsCurrent()
@@ -258,7 +278,7 @@ namespace Babagan {
       return !IPAddress.IsLoopback(address) && !address.IsIPv6LinkLocal;
     }
 
-    static IEnumerable<UpdateAdapter> BoundAdapters() {
+    internal static IEnumerable<UpdateAdapter> BoundAdapters() {
       foreach (var network in NetworkInterface.GetAllNetworkInterfaces()) {
         if (network.OperationalStatus != OperationalStatus.Up) continue;
         IPInterfaceProperties properties;
@@ -307,6 +327,18 @@ namespace Babagan {
       return bytes[0] != 0 && bytes[0] != 127 && bytes[0] < 224
         && !(bytes[0] == 169 && bytes[1] == 254)
         && !(bytes[0] == 198 && (bytes[1] == 18 || bytes[1] == 19));
+    }
+
+    internal static bool IsPublicWebAddress(IPAddress address) {
+      if (!IsUpdateAddress(address)) return false;
+      var bytes = address.GetAddressBytes();
+      if (bytes.Length == 16) {
+        if ((bytes[0] & 0xe0) == 0x20) return true;
+        return IsPublicWebAddress(new IPAddress(bytes.Skip(12).ToArray())); // Well-known DNS64 prefix.
+      }
+      return bytes[0] != 10 && !(bytes[0] == 100 && bytes[1] >= 64 && bytes[1] <= 127)
+        && !(bytes[0] == 172 && bytes[1] >= 16 && bytes[1] <= 31)
+        && !(bytes[0] == 192 && bytes[1] == 168);
     }
 
     static List<IPAddress> Resolve(string host, UpdateAdapter adapter) {

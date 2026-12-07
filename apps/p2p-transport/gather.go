@@ -179,7 +179,21 @@ func (s *session) gather(ctx context.Context) []*localGroup {
 	resolveCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	refs := s.resolve(resolveCtx)
 	cancel()
-	ips := interfaces(refs, s.host.allowLocal, s.cmd.IPv4Only)
+	var ips []netip.Addr
+	if s.cmd.PhysicalSources == nil {
+		ips = interfaces(refs, s.host.allowLocal, s.cmd.IPv4Only)
+	} else {
+		count := map[int]int{}
+		seen := map[netip.Addr]bool{}
+		for _, source := range s.cmd.PhysicalSources {
+			ip := source.IP
+			if f := family(ip); count[f] < 3 && !seen[ip] && (!s.cmd.IPv4Only || f == 4) {
+				ips = append(ips, ip)
+				count[f]++
+				seen[ip] = true
+			}
+		}
+	}
 	got := make([][]*localGroup, len(ips))
 	var wg sync.WaitGroup
 	for i, ip := range ips {

@@ -205,6 +205,7 @@ $webViewReferences = @("/reference:$(Join-Path $payload 'Microsoft.Web.WebView2.
 $wpf = Join-Path (Split-Path $compiler) 'WPF'
 $automationReferences = @("/reference:$(Join-Path $wpf 'UIAutomationClient.dll')", "/reference:$(Join-Path $wpf 'UIAutomationTypes.dll')")
 $personalDevices = Join-Path $source 'PersonalDevices.cs'
+$physicalWeb = Join-Path $source 'PhysicalWebConnection.cs'
 $secureCaptureSrc = Join-Path $source 'native/Babagan.SecureCapture.cpp'
 $secureCaptureObj = Join-Path $buildRoot 'Babagan.SecureCapture.obj'
 $secureCaptureExe = Join-Path $payload 'Babagan.SecureCapture.exe'
@@ -216,14 +217,19 @@ if ($LASTEXITCODE -ne 0) { throw 'Desktop privileged service build failed.' }
 if ($LASTEXITCODE -ne 0) { throw 'Desktop privileged agent build failed.' }
 & $compiler @options "/out:$(Join-Path $payload 'Babagan.exe')" @minimal (Join-Path $source 'Bootstrap.cs')
 if ($LASTEXITCODE -ne 0) { throw 'Desktop bootstrap build failed.' }
-& $compiler @options @webViewReferences @automationReferences "/out:$(Join-Path $payload 'Babagan.Client.exe')" "/resource:$key,update-key.json" "/resource:$(Join-Path $source 'runtime-artifacts.json'),webview-runtime.json" $pickerResource @common @remoteControl $displayPicker $shellIdentity $desktopTray $desktopTaskbar $playerWindow $personalDevices (Join-Path $source 'PersonalDeviceWindow.cs') (Join-Path $source 'Helper.cs') (Join-Path $source 'P2pTransport.cs') (Join-Path $source 'Client.cs')
+& $compiler @options @webViewReferences @automationReferences "/out:$(Join-Path $payload 'Babagan.Client.exe')" "/resource:$key,update-key.json" "/resource:$(Join-Path $source 'runtime-artifacts.json'),webview-runtime.json" $pickerResource @common @remoteControl $displayPicker $shellIdentity $desktopTray $desktopTaskbar $playerWindow $personalDevices $physicalWeb (Join-Path $source 'PersonalDeviceWindow.cs') (Join-Path $source 'Helper.cs') (Join-Path $source 'P2pTransport.cs') (Join-Path $source 'Client.cs')
 if ($LASTEXITCODE -ne 0) { throw 'Desktop client build failed.' }
 if (-not $SkipTests) {
   $test = Join-Path $buildRoot 'P2pTransportTests.exe'
-  & $compiler /nologo /target:exe /platform:x64 /utf8output /reference:System.Web.Extensions.dll /reference:System.IO.Compression.dll "/out:$test" (Join-Path $source 'Package.cs') (Join-Path $source 'P2pTransport.cs') (Join-Path $source 'P2pTransportTests.cs')
+  & $compiler /nologo /target:exe /platform:x64 /utf8output /reference:System.Web.Extensions.dll /reference:System.IO.Compression.dll "/out:$test" (Join-Path $source 'Package.cs') (Join-Path $source 'PhysicalUpdateConnection.cs') (Join-Path $source 'P2pTransport.cs') (Join-Path $source 'P2pTransportTests.cs')
   if ($LASTEXITCODE -ne 0) { throw 'P2P transport bridge tests compilation failed.' }
   & $test $payload
   if ($LASTEXITCODE -ne 0) { throw 'P2P transport bridge tests failed.' }
+  $test = Join-Path $buildRoot 'PhysicalWebConnectionTests.exe'
+  & $compiler /nologo /target:exe /platform:x64 /utf8output /reference:System.Web.Extensions.dll /reference:System.IO.Compression.dll "/out:$test" (Join-Path $source 'Package.cs') (Join-Path $source 'PhysicalUpdateConnection.cs') $physicalWeb (Join-Path $source 'PhysicalWebConnectionTests.cs')
+  if ($LASTEXITCODE -ne 0) { throw 'WebView physical connection tests compilation failed.' }
+  & $test
+  if ($LASTEXITCODE -ne 0) { throw 'WebView physical connection tests failed.' }
   $captureSelfTest = & $secureCaptureExe --self-test | ConvertFrom-Json
   if ($LASTEXITCODE -ne 0 -or -not $captureSelfTest.gdiOk) { throw 'Secure desktop capturer self-test failed.' }
   $test = Join-Path $buildRoot 'UpdaterTests.exe'

@@ -7,6 +7,7 @@ require (
 	github.com/pion/srtp/v3 v3.0.8
 	github.com/pion/turn/v4 v4.1.1
 	github.com/pion/webrtc/v4 v4.1.6
+	golang.org/x/sys v0.30.0
 )
 
 require (
@@ -26,5 +27,4 @@ require (
 	github.com/wlynxg/anet v0.0.5 // indirect
 	golang.org/x/crypto v0.33.0 // indirect
 	golang.org/x/net v0.35.0 // indirect
-	golang.org/x/sys v0.30.0 // indirect
 )

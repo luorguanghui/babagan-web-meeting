@@ -2,6 +2,9 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
+using System.Net;
+using System.Threading;
 
 namespace Babagan {
   internal static class P2pTransportTests {
@@ -13,6 +16,7 @@ namespace Babagan {
       throw new Exception("Unexpected command accepted");
     }
     static void Main(string[] args) {
+      TestPhysicalStunResolution();
       var queued = new BlockingCollection<Action>();
       var events = new List<string>();
       using (var bridge = new P2pTransport(args[0], action => queued.Add(action), message => events.Add(Package.Json().Serialize(message)))) {
@@ -39,6 +43,37 @@ namespace Babagan {
         if (!events[2].Contains("new-page")) throw new Exception("Transport could not restart");
       }
       Console.WriteLine("P2P transport bridge: validation, private-pipe IPC, epoch and restart passed.");
+    }
+
+    static void TestPhysicalStunResolution() {
+      var observedHostnames = new ConcurrentBag<string>();
+      var start = new {
+        op = "start", id = "probe", ipv4Only = true,
+        stun = new[] { "stun:turn.babagan.cloud:3478", "stun:stun.example.net:19302", "stun:8.8.4.4:3478" },
+        witness = new { url = "stun:turn.babagan.cloud:3479", token = "unchanged" },
+        resolvedStun = new[] { new { server = 0, ip = "198.18.0.1" } }
+      };
+      var line = P2pTransport.ResolveStartCommand(Package.Json().Serialize(start), (host, ipv4Only) => {
+        if (!ipv4Only) throw new Exception("IPv4-only probe resolved IPv6");
+        observedHostnames.Add(host);
+        return host == "turn.babagan.cloud"
+          ? new[] { IPAddress.Parse("8.8.8.8"), IPAddress.Parse("198.18.0.1"), IPAddress.Parse("2001:4860::1") }
+          : new IPAddress[0];
+      }, CancellationToken.None).GetAwaiter().GetResult();
+      var resolved = Package.Json().Deserialize<Dictionary<string, object>>(line);
+      var hints = ((System.Collections.IList)resolved["resolvedStun"]).Cast<Dictionary<string, object>>().ToArray();
+      if (hints.Length != 2 || hints.Any(row => !Equals(row["ip"], "8.8.8.8"))
+          || !hints.Select(row => (int)row["server"]).OrderBy(index => index).SequenceEqual(new[] { -1, 0 }))
+        throw new Exception("Transport and witness did not share the verified physical address");
+      if (!observedHostnames.OrderBy(host => host).SequenceEqual(new[] { "stun.example.net", "turn.babagan.cloud" }))
+        throw new Exception("Expected a single physical lookup per hostname and no lookup for literal addresses");
+      if (!Equals(((Dictionary<string, object>)resolved["witness"])["token"], "unchanged"))
+        throw new Exception("DNS rewrote the witness token");
+
+      var empty = P2pTransport.ResolveStartCommand(Package.Json().Serialize(start), (_, __) => new IPAddress[0],
+        CancellationToken.None).GetAwaiter().GetResult();
+      if (Package.Json().Deserialize<Dictionary<string, object>>(empty).ContainsKey("resolvedStun"))
+        throw new Exception("Empty lookups must leave normal resolution available without trusting supplied hints");
     }
   }
 }
