@@ -335,7 +335,7 @@ func (x *exchange) loop(pairs []pair) bool {
 				go func(g *localGroup) { health <- x.reachable(g) }(p.local)
 			}
 			v6Direct := p.local.Host && p.remote.Host
-			a := selectAction(l, r, x.sharer, round, elapsed, v6Direct)
+			a := selectAction(l, r, x.sharer, round, elapsed, p.remote.Family == 4, v6Direct)
 			if mode != a.mode || current.local != p.local || current.remote.ID != p.remote.ID {
 				clearFan()
 				current = p
@@ -347,7 +347,11 @@ func (x *exchange) loop(pairs []pair) bool {
 				if l.kind == randomSymmetric || r.kind == randomSymmetric || l.kind == linear || r.kind == linear {
 					cooldown = 120 * time.Second
 				}
-				x.event("probe-start", event{"mode": mode, "family": p.remote.Family, "round": round + 1, "cooldownMs": cooldown.Milliseconds()})
+				x.event("probe-start", event{
+					"mode": mode, "family": p.remote.Family, "round": round + 1, "cooldownMs": cooldown.Milliseconds(),
+					"localSamples": len(p.local.Samples), "localPorts": l.ports,
+					"peerSamples": len(p.remote.Samples), "peerPorts": r.ports,
+				})
 			}
 			if elapsed < a.pause || len(ports) == 0 {
 				continue

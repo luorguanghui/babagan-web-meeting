@@ -244,6 +244,10 @@ describe('meeting native ICE adapter', () => {
       expect(coordinator.ipv4RecoveryUntil('alice', 'g')).toBe(roundEnds);
       expect(coordinator.roundWindow('alice', 'g')).toEqual({ until: roundEnds, retryAt: roundEnds + 5_000 });
       expect(coordinator.history().at(-1)?.detail).toBe('cone-cross-send IPv4 #2');
+      native({ event: 'probe-start', round: 1, family: 4, mode: 'observed-source-retry', cooldownMs: 5_000,
+        localSamples: 2, localPorts: 1, peerSamples: 1, peerPorts: 1 });
+      expect(coordinator.history().at(-1)?.detail).toBe('observed-source-retry IPv4 #2 · STUN local 2/1, peer 1/1');
+      expect(coordinator.roundWindow('alice', 'g')).toEqual({ until: roundEnds, retryAt: roundEnds + 5_000 });
       await vi.advanceTimersByTimeAsync(5_000);
       native({ event: 'probe-start', round: 1, family: 4, mode: 'symmetric-birthday-bind' });
       expect(coordinator.ipv4RecoveryUntil('alice', 'g')).toBe(roundEnds);

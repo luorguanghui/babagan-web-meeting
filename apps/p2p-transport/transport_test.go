@@ -53,7 +53,7 @@ func TestBehaviorAndEpochs(t *testing.T) {
 		{cone, cone, true, 0, 0, "cone-cross-send"}, {cone, cone, true, 1, 0, "cone-cross-bind"},
 		{unknown, randomSymmetric, true, 0, 0, "observed"},
 	} {
-		if a := selectAction(mapping{kind: c.l}, mapping{kind: c.r}, c.owner, c.round, c.age, false); a.mode != c.want {
+		if a := selectAction(mapping{kind: c.l}, mapping{kind: c.r}, c.owner, c.round, c.age, true, false); a.mode != c.want {
 			t.Errorf("%+v got %s", c, a.mode)
 		}
 	}
@@ -72,6 +72,13 @@ func TestBehaviorAndEpochs(t *testing.T) {
 	}
 	if len(seen) != 503 {
 		t.Fatal("missing port")
+	}
+	observed := selectAction(mapping{kind: cone}, mapping{kind: unknown}, true, 0, 3*time.Second, true, false)
+	if ports := destinations(g, observed); len(ports) != len(g.Samples) || observed.fan != 12 {
+		t.Fatalf("observed retry must keep the peer's sampled ports and cap local sockets: %v, %+v", ports, observed)
+	}
+	if ipv6 := selectAction(mapping{kind: unknown}, mapping{kind: cone}, true, 0, 3*time.Second, false, false); ipv6.mode != "observed" || ipv6.fan != 0 {
+		t.Fatalf("IPv6 should keep probing the observed endpoints with the original socket: %+v", ipv6)
 	}
 }
 func TestInvalidGroupsAndHandshake(t *testing.T) {

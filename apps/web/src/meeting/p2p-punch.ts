@@ -494,7 +494,7 @@ export class PunchCoordinator {
           });
         }
         break;
-      case 'probe-start':
+      case 'probe-start': {
         if (message.round === (session.nativeRetryRound ?? 1)) {
           if (session.firstRoundEndsAt === undefined) {
             session.firstRoundEndsAt = Date.now() + firstRoundMs;
@@ -507,15 +507,14 @@ export class PunchCoordinator {
             session.cooldownMs = symmetricCooldownMs;
           }
         }
-        this.log(
-          session,
-          'round',
-          [message.mode, message.family && 'IPv' + message.family,
-            message.round && '#' + (session.nativeRetryRound ?? session.retryRound ?? message.round)]
-            .filter(Boolean)
-            .join(' ')
-        );
+        const { localSamples, localPorts, peerSamples, peerPorts } = message;
+        const round = [message.mode, message.family && 'IPv' + message.family,
+          message.round && '#' + (session.nativeRetryRound ?? session.retryRound ?? message.round)].filter(Boolean).join(' ');
+        const counts = [localSamples, localPorts, peerSamples, peerPorts].every(n =>
+          typeof n === 'number' && Number.isInteger(n) && n >= 1 && n <= 8);
+        this.log(session, 'round', counts ? `${round} · STUN local ${localSamples}/${localPorts}, peer ${peerSamples}/${peerPorts}` : round);
         break;
+      }
       case 'probe-hit':
         if (!session.responded) {
           session.responded = true;

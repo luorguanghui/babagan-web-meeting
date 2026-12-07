@@ -32,13 +32,13 @@ const (
 )
 
 type mapping struct {
-	kind       natKind
-	last, step int
+	kind              natKind
+	last, step, ports int
 }
 
 func classify(g group) mapping {
 	if g.Host && len(g.Samples) == 1 {
-		return mapping{kind: cone, last: g.Samples[0].Port}
+		return mapping{kind: cone, last: g.Samples[0].Port, ports: 1}
 	}
 	seen := make(map[int]bool)
 	distinct := make(map[int]bool)
@@ -53,7 +53,7 @@ func classify(g group) mapping {
 	if len(ports) == 0 {
 		return mapping{}
 	}
-	m := mapping{last: ports[len(ports)-1]}
+	m := mapping{last: ports[len(ports)-1], ports: len(distinct)}
 	if len(ports) < 2 {
 		return m
 	}
@@ -145,8 +145,15 @@ type action struct {
 	pause        time.Duration
 }
 
-func selectAction(local, remote mapping, sharer bool, round int, elapsed time.Duration, v6Direct bool) action {
-	if local.kind == unknown || remote.kind == unknown || v6Direct {
+func selectAction(local, remote mapping, sharer bool, round int, elapsed time.Duration, ipv4, v6Direct bool) action {
+	if v6Direct {
+		return action{mode: "observed"}
+	}
+	if local.kind == unknown || remote.kind == unknown {
+		if ipv4 && elapsed >= 3*time.Second {
+			// Try changing the local NAT mapping while staying on the peer's observed ports.
+			return action{mode: "observed-source-retry", fan: 12}
+		}
 		return action{mode: "observed"}
 	}
 	if elapsed < 5*time.Second {

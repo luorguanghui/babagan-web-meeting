@@ -13,6 +13,17 @@ import (
 // It admits the first new source port in the birthday phase. The planner, clocks,
 // sockets and all four authenticated handshake messages are the production ones.
 func TestLinearPredictionExpiresAndBirthdaySocketWins(t *testing.T) {
+	testProbeWinsOnNewSourcePort(t, []int{45000, 45002, 45004}, "linear-to-cone", "symmetric-birthday-bind")
+}
+
+// A single observed mapping is valid but gives no evidence about the NAT's
+// behavior. Simulate a path that rejects the original mapping only.
+func TestObservedIPv4CanRecoverOnANewSourcePort(t *testing.T) {
+	testProbeWinsOnNewSourcePort(t, []int{45000}, "observed", "observed-source-retry")
+}
+
+func testProbeWinsOnNewSourcePort(t *testing.T, localPorts []int, initial, retry string) {
+	t.Helper()
 	ip := netip.MustParseAddr("127.0.0.1")
 	public, err := net.ListenUDP("udp4", net.UDPAddrFromAddrPort(netip.AddrPortFrom(ip, 0)))
 	if err != nil {
@@ -39,7 +50,7 @@ func TestLinearPredictionExpiresAndBirthdaySocketWins(t *testing.T) {
 		}
 		return g
 	}
-	p := pair{local: &localGroup{group: groupFor("linear", 45000, 45002, 45004), socket: base, localIP: ip},
+	p := pair{local: &localGroup{group: groupFor("local", localPorts...), socket: base, localIP: ip},
 		remote: groupFor("cone", int(other.Port()), int(other.Port()), int(other.Port()))}
 	probe := &exchange{session: s, sharer: true, local: nonce{1}, allowed: map[netip.Addr]bool{ip: true}, packets: make(chan received, 32)}
 	opposite := &exchange{session: &session{key: key}, local: nonce{2}}
@@ -75,8 +86,11 @@ func TestLinearPredictionExpiresAndBirthdaySocketWins(t *testing.T) {
 	go func() { done <- probe.loop([]pair{p}) }()
 	first := take(t, messages, "probe-start")
 	second := take(t, messages, "probe-start")
-	if first["mode"] != "linear-to-cone" || second["mode"] != "symmetric-birthday-bind" {
+	if first["mode"] != initial || second["mode"] != retry {
 		t.Fatalf("stages %v, %v", first, second)
+	}
+	if second["localSamples"] != len(localPorts) || second["peerSamples"] != 3 || second["peerPorts"] != 1 {
+		t.Fatalf("wrong selected socket observations: %v", second)
 	}
 	select {
 	case ok := <-done:
