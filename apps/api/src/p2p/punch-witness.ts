@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto';
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { createSocket, type RemoteInfo, type Socket } from 'node:dgram';
 import { BlockList, isIP } from 'node:net';
 
@@ -42,22 +42,60 @@ export function publicIp(value: string | undefined): string | undefined {
 const cookie = 0x2112a442;
 const proofAttribute = 0xc061;
 type Ticket = { expires: number; replies: number; proofs: Map<string, Map<number, string>> };
+const ticketLifetimeMs = 30_000;
+const maxRemoteTickets = 2048;
+
+function signedTicket(key: Buffer, expires: number): string {
+  const bytes = randomBytes(32);
+  bytes.writeUInt32BE(Math.ceil(expires / 1000));
+  const signature = createHmac('sha256', key).update('babagan-punch-ticket-v1\0').update(bytes.subarray(0, 16)).digest();
+  bytes.set(signature.subarray(0, 16), 16);
+  return bytes.toString('hex');
+}
+
+function signedTicketExpiry(key: Buffer, token: string, now: number): number | undefined {
+  if (!/^[a-f0-9]{64}$/.test(token)) return;
+  const bytes = Buffer.from(token, 'hex');
+  const expires = bytes.readUInt32BE() * 1000;
+  if (expires <= now || expires > now + ticketLifetimeMs + 5000) return;
+  const mac = createHmac('sha256', key).update('babagan-punch-ticket-v1\0').update(bytes.subarray(0, 16)).digest();
+  return timingSafeEqual(mac.subarray(0, 16), bytes.subarray(16)) ? expires : undefined;
+}
+
+function signedAddress(key: Buffer, token: string, ip: string, port: number): Buffer {
+  const proof = Buffer.alloc(32);
+  proof.writeUInt16BE(port);
+  const mac = createHmac('sha256', key).update('babagan-punch-address-v1\0').update(token)
+    .update(addressBytes(ip)).update(proof.subarray(0, 2)).digest();
+  proof.set(mac.subarray(0, 30), 2);
+  return proof;
+}
 
 /** Per participant AND ICE generation. A bearer ticket can obtain proof only by receiving a UDP reply. */
 export class PunchWitness {
   private readonly tickets = new Map<string, Ticket>();
   private sockets: Socket[] = [];
-  constructor(readonly url: string) {}
+  private pruneRemoteTicketsAfter = 0;
+  constructor(readonly url: string, private readonly signingKey?: Buffer) {
+    if (signingKey && signingKey.length !== 32) throw new Error('The UDP witness key must be 32 bytes');
+  }
 
   issue(): string {
-    const token = randomBytes(32).toString('hex');
-    this.tickets.set(token, { expires: Date.now() + 30_000, replies: 0, proofs: new Map() });
+    const expires = Date.now() + ticketLifetimeMs;
+    const token = this.signingKey ? signedTicket(this.signingKey, expires) : randomBytes(32).toString('hex');
+    this.tickets.set(token, { expires, replies: 0, proofs: new Map() });
     return token;
   }
   revoke(token: string): void { this.tickets.delete(token); }
   verifies(token: string, ip: string, proof: string | undefined, hostPort?: number): boolean {
     const ticket = this.tickets.get(token);
     if (!proof || !ticket || ticket.expires <= Date.now()) return false;
+    if (this.signingKey) {
+      if (!/^[a-zA-Z0-9_-]{43}$/.test(proof) || !publicIp(ip)) return false;
+      const bytes = Buffer.from(proof, 'base64url');
+      const port = bytes.readUInt16BE();
+      return (hostPort === undefined || hostPort === port) && timingSafeEqual(bytes, signedAddress(this.signingKey, token, ip, port));
+    }
     const ports = ticket.proofs.get(ip);
     return !!ports && (hostPort === undefined ? [...ports.values()].includes(proof) : ports.get(hostPort) === proof);
   }
@@ -76,13 +114,25 @@ export class PunchWitness {
       }
       offset += 4 + Math.ceil(size / 4) * 4;
     }
-    const ticket = token && this.tickets.get(token);
-    if (!ticket || ticket.expires <= Date.now() || ticket.replies >= 32) return;
     const ip = publicIp(remote.address);
-    if (!ip) return;
+    if (!token || !ip) return;
+    const now = Date.now();
+    let ticket = this.tickets.get(token);
+    if (!ticket && this.signingKey) {
+      const expires = signedTicketExpiry(this.signingKey, token, now);
+      if (!expires) return;
+      if (now >= this.pruneRemoteTicketsAfter) {
+        this.pruneRemoteTicketsAfter = now + 1000;
+        for (const [old, entry] of this.tickets) if (entry.expires <= now) this.tickets.delete(old);
+      }
+      if (this.tickets.size >= maxRemoteTickets) return;
+      ticket = { expires, replies: 0, proofs: new Map() };
+      this.tickets.set(token, ticket);
+    }
+    if (!ticket || ticket.expires <= now || ticket.replies >= 32) return;
     let ports = ticket.proofs.get(ip);
     if (!ports) ticket.proofs.set(ip, ports = new Map());
-    const proof = ports.get(remote.port) ?? randomBytes(32).toString('base64url');
+    const proof = ports.get(remote.port) ?? (this.signingKey ? signedAddress(this.signingKey, token, ip, remote.port) : randomBytes(32)).toString('base64url');
     ports.set(remote.port, proof);
     ticket.replies += 1;
     const bytes = addressBytes(ip);

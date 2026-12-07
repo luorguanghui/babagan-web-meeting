@@ -301,6 +301,9 @@ export class PersonalDeviceDirectory {
           changed: () => this.publishSession(),
           ended: reason => this.endSession(reason, 'local-session', true)
         });
+        if (frame.role === 'viewer' && this.platform === 'windows') {
+          session.log.record('hevc-path', { reason: this.canReceiveHevc ? 'hevc-decoder-supported' : 'hevc-decoder-unavailable' });
+        }
         this.set({ connecting: false, error: undefined, sessionEnded: undefined });
         this.setNativeSessionActive(true);
         this.publishSession();

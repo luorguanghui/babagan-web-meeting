@@ -4,7 +4,7 @@ import { Value } from '@sinclair/typebox/value';
 
 import type { ClientHost, HostRequestOptions } from '../client/host-bridge.js';
 import { iceCredentialsExpireSoon, turnCredentialsExpirySeconds } from '../meeting/ice-credentials.js';
-import { capturePersonalWindowsScreen, getNativeCaptureVideoHeight } from '../meeting/native-capture.js';
+import { capturePersonalWindowsScreen, getNativeCaptureVideoHeight, getNativeNvencSource, getNativeRtpSource } from '../meeting/native-capture.js';
 import { createP2pShareController, type P2pShareController } from '../meeting/p2p-share-controller.js';
 import { P2pViewerController, type P2pViewerVideoStatsSource, type ViewerP2pState, type ViewerTurnSwitchState } from '../meeting/p2p-viewer-controller.js';
 import { readRtpVideoEncoder } from '../meeting/native-screen-sdp.js';
@@ -123,8 +123,8 @@ export class PersonalRemoteSession {
   }
 
   diagnostics(final: boolean): PersonalDiagnostics {
-    const events = this.log.getSnapshot().flatMap(({ at, event, generation, route, encoder, codec }) => {
-      const entry = { at: Date.parse(at), event, generation, route, encoder, codec };
+    const events = this.log.getSnapshot().flatMap(({ at, event, generation, route, encoder, codec, reason }) => {
+      const entry = { at: Date.parse(at), event, generation, route, encoder, codec, ...(event === 'hevc-path' && { reason }) };
       return Value.Check(PersonalDiagnosticEventSchema, entry) ? [entry] : [];
     }).slice(-24);
     const punch = (this.punch?.coordinator.history() ?? []).flatMap(({ at, id, stage, generation, detail }) => {
@@ -664,6 +664,13 @@ export class PersonalRemoteSession {
       this.stream = stream;
       this.log.record('capture-ready');
       const track = stream.getVideoTracks()[0];
+      const nativeRtp = getNativeRtpSource(track);
+      const nvenc = getNativeNvencSource(track);
+      const hevcStatus = !attachment.hevcDataChannel ? 'hevc-not-negotiated'
+        : nvenc?.codecs.includes('h265') && !nvenc.signal.aborted ? 'hevc-nvenc-ready'
+        : nativeRtp?.prepareHevcDataChannel ? 'hevc-preview-start-failed'
+        : nativeRtp ? 'hevc-preview-unavailable' : 'hevc-nvenc-unavailable';
+      this.log.record('hevc-path', { reason: hevcStatus });
       track.contentHint = profile.contentHint;
       this.maxVideoHeight = getNativeCaptureVideoHeight(track) ?? 1080;
       let controlRelease: Promise<void> | undefined;

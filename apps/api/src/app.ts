@@ -102,7 +102,10 @@ export async function buildApp(dependencies: AppDependencies): Promise<FastifyIn
     if (punchConfig.directSocket || witness) {
       const urls = punchConfig.stunUrls ?? dependencies.config.p2pStunUrls;
       p2p.configurePunch(urls, witness);
-      signaling?.configurePunch(urls, witness);
+      const alternate = witness && punchConfig.alternateWitness;
+      const remoteWitness = alternate && new PunchWitness(alternate.url, alternate.key);
+      if (remoteWitness) app.addHook('onClose', () => remoteWitness.close());
+      signaling?.configurePunch(urls, witness, remoteWitness);
     }
   }
   const screenSfu = dependencies.screenSfu ?? new CloudflareSfuService({

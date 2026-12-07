@@ -765,7 +765,8 @@ def candidate_override(images, witness_settings=None):
         for name in ('APP_ID', 'APP_SECRET', 'GATEWAY_URL'):
             key = 'CLOUDFLARE_SFU_' + name
             environment[key] = '${' + key + ':-}'
-        for key in ('CLOUDFLARE_MOQ_ACCOUNT_ID', 'CLOUDFLARE_MOQ_API_TOKEN', 'ACCOUNT_ADMIN_PASSWORD_HASH'):
+        for key in ('CLOUDFLARE_MOQ_ACCOUNT_ID', 'CLOUDFLARE_MOQ_API_TOKEN', 'ACCOUNT_ADMIN_PASSWORD_HASH',
+                    'P2P_PUNCH_ALTERNATE_WITNESS_URL', 'P2P_PUNCH_ALTERNATE_WITNESS_KEY'):
             environment[key] = '${' + key + ':-}'
         if witness_settings:
             environment[WITNESS_URL] = witness_settings['url']

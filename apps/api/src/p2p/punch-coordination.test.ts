@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { P2pRoomRegistry, type P2pSocket } from './room-registry.js';
 import { P2pSignalingSession } from './signaling-session.js';
 import { publicIp, PunchWitness } from './punch-witness.js';
+import { createPunchCoordinator } from './punch-coordinator.js';
 
 const stunUrls = ['stun:a.test:3478', 'stun:b.test:3478', 'stun:c.test:3478'];
 const firstIp = '11.22.33.44';
@@ -329,6 +330,55 @@ describe('authenticated punch signaling', () => {
       expect(pub.stops().map(x => x.sessionId)).toEqual([start.sessionId]);
       expect(pub.peers()).toHaveLength(0);
     });
+
+  it('verifies a signed proof observed by a separate UDP witness for only its issued ticket and address', () => {
+    const url = 'stun:secondary.test:3479';
+    const key = Buffer.alloc(32, 37);
+    const issuer = new PunchWitness(url, key);
+    const observer = new PunchWitness(url, Buffer.from(key));
+    const token = issuer.issue();
+    const request = bindingRequest(token);
+    const remote = { address: '8.8.8.8', port: 39123 };
+    const response = observer.response(request, remote)!;
+    expect(response).toBeDefined();
+    const proof = response.toString('ascii', 36, 79);
+    expect(issuer.verifies(token, remote.address, proof, remote.port)).toBe(true);
+    expect(issuer.verifies(token, '9.9.9.9', proof)).toBe(false);
+    expect(issuer.verifies(token, remote.address, proof, remote.port + 1)).toBe(false);
+    expect(issuer.verifies(issuer.issue(), remote.address, proof)).toBe(false);
+    expect(new PunchWitness(url, Buffer.alloc(32, 38)).response(request, remote)).toBeUndefined();
+    issuer.revoke(token);
+    expect(issuer.verifies(token, remote.address, proof)).toBe(false);
+  });
+
+  it('uses the alternate observation on supplemental direct attempts without changing the initial verifier', () => {
+    const primary = new PunchWitness('stun:primary.test:3479');
+    const key = Buffer.alloc(32, 71);
+    const alternate = new PunchWitness('stun:alternate.test:3479', key);
+    const remote = new PunchWitness(alternate.url, key);
+    const sent: P2pPunchServerMessage[] = [];
+    const coordinator = createPunchCoordinator(stunUrls, primary, () => ({}), (_room, _peer, event) => {
+      sent.push(event); return true;
+    }, undefined, alternate)!;
+    const negotiate = (generation: string, supplemental: boolean) => {
+      coordinator.offer('room', 'host', 'viewer', generation, true, supplemental);
+      coordinator.answer('room', 'host', 'viewer', generation, true);
+      return sent.filter((event): event is Start => event.type === 'punch-start').slice(-2);
+    };
+    try {
+      expect(negotiate('initial', false).map(event => event.witness?.url)).toEqual([primary.url, primary.url]);
+      const retry = negotiate('direct-retry', true);
+      expect(retry.map(event => event.witness?.url)).toEqual([alternate.url, alternate.url]);
+      for (const [index, participant] of ['host', 'viewer'].entries()) {
+        const { sessionId, generation, witness } = retry[index];
+        const ip = index === 0 ? firstIp : secondIp;
+        const observation = remote.response(bindingRequest(witness!.token), { address: ip, port: 42000 })!;
+        coordinator.request('room', participant, 'host', { type: 'punch-samples', to: index === 0 ? 'viewer' : 'host',
+          sessionId, generation, groups: [group(ip, observation.toString('ascii', 36, 79))] });
+      }
+      expect(sent.filter(event => event.type === 'punch-peer')).toHaveLength(2);
+    } finally { coordinator.remove('room'); }
+  });
 
   it('accepts dual-stack UDP proof only for the measured IP and issuing participant, removing it before forwarding', () => {
     const witness = new PunchWitness('stun:turn.test:3479');

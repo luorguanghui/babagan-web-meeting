@@ -755,7 +755,8 @@ class CloudflareSfuComposeMigrationTests(unittest.TestCase):
     def test_api_override_passes_moq_and_account_environment_references(self):
         override = json.loads(updater.candidate_override({'api': 'candidate-api'}))
         environment = override['services']['api']['environment']
-        for key in ('CLOUDFLARE_MOQ_ACCOUNT_ID', 'CLOUDFLARE_MOQ_API_TOKEN', 'ACCOUNT_ADMIN_PASSWORD_HASH'):
+        for key in ('CLOUDFLARE_MOQ_ACCOUNT_ID', 'CLOUDFLARE_MOQ_API_TOKEN', 'ACCOUNT_ADMIN_PASSWORD_HASH',
+                    'P2P_PUNCH_ALTERNATE_WITNESS_URL', 'P2P_PUNCH_ALTERNATE_WITNESS_KEY'):
             self.assertEqual(environment[key], '${' + key + ':-}')
 
     def test_web_only_override_does_not_reconfigure_api(self):

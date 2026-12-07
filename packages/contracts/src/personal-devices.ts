@@ -75,11 +75,14 @@ export const PersonalDiagnosticEventSchema = Type.Object({
   at: DiagnosticTimestamp,
   event: Type.Union(['session-start', 'session-ended', 'offer', 'answer', 'media-ready', 'media-route',
     'playback-confirmed', 'signaling-closed', 'signaling-resumed', 'media-recovery', 'handover-prepare',
-    'handover-select', 'native-encoder-error', 'native-encoder-retry', 'browser-encoder-fallback'].map(name => Type.Literal(name))),
+    'handover-select', 'native-encoder-error', 'native-encoder-retry', 'browser-encoder-fallback', 'hevc-path'].map(name => Type.Literal(name))),
   generation: DiagnosticGeneration,
   route: Type.Optional(Type.Union(['auto', 'p2p', 'turn', 'ipv4-direct', 'ipv6-direct'].map(name => Type.Literal(name)))),
   encoder: Type.Optional(Type.Union([Type.Literal('nvenc'), Type.Literal('browser')])),
-  codec: Type.Optional(Type.Union(['av1', 'h265', 'h264'].map(name => Type.Literal(name))))
+  codec: Type.Optional(Type.Union(['av1', 'h265', 'h264'].map(name => Type.Literal(name)))),
+  reason: Type.Optional(Type.Union(['hevc-not-negotiated', 'hevc-decoder-supported', 'hevc-decoder-unavailable',
+    'hevc-nvenc-ready', 'hevc-preview-unavailable', 'hevc-preview-start-failed', 'hevc-nvenc-unavailable']
+    .map(name => Type.Literal(name))))
 }, exact);
 const SampleCount = Type.Optional(Type.Integer({ minimum: 1, maximum: 8 }));
 export const PersonalPunchDiagnosticSchema = Type.Object({

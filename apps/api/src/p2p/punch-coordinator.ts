@@ -10,9 +10,11 @@ export interface PunchParticipant {
 interface Binding {
   sharer: string; viewer: string; generation: string; sessionId: string;
 }
-type SampleAudit = (room: string, binding: Binding, role: 'host' | 'viewer', submitted: P2pPunchGroup[], verified: P2pPunchGroup[]) => void;
+type SampleAudit = (room: string, binding: Binding, role: 'host' | 'viewer', submitted: P2pPunchGroup[], verified: P2pPunchGroup[],
+  witness: 'primary' | 'alternate' | undefined) => void;
 interface Session {
   binding: Binding;
+  witness?: PunchWitness;
   tokens: Map<string, string>;
   samples: Map<string, P2pPunchGroup[]>;
   timer?: NodeJS.Timeout;
@@ -28,9 +30,10 @@ interface Pair {
 type PunchRequest = Extract<P2pClientMessage, { type: 'punch-samples' | 'punch-cancel' }>;
 export function createPunchCoordinator(stunUrls: string[], witness: PunchWitness | undefined,
   peer: (room: string, id: string) => PunchParticipant | undefined,
-  send: (room: string, id: string, message: P2pPunchServerMessage) => boolean, sampleAudit?: SampleAudit): PunchCoordinator | undefined {
+  send: (room: string, id: string, message: P2pPunchServerMessage) => boolean, sampleAudit?: SampleAudit,
+  alternateWitness?: PunchWitness): PunchCoordinator | undefined {
   const urls = [...new Set(stunUrls.filter(url => /^stun:/i.test(url) && url.length <= 512).map(url => url.toLowerCase()))].slice(0, 8);
-  return urls.length ? new PunchCoordinator(urls, witness, peer, send, sampleAudit) : undefined;
+  return urls.length ? new PunchCoordinator(urls, witness, peer, send, sampleAudit, alternateWitness) : undefined;
 }
 type Evidence = { participant?: PunchParticipant; token?: string; witness?: PunchWitness; serverCount: number };
 
@@ -70,7 +73,8 @@ export class PunchCoordinator {
     private readonly stunUrls: string[], private readonly witness: PunchWitness | undefined,
     private readonly peer: (room: string, id: string) => PunchParticipant | undefined,
     private readonly send: (room: string, id: string, msg: P2pPunchServerMessage) => boolean,
-    private readonly sampleAudit?: SampleAudit
+    private readonly sampleAudit?: SampleAudit,
+    private readonly alternateWitness?: PunchWitness
   ) {}
 
   available(room: string, id: string): boolean {
@@ -131,14 +135,18 @@ export class PunchCoordinator {
     if (!enabled || !this.available(room, sharer) || !this.available(room, viewer)) return;
     const secret = randomBytes(32).toString('base64url');
     const binding = { sharer, viewer, generation, sessionId: randomUUID() };
-    const session: Session = { binding, samples: new Map(), tokens: new Map() };
+    // Retry candidates run alongside the selected route. Sample them from a second
+    // destination so an endpoint-dependent public address can obtain its own proof.
+    const retry = this.rooms.get(room)?.get(viewer)?.supplemental === pair;
+    const observer = (retry ? this.alternateWitness : undefined) ?? this.witness;
+    const session: Session = { binding, witness: observer, samples: new Map(), tokens: new Map() };
     pair.active = session;
     session.timer = setTimeout(() => { if (pair.active === session) this.end(room, pair, 'samples-timeout'); }, 30_000);
     session.timer.unref();
     for (const id of [sharer, viewer]) {
-      const token = this.witness?.issue();
+      const token = observer?.issue();
       if (token) session.tokens.set(id, token);
-      const witness = this.witness && token ? { url: this.witness.url, token } : undefined;
+      const witness = observer && token ? { url: observer.url, token } : undefined;
       if (!this.send(room, id, { type: 'punch-start', ...binding, stunUrls: this.stunUrls, secret, ...(witness && { witness }) })) {
         this.end(room, pair, 'peer-left'); break;
       }
@@ -156,8 +164,9 @@ export class PunchCoordinator {
     if (message.type === 'punch-cancel') { this.end(room, pair, 'peer-cancelled'); return; }
     if (!session.timer || session.samples.has(from)) return;
     const groups = verifiedGroups(message.groups, { participant: this.peer(room, from), token: session.tokens.get(from),
-      witness: this.witness, serverCount: this.stunUrls.length });
-    this.sampleAudit?.(room, session.binding, from === sharer ? 'host' : 'viewer', message.groups, groups);
+      witness: session.witness, serverCount: this.stunUrls.length });
+    this.sampleAudit?.(room, session.binding, from === sharer ? 'host' : 'viewer', message.groups, groups,
+      session.witness ? (session.witness === this.alternateWitness ? 'alternate' : 'primary') : undefined);
     if (!groups.length) { this.end(room, pair, 'no-verified-public-address'); return; }
     session.samples.set(from, groups);
     const other = session.samples.get(message.to);
@@ -219,7 +228,7 @@ export class PunchCoordinator {
   private finishSampling(session: Session): void {
     clearTimeout(session.timer);
     session.timer = undefined;
-    for (const token of session.tokens.values()) this.witness?.revoke(token);
+    for (const token of session.tokens.values()) session.witness?.revoke(token);
     session.tokens.clear();
   }
   private end(room: string, pair: Pair, reason: string): void {
