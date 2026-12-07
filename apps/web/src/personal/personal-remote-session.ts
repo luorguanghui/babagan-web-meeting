@@ -1,4 +1,6 @@
 import type { ClientHostRequest, NativeCaptureVideoHeight, PersonalAccount, PersonalClientMessage, PersonalDevice, PersonalServerMessage, PersonalSession, PersonalSignal, P2pHandover } from '@meeting/contracts';
+import { PersonalDiagnosticEventSchema, PersonalPunchDiagnosticSchema, type PersonalDiagnostics } from '@meeting/contracts';
+import { Value } from '@sinclair/typebox/value';
 
 import type { ClientHost, HostRequestOptions } from '../client/host-bridge.js';
 import { iceCredentialsExpireSoon, turnCredentialsExpirySeconds } from '../meeting/ice-credentials.js';
@@ -118,6 +120,23 @@ export class PersonalRemoteSession {
     if (attachment.role === 'host') void this.startHost(attachment);
     else this.startViewer();
     this.scheduleIceRefresh();
+  }
+
+  diagnostics(final: boolean): PersonalDiagnostics {
+    const events = this.log.getSnapshot().flatMap(({ at, event, generation, route, encoder, codec }) => {
+      const entry = { at: Date.parse(at), event, generation, route, encoder, codec };
+      return Value.Check(PersonalDiagnosticEventSchema, entry) ? [entry] : [];
+    }).slice(-24);
+    const punch = (this.punch?.coordinator.history() ?? []).flatMap(({ at, id, stage, generation, detail }) => {
+      const entry = { at, punchId: id, stage, generation };
+      const fields = stage === 'round' && /^([a-z-]+) IPv([46]) #([1-3])(?: · STUN local ([1-8])\/([1-8]), peer ([1-8])\/([1-8]))?$/.exec(detail ?? '');
+      const withDetails = fields ? { ...entry, mode: fields[1], family: Number(fields[2]), round: Number(fields[3]),
+        ...(fields[4] && { localSamples: Number(fields[4]), localPorts: Number(fields[5]), peerSamples: Number(fields[6]), peerPorts: Number(fields[7]) }) }
+        : stage === 'fallback' ? { ...entry, reason: detail } : entry;
+      if (Value.Check(PersonalPunchDiagnosticSchema, withDetails)) return [withDetails];
+      return Value.Check(PersonalPunchDiagnosticSchema, entry) ? [entry] : [];
+    }).slice(-24);
+    return { type: 'diagnostics', sessionId: this.id, final, events, punch };
   }
 
   get resumable(): boolean { return this.attachment.resumable === true; }

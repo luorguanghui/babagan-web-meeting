@@ -141,6 +141,30 @@ describe('account HTTP API', () => {
 });
 
 describe('personal device API and signaling', () => {
+  it('accepts opt-in diagnostics from both devices, including the final report after the session closes', async () => {
+    const owner = await fixture.login();
+    const host = await fixture.connect(owner, 'windows', true, deviceKey(), false, false, false, false, true);
+    const viewer = await fixture.connect(owner, 'android', false, deviceKey(), false, false, false, false, true);
+    expect(host.ready).toHaveProperty('diagnostics', true);
+    expect(viewer.ready).toHaveProperty('diagnostics', true);
+    const { host: session } = await startPersonalSession(host, viewer);
+    const logged = vi.spyOn(fixture.app.log, 'info');
+    const batch = { type: 'diagnostics', sessionId: session.sessionId, final: false,
+      events: [{ at: initialTime, event: 'session-start' }], punch: [] };
+    host.send(batch);
+    viewer.send({ ...batch, sessionId: randomUUID() });
+    viewer.send(batch);
+    const diagnosticCalls = () => logged.mock.calls.filter(([row]) =>
+      typeof row === 'object' && row !== null && 'event' in row && row.event === 'personal_remote_diagnostics');
+    await vi.waitFor(() => expect(diagnosticCalls()).toHaveLength(2));
+    expect(logged).toHaveBeenCalledWith(expect.objectContaining({ role: 'host', sessionId: session.sessionId }), expect.any(String));
+    expect(logged).toHaveBeenCalledWith(expect.objectContaining({ role: 'viewer', sessionId: session.sessionId }), expect.any(String));
+    host.send({ type: 'end', sessionId: session.sessionId, reason: 'stopped' });
+    await viewer.next('ended');
+    viewer.send({ ...batch, final: true });
+    viewer.send({ ...batch, final: true });
+    await vi.waitFor(() => expect(diagnosticCalls()).toHaveLength(3));
+  });
   it('issues different one-use native tickets for paired devices and requires the host lease', async () => {
     const owner = await fixture.login(), member = await fixture.register(owner, 'other-user');
     const host = await fixture.connect(owner, 'windows', true, deviceKey(), true);
@@ -675,13 +699,14 @@ async function createFixture() {
     return response.json().device;
   }
 
-  async function open(cookie?: string, requestOrigin: string | null = origin, punch = false, handover = false, qualityHandover = false, resume = false) {
+  async function open(cookie?: string, requestOrigin: string | null = origin, punch = false, handover = false, qualityHandover = false, resume = false, diagnostics = false) {
     const messages: PersonalServerMessage[] = [];
     const url = new URL('/api/v1/personal/signal', 'ws://127.0.0.1:' + port);
     if (punch) url.searchParams.set('punch', '1');
     if (handover) url.searchParams.set('handover', '1');
     if (qualityHandover) url.searchParams.set('quality-handover', '1');
     if (resume) url.searchParams.set('resume', '1');
+    if (diagnostics) url.searchParams.set('diagnostics', '1');
     const socket = new WebSocket(url, {
       headers: { ...(requestOrigin && { origin: requestOrigin }), ...(cookie && { cookie }) }
     });
@@ -720,12 +745,12 @@ async function createFixture() {
       return { account: response.json().account, cookie: cookiePair(response.headers['set-cookie']) };
     },
     async connect(owner: SignedIn, platform: PersonalDevice['platform'], acceptsControl = platform === 'windows', key = deviceKey(),
-      punch = false, handover = false, qualityHandover = false, resume = false) {
+      punch = false, handover = false, qualityHandover = false, resume = false, diagnostics = false) {
       const enrolled = await device(owner, platform, key);
-      const connection = await open(owner.cookie, origin, punch, handover, qualityHandover, resume);
+      const connection = await open(owner.cookie, origin, punch, handover, qualityHandover, resume, diagnostics);
       connection.send({ type: 'hello', deviceId: enrolled.id, key, acceptsControl });
-      await connection.next('ready');
-      return { ...connection, device: enrolled, key };
+      const ready = await connection.next('ready');
+      return { ...connection, device: enrolled, key, ready };
     },
     async close() {
       for (const socket of sockets) socket.terminate();

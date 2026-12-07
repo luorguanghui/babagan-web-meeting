@@ -69,7 +69,41 @@ export const PersonalSignalSchema = Type.Union([
 export type PersonalSignal = Static<typeof PersonalSignalSchema>;
 
 const EndReasonSchema = Type.Union([Type.Literal('stopped'), Type.Literal('offline'), Type.Literal('unavailable')]);
+const DiagnosticGeneration = Type.Optional(Type.String({ pattern: '^share-[a-f0-9]{32}-[0-9]{1,9}(?:-restart)?$' }));
+const DiagnosticTimestamp = Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER });
+export const PersonalDiagnosticEventSchema = Type.Object({
+  at: DiagnosticTimestamp,
+  event: Type.Union(['session-start', 'session-ended', 'offer', 'answer', 'media-ready', 'media-route',
+    'playback-confirmed', 'signaling-closed', 'signaling-resumed', 'media-recovery', 'handover-prepare',
+    'handover-select', 'native-encoder-error', 'native-encoder-retry', 'browser-encoder-fallback'].map(name => Type.Literal(name))),
+  generation: DiagnosticGeneration,
+  route: Type.Optional(Type.Union(['auto', 'p2p', 'turn', 'ipv4-direct', 'ipv6-direct'].map(name => Type.Literal(name)))),
+  encoder: Type.Optional(Type.Union([Type.Literal('nvenc'), Type.Literal('browser')])),
+  codec: Type.Optional(Type.Union(['av1', 'h265', 'h264'].map(name => Type.Literal(name))))
+}, exact);
+const SampleCount = Type.Optional(Type.Integer({ minimum: 1, maximum: 8 }));
+export const PersonalPunchDiagnosticSchema = Type.Object({
+  at: DiagnosticTimestamp, punchId: PersonalIdSchema, generation: DiagnosticGeneration,
+  stage: Type.Union(['sampling', 'probing', 'round', 'hit', 'qualified', 'selected', 'media', 'control', 'fallback', 'direct']
+    .map(stage => Type.Literal(stage))),
+  family: Type.Optional(Type.Union([Type.Literal(4), Type.Literal(6)])),
+  round: Type.Optional(Type.Integer({ minimum: 1, maximum: 3 })),
+  mode: Type.Optional(Type.Union(['observed', 'observed-source-retry', 'cone-predict', 'linear-to-cone', 'both-linear',
+    'cone-cross-send', 'cone-cross-bind', 'cone-birthday-send', 'symmetric-birthday-bind', 'mixed-birthday',
+    'both-random-birthday'].map(mode => Type.Literal(mode)))),
+  reason: Type.Optional(Type.Union(['round-finished', 'probe-budget-or-timeout', 'probe-timeout', 'probe-packet-budget-exhausted',
+    'no-stun-observation', 'no-verified-public-address', 'no-common-address-family', 'network-unreachable',
+    'peer-samples-timeout', 'peer-cancelled', 'candidate-not-selected', 'preflight-timeout'].map(reason => Type.Literal(reason)))),
+  localSamples: SampleCount, localPorts: SampleCount, peerSamples: SampleCount, peerPorts: SampleCount
+}, exact);
+export type PersonalPunchDiagnostic = Static<typeof PersonalPunchDiagnosticSchema>;
+export const PersonalDiagnosticsSchema = Type.Object({ type: Type.Literal('diagnostics'), ...session, final: Type.Boolean(),
+  events: Type.Array(PersonalDiagnosticEventSchema, { maxItems: 24 }),
+  punch: Type.Array(PersonalPunchDiagnosticSchema, { maxItems: 24 })
+}, exact);
+export type PersonalDiagnostics = Static<typeof PersonalDiagnosticsSchema>;
 export const PersonalClientMessageSchema = Type.Union([
+  PersonalDiagnosticsSchema,
   Type.Object({ type: Type.Literal('punch'), ...session, message: P2pPunchClientMessageSchema }, exact),
   Type.Object({ type: Type.Literal('hello'), deviceId: PersonalIdSchema, key: PersonalKeySchema, acceptsControl: Type.Boolean(),
     resumeSessionId: Type.Optional(PersonalIdSchema) }, exact),
@@ -97,7 +131,7 @@ export type PersonalSession = Static<typeof PersonalSessionSchema>;
 export const PersonalServerMessageSchema = Type.Union([
   Type.Object({ type: Type.Literal('punch'), ...session, message: P2pPunchStartSchema, transportTicket: PersonalKeySchema }, exact),
   Type.Object({ type: Type.Literal('punch'), ...session, message: P2pPunchUpdateSchema, transportTicket: Type.Optional(Type.Never()) }, exact),
-  Type.Object({ type: Type.Literal('ready'), resumedSessionId: Type.Optional(PersonalIdSchema) }, exact),
+  Type.Object({ type: Type.Literal('ready'), resumedSessionId: Type.Optional(PersonalIdSchema), diagnostics: Type.Optional(Type.Literal(true)) }, exact),
   Type.Object({ type: Type.Literal('session-network'), ...session,
     state: Type.Union([Type.Literal('reconnecting'), Type.Literal('resumed')]) }, exact),
   Type.Object({ type: Type.Literal('devices-changed') }, exact),

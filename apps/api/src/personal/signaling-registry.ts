@@ -3,8 +3,8 @@ import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import type { WebSocket } from '@fastify/websocket';
 import {
   P2P_MESSAGE_MAX_BYTES, PersonalClientMessageSchema,
-  type PersonalClientMessage, type PersonalDevice, type PersonalServerMessage, type VerifyPersonalHost,
-  type P2pPunchServerMessage, type VerifyPersonalTransport
+  type PersonalClientMessage, type PersonalDevice, type PersonalDiagnostics, type PersonalServerMessage, type VerifyPersonalHost,
+  type P2pPunchGroup, type P2pPunchServerMessage, type VerifyPersonalTransport
 } from '@meeting/contracts';
 import { TypeCompiler } from '@sinclair/typebox/compiler';
 import type { FastifyBaseLogger } from 'fastify';
@@ -24,6 +24,9 @@ interface Connection {
   handoverRequested: boolean;
   qualityHandoverRequested: boolean;
   resumeRequested: boolean;
+  diagnosticsRequested: boolean;
+  diagnosticReport?: { sessionId: string; sentAt: number; final: boolean };
+  endedDiagnostic?: { sessionId: string; role: 'host' | 'viewer'; until: number };
   detachedUntil?: number;
   observedIp?: string;
   auth: AccountSession;
@@ -97,16 +100,22 @@ export class PersonalSignalingRegistry {
       return { observedIp: connection.observedIp, isActive: () => this.eligibleDevice(session, connection) };
     }, (id, device, msg) => {
       try { return this.sendPunch(id, device, msg); } catch { return false; }
+    }, (sessionId, binding, role, submitted, verified) => {
+      const summarize = (groups: P2pPunchGroup[]) => groups.map(group => ({ family: group.family,
+        reflectors: [...new Set(group.samples.map(sample => sample.server))],
+        ports: new Set(group.samples.map(sample => sample.port)).size }));
+      this.log.info({ event: 'personal_punch_samples', sessionId, punchId: binding.sessionId, role,
+        submitted: summarize(submitted), verified: summarize(verified) }, 'Personal remote control STUN samples');
     });
   }
 
   attach(socket: WebSocket, auth: AccountSession, punchRequested = false, observedIp?: string,
-    handoverRequested = false, qualityHandoverRequested = false, resumeRequested = false): void {
+    handoverRequested = false, qualityHandoverRequested = false, resumeRequested = false, diagnosticsRequested = false): void {
     const now = this.accounts.clock.now();
     const connection: Connection = {
       socket, auth, acceptsControl: false, punchRequested, observedIp, handoverRequested, qualityHandoverRequested, resumeRequested,
       helloDeadline: now + messageWindowMs, nextPingAt: now + pingIntervalMs,
-      waitingForPong: false, windowStartedAt: now, messageCount: 0
+      waitingForPong: false, windowStartedAt: now, messageCount: 0, diagnosticsRequested
     };
     socket.on('error', () => this.disconnect(connection));
     socket.on('close', () => this.disconnect(connection));
@@ -279,6 +288,8 @@ export class PersonalSignalingRegistry {
       }
     } else if (message.type === 'connect') {
       this.connect(connection, message.targetId, message.relayOnly);
+    } else if (message.type === 'diagnostics') {
+      this.recordDiagnostics(connection, message, now);
     } else if (message.type === 'hello') {
       this.disconnect(connection, closeCode.invalid);
     } else {
@@ -312,7 +323,8 @@ export class PersonalSignalingRegistry {
     connection.device = device;
     connection.acceptsControl = device.platform === 'windows' && input.acceptsControl;
     this.devices.set(device.id, connection);
-    this.send(connection, { type: 'ready', ...(canResume && { resumedSessionId: session.id }) });
+    this.send(connection, { type: 'ready', ...(canResume && { resumedSessionId: session.id }),
+      ...(connection.diagnosticsRequested && { diagnostics: true }) });
     if (canResume && this.sockets.has(session.host) && this.sockets.has(session.viewer)) {
       if (session.locked) this.send(session.viewer, { type: 'desktop-lock', sessionId: session.id, locked: true });
       for (const member of [session.host, session.viewer]) {
@@ -393,7 +405,24 @@ export class PersonalSignalingRegistry {
     ];
   }
 
-  private relay(sender: Connection, message: Exclude<PersonalClientMessage, { type: 'hello' | 'availability' | 'connect' }>): void {
+  private recordDiagnostics(connection: Connection, report: PersonalDiagnostics, now: number): void {
+    if (!connection.diagnosticsRequested || !connection.device || !this.isBoundToAccount(connection, this.accountId(connection))) return;
+    const { sessionId, events, punch, final } = report;
+    if (events.length === 0 && punch.length === 0) return;
+    const session = connection.session;
+    const ended = connection.endedDiagnostic;
+    const role = session?.id === sessionId ? (session.host === connection ? 'host' : 'viewer')
+      : final && ended?.sessionId === sessionId && now < ended.until ? ended.role : undefined;
+    if (!role) return;
+    const previous = connection.diagnosticReport;
+    if (previous?.sessionId === sessionId && (previous.final || (!final && now - previous.sentAt < 5_000))) return;
+    connection.diagnosticReport = { sessionId, sentAt: now, final };
+    if (final && ended?.sessionId === sessionId) connection.endedDiagnostic = undefined;
+    this.log.info({ event: 'personal_remote_diagnostics', sessionId, role, platform: connection.device.platform,
+      final, events, punch }, 'Personal remote control diagnostics');
+  }
+
+  private relay(sender: Connection, message: Exclude<PersonalClientMessage, { type: 'hello' | 'availability' | 'connect' | 'diagnostics' }>): void {
     const session = sender.session;
     if (!session || message.sessionId !== session.id || !sender.device) {
       this.error(sender, 'forbidden');
@@ -512,6 +541,10 @@ export class PersonalSignalingRegistry {
     session.ticket = undefined;
     session.leaseProof = undefined;
     for (const connection of [session.host, session.viewer]) {
+      if (connection.diagnosticsRequested && !(connection.diagnosticReport?.sessionId === session.id && connection.diagnosticReport.final)) {
+        connection.endedDiagnostic = { sessionId: session.id, role: session.host === connection ? 'host' : 'viewer',
+          until: this.accounts.clock.now() + 30_000 };
+      }
       connection.session = undefined;
       if (connection.detachedUntil && connection.device && this.devices.get(connection.device.id) === connection) {
         this.devices.delete(connection.device.id);
