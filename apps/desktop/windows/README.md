@@ -6,11 +6,11 @@ Minimizing the meeting window keeps it available from the Windows taskbar. Closi
 
 The Windows client uses interface-scoped DNS and binds its first-party HTTPS and WebSocket connections, the updater, and native P2P UDP sockets to eligible physical interfaces. Windows PPPoE is supported when the active dial-up entry and its negotiated address match the interface. WebView2 validates the original server certificate. WebView2 TURN/UDP follows Windows routing. [Windows PPPoE connections](https://learn.microsoft.com/en-us/windows/win32/rras/point-to-point-protocol-over-ethernet-connections) · [Windows interface-scoped DNS](https://learn.microsoft.com/en-us/windows/desktop/api/windns/ns-windns-dns_query_request) · [Windows VPN routing](https://learn.microsoft.com/en-us/windows/security/operating-system-security/network-security/vpn/vpn-routing)
 
-Build the Windows 0.1.65 package from the repository root with PowerShell 7. Install Go 1.23 or later and Visual Studio C++ x64 Build Tools. Add `go.exe` to PATH or set `BABAGAN_GO` to its absolute path. For a new release, choose a sequence above the current signed feed.
+Build the Windows 0.1.66 package from the repository root with PowerShell 7. Install Go 1.23 or later and Visual Studio C++ x64 Build Tools. Add `go.exe` to PATH or set `BABAGAN_GO` to its absolute path. For a new release, choose a sequence above the current signed feed.
 
 ```powershell
 ./scripts/prepare-gstreamer-runtime.ps1
-./scripts/build-desktop-client.ps1 -Sequence 66 -GStreamerRuntime output/gstreamer-portable
+./scripts/build-desktop-client.ps1 -Sequence 67 -GStreamerRuntime output/gstreamer-portable
 ```
 
 The GStreamer build also compiles libnice 0.1.24 for the native UDP adapter with MSVC x64, Python 3.12 and Git. It compares export ordinals and imported DLLs with the stock library and verifies which DLL webrtcbin actually loads. The ZIP and installer include the source archive, patch, rebuild instructions and licenses under `sources/libnice/`.
@@ -19,7 +19,7 @@ The build pins and verifies the WebView2 SDK NuGet archive and embeds the reposi
 
 Outputs under `output/desktop-client/`:
 
-- `BabaganClientSetup-0.1.65.exe` installs the embedded client payload for the current Windows user and can install or upgrade the optional privileged remote assistance service.
+- `BabaganClientSetup-0.1.66.exe` installs the embedded client payload for the current Windows user and can install or upgrade the optional privileged remote assistance service.
 - `client.zip`: immutable update payload, without Node/FFmpeg or mutable WebView profile data.
 - `release.json`: artifact hashes, sizes, source commit, dirty flag, and release sequence.
 
@@ -46,7 +46,7 @@ The dedicated `/client` meeting workspace carries the app version in its URL to 
 The build tests update verification and rollback, remote control authorization, and the input events passed to Win32. To verify the installer in an isolated directory:
 
 ```powershell
-./output/desktop-client/BabaganClientSetup-0.1.65.exe --verify-package <isolated-test-root> <download-cache>
+./output/desktop-client/BabaganClientSetup-0.1.66.exe --verify-package <isolated-test-root> <download-cache>
 ```
 
 This checks dependency reuse and starts/stops the actual helper without requesting frames. Performance acceptance must additionally run the existing synthetic 1080p60 pipeline in WebView2, including background/minimized windows and DXGI recovery; a successful build or smoke test does not establish a framerate claim.
