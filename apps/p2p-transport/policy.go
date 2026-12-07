@@ -77,6 +77,21 @@ func classify(g group) mapping {
 	return m
 }
 
+// Equal mappings on different ports of one reflector do not establish that
+// the mapping stays the same when sending to a different IP address.
+func samplesShareReflectorIP(g group, reflectorIPs map[int]netip.Addr) bool {
+	first := reflectorIPs[g.Samples[0].Server]
+	if !first.IsValid() {
+		return false
+	}
+	for _, sample := range g.Samples[1:] {
+		if reflectorIPs[sample.Server] != first {
+			return false
+		}
+	}
+	return true
+}
+
 type pair struct {
 	local  *localGroup
 	remote group

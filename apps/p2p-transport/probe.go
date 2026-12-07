@@ -244,14 +244,19 @@ func (x *exchange) reachable(g *localGroup) bool {
 func (x *exchange) loop(pairs []pair) bool {
 	const cycle = 20 * time.Second
 	const shortCooldown = 5 * time.Second
+	const limitedMappingWindow = 6 * time.Second
 	tick := time.NewTicker(12 * time.Millisecond)
 	defer tick.Stop()
 	var primary, backup []pair
+	ipv4Reflectors := make(map[int]netip.Addr)
 	for _, p := range pairs {
 		if p.remote.Family == 6 {
 			primary = append(primary, p)
 		} else {
 			backup = append(backup, p)
+			for _, reflector := range p.local.reflectors {
+				ipv4Reflectors[reflector.server] = reflector.addr.Addr()
+			}
 		}
 	}
 	var sockets []*net.UDPConn
@@ -330,12 +335,19 @@ func (x *exchange) loop(pairs []pair) bool {
 				p = backup[round%len(backup)]
 			}
 			l, r := classify(p.local.group), classify(p.remote)
+			ipv4 := p.remote.Family == 4
+			if ipv4 && l.kind == cone && r.kind == cone && elapsed < limitedMappingWindow &&
+				(samplesShareReflectorIP(p.local.group, ipv4Reflectors) || samplesShareReflectorIP(p.remote, ipv4Reflectors)) {
+				// Check the observed endpoints from the original and fresh sockets
+				// before committing the rest of the round to crossing probes.
+				r.kind = unknown
+			}
 			if elapsed >= 10*time.Second && !healthStarted && len(p.local.reflectors) > 1 {
 				healthStarted = true
 				go func(g *localGroup) { health <- x.reachable(g) }(p.local)
 			}
 			v6Direct := p.local.Host && p.remote.Host
-			a := selectAction(l, r, x.sharer, round, elapsed, p.remote.Family == 4, v6Direct)
+			a := selectAction(l, r, x.sharer, round, elapsed, ipv4, v6Direct)
 			if mode != a.mode || current.local != p.local || current.remote.ID != p.remote.ID {
 				clearFan()
 				current = p

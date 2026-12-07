@@ -22,7 +22,18 @@ func TestObservedIPv4CanRecoverOnANewSourcePort(t *testing.T) {
 	testProbeWinsOnNewSourcePort(t, []int{45000}, "observed", "observed-source-retry")
 }
 
-func testProbeWinsOnNewSourcePort(t *testing.T, localPorts []int, initial, retry string) {
+func TestStablePortsAtOneReflectorIPCanRecoverOnANewSourcePort(t *testing.T) {
+	// The local side sampled several IPs, while its peer used only the three
+	// ports operated by the primary reflector.
+	testProbeWinsOnNewSourcePort(t, []int{45000, 45000, 45000, 45000, 45000}, "observed", "observed-source-retry",
+		reflector{server: 0, addr: netip.MustParseAddrPort("127.0.0.1:3478")},
+		reflector{server: 1, addr: netip.MustParseAddrPort("127.0.0.1:3480")},
+		reflector{server: 2, addr: netip.MustParseAddrPort("127.0.0.1:3481")},
+		reflector{server: 3, addr: netip.MustParseAddrPort("127.0.0.2:3478")},
+		reflector{server: 4, addr: netip.MustParseAddrPort("127.0.0.3:3478")})
+}
+
+func testProbeWinsOnNewSourcePort(t *testing.T, localPorts []int, initial, retry string, reflectors ...reflector) {
 	t.Helper()
 	ip := netip.MustParseAddr("127.0.0.1")
 	public, err := net.ListenUDP("udp4", net.UDPAddrFromAddrPort(netip.AddrPortFrom(ip, 0)))
@@ -50,7 +61,7 @@ func testProbeWinsOnNewSourcePort(t *testing.T, localPorts []int, initial, retry
 		}
 		return g
 	}
-	p := pair{local: &localGroup{group: groupFor("local", localPorts...), socket: base, localIP: ip},
+	p := pair{local: &localGroup{group: groupFor("local", localPorts...), socket: base, localIP: ip, reflectors: reflectors},
 		remote: groupFor("cone", int(other.Port()), int(other.Port()), int(other.Port()))}
 	probe := &exchange{session: s, sharer: true, local: nonce{1}, allowed: map[netip.Addr]bool{ip: true}, packets: make(chan received, 32)}
 	opposite := &exchange{session: &session{key: key}, local: nonce{2}}
@@ -85,9 +96,12 @@ func testProbeWinsOnNewSourcePort(t *testing.T, localPorts []int, initial, retry
 	done := make(chan bool, 1)
 	go func() { done <- probe.loop([]pair{p}) }()
 	first := take(t, messages, "probe-start")
+	if first["mode"] != initial {
+		t.Fatalf("initial stage %v, want %s", first, initial)
+	}
 	second := take(t, messages, "probe-start")
-	if first["mode"] != initial || second["mode"] != retry {
-		t.Fatalf("stages %v, %v", first, second)
+	if second["mode"] != retry {
+		t.Fatalf("retry stage %v, want %s", second, retry)
 	}
 	if second["localSamples"] != len(localPorts) || second["peerSamples"] != 3 || second["peerPorts"] != 1 {
 		t.Fatalf("wrong selected socket observations: %v", second)

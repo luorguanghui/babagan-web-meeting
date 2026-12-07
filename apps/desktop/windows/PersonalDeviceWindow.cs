@@ -215,10 +215,8 @@ namespace Babagan {
         captureStartup.Start();
         updater.ActivityChanged();
         granted = true;
-        // A fresh DXGI source on the locked desktop can fail before its secure
-        // branch starts. The existing raw frame path can start on the agent pipe.
         return new { sessionId, mode = "native", port = grant.Port, token = grant.Token,
-          personalGpuPreview = !personalDesktop.Suspended, personalVideoResolution = true };
+           personalGpuPreview = true, personalVideoResolution = true };
       } finally {
         if (!granted && personalCapture == active) StopPersonalCapture();
       }

@@ -558,6 +558,7 @@ class GpuVideo:
         self._secure_bridge = secure_bridge
         self._desktop_lock = threading.Lock()
         self._secure_desktop = False if secure_bridge is None else None
+        self._ordinary_start_pending = secure_bridge is not None
         self._secure_selected = False
         self._pending_secure_frame = None
         self._ordinary_frame_ready = False
@@ -576,6 +577,10 @@ class GpuVideo:
                            (self.encoder.get_static_pad('sink'), 'encoder')):
             pad.add_probe(gst.PadProbeType.BUFFER, self._raw_frame, stage)
         if secure_bridge is not None:
+            # A new DXGI source can fail (or fall back to WGC) if its first
+            # state change runs on Winlogon. Keep the encoder and the secure
+            # branch live while the agent determines when Default is available.
+            self.source.set_locked_state(True)
             secure_bridge['secure_bgra'].get_static_pad('src').add_probe(
                 gst.PadProbeType.BUFFER, self._raw_frame, 'secure_capture')
             secure_bridge['dxgi_pad'].add_probe(gst.PadProbeType.BUFFER, self._select_desktop_input, False)
@@ -638,16 +643,30 @@ class GpuVideo:
 
     def _set_secure_desktop(self, secure):
         with self._desktop_lock:
-            if self._secure_desktop == secure:
-                return
-            self._secure_desktop = secure
-            self._pending_secure_frame = None
-            if secure:
-                # An upload queued on the previous secure desktop may still be in flight.
-                self._previous_secure_pts = self._last_secure_pts
-                self._ordinary_frame_ready = False
-                with self._lock:
-                    self._restart_clean_capture = self._cursor_separation_verified
+            if self._secure_desktop != secure:
+                self._secure_desktop = secure
+                self._pending_secure_frame = None
+                if secure:
+                    # An upload queued on the previous secure desktop may still be in flight.
+                    self._previous_secure_pts = self._last_secure_pts
+                    self._ordinary_frame_ready = False
+                    with self._lock:
+                        self._restart_clean_capture = self._cursor_separation_verified
+            start_ordinary = self._ordinary_start_pending and secure is not True and not self._stopped
+        if start_ordinary:
+            self.glib.idle_add(self._start_ordinary_capture)
+
+    def _start_ordinary_capture(self):
+        # Apply GStreamer state changes on the same loop as source startup and
+        # shutdown. The desktop can have relocked while this callback was queued.
+        with self._desktop_lock:
+            if not self._ordinary_start_pending or self._secure_desktop is True or self._stopped or self._failed:
+                return False
+            self._ordinary_start_pending = False
+        self.source.set_locked_state(False)
+        if not self.source.sync_state_with_parent():
+            self._error('The authorized DXGI source could not resume on the ordinary desktop')
+        return False
 
     def _push_secure_frame(self, payload):
         # Serialize appsrc submissions and desktop changes under the desktop lock.
@@ -738,7 +757,8 @@ class GpuVideo:
                 and self.source.get_property('capture-api').value_nick == 'dxgi')
 
     def _cursor_separation_on_dxgi(self):
-        if not self.cursor_separation_supported or self._secure_desktop is True or self._secure_selected:
+        if (not self.cursor_separation_supported or self._secure_desktop is True or self._secure_selected
+                or self._ordinary_start_pending):
             return False
         if self._restart_clean_capture:
             # If the secure desktop ended before the reset, still discard the

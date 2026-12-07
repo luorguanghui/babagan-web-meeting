@@ -42,7 +42,7 @@ class GpuVideoSettingsTest(unittest.TestCase):
         self.assertLessEqual(width * height * 60, 1920 * 1080 * 30)
         self.assertAlmostEqual(width / height, 3440 / 1440, delta=0.01)
 
-    def cursor_source(self, *, verified=True, dxgi=True, secure_bridge=None, plugin_version='1.28.9'):
+    def cursor_source(self, *, verified=True, dxgi=True, secure_bridge=None, plugin_version='1.28.9', locked_start=False):
         gst = SimpleNamespace(CLOCK_TIME_NONE=-1, PadProbeReturn=SimpleNamespace(OK='ok', DROP='drop'),
                               PadProbeType=SimpleNamespace(BUFFER=1, BUFFER_LIST=2, EVENT_UPSTREAM=4))
         source, device = Mock(), Mock()
@@ -53,9 +53,12 @@ class GpuVideoSettingsTest(unittest.TestCase):
             'window-handle': 0,
         }.__getitem__
         source.get_factory.return_value.get_plugin.return_value.get_version.return_value = plugin_version
-        gpu = gpu_video.GpuVideo(gst, None, None, None, device, source, Mock(), Mock(), (), 1_000_000, dxgi,
+        gpu = gpu_video.GpuVideo(gst, Mock(), None, None, device, source, Mock(), Mock(), (), 1_000_000, dxgi,
                                  clean_capture=Mock(failed=False) if verified else None, secure_bridge=secure_bridge)
         gpu._running_pts = lambda _pad, frame: frame.pts
+        if secure_bridge is not None and not locked_start:
+            gpu._set_secure_desktop(False)
+            gpu.glib.idle_add.call_args.args[0]()
         return gpu
 
     def capture_frame(self, gpu, pts):
@@ -129,7 +132,7 @@ class GpuVideoSettingsTest(unittest.TestCase):
         bridge = {key: Mock() for key in ('secure_bgra', 'dxgi_pad', 'secure_pad', 'selector')}
         gpu = self.cursor_source(secure_bridge=bridge)
         self.assertTrue(gpu.cursor_separation_supported)
-        # DXGI already produces ordinary desktop frames before the pipe reports its first state.
+        # The agent has reported Default and the DXGI source is running.
         self.assertTrue(gpu.cursor_separation_available)
         self.assertTrue(gpu.request_cursor_mode(False, 1))
 
@@ -171,13 +174,13 @@ class GpuVideoSettingsTest(unittest.TestCase):
     def secure_packet(kind, width, height, data):
         return (gpu_video._SECURE_HEADER.pack(gpu_video._SECURE_MAGIC, kind, width, height, 0, len(data)), data)
 
-    def secure_pipe_bridge(self):
+    def secure_pipe_bridge(self, *, locked_start=False):
         bridge = {key: Mock() for key in ('secure_bgra', 'dxgi_pad', 'secure_pad', 'selector', 'pipeline', 'secure_src')}
         bridge.update(config={'pipe': 'test pipe', 'token': 'test token'}, width=2, height=2, fps=60)
         clock = bridge['pipeline'].get_clock.return_value
         clock.get_time.return_value = 200
         bridge['pipeline'].get_base_time.return_value = 100
-        gpu = self.cursor_source(secure_bridge=bridge)
+        gpu = self.cursor_source(secure_bridge=bridge, locked_start=locked_start)
         gpu.gst.SECOND = 1_000_000_000
         gpu.gst.Buffer = Mock()
         return gpu, bridge, clock
@@ -186,6 +189,49 @@ class GpuVideoSettingsTest(unittest.TestCase):
         with patch.object(gpu_video, '_WinPipeClient') as pipe:
             pipe.return_value.read_exact.side_effect = lambda _size: next(packets, None)
             gpu._run_secure_reader()
+
+    def test_locked_start_uses_secure_frames_then_starts_dxgi_in_the_same_pipeline(self):
+        gpu, bridge, _clock = self.secure_pipe_bridge(locked_start=True)
+        gpu.request_keyframe = Mock()
+        gpu.source.set_locked_state.assert_called_once_with(True)
+        self.assertTrue(gpu.cursor_separation_supported)
+        self.assertFalse(gpu.cursor_separation_available)
+
+        def packets():
+            yield from self.secure_packet(1, 0, 0, b'\x01Winlogon')
+            yield from self.secure_packet(2, 2, 2, b'\x01' * 16)
+            secure_frame = bridge['secure_src'].emit.call_args.args[1]
+            info = SimpleNamespace(get_buffer=lambda: secure_frame)
+            self.assertEqual(gpu._select_desktop_input(bridge['secure_pad'], info, True), 'ok')
+            gpu.source.sync_state_with_parent.assert_not_called()
+            gpu.glib.idle_add.assert_not_called()
+            self.assertFalse(gpu.cursor_separation_available)
+
+            yield from self.secure_packet(1, 0, 0, b'\x00Default')
+            resume = gpu.glib.idle_add.call_args.args[0]
+            self.assertFalse(resume())
+            gpu.source.set_locked_state.assert_called_with(False)
+            gpu.source.sync_state_with_parent.assert_called_once_with()
+            self.assertFalse(gpu.cursor_separation_available)
+            self.assertEqual(self.capture_frame(gpu, secure_frame.pts + 1), 'ok')
+            self.assertEqual(gpu._select_desktop_input(bridge['dxgi_pad'], self.info, False), 'ok')
+            bridge['selector'].set_property.assert_called_with('active-pad', bridge['dxgi_pad'])
+            self.assertTrue(gpu.request_cursor_mode(False, 1))
+
+        self.read_secure_packets(gpu, packets())
+
+    def test_relock_invalidates_a_queued_dxgi_start(self):
+        gpu, _, _ = self.secure_pipe_bridge(locked_start=True)
+        gpu._set_secure_desktop(True)
+        gpu._set_secure_desktop(False)
+        resume = gpu.glib.idle_add.call_args.args[0]
+        gpu._set_secure_desktop(True)
+        self.assertFalse(resume())
+        gpu.source.sync_state_with_parent.assert_not_called()
+
+        gpu._set_secure_desktop(False)
+        self.assertFalse(gpu.glib.idle_add.call_args.args[0]())
+        gpu.source.sync_state_with_parent.assert_called_once_with()
 
     def test_secure_pipe_keeps_the_latest_frame_until_the_viewer_resets_its_cursor(self):
         gpu, bridge, clock = self.secure_pipe_bridge()

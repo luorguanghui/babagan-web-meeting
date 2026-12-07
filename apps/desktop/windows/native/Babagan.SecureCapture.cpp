@@ -1007,32 +1007,26 @@ int RunSecureBgraMode(const Config& cfg) {
   std::vector<uint8_t> rawBgra;
   std::vector<uint8_t> scaledBgra(static_cast<size_t>(outW) * outH * 4);
 
+  bool desktopKnown = false;
   bool inSecure = false;
   uint64_t lastEmitUs = 0;
-
-  // Report initial desktop state.
-  std::wstring initialDesk = L"Default";
-  QueryInputDesktopName(initialDesk);
-  inSecure = !IsDefaultDesktopName(initialDesk);
-  if (!EmitStatePacket(inSecure, initialDesk)) return 0;
 
   while (!g_stop.load(std::memory_order_acquire)) {
     std::wstring deskName;
     bool queried = QueryInputDesktopName(deskName);
-    bool nowSecure = queried ? !IsDefaultDesktopName(deskName) : inSecure;
+    bool nowSecure = queried && !IsDefaultDesktopName(deskName);
 
-    if (nowSecure != inSecure) {
+    // OpenInputDesktop can fail briefly during a transition. The GPU sender
+    // waits for a confirmed Default desktop before it starts DXGI.
+    if (queried && (!desktopKnown || nowSecure != inSecure)) {
+      if (desktopKnown && !nowSecure && cfg.onlySecureDesktop) capturer.Reset();
+      desktopKnown = true;
       inSecure = nowSecure;
-      if (!inSecure && cfg.onlySecureDesktop) {
-        capturer.Reset();
-      }
-      if (!EmitStatePacket(inSecure, queried ? deskName : (inSecure ? L"Winlogon" : L"Default"))) {
-        return 0;
-      }
+      if (!EmitStatePacket(inSecure, deskName)) return 0;
       lastEmitUs = 0;
     }
 
-    if (cfg.onlySecureDesktop && !inSecure) {
+    if (!desktopKnown || (cfg.onlySecureDesktop && !inSecure)) {
       Sleep(kSecureIdlePollMs);
       continue;
     }
