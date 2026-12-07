@@ -336,11 +336,12 @@ function makeHarness(options: {
 
 const nativeShareOptions: P2pShareOptions = { ...shareOptions, codec: 'auto', nativeCapture: true, encodingEngine: 'native-auto' };
 
-it('sends negotiated Windows H.265 over DataChannel and falls back to H.264 in the same share', async () => {
+it.each([true, false])('sends negotiated H.265 and prioritizes native RTP on fallback (native available: %s)', async nativeAvailable => {
   vi.spyOn(nativeCapture, 'getNativeNvencSource').mockReturnValue({
     width: 1728, height: 1080, signal: new AbortController().signal, codecs: ['h265'], open: vi.fn()
   });
   const attachRemoteControl = vi.fn(() => vi.fn());
+  const native = nativeAvailable ? mockNativeRtp() : undefined;
   const { controller, signaling } = makeHarness({ attachRemoteControl });
   const startIndex = FakeRTCPeerConnection.instances.length;
   const stream = makeStream(true, false, { displaySurface: 'monitor' });
@@ -358,12 +359,21 @@ it('sends negotiated Windows H.265 over DataChannel and falls back to H.264 in t
     expect(attachRemoteControl).toHaveBeenCalledOnce();
     const control = sender.channels.get(CONTROL_LABEL)!;
     control.onmessage?.call(control, new MessageEvent('message', { data: JSON.stringify({ type: 'error', message: 'Decoder failed' }) }));
+    if (native) {
+      await vi.waitFor(() => expect(native.sockets).toHaveLength(1));
+      native.sockets[0].open();
+      expect(native.sockets[0].commands).toContainEqual(expect.objectContaining({ type: 'start', codec: 'h264' }));
+      native.sockets[0].receive({ type: 'offer', sdp: mediaSdp });
+    }
     await vi.waitFor(() => expect(signaling.sendOffer).toHaveBeenCalledTimes(2));
     expect(sender.closed).toBe(true);
     const fallback = FakeRTCPeerConnection.instances[startIndex + 1];
-    expect(fallback.channels.has(CONTROL_LABEL)).toBe(false);
-    expect(fallback.channels.has(REMOTE_CONTROL_CHANNEL)).toBe(true);
-    expect(fallback.transceivers).toHaveLength(1);
+    if (native) expect(fallback).toBeUndefined();
+    else {
+      expect(fallback.channels.has(CONTROL_LABEL)).toBe(false);
+      expect(fallback.channels.has(REMOTE_CONTROL_CHANNEL)).toBe(true);
+      expect(fallback.transceivers).toHaveLength(1);
+    }
     expect(signaling.sendBye).not.toHaveBeenCalled();
   } finally {
     await controller.stop();

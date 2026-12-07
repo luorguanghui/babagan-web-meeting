@@ -23,6 +23,8 @@ export interface NativeRtpSource {
   readonly signal: AbortSignal;
   readonly maxVideoHeight?: NativeCaptureVideoHeight;
   setRawFrameRate?(rate: NativeCaptureRawFrameRate): Promise<void>;
+  prepareHevcDataChannel?(): Promise<void>;
+  releaseHevcDataChannel?(): void;
   /** Opens the authorized raw video only if a browser sender is needed. */
   openBrowserVideo?(): Promise<MediaStreamTrack>;
   open(): NativeRtpSocket;

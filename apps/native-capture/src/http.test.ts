@@ -323,6 +323,53 @@ describe('desktop capture authorization', () => {
     await vi.waitFor(() => expect(activity).toHaveBeenLastCalledWith(false, sessionId));
   });
 
+  it.each([true, false])('keeps the authorized D3D11 lease independent of preview NVENC (available: %s)', async available => {
+    const runtime: NativeRtpRuntime = { probe: async () => ({ codecs: [], gpuCodecs: ['h265', 'h264'] }), start: vi.fn() };
+    const spawnProcess = vi.fn(() => spawn(process.execPath,
+      ['-e', rawFrame(320, 180) + 'setInterval(()=>{},1000);'], { windowsHide: true }));
+    const activity = vi.fn();
+    const createEncoder: typeof createNvencEncoder = opts => {
+      let stop!: () => void;
+      const done = new Promise<void>(resolve => { stop = resolve; });
+      return { done, stop, clearWaitingFrame() {}, push(frame) {
+        expect(opts.codec).toBe('h265');
+        opts.onFrame({ captureUs: frame.captureUs, index: frame.index, keyframe: true, data: Buffer.from([0, 0, 1, 0x26]),
+          codecString: 'hev1.1.6.L120.B0' });
+        return true;
+      } };
+    };
+    const server = await helper({ requireDesktopGrant: true, gstreamerRtp: runtime, spawnProcess, createEncoder,
+      probeNvenc: async (_path, _signal, codec) => available && codec === 'h265', onActivity: activity,
+      getGpuMonitor: async () => ({ handle: '65537', width: 320, height: 180 }) });
+    const token = server.grantCapture(sessionId, true)!;
+    const start = JSON.stringify({ ...sourceStart, nvencPreview: true });
+    expect((await call(server, { headers: headers(server, token), body: start })).status).toBe(400);
+    const lease = await startStreaming(server, token, JSON.stringify({ ...sourceStart, gpuRtp: true }));
+    const format = await readGpuLease(lease);
+    expect(format).toMatchObject({ nvencPreview: true, nativeRtpCodecs: ['h265', 'h264'] });
+    const path = `/capture-preview/${format.statsId}`;
+    if (available) {
+      const preview = await startStreaming(server, token, start, path);
+      expect(await readGpuLease(preview)).toMatchObject({ format: 'I420', nativeCodecs: ['h265'], statsId: format.statsId });
+      const encoded = await new Promise<IncomingMessage>((resolve, reject) => {
+        const req = request({ hostname: '127.0.0.1', port: server.port, method: 'GET', headers: headers(server, token),
+          path: `/nvenc/${format.statsId}?bitrate=5000000&codec=h265` }, resolve);
+        req.on('error', reject); req.end();
+      });
+      expect(encoded.statusCode).toBe(200);
+      expect(encoded.headers['x-native-video-codec']).toBe('hev1.1.6.L120.B0');
+      encoded.on('error', () => {}); encoded.resume();
+      preview.destroy();
+    } else {
+      expect((await call(server, { path, headers: headers(server, token), body: start })).status).toBe(503);
+      expect(spawnProcess).not.toHaveBeenCalled();
+    }
+    expect(lease.destroyed).toBe(false);
+    expect(activity.mock.calls).toEqual([[true, sessionId]]);
+    server.revokeCapture(sessionId);
+    await vi.waitFor(() => expect(activity).toHaveBeenLastCalledWith(false, sessionId));
+  });
+
   it('does not open raw fallback on another sole monitor after D3D11 selection', async () => {
     let handle = '65537';
     const spawnProcess = vi.fn();

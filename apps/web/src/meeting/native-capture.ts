@@ -134,6 +134,7 @@ function parseFormat(message: Record<string, unknown>, frameRate: number,
     ...(statsId && message.rawFrameRateControl === true ? { rawFrameRateControl: true as const } : {}),
     ...(nativeCodecs ? { nativeCodecs } : {}),
     ...(nativeRtpCodecs?.length ? { nativeRtpCodecs } : {}),
+    ...(expected === 'D3D11' && message.nvencPreview === true ? { nvencPreview: true as const } : {}),
     ...(statsId && message.nativeEncoder === 'h264_nvenc' ? { nativeEncoder: 'h264_nvenc' as const } : {}) };
 }
 
@@ -292,12 +293,13 @@ class NativeHttpChannel extends EventTarget implements NativeFrameChannel {
     }
     return buffer;
   }
-  private async receive({ frameRate, sourcePolicy, gpuRtp, captureHeight }: NativeCaptureStart): Promise<void> {
+  private async receive({ frameRate, sourcePolicy, gpuRtp, captureHeight, nvencPreview }: NativeCaptureStart): Promise<void> {
     const path = this.previewId ? `/capture-preview/${this.previewId}` : '/frames-http';
     const response = await this.request(`http://127.0.0.1:${this.connection.port}${path}`, {
       method: 'POST', mode: 'cors', credentials: 'omit', cache: 'no-store', signal: this.abort.signal,
       headers: { Authorization: `Bearer ${this.connection.token}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({ frameRate, ...(sourcePolicy ? { sourcePolicy } : {}), ...(gpuRtp ? { gpuRtp } : {}),
+        ...(nvencPreview ? { nvencPreview } : {}),
         ...(captureHeight ? { captureHeight } : {}) })
     });
     if (!response.ok || !response.body) {
@@ -316,6 +318,11 @@ class NativeHttpChannel extends EventTarget implements NativeFrameChannel {
       throw new NativeCaptureError('protocol', 'D3D11 capture lease contains unexpected video data.');
     }
     const format = parseFormat(message, frameRate);
+    if (nvencPreview) {
+      this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(format) }));
+      await this.readExact(1);
+      throw new NativeCaptureError('protocol', 'NVENC preview unexpectedly contained raw video.');
+    }
     this.statsId = format.statsId;
     this.getDiagnostics();
     this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(format) }));
@@ -327,10 +334,29 @@ class NativeHttpChannel extends EventTarget implements NativeFrameChannel {
   }
 }
 
+function bindNvencSource(format: NativeCaptureFormat, connection: NativeCaptureConnection, signal: AbortSignal,
+  request: typeof fetch, extra?: Pick<NativeNvencSource, 'captureCadence' | 'setRawFrameRate'>): NativeNvencSource | undefined {
+  const { width, height, statsId, nativeCodecs } = format;
+  const codecs = nativeCodecs ?? (format.nativeEncoder === 'h264_nvenc' ? ['h264'] as const : []);
+  if (!statsId || !codecs.length || width < 16 || width > 3840 || height < 16 || height > 2160) return undefined;
+  const supported: readonly NativeVideoCodec[] = Object.freeze(codecs);
+  return { width, height, codecs: supported, signal, ...extra,
+    async open(bitrate, abort, codec = 'h264') {
+      if (!supported.includes(codec)) throw new Error('The capture does not advertise the requested native encoder.');
+      if (!Number.isSafeInteger(bitrate) || bitrate < 100_000 || bitrate > 40_000_000) throw new Error('Invalid native encoder bitrate.');
+      const query = `bitrate=${bitrate}` + (nativeCodecs ? `&codec=${codec}` : '');
+      return request(`http://127.0.0.1:${connection.port}/nvenc/${statsId}?${query}`, {
+        method: 'GET', mode: 'cors', cache: 'no-store', credentials: 'omit', redirect: 'error',
+        signal: AbortSignal.any([abort, signal]), headers: { Authorization: `Bearer ${connection.token}` }
+      });
+    } };
+}
+
 /** Bind native RTP to the already-consented browser screen, with no raw frame delivery. */
 function openGpuRtpTrack(connection: NativeCaptureConnection, frameRate: 30 | 60,
   track: MediaStreamTrack, signal: AbortSignal,
-  preview: { constraints: MediaTrackConstraints } | { onDemand: true; captureHeight?: NativeCaptureVideoHeight }): Promise<MediaStreamTrack> {
+  preview: { constraints: MediaTrackConstraints } | { onDemand: true; captureHeight?: NativeCaptureVideoHeight;
+    hevcDataChannel?: true }): Promise<MediaStreamTrack> {
   return new Promise((resolve, reject) => {
     const channel = new NativeHttpChannel(connection, globalThis.fetch.bind(globalThis));
     const lifetime = new AbortController();
@@ -339,6 +365,7 @@ function openGpuRtpTrack(connection: NativeCaptureConnection, frameRate: 30 | 60
     let appliedRate: NativeCaptureRawFrameRate | undefined;
     let requestedRate: NativeCaptureRawFrameRate | undefined;
     let ratePending: Promise<void> | undefined;
+    let stopNvencPreview: (() => void) | undefined;
     const constraints = 'constraints' in preview ? preview.constraints : undefined;
     const captureHeight = 'onDemand' in preview ? preview.captureHeight : undefined;
     const setRawFrameRate = (rate: NativeCaptureRawFrameRate): Promise<void> => {
@@ -360,6 +387,7 @@ function openGpuRtpTrack(connection: NativeCaptureConnection, frameRate: 30 | 60
     const close = (error?: unknown, notify = false) => {
       if (lifetime.signal.aborted) return;
       lifetime.abort();
+      stopNvencPreview?.();
       clearTimeout(timer);
       signal.removeEventListener('abort', abort);
       track.removeEventListener('ended', ended);
@@ -417,8 +445,40 @@ function openGpuRtpTrack(connection: NativeCaptureConnection, frameRate: 30 | 60
         });
         nativeSources.set(track, format.source);
         if (maxVideoHeight) nativeVideoHeights.set(track, maxVideoHeight);
+        const prepareHevcDataChannel = 'onDemand' in preview && preview.hevcDataChannel && format.nvencPreview
+          ? () => new Promise<void>(resolve => {
+            const request = globalThis.fetch.bind(globalThis);
+            const channel = new NativeHttpChannel(connection, request, statsId);
+            const lifetime = new AbortController();
+            const stop = () => {
+              clearTimeout(deadline);
+              lifetime.abort();
+              nativeEncoders.delete(track);
+              stopNvencPreview = undefined;
+              channel.close();
+              resolve();
+            };
+            const deadline = setTimeout(stop, 9500);
+            stopNvencPreview = stop;
+            channel.addEventListener('open', () => channel.send(JSON.stringify({ type: 'start', frameRate,
+              sourcePolicy: 'single-active-monitor', nvencPreview: true })), { once: true });
+            channel.addEventListener('error', stop, { once: true });
+            channel.addEventListener('close', stop, { once: true });
+            channel.addEventListener('message', event => {
+              try {
+                const preview = parseFormat(JSON.parse((event as MessageEvent).data), frameRate);
+                const source = preview.statsId === statsId && preview.source
+                  ? bindNvencSource(preview, connection, lifetime.signal, request) : undefined;
+                if (!source?.codecs.includes('h265')) { stop(); return; }
+                clearTimeout(deadline);
+                nativeEncoders.set(track, source);
+                resolve();
+              } catch { stop(); }
+            }, { once: true });
+          }) : undefined;
         nativeRtpSources.set(track, { codecs: format.nativeRtpCodecs, signal: lifetime.signal,
           maxVideoHeight,
+          ...(prepareHevcDataChannel && { prepareHevcDataChannel, releaseHevcDataChannel: () => stopNvencPreview?.() }),
           ...(constraints ? { setRawFrameRate } : { openBrowserVideo }),
           open: () => new WebSocket(endpoint, [NATIVE_RTP_PROTOCOL, `auth.${connection.token}`]) });
         if (!constraints) {
@@ -506,26 +566,12 @@ export function openNativeVideoTrack(connection: NativeCaptureConnection, frameR
                     open: () => (deps.createRtpSocket ?? ((url, protocols) => new WebSocket(url, protocols)))(
                       endpoint, [NATIVE_RTP_PROTOCOL, `auth.${connection.token}`]) });
                 }
-                const codecs = format.nativeCodecs ?? (format.nativeEncoder === 'h264_nvenc' ? ['h264'] as const : []);
-                if (codecs.length && format.statsId
-                  && format.width >= 16 && format.width <= 3840 && format.height >= 16 && format.height <= 2160) {
-                  const { statsId, width, height, nativeCodecs } = format;
-                  const request = deps.fetch ?? globalThis.fetch.bind(globalThis);
-                  const supported: readonly NativeVideoCodec[] = Object.freeze(codecs);
-                  const rawRateChannel = format.rawFrameRateControl && socket instanceof NativeHttpChannel ? socket : undefined;
-                  nativeEncoders.set(track, { width, height, signal: lifetime.signal, codecs: supported,
-                    captureCadence: () => socket instanceof NativeHttpChannel ? socket.getCaptureCadence() : undefined,
-                    ...(rawRateChannel ? { setRawFrameRate: (rate: NativeCaptureRawFrameRate) => rawRateChannel.setRawFrameRate(rate) } : {}),
-                    async open(bitrate, signal, codec = 'h264') {
-                      if (!supported.includes(codec)) throw new Error('The capture does not advertise the requested native encoder.');
-                      if (!Number.isSafeInteger(bitrate) || bitrate < 100_000 || bitrate > 40_000_000) throw new Error('Invalid native encoder bitrate.');
-                      const query = `bitrate=${bitrate}` + (nativeCodecs ? `&codec=${codec}` : '');
-                      return request(`http://127.0.0.1:${connection.port}/nvenc/${statsId}?${query}`, {
-                        method: 'GET', mode: 'cors', cache: 'no-store', credentials: 'omit', redirect: 'error',
-                        signal: AbortSignal.any([signal, lifetime.signal]), headers: { Authorization: `Bearer ${connection.token}` }
-                      });
-                    } });
-                }
+                const rawRateChannel = format.rawFrameRateControl && socket instanceof NativeHttpChannel ? socket : undefined;
+                const encoder = bindNvencSource(format, connection, lifetime.signal, deps.fetch ?? globalThis.fetch.bind(globalThis), {
+                  captureCadence: () => socket instanceof NativeHttpChannel ? socket.getCaptureCadence() : undefined,
+                  ...(rawRateChannel ? { setRawFrameRate: (rate: NativeCaptureRawFrameRate) => rawRateChannel.setRawFrameRate(rate) } : {})
+                });
+                if (encoder) nativeEncoders.set(track, encoder);
                 const getSettings = track.getSettings?.bind(track);
                 track.getSettings = () => ({ ...getSettings?.(), width: format!.width, height: format!.height,
                   aspectRatio: format!.width / format!.height, frameRate });
@@ -665,15 +711,17 @@ async function openWindowsTrack(host: ClientHost, sessionId: string, frameRate: 
       catch (error) {
         if (abort.signal.aborted || !(error instanceof NativeCaptureError) || error.code === 'protocol') throw error;
       }
-    } else if (deps.personalGrant && selection.personalGpuPreview === true && !deps.hevcDataChannel) {
+    } else if (deps.personalGrant && selection.personalGpuPreview === true) {
       let carrier: MediaStreamTrack | undefined;
       try {
         // Native RTP produces desktop frames. A browser track is opened only if
         // the sender needs fallback; this carrier never supplies a visible frame.
         carrier = createNativeGenerator();
         native = await openGpuRtpTrack({ port, token }, frameRate, carrier, abort.signal, {
-          onDemand: true, captureHeight: selection.personalVideoResolution === true ? 2160 : undefined
+          onDemand: true, captureHeight: selection.personalVideoResolution === true ? 2160 : undefined,
+          hevcDataChannel: deps.hevcDataChannel
         });
+        await getNativeRtpSource(native)?.prepareHevcDataChannel?.();
       } catch (error) {
         carrier?.stop();
         if (abort.signal.aborted || !(error instanceof NativeCaptureError) || error.code === 'protocol') throw error;

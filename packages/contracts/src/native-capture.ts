@@ -22,6 +22,8 @@ export interface NativeCaptureSourceProof {
 export type NativeCaptureVideoHeight = 1080 | 2160;
 export interface NativeCaptureStart {
   frameRate: 30 | 60; sourcePolicy?: NativeCaptureSourcePolicy; gpuRtp?: true;
+  /** Open an NVENC input under a personal GPU lease without delivering raw frames to the browser. */
+  nvencPreview?: true;
   /** The requested short-edge limit for an authorized personal capture. */
   captureHeight?: NativeCaptureVideoHeight;
 }
@@ -42,7 +44,10 @@ export interface NativeCaptureFormat {
   nativeRtpCodecs?: NativeVideoCodec[];
 }
 /** A capture lease with no raw pixel records. The selected screen is captured by the native RTP sender. */
-export interface NativeCaptureGpuFormat extends Omit<NativeCaptureFormat, 'format'> { format: 'D3D11'; }
+export interface NativeCaptureGpuFormat extends Omit<NativeCaptureFormat, 'format'> {
+  format: 'D3D11';
+  nvencPreview?: true;
+}
 export interface NativeCaptureCounters {
   type: 'stats'; capturedFrames: number; sentFrames: number; droppedFrames: number;
   dxgiFrames?: number;

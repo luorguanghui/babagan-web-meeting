@@ -156,6 +156,14 @@ export async function createNativeCaptureServer(options: NativeCaptureServerOpti
         else rejectRequest(403, 'unauthorized', 'This capture does not authorize a fallback preview.');
         return;
       }
+      if (nvenc) {
+        const bitrate = Number(nvenc[2]);
+        if (bitrate < 100_000 || bitrate > 40_000_000) {
+          writeHttpError(response, 400, 'invalid_bitrate', 'Requested encoder bitrate is outside the supported range.'); return;
+        }
+        if (!stats.encoders) { writeHttpError(response, 503, 'encoder_unavailable', 'Native video encoding is unavailable.'); return; }
+        stats.encoders.open(response, bitrate, (nvenc[3] ?? 'h264') as NativeVideoCodec); return;
+      }
       if (!stats.sender) {
         writeHttpError(response, 404, 'raw_capture_inactive', 'This capture does not expose raw video.'); return;
       }
@@ -167,22 +175,17 @@ export async function createNativeCaptureServer(options: NativeCaptureServerOpti
         response.writeHead(204, { 'Cache-Control': 'no-store' }); response.end();
         return;
       }
-      if (nvenc) {
-        const bitrate = Number(nvenc[2]);
-        if (bitrate < 100_000 || bitrate > 40_000_000) {
-          writeHttpError(response, 400, 'invalid_bitrate', 'Requested encoder bitrate is outside the supported range.'); return;
-        }
-        if (!stats.encoders) { writeHttpError(response, 503, 'encoder_unavailable', 'Native video encoding is unavailable.'); return; }
-        stats.encoders.open(response, bitrate, (nvenc[3] ?? 'h264') as NativeVideoCodec); return;
-      }
       response.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
       response.end(JSON.stringify({ ...stats.sender.stats(), captureCadence: stats.encoders?.captureCadence(), at: performance.now() }));
       return;
     }
     void (async () => {
       try {
-        const { frameRate, sourcePolicy, gpuRtp, captureHeight } = await readHttpStart(request);
+        const { frameRate, sourcePolicy, gpuRtp, captureHeight, nvencPreview } = await readHttpStart(request);
         if (response.destroyed || closing) return;
+        if (nvencPreview) {
+          rejectRequest(400, 'invalid_control', 'An NVENC preview requires an active personal GPU lease.'); return;
+        }
         if (captureHeight !== undefined && !grant?.allowRelayControl) {
           rejectRequest(403, 'unauthorized', 'Only a personal capture can select its resolution.'); return;
         }
@@ -225,26 +228,30 @@ export async function createNativeCaptureServer(options: NativeCaptureServerOpti
           }
           clearGrant();
           const format: NativeCaptureGpuFormat = { type: 'format', format: 'D3D11', ...outputSize, frameRate, statsId: id,
-            source: { kind: 'sole-active-monitor', activeDisplayCount: 1, outputIndex: 0 }, nativeRtpCodecs, ...videoCapability };
+            source: { kind: 'sole-active-monitor', activeDisplayCount: 1, outputIndex: 0 }, nativeRtpCodecs, ...videoCapability,
+            ...(grant.allowRelayControl && { nvencPreview: true }) };
           const rtp = new CaptureGstreamerRtpSessions(gstreamer, format, nativeRtpCodecs, {
             monitorHandle: monitor.handle,
             getSecureCapture: () => secureCaptureConfig,
             allowRelayControl: grant.allowRelayControl
           });
           const { promise: done, resolve } = Promise.withResolvers<void>();
-          let preview: { capture: CaptureSession; connection: ServerResponse } | undefined;
+          const httpStats = { id, response, rtp, encoders: undefined as CaptureNvencStreams | undefined };
+          let preview: { capture: CaptureSession; connection: ServerResponse; encoders?: CaptureNvencStreams } | undefined;
+          let pendingPreview: ServerResponse | undefined;
           let stopping = false;
           const session: CaptureSession = { done, stop: () => {
             if (stopping) return;
             stopping = true;
+            pendingPreview?.destroy();
             preview?.connection.destroy();
             preview?.capture.stop();
-            const teardown = Promise.allSettled([rtp.stop(), preview?.capture.done]);
+            const teardown = Promise.allSettled([rtp.stop(), preview?.capture.done, preview?.encoders?.stop()]);
             response.destroy();
             void teardown.then(() => resolve());
           } };
           response.once('close', session.stop);
-          owner = { connection: response, session, httpStats: { id, response, rtp }, desktopAuthorization: grant,
+          owner = { connection: response, session, httpStats, desktopAuthorization: grant,
             // Only an already authenticated personal capture can open a secondary
             // frame reader. The parent capability and monitor proof remain required.
             ...(grant.allowRelayControl ? { openPreview: async (incoming: IncomingMessage, output: ServerResponse) => {
@@ -254,30 +261,51 @@ export async function createNativeCaptureServer(options: NativeCaptureServerOpti
                 if (closing || response.destroyed || owner?.session !== session || owner.desktopAuthorization !== grant) {
                   writeHttpError(output, 403, 'unauthorized', 'The personal capture has ended.'); return;
                 }
-                if (preview) { writeHttpError(output, 409, 'capture_busy', 'A fallback preview is already active.'); return; }
+                if (preview || pendingPreview) { writeHttpError(output, 409, 'capture_busy', 'A fallback preview is already active.'); return; }
                 const previewHeight = requested.captureHeight;
                 if (requested.gpuRtp || requested.sourcePolicy !== 'single-active-monitor' || requested.frameRate !== frameRate
                   || (previewHeight !== undefined && previewHeight > (captureHeight ?? 1080))) {
                   writeHttpError(output, 400, 'invalid_control', 'Fallback preview must use the authorized screen format.'); return;
                 }
-                const sender = new FrameSender(httpFrameTransport(output));
+                let encoders: CaptureNvencStreams | undefined;
+                if (requested.nvencPreview) {
+                  pendingPreview = output;
+                  try {
+                    nvencCapability ??= probeNvencCodecs(ffmpeg, probeController.signal, options.probeNvenc);
+                    const codecs = await nvencCapability;
+                    if (output.destroyed || stopping) return;
+                    if (!codecs.includes('h265')) {
+                      writeHttpError(output, 503, 'encoder_unavailable', 'The H.265 NVENC preview is unavailable.'); return;
+                    }
+                    encoders = new CaptureNvencStreams(ffmpeg, ['h265'], options.createEncoder);
+                  } finally { pendingPreview = undefined; }
+                }
+                const sender = requested.nvencPreview ? undefined : new FrameSender(httpFrameTransport(output));
                 const raw = createCaptureSession({ ffmpeg, frameRate, sourcePolicy, secureCapture: secureCaptureConfig,
-                  outputSize: previewHeight === undefined ? undefined : captureOutputSize(format, previewHeight),
+                  outputSize: requested.nvencPreview ? captureOutputSize(format, 1080)
+                    : previewHeight === undefined ? undefined : captureOutputSize(format, previewHeight),
                   spawnProcess: options.spawnProcess, startupTimeoutMs: options.startupTimeoutMs,
                   getActiveDisplayCount: () => countSelectedMonitor(monitor),
                   getDesktopAvailability: options.getDesktopAvailability,
-                  onDiagnostic: options.onDiagnostic, onInterrupted: () => sender.discardPending(),
-                  onFormat: format => writeHttpFormat(output, { ...format,
-                    ...(previewHeight === undefined ? {} : { maxVideoHeight: previewHeight }) }),
-                  onCaptureFrame: stage => sender.observeCaptureFrame(stage), onFrame: frame => sender.send(frame),
+                  onDiagnostic: options.onDiagnostic, onInterrupted: () => { sender?.discardPending(); encoders?.clearLatest(); },
+                  onFormat: format => {
+                    if (encoders) { encoders.format = format; httpStats.encoders = encoders; }
+                    writeHttpFormat(output, { ...format,
+                      ...(previewHeight === undefined ? {} : { maxVideoHeight: previewHeight }),
+                      ...(encoders ? { statsId: id, nativeCodecs: ['h265'] } : {}) });
+                  },
+                  onCaptureFrame: stage => sender?.observeCaptureFrame(stage),
+                  onFrame: frame => { sender?.send(frame); encoders?.push(frame); },
                   onError: (code, message) => writeHttpError(output, code === 'UNSUPPORTED_SOURCE' ? 422 : 502, code, message)
                 });
-                preview = { capture: raw, connection: output };
-                const stopPreview = () => { sender.discardPending(); raw.stop(); };
+                preview = { capture: raw, connection: output, encoders };
+                const stopPreview = () => { sender?.discardPending(); raw.stop(); };
                 output.once('close', stopPreview);
                 output.once('error', stopPreview);
                 await raw.done;
-                sender.discardPending();
+                sender?.discardPending();
+                if (encoders && httpStats.encoders === encoders) httpStats.encoders = undefined;
+                await encoders?.stop();
                 if (preview?.capture === raw) preview = undefined;
                 if (!output.destroyed && !output.writableEnded) output.end();
               } catch (error) {

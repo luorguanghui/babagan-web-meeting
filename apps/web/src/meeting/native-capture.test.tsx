@@ -260,7 +260,12 @@ function httpStream(parts: Uint8Array[]) {
   } };
 }
 describe('personal Windows capture', () => {
-  it('prefers the same metadata-only D3D11 lease and starts native raw frames only for a browser fallback', async () => {
+  it.each([
+    { hevcDataChannel: undefined, nvencPreview: undefined, encoderAvailable: false },
+    { hevcDataChannel: true, nvencPreview: undefined, encoderAvailable: false },
+    { hevcDataChannel: true, nvencPreview: true, encoderAvailable: false },
+    { hevcDataChannel: true, nvencPreview: true, encoderAvailable: true }
+  ] as const)('preserves the D3D11 lease with H.265 settings %j', async ({ hevcDataChannel, nvencPreview, encoderAvailable }) => {
     const carrier = nativeHarness();
     const raw = nativeHarness();
     const next = nativeHarness();
@@ -282,26 +287,42 @@ describe('personal Windows capture', () => {
     }
     const statsId = 'b'.repeat(32);
     const gpu = httpStream([metadata({ ...JSON.parse(attestedFormat), format: 'D3D11',
-      width: 1920, height: 1080, statsId, nativeRtpCodecs: ['av1', 'h264'] })]);
+      width: 1920, height: 1080, statsId, nvencPreview, nativeRtpCodecs: ['av1', 'h265', 'h264'] })]);
     const openPreview = () => httpStream([metadata(JSON.parse(attestedFormat)),
       new Uint8Array(packet(1, Math.floor(Date.now() * 1_000)))]);
     const preview = openPreview();
-    const request = vi.fn<typeof fetch>().mockResolvedValueOnce(gpu.response).mockResolvedValueOnce(preview.response)
-      .mockImplementationOnce(async () => openPreview().response);
+    const request = vi.fn<typeof fetch>().mockResolvedValueOnce(gpu.response);
+    if (nvencPreview) {
+      request.mockResolvedValueOnce(encoderAvailable ? httpStream([metadata({ ...JSON.parse(attestedFormat),
+        width: 1920, height: 1080, statsId, nativeCodecs: ['h265'] })]).response : new Response(null, { status: 503 }));
+    }
+    request.mockResolvedValueOnce(preview.response).mockImplementationOnce(async () => openPreview().response);
     vi.stubGlobal('fetch', request);
     const grant = { accountId: 'account', deviceId: 'device', ticket: token, sessionId: 'personal' };
     const call = vi.fn(async () => ({ ...connection, mode: 'native', sessionId: grant.sessionId, personalGpuPreview: true }));
     const host = { platform: 'windows', request: call, subscribe: () => () => {} } as unknown as ClientHost;
     const abort = new AbortController();
-    const stream = await capturePersonalWindowsScreen(host, grant, { video: { frameRate: 60 } }, abort.signal);
+    const stream = await capturePersonalWindowsScreen(host, grant, { video: { frameRate: 60 } }, abort.signal, hevcDataChannel);
     const track = stream.getVideoTracks()[0];
     try {
       const binding = getNativeRtpSource(track)!;
-      expect(binding.codecs).toEqual(['av1', 'h264']);
+      expect(binding.codecs).toEqual(['av1', 'h265', 'h264']);
       expect(track.getSettings()).toMatchObject({ width: 1920, height: 1080, frameRate: 60, displaySurface: 'monitor' });
-      expect(request).toHaveBeenCalledExactlyOnceWith('http://127.0.0.1:25191/frames-http', expect.objectContaining({
+      expect(request).toHaveBeenCalledTimes(nvencPreview ? 2 : 1);
+      expect(request).toHaveBeenNthCalledWith(1, 'http://127.0.0.1:25191/frames-http', expect.objectContaining({
         body: '{"frameRate":60,"sourcePolicy":"single-active-monitor","gpuRtp":true}'
       }));
+      if (nvencPreview) {
+        expect(request).toHaveBeenNthCalledWith(2, `http://127.0.0.1:25191/capture-preview/${statsId}`, expect.objectContaining({
+          body: '{"frameRate":60,"sourcePolicy":"single-active-monitor","nvencPreview":true}'
+        }));
+      }
+      const nativeEncoder = getNativeNvencSource(track);
+      expect(nativeEncoder?.codecs).toEqual(encoderAvailable ? ['h265'] : undefined);
+      binding.releaseHevcDataChannel?.();
+      if (nativeEncoder) expect(nativeEncoder.signal.aborted).toBe(true);
+      expect(getNativeNvencSource(track)).toBeUndefined();
+      expect(binding.signal.aborted).toBe(false);
       const fallback = binding.openBrowserVideo?.();
       expect(binding.openBrowserVideo?.()).toBe(fallback);
       expect(await fallback).toBe(raw.track);
