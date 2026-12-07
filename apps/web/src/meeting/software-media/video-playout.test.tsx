@@ -19,7 +19,7 @@ it('presents shared-audio video at its media deadline between poll ticks and can
       configure() {} close() { this.state = 'closed'; }
     });
     const track = { requestFrame: vi.fn(), stop() {} }, drawImage = vi.fn();
-    const receiver = new ProjectPeerReceiver({ onStream: vi.fn(), onError: vi.fn() });
+    const receiver = new ProjectPeerReceiver({ pc: {} as RTCPeerConnection, onStream: vi.fn(), onError: vi.fn() });
     const internal = receiver as unknown as { canvas: object; controlMessage(raw: string): Promise<void> };
     internal.canvas = { width: 1920, height: 1080, getContext: () => ({ drawImage }),
       captureStream: () => ({ getVideoTracks: () => [track], getTracks: () => [track] }) };
@@ -49,7 +49,7 @@ it('presents native shared-audio video against queued PCM deadlines', async () =
   });
   const track = { requestFrame: vi.fn(), stop() {} };
   const drawImage = vi.fn();
-  const receiver = new ProjectPeerReceiver({ onStream: vi.fn(), onError: vi.fn() });
+  const receiver = new ProjectPeerReceiver({ pc: {} as RTCPeerConnection, onStream: vi.fn(), onError: vi.fn() });
   const internal = receiver as unknown as {
     canvas: object; clock: PlaybackClock; controlMessage(raw: string): Promise<void>; tick(): void;
   };
@@ -145,7 +145,7 @@ async function nativeAudioPlayback(protocol: 'av1_nvenc' | 'hevc_nvenc', isRemot
   });
   const track = { requestFrame() {}, stop() {} };
   const draw = vi.fn<(frame: VideoFrame, x: number, y: number) => void>();
-  const deps = { onStream: vi.fn(), onError: vi.fn(), isRemoteControlEngaged };
+  const deps = { pc: {} as RTCPeerConnection, onStream: vi.fn(), onError: vi.fn(), isRemoteControlEngaged };
   const receiver = new ProjectPeerReceiver(deps);
   const internal = receiver as unknown as {
     canvas: object; clock: PlaybackClock; controlMessage(raw: string): Promise<void>; tick(): void;
@@ -184,7 +184,7 @@ it.each([30, 53, 60])('renders first and sustained %ifps frames when decoding ru
   const canvas = { get width() { return width; }, set width(value: number) { width = value; resizes++; },
     get height() { return height; }, set height(value: number) { height = value; resizes++; },
     getContext: () => ({ drawImage: draw }), captureStream: () => stream };
-  const receiver = new ProjectPeerReceiver({ onStream, onError(message) { throw new Error(message); } });
+  const receiver = new ProjectPeerReceiver({ pc: {} as RTCPeerConnection, onStream, onError(message) { throw new Error(message); } });
   const internals = receiver as unknown as { canvas: object; controlMessage(raw: string): Promise<void>; tick(): void; display: unknown[] };
   internals.canvas = canvas;
   await internals.controlMessage(JSON.stringify({ type: 'config', generation: 2, codec: 'avc1.42c02a', width: 1920, height: 1080, audio: true }));
@@ -215,7 +215,7 @@ it.each([30, 60])('keeps video-only %ifps playback alive after a sustained deliv
   });
   const requestFrame = vi.fn(), track = { requestFrame, stop() {} };
   const onStream = vi.fn(), draw = vi.fn();
-  const receiver = new ProjectPeerReceiver({ onStream, onError(message) { throw new Error(message); } });
+  const receiver = new ProjectPeerReceiver({ pc: {} as RTCPeerConnection, onStream, onError(message) { throw new Error(message); } });
   const internal = receiver as unknown as { canvas: object; controlMessage(raw: string): Promise<void>; tick(): void; display: unknown[] };
   internal.canvas = { width: 1920, height: 1080, getContext: () => ({ drawImage: draw }),
     captureStream: () => ({ getVideoTracks: () => [track], getTracks: () => [track] }) };
@@ -245,7 +245,7 @@ it('presents the first video-only decoded frame without waiting 100ms or a timer
     configure() {} close() { this.state = 'closed'; }
   });
   const onStream = vi.fn(), requestFrame = vi.fn(), track = { requestFrame, stop() {} };
-  const receiver = new ProjectPeerReceiver({ onStream, onError(message) { throw new Error(message); } });
+  const receiver = new ProjectPeerReceiver({ pc: {} as RTCPeerConnection, onStream, onError(message) { throw new Error(message); } });
   const internal = receiver as unknown as { canvas: object; controlMessage(raw: string): Promise<void> };
   internal.canvas = { width: 1920, height: 1080, getContext: () => ({ drawImage() {} }),
     captureStream: () => ({ getVideoTracks: () => [track], getTracks: () => [track] }) };
@@ -268,7 +268,7 @@ it('presents the latest decoded picture of a late burst while shared audio stays
     configure() {} close() { this.state = 'closed'; }
   });
   const drawImage = vi.fn(), track = { requestFrame() {}, stop() {} };
-  const receiver = new ProjectPeerReceiver({ onStream: vi.fn(), onError: vi.fn() });
+  const receiver = new ProjectPeerReceiver({ pc: {} as RTCPeerConnection, onStream: vi.fn(), onError: vi.fn() });
   const internal = receiver as unknown as { canvas: object; clock: { anchor(sourceUs: number, localMs: number): void };
     controlMessage(raw: string): Promise<void>; tick(): void };
   internal.canvas = { width: 1920, height: 1080, getContext: () => ({ drawImage }),

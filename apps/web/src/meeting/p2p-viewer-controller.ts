@@ -80,6 +80,8 @@ export interface P2pViewerControllerDependencies {
   attachRemoteControl?: (channel: RTCDataChannel, pc: RTCPeerConnection, getStream: () => MediaStream | undefined,
     options?: { supportsLocalCursor?: boolean; motionChannel?: RTCDataChannel; initialAvailability?: boolean }) => () => void;
   isRemoteControlEngaged?: (peer: RTCPeerConnection) => boolean;
+  /** Accept the legacy screen-media DataChannels in addition to RTP. */
+  allowProjectMedia?: boolean;
   onProjectMediaError?: (message: string) => void;
   /** PC factory; defaults to `window.RTCPeerConnection` with the given ICE servers and policy. */
   createPeerConnection?: (iceServers: RTCIceServer[], iceTransportPolicy?: RTCIceTransportPolicy) => RTCPeerConnection;
@@ -236,6 +238,7 @@ interface DirectRetry {
  * replace the selected peer after its video decodes.
  */
 export class P2pViewerController {
+  private readonly allowProjectMedia: boolean;
   private readonly onProjectMediaError?: (message: string) => void;
   private readonly getPlaybackElement?: () => HTMLVideoElement | null;
   private readonly attachRemoteControl?: P2pViewerControllerDependencies['attachRemoteControl'];
@@ -286,6 +289,7 @@ export class P2pViewerController {
     this.relayPolicyReason = dependencies.icePolicyReason ?? 'viewer-turn';
     this.turnProvider = dependencies.turnProvider ?? 'coturn';
     this.onFallback = dependencies.onFallback;
+    this.allowProjectMedia = dependencies.allowProjectMedia ?? true;
     this.onProjectMediaError = dependencies.onProjectMediaError;
     this.getPlaybackElement = dependencies.getPlaybackElement;
     this.attachRemoteControl = dependencies.attachRemoteControl;
@@ -863,10 +867,11 @@ export class P2pViewerController {
     };
     pc.ontrack = (event) => this.handleTrack(session, event);
     pc.ondatachannel = event => {
-      if (!this.ownsSession(session) || (event.channel.label !== CONTROL_LABEL && event.channel.label !== MEDIA_LABEL)) {
+      if (!this.allowProjectMedia || !this.ownsSession(session)
+        || (event.channel.label !== CONTROL_LABEL && event.channel.label !== MEDIA_LABEL)) {
         event.channel.close(); return;
       }
-      session.project ??= new ProjectPeerReceiver({
+      session.project ??= new ProjectPeerReceiver({ pc,
         isRemoteControlEngaged: () => this.isRemoteControlEngaged?.(pc) === true,
         onStream: stream => {
           if (!this.ownsSession(session)) return;

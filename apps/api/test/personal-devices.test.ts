@@ -141,19 +141,13 @@ describe('account HTTP API', () => {
 });
 
 describe('personal device API and signaling', () => {
-  it.each([
-    ['windows', true, true, true],
-    ['windows', false, true, false],
-    ['windows', true, false, false],
-    ['android', true, true, false]
-  ] as const)('negotiates H.265 DataChannel for %s with sender=%s and receiver=%s', async (platform, send, receive, enabled) => {
+  it('opens a regular Windows session when a legacy client advertises H.265 DataChannel', async () => {
     const owner = await fixture.login();
-    const host = await fixture.connect(owner, 'windows', true, deviceKey(), false, false, false, false, false, { send });
-    const viewer = await fixture.connect(owner, platform, false, deviceKey(), false, false, false, false, false, { receive });
+    const host = await fixture.connect(owner, 'windows', true, deviceKey(), false, false, false, false, false, { send: true });
+    const viewer = await fixture.connect(owner, 'windows', false, deviceKey(), false, false, false, false, false, { receive: true });
     const session = await startPersonalSession(host, viewer);
     for (const attachment of [session.host, session.viewer]) {
-      if (enabled) expect(attachment.hevcDataChannel).toBe(true);
-      else expect(attachment).not.toHaveProperty('hevcDataChannel');
+      expect(attachment).not.toHaveProperty('hevcDataChannel');
     }
   });
 

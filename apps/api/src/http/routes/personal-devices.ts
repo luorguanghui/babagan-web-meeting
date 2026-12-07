@@ -102,7 +102,7 @@ export function registerPersonalDeviceRoutes(
     const query = request.query as Record<string, unknown>;
     if (auth) signaling.attach(socket, auth, query?.punch === '1', observedPunchIp(config.p2pPunch?.directSocket,
       request.raw.socket.remoteAddress, request.headers), query?.handover === '1', query?.['quality-handover'] === '1', query?.resume === '1',
-      query?.diagnostics === '1', { send: query?.['hevc-dc-send'] === '1', receive: query?.['hevc-dc-receive'] === '1' });
+      query?.diagnostics === '1');
     else socket.close(4003);
   });
 }

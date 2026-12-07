@@ -4,6 +4,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import type { ClientHost } from '../client/host-bridge.js';
 import { advertiseRtpVideoEncoder } from '../meeting/native-screen-sdp.js';
 import { advertiseRemoteControl, parseRemoteControlMessage, REMOTE_REQUEST_TIMEOUT_MS, type RemoteControlMessage } from '../meeting/remote-control-protocol.js';
+import { CONTROL_LABEL } from '../meeting/software-media/protocol.js';
 import { PersonalRemoteSession } from './personal-remote-session.js';
 
 const sessionId = '85e03161-5d31-4639-a271-a07f7044ce7a';
@@ -41,6 +42,7 @@ class VideoPeer extends EventTarget {
   iceConnectionState: RTCIceConnectionState = 'connected';
   remoteDescription: RTCSessionDescriptionInit | null = null;
   ontrack?: (event: RTCTrackEvent) => void;
+  ondatachannel?: (event: RTCDataChannelEvent) => void;
   readonly control = new ControlChannel();
   relay = false;
   private framesDecoded = 0;
@@ -112,6 +114,20 @@ function viewerSession(transportHost?: ClientHost, resumable = false) {
 afterEach(() => {
   vi.unstubAllGlobals();
   vi.useRealTimers();
+});
+
+it('keeps NVENC RTP playback and input when a legacy HEVC media channel is opened', async () => {
+  const { session, offer, present } = viewerSession();
+  try {
+    const peer = await offer('native-rtp');
+    const legacy = Object.assign(new ControlChannel(), { label: CONTROL_LABEL, protocol: 'hevc_nvenc' });
+    peer.ondatachannel?.({ channel: legacy } as unknown as RTCDataChannelEvent);
+    expect(legacy.readyState).toBe('closed');
+
+    await present(peer, 'native-rtp');
+    peer.control.receive({ type: 'granted', id: peer.control.requests[0].id });
+    expect(session.getPlayback()?.control?.phase).toBe('active');
+  } finally { session.close(); }
 });
 
 it('preserves the personal session past its control timeout while the IPv4 round is still active', async () => {

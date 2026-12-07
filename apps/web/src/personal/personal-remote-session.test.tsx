@@ -8,8 +8,7 @@ import type { RemoteControlTransport } from '../meeting/remote-control-host.js';
 import type { RemoteControlMessage } from '../meeting/remote-control-protocol.js';
 import { PersonalRemoteSession } from './personal-remote-session.js';
 
-vi.mock('../meeting/native-capture.js', () => ({ capturePersonalWindowsScreen: vi.fn(), getNativeCaptureVideoHeight: vi.fn(),
-  getNativeNvencSource: vi.fn(), getNativeRtpSource: vi.fn() }));
+vi.mock('../meeting/native-capture.js', () => ({ capturePersonalWindowsScreen: vi.fn(), getNativeCaptureVideoHeight: vi.fn() }));
 vi.mock('../meeting/p2p-share-controller.js', () => ({ createP2pShareController: vi.fn() }));
 
 const sessionId = '85e03161-5d31-4639-a271-a07f7044ce7a';

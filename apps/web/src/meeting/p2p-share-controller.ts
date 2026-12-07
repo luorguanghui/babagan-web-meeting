@@ -55,7 +55,6 @@ import { getNativeNvencSource, getNativeRtpSource } from './native-capture.js';
 import { NativeRtpPeer, type NativeRtpSource, type NativeRtpState } from './native-rtp-peer.js';
 import type { RemoteControlTransport } from './remote-control-host.js';
 import { ProjectAudioCapture } from './software-media/audio.js';
-import { HevcDataChannelSender } from './software-media/hevc-data-channel-sender.js';
 import { readActualScreenVideo, readScreenSenderEncoding, viewerLinkKey, type ScreenQualitySource } from './screen-share-quality.js';
 import { summarizeWebRtcStats } from './webrtc-stats.js';
 import { iceElapsedMs, incrementIceCounter, type ScreenIceAttemptReason,
@@ -78,7 +77,6 @@ const P2P_RESOLUTION_RECOVERY_RETRY_MS = 30_000;
  */
 export interface P2pShareOptions {
   nativeCapture?: boolean;
-  hevcDataChannel?: true;
   encodingPreference?: 'hardware' | 'compatible';
   encodingEngine?: ScreenEncodingEngine;
   maxBitrate: number;
@@ -256,8 +254,6 @@ interface ViewerSession {
   turnProvider: P2pTurnProvider;
   videoSender?: RTCRtpSender;
   videoTransceiver?: RTCRtpTransceiver;
-  hevcTrack?: MediaStreamTrack;
-  hevcSender?: HevcDataChannelSender;
   openBrowserVideo?: () => Promise<MediaStreamTrack>;
   codecSelection?: NativeAutoCodecSelection;
   options: P2pShareOptions;
@@ -319,7 +315,6 @@ class P2pShareControllerImpl implements P2pShareController {
   private nextGeneration = 0;
   private readonly diagnosticKeys = new Map<string, string>();
   private readonly recoveryRoutes = new Map<string, P2pRecoveryRoute>();
-  private readonly hevcFallbacks = new Set<string>();
   private nextRetryToken = 0;
   private readonly pendingRetryTokens = new Map<string, number>();
   private pendingRoster?: Set<string>;
@@ -435,8 +430,7 @@ class P2pShareControllerImpl implements P2pShareController {
       if (session.codecSelection) await this.applySenderParameters(session);
       await this.flushCandidates(session);
     } catch {
-      if (session.hevcTrack) this.fallbackHevc(session);
-      else this.fallback(session, 'description-error');
+      this.fallback(session, 'description-error');
     }
   }
 
@@ -878,7 +872,6 @@ class P2pShareControllerImpl implements P2pShareController {
     if (this.iceRefreshTimer !== undefined) clearTimeout(this.iceRefreshTimer);
     this.iceRefreshTimer = undefined;
     this.recoveryRoutes.clear();
-    this.hevcFallbacks.clear();
     this.activeStream = undefined;
     this.activeOptions = undefined;
     this.pendingRoster = undefined;
@@ -947,7 +940,7 @@ class P2pShareControllerImpl implements P2pShareController {
       const source = sampled?.find(item => item.key === session.pc);
       const report = source?.report;
       snapshot.set(identity, {
-        actualVideo: source ? readActualScreenVideo(source, 'sender', report ? summarizeWebRtcStats([report]) : undefined) : undefined,
+        actualVideo: source && report ? readActualScreenVideo(source, 'sender', summarizeWebRtcStats([report])) : undefined,
         profileTargetBitrateBps: this.activeOptions?.maxBitrate
           ?? session.options.maxBitrate,
         transportBitrateCapBps: session.options.maxBitrate,
@@ -1032,7 +1025,6 @@ class P2pShareControllerImpl implements P2pShareController {
           remoteCandidateErrors: session.remoteCandidateErrors
         },
         report,
-        project: session.hevcSender?.getStats(),
         encoding: readScreenSenderEncoding(session.videoSender)
       };
     }));
@@ -1087,16 +1079,14 @@ class P2pShareControllerImpl implements P2pShareController {
     handover?: HandoverPrepare): boolean {
     if (!options.nativeCapture || (options.encodingEngine !== 'native-auto' && options.encodingEngine !== 'native-hevc-first')
       || this.deps.icePolicyReason === 'cloudflare-recovery') return false;
-    if (!remainingCodecs && this.hevcTrack(identity, stream, options)) return false;
     const track = stream.getVideoTracks()[0];
     const source = track && getNativeRtpSource(track);
     if (!source || source.signal.aborted) return false;
     const audioTrack = stream.getAudioTracks()[0];
     if (audioTrack && this.nativeAudioFailed) return false;
     const preference = options.encodingEngine === 'native-hevc-first' ? ['h265', 'av1', 'h264'] as const : NATIVE_VIDEO_CODECS;
-    const requestedCodec = this.hevcFallbacks.has(identity) ? 'h264' : options.codec;
-    const [codec, ...alternatives] = (remainingCodecs ?? preference.filter(item => requestedCodec === 'auto' || requestedCodec === item))
-      .filter(item => source.codecs.includes(item));
+    const [codec, ...alternatives] = remainingCodecs ?? preference.filter(item =>
+      source.codecs.includes(item) && (options.codec === 'auto' || options.codec === item));
     if (!codec) return false;
     const key = this.diagnosticKeys.get(identity) ?? crypto.randomUUID().replaceAll('-', '');
     this.diagnosticKeys.set(identity, key);
@@ -1345,46 +1335,6 @@ class P2pShareControllerImpl implements P2pShareController {
     void audio?.close().catch(() => undefined);
   }
 
-  private hevcTrack(identity: string, stream: MediaStream, options: P2pShareOptions): MediaStreamTrack | undefined {
-    if (!options.hevcDataChannel || !options.nativeCapture || this.hevcFallbacks.has(identity)
-      || stream.getAudioTracks().length || options.codec !== 'auto') return undefined;
-    const track = stream.getVideoTracks()[0];
-    const source = track && getNativeNvencSource(track);
-    if (source?.codecs.includes('h265') && !source.signal.aborted) return track;
-  }
-
-  private fallbackHevc(session: ViewerSession): void {
-    if (session.pcClosed || !this.ownsSender(session)) return;
-    this.deps.onNativeEncoding?.({ event: 'native-encoder-error', reason: 'sender-error', codec: 'h265',
-      generation: session.generation, route: session.route });
-    const alternate = this.handoverAlternates.get(session.identity) === session;
-    this.cancelHandover(session.identity);
-    if (alternate) return;
-    const stream = this.activeStream, options = this.activeOptions, configuration = this.iceConfiguration;
-    if (!stream || !options || !configuration) return;
-    this.hevcFallbacks.add(session.identity);
-    this.deps.onPeerRecovery?.(session.identity);
-    this.closeSession(session);
-    const track = stream.getVideoTracks()[0];
-    if (track) getNativeRtpSource(track)?.releaseHevcDataChannel?.();
-    const compatible = { ...options, codec: 'h264' as const, hevcDataChannel: undefined };
-    const nativeCodecs = ['h264', ...NATIVE_VIDEO_CODECS.filter(codec => codec !== 'h264')] as const;
-    if (this.startNativeSession(session.identity, stream, compatible, configuration, nativeCodecs)) {
-      this.sessions.delete(session.identity);
-      this.emit();
-      void this.rebalanceBitrates();
-      return;
-    }
-    try {
-      const replacement = this.createSession(session.identity, stream, compatible, configuration, 'encoder-recovery');
-      replacement.recoveringTurn = session.state === 'turn' || session.recoveringTurn;
-      this.emit();
-      void this.rebalanceBitrates().then(() => this.establishSession(replacement));
-    } catch {
-      this.deps.onViewerFallback?.(session.identity);
-    }
-  }
-
   private createSession(
     identity: string,
     stream: MediaStream,
@@ -1393,7 +1343,6 @@ class P2pShareControllerImpl implements P2pShareController {
     attemptReason: ScreenIceAttemptReason = 'initial',
     handover?: HandoverPrepare
   ): ViewerSession {
-    if (this.hevcFallbacks.has(identity)) options = { ...options, codec: 'h264', hevcDataChannel: undefined };
     const route = handover?.route ?? this.recoveryRoutes.get(identity);
     const pc = this.createPeerConnection(directRouteFamily(route) ? directIceServers(iceConfiguration.iceServers, route) : iceConfiguration.iceServers);
     const key = this.diagnosticKeys.get(identity) ?? crypto.randomUUID().replaceAll('-', '');
@@ -1428,8 +1377,7 @@ class P2pShareControllerImpl implements P2pShareController {
       directEncoderRecoveryAttempted: false,
       directEncoderRecoveryPending: false
     };
-    session.hevcTrack = this.hevcTrack(identity, stream, options);
-    for (const track of session.hevcTrack ? [] : stream.getVideoTracks().slice(0, 1)) {
+    for (const track of stream.getVideoTracks().slice(0, 1)) {
       // A transceiver (not `addTrack`) so we can set codec preferences before
       // the offer is created; the bitrate/frame-rate cap is applied later via
       // `setParameters` so a failure there stays best-effort.
@@ -1470,10 +1418,6 @@ class P2pShareControllerImpl implements P2pShareController {
     try {
       await this.updateNativePreviewRate();
       if (session.pcClosed || !this.ownsSender(session)) return;
-      if (session.hevcTrack && !session.hevcSender) {
-        session.hevcSender = new HevcDataChannelSender({ pc: session.pc, track: session.hevcTrack,
-          frameRate: session.options.frameRate, maxBitrate: session.options.maxBitrate, onError: () => this.fallbackHevc(session) });
-      }
       if (session.openBrowserVideo && session.videoSender) {
         const preview = await session.openBrowserVideo();
         if (session.pcClosed || !this.ownsSender(session)) return;
@@ -1517,8 +1461,7 @@ class P2pShareControllerImpl implements P2pShareController {
       this.flushLocalCandidates(session);
       this.armNegotiationTimer(session);
     } catch {
-      if (session.hevcTrack) this.fallbackHevc(session);
-      else this.fallback(session, 'description-error');
+      this.fallback(session, 'description-error');
     } finally {
       session.pendingOffer = false;
     }
@@ -1869,9 +1812,7 @@ class P2pShareControllerImpl implements P2pShareController {
       session.peer.bitrate(session.maxBitrate);
     }
     await Promise.all(active.map(async session => {
-      session.options = { ...selected, maxBitrate: perSender(session),
-        ...(this.hevcFallbacks.has(session.identity) && { codec: 'h264', hevcDataChannel: undefined }) };
-      session.hevcSender?.setBudget(session.options.maxBitrate, 1);
+      session.options = { ...selected, maxBitrate: perSender(session) };
       await this.applySenderParameters(session);
     }));
   }
@@ -1954,9 +1895,7 @@ class P2pShareControllerImpl implements P2pShareController {
   private bindBrowserPunch(session: ViewerSession, sdp: string): void {
     if (session.route === 'turn' || session.route === 'ipv6-direct' || this.deps.iceTransportPolicy === 'relay') return;
     this.deps.signaling.registerPunch?.(session.identity,session.generation,'sharer',sdp,
-      browserPunchPath(session.pc, 'sharer',
-        () => !!session.remoteControl?.detach && session.remoteControl.channel.readyState === 'open',
-        () => session.hevcSender?.getSentFrames()), session.route === 'ipv4-direct');
+      browserPunchPath(session.pc,'sharer',() => !!session.remoteControl?.detach && session.remoteControl.channel.readyState === 'open'),session.route === 'ipv4-direct');
   }
 
   private closePc(session: ViewerSession, reason?: string): void {
@@ -1965,7 +1904,6 @@ class P2pShareControllerImpl implements P2pShareController {
     session.pcClosed = true;
     clearTimeout(session.iceRestartAttempt?.timer);
     this.detachSenderControl(session);
-    void session.hevcSender?.close().catch(() => undefined);
     try {
       session.pc.close();
     } catch {

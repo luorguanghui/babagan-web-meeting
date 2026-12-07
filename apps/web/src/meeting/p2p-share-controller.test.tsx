@@ -12,8 +12,7 @@ import { deserializeIceCandidate, serializeIceCandidate } from './p2p-ice.js';
 import * as nativeCapture from './native-capture.js';
 import { NativeRtpPeer } from './native-rtp-peer.js';
 import { ProjectAudioCapture } from './software-media/audio.js';
-import { CONTROL_LABEL, MEDIA_LABEL } from './software-media/protocol.js';
-import { advertiseRemoteControl, REMOTE_CONTROL_CHANNEL } from './remote-control-protocol.js';
+import { advertiseRemoteControl } from './remote-control-protocol.js';
 import {
   computeResolutionScale,
   configureOpusSdp,
@@ -126,12 +125,6 @@ class FakeRTCPeerConnection {
     this.addedIceCandidates.push(candidate === undefined ? undefined : (candidate as RTCIceCandidateInit));
   });
   readonly setConfiguration = vi.fn();
-  readonly channels = new Map<string, RTCDataChannel>();
-  readonly createDataChannel = vi.fn((label: string, options?: RTCDataChannelInit) => {
-    const channel = { label, ...options, readyState: 'connecting', close: vi.fn() } as unknown as RTCDataChannel;
-    this.channels.set(label, channel);
-    return channel;
-  });
   readonly getStats = vi.fn(async () => statsReport(this.statsCandidateType, this.senderStats));
   statsPathKnown = true;
   senderStats: {
@@ -251,14 +244,14 @@ function statsReport(
   return new Map(entries) as unknown as RTCStatsReport;
 }
 
-function makeTrack(kind: 'video' | 'audio', settings?: MediaTrackSettings): MediaStreamTrack {
+function makeTrack(kind: 'video' | 'audio', settings?: { width?: number; height?: number }): MediaStreamTrack {
   return {
     kind,
     ...(settings === undefined ? {} : { getSettings: () => settings })
   } as unknown as MediaStreamTrack;
 }
 
-function makeStream(video = true, audio = true, videoSettings?: MediaTrackSettings): MediaStream {
+function makeStream(video = true, audio = true, videoSettings?: { width?: number; height?: number }): MediaStream {
   const videoTracks = video ? [makeTrack('video', videoSettings)] : [];
   const audioTracks = audio ? [makeTrack('audio')] : [];
   return {
@@ -292,7 +285,6 @@ function makeHarness(options: {
   turnCredentialsExpiresAt?: number;
   isRemoteControlEngaged?: (peer: RTCPeerConnection) => boolean;
   allowRelayedControl?: boolean;
-  attachRemoteControl?: () => () => void;
 } = {}) {
   const signaling: P2pShareSignaling = { sendOffer: vi.fn(), sendIce: vi.fn(), sendBye: vi.fn() };
   const onViewerFallback = vi.fn();
@@ -312,7 +304,6 @@ function makeHarness(options: {
     signaling,
     iceTransportPolicy: options.iceTransportPolicy,
     allowRelayedControl: options.allowRelayedControl,
-    attachRemoteControl: options.attachRemoteControl,
     createPeerConnection: (servers) => {
       const pc = new FakeRTCPeerConnection({ iceServers: servers });
       options.onPcCreated?.(pc);
@@ -335,51 +326,6 @@ function makeHarness(options: {
 
 
 const nativeShareOptions: P2pShareOptions = { ...shareOptions, codec: 'auto', nativeCapture: true, encodingEngine: 'native-auto' };
-
-it.each([true, false])('sends negotiated H.265 and prioritizes native RTP on fallback (native available: %s)', async nativeAvailable => {
-  vi.spyOn(nativeCapture, 'getNativeNvencSource').mockReturnValue({
-    width: 1728, height: 1080, signal: new AbortController().signal, codecs: ['h265'], open: vi.fn()
-  });
-  const attachRemoteControl = vi.fn(() => vi.fn());
-  const native = nativeAvailable ? mockNativeRtp() : undefined;
-  const { controller, signaling } = makeHarness({ attachRemoteControl });
-  const startIndex = FakeRTCPeerConnection.instances.length;
-  const stream = makeStream(true, false, { displaySurface: 'monitor' });
-  const viewers = [{ identity: 'windows-viewer', nickname: 'Windows' }];
-  try {
-    await controller.start(stream, { ...nativeShareOptions, hevcDataChannel: true }, viewers);
-    const sender = FakeRTCPeerConnection.instances[startIndex];
-    expect(sender.channels.get(CONTROL_LABEL)?.protocol).toBe('hevc_nvenc');
-    expect(sender.channels.has(MEDIA_LABEL)).toBe(true);
-    expect(sender.channels.has(REMOTE_CONTROL_CHANNEL)).toBe(true);
-    expect(sender.transceivers).toHaveLength(0);
-    const generation = vi.mocked(signaling.sendOffer).mock.calls[0][2];
-    const answer = advertiseRemoteControl('v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n');
-    await controller.handleAnswer('windows-viewer', answer, generation);
-    expect(attachRemoteControl).toHaveBeenCalledOnce();
-    const control = sender.channels.get(CONTROL_LABEL)!;
-    control.onmessage?.call(control, new MessageEvent('message', { data: JSON.stringify({ type: 'error', message: 'Decoder failed' }) }));
-    if (native) {
-      await vi.waitFor(() => expect(native.sockets).toHaveLength(1));
-      native.sockets[0].open();
-      expect(native.sockets[0].commands).toContainEqual(expect.objectContaining({ type: 'start', codec: 'h264' }));
-      native.sockets[0].receive({ type: 'offer', sdp: mediaSdp });
-    }
-    await vi.waitFor(() => expect(signaling.sendOffer).toHaveBeenCalledTimes(2));
-    expect(sender.closed).toBe(true);
-    const fallback = FakeRTCPeerConnection.instances[startIndex + 1];
-    if (native) expect(fallback).toBeUndefined();
-    else {
-      expect(fallback.channels.has(CONTROL_LABEL)).toBe(false);
-      expect(fallback.channels.has(REMOTE_CONTROL_CHANNEL)).toBe(true);
-      expect(fallback.transceivers).toHaveLength(1);
-    }
-    expect(signaling.sendBye).not.toHaveBeenCalled();
-  } finally {
-    await controller.stop();
-    vi.restoreAllMocks();
-  }
-});
 const mediaSdp = 'v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=sendonly\r\n';
 const rtpCandidate = { candidate: 'candidate:1 1 udp 123 192.0.2.1 9000 typ host', sdpMLineIndex: 0 };
 const ipv6RtpCandidate = { candidate: 'candidate:2 1 udp 456 2606:4700:1::1 9000 typ host', sdpMLineIndex: 0 };

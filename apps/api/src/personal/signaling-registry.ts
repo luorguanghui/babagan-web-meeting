@@ -25,8 +25,6 @@ interface Connection {
   qualityHandoverRequested: boolean;
   resumeRequested: boolean;
   diagnosticsRequested: boolean;
-  hevcDataChannelSend: boolean;
-  hevcDataChannelReceive: boolean;
   diagnosticReport?: { sessionId: string; sentAt: number; final: boolean };
   endedDiagnostic?: { sessionId: string; role: 'host' | 'viewer'; until: number };
   detachedUntil?: number;
@@ -112,14 +110,12 @@ export class PersonalSignalingRegistry {
   }
 
   attach(socket: WebSocket, auth: AccountSession, punchRequested = false, observedIp?: string,
-    handoverRequested = false, qualityHandoverRequested = false, resumeRequested = false, diagnosticsRequested = false,
-    hevcDataChannel = { send: false, receive: false }): void {
+    handoverRequested = false, qualityHandoverRequested = false, resumeRequested = false, diagnosticsRequested = false): void {
     const now = this.accounts.clock.now();
     const connection: Connection = {
       socket, auth, acceptsControl: false, punchRequested, observedIp, handoverRequested, qualityHandoverRequested, resumeRequested,
       helloDeadline: now + messageWindowMs, nextPingAt: now + pingIntervalMs,
-      waitingForPong: false, windowStartedAt: now, messageCount: 0, diagnosticsRequested,
-      hevcDataChannelSend: hevcDataChannel.send, hevcDataChannelReceive: hevcDataChannel.receive
+      waitingForPong: false, windowStartedAt: now, messageCount: 0, diagnosticsRequested
     };
     socket.on('error', () => this.disconnect(connection));
     socket.on('close', () => this.disconnect(connection));
@@ -385,8 +381,6 @@ export class PersonalSignalingRegistry {
     viewer.session = session;
     session.punch = !!this.punch?.available(sessionId, targetId) && this.punch.available(sessionId, viewerId);
     const capabilities = { ...(session.punch && { punch: true as const }), ...(session.resumable && { resumable: true as const }),
-      ...(target.platform === 'windows' && viewerRecord.platform === 'windows'
-        && host.hevcDataChannelSend && viewer.hevcDataChannelReceive && { hevcDataChannel: true as const }),
       ...(session.handover && { routeHandover: true as const,
         ...(qualitySupported && { qualityHandover: true as const }) }) };
 

@@ -34,20 +34,17 @@ export async function readHttpStart(request: IncomingMessage): Promise<NativeCap
   }
   const hasPolicy = 'sourcePolicy' in control;
   const gpuRtp = 'gpuRtp' in control;
-  const nvencPreview = 'nvencPreview' in control;
   const captureHeight = 'captureHeight' in control ? control.captureHeight : undefined;
   if (captureHeight !== undefined && captureHeight !== 1080 && captureHeight !== 2160) {
     throw new HttpCaptureError(400, 'invalid_control', 'Native capture resolution must be 1080 or 2160.');
   }
-  if (Object.keys(control).length !== 1 + Number(hasPolicy) + Number(gpuRtp) + Number(nvencPreview) + Number(captureHeight !== undefined)
+  if (Object.keys(control).length !== 1 + Number(hasPolicy) + Number(gpuRtp) + Number(captureHeight !== undefined)
     || ('sourcePolicy' in control && control.sourcePolicy !== 'single-active-monitor')
-    || ('nvencPreview' in control && (control.nvencPreview !== true || !hasPolicy || gpuRtp))
     || ('gpuRtp' in control && (control.gpuRtp !== true || !hasPolicy))) {
     throw new HttpCaptureError(400, 'invalid_control', 'Unsupported native source policy.');
   }
   return { frameRate: control.frameRate, ...(hasPolicy ? { sourcePolicy: 'single-active-monitor' } : {}),
-    ...(gpuRtp ? { gpuRtp: true } : {}), ...(nvencPreview ? { nvencPreview: true } : {}),
-    ...(captureHeight !== undefined ? { captureHeight } : {}) };
+    ...(gpuRtp ? { gpuRtp: true } : {}), ...(captureHeight !== undefined ? { captureHeight } : {}) };
 }
 
 export function writeHttpError(response: ServerResponse, status: number, code: string, message: string): void {

@@ -12,7 +12,7 @@ it('waits for shared audio initialization across overlapping configs and attache
   state.wait = new Promise<void>(resolve => { complete = resolve; });
   vi.stubGlobal('VideoDecoder', class { state = 'configured'; static async isConfigSupported() { return { supported: true }; } configure() {} close() { this.state = 'closed'; } });
   const sent: string[] = [], tracks: object[] = [];
-  const receiver = new ProjectPeerReceiver({ onStream() {}, onError() {} });
+  const receiver = new ProjectPeerReceiver({ pc: {} as RTCPeerConnection, onStream() {}, onError() {} });
   const internals = receiver as unknown as { control: object; stream: object; controlMessage(raw: string): Promise<void> };
   internals.control = { readyState: 'open', send(raw: string) { sent.push(raw); }, close() {} };
   internals.stream = { getAudioTracks: () => tracks, getTracks: () => [], addTrack(track: object) { tracks.push(track); } };
@@ -38,7 +38,7 @@ it('keeps the shared audio/video synchronization buffer when audio is configured
     configure() {} close() { this.state = 'closed'; }
   });
   const onStream = vi.fn(), requestFrame = vi.fn(), videoTrack = { requestFrame, stop() {} }, audioTracks: object[] = [];
-  const receiver = new ProjectPeerReceiver({ onStream, onError(message) { throw new Error(message); } });
+  const receiver = new ProjectPeerReceiver({ pc: {} as RTCPeerConnection, onStream, onError(message) { throw new Error(message); } });
   const internal = receiver as unknown as { canvas: object; controlMessage(raw: string): Promise<void>; tick(): void };
   internal.canvas = { width: 1920, height: 1080, getContext: () => ({ drawImage() {} }),
     captureStream: () => ({ getVideoTracks: () => [videoTrack], getTracks: () => [videoTrack], addTrack(track: object) { audioTracks.push(track); } }) };
