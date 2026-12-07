@@ -14,8 +14,7 @@ export interface AppConfig {
   cookieSecret: string;
   databasePath: string;
   p2pStunUrls: string[];
-  p2pPunch?: { witnessUrl?: string; directSocket: boolean; stunUrls?: string[];
-    alternateWitness?: { url: string; key: Buffer } };
+  p2pPunch?: { witnessUrl?: string; directSocket: boolean; stunUrls?: string[] };
   p2pTurnUrls: string[];
   p2pTurnSecret: string;
   p2pTurnTtlSeconds: number;
@@ -75,14 +74,6 @@ function parsePunchConfig(env: Environment): AppConfig['p2pPunch'] {
   if (witnessUrl && (!/^stun:/i.test(witnessUrl) || !validIceUrl(witnessUrl, false) || witnessUrl.length > 512)) {
     throw new Error('P2P_PUNCH_WITNESS_URL must be a UDP stun: URL');
   }
-  const alternateUrl = env.P2P_PUNCH_ALTERNATE_WITNESS_URL?.trim().toLowerCase() || undefined;
-  const alternateKey = env.P2P_PUNCH_ALTERNATE_WITNESS_KEY?.trim() || undefined;
-  if (alternateUrl || alternateKey) {
-    if (!witnessUrl || !alternateUrl || !/^stun:/.test(alternateUrl) || !validIceUrl(alternateUrl, false)
-      || alternateUrl.length > 512 || alternateUrl === witnessUrl || !/^[a-f0-9]{64}$/i.test(alternateKey ?? '')) {
-      throw new Error('P2P_PUNCH_ALTERNATE_WITNESS_URL and P2P_PUNCH_ALTERNATE_WITNESS_KEY require a distinct UDP STUN endpoint and a 32-byte hex key alongside the primary witness');
-    }
-  }
   const source = env.P2P_PUNCH_DIRECT_SOCKET?.trim() || 'false';
   if (!['true', 'false'].includes(source)) throw new Error('P2P_PUNCH_DIRECT_SOCKET must be true or false');
   const override = env.P2P_PUNCH_STUN_URLS?.trim();
@@ -92,8 +83,7 @@ function parsePunchConfig(env: Environment): AppConfig['p2pPunch'] {
     throw new Error('P2P_PUNCH_STUN_URLS must contain 1 to 8 distinct UDP stun:host:port URLs');
   }
   if (stunUrls && !witnessUrl && source !== 'true') throw new Error('P2P_PUNCH_STUN_URLS requires an enabled punch address verifier');
-  return witnessUrl || source === 'true' ? { witnessUrl, directSocket: source === 'true', ...(stunUrls && { stunUrls }),
-    ...(alternateUrl && alternateKey && { alternateWitness: { url: alternateUrl, key: Buffer.from(alternateKey, 'hex') } }) } : undefined;
+  return witnessUrl || source === 'true' ? { witnessUrl, directSocket: source === 'true', ...(stunUrls && { stunUrls }) } : undefined;
 }
 
 function validIceUrl(url: string, allowTransport: boolean): boolean {

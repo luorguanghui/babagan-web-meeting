@@ -94,7 +94,7 @@ export class PersonalSignalingRegistry {
     this.heartbeat.unref();
   }
 
-  configurePunch(stunUrls: string[], witness?: PunchWitness, alternateWitness?: PunchWitness): void {
+  configurePunch(stunUrls: string[], witness?: PunchWitness): void {
     this.punch = createPunchCoordinator(stunUrls, witness, (id, device) => {
       const session = this.sessions.get(id), connection = this.devices.get(device);
       if (!session || session.relayOnly || !connection || !connection.punchRequested || connection.device?.platform === 'browser'
@@ -102,13 +102,13 @@ export class PersonalSignalingRegistry {
       return { observedIp: connection.observedIp, isActive: () => this.eligibleDevice(session, connection) };
     }, (id, device, msg) => {
       try { return this.sendPunch(id, device, msg); } catch { return false; }
-    }, (sessionId, binding, role, submitted, verified, witness) => {
+    }, (sessionId, binding, role, submitted, verified) => {
       const summarize = (groups: P2pPunchGroup[]) => groups.map(group => ({ family: group.family,
         reflectors: [...new Set(group.samples.map(sample => sample.server))],
         ports: new Set(group.samples.map(sample => sample.port)).size }));
-      this.log.info({ event: 'personal_punch_samples', sessionId, punchId: binding.sessionId, role, witness,
+      this.log.info({ event: 'personal_punch_samples', sessionId, punchId: binding.sessionId, role,
         submitted: summarize(submitted), verified: summarize(verified) }, 'Personal remote control STUN samples');
-    }, alternateWitness);
+    });
   }
 
   attach(socket: WebSocket, auth: AccountSession, punchRequested = false, observedIp?: string,

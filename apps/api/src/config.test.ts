@@ -39,15 +39,6 @@ describe('loadConfig', () => {
     }
     expect(() => loadConfig(validEnv({ P2P_PUNCH_DIRECT_SOCKET: 'yes' }))).toThrow(/P2P_PUNCH_DIRECT_SOCKET/);
   });
-  it('requires a distinct alternate UDP witness and its shared verification key', () => {
-    const env = { P2P_PUNCH_WITNESS_URL: 'stun:primary.test:3479', P2P_PUNCH_ALTERNATE_WITNESS_URL: 'stun:alternate.test:3479',
-      P2P_PUNCH_ALTERNATE_WITNESS_KEY: '19'.repeat(32) };
-    expect(loadConfig(validEnv(env)).p2pPunch?.alternateWitness).toEqual({ url: 'stun:alternate.test:3479', key: Buffer.alloc(32, 0x19) });
-    for (const override of [{ P2P_PUNCH_WITNESS_URL: '' }, { P2P_PUNCH_ALTERNATE_WITNESS_KEY: 'too-short' },
-      { P2P_PUNCH_ALTERNATE_WITNESS_URL: env.P2P_PUNCH_WITNESS_URL }]) {
-      expect(() => loadConfig(validEnv({ ...env, ...override }))).toThrow(/P2P_PUNCH_ALTERNATE_WITNESS_URL/);
-    }
-  });
   it('requires PUBLIC_BASE_URL in production', () => {
     expect(() => loadConfig({ NODE_ENV: 'production' })).toThrow(/PUBLIC_BASE_URL/);
   });
