@@ -38,8 +38,8 @@ if ($keyInfo.schema -ne 1 -or $keyInfo.algorithm -ne 'RS256' -or -not $keyInfo.m
 New-Item -ItemType Directory -Path $buildRoot -Force | Out-Null
 $cache = Join-Path $projectRoot 'output/desktop-build-cache'
 New-Item -ItemType Directory -Path $cache -Force | Out-Null
-$sdkVersion = '1.0.4314.35'
-$sdkHash = '90778deb1b77e36292828b4b5833c9255c27533f40e0ddd55891ae718944edc4'
+$sdkVersion = '1.0.4312-prerelease'
+$sdkHash = '73b458b3fb59e34ebedfca3fcfe93d8bcd10df4701786bed9740bf96a763abfe'
 $sdkArchive = Join-Path $cache "webview2-$sdkVersion.nupkg"
 if (-not (Test-Path -LiteralPath $sdkArchive)) { Invoke-WebRequest -Uri "https://api.nuget.org/v3-flatcontainer/microsoft.web.webview2/$sdkVersion/microsoft.web.webview2.$sdkVersion.nupkg" -OutFile $sdkArchive }
 if ((Get-FileHash -LiteralPath $sdkArchive -Algorithm SHA256).Hash.ToLowerInvariant() -ne $sdkHash) { throw 'WebView2 SDK hash mismatch.' }
@@ -83,7 +83,7 @@ await build({ entryPoints: [resolve(root, 'apps/native-capture/src/desktop-host.
 await writeFile(resolve(output, 'package.json'), JSON.stringify({ private: true, type: 'module', engines: { node: '>=24 <25' } }));
 await copyFile(resolve(root, 'apps/native-capture/node_modules/ws/LICENSE'), resolve(output, 'LICENSE-ws.txt'));
 await copyFile(resolve(root, 'packages/contracts/node_modules/@sinclair/typebox/license'), resolve(output, 'LICENSE-typebox.txt'));
-await writeFile(resolve(output, 'THIRD-PARTY-NOTICES.txt'), 'Microsoft WebView2 SDK: https://www.nuget.org/packages/Microsoft.Web.WebView2/1.0.4314.35\nMicrosoft WebView2 Runtime: https://developer.microsoft.com/microsoft-edge/webview2/\nNode.js and FFmpeg are downloaded from pinned, unmodified upstream archives; licenses and source metadata: https://meet.babagan.cloud/downloads/runtime/sources.json\nFFmpeg essentials build is GPLv3; exact source and build configuration are published with the runtime mirror.\n');
+await writeFile(resolve(output, 'THIRD-PARTY-NOTICES.txt'), 'Microsoft WebView2 SDK: https://www.nuget.org/packages/Microsoft.Web.WebView2/1.0.4312-prerelease\nMicrosoft WebView2 Runtime: https://developer.microsoft.com/microsoft-edge/webview2/\nNode.js and FFmpeg are downloaded from pinned, unmodified upstream archives; licenses and source metadata: https://meet.babagan.cloud/downloads/runtime/sources.json\nFFmpeg essentials build is GPLv3; exact source and build configuration are published with the runtime mirror.\n');
 '@ | Set-Content -LiteralPath $bundler -Encoding utf8
 & node $bundler $projectRoot $payload
 if ($LASTEXITCODE -ne 0) { throw 'Desktop helper build failed.' }
@@ -211,7 +211,7 @@ $secureCaptureObj = Join-Path $buildRoot 'Babagan.SecureCapture.obj'
 $secureCaptureExe = Join-Path $payload 'Babagan.SecureCapture.exe'
 & cmd.exe /c "`"$vcvars64`" >nul && cl.exe /nologo /O2 /W4 /EHsc /std:c++20 /MT /utf-8 `"$secureCaptureSrc`" /Fo:`"$secureCaptureObj`" /Fe:`"$secureCaptureExe`""
 if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $secureCaptureExe)) { throw 'Secure desktop capturer C++ build failed.' }
-& $compiler /nologo /target:exe /platform:x64 /optimize+ /utf8output "/win32icon:$icon" /reference:System.Core.dll /reference:System.ServiceProcess.dll /reference:System.Web.Extensions.dll /reference:System.IO.Compression.dll "/out:$(Join-Path $payload 'Babagan.Service.exe')" (Join-Path $source 'AssemblyInfo.cs') (Join-Path $source 'Package.cs') (Join-Path $source 'PrivilegedProtocol.cs') (Join-Path $source 'Service.cs')
+& $compiler /nologo /target:exe /platform:x64 /optimize+ /utf8output "/win32icon:$icon" /reference:System.Core.dll /reference:System.ServiceProcess.dll /reference:System.Web.Extensions.dll /reference:System.IO.Compression.dll /reference:Microsoft.CSharp.dll "/out:$(Join-Path $payload 'Babagan.Service.exe')" (Join-Path $source 'AssemblyInfo.cs') (Join-Path $source 'Package.cs') (Join-Path $source 'PrivilegedProtocol.cs') (Join-Path $source 'WebRtcFirewall.cs') (Join-Path $source 'Service.cs')
 if ($LASTEXITCODE -ne 0) { throw 'Desktop privileged service build failed.' }
 & $compiler /nologo /target:exe /platform:x64 /optimize+ /utf8output "/win32icon:$icon" /reference:System.Core.dll /reference:System.Web.Extensions.dll /reference:System.IO.Compression.dll "/out:$(Join-Path $payload 'Babagan.Agent.exe')" (Join-Path $source 'AssemblyInfo.cs') (Join-Path $source 'Package.cs') (Join-Path $source 'PrivilegedProtocol.cs') (Join-Path $source 'RemoteInput.cs') (Join-Path $source 'Agent.cs')
 if ($LASTEXITCODE -ne 0) { throw 'Desktop privileged agent build failed.' }
@@ -220,6 +220,11 @@ if ($LASTEXITCODE -ne 0) { throw 'Desktop bootstrap build failed.' }
 & $compiler @options @webViewReferences @automationReferences "/out:$(Join-Path $payload 'Babagan.Client.exe')" "/resource:$key,update-key.json" "/resource:$(Join-Path $source 'runtime-artifacts.json'),webview-runtime.json" $pickerResource @common @remoteControl $displayPicker $shellIdentity $desktopTray $desktopTaskbar $playerWindow $personalDevices $physicalWeb (Join-Path $source 'PersonalDeviceWindow.cs') (Join-Path $source 'Helper.cs') (Join-Path $source 'P2pTransport.cs') (Join-Path $source 'Client.cs')
 if ($LASTEXITCODE -ne 0) { throw 'Desktop client build failed.' }
 if (-not $SkipTests) {
+  $test = Join-Path $buildRoot 'WebRtcFirewallTests.exe'
+  & $compiler /nologo /target:exe /platform:x64 /utf8output /reference:System.Core.dll /reference:System.Web.Extensions.dll /reference:System.IO.Compression.dll /reference:Microsoft.CSharp.dll "/out:$test" (Join-Path $source 'Package.cs') (Join-Path $source 'PrivilegedProtocol.cs') (Join-Path $source 'WebRtcFirewall.cs') (Join-Path $source 'WebRtcFirewallTests.cs')
+  if ($LASTEXITCODE -ne 0) { throw 'WebRTC firewall policy tests compilation failed.' }
+  & $test
+  if ($LASTEXITCODE -ne 0) { throw 'WebRTC firewall policy tests failed.' }
   $test = Join-Path $buildRoot 'P2pTransportTests.exe'
   & $compiler /nologo /target:exe /platform:x64 /utf8output /reference:System.Web.Extensions.dll /reference:System.IO.Compression.dll "/out:$test" (Join-Path $source 'Package.cs') (Join-Path $source 'PhysicalUpdateConnection.cs') (Join-Path $source 'P2pTransport.cs') (Join-Path $source 'P2pTransportTests.cs')
   if ($LASTEXITCODE -ne 0) { throw 'P2P transport bridge tests compilation failed.' }

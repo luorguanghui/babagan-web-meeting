@@ -8,10 +8,13 @@ using System.Web.Script.Serialization;
 
 namespace Babagan {
   internal static class Package {
-    internal const string Version = "0.1.70";
+    internal const string Version = "0.1.71";
     internal const string StartInTrayArgument = "--startup";
     internal const string StartInTrayVariable = "BABAGAN_DESKTOP_START_IN_TRAY";
     internal const int MinimumWebViewMajor = 156;
+    internal const int WebRtcUdpFirst = 42000;
+    internal const int WebRtcUdpLast = 42255;
+    internal const string WebRtcUdpConsentFile = "webrtc-udp-enabled";
     internal static bool SupportedWebView(string value) {
       System.Version version;
       return !String.IsNullOrWhiteSpace(value) && System.Version.TryParse(value.Split(' ')[0], out version) && version.Major >= MinimumWebViewMajor;

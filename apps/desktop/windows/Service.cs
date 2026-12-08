@@ -17,7 +17,11 @@ namespace Babagan {
       if (args.Length >= 1) {
         if (args[0] == "--install") {
           string sourceDir = args.Length >= 2 ? args[1] : AppDomain.CurrentDomain.BaseDirectory;
-          return ServiceInstaller.Install(sourceDir);
+          bool? webRtcUdp = null;
+          if (args.Length == 3 && args[2] == "--allow-webrtc-udp") webRtcUdp = true;
+          else if (args.Length == 3 && args[2] == "--revoke-webrtc-udp") webRtcUdp = false;
+          else if (args.Length > 2) return 2;
+          return ServiceInstaller.Install(sourceDir, webRtcUdp);
         }
         if (args[0] == "--uninstall") {
           return ServiceInstaller.Uninstall();
@@ -37,6 +41,7 @@ namespace Babagan {
     readonly List<TrackedAgent> agents = new List<TrackedAgent>();
     volatile bool stopping;
     Thread listenerThread;
+    Timer webRtcFirewallRefresh;
 
     sealed class TrackedAgent {
       internal uint SessionId;
@@ -57,6 +62,7 @@ namespace Babagan {
       listenerThread = new Thread(ListenLoop) { IsBackground = true, Name = "BabaganServicePipe" };
       listenerThread.SetApartmentState(ApartmentState.MTA);
       listenerThread.Start();
+      webRtcFirewallRefresh = new Timer(_ => { if (!stopping) WebRtcFirewall.RefreshIfEnabled(); }, null, 60000, 60000);
     }
 
     static void EnableServicePrivileges() {
@@ -96,6 +102,8 @@ namespace Babagan {
 
     void StopAll() {
       stopping = true;
+      var refresh = Interlocked.Exchange(ref webRtcFirewallRefresh, null);
+      if (refresh != null) refresh.Dispose();
       // Wake blocking ConnectNamedPipe on our listener pipe.
       try {
         using (var wake = new NamedPipeClientStream(".", PrivilegedProtocol.ServicePipeName, PipeDirection.InOut)) {
@@ -540,7 +548,7 @@ namespace Babagan {
       "Babagan.SecureCapture.exe"
     };
 
-    internal static int Install(string sourceDir) {
+    internal static int Install(string sourceDir, bool? webRtcUdp = null) {
       if (!PrivilegedProtocol.IsAdministrator()) {
         Console.Error.WriteLine("Administrator privileges are required to install BabaganRemoteService.");
         return 5;
@@ -575,6 +583,10 @@ namespace Babagan {
         string serviceBinary = Path.Combine(targetDir, "Babagan.Service.exe");
         CreateOrUpdateScmService(serviceBinary);
         StartServiceAndWait();
+        if (webRtcUdp.HasValue) {
+          try { WebRtcFirewall.SetEnabled(webRtcUdp.Value); }
+          catch (Exception error) { Console.Error.WriteLine("WebRTC UDP permission: " + error.Message); }
+        }
         return 0;
       } catch (Exception ex) {
         Console.Error.WriteLine(ex.Message);
@@ -591,6 +603,7 @@ namespace Babagan {
         StopServiceIfRunning();
         string targetDir = PrivilegedProtocol.ServiceInstallDir;
         StopLingeringProcesses(targetDir);
+        WebRtcFirewall.SetEnabled(false);
         DeleteScmService();
         if (Directory.Exists(targetDir)) {
           try { Directory.Delete(targetDir, true); } catch {}

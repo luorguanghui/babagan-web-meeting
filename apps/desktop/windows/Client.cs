@@ -276,6 +276,13 @@ namespace Babagan {
         if (closing) return;
         var route = webRoute = new PhysicalWebConnection(cancel.Token);
         var options = new CoreWebView2EnvironmentOptions("--disable-features=MediaFoundationUseSWBRCForH264Camera,MediaFoundationUseSWBRCForH264Desktop --enable-features=WebRtcAV1HWEncode --disable-background-timer-throttling --disable-renderer-backgrounding --proxy-pac-url=" + route.PacUrl.AbsoluteUri);
+        if (File.Exists(Path.Combine(PrivilegedProtocol.ServiceInstallDir, Package.WebRtcUdpConsentFile))) {
+          try {
+            options.SetAllowedPortRange(CoreWebView2AllowedPortRangeScope.WebRtc, CoreWebView2TransportProtocolKind.Udp,
+              Package.WebRtcUdpFirst, Package.WebRtcUdpLast);
+          } catch (NotImplementedException) { }
+          catch (COMException) { }
+        }
         var environment = await CoreWebView2Environment.CreateAsync(null, Package.Child(Package.Root, "webview-profile"), options);
         if (closing) return;
         environment.NewBrowserVersionAvailable += (_, e) => Ui(() => status.Text = "浏览器组件已更新，退出并重新启动客户端后生效。");

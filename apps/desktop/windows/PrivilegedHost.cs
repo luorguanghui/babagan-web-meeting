@@ -309,11 +309,13 @@ namespace Babagan {
         && File.Exists(Path.Combine(appDirectory, "Babagan.SecureCapture.exe"));
     }
 
-    internal static bool InstallOrUpgradeServiceElevated(string appDirectory) {
+    internal static bool InstallOrUpgradeServiceElevated(string appDirectory, bool? allowWebRtcUdp = null) {
       if (!HasServiceBinaries(appDirectory)) return false;
       string serviceExe = Path.Combine(appDirectory, "Babagan.Service.exe");
       try {
-        var info = new ProcessStartInfo(serviceExe, "--install " + Package.Quote(appDirectory)) {
+        var arguments = "--install " + Package.Quote(appDirectory);
+        if (allowWebRtcUdp.HasValue) arguments += allowWebRtcUdp.Value ? " --allow-webrtc-udp" : " --revoke-webrtc-udp";
+        var info = new ProcessStartInfo(serviceExe, arguments) {
           UseShellExecute = true,
           Verb = "runas",
           WindowStyle = ProcessWindowStyle.Hidden
