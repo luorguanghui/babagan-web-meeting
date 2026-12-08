@@ -11,8 +11,13 @@ import type { ProjectStats } from './software-media/encoder.js';
 
 import { inspectP2pMediaHealth, normalizedIpAddress, type P2pMediaHealth } from './p2p-media-health.js';
 import { InteractiveVideoPlayout } from './interactive-video-playout.js';
+import type { ClientHost } from '../client/host-bridge.js';
+import { NativeScreenPeer, offersNativeRtpVideo, windowsScreenReceiver, type ViewerControlChannel,
+  type ViewerControlPeer } from './native-screen-peer.js';
 import { DirectMediaQualityComparison, type DirectMediaComparisonResult } from './p2p-direct-quality.js';
-import { hasActiveMedia, readRtpVideoEncoder, supportsNativeRtpRetry, withIndependentNativeScreenAudio } from './native-screen-sdp.js';
+import { advertiseHevcDataChannel, hasActiveMedia, readHevcLevel, readRtpVideoEncoder, supportsHevcDataChannel,
+  supportsNativeRtpRetry, withIndependentNativeScreenAudio } from './native-screen-sdp.js';
+import { preferEfficientAv1Decoding, supportsHevcWebCodecs } from './screen-video-decoding.js';
 import { browserPunchPath, supportsNativeProbeRounds, type DirectQualityRecord, type PunchHooks,
   type PunchRetryRound, type PunchRoundWindow } from './p2p-punch.js';
 import {
@@ -28,11 +33,12 @@ import { configureOpusSdp } from './p2p-share-controller.js';
 import { advertiseRemoteControl, advertiseRemoteCursor, advertiseRemoteMotion, createRemoteMotionChannel, hasRemoteControl, hasRemoteCursor, hasRemoteMotion, parseRemoteControlMessage,
   REMOTE_CONTROL_CHANNEL, REMOTE_CONTROL_CHANNEL_OPTIONS } from './remote-control-protocol.js';
 import { CONTROL_LABEL, MEDIA_LABEL } from './software-media/protocol.js';
+import { markNativePlaybackStream } from './software-media/frame-cadence.js';
 
 export type ViewerP2pState = 'idle' | 'negotiating' | 'p2p' | 'turn' | 'livekit';
 
 export interface P2pViewerVideoStatsSource extends Pick<ScreenQualitySource, 'key' | 'rtpVideoEncoder'> {
-  track: MediaStreamTrack;
+  track?: MediaStreamTrack;
   generation?: string;
   transport: 'p2p' | 'turn' | 'negotiating';
   turnProvider?: P2pTurnProvider;
@@ -77,14 +83,19 @@ export type ViewerTurnSwitchState = 'available' | 'switching' | 'failed' | 'pinn
 
 export interface P2pViewerControllerDependencies {
   getPlaybackElement?: () => HTMLVideoElement | null;
-  attachRemoteControl?: (channel: RTCDataChannel, pc: RTCPeerConnection, getStream: () => MediaStream | undefined,
-    options?: { supportsLocalCursor?: boolean; motionChannel?: RTCDataChannel; initialAvailability?: boolean }) => () => void;
-  isRemoteControlEngaged?: (peer: RTCPeerConnection) => boolean;
+  attachRemoteControl?: (channel: ViewerControlChannel, pc: ViewerControlPeer, getStream: () => MediaStream | undefined,
+    options?: { supportsLocalCursor?: boolean; motionChannel?: ViewerControlChannel; initialAvailability?: boolean }) => () => void;
+  isRemoteControlEngaged?: (peer: ViewerControlPeer) => boolean;
+  /** Check AV1 decoding performance before accepting screen video on Android. */
+  preferEfficientAv1?: boolean;
+  /** WebView2 can use WebCodecs when its native RTP answer rejects HEVC. */
+  preferHevcDataChannel?: boolean;
   /** Accept the legacy screen-media DataChannels in addition to RTP. */
   allowProjectMedia?: boolean;
   onProjectMediaError?: (message: string) => void;
   /** PC factory; defaults to `window.RTCPeerConnection` with the given ICE servers and policy. */
   createPeerConnection?: (iceServers: RTCIceServer[], iceTransportPolicy?: RTCIceTransportPolicy) => RTCPeerConnection;
+  nativeReceiver?: () => ClientHost | undefined;
   /** ICE policy for the next peer connection. `relay` forces TURN. */
   iceTransportPolicy?: RTCIceTransportPolicy;
   icePolicyReason?: ScreenIcePolicyReason;
@@ -128,11 +139,13 @@ interface ViewerPcSession {
   delivery?: MotionDeliveryWindow;
   deliveryConfirmation?: ReturnType<typeof setTimeout>;
   project?: ProjectPeerReceiver;
-  pc: RTCPeerConnection;
+  pc: RTCPeerConnection | NativeScreenPeer;
   rtpVideoEncoder?: ScreenQualitySource['rtpVideoEncoder'];
   independentScreenAudio?: boolean;
   synchronizedScreenAudio?: boolean;
   nativeVideoRejected?: boolean;
+  hevcDataChannel?: boolean;
+  rtpScreenAudio?: MediaStreamTrack;
   supportsNativeRtpRetry?: boolean;
   iceTransportPolicy: RTCIceTransportPolicy;
   startedAt: number;
@@ -151,8 +164,8 @@ interface ViewerPcSession {
   queuedLocalCandidates?: Array<string | null>;
   pcClosed: boolean;
   detachRemoteControl?: () => void;
-  controlChannel?: RTCDataChannel;
-  motionChannel?: RTCDataChannel;
+  controlChannel?: ViewerControlChannel;
+  motionChannel?: ViewerControlChannel;
   supportsLocalCursor?: boolean;
   initialControlAvailability?: boolean;
   stopWatchingControlAvailability?: () => void;
@@ -239,11 +252,15 @@ interface DirectRetry {
  */
 export class P2pViewerController {
   private readonly allowProjectMedia: boolean;
+  private readonly preferEfficientAv1: boolean;
+  private readonly preferHevcDataChannel: boolean;
   private readonly onProjectMediaError?: (message: string) => void;
   private readonly getPlaybackElement?: () => HTMLVideoElement | null;
   private readonly attachRemoteControl?: P2pViewerControllerDependencies['attachRemoteControl'];
   private readonly isRemoteControlEngaged?: P2pViewerControllerDependencies['isRemoteControlEngaged'];
   private readonly createPeerConnection: (iceServers: RTCIceServer[], policy: RTCIceTransportPolicy) => RTCPeerConnection;
+  private readonly nativeReceiver: () => ClientHost | undefined;
+  private nativeReceiverFailed = false;
   private iceTransportPolicy: RTCIceTransportPolicy;
   private readonly relayPolicyReason: ScreenIcePolicyReason;
   private turnProvider: P2pTurnProvider;
@@ -285,11 +302,14 @@ export class P2pViewerController {
     const createPeerConnection = dependencies.createPeerConnection
       ?? ((servers, policy) => new RTCPeerConnection({ iceServers: servers, iceTransportPolicy: policy }));
     this.createPeerConnection = createPeerConnection;
+    this.nativeReceiver = dependencies.nativeReceiver ?? windowsScreenReceiver;
     this.iceTransportPolicy = dependencies.iceTransportPolicy ?? 'all';
     this.relayPolicyReason = dependencies.icePolicyReason ?? 'viewer-turn';
     this.turnProvider = dependencies.turnProvider ?? 'coturn';
     this.onFallback = dependencies.onFallback;
     this.allowProjectMedia = dependencies.allowProjectMedia ?? true;
+    this.preferEfficientAv1 = dependencies.preferEfficientAv1 ?? false;
+    this.preferHevcDataChannel = dependencies.preferHevcDataChannel ?? false;
     this.onProjectMediaError = dependencies.onProjectMediaError;
     this.getPlaybackElement = dependencies.getPlaybackElement;
     this.attachRemoteControl = dependencies.attachRemoteControl;
@@ -333,7 +353,7 @@ export class P2pViewerController {
         || handover.attemptId !== handoverAttemptId(sdp)
         || !!handover.quality?.nativeOnly !== isNativeOnlyHandover(sdp)
         || !this.canHandover(handover.base, handover.manualTurn) || !this.recordNewOffer(generation)) return;
-      const candidate = this.createSession('remote-offer', generation, handover.route);
+      const candidate = this.createSession('remote-offer', generation, handover.route, sdp);
       candidate.supportsHandover = supportsRouteHandover(sdp);
       candidate.supportsHandoverAttempts = supportsHandoverAttempts(sdp);
       candidate.supportsQualityHandover = supportsQualityHandover(sdp);
@@ -378,7 +398,7 @@ export class P2pViewerController {
     this.clearHandover();
     this.teardownSession();
     this.stream = previousStream;
-    const session = this.createSession(attemptReason, generation, route);
+    const session = this.createSession(attemptReason, generation, route, sdp);
     session.supportsHandover = supportsRouteHandover(sdp);
     session.supportsHandoverAttempts = supportsHandoverAttempts(sdp);
     session.supportsQualityHandover = supportsQualityHandover(sdp);
@@ -422,12 +442,15 @@ export class P2pViewerController {
   private async answerOffer(session: ViewerPcSession, offer: string): Promise<void> {
     const routeSdp = directRouteSdp(offer, session.route);
     const sdp = session.nativeOnly ? stripHandoverIceCandidates(routeSdp) : routeSdp;
+    const native = session.pc instanceof NativeScreenPeer;
     session.rtpVideoEncoder = readRtpVideoEncoder(sdp);
-    session.supportsNativeRtpRetry = session.rtpVideoEncoder === 'nvenc' && supportsNativeRtpRetry(sdp);
-    session.supportsIceRestart = hasIceRestartSdp(sdp, '1');
-    const supportsLocalCursor = hasRemoteCursor(sdp)
+    const supportsHevcData = this.allowProjectMedia && this.preferHevcDataChannel && supportsHevcDataChannel(sdp);
+    session.hevcDataChannel = supportsHevcData && !hasActiveMedia(sdp, 'video', true) && hasActiveMedia(sdp, 'application', true);
+    session.supportsNativeRtpRetry = (session.rtpVideoEncoder === 'nvenc' || session.hevcDataChannel) && supportsNativeRtpRetry(sdp);
+    session.supportsIceRestart = !native && hasIceRestartSdp(sdp, '1');
+    const supportsLocalCursor = !native && hasRemoteCursor(sdp)
       && typeof HTMLVideoElement !== 'undefined' && typeof HTMLVideoElement.prototype.requestVideoFrameCallback === 'function';
-    let motionChannel: RTCDataChannel | undefined;
+    let motionChannel: ViewerControlChannel | undefined;
     try {
       if (this.attachRemoteControl && hasRemoteControl(sdp)) {
         try {
@@ -442,22 +465,40 @@ export class P2pViewerController {
           }
         } catch { this.clearControlChannels(session); motionChannel = undefined; }
       }
-      const playbackSdp = session.rtpVideoEncoder === 'nvenc' && session.controlChannel && session.iceTransportPolicy === 'all'
+      const playbackSdp = !native && session.rtpVideoEncoder === 'nvenc' && session.controlChannel && session.iceTransportPolicy === 'all'
         ? withIndependentNativeScreenAudio(sdp) : sdp;
       session.independentScreenAudio = playbackSdp !== sdp;
       session.synchronizedScreenAudio = !session.independentScreenAudio && hasActiveMedia(playbackSdp, 'audio', true);
       await session.pc.setRemoteDescription({ type: 'offer', sdp: playbackSdp });
       if (!this.ownsSession(session)) return;
-      const answer = await session.pc.createAnswer();
+      if (native && session.controlChannel?.readyState === 'closed') {
+        session.detachRemoteControl?.();
+        session.detachRemoteControl = undefined;
+        this.clearControlChannels(session);
+        motionChannel = undefined;
+      }
+      if (motionChannel?.readyState === 'closed') {
+        session.motionChannel = motionChannel = undefined;
+      }
+      let answer = await session.pc.createAnswer();
+      if (this.preferEfficientAv1 && !(session.pc instanceof NativeScreenPeer)) {
+        // A rejected native media section asks the sharer to try its next codec.
+        // Supplemental routes keep the codec of the active connection.
+        const canRetryNativeCodec = session.supportsNativeRtpRetry && this.session === session;
+        answer = await preferEfficientAv1Decoding(session.pc, answer, canRetryNativeCodec, () => this.ownsSession(session));
+      }
       if (!this.ownsSession(session)) return;
-      const answerSdp = answer.sdp !== undefined ? configureOpusSdp(answer.sdp) : undefined;
+      const answerSdp = answer.sdp !== undefined && !native ? configureOpusSdp(answer.sdp) : answer.sdp;
       session.nativeVideoRejected = session.rtpVideoEncoder === 'nvenc' && answerSdp !== undefined
         && /^v=0\r?\n/.test(answerSdp) && !hasActiveMedia(answerSdp, 'video');
+      const requestHevc = session.nativeVideoRejected && session.supportsNativeRtpRetry
+        && supportsHevcData && this.session === session && await supportsHevcWebCodecs(readHevcLevel(sdp));
+      if (!this.ownsSession(session)) return;
       const answerWithSdp = answerSdp !== undefined ? { ...answer, sdp: answerSdp } : answer;
       await session.pc.setLocalDescription(answerWithSdp);
       if (!this.ownsSession(session)) return;
       if (answerWithSdp.sdp === undefined) throw new Error('createAnswer returned no SDP');
-      let signaledSdp = answerWithSdp.sdp;
+      let signaledSdp = requestHevc ? advertiseHevcDataChannel(answerWithSdp.sdp) : answerWithSdp.sdp;
       if (session.controlChannel) {
         signaledSdp = advertiseRemoteControl(signaledSdp);
         if (motionChannel && !session.nativeVideoRejected) signaledSdp = advertiseRemoteMotion(signaledSdp);
@@ -473,7 +514,10 @@ export class P2pViewerController {
       if (!this.ownsSession(session)) return;
       if (this.session === session) this.armMediaTimer(session);
       this.armHealthMonitor(session);
-    } catch { this.recoverPeer(session, 'description-error'); }
+    } catch {
+      if (native && this.ownsSession(session)) this.nativeReceiverFailed = true;
+      this.recoverPeer(session, 'description-error');
+    }
   }
 
   private activateRemoteControl(session: ViewerPcSession): void {
@@ -489,9 +533,9 @@ export class P2pViewerController {
       : this.attachRemoteControl(session.controlChannel, session.pc, () => session.stream);
   }
 
-  private watchControlAvailability(session: ViewerPcSession, channel: RTCDataChannel): void {
-    const receive = (event: MessageEvent) => {
-      const message = parseRemoteControlMessage(event.data);
+  private watchControlAvailability(session: ViewerPcSession, channel: ViewerControlChannel): void {
+    const receive = (event: Event) => {
+      const message = parseRemoteControlMessage((event as MessageEvent).data);
       if (message?.type === 'availability') session.initialControlAvailability = message.available;
     };
     channel.addEventListener?.('message', receive);
@@ -707,6 +751,21 @@ export class P2pViewerController {
     const track = session?.videoTrack;
     const receiver = session?.videoReceiver;
     const stream = session?.stream;
+    if (session?.pc instanceof NativeScreenPeer && stream) {
+      const { generation, pc } = session;
+      const isCurrent = () => this.ownsSession(session) && !session.fallbackPending
+        && this.stream === stream && session.generation === generation;
+      if (!isCurrent()) return;
+      return {
+        key: pc, generation, rtpVideoEncoder: session.rtpVideoEncoder, turnProvider: session.turnProvider,
+        transport: this.state === 'p2p' || this.state === 'turn' ? this.state : 'negotiating',
+        getReport: async () => {
+          if (!isCurrent()) return;
+          const report = await pc.getStats();
+          if (isCurrent()) return report;
+        }
+      };
+    }
     if (!session || !track || receiver?.track !== track || !stream?.getVideoTracks().includes(track)) return;
     const { generation } = session;
     // During handover getStream() can still be displaying the previous peer's last frame.
@@ -765,7 +824,7 @@ export class P2pViewerController {
   }
 
   /** Rebuild a failed private control channel when its media peer still delivers. */
-  recoverControlLink(expectedPeer?: RTCPeerConnection): void {
+  recoverControlLink(expectedPeer?: ViewerControlPeer): void {
     const session = this.session;
     if (!session || (expectedPeer && expectedPeer !== session.pc) || !this.ownsSession(session)
       || session.requestedRoute || session.recoveringPeer
@@ -789,6 +848,7 @@ export class P2pViewerController {
    */
   requestRetry(reason: ScreenIceRetryReason = 'manual'): void {
     if (this.closed || this.sharerIdentity === undefined) return;
+    if (reason === 'manual' || reason === 'settings') this.nativeReceiverFailed = false;
     this.lastIceRetry = { reason, at: this.now() };
     if ((reason === 'manual' || reason === 'settings') && this.handover && this.session) {
       this.sendHandoverSelection(this.session);
@@ -839,10 +899,11 @@ export class P2pViewerController {
     this.transition('idle');
   }
 
-  private createSession(attemptReason: ScreenIceAttemptReason, generation?: string, route?: ViewerPcSession['route']): ViewerPcSession {
+  private createSession(attemptReason: ScreenIceAttemptReason, generation?: string, route?: ViewerPcSession['route'], sdp?: string): ViewerPcSession {
     const policy = route === 'turn' ? 'relay' : this.iceTransportPolicy;
     const servers = directRouteFamily(route) && route !== 'auto' ? directIceServers(this.iceServers, route) : this.iceServers;
-    const pc = this.createPeerConnection(servers, policy);
+    const host = !this.nativeReceiverFailed && sdp && offersNativeRtpVideo(sdp) ? this.nativeReceiver() : undefined;
+    const pc = host ? new NativeScreenPeer(host, servers, policy) : this.createPeerConnection(servers, policy);
     const startedAt = this.now();
     const session: ViewerPcSession = {
       pc,
@@ -865,6 +926,20 @@ export class P2pViewerController {
       fallbackPending: false,
       mediaTimerExtended: false
     };
+    if (pc instanceof NativeScreenPeer) {
+      pc.onicecandidate = event => this.handleLocalCandidate(session, event);
+      pc.oniceconnectionstatechange = () => {
+        if (pc.failed && this.ownsSession(session)) this.nativeReceiverFailed = true;
+        this.handleIceConnectionState(session);
+      };
+      pc.addEventListener('video', () => {
+        if (!this.ownsSession(session) || !pc.stream || session.stream === pc.stream) return;
+        session.stream = pc.stream;
+        this.armHealthMonitor(session);
+        void this.queueMediaHealthSample(session);
+      });
+      return session;
+    }
     pc.ontrack = (event) => this.handleTrack(session, event);
     pc.ondatachannel = event => {
       if (!this.allowProjectMedia || !this.ownsSession(session)
@@ -875,6 +950,12 @@ export class P2pViewerController {
         isRemoteControlEngaged: () => this.isRemoteControlEngaged?.(pc) === true,
         onStream: stream => {
           if (!this.ownsSession(session)) return;
+          if (session.hevcDataChannel) {
+            // Keep the RTP audio outside the video decoder's owned canvas stream.
+            stream = new MediaStream(stream.getVideoTracks());
+            if (session.rtpScreenAudio) stream.addTrack(session.rtpScreenAudio);
+            markNativePlaybackStream(stream);
+          }
           session.stream = stream;
           session.videoTrack = stream.getVideoTracks()[0];
           if (this.session === session) {
@@ -929,6 +1010,12 @@ export class P2pViewerController {
   private handleTrack(session: ViewerPcSession, event: RTCTrackEvent): void {
     if (!this.ownsSession(session)) return;
     const { track } = event;
+    if (session.hevcDataChannel && track.kind === 'audio') {
+      if (session.rtpScreenAudio) session.stream?.removeTrack(session.rtpScreenAudio);
+      session.rtpScreenAudio = track;
+      session.stream?.addTrack(track);
+      return;
+    }
     if (session.independentScreenAudio) {
       // Keep one playback stream while the RTCRtpReceivers keep their separate sync groups.
       session.stream ??= new MediaStream();
@@ -967,7 +1054,8 @@ export class P2pViewerController {
       const project = session.project?.getStats();
       if (project) { health.bytesReceived = project.receivedBytes; health.framesDecoded = project.decodedFrames; }
       if (!this.ownsSession(session) || session.fallbackPending) return;
-      const hasDecodedVideo = project ? project.renderedFrames > 0 : session.videoTrack !== undefined
+      const hasDecodedVideo = session.pc instanceof NativeScreenPeer
+        ? session.stream !== undefined && health.framesDecoded > 0 : project ? project.renderedFrames > 0 : session.videoTrack !== undefined
         && !session.videoTrack.muted && health.bytesReceived > 0 && health.framesDecoded > 0;
       const progressed = health.framesDecoded > session.lastFramesDecoded;
       if (this.background === session) {
@@ -1629,7 +1717,7 @@ export class P2pViewerController {
     }, P2P_ROUTE_RETRY_INTERVAL_MS);
   }
 
-  private handleLocalCandidate(session: ViewerPcSession, event: RTCPeerConnectionIceEvent): void {
+  private handleLocalCandidate(session: ViewerPcSession, event: Pick<RTCPeerConnectionIceEvent, 'candidate'>): void {
     if (!this.ownsSession(session) || this.sharerIdentity === undefined || session.nativeVideoRejected) return;
     if (session.iceRestartRequested && !belongsToIceGather(session.pc, event, session.restartLocalIceFragments)) return;
     const candidate = event.candidate ? serializeIceCandidate(event.candidate) : null;
@@ -1744,6 +1832,8 @@ export class P2pViewerController {
     if (!this.ownsSession(session)
       || this.closed
       || (this.state !== 'negotiating' && this.state !== 'p2p' && this.state !== 'turn')) return;
+    if (session.pc instanceof NativeScreenPeer && session.pc.connectionState === 'connected'
+      && reason === 'negotiation-timeout' && !session.stream) this.nativeReceiverFailed = true;
     if (this.handover) {
       if (this.background === session && reason === 'description-error') this.clearHandoverCandidate();
       if (this.session !== session || (this.handover.base === session

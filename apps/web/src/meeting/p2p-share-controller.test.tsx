@@ -346,10 +346,10 @@ class FakeNativeRtpSocket extends EventTarget {
   finishClose(): void { this.readyState = 3; this.dispatchEvent(new Event('close')); }
 }
 
-function mockNativeRtp(setRawFrameRate?: (rate: 15 | 'full') => Promise<void>, maxVideoHeight?: 1080 | 2160) {
+function mockNativeRtp(setRawFrameRate?: (rate: 15 | 'full') => Promise<void>, maxVideoHeight?: 1080 | 2160, hevcDataChannel?: true) {
   const sockets: FakeNativeRtpSocket[] = [];
   const binding = vi.spyOn(nativeCapture, 'getNativeRtpSource').mockReturnValue({
-    codecs: ['h264', 'h265', 'av1'], signal: new AbortController().signal, setRawFrameRate, maxVideoHeight,
+    codecs: ['h264', 'h265', 'av1'], signal: new AbortController().signal, setRawFrameRate, maxVideoHeight, hevcDataChannel,
     open: () => { const socket = new FakeNativeRtpSocket(); sockets.push(socket); return socket; }
   });
   return { sockets, binding };
@@ -778,7 +778,7 @@ describe('p2p share controller', () => {
   });
 
   it.each(['native-auto', 'native-hevc-first'] as const)('tries the next native codec only when the browser rejects SDP video in %s mode', async engine => {
-    const expected = engine === 'native-auto' ? ['av1', 'h265', 'h264'] : ['h265', 'av1', 'h264'];
+    const expected = engine === 'native-auto' ? ['av1', 'h265', 'h264'] : ['h265', 'h264', 'av1'];
     const { binding, sockets } = mockNativeRtp();
     const { controller, signaling } = makeHarness();
     const identity = viewers[0].identity;
@@ -974,7 +974,7 @@ describe('p2p share controller', () => {
       await vi.advanceTimersByTimeAsync(0);
       expect(sockets).toHaveLength(2);
       sockets[1].open();
-      expect(sockets[1].commands[0]).toMatchObject({ type: 'start', codec: 'av1' });
+      expect(sockets[1].commands[0]).toMatchObject({ type: 'start', codec: 'h264' });
       expect(FakeRTCPeerConnection.instances).toHaveLength(0);
     } finally { await controller.stop(); binding.mockRestore(); }
   });
@@ -989,7 +989,7 @@ describe('p2p share controller', () => {
       await vi.advanceTimersByTimeAsync(0);
       expect(sockets).toHaveLength(2);
       sockets[1].open();
-      expect(sockets[1].commands[0]).toMatchObject({ type: 'start', codec: 'av1' });
+      expect(sockets[1].commands[0]).toMatchObject({ type: 'start', codec: 'h264' });
       expect(FakeRTCPeerConnection.instances).toHaveLength(0);
     } finally { await controller.stop(); binding.mockRestore(); }
   });
@@ -1033,11 +1033,72 @@ describe('p2p share controller', () => {
         } else {
           expect(sockets).toHaveLength(2);
           sockets[1].open();
-          expect(sockets[1].commands[0]).toMatchObject({ type: 'start', codec: 'av1' });
+          expect(sockets[1].commands[0]).toMatchObject({ type: 'start', codec: 'h264' });
         }
       } finally { await controller.stop(); binding.mockRestore(); }
     }
   );
+
+  it('switches only the viewer requesting HEVC over a data channel and falls back to H.264 if it fails', async () => {
+    const { binding, sockets } = mockNativeRtp(undefined, undefined, true);
+    const { controller, signaling } = makeHarness();
+    const hevc = mediaSdp + 'a=rtpmap:96 H265/90000\r\na=fmtp:96 profile-id=1;level-id=123\r\n';
+    const rejected = 'v=0\r\na=x-babagan-hevc-datachannel:1\r\nm=video 0 UDP/TLS/RTP/SAVPF 0\r\n';
+    const data = 'v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=sctp-port:5000\r\n';
+    const [first, other] = viewers;
+    try {
+      await controller.start(makeStream(true, false), { ...nativeShareOptions, encodingEngine: 'native-hevc-first' }, [first, other]);
+      for (const socket of sockets) {
+        socket.open();
+        socket.receive({ type: 'offer', sdp: hevc });
+      }
+      const [[, initialSdp, initialGeneration], [, , otherGeneration]] = vi.mocked(signaling.sendOffer).mock.calls;
+      expect(initialSdp).toContain('a=x-babagan-hevc-datachannel:1');
+      await controller.handleAnswer(other.identity, hevc, otherGeneration);
+      await controller.handleAnswer(first.identity, rejected, initialGeneration);
+      expect(sockets).toHaveLength(3);
+      expect(sockets[1].readyState).toBe(1);
+      const compatible = sockets[2];
+      compatible.open();
+      expect(compatible.commands[0]).toMatchObject({ type: 'start', codec: 'h265', hevcDataChannel: true });
+      compatible.receive({ type: 'offer', sdp: data });
+      const [, dataOffer, dataGeneration] = vi.mocked(signaling.sendOffer).mock.lastCall!;
+      expect(dataOffer).toContain('a=x-babagan-hevc-datachannel:1');
+      await controller.handleAnswer(first.identity, data, dataGeneration);
+      compatible.receive(connectedState);
+      controller.handleMediaReady(first.identity, dataGeneration);
+      expect(controller.getEncodingDiagnostics!().get(first.identity)?.actualVideo).toMatchObject({
+        codec: 'H265', encoder: 'nvenc', mediaTransport: 'webrtc-datachannel'
+      });
+
+      compatible.receive({ type: 'error', message: 'HEVC viewer rejected the video configuration.' });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(sockets).toHaveLength(4);
+      sockets[3].open();
+      expect(sockets[3].commands[0]).toMatchObject({ type: 'start', codec: 'h264' });
+      expect(sockets[3].commands[0]).not.toHaveProperty('hevcDataChannel');
+    } finally { await controller.stop(); binding.mockRestore(); }
+  });
+
+  it('keeps using RTP after rejecting an HEVC offer in automatic mode', async () => {
+    const { binding, sockets } = mockNativeRtp(undefined, undefined, true);
+    const { controller, signaling } = makeHarness();
+    const [viewer] = viewers;
+    const rejected = 'v=0\r\na=x-babagan-hevc-datachannel:1\r\nm=video 0 UDP/TLS/RTP/SAVPF 0\r\n';
+    try {
+      await controller.start(makeStream(true, false), nativeShareOptions, [viewer]);
+      for (let i = 0; i < 2; i++) {
+        sockets[i].open();
+        sockets[i].receive({ type: 'offer', sdp: mediaSdp });
+        const [, offer, generation] = vi.mocked(signaling.sendOffer).mock.lastCall!;
+        expect(offer).not.toContain('a=x-babagan-hevc-datachannel:1');
+        await controller.handleAnswer(viewer.identity, rejected, generation);
+      }
+      sockets[2].open();
+      expect(sockets[2].commands[0]).toMatchObject({ codec: 'h264' });
+      expect(sockets[2].commands[0]).not.toHaveProperty('hevcDataChannel');
+    } finally { await controller.stop(); binding.mockRestore(); }
+  });
 
   it('retains selected audio with one encoder for bundled native RTP offers', async () => {
     const { binding, sockets } = mockNativeRtp();

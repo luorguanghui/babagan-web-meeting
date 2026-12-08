@@ -95,7 +95,7 @@ export function bundleCredentials(sdp: string) {
 
 type Stat = RTCStats & Record<string, unknown>;
 export function browserPunchPath(
-  pc: RTCPeerConnection,
+  pc: Pick<RTCPeerConnection, 'addIceCandidate' | 'getStats'>,
   role: Role,
   control?: () => boolean,
   projectFrames?: () => number | undefined

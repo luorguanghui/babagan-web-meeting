@@ -5,10 +5,12 @@ import type { LiveKitTrackAdapter } from '../meeting/room-controller.js';
 import { keepTrackVisibleInPictureInPicture, openScreenPictureInPicture, ScreenPictureInPictureError, type ScreenPictureInPictureSession } from './screen-picture-in-picture.js';
 import './screen-stage.css';
 import { ScreenAudio } from './screen-audio.js';
-import { getClientHost } from '../client/client-host.js';
+import { getClientHost, getClientSnapshot } from '../client/client-host.js';
 import { RemoteControlBar, useRemoteControlInput, type RemoteKeyboardControl, type RemoteTouchMode } from './remote-control.js';
 import { MobileImeTriggerController, normalizedToRemotePosition, type MobileControlMode } from './mobile-ime-controller.js';
 import { useRemoteImeViewport } from './remote-ime-viewport.js';
+import { nativeScreenFor } from '../meeting/native-screen-peer.js';
+import { useNativeScreenSurface } from './native-screen-surface.js';
 import { REMOTE_MAX_COORDINATE, type RemotePosition } from '../meeting/remote-control-protocol.js';
 import type { RemoteControlViewer, RemoteControlViewerStatus } from '../meeting/remote-control-viewer.js';
 
@@ -40,7 +42,7 @@ function applySource(element: HTMLMediaElement, source: StageSource, withAudio =
     return;
   }
   if (source.kind === 'stream') {
-    element.srcObject = source.stream;
+    element.srcObject = nativeScreenFor(source.stream) ? null : source.stream;
     if (!withAudio) element.muted = true;
     return;
   }
@@ -74,7 +76,7 @@ export function ScreenStage({
   audioTrack,
   muted,
   sharerName,
-  pipAllowed = false,
+  pipAllowed: allowPip = false,
   shareIdentity,
   sourcePending = false,
   improvingRoute = false,
@@ -126,6 +128,15 @@ export function ScreenStage({
   const previousFullscreenRef = useRef(false);
   const localVideoRef = useRef<HTMLVideoElement>(null);
   const videoRef = playbackRef ?? localVideoRef;
+  const native = track ? undefined : nativeScreenFor(stream);
+  const nativePlayback = native !== undefined;
+  const pipAllowed = allowPip && (!nativePlayback || getClientSnapshot().info?.nativeScreenPictureInPicture === 1);
+  const confirmNativePlayback = useCallback(() => {
+    if (!stream) return;
+    sourceReadyRef.current?.();
+    playbackConfirmedRef.current?.(stream);
+  }, [stream]);
+  const nativeSize = useNativeScreenSurface(native, videoRef, muted ? 0 : sharedAudioVolume, confirmNativePlayback);
   const remoteStopRef = useRef<HTMLButtonElement>(null);
   const remoteToolsRef = useRef<HTMLButtonElement>(null);
   const keyboardControl = useRef<RemoteKeyboardControl>(null);
@@ -240,7 +251,7 @@ export function ScreenStage({
   useEffect(() => { setTouchMode('pointer'); }, [isFullscreen, remoteActive]);
   const remoteInput = useRemoteControlInput({ videoRef, viewer: inputViewer,
     touchMode, touchControls, fullscreen: isFullscreen, onReleaseFocus: releaseRemoteFocus,
-    onTextTap, onDragOrScroll, cursorViewport: touchControls ? mediaHostRef : undefined });
+    onTextTap, onDragOrScroll, cursorViewport: touchControls ? mediaHostRef : undefined, nativeSize });
   const [displayMessage, setDisplayMessage] = useState<string | null>(null);
   const [dimensions, setDimensions] = useState<{ width: number; height: number } | null>(null);
   const hasSource = Boolean(stream || track);
@@ -297,7 +308,7 @@ export function ScreenStage({
   // to remove a node from its old parent while that node is in another document.
   useLayoutEffect(() => {
     return () => { void closePip(true); };
-  }, [hasSource, pipAllowed, shareIdentity, closePip]);
+  }, [hasSource, nativePlayback, pipAllowed, shareIdentity, closePip]);
   useLayoutEffect(() => {
     mountedRef.current = true;
     return () => { mountedRef.current = false; };
@@ -324,7 +335,7 @@ export function ScreenStage({
     setDisplayMessage(null);
     try {
       const session = await openScreenPictureInPicture({
-        video, home, mediaHost, labels, signal: opening.signal,
+        video, home, mediaHost, labels, nativeReceiver: native, signal: opening.signal,
         onClose: () => {
           if (request !== requestGenerationRef.current) return;
           requestGenerationRef.current += 1;
@@ -386,6 +397,12 @@ export function ScreenStage({
     } catch { setDisplayMessage(t('screen.fullscreenFailed')); }
   };
   const [sourceAspectRatio, setSourceAspectRatio] = useState(16 / 9);
+  useEffect(() => {
+    if (nativeSize) {
+      setSourceAspectRatio(nativeSize.width / nativeSize.height);
+      setDimensions(nativeSize);
+    }
+  }, [nativeSize]);
   const updateAspectRatio = useCallback(() => {
     const video = videoRef.current;
     if (!video?.videoWidth || !video.videoHeight) return;
@@ -430,9 +447,10 @@ export function ScreenStage({
       return;
     }
 
-    if (committed === null) {
+    if (committed === null || (desired.kind === 'stream' && nativeScreenFor(desired.stream))) {
       // First source: apply directly.
       if (element === null) return;
+      if (committed !== null) releaseSource(element, committed, !independentAudio);
       applySource(element, desired, !independentAudio);
       committedRef.current = desired;
       syncPipVisibility();
@@ -555,7 +573,7 @@ export function ScreenStage({
 
   useEffect(() => {
     const video = videoRef.current;
-    if (!watchPlayback || !stream || !video) return;
+    if (!watchPlayback || !stream || !video || nativeScreenFor(stream)) return;
     let confirmed = false;
     const ready = () => {
       if (confirmed || video.srcObject !== stream || video.paused || video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) return;
@@ -641,13 +659,13 @@ export function ScreenStage({
       </div>
       {hasSource && improvingRoute && !pipKind &&
         <span className="screen-stage-route-status" role="status">{t('screen.improvingRoute')}</span>}
-      {pipKind === 'document' && <div className="screen-stage-pip-placeholder">
+      {(pipKind === 'document' || pipKind === 'windows-receiver') && <div className="screen-stage-pip-placeholder">
         <PictureInPicture2 size={36} aria-hidden="true" />
         <p>{t('screen.pipActive')}</p>
       </div>}
     </div>
     {hasSource && !mobileControls && <div className="screen-stage-actions screen-stage-tools" hidden={isFullscreen}>
-      {pipAllowed && <button type="button" className="screen-stage-pip" aria-label={pipKind ? t('screen.pipReturn') : t('screen.pip')} title={pipKind ? t('screen.pipReturn') : t('screen.pip')} aria-pressed={Boolean(pipKind)} disabled={pipBusy || remoteRequested || remoteActive || (sourcePending && !pipKind)} onClick={() => { void togglePip(); }}>
+      {pipAllowed && <button type="button" className="screen-stage-pip" aria-label={pipKind ? t('screen.pipReturn') : t('screen.pip')} title={pipKind ? t('screen.pipReturn') : t('screen.pip')} aria-pressed={Boolean(pipKind)} disabled={pipBusy || (!pipKind && (remoteRequested || remoteActive || sourcePending))} onClick={() => { void togglePip(); }}>
         <PictureInPicture2 size={17} strokeWidth={2} aria-hidden="true" /><span>{pipKind ? t('screen.pipReturnAction') : t('screen.pipAction')}</span>
       </button>}
       <button ref={fullscreenButtonRef} type="button" className="screen-stage-fullscreen" disabled={pipBusy} aria-label={t('screen.fullscreen')} title={t('screen.fullscreen')} onClick={() => { void toggleFullscreen(); }}>

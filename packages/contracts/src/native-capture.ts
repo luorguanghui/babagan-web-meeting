@@ -40,6 +40,7 @@ export interface NativeCaptureFormat {
   nativeCodecs?: NativeVideoCodec[];
   /** Codecs available on a capture-bound GStreamer WebRTC sender. */
   nativeRtpCodecs?: NativeVideoCodec[];
+  hevcDataChannel?: true;
 }
 /** A capture lease with no raw pixel records. The selected screen is captured by the native RTP sender. */
 export interface NativeCaptureGpuFormat extends Omit<NativeCaptureFormat, 'format'> { format: 'D3D11'; }

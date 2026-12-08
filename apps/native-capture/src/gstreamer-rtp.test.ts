@@ -151,6 +151,15 @@ it('carries bounded clipboard messages in both directions through the native RTP
     expect(JSON.parse(record.subarray(5).toString('utf8'))).toEqual(command);
     stdout.write(JSON.stringify(command) + '\n');
     expect(socket.send).toHaveBeenLastCalledWith(JSON.stringify(command));
+    const clipboard = { type: 'control', message: JSON.stringify({ type: 'clipboard-write',
+      id: '3b907392-8626-4dc3-93c7-e24c8efe6f9c', requestId: 'bbb4c2e2-e3fa-4ae4-8eb2-39364858a54d',
+      text: '会议'.repeat(3000) }) };
+    expect(Buffer.byteLength(clipboard.message)).toBeGreaterThan(16_384);
+    writes.length = 0;
+    send(clipboard);
+    expect(JSON.parse(Buffer.concat(writes).subarray(5).toString('utf8'))).toEqual(clipboard);
+    stdout.write(JSON.stringify(clipboard) + '\n');
+    expect(socket.send).toHaveBeenLastCalledWith(JSON.stringify(clipboard));
     send({ type: 'control', message: 'a'.repeat(16_385) });
     expect(socket.close).toHaveBeenCalled();
   } finally {

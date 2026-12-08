@@ -20,7 +20,9 @@ GStreamer 通过对应的 RTP payloader 和 `webrtcbin` 发送标准媒体轨。
 
 系统声音来自用户在选源窗口授权的音轨。网页复用 Opus 编码，把带时间戳的音频块交给同一个 GStreamer 媒体会话。键鼠走独立的远控 DataChannel 并沿用本机授权。远控仅在 ICE 选中的两端都是直连候选时开放。
 
-原生自动模式按已探测的 D3D11 NVENC 编码器和 RTP payloader 尝试 AV1、H.265、H.264。HEVC 优先模式先试 H.265。观看端拒绝某种 RTP 格式时尝试下一种，原生管线运行失败时使用浏览器 RTP 兜底。旧版助手仍可使用 FFmpeg/NVENC 加 GStreamer RTP。RTC 面板分别列出实际视频编码格式、编码器和媒体传输协议。
+原生自动模式按已探测的 D3D11 NVENC 编码器和 RTP payloader 尝试 AV1、H.265、H.264。HEVC 优先模式按 H.265、H.264、AV1 的顺序尝试。Android 观看端会用 WebRTC 解码能力检查 1080p60 的 AV1。浏览器未确认 AV1 可流畅且高效解码时，观看端优先使用双方共同支持的其他格式，或拒绝仅提供 AV1 的原生提议以触发下一种编码。原生管线运行失败时使用浏览器 RTP 兜底。旧版助手仍可使用 FFmpeg/NVENC 加 GStreamer RTP。RTC 面板分别列出实际视频编码格式、编码器和媒体传输协议。
+
+共享端选择 HEVC 优先且采集助手支持 HEVC 数据通道时，拒绝 H.265 RTP 的 Windows 观看端可在 WebCodecs 能力检查通过后请求该通道。NVENC 使用原有已授权的屏幕，只有该观看者的视频改走 WebRTC 数据通道，电脑声音走同一连接的 Opus RTP。数据通道直连从不超过 4 Mbps 的发送预算起步，再按接收反馈和发送队列调节，总码率受共享设置限制。编码或解码失败、持续丢失动态画面时继续尝试 H.264 或其他剩余的编码。验收时对照两端的 `actualVideo`，它会记录 `H265`、`nvenc` 和 `webrtc-datachannel`。
 
 ## 码率恢复与诊断
 
@@ -53,7 +55,7 @@ pnpm --filter '@meeting/native-capture' build
 node apps/native-capture/diagnostics/cold-nvenc.mjs --gstreamer-rtp --routes=direct --codecs=av1 --repeats=1 --viewers=2 --seconds=14 --audio --remote-control
 ```
 
-`--remote-control` 使用正常浏览器授权流程及隔离的 Windows 宿主测试替身，交付测试输入，避免移动实机鼠标。对支持 H.265 RTP 的浏览器可用 `--codecs=h265`。如果浏览器的 SDP 拒绝 H.265，可加 `--expect-rtp-codec=av1` 验证仍走 GStreamer AV1。
+`--remote-control` 使用正常浏览器授权流程及隔离的 Windows 宿主测试替身，交付测试输入，避免移动实机鼠标。对支持 H.265 RTP 的浏览器可用 `--codecs=h265`。如果浏览器的 SDP 拒绝 H.265，可加 `--expect-rtp-codec=h264` 验证经 GStreamer 回退到 H.264。
 
 构建前编译依赖的 contracts 包。向桌面构建脚本同时传入发布序号和便携 GStreamer 目录，生成包含 GStreamer 与混合 GPU 桥接的 ZIP 和安装器。下面用 Windows 0.1.33 的参数做本机构建验证。正式发布前核对稳定清单，使用更高且尚未发布的序号。签名步骤沿用构建时的同一序号。 [签名发布流程](client-releases.md#构建和签名-windows-下一版本)
 

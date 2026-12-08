@@ -84,9 +84,9 @@ function cursorTypeFromShape(shape: RemoteCursorShape): number {
 }
 
 interface ViewerLink {
-  channel: RTCDataChannel;
-  motionChannel?: RTCDataChannel;
-  pc: RTCPeerConnection;
+  channel: ViewerControlChannel;
+  motionChannel?: ViewerControlChannel;
+  pc: ViewerControlPeer;
   getStream: () => MediaStream | undefined;
   supportsLocalCursor: boolean;
   advertised: boolean;
@@ -158,7 +158,7 @@ export class RemoteControlViewer {
   private textFocus?: { sequence: number; deadline: number; stream: MediaStream; apply(point: RemotePosition): void };
 
   constructor(private readonly options: {
-    onTransportLost?: (peer: RTCPeerConnection) => void;
+    onTransportLost?: (peer: ViewerControlPeer) => void;
     onFirstInput?: (stage: 'sent' | 'confirmed') => void;
     /** Personal sessions resume without treating a lost peer as an explicit user stop. */
     preserveSessionOnTransportLoss?: boolean;
@@ -199,7 +199,7 @@ export class RemoteControlViewer {
     return this.gameCursorOnly ? 'hidden' : this.presentedCursorMode.shape;
   };
   subscribe = (listener: () => void) => { this.listeners.add(listener); return () => this.listeners.delete(listener); };
-  isEngagedOn = (peer: RTCPeerConnection): boolean => this.link?.pc === peer && this.id !== undefined;
+  isEngagedOn = (peer: ViewerControlPeer): boolean => this.link?.pc === peer && this.id !== undefined;
   matchesStream(stream: MediaStream | undefined): boolean { return Boolean(stream && stream === this.link?.getStream()); }
 
   hasOpenChannelFor(stream: MediaStream): boolean {
@@ -213,9 +213,9 @@ export class RemoteControlViewer {
     else if (!this.id) this.updateIdle(this.status?.reason);
   }
 
-  attach(channel: RTCDataChannel, pc: RTCPeerConnection, getStream: () => MediaStream | undefined,
+  attach(channel: ViewerControlChannel, pc: ViewerControlPeer, getStream: () => MediaStream | undefined,
     { supportsLocalCursor = false, motionChannel, initialAvailability = false }: {
-      supportsLocalCursor?: boolean; motionChannel?: RTCDataChannel; initialAvailability?: boolean
+      supportsLocalCursor?: boolean; motionChannel?: ViewerControlChannel; initialAvailability?: boolean
     } = {}): () => void {
     this.link?.dispose();
     const dispose = () => detach(false);
@@ -254,9 +254,9 @@ export class RemoteControlViewer {
       const move = this.pendingMove ?? (motionChannel?.readyState === 'closed' ? this.lastFastMove : undefined);
       if (move) this.sendInput(move);
     };
-    const receive = (event: MessageEvent) => {
+    const receive = (event: Event) => {
       if (this.link !== link) return;
-      const message = parseRemoteControlMessage(event.data);
+      const message = parseRemoteControlMessage((event as MessageEvent).data);
       if (!message) return;
       if (message.type === 'availability') {
         link.advertised = message.available;
@@ -809,7 +809,7 @@ export class RemoteControlViewer {
     }
   }
 
-  private waitForLowChannelBuffer(channel: RTCDataChannel): Promise<void> {
+  private waitForLowChannelBuffer(channel: ViewerControlChannel): Promise<void> {
     if (channel.bufferedAmount === 0 || channel.readyState !== 'open') return Promise.resolve();
     return new Promise(resolve => {
       const done = () => {
@@ -1198,3 +1198,4 @@ export class RemoteControlViewer {
     for (const listener of this.listeners) listener();
   }
 }
+import type { ViewerControlChannel, ViewerControlPeer } from './native-screen-peer.js';

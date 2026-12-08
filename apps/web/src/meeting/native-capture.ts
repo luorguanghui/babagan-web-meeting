@@ -134,6 +134,7 @@ function parseFormat(message: Record<string, unknown>, frameRate: number,
     ...(statsId && message.rawFrameRateControl === true ? { rawFrameRateControl: true as const } : {}),
     ...(nativeCodecs ? { nativeCodecs } : {}),
     ...(nativeRtpCodecs?.length ? { nativeRtpCodecs } : {}),
+    ...(message.hevcDataChannel === true && nativeRtpCodecs?.includes('h265') ? { hevcDataChannel: true as const } : {}),
     ...(statsId && message.nativeEncoder === 'h264_nvenc' ? { nativeEncoder: 'h264_nvenc' as const } : {}) };
 }
 
@@ -418,7 +419,7 @@ function openGpuRtpTrack(connection: NativeCaptureConnection, frameRate: 30 | 60
         nativeSources.set(track, format.source);
         if (maxVideoHeight) nativeVideoHeights.set(track, maxVideoHeight);
         nativeRtpSources.set(track, { codecs: format.nativeRtpCodecs, signal: lifetime.signal,
-          maxVideoHeight,
+          maxVideoHeight, hevcDataChannel: format.hevcDataChannel,
           ...(constraints ? { setRawFrameRate } : { openBrowserVideo }),
           open: () => new WebSocket(endpoint, [NATIVE_RTP_PROTOCOL, `auth.${connection.token}`]) });
         if (!constraints) {
@@ -502,6 +503,7 @@ export function openNativeVideoTrack(connection: NativeCaptureConnection, frameR
                   const rtpChannel = format.rawFrameRateControl && socket instanceof NativeHttpChannel ? socket : undefined;
                   const endpoint = `ws://127.0.0.1:${connection.port}/rtp/${format.statsId}`;
                   nativeRtpSources.set(track, { codecs: format.nativeRtpCodecs, signal: lifetime.signal,
+                    hevcDataChannel: format.hevcDataChannel,
                     ...(rtpChannel ? { setRawFrameRate: (rate: NativeCaptureRawFrameRate) => rtpChannel.setRawFrameRate(rate) } : {}),
                     open: () => (deps.createRtpSocket ?? ((url, protocols) => new WebSocket(url, protocols)))(
                       endpoint, [NATIVE_RTP_PROTOCOL, `auth.${connection.token}`]) });

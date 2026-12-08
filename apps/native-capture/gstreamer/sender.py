@@ -25,6 +25,7 @@ if __name__ == '__main__' and sys.flags.isolated:
 
 import gpu_video
 from cursor_bitmap import CursorBitmap
+from hevc_data_channel import HEVC_START_BITRATE, HevcDataChannel
 
 MAX_RECORD = 2 * 1024 * 1024 + 9
 MAX_COMMAND_BYTES = 256 * 1024
@@ -1077,7 +1078,7 @@ class Events:
         self.writer.start()
 
     def emit(self, kind, **fields):
-        encoded = json.dumps({'type': kind, **fields}, separators=(',', ':')).encode('utf-8') + b'\n'
+        encoded = json.dumps({'type': kind, **fields}, separators=(',', ':'), ensure_ascii=False).encode('utf-8') + b'\n'
         if len(encoded) > MAX_COMMAND_BYTES:
             raise ValueError('Sender event exceeds protocol limit')
         self.pending.put_nowait(encoded)
@@ -1323,6 +1324,8 @@ class Sender:
         self.video_recovery_reset = False
         self.last_video_rate_reset = -float('inf')
         self.hevc_track = None
+        self.hevc_data_channel = None
+        self.last_hevc_video_us = None
         self.clock_offset = None
         self.last_pts = {}
         self.waiting_for_key = True
@@ -1556,6 +1559,9 @@ class Sender:
                 or fps not in (30, 60)):
             raise ValueError('Unsupported native capture dimensions')
         codec = options['codec']
+        hevc_data_channel = options.get('hevcDataChannel') is True
+        if hevc_data_channel and codec != 'h265':
+            raise ValueError('The WebCodecs data channel requires HEVC')
         parser_name, pay_name, encoding, media_caps = CODECS[codec]
         self.codec = codec
         self.fps = fps
@@ -1568,8 +1574,8 @@ class Sender:
         self.allow_relay_control = options.get('allowRelayControl') is True
         if policy not in ('all', 'relay'):
             raise ValueError('Unsupported ICE transport policy')
-        self.initial_wire_bitrate = min(self.requested_bitrate,
-                                        RELAY_START_BITRATE if policy == 'relay' else INITIAL_PROBE_BITRATE)
+        start_bitrate = HEVC_START_BITRATE if hevc_data_channel else INITIAL_PROBE_BITRATE
+        self.initial_wire_bitrate = min(self.requested_bitrate, RELAY_START_BITRATE if policy == 'relay' else start_bitrate)
         if policy == 'relay':
             self.peer.set_property('ice-transport-policy', self.webrtc.WebRTCICETransportPolicy.RELAY)
         uplink_ipv4s, nice_local_ips, uplink_families = _discover_windows_physical_ips()
@@ -1589,7 +1595,7 @@ class Sender:
         self.peer.connect('on-negotiation-needed', lambda *_: self.glib.idle_add(self.create_offer))
         for name in ('connection-state', 'ice-connection-state', 'ice-gathering-state'):
             self.peer.connect('notify::' + name, lambda *_: self.glib.idle_add(self.transport_changed))
-        add_twcc = gst.ElementFactory.find('rtpgccbwe') is not None
+        add_twcc = not hevc_data_channel and gst.ElementFactory.find('rtpgccbwe') is not None
         if add_twcc:
             self.peer.connect('request-aux-sender', self.make_congestion)
 
@@ -1598,7 +1604,7 @@ class Sender:
             handle = gpu['monitorHandle']
             if not isinstance(handle, str) or not handle.isascii() or not handle.isdecimal() or not 0 < int(handle) < 2**64:
                 raise ValueError('Invalid authorized DXGI output')
-            self.video_bitrate = self.video_budget(self.initial_wire_bitrate if add_twcc else self.requested_bitrate)
+            self.video_bitrate = self.video_budget(self.initial_wire_bitrate if add_twcc or hevc_data_channel else self.requested_bitrate)
             self.gpu_video = gpu_video.create(gst, self.pipeline, codec=codec, width=width, height=height, fps=fps,
                                               bitrate_bps=self.video_bitrate, monitor_handle=int(handle),
                                               secure_capture=gpu.get('secureCapture'))
@@ -1612,17 +1618,29 @@ class Sender:
             self.video_source.get_static_pad('src').add_probe(gst.PadProbeType.EVENT_UPSTREAM, self.upstream_video)
             video_elements = (self.video_source,)
         parser = self.make(parser_name)
-        pay = self.make(pay_name)
-        pay.set_property('pt', VIDEO_PAYLOAD)
-        pay.set_property('mtu', RTP_VIDEO_MTU)
-        if codec in ('h264', 'h265'):
-            pay.set_property('config-interval', -1)
-            gst.util_set_object_arg(pay, 'aggregate-mode', 'zero-latency')
-        profile = ',packetization-mode=(string)1' if codec == 'h264' else ''
-        track = self.attach_track((*video_elements, parser, pay),
-                                  'video', encoding, VIDEO_PAYLOAD, 90000, profile, add_twcc)
-        if codec == 'h265':
-            self.hevc_track = track
+        if hevc_data_channel:
+            parser.set_property('config-interval', -1)
+            sink = self.make('appsink')
+            sink.set_property('caps', gst.Caps.from_string(media_caps))
+            sink.set_property('sync', False)
+            sink.set_property('async', False)
+            sink.set_property('max-buffers', 3)
+            gst.util_set_object_arg(sink, 'leaky-type', 'downstream')
+            elements = (*video_elements, parser, sink)
+            if not all(source.link(target) for source, target in zip(elements, elements[1:])):
+                raise ValueError('HEVC data channel encoder pipeline could not link')
+        else:
+            pay = self.make(pay_name)
+            pay.set_property('pt', VIDEO_PAYLOAD)
+            pay.set_property('mtu', RTP_VIDEO_MTU)
+            if codec in ('h264', 'h265'):
+                pay.set_property('config-interval', -1)
+                gst.util_set_object_arg(pay, 'aggregate-mode', 'zero-latency')
+            profile = ',packetization-mode=(string)1' if codec == 'h264' else ''
+            track = self.attach_track((*video_elements, parser, pay),
+                                      'video', encoding, VIDEO_PAYLOAD, 90000, profile, add_twcc)
+            if codec == 'h265':
+                self.hevc_track = track
         if self.audio_enabled:
             self.audio_source = self.source('audio/x-opus,channel-mapping-family=0,rate=48000,channels=2', 10)
             opus = self.make('rtpopuspay')
@@ -1635,6 +1653,8 @@ class Sender:
         bus.connect('message::latency', self.recalculate_latency)
         if self.pipeline.set_state(gst.State.PLAYING) == gst.StateChangeReturn.FAILURE:
             raise ValueError('GStreamer capture pipeline could not start')
+        if hevc_data_channel:
+            self.hevc_data_channel = HevcDataChannel(self, sink)
         if self.gpu_video is not None:
             self.gpu_video.start_secure_bridge()
         if options.get('remoteControl') is True and (policy == 'all' or self.allow_relay_control):
@@ -1950,6 +1970,8 @@ class Sender:
             self.congestion.set_property('estimated-bitrate', relay_cap)
 
     def wire_budget(self):
+        if self.hevc_data_channel is not None:
+            return min(self.requested_bitrate, self.hevc_data_channel.target_bitrate)
         if self.congestion is None:
             return self.requested_bitrate
         return min(self.requested_bitrate, self.congestion.get_property('estimated-bitrate'))
@@ -1993,7 +2015,7 @@ class Sender:
             elif 10 * video >= 11 * self.video_bitrate and not self.video_increase_pending:
                 self.video_increase_pending = True
                 self.glib.timeout_add(300, self.apply_video_increase)
-        elif self.congestion is not None and target != self.last_estimate and target > 0:
+        elif (self.congestion is not None or self.hevc_data_channel is not None) and target != self.last_estimate and target > 0:
             self.last_estimate = target
             self.events.emit('estimated-bitrate', bitsPerSecond=target)
         return False
@@ -2186,7 +2208,8 @@ class Sender:
     def local_description_set(self, promise, sdp):
         if not self.description_succeeded(promise, 'local-description'):
             return self.fail('GStreamer could not set its RTP offer')
-        if self.channel is not None and self.gpu_video is not None and self.gpu_video.cursor_separation_supported:
+        if (self.hevc_data_channel is None and self.channel is not None
+                and self.gpu_video is not None and self.gpu_video.cursor_separation_supported):
             sdp = re.sub(r'(\r?\n)(?=m=)', lambda match: match[1] + CURSOR_SDP_ATTRIBUTE + match[1], sdp, count=1)
             self.cursor_offered = CURSOR_SDP_ATTRIBUTE in sdp.splitlines()
         if self.motion_channel is not None:
@@ -2204,11 +2227,16 @@ class Sender:
         result, message = self.sdp.SDPMessage.new_from_text(sdp)
         if result != self.sdp.SDPResult.OK:
             raise ValueError('Unable to parse SDP answer')
-        video = message.get_media(0)
-        if video is None or video.get_media() != 'video' or video.get_port() == 0:
-            self.fail('The viewer declined the native RTP video codec.')
-            return
-        needs_periodic_keyframe = self.gpu_video is not None and not self.has_keyframe_feedback(video)
+        if self.hevc_data_channel is not None:
+            sections = (message.get_media(index) for index in range(message.medias_len()))
+            if not any(section.get_media() == 'application' and section.get_port() != 0 for section in sections):
+                return self.fail('The viewer declined the HEVC data channel.')
+            needs_periodic_keyframe = False
+        else:
+            video = message.get_media(0)
+            if video is None or video.get_media() != 'video' or video.get_port() == 0:
+                return self.fail('The viewer declined the native RTP video codec.')
+            needs_periodic_keyframe = self.gpu_video is not None and not self.has_keyframe_feedback(video)
         answer = self.webrtc.WebRTCSessionDescription.new(self.webrtc.WebRTCSDPType.ANSWER, message)
         remote_cursor = self.cursor_offered and CURSOR_SDP_ATTRIBUTE in sdp.splitlines()
         remote_motion = self.motion_channel is not None and MOTION_SDP_ATTRIBUTE in sdp.splitlines()
@@ -2281,6 +2309,11 @@ class Sender:
 
     def poll_transport(self):
         self.transport_changed()
+        if self.hevc_data_channel is not None:
+            sent_us = self.hevc_data_channel.last_sent_us
+            if sent_us is not None and sent_us != self.last_hevc_video_us:
+                self.last_hevc_video_us = sent_us
+                self.events.emit('video-progress', runningTimeUs=sent_us)
         if self.video_payloader is not None:
             # Both GstRTPBasePayload and GstRtpBasePay2 publish this sequence
             # number. Sample on the GLib timer rather than on every RTP packet.
@@ -2294,9 +2327,24 @@ class Sender:
                         self.events.emit('video-progress', runningTimeUs=elapsed // 1000)
         return not self.failed
 
-    def refresh_selected_pair(self):
+    def media_ice_transport(self):
         dtls = self.video_rtp_sender.get_property('transport') if self.video_rtp_sender is not None else None
-        transport = dtls.get_property('transport') if dtls is not None else None
+        if self.hevc_data_channel is not None:
+            sctp = self.peer.get_property('sctp-transport')
+            dtls = sctp.get_property('transport') if sctp is not None else None
+        return dtls.get_property('transport') if dtls is not None else None
+
+    def ice_states(self):
+        # With only SCTP, webrtcbin's aggregate ICE state can stay at "new".
+        if self.hevc_data_channel is not None and self.answer_received:
+            transport = self.media_ice_transport()
+            if transport is not None:
+                return transport.get_property('state').value_nick, transport.get_property('gathering-state').value_nick
+        return (self.peer.get_property('ice-connection-state').value_nick,
+                self.peer.get_property('ice-gathering-state').value_nick)
+
+    def refresh_selected_pair(self):
+        transport = self.media_ice_transport()
         if transport != self.ice_transport:
             if self.ice_pair_handler is not None:
                 self.ice_transport.disconnect(self.ice_pair_handler)
@@ -2312,8 +2360,7 @@ class Sender:
         if self.failed:
             return False
         connection = self.peer.get_property('connection-state').value_nick
-        ice = self.peer.get_property('ice-connection-state').value_nick
-        gathering = self.peer.get_property('ice-gathering-state').value_nick
+        ice, gathering = self.ice_states()
         connected = connection == 'connected' and ice in ('connected', 'completed')
         self.ice_types = self.refresh_selected_pair() if connected else (None, None)
         self.direct = connected and is_direct_pair(*self.ice_types)
@@ -2356,7 +2403,7 @@ class Sender:
     def can_send_control(self):
         return (self.control_state == 'open'
                 and self.peer.get_property('connection-state').value_nick == 'connected'
-                and self.peer.get_property('ice-connection-state').value_nick in ('connected', 'completed')
+                and self.ice_states()[0] in ('connected', 'completed')
                 and self.control_pair_allowed(*self.refresh_selected_pair()))
 
     def update_channel(self):
@@ -2405,9 +2452,14 @@ def main():
             gst = load_gstreamer()[1]
             codecs = probe(gst)
             gpu_codecs = [codec for codec in gpu_video.probe(gst) if codec in codecs]
+            sink = gst.ElementFactory.make('appsink') if 'h265' in codecs else None
+            hevc_data_channel = sink is not None and all(sink.find_property(name) for name in ('leaky-type', 'dropped'))
         except (ImportError, ValueError, OSError):
-            codecs, gpu_codecs = [], []
-        print(json.dumps({'codecs': codecs, 'gpuCodecs': gpu_codecs}, separators=(',', ':')), flush=True)
+            codecs, gpu_codecs, hevc_data_channel = [], [], False
+        result = {'codecs': codecs, 'gpuCodecs': gpu_codecs}
+        if hevc_data_channel:
+            result['hevcDataChannel'] = True
+        print(json.dumps(result, separators=(',', ':')), flush=True)
         return 0
     events = Events()
     try:

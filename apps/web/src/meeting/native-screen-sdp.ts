@@ -40,6 +40,7 @@ export function withNativeScreenBitrateHints(sdp: string, maxBitrate: number): s
 
 const videoEncoderAttribute = 'a=x-babagan-rtp-video-encoder:';
 const nativeRtpRetryAttribute = 'a=x-babagan-native-rtp-retry:1';
+const hevcDataChannelAttribute = 'a=x-babagan-hevc-datachannel:1';
 type RtpVideoEncoder = 'nvenc' | 'browser';
 
 export function advertiseRtpVideoEncoder(sdp: string, encoder: RtpVideoEncoder): string {
@@ -53,6 +54,14 @@ export function advertiseNativeRtpRetry(sdp: string): string {
 
 export function supportsNativeRtpRetry(sdp: string): boolean {
   return sdp.split(/\r?\nm=/, 1)[0].split(/\r?\n/).includes(nativeRtpRetryAttribute);
+}
+
+export function advertiseHevcDataChannel(sdp: string): string {
+  return sdp.replace(/(\r?\n)(?=m=)/, `$1${hevcDataChannelAttribute}$1`);
+}
+
+export function supportsHevcDataChannel(sdp: string): boolean {
+  return sdp.split(/\r?\nm=/, 1)[0].split(/\r?\n/).includes(hevcDataChannelAttribute);
 }
 
 export function readRtpVideoEncoder(sdp: string): RtpVideoEncoder | undefined {
@@ -70,7 +79,7 @@ export function withIndependentNativeScreenAudio(sdp: string): string {
     : section).join('');
 }
 
-export function hasActiveMedia(sdp: string, kind: 'video' | 'audio', offer = false): boolean {
+export function hasActiveMedia(sdp: string, kind: 'video' | 'audio' | 'application', offer = false): boolean {
   const section = sdp.split(/\r?\nm=/).find(part => part.startsWith(`${kind} `));
   if (!section) return false;
   const port = Number(section.split(' ', 2)[1]?.split('/')[0]);

@@ -824,6 +824,12 @@ sudo bash scripts/restore.sh "$APP_DIR/var/backups/meetings-<UTC>.sqlite" "$APP_
 sudo docker logs --since 30m babagan-meeting-api-1 2>&1 | grep -F '"event":"screen_share_quality"'
 ```
 
+API 同时记录已转发的会议信令 `screen_share_sdp`。按 `meetingKey` 和 `viewerLinkKey` 对齐质量采样，再按 `generation` 配对 `description` 为 `offer` 和 `answer` 的记录。检查 `sdp` 中的 `m=video`、方向、RTP 编码和 FMTP 参数。H.265 应答的 `level-id` 或 `max-recv-level-id` 可与发送提议的级别比较。`m=video 0` 或 `a=inactive` 可定位被拒的视频应答。SDP 字段仅保留视频协商所需的字段。
+
+```bash
+sudo docker logs --since 30m babagan-meeting-api-1 2>&1 | grep -F '"event":"screen_share_sdp"'
+```
+
 用 `meetingKey` 和 `sourceKey` 找到同一房间的同一个共享者，再按样本 `at`（Unix 毫秒）对齐发送端和观看端。`traceId` 标识某一端的一次采集，`sequence` 是该端的批次序号，`link` 区分连接。浏览器缺失的指标或重建连接后的首个差分样本会省略。
 
 - 从 0.1.14 开始，`viewerLinkKey` 将同一观看者两端的样本关联起来。它在一次共享内跨重协商保留，观看者离开或共享结束后重新生成。先按它区分两台手机，再按 `at` 对齐。缺少新字段的旧客户端仍按原方式记录。

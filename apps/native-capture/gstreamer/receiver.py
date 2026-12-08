@@ -1,0 +1,538 @@
+"""Windows screen-share WebRTC receiver. Its stdin and stdout belong to the desktop host."""
+from collections import OrderedDict
+import json
+import math
+from pathlib import Path
+import sys
+from threading import Thread
+from time import perf_counter_ns
+
+if __name__ == '__main__' and sys.flags.isolated:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from sender import (CONTROL_LABEL, MOTION_LABEL, MAX_COMMAND_BYTES, MAX_REMOTE_CONTROL_MESSAGE_LENGTH,
+                    MAX_REMOTE_MOTION_MESSAGE_LENGTH, ice_uris, load_gstreamer)
+from receiver_window import ReceiverWindow
+
+
+class DecoderCatalog:
+    formats = {
+        'H265': ('rtph265depay', 'h265parse', 'd3d11h265dec', 'avdec_h265'),
+        'H264': ('rtph264depay', 'h264parse', 'd3d11h264dec', 'avdec_h264'),
+        'AV1': ('rtpav1depay', 'av1parse', 'd3d11av1dec', 'dav1ddec'),
+        'VP8': ('rtpvp8depay', None, 'd3d11vp8dec', 'vp8dec'),
+        'VP9': ('rtpvp9depay', 'vp9parse', 'd3d11vp9dec', 'vp9dec'),
+    }
+
+    def __init__(self, available):
+        self.available = available
+
+    def chain(self, codec):
+        return [name for name in self.formats[codec][:2] if name]
+
+    def decoders(self, codec):
+        return [name for name in self.formats[codec][2:] if self.available(name)]
+
+    def codecs(self):
+        return [codec for codec in self.formats if self.decoders(codec)
+                and all(self.available(name) for name in self.chain(codec))]
+
+
+class FrameTiming:
+    """Cumulative matched timings in seconds, with bounded storage for dropped frames."""
+    def __init__(self):
+        self.pending = OrderedDict()
+        self.count = 0
+        self.seconds = 0.0
+
+    def start(self, key, now):
+        if key not in self.pending:
+            self.pending[key] = now
+            if len(self.pending) > 512:
+                self.pending.popitem(last=False)
+
+    def finish(self, key, now):
+        start = self.pending.pop(key, None)
+        if start is not None:
+            self.count += 1
+            self.seconds += (now - start) / 1e9
+
+
+def plain_stats(source):
+    def camel_case(field):
+        first, *rest = field.split('-')
+        return first + ''.join(word.capitalize() for word in rest)
+
+    result = [{camel_case(key): value for key, value in stat.items()} for stat in source]
+    pairs = {stat.get('selectedCandidatePairId') for stat in result if stat.get('type') == 'transport'}
+    for stat in result:
+        if stat.get('type') == 'candidate-pair' and stat.get('id') in pairs:
+            stat['state'] = 'succeeded'
+    return result
+
+
+def stats_fields(structure):
+    fields = {}
+    for index in range(structure.n_fields()):
+        key = structure.nth_field_name(index)
+        if key.startswith('gst-'):
+            continue
+        value = structure.get_value(key)
+        if hasattr(value, 'value_nick'):
+            value = value.value_nick
+        if isinstance(value, (str, int, bool)) or isinstance(value, float) and math.isfinite(value):
+            fields[key] = value
+    return fields
+
+
+class Receiver:
+    def __init__(self, options, emit, failure, *, audio_sink=None):
+        self.glib, self.gst, self.rtp, self.sdp, self.webrtc = load_gstreamer()
+        import gi
+        gi.require_version('GstVideo', '1.0')
+        from gi.repository import GstVideo
+        self.video_overlay = GstVideo.VideoOverlay
+        self.emit = emit
+        self.failure = failure
+        self.audio_sink = audio_sink
+        owner = int(options['window'])
+        if not 0 < owner < 2 ** 64:
+            raise ValueError('Invalid receiver window')
+
+        self.catalog = DecoderCatalog(lambda name: self.gst.ElementFactory.find(name) is not None)
+        self.codecs = self.catalog.codecs()
+        for codec in self.codecs:
+            for name in self.catalog.decoders(codec):
+                rank = self.gst.Rank.PRIMARY + (100 if name.startswith('d3d11') else 50)
+                self.gst.ElementFactory.find(name).set_rank(rank)
+
+        self.pipeline = self.gst.Pipeline.new('babagan-screen-receiver')
+        self.peer = self.make('webrtcbin')
+        self.peer.set_property('bundle-policy', self.webrtc.WebRTCBundlePolicy.MAX_BUNDLE)
+        self.peer.set_property('latency', 80)
+        self.peer.set_property('ice-transport-policy',
+                               self.webrtc.WebRTCICETransportPolicy.RELAY if options['policy'] == 'relay'
+                               else self.webrtc.WebRTCICETransportPolicy.ALL)
+        self.configure_servers(options.get('iceServers', []))
+        self.peer.connect('on-ice-candidate', self.on_candidate)
+        for name in ('connection-state', 'ice-connection-state', 'ice-gathering-state'):
+            self.peer.connect('notify::' + name, lambda *_: self.glib.idle_add(self.publish_state))
+        self.peer.connect('pad-added', self.on_pad_added)
+        self.peer.connect('on-data-channel', lambda _, channel: channel.close())
+        self.peer.get_by_name('rtpbin').connect('new-jitterbuffer', self.on_jitterbuffer)
+
+        self.channels = {}
+        self.video = None
+        self.audio = None
+        self.audio_output = None
+        self.video_decoder = None
+        self.video_transceiver = None
+        self.decoded_frames = 0
+        self.frame_size = None
+        self.decode_timing = FrameTiming()
+        self.jitter = {}
+        self.visible = False
+        self.selected = False
+        self.volume = 1.0
+        self.last_state = None
+        self.rendered_before_visible = 0
+        self.rendered_while_visible = 0
+
+        self.bus = self.pipeline.get_bus()
+        self.bus.add_signal_watch()
+        self.bus.connect('message::error', self.pipeline_error)
+        self.bus.connect('message::latency', lambda *_: self.pipeline.recalculate_latency())
+        self.window = ReceiverWindow(owner, lambda: self.glib.idle_add(
+            self.failure, 'Could not move the native video surface'))
+        if self.pipeline.set_state(self.gst.State.PLAYING) == self.gst.StateChangeReturn.FAILURE:
+            self.window.close()
+            raise RuntimeError('GStreamer receiver could not start')
+
+    def make(self, name):
+        element = self.gst.ElementFactory.make(name)
+        if element is None:
+            raise RuntimeError('Missing GStreamer element ' + name)
+        self.pipeline.add(element)
+        return element
+
+    def configure_servers(self, servers):
+        stun = self.peer.get_property('stun-server')
+        for scheme, uri, _ in ice_uris(servers):
+            if scheme == 'stun':
+                if stun is None:
+                    self.peer.set_property('stun-server', uri)
+                    stun = uri
+            else:
+                self.peer.emit('add-turn-server', uri)
+
+    def on_candidate(self, _peer, index, candidate):
+        if candidate:
+            self.glib.idle_add(lambda: self.emit('candidate', candidate={'sdpMLineIndex': index, 'candidate': candidate}))
+
+    def publish_state(self):
+        state = tuple(self.peer.get_property(name).value_nick for name in (
+            'connection-state', 'ice-connection-state', 'ice-gathering-state'))
+        if self.last_state != state:
+            self.emit('state', connection=state[0], ice=state[1], gathering=state[2])
+            if state[2] == 'complete' and (self.last_state is None or self.last_state[2] != 'complete'):
+                self.emit('candidate', candidate=None)
+            self.last_state = state
+        return False
+
+    def promise(self, action, *args, extract=None):
+        promise = self.gst.Promise.new()
+        self.peer.emit(action, *args, promise)
+        if promise.wait() != self.gst.PromiseResult.REPLIED:
+            raise RuntimeError('GStreamer ' + action + ' did not complete')
+        reply = promise.get_reply()
+        if reply is not None and reply.has_field('error'):
+            raise RuntimeError('GStreamer ' + action + ' was rejected')
+        # The structure and the boxed SDP in it belong to the promise.
+        return extract(reply) if extract is not None else None
+
+    def description(self, action, sdp_type, text):
+        if not isinstance(text, str) or not 1 <= len(text) <= 65_536:
+            raise ValueError('Invalid receiver SDP')
+        status, message = self.sdp.SDPMessage.new_from_text(text)
+        if status != self.sdp.SDPResult.OK:
+            raise ValueError('Invalid receiver SDP text')
+        if sdp_type == self.webrtc.WebRTCSDPType.OFFER:
+            self.configure_video_preferences(message)
+        self.promise(action, self.webrtc.WebRTCSessionDescription.new(sdp_type, message))
+
+    def configure_video_preferences(self, message):
+        for index in range(message.medias_len()):
+            media = message.get_media(index)
+            if media.get_media() != 'video':
+                continue
+            allowed = self.gst.Caps.new_empty()
+            payloads, retransmission = set(), []
+            for i in range(media.formats_len()):
+                fmt = media.get_format(i)
+                if not fmt.isascii() or not fmt.isdecimal() or int(fmt) > 127:
+                    continue
+                caps = media.get_caps_from_media(int(fmt))
+                if caps is None or caps.is_empty():
+                    continue
+                structure = caps.get_structure(0).copy()
+                structure.set_name('application/x-rtp')
+                codec = (structure.get_string('encoding-name') or '').upper()
+                if codec in self.codecs:
+                    payloads.add(fmt)
+                    allowed.append_structure(structure)
+                elif codec == 'RTX':
+                    retransmission.append(structure)
+            if not payloads:
+                raise ValueError('The offer has no available native video decoder')
+            for structure in retransmission:
+                if str(structure.get_value('apt')) in payloads:
+                    allowed.append_structure(structure)
+            if self.video_transceiver is None:
+                self.video_transceiver = self.peer.emit('add-transceiver',
+                    self.webrtc.WebRTCRTPTransceiverDirection.RECVONLY, allowed)
+            else:
+                self.video_transceiver.set_property('codec-preferences', allowed)
+            self.video_transceiver.set_property('do-nack', True)
+            return
+        raise ValueError('The offer has no video track')
+
+    def on_pad_added(self, _peer, pad):
+        caps = pad.get_current_caps()
+        if not caps or caps.is_empty():
+            return
+        caps = caps.get_structure(0)
+        media, codec = caps.get_string('media'), (caps.get_string('encoding-name') or '').upper()
+        try:
+            if media == 'video' and codec in self.codecs and self.video is None:
+                self.attach_video(pad, codec, caps)
+            if media == 'audio' and codec == 'OPUS' and self.audio is None:
+                self.attach_audio(pad)
+        except (RuntimeError, self.glib.Error) as error:
+            self.glib.idle_add(self.failure, str(error))
+
+    def attach_video(self, pad, codec, caps):
+        self.video_ssrc = caps.get_value('ssrc')
+        self.video = self.make('d3d11videosink')
+        self.video.set_property('enable-navigation-events', False)
+        self.video.set_property('force-aspect-ratio', True)
+        self.video.set_property('enable-last-sample', True)
+        self.video.set_property('qos', True)
+        self.video.set_property('max-lateness', 25 * self.gst.MSECOND)
+        self.video_overlay.set_window_handle(self.video, self.window.hwnd)
+        decoder = self.make('decodebin')
+        decoder.connect('element-added', self.on_decoder_element)
+        decoder.connect('pad-added', lambda _, source: self.link_pad(source, self.video))
+        depay_chain = [self.make(name) for name in self.catalog.chain(codec)]
+        if depay_chain[0].find_property('request-keyframe') is not None:
+            depay_chain[0].set_property('request-keyframe', True)
+        # Delay real-time playback on the shared clock. The jitter buffer is inside webrtcbin.
+        chain = [self.make('queue'), *depay_chain, decoder]
+        self.link_track(pad, chain, self.video)
+
+    def on_decoder_element(self, _bin, element):
+        factory = element.get_factory()
+        if factory is None or 'Decoder/Video' not in (factory.get_metadata('klass') or ''):
+            return
+        self.video_decoder = factory.get_name()
+        element.get_static_pad('sink').add_probe(self.gst.PadProbeType.BUFFER, self.measure_decode, True)
+        element.get_static_pad('src').add_probe(self.gst.PadProbeType.BUFFER, self.measure_decode, False)
+
+    def measure_decode(self, pad, info, entering):
+        pts = info.get_buffer().pts
+        now = perf_counter_ns()
+        if entering:
+            self.decode_timing.start(pts, now)
+        else:
+            self.decode_timing.finish(pts, now)
+            self.decoded_frames += 1
+            caps = pad.get_current_caps()
+            if caps is not None and not caps.is_empty():
+                shape = caps.get_structure(0)
+                size = shape.get_value('width'), shape.get_value('height')
+                if size != self.frame_size:
+                    self.frame_size = size
+                    self.glib.idle_add(lambda: self.emit('video', width=size[0], height=size[1]))
+        return self.gst.PadProbeReturn.OK
+
+    def attach_audio(self, pad):
+        self.audio = self.make('volume')
+        self.apply_volume()
+        sink_name = self.audio_sink or ('wasapi2sink' if self.gst.ElementFactory.find('wasapi2sink') else 'wasapisink')
+        self.audio_output = self.make(sink_name)
+        self.audio_output.set_property('enable-last-sample', True)
+        chain = [self.make(name) for name in ('queue', 'rtpopusdepay', 'opusdec', 'audioconvert', 'audioresample')]
+        self.link_track(pad, [*chain, self.audio, self.audio_output])
+
+    def link_pad(self, pad, sink):
+        if pad.link(sink.get_static_pad('sink')) != self.gst.PadLinkReturn.OK:
+            self.glib.idle_add(self.failure, 'Could not link the incoming screen media')
+
+    def link_track(self, pad, chain, tail=None):
+        for left, right in zip(chain, chain[1:]):
+            if not left.link(right):
+                raise RuntimeError('Could not build the native screen playback pipeline')
+        for element in reversed(chain + ([tail] if tail is not None else [])):
+            if not element.sync_state_with_parent():
+                raise RuntimeError('Could not start the native screen playback pipeline')
+        self.link_pad(pad, chain[0])
+        self.glib.idle_add(self.recalculate_latency)
+
+    def recalculate_latency(self):
+        self.pipeline.recalculate_latency()
+        return False
+
+    def on_jitterbuffer(self, _rtpbin, jitterbuffer, _session, ssrc):
+        timing = FrameTiming()
+        self.jitter[ssrc] = timing
+        for side, entering in (('sink', True), ('src', False)):
+            jitterbuffer.get_static_pad(side).add_probe(self.gst.PadProbeType.BUFFER, self.measure_jitter,
+                                                        timing, entering)
+
+    def measure_jitter(self, _pad, info, timing, entering):
+        ok, packet = self.rtp.RTPBuffer.map(info.get_buffer(), self.gst.MapFlags.READ)
+        if ok:
+            stamp, marker = packet.get_timestamp(), packet.get_marker()
+            packet.unmap()
+            if entering:
+                timing.start(stamp, perf_counter_ns())
+            elif marker:
+                timing.finish(stamp, perf_counter_ns())
+        return self.gst.PadProbeReturn.OK
+
+    def stats(self):
+        def collect(reply):
+            if reply is None:
+                return []
+            return [stats_fields(value) for i in range(reply.n_fields())
+                    if isinstance(value := reply.get_value(reply.nth_field_name(i)), self.gst.Structure)]
+
+        report = plain_stats(self.promise('get-stats', None, extract=collect))
+        if self.video is None:
+            return report
+        rendered = self.video.get_property('stats')
+        video = next((stat for stat in report if stat.get('type') == 'inbound-rtp'
+                      and stat.get('ssrc') == self.video_ssrc), None)
+        if video is None:
+            return report
+        timing = self.jitter.get(self.video_ssrc)
+        video.update(kind='video', framesDecoded=self.decoded_frames,
+                     decoderImplementation=self.video_decoder,
+                     totalDecodeTime=self.decode_timing.seconds, decodeTimeSamples=self.decode_timing.count,
+                     powerEfficientDecoder=bool(self.video_decoder and self.video_decoder.startswith('d3d11')),
+                     framesDropped=rendered.get_value('dropped'),
+                     framesRendered=self.rendered_while_visible +
+                     (max(0, rendered.get_value('rendered') - self.rendered_before_visible) if self.visible else 0))
+        if timing is not None:
+            video.update(jitterBufferDelay=timing.seconds, jitterBufferEmittedCount=timing.count)
+        if self.frame_size:
+            video.update(frameWidth=self.frame_size[0], frameHeight=self.frame_size[1])
+        if self.visible and self.audio_output is not None:
+            # These are media positions at the two native sinks. They do not
+            # include monitor scanout or the audio device's physical output delay.
+            video_sample = self.video.get_property('last-sample')
+            audio_sample = self.audio_output.get_property('last-sample')
+            if video_sample is not None and audio_sample is not None:
+                video_pts, audio_pts = video_sample.get_buffer().pts, audio_sample.get_buffer().pts
+                if video_pts != self.gst.CLOCK_TIME_NONE and audio_pts != self.gst.CLOCK_TIME_NONE:
+                    video['nativeAudioVideoOffsetMs'] = (audio_pts - video_pts) / self.gst.MSECOND
+        return report
+
+    def create_channel(self, channel_id):
+        label, ordered = {24: (CONTROL_LABEL, True), 25: (MOTION_LABEL, False)}[channel_id]
+        configuration = self.gst.Structure.new_empty('application/data-channel')
+        for key, value in (('negotiated', True), ('ordered', ordered), ('id', channel_id)):
+            configuration.set_value(key, value)
+        if not ordered:
+            configuration.set_value('max-retransmits', 0)
+        channel = self.peer.emit('create-data-channel', label, configuration)
+        if channel is None:
+            raise RuntimeError('Unable to create remote-control data channel')
+        self.channels[channel_id] = channel
+        for signal in ('on-open', 'on-close', 'on-error', 'on-buffered-amount-low'):
+            channel.connect(signal, lambda *_, ident=channel_id: self.glib.idle_add(self.channel_state, ident))
+        channel.connect('on-message-string', self.channel_message, channel_id)
+
+    def channel_state(self, channel_id):
+        channel = self.channels[channel_id]
+        self.emit('channel', channel=channel_id, state=channel.get_property('ready-state').value_nick,
+                  buffered=channel.get_property('buffered-amount'))
+        return False
+
+    def channel_message(self, _channel, message, channel_id):
+        limit = MAX_REMOTE_MOTION_MESSAGE_LENGTH if channel_id == 25 else MAX_REMOTE_CONTROL_MESSAGE_LENGTH
+        if isinstance(message, str) and len(message) <= limit and (channel_id != 25 or message.isascii()):
+            self.glib.idle_add(lambda: self.emit('message', channel=channel_id, data=message))
+
+    def send_channel(self, channel_id, data):
+        channel = self.channels[channel_id]
+        limit = MAX_REMOTE_MOTION_MESSAGE_LENGTH if channel_id == 25 else MAX_REMOTE_CONTROL_MESSAGE_LENGTH
+        if not isinstance(data, str) or len(data) > limit or (channel_id == 25 and not data.isascii()):
+            raise ValueError('Invalid data channel message')
+        if channel.get_property('ready-state').value_nick != 'open' or not channel.send_string_full(data):
+            raise RuntimeError('Remote-control data channel could not send')
+        return channel.get_property('buffered-amount')
+
+    def select(self, request):
+        self.selected = request['selected'] is True
+        layout = request.get('layout') if self.selected else None
+        visible = layout is not None
+        if visible != self.visible and self.video is not None:
+            rendered = self.video.get_property('stats').get_value('rendered')
+            if visible:
+                self.rendered_before_visible = rendered
+            else:
+                self.rendered_while_visible += max(0, rendered - self.rendered_before_visible)
+        self.visible = visible
+        self.window.update(layout)
+        self.volume = min(1.0, max(0.0, float(request['volume'])))
+        self.apply_volume()
+
+    def apply_volume(self):
+        if self.audio is not None:
+            self.audio.set_property('volume', self.volume if self.selected else 0.0)
+
+    def command(self, request):
+        action = request['type']
+        if action == 'offer':
+            self.description('set-remote-description', self.webrtc.WebRTCSDPType.OFFER, request['sdp'])
+        elif action == 'answer':
+            return self.promise('create-answer', None, extract=lambda reply: reply.get_value('answer').sdp.as_text())
+        elif action == 'local':
+            self.description('set-local-description', self.webrtc.WebRTCSDPType.ANSWER, request['sdp'])
+        elif action == 'candidate':
+            candidate = request.get('candidate')
+            if candidate is None or candidate.get('candidate') == '':
+                self.peer.emit('add-ice-candidate', 0, None)
+            elif (type(candidate['sdpMLineIndex']) is int and 0 <= candidate['sdpMLineIndex'] < 16
+                  and candidate['candidate'].startswith('candidate:') and len(candidate['candidate']) <= 2048):
+                self.peer.emit('add-ice-candidate', candidate['sdpMLineIndex'], candidate['candidate'])
+            else:
+                raise ValueError('Invalid receiver candidate')
+        elif action == 'stats':
+            return self.stats()
+        elif action == 'select':
+            self.select(request)
+        elif action == 'channel':
+            self.create_channel(request['channel'])
+        elif action == 'data':
+            return self.send_channel(request['channel'], request['data'])
+        elif action == 'close-channel':
+            self.channels[request['channel']].close()
+        else:
+            raise ValueError('Invalid receiver command')
+
+    def pipeline_error(self, _bus, message):
+        error, _ = message.parse_error()
+        print(f'GStreamer receiver error {error.domain}/{error.code} from {message.src.get_name()}',
+              file=sys.stderr, flush=True)
+        self.failure('GStreamer receiver pipeline error')
+
+    def close(self):
+        self.pipeline.set_state(self.gst.State.NULL)
+        self.bus.remove_signal_watch()
+        self.window.close()
+
+
+def main():
+    def read():
+        line = sys.stdin.buffer.readline(MAX_COMMAND_BYTES + 1)
+        if len(line) > MAX_COMMAND_BYTES:
+            raise ValueError('Receiver request too large')
+        return json.loads(line) if line else None
+
+    def emit(event, **data):
+        print(json.dumps({'type': event, **data}, allow_nan=False), flush=True)
+        return False
+
+    try:
+        options = read()
+        if not isinstance(options, dict) or options.get('type') != 'start':
+            return 1
+        loop = None
+
+        def failure(message):
+            emit('error', message=message)
+            if loop is not None:
+                loop.quit()
+            return False
+
+        receiver = Receiver(options, emit, failure)
+        loop = receiver.glib.MainLoop()
+
+        def dispatch(request):
+            try:
+                result = receiver.command(request)
+                if 'id' in request:
+                    emit('reply', id=request['id'], ok=True, value=result)
+            except (ValueError, TypeError, KeyError, AttributeError, RuntimeError, receiver.glib.Error):
+                if 'id' in request:
+                    emit('reply', id=request['id'], ok=False)
+                elif request.get('type') == 'select':
+                    failure('The native video surface could not be updated')
+            return False
+
+        def receive():
+            while True:
+                try:
+                    request = read()
+                    if not isinstance(request, dict):
+                        break
+                except (UnicodeError, ValueError):
+                    break
+                receiver.glib.idle_add(dispatch, request)
+            receiver.glib.idle_add(loop.quit)
+
+        Thread(target=receive, daemon=True).start()
+        emit('ready')
+        try:
+            loop.run()
+        finally:
+            receiver.close()
+        return 0
+    except (OSError, ValueError, RuntimeError, KeyError):
+        emit('error', message='The native screen receiver could not start')
+        return 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

@@ -225,7 +225,8 @@ export async function createNativeCaptureServer(options: NativeCaptureServerOpti
           }
           clearGrant();
           const format: NativeCaptureGpuFormat = { type: 'format', format: 'D3D11', ...outputSize, frameRate, statsId: id,
-            source: { kind: 'sole-active-monitor', activeDisplayCount: 1, outputIndex: 0 }, nativeRtpCodecs, ...videoCapability };
+            source: { kind: 'sole-active-monitor', activeDisplayCount: 1, outputIndex: 0 }, nativeRtpCodecs, ...videoCapability,
+            ...(rtpCodecs?.hevcDataChannel && nativeRtpCodecs.includes('h265') ? { hevcDataChannel: true } : {}) };
           const rtp = new CaptureGstreamerRtpSessions(gstreamer, format, nativeRtpCodecs, {
             monitorHandle: monitor.handle,
             getSecureCapture: () => secureCaptureConfig,
@@ -299,6 +300,7 @@ export async function createNativeCaptureServer(options: NativeCaptureServerOpti
         const sender = new FrameSender(httpFrameTransport(response));
         const encoders = nativeCodecs.length ? new CaptureNvencStreams(ffmpeg, nativeCodecs, options.createEncoder) : undefined;
         const nativeRtpCodecs = nativeCodecs.filter(codec => rtpCodecs?.codecs.includes(codec));
+        const hevcCapability = rtpCodecs?.hevcDataChannel && nativeRtpCodecs.includes('h265') ? { hevcDataChannel: true as const } : {};
         const httpStats = { id, response, sender, encoders, rtp: undefined as CaptureGstreamerRtpSessions | undefined };
         const session = createCaptureSession({ ffmpeg, frameRate, sourcePolicy, spawnProcess: options.spawnProcess,
           secureCapture: secureCaptureConfig, outputSize,
@@ -309,10 +311,11 @@ export async function createNativeCaptureServer(options: NativeCaptureServerOpti
           onFormat: (format) => {
             if (encoders) encoders.format = format;
             if (grant && format.source && gstreamer && encoders && nativeRtpCodecs.length) {
-              httpStats.rtp = new CaptureGstreamerRtpSessions(gstreamer, format, nativeRtpCodecs, { encoders, allowRelayControl: grant.allowRelayControl });
+              httpStats.rtp = new CaptureGstreamerRtpSessions(gstreamer, { ...format, ...hevcCapability },
+                nativeRtpCodecs, { encoders, allowRelayControl: grant.allowRelayControl });
             }
             writeHttpFormat(response, { ...format, ...videoCapability, statsId: id, rawFrameRateControl: true, ...(encoders ? { nativeCodecs } : {}),
-              ...(httpStats.rtp ? { nativeRtpCodecs } : {}),
+              ...(httpStats.rtp ? { nativeRtpCodecs, ...hevcCapability } : {}),
               ...(nativeCodecs.includes('h264') ? { nativeEncoder: 'h264_nvenc' } : {}) });
           },
           onCaptureFrame: (stage) => sender.observeCaptureFrame(stage),

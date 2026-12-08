@@ -33,6 +33,7 @@ type ForwardedP2pMessage = P2pSignalMessage & { from: string };
 
 /** Client messages that carry a `to` target and are forwarded peer-to-peer. */
 type P2pSignalMessage = Extract<P2pClientMessage, { to: string }>;
+type P2pDescription = Extract<P2pSignalMessage, { type: 'offer' | 'answer' }>;
 
 /**
  * One P2P signaling connection inside a meeting room. Owns the socket-side
@@ -62,6 +63,7 @@ export class P2pSignalingSession {
   private readonly clock: { now(): number };
   private readonly heartbeatTimeoutMs: number;
   private readonly messageRateLimit: { max: number; windowMs: number };
+  private readonly onRelayedDescription?: (description: P2pDescription) => void;
 
   private heartbeatTimer: NodeJS.Timeout | undefined;
   private rateWindowStartedAt: number;
@@ -86,6 +88,7 @@ export class P2pSignalingSession {
     clock?: { now(): number };
     heartbeatTimeoutMs?: number;
     messageRateLimit?: { max: number; windowMs: number };
+    onRelayedDescription?: (description: P2pDescription) => void;
   }) {
     this.registry = dependencies.registry;
     this.slug = dependencies.slug;
@@ -102,6 +105,7 @@ export class P2pSignalingSession {
     this.clock = dependencies.clock ?? { now: Date.now };
     this.heartbeatTimeoutMs = dependencies.heartbeatTimeoutMs ?? P2P_HEARTBEAT_TIMEOUT_MS;
     this.messageRateLimit = dependencies.messageRateLimit ?? P2P_MESSAGE_RATE_LIMIT;
+    this.onRelayedDescription = dependencies.onRelayedDescription;
     this.rateWindowStartedAt = this.clock.now();
   }
 
@@ -319,6 +323,7 @@ export class P2pSignalingSession {
       this.sendError('P2P_PEER_NOT_FOUND', 'The target peer is not online');
       return false;
     }
+    if (message.type === 'offer' || message.type === 'answer') this.onRelayedDescription?.(message);
     return true;
   }
 

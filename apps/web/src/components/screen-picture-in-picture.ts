@@ -1,6 +1,7 @@
 import { getClientSnapshot } from '../client/client-host.js';
 import { openAndroidPictureInPicture } from '../client/android-picture-in-picture.js';
-import { ClientHostError } from '../client/host-bridge.js';
+import { ClientHostError, type ClientHost } from '../client/host-bridge.js';
+import type { NativeScreenPeer } from '../meeting/native-screen-peer.js';
 
 /** One media host moves between documents. No extra player, capture, or audio subscription. */
 export interface PictureInPictureLabels {
@@ -12,7 +13,7 @@ export interface PictureInPictureLabels {
 }
 
 export interface ScreenPictureInPictureSession {
-  kind: 'document' | 'video' | 'android';
+  kind: 'document' | 'video' | 'android' | 'windows-receiver';
   close(options?: { returnToMeeting?: boolean }): Promise<void> | void;
   updateLabels(labels: PictureInPictureLabels): void;
 }
@@ -48,6 +49,7 @@ export async function openScreenPictureInPicture(options: {
   mediaHost: HTMLElement;
   home: HTMLElement;
   video: HTMLVideoElement;
+  nativeReceiver?: NativeScreenPeer;
   labels: PictureInPictureLabels;
   onClose: () => void;
   signal?: AbortSignal;
@@ -56,6 +58,12 @@ export async function openScreenPictureInPicture(options: {
   const ownerDocument = home.ownerDocument;
   const ownerWindow = ownerDocument.defaultView ?? window;
   const client = getClientSnapshot();
+  if (options.nativeReceiver) {
+    if (client.host?.platform !== 'windows' || client.info?.nativeScreenPictureInPicture !== 1) {
+      throw new ScreenPictureInPictureError('unsupported');
+    }
+    return openWindowsReceiverPictureInPicture(client.host, options.nativeReceiver, labels, onClose, options.signal);
+  }
   if (client.host?.platform === 'windows') {
     // WebView2 routes the Document PiP window through the host's popup policy.
     return openNativePictureInPicture(video, ownerDocument, onClose);
@@ -135,6 +143,49 @@ export async function openScreenPictureInPicture(options: {
     return session;
   }
   return openNativePictureInPicture(video, ownerDocument, onClose);
+}
+
+async function openWindowsReceiverPictureInPicture(host: ClientHost, receiver: NativeScreenPeer,
+  labels: PictureInPictureLabels, onClose: () => void, signal?: AbortSignal): Promise<ScreenPictureInPictureSession> {
+  const pipId = crypto.randomUUID();
+  const windowLabels = (next: PictureInPictureLabels) => ({
+    title: next.sharing.slice(0, 160), returnLabel: next.returnToMeeting.slice(0, 80)
+  });
+  let current = windowLabels(labels);
+  let closed = false;
+  const unsubscribe = host.subscribe(event => {
+    if (event.event !== 'nativeReceiver.pip.state' || event.sessionId !== pipId || event.active !== false || closed) return;
+    finish();
+    onClose();
+  });
+  const finish = () => { closed = true; unsubscribe(); };
+  const close = (returnToMeeting: boolean) =>
+    host.request('nativeReceiver.pip.close', { pipId, returnToMeeting });
+
+  try {
+    await host.request('nativeReceiver.pip.open', {
+      pipId, peerId: receiver.id, width: receiver.size?.width ?? 1920, height: receiver.size?.height ?? 1080, ...current
+    }, { signal });
+  } catch (error) {
+    finish();
+    // Aborting the local request does not cancel a window already opened by the host.
+    void close(false).catch(() => undefined);
+    throw pipError(error);
+  }
+  return {
+    kind: 'windows-receiver',
+    async close(options) {
+      if (closed) return;
+      await close(options?.returnToMeeting !== false);
+      finish();
+    },
+    updateLabels(next) {
+      const value = windowLabels(next);
+      if (closed || (value.title === current.title && value.returnLabel === current.returnLabel)) return;
+      current = value;
+      void host.request('nativeReceiver.pip.labels', { pipId, ...value }).catch(() => undefined);
+    }
+  };
 }
 
 async function openNativePictureInPicture(video: HTMLVideoElement, doc: Document, onClose: () => void): Promise<ScreenPictureInPictureSession> {

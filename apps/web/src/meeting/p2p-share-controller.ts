@@ -18,7 +18,8 @@ import { Type } from '@sinclair/typebox';
 
 import { apiRequest } from '../api/client.js';
 import { applyBrowserVideoCodecPreference, setScreenVideoEncoding, type NativeAutoCodecSelection } from './browser-video-encoding.js';
-import { advertiseNativeRtpRetry, advertiseRtpVideoEncoder, hasActiveMedia, readHevcLevel, withNativeScreenBitrateHints } from './native-screen-sdp.js';
+import { advertiseHevcDataChannel, advertiseNativeRtpRetry, advertiseRtpVideoEncoder, hasActiveMedia, readHevcLevel,
+  supportsHevcDataChannel, withNativeScreenBitrateHints } from './native-screen-sdp.js';
 import { computeResolutionScale } from './screen-resolution.js';
 export { computeResolutionScale } from './screen-resolution.js';
 import {
@@ -50,7 +51,7 @@ import type { Peer } from './p2p-signaling.js';
 import { browserPunchPath, type PunchHooks } from './p2p-punch.js';
 import { advertiseRemoteControl, advertiseRemoteMotion, createRemoteMotionChannel, hasRemoteControl, hasRemoteMotion,
   REMOTE_CONTROL_CHANNEL, REMOTE_CONTROL_CHANNEL_OPTIONS } from './remote-control-protocol.js';
-import { normalizeScreenEncodingEngine, type ScreenEncodingEngine } from './screen-share.js';
+import { hevcFirstVideoCodecs, normalizeScreenEncodingEngine, type ScreenEncodingEngine } from './screen-share.js';
 import { getNativeNvencSource, getNativeRtpSource } from './native-capture.js';
 import { NativeRtpPeer, type NativeRtpSource, type NativeRtpState } from './native-rtp-peer.js';
 import type { RemoteControlTransport } from './remote-control-host.js';
@@ -216,6 +217,8 @@ interface NativeRtpSession {
   peer: NativeRtpPeer;
   codec: NativeVideoCodec;
   hevcLevel?: number;
+  canUseHevcDataChannel: boolean;
+  hevcDataChannel: boolean;
   remainingCodecs: readonly NativeVideoCodec[];
   startedAt: number;
   maxBitrate: number;
@@ -383,9 +386,13 @@ class P2pShareControllerImpl implements P2pShareController {
     if (sender && 'peer' in sender && sender.state !== 'closed') {
       const native = sender;
       if (native.replacing || generation !== native.generation || !native.offerSent || native.answerSent) return;
-      if (!hasActiveMedia(sdp, 'video')
+      if (!hasActiveMedia(sdp, native.hevcDataChannel ? 'application' : 'video')
         || (native.hevcLevel !== undefined && (readHevcLevel(sdp, true) ?? 0) < native.hevcLevel)) {
-        await this.replaceNativeSession(native, native.remainingCodecs);
+        if (native.canUseHevcDataChannel && !native.hevcDataChannel && supportsHevcDataChannel(sdp)) {
+          await this.replaceNativeSession(native, [native.codec, ...native.remainingCodecs], false, true);
+        } else {
+          await this.replaceNativeSession(native, native.remainingCodecs);
+        }
         return;
       }
       if (this.activeStream?.getAudioTracks().length && !hasActiveMedia(sdp, 'audio')) {
@@ -527,8 +534,8 @@ class P2pShareControllerImpl implements P2pShareController {
       if (!configuration || !stream || !options || this.pendingHandovers.get(identity) !== request
         || this.activeSender(identity) !== active) return;
 
-      const nativeCodecs = 'peer' in active ? [active.codec, ...active.remainingCodecs] : undefined;
-      if (nativeCodecs && this.startNativeSession(identity, stream, options, configuration, nativeCodecs, false, request)) {
+      if ('peer' in active && this.startNativeSession(identity, stream, options, configuration,
+        [active.codec, ...active.remainingCodecs], false, request, active.hevcDataChannel)) {
         await this.rebalanceBitrates();
         return;
       }
@@ -1076,7 +1083,7 @@ class P2pShareControllerImpl implements P2pShareController {
 
   private startNativeSession(identity: string, stream: MediaStream, options: P2pShareOptions,
     configuration: P2pIceServerConfiguration, remainingCodecs?: readonly NativeVideoCodec[], retried = false,
-    handover?: HandoverPrepare): boolean {
+    handover?: HandoverPrepare, hevcDataChannel = false): boolean {
     if (!options.nativeCapture || (options.encodingEngine !== 'native-auto' && options.encodingEngine !== 'native-hevc-first')
       || this.deps.icePolicyReason === 'cloudflare-recovery') return false;
     const track = stream.getVideoTracks()[0];
@@ -1084,10 +1091,12 @@ class P2pShareControllerImpl implements P2pShareController {
     if (!source || source.signal.aborted) return false;
     const audioTrack = stream.getAudioTracks()[0];
     if (audioTrack && this.nativeAudioFailed) return false;
-    const preference = options.encodingEngine === 'native-hevc-first' ? ['h265', 'av1', 'h264'] as const : NATIVE_VIDEO_CODECS;
+    const preference = options.encodingEngine === 'native-hevc-first' ? hevcFirstVideoCodecs : NATIVE_VIDEO_CODECS;
     const [codec, ...alternatives] = remainingCodecs ?? preference.filter(item =>
       source.codecs.includes(item) && (options.codec === 'auto' || options.codec === item));
     if (!codec) return false;
+    const canUseHevcDataChannel = codec === 'h265' && options.encodingEngine === 'native-hevc-first' && source.hevcDataChannel === true;
+    if (hevcDataChannel && !canUseHevcDataChannel) return false;
     const key = this.diagnosticKeys.get(identity) ?? crypto.randomUUID().replaceAll('-', '');
     this.diagnosticKeys.set(identity, key);
     const generation = `share-${key}-${++this.nextGeneration}`;
@@ -1100,19 +1109,21 @@ class P2pShareControllerImpl implements P2pShareController {
     try {
       const peer = new NativeRtpPeer(source, {
         codec, maxBitrate: options.maxBitrate, maxVideoHeight, audio: !!audioTrack, remoteControl, allowRelayedControl: this.deps.allowRelayedControl,
+        ...(hevcDataChannel ? { hevcDataChannel: true } : {}),
         iceServers: directRouteFamily(route) ? directIceServers(configuration.iceServers, route) : configuration.iceServers,
         iceTransportPolicy: this.deps.iceTransportPolicy ?? 'all'
       }, {
         offer: sdp => {
           if (!ownsSession() || session.offerSent) return;
-          if (!hasActiveMedia(sdp, 'video', true) || (audioTrack && !hasActiveMedia(sdp, 'audio', true))) {
+          if (!hasActiveMedia(sdp, hevcDataChannel ? 'application' : 'video', true) || (audioTrack && !hasActiveMedia(sdp, 'audio', true))) {
             if (handover) this.fallbackSupplementalNative(session, handover);
             else this.fallbackNative(session);
             return;
           }
           session.offerSent = true;
           if (codec === 'h265') session.hevcLevel = readHevcLevel(sdp);
-          const offer = advertiseRtpVideoEncoder(remoteControl && /^m=application /m.test(sdp) ? advertiseRemoteControl(sdp) : sdp, 'nvenc');
+          let offer = advertiseRtpVideoEncoder(remoteControl && /^m=application /m.test(sdp) ? advertiseRemoteControl(sdp) : sdp, 'nvenc');
+          if (canUseHevcDataChannel) offer = advertiseHevcDataChannel(offer);
           const annotated = this.annotateRecoveryOffer(session, advertiseNativeRtpRetry(offer));
           if (this.deps.iceTransportPolicy !== 'relay' && route !== 'turn' && route !== 'ipv6-direct') {
             this.deps.signaling.registerPunch?.(identity,generation,'sharer',annotated,{
@@ -1149,7 +1160,9 @@ class P2pShareControllerImpl implements P2pShareController {
             case 'The native GStreamer RTP sender stopped.': reason = 'helper-exited'; break;
           }
           this.reportNativeEncoding(session, 'native-encoder-error', reason);
-          if (this.deps.allowRelayedControl && this.activeSender(identity) === session
+          if (hevcDataChannel && !source.signal.aborted) {
+            void this.replaceNativeSession(session, session.remainingCodecs);
+          } else if (this.deps.allowRelayedControl && this.activeSender(identity) === session
             && session.ready && !source.signal.aborted && this.canRetryNativeSession(session)) {
             void this.replaceNativeSession(session, [codec, ...session.remainingCodecs], true);
           } else if (!session.offerSent && !session.source.signal.aborted) {
@@ -1159,7 +1172,7 @@ class P2pShareControllerImpl implements P2pShareController {
         }
       });
       session = { identity, generation, route, handover, nativeOnly: handover?.nativeOnly,
-        track, source, configuration, peer, codec, state: 'negotiating', ready: false, retried,
+        track, source, configuration, peer, codec, canUseHevcDataChannel, hevcDataChannel, state: 'negotiating', ready: false, retried,
         remainingCodecs: alternatives, startedAt: this.nowMs(), maxBitrate: options.maxBitrate,
         offerSent: false, answerSent: false, localCandidates: [], remoteCandidates: [] };
       if (handover) this.handoverAlternates.set(identity, session);
@@ -1231,7 +1244,7 @@ class P2pShareControllerImpl implements P2pShareController {
   private activeNativeVideo(session: NativeRtpSession): ScreenShareActualVideo | undefined {
     if (!session.ready || session.connected?.connectionState !== 'connected') return;
     const codec = session.codec === 'h265' ? 'H265' : session.codec === 'h264' ? 'H264' : 'AV1';
-    return { codec, encoder: 'nvenc', mediaTransport: 'webrtc-rtp' };
+    return { codec, encoder: 'nvenc', mediaTransport: session.hevcDataChannel ? 'webrtc-datachannel' : 'webrtc-rtp' };
   }
 
   private closeNativeSession(session: NativeRtpSession): void {
@@ -1263,7 +1276,8 @@ class P2pShareControllerImpl implements P2pShareController {
     return !session.retried || (session.ready && this.nowMs() - session.startedAt >= P2P_ICE_NEGOTIATION_MAX_MS);
   }
 
-  private async replaceNativeSession(session: NativeRtpSession, codecs: readonly NativeVideoCodec[], retried = false): Promise<void> {
+  private async replaceNativeSession(session: NativeRtpSession, codecs: readonly NativeVideoCodec[], retried = false,
+    hevcDataChannel = session.hevcDataChannel && codecs[0] === 'h265'): Promise<void> {
     if (session.replacing || session.state === 'closed' || this.suppressSenderRecovery(session)) return;
     if (codecs.length === 0) {
       this.fallbackNative(session);
@@ -1284,7 +1298,7 @@ class P2pShareControllerImpl implements P2pShareController {
       return;
     }
     const configuration = this.iceConfiguration ?? session.configuration;
-    if (!this.startNativeSession(session.identity, stream, options, configuration, codecs, retried)) {
+    if (!this.startNativeSession(session.identity, stream, options, configuration, codecs, retried, undefined, hevcDataChannel)) {
       this.fallbackNative(session);
       return;
     }

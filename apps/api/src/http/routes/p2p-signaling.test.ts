@@ -6,7 +6,7 @@ import { join } from 'node:path';
 
 import { P2P_CLOSE_PARTICIPANT_SESSION, P2P_MESSAGE_MAX_BYTES } from '@meeting/contracts';
 import type Database from 'better-sqlite3';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import WebSocket from 'ws';
 
 import { buildApp } from '../../app.js';
@@ -34,6 +34,70 @@ describe('P2P signaling websocket endpoint', () => {
 
   beforeEach(async () => { fixture = await createFixture(); });
   afterEach(async () => { await fixture.close(); });
+
+  it('logs the video SDP of relayed offers and answers alongside screen quality without connection details', async () => {
+    const { slug, hostCookie } = await fixture.createMeeting();
+    const sharer = await fixture.join(slug, 'Sharer'), viewer = await fixture.join(slug, 'Viewer');
+    await fixture.grantShare(slug, hostCookie, sharer.identity);
+    const pub = await fixture.connect(slug, sharer.cookie), sub = await fixture.connect(slug, viewer.cookie);
+    const pubInbox = collect(pub), subInbox = collect(sub);
+    const log = vi.spyOn(fixture.app.log, 'info');
+    const viewerLinkKey = 'd'.repeat(32);
+    const generation = `share-${viewerLinkKey}-3`;
+    const offer = [
+      'v=0', 'o=- 12 1 IN IP4 198.51.100.1', 'a=ice-ufrag:offer-ufrag', 'a=ice-pwd:offer-password',
+      'm=video 9 UDP/TLS/RTP/SAVPF 96 97', 'a=sendonly', 'c=IN IP4 198.51.100.2',
+      'a=fingerprint:sha-256 12:AB', 'a=rtpmap:96 H265/90000',
+      'a=fmtp:96 profile-id=1;tier-flag=0;level-id=123;sprop-vps=omitted;unknown=omitted',
+      'a=rtpmap:97 rtx/90000', 'a=fmtp:97 apt=96',
+      'a=candidate:1 1 UDP 2130706431 198.51.100.2 50100 typ host',
+      'm=audio 9 UDP/TLS/RTP/SAVPF 111', 'a=rtpmap:111 opus/48000/2'
+    ].join('\r\n');
+    const answer = [
+      'v=0', 'a=ice-pwd:answer-password', 'm=video 9 UDP/TLS/RTP/SAVPF 96', 'a=recvonly',
+      'a=rtpmap:96 H265/90000', 'a=fmtp:96 profile-id=1;level-id=93;max-recv-level-id=93'
+    ].join('\n');
+
+    try {
+      sub.send(JSON.stringify({ type: 'offer', to: sharer.identity, generation, sdp: offer }));
+      expect(await subInbox.waitFor(m => m.type === 'error')).toMatchObject({ code: 'P2P_FORBIDDEN' });
+      pub.send(JSON.stringify({ type: 'offer', to: viewer.identity, generation, sdp: offer }));
+      expect(await subInbox.waitFor(m => m.type === 'offer')).toHaveProperty('sdp', offer);
+      sub.send(JSON.stringify({ type: 'answer', to: sharer.identity, generation, sdp: answer }));
+      expect(await pubInbox.waitFor(m => m.type === 'answer')).toHaveProperty('sdp', answer);
+      const rejectedGeneration = `share-${viewerLinkKey}-4`;
+      pub.send(JSON.stringify({ type: 'offer', to: viewer.identity, generation: rejectedGeneration, sdp: offer }));
+      await subInbox.waitFor(m => m.type === 'offer' && m.generation === rejectedGeneration);
+      sub.send(JSON.stringify({ type: 'answer', to: sharer.identity, generation: rejectedGeneration,
+        sdp: 'v=0\nm=video 0 UDP/TLS/RTP/SAVPF 96\na=inactive\n' }));
+      await pubInbox.waitFor(m => m.type === 'answer' && m.generation === rejectedGeneration);
+      const quality = await fixture.app.inject({
+        method: 'POST', url: `/api/v1/meetings/${slug}/screen-share-quality`,
+        headers: { origin: config.publicBaseUrl.origin, cookie: viewer.cookie },
+        payload: { version: 1, traceId: 'a'.repeat(32), sourceKey: 'b'.repeat(32), role: 'viewer', sequence: 0,
+          final: false, samples: [{ at: 1, mode: 'p2p', links: [{ link: 1, transport: 'p2p', viewerLinkKey }] }] }
+      });
+      expect(quality.statusCode, quality.body).toBe(204);
+      const rows = log.mock.calls.map(([row]) => row).filter(row => typeof row === 'object' && row !== null && 'event' in row);
+      const [qualityRow] = rows.filter(row => row.event === 'screen_share_quality');
+      const field = 'm=video 9 UDP/TLS/RTP/SAVPF 96 97\na=sendonly\na=rtpmap:96 H265/90000\n'
+        + 'a=fmtp:96 profile-id=1;tier-flag=0;level-id=123\na=rtpmap:97 rtx/90000\na=fmtp:97 apt=96';
+      const common = { event: 'screen_share_sdp', meetingKey: expect.stringMatching(/^[a-f0-9]{32}$/), viewerLinkKey };
+      const sdpRows = rows.filter(row => row.event === 'screen_share_sdp');
+      expect(sdpRows).toEqual([
+        { ...common, generation, description: 'offer', sdp: field },
+        { ...common, generation, description: 'answer', sdp: 'm=video 9 UDP/TLS/RTP/SAVPF 96\na=recvonly\n'
+          + 'a=rtpmap:96 H265/90000\na=fmtp:96 profile-id=1;level-id=93;max-recv-level-id=93' },
+        { ...common, generation: rejectedGeneration, description: 'offer', sdp: field },
+        { ...common, generation: rejectedGeneration, description: 'answer', sdp: 'm=video 0 UDP/TLS/RTP/SAVPF 96\na=inactive' }
+      ]);
+      expect(sdpRows.every(row => 'meetingKey' in row && 'meetingKey' in qualityRow
+        && row.meetingKey === qualityRow.meetingKey)).toBe(true);
+    } finally {
+      log.mockRestore();
+      pub.close(); sub.close();
+    }
+  });
 
   it('binds punch credentials to an authenticated offer/answer and ignores claimed forwarding headers as UDP evidence', async () => {
     fixture.registry.configurePunch(config.p2pStunUrls, new PunchWitness('stun:turn.test:3479'));

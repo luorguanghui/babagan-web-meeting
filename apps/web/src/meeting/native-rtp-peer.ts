@@ -22,6 +22,7 @@ export interface NativeRtpSource {
   readonly codecs: readonly NativeVideoCodec[];
   readonly signal: AbortSignal;
   readonly maxVideoHeight?: NativeCaptureVideoHeight;
+  readonly hevcDataChannel?: true;
   setRawFrameRate?(rate: NativeCaptureRawFrameRate): Promise<void>;
   /** Opens the authorized raw video only if a browser sender is needed. */
   openBrowserVideo?(): Promise<MediaStreamTrack>;
@@ -36,6 +37,7 @@ export interface NativeRtpSettings {
   remoteControl: boolean;
   /** Only account-owned sessions may use a selected relay for remote input. */
   allowRelayedControl?: boolean;
+  hevcDataChannel?: true;
   iceServers: RTCIceServer[];
   iceTransportPolicy: RTCIceTransportPolicy;
 }
@@ -231,10 +233,10 @@ export class NativeRtpPeer {
   }
 
   private open = (): void => {
-    const { codec, maxBitrate, audio, remoteControl, iceServers, iceTransportPolicy, maxVideoHeight } = this.settings;
+    const { codec, maxBitrate, audio, remoteControl, iceServers, iceTransportPolicy, maxVideoHeight, hevcDataChannel } = this.settings;
     if (this.socket.protocol !== NATIVE_RTP_PROTOCOL
       || !this.send({ type: 'start', codec, maxBitrate, audio, remoteControl, iceServers, iceTransportPolicy,
-        ...(maxVideoHeight ? { maxVideoHeight } : {}) })) {
+        ...(maxVideoHeight ? { maxVideoHeight } : {}), ...(hevcDataChannel ? { hevcDataChannel } : {}) })) {
       this.interrupted();
       return;
     }

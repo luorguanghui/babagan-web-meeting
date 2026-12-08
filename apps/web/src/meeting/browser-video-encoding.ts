@@ -1,15 +1,21 @@
-import type { ScreenSharePublishOptions } from './screen-share.js';
+import { NATIVE_VIDEO_CODECS } from '@meeting/contracts';
+import { hevcFirstVideoCodecs, type ScreenSharePublishOptions } from './screen-share.js';
 import { applyScreenVideoCodecPreference } from './video-codec-preference.js';
 import { computeResolutionScale } from './screen-resolution.js';
 
 export type BrowserEncodingPreference = 'hardware' | 'compatible';
-export interface NativeAutoCodecSelection { hardwareAv1Profiles: string[]; hardwareProfiles?: string[]; offerHevc?: boolean }
+export interface NativeAutoCodecSelection {
+  hardwareAv1Profiles: string[];
+  hardwareProfiles?: string[];
+  offerHevc?: boolean;
+  preferHevc?: boolean;
+}
 
 interface NegotiatedScreenEncoding { codec: RTCRtpCodecParameters; scalabilityMode?: 'L1T1' }
 
 function nativeAutoTypes(offerHevc: boolean, preferHevc = false) {
-  if (offerHevc && preferHevc) return ['video/h265', 'video/av1', 'video/h264', 'video/vp8'];
-  return offerHevc ? ['video/av1', 'video/h265', 'video/h264', 'video/vp8'] : ['video/av1', 'video/h264', 'video/vp8'];
+  const codecs = preferHevc ? hevcFirstVideoCodecs : NATIVE_VIDEO_CODECS;
+  return [...codecs.filter(codec => offerHevc || codec !== 'h265'), 'vp8'].map(codec => 'video/' + codec);
 }
 const repairCodec = /^video\/(?:rtx|red|ulpfec|flexfec-03)$/i;
 
@@ -28,10 +34,15 @@ function profileKey(codec: RTCRtpCodec): string {
 }
 
 function negotiatedChoices(selection: NativeAutoCodecSelection, codecs: RTCRtpCodecParameters[]): NegotiatedScreenEncoding[] {
-  const byCodec = nativeAutoTypes(selection.offerHevc === true).flatMap(type => codecs.filter(c => c.mimeType.toLowerCase() === type));
+  const types = nativeAutoTypes(selection.offerHevc === true, selection.preferHevc);
+  const byCodec = types.flatMap(type => codecs.filter(c => c.mimeType.toLowerCase() === type));
   const hardware = selection.hardwareProfiles ?? selection.hardwareAv1Profiles.map(p => 'video/av1/' + p);
   const efficient = hardware.flatMap(key => byCodec.filter(c => profileKey(c) === key));
-  return [...new Set([...efficient, ...byCodec])].map(codec => {
+  const ordered = [...new Set([...efficient, ...byCodec])];
+  if (selection.preferHevc) {
+    ordered.sort((a, b) => types.indexOf(a.mimeType.toLowerCase()) - types.indexOf(b.mimeType.toLowerCase()));
+  }
+  return ordered.map(codec => {
     if (codec.mimeType.toLowerCase() === 'video/av1' && efficient.includes(codec)) return { codec, scalabilityMode: 'L1T1' };
     return { codec };
   });
@@ -70,6 +81,7 @@ export async function applyBrowserVideoCodecPreference(
   if ((nativeAuto || (preference === 'hardware' && options.codec === 'h264')) && capabilities?.length
     && typeof transceiver.setCodecPreferences === 'function') {
     const allowHevc = nativeAuto && transport === 'p2p';
+    const preferHevc = nativeAuto && options.encodingEngine === 'native-hevc-first';
     const candidates = capabilities.filter(c => {
       const type = c.mimeType.toLowerCase();
       if (type === 'video/av1' || type === 'video/vp8') return nativeAuto;
@@ -78,7 +90,7 @@ export async function applyBrowserVideoCodecPreference(
     });
     const support = await probeEncoders(candidates, options, settings);
     // Explicit H264 hardware mode restricts the offer to verified profiles if available.
-    const preferred = nativeAuto ? orderNativeAutoCodecs(capabilities, support, allowHevc, options.encodingEngine === 'native-hevc-first')
+    const preferred = nativeAuto ? orderNativeAutoCodecs(capabilities, support, allowHevc, preferHevc)
       : candidates.filter(c => support.get(c)?.powerEfficient && support.get(c)?.supported)
         .sort((a, b) => Number(/profile-level-id\s*=\s*64/i.test(b.sdpFmtpLine ?? '')) - Number(/profile-level-id\s*=\s*64/i.test(a.sdpFmtpLine ?? '')));
     try {
@@ -87,7 +99,8 @@ export async function applyBrowserVideoCodecPreference(
         if (!nativeAuto) return;
         const hardwareAv1 = preferred.filter(c => c.mimeType.toLowerCase() === 'video/av1' && support.get(c)?.powerEfficient);
         const hardwareProfiles = preferred.filter(codec => support.get(codec)?.powerEfficient && support.get(codec)?.supported);
-        return { hardwareAv1Profiles: hardwareAv1.map(av1Profile), hardwareProfiles: hardwareProfiles.map(profileKey), offerHevc: preferred.some(c => c.mimeType.toLowerCase() === 'video/h265') };
+        return { hardwareAv1Profiles: hardwareAv1.map(av1Profile), hardwareProfiles: hardwareProfiles.map(profileKey),
+          offerHevc: preferred.some(c => c.mimeType.toLowerCase() === 'video/h265'), ...(preferHevc ? { preferHevc } : {}) };
       }
     } catch { /* An unsupported hint must retain the established codec path. */ }
   }
@@ -127,7 +140,7 @@ function orderNativeAutoCodecs(capabilities: RTCRtpCodec[], support: Map<RTCRtpC
     .filter(c => c.mimeType.toLowerCase() === type && (type === 'video/vp8' || support.get(c)?.supported !== false)
       && (type !== 'video/h265' || (support.get(c)?.supported && support.get(c)?.powerEfficient && support.get(c)?.smooth !== false)))
     .sort((a, b) => probeRank(a) - probeRank(b) || h264ProfileRank(a) - h264ProfileRank(b)));
-  return byCodec.sort((a, b) => Number(probeRank(b) === 0) - Number(probeRank(a) === 0));
+  return preferHevc ? byCodec : byCodec.sort((a, b) => Number(probeRank(b) === 0) - Number(probeRank(a) === 0));
 }
 
 function h264ProfileRank(codec: RTCRtpCodec): number {

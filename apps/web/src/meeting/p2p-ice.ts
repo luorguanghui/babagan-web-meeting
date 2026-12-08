@@ -141,7 +141,8 @@ export function iceUsernameFragments(sdp: string): Set<string> {
   return new Set([...sdp.matchAll(/^a=ice-ufrag:(\S+)\r?$/gm)].map(match => match[1]));
 }
 
-export function belongsToIceGather(peer: RTCPeerConnection, event: RTCPeerConnectionIceEvent, fragments?: Set<string>): boolean {
+export function belongsToIceGather(peer: Pick<RTCPeerConnection, 'iceGatheringState'>,
+  event: Pick<RTCPeerConnectionIceEvent, 'candidate'>, fragments?: Set<string>): boolean {
   if (!fragments) return false;
   const candidate = event.candidate;
   if (!candidate) return peer.iceGatheringState === 'complete';

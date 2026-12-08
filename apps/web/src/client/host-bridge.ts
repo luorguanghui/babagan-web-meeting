@@ -75,7 +75,7 @@ export class NativeClientBridge implements ClientHost {
       'capture.signal', 'capture.ended', 'capture.audio-ended', 'capture.resized', 'update.state',
       'pictureInPicture.state', 'audio.routesChanged', 'remoteControl.stopped',
       'remoteControl.cursor', 'remoteControl.clipboardChanged', 'remoteControl.clipboardRenderRequest',
-      'viewport.ime', 'p2p.event', 'p2p.reset'
+      'viewport.ime', 'p2p.event', 'p2p.reset', 'nativeReceiver.event', 'nativeReceiver.pip.state'
     ].includes(value.event)) return;
     for (const listener of this.listeners) { try { listener(value as ClientHostEvent); } catch { /* One consumer cannot prevent another from receiving an event. */ } }
   }
@@ -119,6 +119,8 @@ export function validClientInfo(value: unknown, platform: ClientHostInfo['platfo
     && (value.p2pTransport === undefined || value.p2pTransport === 1)
     && (value.personalP2pTransport === undefined || value.personalP2pTransport === 1)
     && (value.p2pProbeRound === undefined || value.p2pProbeRound === 1)
+    && (value.nativeScreenReceiver === undefined || value.nativeScreenReceiver === 1)
+    && (value.nativeScreenPictureInPicture === undefined || value.nativeScreenPictureInPicture === 1)
     && (value.nativeClipboard === undefined || typeof value.nativeClipboard === 'boolean')
     && (value.nativeImeInsets === undefined || typeof value.nativeImeInsets === 'boolean');
 }

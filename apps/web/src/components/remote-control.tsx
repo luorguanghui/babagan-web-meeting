@@ -963,7 +963,7 @@ function clampFraction(value: number): number { return Math.max(0, Math.min(1, v
 function wheelAmount(delta: number): number { return Math.round(Math.max(-1_200, Math.min(1_200, delta))); }
 
 export function useRemoteControlInput({ videoRef, viewer, touchMode, touchControls, fullscreen, onReleaseFocus,
-  onTextTap, onDragOrScroll, cursorViewport }: {
+  onTextTap, onDragOrScroll, cursorViewport, nativeSize }: {
   videoRef: RefObject<HTMLVideoElement | null>;
   viewer?: RemoteControlViewer;
   touchMode: RemoteTouchMode;
@@ -973,6 +973,7 @@ export function useRemoteControlInput({ videoRef, viewer, touchMode, touchContro
   onTextTap?: (point: RemotePosition, mode: MobileControlMode) => void;
   onDragOrScroll?: () => void;
   cursorViewport?: RefObject<HTMLDivElement | null>;
+  nativeSize?: { width: number; height: number };
 }) {
   const { t } = useI18n();
   const localCursor = useSyncExternalStore(viewer?.subscribe ?? subscribeToNoCursor, viewer?.getCursorSnapshot ?? readNoCursor);
@@ -989,18 +990,20 @@ export function useRemoteControlInput({ videoRef, viewer, touchMode, touchContro
 
   const playableVideo = useCallback(() => {
     const video = videoRef.current;
-    return video && video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && !video.paused ? video : undefined;
-  }, [videoRef]);
+    return video && (nativeSize || video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && !video.paused) ? video : undefined;
+  }, [videoRef, nativeSize]);
 
   const position = useCallback((x: number, y: number, clamp = false) => {
     const video = playableVideo();
-    return video && remoteScreenPosition(video.getBoundingClientRect(), video.videoWidth, video.videoHeight, x, y, clamp);
-  }, [playableVideo]);
+    return video && remoteScreenPosition(video.getBoundingClientRect(), nativeSize?.width ?? video.videoWidth,
+      nativeSize?.height ?? video.videoHeight, x, y, clamp);
+  }, [playableVideo, nativeSize]);
 
   const videoBounds = useCallback(() => {
     const video = playableVideo();
-    return video && remoteScreenBounds(video.getBoundingClientRect(), video.videoWidth, video.videoHeight);
-  }, [playableVideo]);
+    return video && remoteScreenBounds(video.getBoundingClientRect(), nativeSize?.width ?? video.videoWidth,
+      nativeSize?.height ?? video.videoHeight);
+  }, [playableVideo, nativeSize]);
 
   const paintCursor = useCallback((bounds?: RemoteScreenBounds) => {
     const marker = cursorMarker.current;
@@ -1084,7 +1087,7 @@ export function useRemoteControlInput({ videoRef, viewer, touchMode, touchContro
     for (const event of playbackEvents) video?.addEventListener(event, viewer.playbackInterrupted);
     let frameCallback: number | undefined;
     let timer: ReturnType<typeof setInterval> | undefined;
-    if (video && typeof video.requestVideoFrameCallback === 'function') {
+    if (!nativeSize && video && typeof video.requestVideoFrameCallback === 'function') {
       let latestFrameAt = performance.now();
       const watchFrame = (): void => {
         const source = video.srcObject;
@@ -1107,7 +1110,7 @@ export function useRemoteControlInput({ videoRef, viewer, touchMode, touchContro
       if (frameCallback !== undefined) video?.cancelVideoFrameCallback(frameCallback);
       clearInterval(timer);
     };
-  }, [cancelMove, onDragOrScroll, paintCursor, position, release, selectCursorInput, sendInput, videoBounds, videoRef, viewer]);
+  }, [cancelMove, onDragOrScroll, paintCursor, position, release, selectCursorInput, sendInput, videoBounds, videoRef, viewer, nativeSize]);
 
   const sendButton = (press: RemotePointer, point: RemotePosition, down: boolean) =>
     sendInput({ kind: 'button', ...point, button: press.button, down }, press.kind === 'pointer');

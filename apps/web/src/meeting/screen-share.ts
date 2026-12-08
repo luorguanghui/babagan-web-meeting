@@ -12,6 +12,7 @@ import { abortableCapture, captureAborted, stopCaptureStream } from './capture-a
 import { isAndroidPlaybackAudioTrack } from '../client/android-capture.js';
 
 export type ScreenEncodingEngine = 'native-auto' | 'native-hevc-first' | 'browser';
+export const hevcFirstVideoCodecs = ['h265', 'h264', 'av1'] as const;
 
 export function normalizeScreenEncodingEngine(value: unknown): ScreenEncodingEngine {
   return value === 'native-auto' || value === 'native-hevc-first' ? value : 'browser';

@@ -163,8 +163,10 @@ function makeHarness(options: {
   iceTransportPolicy?: RTCIceTransportPolicy;
   turnProvider?: 'coturn';
   now?: () => number;
+  preferEfficientAv1?: boolean;
+  preferHevcDataChannel?: boolean;
   attachRemoteControl?: P2pViewerControllerDependencies['attachRemoteControl'];
-  isRemoteControlEngaged?: (peer: RTCPeerConnection) => boolean;
+  isRemoteControlEngaged?: P2pViewerControllerDependencies['isRemoteControlEngaged'];
   getPlaybackElement?: () => HTMLVideoElement | null;
 } = {}) {
   let healthCheck: (() => Promise<void>) | undefined;
@@ -176,6 +178,8 @@ function makeHarness(options: {
     attachRemoteControl: options.attachRemoteControl,
     isRemoteControlEngaged: options.isRemoteControlEngaged,
     getPlaybackElement: options.getPlaybackElement,
+    preferEfficientAv1: options.preferEfficientAv1,
+    preferHevcDataChannel: options.preferHevcDataChannel,
     createPeerConnection: (servers, policy) => {
       const pc = new FakeRTCPeerConnection({ iceServers: servers, iceTransportPolicy: policy });
       options.onPcCreated?.(pc);
@@ -454,6 +458,112 @@ describe('p2p viewer controller', () => {
     expect(FakeRTCPeerConnection.instances[0].closed).toBe(true);
     await vi.advanceTimersByTimeAsync(P2P_ICE_NEGOTIATION_MAX_MS);
     expect(signaling.sendRetry).not.toHaveBeenCalled();
+    controller.close();
+  });
+
+  it.each([true, false])('requests HEVC over a data channel after rejecting RTP if WebCodecs supports it (%s)', async supported => {
+    const rejected = 'v=0\r\nm=video 0 UDP/TLS/RTP/SAVPF 0\r\n';
+    const capability = 'a=x-babagan-hevc-datachannel:1\r\n';
+    const { controller, signaling } = makeHarness({
+      preferHevcDataChannel: true,
+      onPcCreated: pc => pc.createAnswer.mockResolvedValueOnce({ type: 'answer', sdp: rejected })
+    });
+    const decoder = vi.fn().mockResolvedValue({ supported });
+    vi.stubGlobal('VideoDecoder', { isConfigSupported: decoder });
+    await controller.acceptOffer('sharer-1', 'v=0\r\na=x-babagan-rtp-video-encoder:nvenc\r\na=x-babagan-native-rtp-retry:1\r\n'
+      + capability + 'm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=rtpmap:96 H265/90000\r\na=fmtp:96 profile-id=1;level-id=123\r\n', 'generation-1');
+    expect(signaling.sendAnswer).toHaveBeenCalledExactlyOnceWith('sharer-1',
+      supported ? 'v=0\r\n' + capability + 'm=video 0 UDP/TLS/RTP/SAVPF 0\r\n' : rejected, 'generation-1');
+    expect(decoder).toHaveBeenCalledWith(expect.objectContaining({ codec: 'hev1.1.6.L123.B0' }));
+    controller.close();
+  });
+
+  const av1Video = 'm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=rtpmap:96 AV1/90000\r\na=fmtp:96 profile=0;level-idx=9;tier=0\r\n';
+  const av1Answer = 'v=0\r\n' + av1Video + 'a=recvonly\r\n';
+  const nativeAv1Offer = 'v=0\r\na=x-babagan-rtp-video-encoder:nvenc\r\na=x-babagan-native-rtp-retry:1\r\n'
+    + av1Video + 'a=sendonly\r\n';
+
+  it.each([
+    ['power-efficient', { supported: true, smooth: true, powerEfficient: true }, false],
+    ['software', { supported: true, smooth: true, powerEfficient: false }, true],
+    ['too slow', { supported: true, smooth: false, powerEfficient: true }, true],
+    ['unknown', undefined, true],
+    ['timeout', undefined, true]
+  ] as const)('answers a native AV1 offer using the Android WebRTC decoder result (%s)', async (mode, decoder, rejectVideo) => {
+    const decodingInfo = vi.fn(async () => mode === 'timeout' ? await new Promise(() => {}) : decoder);
+    if (mode !== 'unknown') vi.stubGlobal('navigator', { mediaCapabilities: { decodingInfo } });
+    const h264 = { mimeType: 'video/H264', clockRate: 90000, sdpFmtpLine: 'packetization-mode=1;profile-level-id=42e01f' };
+    const rtx = { mimeType: 'video/rtx', clockRate: 90000 };
+    vi.stubGlobal('RTCRtpReceiver', { getCapabilities: () => ({ codecs: [
+      { mimeType: 'video/AV1', clockRate: 90000 }, h264, rtx
+    ] }) });
+    const declined = 'v=0\r\nm=video 0 UDP/TLS/RTP/SAVPF 0\r\na=recvonly\r\n';
+    const { controller, signaling } = makeHarness({
+      preferEfficientAv1: true,
+      onPcCreated: pc => {
+        pc.createAnswer.mockResolvedValue({ type: 'answer', sdp: av1Answer });
+        Object.assign(pc, { getTransceivers: () => [{
+          receiver: { track: { kind: 'video' } },
+          setCodecPreferences: (codecs: RTCRtpCodec[]) => {
+            if (codecs.includes(h264) && !codecs.some(c => c.mimeType === 'video/AV1')) {
+              pc.createAnswer.mockResolvedValue({ type: 'answer', sdp: declined });
+            }
+          }
+        }] });
+      }
+    });
+    const accept = controller.acceptOffer('sharer-1', nativeAv1Offer, 'native-av1-generation');
+    if (mode === 'timeout') await vi.advanceTimersByTimeAsync(1_000);
+    await accept;
+    if (mode !== 'unknown') expect(decodingInfo).toHaveBeenCalledWith({ type: 'webrtc', video: {
+      contentType: 'video/AV1;profile=0;level-idx=9;tier=0', width: 1920, height: 1080, framerate: 60, bitrate: 8_000_000
+    } });
+    expect(signaling.sendAnswer).toHaveBeenCalledExactlyOnceWith(
+      'sharer-1', rejectVideo ? declined : av1Answer, 'native-av1-generation');
+    expect(FakeRTCPeerConnection.instances[0].closed).toBe(rejectVideo);
+    controller.close();
+  });
+
+  it('keeps AV1 available to a legacy sender that offers no alternative', async () => {
+    const decodingInfo = vi.fn().mockResolvedValue({ supported: true, smooth: true, powerEfficient: false });
+    vi.stubGlobal('navigator', { mediaCapabilities: { decodingInfo } });
+    const { controller, signaling } = makeHarness({
+      preferEfficientAv1: true,
+      onPcCreated: pc => pc.createAnswer.mockResolvedValue({ type: 'answer', sdp: av1Answer })
+    });
+    await controller.acceptOffer('sharer-1', nativeAv1Offer.replace('a=x-babagan-native-rtp-retry:1\r\n', ''), 'legacy-av1');
+    expect(signaling.sendAnswer).toHaveBeenCalledExactlyOnceWith('sharer-1', av1Answer, 'legacy-av1');
+    expect(decodingInfo).not.toHaveBeenCalled();
+    controller.close();
+  });
+
+  it('keeps a common H.264 codec during browser fallback when Android reports software AV1', async () => {
+    const av1 = { mimeType: 'video/AV1', clockRate: 90000 };
+    const h264 = { mimeType: 'video/H264', clockRate: 90000, sdpFmtpLine: 'packetization-mode=1;profile-level-id=42e01f' };
+    const rtx = { mimeType: 'video/rtx', clockRate: 90000 };
+    vi.stubGlobal('RTCRtpReceiver', { getCapabilities: () => ({ codecs: [av1, h264, rtx] }) });
+    vi.stubGlobal('navigator', { mediaCapabilities: { decodingInfo: async () => ({
+      supported: true, smooth: false, powerEfficient: false
+    }) } });
+    const both = av1Video.replace('SAVPF 96', 'SAVPF 96 102') + 'a=rtpmap:102 H264/90000\r\n';
+    const h264Answer = 'v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 102\r\na=rtpmap:102 H264/90000\r\na=recvonly\r\n';
+    const { controller, signaling } = makeHarness({
+      preferEfficientAv1: true,
+      onPcCreated: pc => {
+        pc.createAnswer.mockResolvedValue({ type: 'answer', sdp: 'v=0\r\n' + both + 'a=recvonly\r\n' });
+        Object.assign(pc, { getTransceivers: () => [{
+          receiver: { track: { kind: 'video' } },
+          setCodecPreferences: (codecs: RTCRtpCodec[]) => {
+            if (codecs.includes(h264) && !codecs.includes(av1)) {
+              pc.createAnswer.mockResolvedValue({ type: 'answer', sdp: h264Answer });
+            }
+          }
+        }] });
+      }
+    });
+    await controller.acceptOffer('sharer-1', 'v=0\r\na=x-babagan-rtp-video-encoder:browser\r\n' + both + 'a=sendonly\r\n', 'browser');
+    expect(signaling.sendAnswer).toHaveBeenCalledExactlyOnceWith('sharer-1', h264Answer, 'browser');
+    expect(FakeRTCPeerConnection.instances[0].closed).toBe(false);
     controller.close();
   });
 
@@ -2356,7 +2466,7 @@ describe('p2p viewer controller', () => {
 
   it('keeps the live peer through repeated freezes and packet loss during remote control', async () => {
     let engaged = true;
-    let controlledPeer: RTCPeerConnection | undefined;
+    let controlledPeer: Parameters<NonNullable<P2pViewerControllerDependencies['attachRemoteControl']>>[1] | undefined;
     const { controller, signaling, runHealthCheck } = makeHarness({
       attachRemoteControl: (_channel, pc) => { controlledPeer = pc; return () => undefined; },
       isRemoteControlEngaged: pc => engaged && pc === controlledPeer

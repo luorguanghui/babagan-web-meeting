@@ -1,0 +1,135 @@
+// @vitest-environment jsdom
+import { afterEach, expect, test, vi } from 'vitest';
+import type { ClientHost } from '../client/host-bridge.js';
+import type { ClientHostEvent } from '@meeting/contracts';
+import { NativeScreenPeer, offersNativeRtpVideo } from './native-screen-peer.js';
+import { P2pViewerController } from './p2p-viewer-controller.js';
+import { advertiseRemoteControl, advertiseRemoteMotion } from './remote-control-protocol.js';
+
+afterEach(() => vi.unstubAllGlobals());
+
+function fakeHost(rejectSurface = false) {
+  const watchers = new Set<(event: ClientHostEvent) => void>();
+  const commands: Record<string, unknown>[] = [];
+  let peerId = '';
+  const emit = (event: Record<string, unknown>) => {
+    for (const watch of watchers) watch({ v: 1, event: 'nativeReceiver.event', sessionId: peerId, ...event });
+  };
+  const host = {
+    platform: 'windows',
+    async request(method, params) {
+      if (method === 'nativeReceiver.start') {
+        peerId = String(params?.peerId);
+        emit({ data: { type: 'ready' } });
+      } else if (method === 'nativeReceiver.command') {
+        const command = params?.command as Record<string, unknown>;
+        commands.push(command);
+        emit({ data: { type: 'reply', id: command.id, ok: true,
+          value: command.type === 'answer' ? hevcOffer.replace('sendonly', 'recvonly') :
+            command.type === 'stats' ? [{ id: 'video', type: 'inbound-rtp', kind: 'video', framesDecoded: 37,
+              framesRendered: 33, bytesReceived: 1200 }] : 0 } });
+      } else if (method === 'nativeReceiver.surface' && rejectSurface) throw new Error('Bad surface');
+      return undefined as never;
+    },
+    subscribe(watcher) { watchers.add(watcher); return () => { watchers.delete(watcher); }; }
+  } satisfies ClientHost;
+  return { host, commands, emit, watchers };
+}
+
+const hevcOffer = 'v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=rtpmap:96 H265/90000\r\na=sendonly\r\n';
+
+test('selects native reception only for active supported RTP video', () => {
+  for (const codec of ['H265', 'H264', 'AV1', 'VP8', 'VP9']) {
+    expect(offersNativeRtpVideo(hevcOffer.replace('H265', codec))).toBe(true);
+  }
+  expect(offersNativeRtpVideo(hevcOffer.replace('H265', 'H266'))).toBe(false);
+  expect(offersNativeRtpVideo(hevcOffer.replace('sendonly', 'recvonly'))).toBe(false);
+  expect(offersNativeRtpVideo(hevcOffer.replace('video 9', 'video 0'))).toBe(false);
+  expect(offersNativeRtpVideo(hevcOffer.replace('video 9', 'video 0') + 'a=bundle-only\r\n')).toBe(true);
+});
+
+test('exchanges H265 SDP and native stats under the selected ICE policy', async () => {
+  const { host, commands, watchers } = fakeHost();
+  const peer = new NativeScreenPeer(host, [], 'relay');
+  await peer.setRemoteDescription({ type: 'offer', sdp: hevcOffer });
+  const answer = await peer.createAnswer();
+  await peer.setLocalDescription(answer);
+  expect(answer.sdp).toContain('H265/90000');
+  expect(answer.sdp).toContain('a=recvonly');
+  expect(commands.map(command => command.type)).toEqual(['offer', 'answer', 'local']);
+  expect(peer.getConfiguration().iceTransportPolicy).toBe('relay');
+  expect((await peer.getStats()).get('video')?.framesRendered).toBe(33);
+  peer.close();
+  expect(watchers.size).toBe(0);
+});
+
+test('resolves MID-only ICE candidates for GStreamer', async () => {
+  const { host, commands } = fakeHost();
+  const peer = new NativeScreenPeer(host, [], 'all');
+  try {
+    await peer.setRemoteDescription({ type: 'offer', sdp: hevcOffer + 'a=mid:screen\r\n' });
+    await peer.addIceCandidate({ candidate: 'candidate:1 1 UDP 200 192.0.2.1 50000 typ host', sdpMid: 'screen' });
+    expect(commands.at(-1)).toMatchObject({ type: 'candidate', candidate: { sdpMLineIndex: 0 } });
+  } finally { peer.close(); }
+});
+
+test('a selected surface that cannot be attached fails the native connection', async () => {
+  const { host } = fakeHost(true);
+  const peer = new NativeScreenPeer(host, [], 'all');
+  try {
+    peer.setSurface(true, 1, { x: 0, y: 0, width: 640, height: 360 });
+    await vi.waitFor(() => expect(peer.connectionState).toBe('failed'));
+  } finally { peer.close(); }
+});
+
+test('bridges negotiated reliable control and unordered motion data channels', async () => {
+  const { host, commands, emit } = fakeHost();
+  const peer = new NativeScreenPeer(host, [], 'all');
+  const control = peer.createDataChannel('babagan-remote-control-v1', { id: 24, negotiated: true });
+  const motion = peer.createDataChannel('babagan-remote-motion-v1', { id: 25, negotiated: true });
+  await peer.setRemoteDescription({ type: 'offer', sdp: hevcOffer });
+  expect(commands.map(({ type, channel }) => [type, channel])).toEqual([
+    ['channel', 24], ['channel', 25], ['offer', undefined]
+  ]);
+  const receive = vi.fn();
+  control.addEventListener('message', receive);
+  for (const channel of [24, 25]) emit({ data: { type: 'channel', channel, state: 'open', buffered: 0 } });
+  control.send('{"type":"pulse"}');
+  motion.send('{"type":"input","kind":"move"}');
+  const clipboard = JSON.stringify({ type: 'clipboard', text: '会议'.repeat(3000) });
+  control.send(clipboard);
+  await vi.waitFor(() => expect(commands.filter(command => command.type === 'data')).toHaveLength(3));
+  expect(commands.at(-1)).toMatchObject({ type: 'data', channel: 24, data: clipboard });
+  emit({ data: { type: 'message', channel: 24, data: clipboard } });
+  expect(receive).toHaveBeenCalledWith(expect.objectContaining({ data: clipboard }));
+  emit({ data: { type: 'message', channel: 24, data: '{"type":"availability","available":true}' } });
+  expect(receive).toHaveBeenCalledWith(expect.objectContaining({ data: '{"type":"availability","available":true}' }));
+  expect(control.readyState).toBe('open');
+  peer.close();
+  expect(control.readyState).toBe('closed');
+});
+
+test.each([true, false])('the viewer selects native H265 with legacy media allowed=%s', async (allowProjectMedia) => {
+  vi.stubGlobal('MediaStream', class extends EventTarget {});
+  const { host, commands, emit } = fakeHost();
+  const createPeerConnection = vi.fn();
+  const attachRemoteControl = vi.fn(() => () => undefined);
+  const signaling = { sendAnswer: vi.fn(), sendIce: vi.fn(), sendMediaReady: vi.fn(), sendRetry: vi.fn(), sendBye: vi.fn() };
+  const controller = new P2pViewerController(signaling, [], {
+    nativeReceiver: () => host, createPeerConnection, attachRemoteControl, allowProjectMedia,
+    iceTransportPolicy: 'relay', scheduleHealthChecks: () => () => undefined
+  });
+  try {
+    const offer = advertiseRemoteMotion(advertiseRemoteControl(hevcOffer));
+    await controller.acceptOffer('sharer', offer);
+    expect(createPeerConnection).not.toHaveBeenCalled();
+    expect(signaling.sendAnswer).toHaveBeenCalledWith('sharer', expect.stringContaining('H265/90000'));
+    expect(commands.filter(command => command.type === 'channel').map(command => command.channel)).toEqual([24, 25]);
+    emit({ data: { type: 'video', width: 1920, height: 1080 } });
+    await vi.waitFor(() => expect(controller.getState()).toBe('turn'));
+    expect(controller.getVideoStatsSource()?.key).toBeInstanceOf(NativeScreenPeer);
+    expect(attachRemoteControl).toHaveBeenCalledTimes(1);
+  } finally {
+    controller.close();
+  }
+});

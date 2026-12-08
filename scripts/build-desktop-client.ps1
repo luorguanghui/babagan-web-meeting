@@ -76,7 +76,7 @@ const viteRequire = createRequire(require.resolve('vite/package.json'));
 const { build } = await import(pathToFileURL(viteRequire.resolve('esbuild')).href);
 await mkdir(resolve(output, 'apps/native-capture/dist'), { recursive: true });
 await mkdir(resolve(output, 'apps/native-capture/gstreamer'), { recursive: true });
-for (const name of ['sender.py', 'gpu_video.py', 'cursor_bitmap.py']) {
+for (const name of ['sender.py', 'receiver.py', 'receiver_window.py', 'gpu_video.py', 'cursor_bitmap.py', 'hevc_data_channel.py']) {
   await copyFile(resolve(root, 'apps/native-capture/gstreamer', name), resolve(output, 'apps/native-capture/gstreamer', name));
 }
 await build({ entryPoints: [resolve(root, 'apps/native-capture/src/desktop-host.ts')], outfile: resolve(output, 'apps/native-capture/dist/desktop-host.js'), bundle: true, platform: 'node', format: 'esm', target: 'node24', banner: { js: 'import { createRequire } from "node:module"; const require = createRequire(import.meta.url);' }, logLevel: 'warning' });
@@ -217,7 +217,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Desktop privileged service build failed.' }
 if ($LASTEXITCODE -ne 0) { throw 'Desktop privileged agent build failed.' }
 & $compiler @options "/out:$(Join-Path $payload 'Babagan.exe')" @minimal (Join-Path $source 'Bootstrap.cs')
 if ($LASTEXITCODE -ne 0) { throw 'Desktop bootstrap build failed.' }
-& $compiler @options @webViewReferences @automationReferences "/out:$(Join-Path $payload 'Babagan.Client.exe')" "/resource:$key,update-key.json" "/resource:$(Join-Path $source 'runtime-artifacts.json'),webview-runtime.json" $pickerResource @common @remoteControl $displayPicker $shellIdentity $desktopTray $desktopTaskbar $playerWindow $personalDevices $physicalWeb (Join-Path $source 'PersonalDeviceWindow.cs') (Join-Path $source 'Helper.cs') (Join-Path $source 'P2pTransport.cs') (Join-Path $source 'Client.cs')
+& $compiler @options @webViewReferences @automationReferences "/out:$(Join-Path $payload 'Babagan.Client.exe')" "/resource:$key,update-key.json" "/resource:$(Join-Path $source 'runtime-artifacts.json'),webview-runtime.json" $pickerResource @common @remoteControl $displayPicker $shellIdentity $desktopTray $desktopTaskbar $playerWindow $personalDevices $physicalWeb (Join-Path $source 'PersonalDeviceWindow.cs') (Join-Path $source 'Helper.cs') (Join-Path $source 'P2pTransport.cs') (Join-Path $source 'NativeScreenReceiver.cs') (Join-Path $source 'Client.cs')
 if ($LASTEXITCODE -ne 0) { throw 'Desktop client build failed.' }
 if (-not $SkipTests) {
   $test = Join-Path $buildRoot 'WebRtcFirewallTests.exe'

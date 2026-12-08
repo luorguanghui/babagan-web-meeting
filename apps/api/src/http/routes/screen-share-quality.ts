@@ -1,4 +1,3 @@
-import { createHmac } from 'node:crypto';
 import {
   SCREEN_SHARE_QUALITY_BODY_LIMIT,
   ScreenShareQualityReportSchema,
@@ -11,6 +10,7 @@ import type { FastifyInstance } from 'fastify';
 import type { AppConfig } from '../../config.js';
 import { participantCookie, readMeetingSessionCookie } from '../../security/session-token.js';
 import type { ParticipantApplicationService } from '../../services/participant-application-service.js';
+import { screenShareMeetingKey } from '../../services/screen-share-telemetry.js';
 import { SessionAuthenticationError } from '../auth.js';
 import { generalApiRateLimit } from '../rate-limit.js';
 
@@ -40,8 +40,7 @@ export function registerScreenShareQualityRoutes(app: FastifyInstance, dependenc
     const { participants, config } = dependencies;
     const report = request.body;
     const session = participants.authenticate(token, slug);
-    const meetingKey = createHmac('sha256', config.cookieSecret)
-      .update('screen-share-quality:').update(session.meetingId).digest('hex').slice(0, 32);
+    const meetingKey = screenShareMeetingKey(config.cookieSecret, session.meetingId);
     // The rotating API log is the sink. Use the app logger so the telemetry
     // row does not inherit request URL, headers or client address.
     app.log.info({ event: 'screen_share_quality', meetingKey, ...report }, 'Screen share quality');

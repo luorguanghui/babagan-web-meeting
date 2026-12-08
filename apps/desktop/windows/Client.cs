@@ -65,6 +65,7 @@ namespace Babagan {
     readonly EventWaitHandle open; readonly System.Windows.Forms.Timer poll;
     readonly DisplayPicker displayPicker;
     readonly P2pTransport p2p;
+    readonly NativeScreenReceiver screenReceiver;
     readonly System.Windows.Forms.Timer captureStartup = new System.Windows.Forms.Timer { Interval = 18000 };
     readonly Dictionary<CoreWebView2PermissionKind, CoreWebView2PermissionState> permissions = new Dictionary<CoreWebView2PermissionKind, CoreWebView2PermissionState>();
     ulong navigationId;
@@ -88,6 +89,7 @@ namespace Babagan {
       Controls.Add(web); Controls.Add(footer);
       ConfigurePlayerWindow(footer);
       tray = new DesktopTray(this);
+      screenReceiver = new NativeScreenReceiver(AppDomain.CurrentDomain.BaseDirectory, this, web, Ui, Reply, tray.ShowWindow);
       open = new EventWaitHandle(false, EventResetMode.AutoReset, Package.MutexName + ".open");
       updater = new ClientUpdater(Package.Root, AppDomain.CurrentDomain.BaseDirectory,
         UpdateBusy, UpdateChanged, RestartForUpdate);
@@ -413,7 +415,7 @@ namespace Babagan {
       try {
         if (!Package.TrustedUrl(e.Source) || !Package.TrustedUrl(web.CoreWebView2.Source)) return;
         var json = e.WebMessageAsJson;
-        if (json.Length > 18000) throw new InvalidDataException();
+        if (json.Length > 131072) throw new InvalidDataException();
         var request = Package.Json().Deserialize<Dictionary<string, object>>(json);
         object type;
         if (request != null && request.TryGetValue("type", out type) && type as string == "displayPicker") {
@@ -424,7 +426,8 @@ namespace Babagan {
         if (request == null || !request.ContainsKey("v") || Convert.ToInt32(request["v"]) != 1 || !request.ContainsKey("id")) throw new InvalidDataException();
         id = request["id"]; if (!(id is string) || ((string)id).Length > 128) throw new InvalidDataException();
         var method = Convert.ToString(request["method"]); object result;
-        if (json.Length > 8192 && method != "p2p.command" && method != "personal.transport" &&
+        if (json.Length > 18000 && method != "nativeReceiver.command") throw new InvalidDataException();
+        if (json.Length > 8192 && method != "p2p.command" && method != "personal.transport" && method != "nativeReceiver.command" &&
             ((method != "remoteControl.clipboardWrite" && method != "remoteControl.clipboardRenderData"
               && method != "remoteControl.fileChunk" && method != "remoteControl.fileOffer") || json.Length > 16384)) throw new InvalidDataException();
         if (method == "client.info") {
@@ -440,7 +443,17 @@ namespace Babagan {
             info.Add("personalP2pTransport", 1);
             info.Add("p2pProbeRound", 1);
           }
+          if (screenReceiver.Available) {
+            info.Add("nativeScreenReceiver", 1);
+            info.Add("nativeScreenPictureInPicture", 1);
+          }
           result = info;
+        }
+        else if (method.StartsWith("nativeReceiver.", StringComparison.Ordinal)) {
+          if (closing || !String.Equals(e.Source, web.CoreWebView2.Source, StringComparison.Ordinal)) return;
+          screenReceiver.Request(method, request.ContainsKey("params") ? request["params"] as Dictionary<string, object> : null,
+            captureDocumentReady && (joined || personalSessionActive));
+          result = new { ok = true };
         }
         else if (method == "p2p.command") {
           if (closing || !captureDocumentReady || !joined) throw new InvalidOperationException();
@@ -455,6 +468,7 @@ namespace Babagan {
           if (parameters == null || parameters.Count != 1 ||
               !parameters.TryGetValue("active", out active) || !(active is bool)) throw new InvalidDataException();
           personalSessionActive = (bool)active;
+          if (!personalSessionActive && !joined) screenReceiver.Reset();
           updater.ActivityChanged();
           result = new { active = personalSessionActive };
         } else if (method.StartsWith("personal.", StringComparison.Ordinal)) {
@@ -475,6 +489,7 @@ namespace Babagan {
             RefreshPickerEpoch();
           }
           if (!joined && !personalTransport.InUse) p2p.Reset(null);
+          if (!joined && !personalSessionActive) screenReceiver.Reset();
           if (!joined && personalCapture == null) remoteControl.Stop();
           updater.ActivityChanged(); result = new { joined = joined };
         } else if (method == "update.check") { await updater.Check(cancel.Token); result = updater.State; }
@@ -646,6 +661,7 @@ namespace Babagan {
         resourcesDisposed = true;
         InvalidatePersonalDocument();
         closing = true;
+        screenReceiver.Dispose();
         p2p.Dispose();
         if (webRoute != null) webRoute.Dispose();
         SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged; SystemEvents.SessionSwitch -= OnSessionSwitch;

@@ -5,6 +5,11 @@ const number = () => Type.Number({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER 
 const optionalNumber = () => Type.Optional(number());
 const key = Type.String({ pattern: '^[a-f0-9]{32}$' });
 
+/** This per-share random label follows one peer across renegotiations. */
+export function viewerLinkKey(generation?: string): string | undefined {
+  return /^share-([a-f0-9]{32})-\d+(?:-restart)?$/.exec(generation ?? '')?.[1];
+}
+
 const VideoCodecSchema = textEnum('H264', 'H265', 'AV1', 'VP8', 'VP9');
 const ActualVideoSchema = Type.Object({
   codec: VideoCodecSchema,

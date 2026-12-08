@@ -299,6 +299,7 @@ namespace Babagan {
 
     void InvalidatePersonalDocument() {
       personalSessionActive = false;
+      screenReceiver.Reset();
       if (personalTransport.InUse) p2p.Reset(null);
       personalDocumentEpoch++;
       CancelPersonalEnrollment();

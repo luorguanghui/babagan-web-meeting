@@ -9,6 +9,8 @@ interface VideoFrameCounters {
   totalEncodeTime?: number;
   framesReceived?: number;
   framesDecoded?: number;
+  framesRendered?: number;
+  decodeTimeSamples?: number;
   totalDecodeTime?: number;
   totalAssemblyTime?: number;
   framesAssembledFromMultiplePackets?: number;
@@ -33,6 +35,8 @@ export interface WebRtcMediaStats {
   receivedFramesPerSecond?: number;
   encodedFramesPerSecond?: number;
   decodedFramesPerSecond?: number;
+  renderedFramesPerSecond?: number;
+  nativeAudioVideoOffsetMs?: number;
   averageIntervalQp?: number;
   totalFreezesMs?: number;
   /** Averages over the latest stats interval, not the entire session. */
@@ -196,9 +200,11 @@ export function summarizeWebRtcStats(
       framesPerSecond: numberValue(inbound.framesPerSecond),
       receivedFramesPerSecond: frameRate(frames, previous?.counters.inboundFrames, 'framesReceived'),
       decodedFramesPerSecond: frameRate(frames, previous?.counters.inboundFrames, 'framesDecoded'),
+      renderedFramesPerSecond: frameRate(frames, previous?.counters.inboundFrames, 'framesRendered'),
+      nativeAudioVideoOffsetMs: numberValue(inbound.nativeAudioVideoOffsetMs),
       totalFreezesMs: secondsToMilliseconds(inbound.totalFreezesDuration),
       averageDecodeTimeMs: intervalMilliseconds(frames, previous?.counters.inboundFrames,
-        'totalDecodeTime', 'framesDecoded'),
+        'totalDecodeTime', frames?.decodeTimeSamples === undefined ? 'framesDecoded' : 'decodeTimeSamples'),
       averageAssemblyTimeMs: intervalMilliseconds(frames, previous?.counters.inboundFrames,
         'totalAssemblyTime', 'framesAssembledFromMultiplePackets'),
       decoderImplementation: stringValue(inbound.decoderImplementation),
@@ -244,6 +250,8 @@ function frameCounters(value: StatsRecord, timestamp: number): VideoFrameCounter
     totalEncodeTime: numberValue(value.totalEncodeTime),
     framesReceived: numberValue(value.framesReceived),
     framesDecoded: numberValue(value.framesDecoded),
+    framesRendered: numberValue(value.framesRendered),
+    decodeTimeSamples: numberValue(value.decodeTimeSamples),
     totalDecodeTime: numberValue(value.totalDecodeTime),
     totalAssemblyTime: numberValue(value.totalAssemblyTime),
     framesAssembledFromMultiplePackets: numberValue(value.framesAssembledFromMultiplePackets),
@@ -272,7 +280,7 @@ function frameDelta(current: VideoFrameCounters, previous: VideoFrameCounters | 
 }
 
 function frameRate(current: VideoFrameCounters, previous: VideoFrameCounters | undefined,
-  key: 'framesSent' | 'framesReceived' | 'framesEncoded' | 'framesDecoded' | 'frames'): number | undefined {
+  key: 'framesSent' | 'framesReceived' | 'framesEncoded' | 'framesDecoded' | 'framesRendered' | 'frames'): number | undefined {
   const count = frameDelta(current, previous, key);
   return count === undefined || !previous ? undefined
     : round(count * 1_000 / (current.timestamp - previous.timestamp), 1);
@@ -280,7 +288,7 @@ function frameRate(current: VideoFrameCounters, previous: VideoFrameCounters | u
 
 function intervalMilliseconds(current: VideoFrameCounters, previous: VideoFrameCounters | undefined,
   total: 'totalEncodeTime' | 'totalDecodeTime' | 'totalAssemblyTime' | 'jitterBufferDelay',
-  count: 'framesEncoded' | 'framesDecoded' | 'framesAssembledFromMultiplePackets' | 'jitterBufferEmittedCount'): number | undefined {
+  count: 'framesEncoded' | 'framesDecoded' | 'decodeTimeSamples' | 'framesAssembledFromMultiplePackets' | 'jitterBufferEmittedCount'): number | undefined {
   return averageMilliseconds(frameDelta(current, previous, total), frameDelta(current, previous, count));
 }
 

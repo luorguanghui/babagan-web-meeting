@@ -21,13 +21,14 @@ function mockNativeDialog() {
   };
 }
 
-function setup(fullscreen = false, configure?: (video: HTMLVideoElement, viewer: RemoteControlViewer) => void, touchControls = true) {
+function setup(fullscreen = false, configure?: (video: HTMLVideoElement, viewer: RemoteControlViewer) => void, touchControls = true,
+  nativeSize?: { width: number; height: number }) {
   const video = document.createElement('video');
   Object.defineProperties(video, {
-    readyState: { value: HTMLMediaElement.HAVE_CURRENT_DATA },
-    paused: { value: false },
-    videoWidth: { value: 1920 },
-    videoHeight: { value: 1080 }
+    readyState: { value: nativeSize ? HTMLMediaElement.HAVE_NOTHING : HTMLMediaElement.HAVE_CURRENT_DATA },
+    paused: { value: !!nativeSize },
+    videoWidth: { value: nativeSize ? 0 : 1920 },
+    videoHeight: { value: nativeSize ? 0 : 1080 }
   });
   const bounds = vi.spyOn(video, 'getBoundingClientRect').mockReturnValue(new DOMRect(60, 20, 400, 300));
   const viewer = new RemoteControlViewer();
@@ -36,7 +37,7 @@ function setup(fullscreen = false, configure?: (video: HTMLVideoElement, viewer:
   const props = { videoRef: { current: video }, viewer, onReleaseFocus: vi.fn() };
   function Input({ touchMode, fullscreen, showInput = true }: { touchMode: RemoteTouchMode; fullscreen: boolean; showInput?: boolean }) {
     useRemoteCursorResetAck(viewer);
-    const input = useRemoteControlInput({ ...props, viewer: showInput ? viewer : undefined, touchMode, fullscreen, touchControls });
+    const input = useRemoteControlInput({ ...props, viewer: showInput ? viewer : undefined, touchMode, fullscreen, touchControls, nativeSize });
     return <>{input.screen}{input.touchpad}</>;
   }
   const view = render(<Input touchMode="pointer" fullscreen={fullscreen} />);
@@ -90,6 +91,16 @@ it('keeps direct mouse input available on a PC without a separate touchpad', () 
 describe('remote touchpad', () => {
   beforeEach(() => vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'requestAnimationFrame', 'cancelAnimationFrame', 'performance'] }));
   afterEach(() => { cleanup(); vi.useRealTimers(); });
+
+  it('maps remote mouse clicks from the native frame size before the browser has video pixels', () => {
+    const input = setup(false, undefined, false, { width: 1920, height: 1080 });
+    input.mouse('down', 260, 170);
+    input.mouse('up', 260, 170);
+    expect(input.inputs()).toEqual(expect.arrayContaining([
+      expect.objectContaining({ kind: 'button', down: true, x: 32768, y: 32768 }),
+      expect.objectContaining({ kind: 'button', down: false, x: 32768, y: 32768 })
+    ]));
+  });
 
   it('only forwards phone touches from the separate pad in windowed mode', () => {
     const { surface, touch, inputs } = setup();

@@ -742,6 +742,8 @@ export function MeetingRoomPage({
       if (viewerP2pRef.current === undefined) {
         const viewerController = new P2pViewerController(signaling, iceConfiguration.iceServers, {
           getPlaybackElement: () => screenPlaybackRef.current,
+          preferEfficientAv1: /\bAndroid\b/i.test(navigator.userAgent),
+          preferHevcDataChannel: getClientSnapshot().host?.platform === 'windows',
           attachRemoteControl: (channel, pc, getStream, options) => remoteViewer.attach(channel, pc, getStream, options),
           isRemoteControlEngaged: remoteViewer.isEngagedOn,
           onProjectMediaError: setProjectMediaError,

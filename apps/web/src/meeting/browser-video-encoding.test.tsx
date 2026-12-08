@@ -107,6 +107,22 @@ describe('native capture Auto offer', () => {
     expect(negotiatedNativeScreenEncoding(selection!, [h264])).toEqual({ codec: h264 });
   });
 
+  it('keeps H.265 then H.264 ahead of AV1 through the browser fallback offer and answer', async () => {
+    const hevc = { mimeType: 'video/H265', clockRate: 90000, sdpFmtpLine: 'profile-id=1;tier-flag=0' };
+    vi.stubGlobal('RTCRtpSender', { getCapabilities: () => ({ codecs: [av1, vp8, high, hevc, rtx] }) });
+    vi.stubGlobal('navigator', { mediaCapabilities: { encodingInfo: async (config: MediaEncodingConfiguration) => ({
+      supported: true, smooth: true, powerEfficient: config.video!.contentType !== vp8.mimeType
+    }) } });
+    const setCodecPreferences = vi.fn();
+    const selection = await applyBrowserVideoCodecPreference({ setCodecPreferences } as unknown as RTCRtpTransceiver,
+      { ...nativeOptions, encodingEngine: 'native-hevc-first' }, 'hardware', {}, 'p2p');
+    const h264 = { ...high, payloadType: 96 }, h265 = { ...hevc, payloadType: 97 }, a1 = { ...av1, payloadType: 98 };
+    expect(setCodecPreferences).toHaveBeenCalledWith([hevc, high, av1, vp8, rtx]);
+    expect(negotiatedNativeScreenEncoding(selection!, [a1, h264, h265])).toEqual({ codec: h265 });
+    expect(negotiatedNativeScreenEncoding(selection!, [a1, h264])).toEqual({ codec: h264 });
+    expect(negotiatedNativeScreenEncoding(selection!, [a1])).toEqual({ codec: a1, scalabilityMode: 'L1T1' });
+  });
+
   it.each(['absent', 'throws'])('orders advertised formats when the capability probe is %s', async mode => {
     vi.stubGlobal('RTCRtpSender', { getCapabilities: () => ({ codecs: [vp8, high, av1, rtx] }) });
     vi.stubGlobal('navigator', mode === 'absent' ? {} : { mediaCapabilities: { encodingInfo: async () => {

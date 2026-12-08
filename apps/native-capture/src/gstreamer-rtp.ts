@@ -17,6 +17,8 @@ const minimumVideoBitrate = 100_000;
 const startTimeoutMs = 8000;
 const replacementTimeoutMs = 2000;
 const stillRefreshMs = 2_000;
+const hevcStartBitrate = 4_000_000;
+const hevcRelayStartBitrate = 2_000_000;
 const cursorSeparationAttribute = 'a=x-babagan-remote-cursor:1';
 
 type Json = Record<string, unknown>;
@@ -31,6 +33,7 @@ export interface NativeRtpStart {
   iceServers: NativeIceServer[];
   iceTransportPolicy: 'all' | 'relay';
   maxVideoHeight?: NativeCaptureVideoHeight;
+  hevcDataChannel?: true;
 }
 export type NativeRtpCommand = NativeRtpStart | { type: 'answer'; sdp: string }
   | { type: 'candidate'; candidate: NativeCandidate | null; punchAdapter?: true } | { type: 'control'; message: string }
@@ -48,7 +51,7 @@ export interface NativeRtpPeer {
   stop(): void;
 }
 export interface NativeRtpRuntime {
-  probe(signal: AbortSignal): Promise<{ codecs: readonly NativeVideoCodec[]; gpuCodecs: readonly NativeVideoCodec[] }>;
+  probe(signal: AbortSignal): Promise<{ codecs: readonly NativeVideoCodec[]; gpuCodecs: readonly NativeVideoCodec[]; hevcDataChannel?: true }>;
   start(format: RtpFormat, command: SidecarStart, onEvent: (event: Json) => void, gpu?: GpuRtpOptions): NativeRtpPeer;
 }
 
@@ -57,6 +60,9 @@ function record(value: unknown): value is Json {
 }
 function boundedText(value: unknown, bytes: number): value is string {
   return typeof value === 'string' && Buffer.byteLength(value) > 0 && Buffer.byteLength(value) <= bytes;
+}
+function controlMessage(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0 && value.length <= REMOTE_CONTROL_MESSAGE_LIMIT;
 }
 function cursorEpoch(value: unknown): value is number {
   return typeof value === 'number' && Number.isInteger(value) && value > 0 && value <= 0x7fff_ffff;
@@ -87,14 +93,17 @@ function command(value: unknown): NativeRtpCommand | undefined {
   switch (value.type) {
     case 'start': {
       const maxVideoHeight = value.maxVideoHeight;
+      const hevcDataChannel = value.hevcDataChannel;
       if (maxVideoHeight !== undefined && maxVideoHeight !== 1080 && maxVideoHeight !== 2160) break;
-      if (fields === 7 + Number(maxVideoHeight !== undefined) && NATIVE_VIDEO_CODECS.some(codec => codec === value.codec) && bitrate(value.maxBitrate)
+      if (hevcDataChannel !== undefined && (hevcDataChannel !== true || value.codec !== 'h265')) break;
+      if (fields === 7 + Number(maxVideoHeight !== undefined) + Number(hevcDataChannel !== undefined)
+        && NATIVE_VIDEO_CODECS.some(codec => codec === value.codec) && bitrate(value.maxBitrate)
         && typeof value.audio === 'boolean' && typeof value.remoteControl === 'boolean'
         && (value.iceTransportPolicy === 'all' || value.iceTransportPolicy === 'relay')
         && Array.isArray(value.iceServers) && value.iceServers.length <= 8 && value.iceServers.every(iceServer)) {
         return { type: 'start', codec: value.codec as NativeVideoCodec, maxBitrate: value.maxBitrate, audio: value.audio,
           remoteControl: value.remoteControl, iceServers: value.iceServers, iceTransportPolicy: value.iceTransportPolicy,
-          ...(maxVideoHeight === undefined ? {} : { maxVideoHeight }) };
+          ...(maxVideoHeight === undefined ? {} : { maxVideoHeight }), ...(hevcDataChannel ? { hevcDataChannel } : {}) };
       }
       break;
     }
@@ -108,7 +117,7 @@ function command(value: unknown): NativeRtpCommand | undefined {
       if (fields === 2 && candidate(value.candidate)) return { type: 'candidate', candidate: value.candidate };
       break;
     case 'control':
-      if (fields === 2 && boundedText(value.message, REMOTE_CONTROL_MESSAGE_LIMIT)) return { type: 'control', message: value.message };
+      if (fields === 2 && controlMessage(value.message)) return { type: 'control', message: value.message };
       break;
     case 'bitrate':
       if (fields === 2 && bitrate(value.maxBitrate)) return { type: 'bitrate', maxBitrate: value.maxBitrate };
@@ -193,6 +202,7 @@ export class CaptureGstreamerRtpSessions {
     if (!next) throw new Error('Invalid control');
     if (next.type === 'start') {
       if (client.settings || !this.codecs.includes(next.codec)) throw new Error('Unavailable encoder');
+      if (next.hevcDataChannel && !this.format.hevcDataChannel) throw new Error('Unavailable HEVC data channel');
       if (next.maxVideoHeight !== undefined && (!this.input.allowRelayControl || this.format.format !== 'D3D11'
         || this.format.maxVideoHeight === undefined)) throw new Error('Unauthorized peer resolution');
       if (videoBudget(next) < minimumVideoBitrate) {
@@ -269,7 +279,12 @@ export class CaptureGstreamerRtpSessions {
     }).catch(() => undefined);
     if (!this.clients.has(client)) { peer.stop(); return; }
     client.peer = peer;
-    if (!gpu) this.subscribe(client, settings, videoBudget(settings), false);
+    if (!gpu) {
+      const startupBudget = settings.hevcDataChannel
+        ? Math.min(settings.maxBitrate, settings.iceTransportPolicy === 'relay' ? hevcRelayStartBitrate : hevcStartBitrate)
+        : settings.maxBitrate;
+      this.subscribe(client, settings, videoBudget(settings, startupBudget), false);
+    }
   }
   private bitrateTarget(client: RtpClient): number {
     const settings = client.settings!;
@@ -381,7 +396,7 @@ function sidecarEvent(raw: Buffer): Json | undefined {
       if (candidate(value.candidate)) return { type: 'candidate', candidate: value.candidate };
       break;
     case 'control':
-      if (boundedText(value.message, REMOTE_CONTROL_MESSAGE_LIMIT)) return { type: 'control', message: value.message };
+      if (controlMessage(value.message)) return { type: 'control', message: value.message };
       break;
     case 'control-motion':
       if (boundedText(value.message, REMOTE_MOTION_MESSAGE_LIMIT)) return { type: 'control-motion', message: value.message };
@@ -444,7 +459,8 @@ export function createGstreamerRtpRuntime(env: NodeJS.ProcessEnv = process.env):
             const codecs = record(value) && Array.isArray(value[field]) ? value[field] : [];
             return NATIVE_VIDEO_CODECS.filter(codec => codecs.includes(codec));
           };
-          resolve({ codecs: supported('codecs'), gpuCodecs: supported('gpuCodecs') });
+          resolve({ codecs: supported('codecs'), gpuCodecs: supported('gpuCodecs'),
+            ...(record(value) && value.hevcDataChannel === true ? { hevcDataChannel: true } : {}) });
         } catch { resolve(unavailable); }
       });
     }),

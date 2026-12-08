@@ -27,6 +27,10 @@ export interface ClientHostInfo {
   personalP2pTransport?: 1;
   /** Supports selecting a specific native birthday-probe round on a fresh ICE generation. */
   p2pProbeRound?: 1;
+  /** Windows native receive, decode and presentation for screen-share RTP. */
+  nativeScreenReceiver?: 1;
+  /** Can move the native Windows screen receiver to a floating player. */
+  nativeScreenPictureInPicture?: 1;
   /** Native Android clipboard read/write bridge support. */
   nativeClipboard?: boolean;
   /** Native Android IME inset height notifications. */
@@ -51,6 +55,8 @@ export interface ClientHostRequest {
   method: 'client.info' | 'meeting.state' | 'microphone.state' | 'update.check' | 'capture.start' | 'capture.signal' | 'capture.stop'
     | 'pictureInPicture.enter' | 'pictureInPicture.exit' | 'pictureInPicture.update'
     | 'audio.routes' | 'audio.select' | 'audio.bluetoothPermission' | 'p2p.command'
+    | 'nativeReceiver.start' | 'nativeReceiver.command' | 'nativeReceiver.surface' | 'nativeReceiver.close'
+    | 'nativeReceiver.pip.open' | 'nativeReceiver.pip.close' | 'nativeReceiver.pip.labels'
     | 'remoteControl.request' | 'remoteControl.input' | 'remoteControl.textFocus' | 'remoteControl.pulse' | 'remoteControl.stop'
     | 'remoteControl.clipboardRead' | 'remoteControl.clipboardWrite'
     | 'remoteControl.clipboardSyncFormats' | 'remoteControl.clipboardRenderData'

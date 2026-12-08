@@ -1,4 +1,5 @@
 import type { WebSocket } from '@fastify/websocket';
+import { viewerLinkKey } from '@meeting/contracts';
 import { Type } from '@sinclair/typebox';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 
@@ -10,6 +11,7 @@ import { P2pSignalingSession } from '../../p2p/signaling-session.js';
 import { observedPunchIp } from '../../p2p/punch-witness.js';
 import { participantCookie, readMeetingSessionCookie } from '../../security/session-token.js';
 import type { ParticipantApplicationService } from '../../services/participant-application-service.js';
+import { screenShareMeetingKey, videoSdpForLogging } from '../../services/screen-share-telemetry.js';
 import { SessionAuthenticationError } from '../auth.js';
 import { assertTrustedOrigin } from '../origin.js';
 
@@ -19,10 +21,11 @@ export interface P2pSignalingDependencies {
   participants: ParticipantApplicationService;
   p2p: P2pRoomRegistry;
   screenSfu?: CloudflareSfuService;
-  config: Pick<AppConfig, 'publicBaseUrl' | 'p2pPunch'>;
+  config: Pick<AppConfig, 'publicBaseUrl' | 'p2pPunch' | 'cookieSecret'>;
 }
 
 export interface P2pHandshakeSession {
+  meetingId: string;
   identity: string;
   nickname: string;
   sessionKey: string;
@@ -51,7 +54,7 @@ export function authenticateP2pHandshake(
   if (!raw) throw new SessionAuthenticationError();
   const session = participants.authenticate(raw, slugValue);
   return {
-    identity: session.identity, nickname: session.nickname, sessionKey: session.tokenHash,
+    meetingId: session.meetingId, identity: session.identity, nickname: session.nickname, sessionKey: session.tokenHash,
     isActive: () => participants.isParticipantActive(session, slugValue)
   };
 }
@@ -77,6 +80,7 @@ export function registerP2pSignalingRoute(app: FastifyInstance, dependencies: P2
     const auth = request.p2pAuth ?? authenticateP2pHandshake(request, dependencies.participants, value);
     const adapter = createSocketAdapter(socket);
     const networkResume = (request.query as Record<string, unknown>)?.['network-resume'];
+    const meetingKey = screenShareMeetingKey(dependencies.config.cookieSecret, auth.meetingId);
     const session = new P2pSignalingSession({
       registry: dependencies.p2p,
       slug: value,
@@ -91,6 +95,14 @@ export function registerP2pSignalingRoute(app: FastifyInstance, dependencies: P2
       qualityHandover: (request.query as Record<string, unknown>)?.['quality-handover'] === '1',
       // Forwarding headers can describe a user-selected third party. Direct mode is opt-in on an unproxied listener.
       observedIp: observedPunchIp(dependencies.config.p2pPunch?.directSocket, request.raw.socket.remoteAddress, request.headers),
+      onRelayedDescription: message => {
+        const linkKey = viewerLinkKey(message.generation);
+        app.log.info({
+          event: 'screen_share_sdp', meetingKey, description: message.type,
+          ...(linkKey ? { viewerLinkKey: linkKey, generation: message.generation } : {}),
+          sdp: videoSdpForLogging(message.sdp)
+        }, 'Screen share SDP');
+      },
       getShareIdentity: () => dependencies.participants.getShareIdentity(value),
       isSessionActive: auth.isActive
     });

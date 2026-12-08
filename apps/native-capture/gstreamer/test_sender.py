@@ -5,9 +5,28 @@ from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
 import sender
+from hevc_data_channel import fragments
 
 
 class SenderProtocolTest(unittest.TestCase):
+    def test_hevc_data_channel_fragments_match_the_browser_screen_media_header(self):
+        keyframe = bytes(range(256)) * 17
+        first, second = fragments(keyframe, 3, 12, 96000, True)
+        self.assertEqual(len(first), 4096)
+        self.assertEqual(first[0:4], b'MS\x01\x00')
+        self.assertEqual(struct.unpack_from('<IIdIHH', first, 4), (3, 12, 96000, len(keyframe), 0, 2))
+        self.assertEqual(first[28:32], b'\x01\0\0\0')
+        self.assertEqual(struct.unpack_from('<HH', second, 24), (1, 2))
+        self.assertEqual(first[32:] + second[32:], keyframe)
+
+    def test_hevc_data_channel_reports_feedback_bitrate_for_external_nvenc(self):
+        active = sender.Sender((Mock(), Mock(), Mock(), Mock(), Mock()), Mock())
+        active.hevc_data_channel = SimpleNamespace(target_bitrate=5_000_000)
+        active.requested_bitrate = 4_000_000
+        active.publish_estimate()
+        active.publish_estimate()
+        active.events.emit.assert_called_once_with('estimated-bitrate', bitsPerSecond=4_000_000)
+
     def test_control_delivery_does_not_wait_for_the_media_loop_to_go_idle(self):
         try:
             glib, *_ = sender.load_gstreamer()

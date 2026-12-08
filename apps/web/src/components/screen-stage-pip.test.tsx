@@ -1,7 +1,10 @@
 import '@testing-library/jest-dom/vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { ClientHostEvent } from '@meeting/contracts';
 import * as client from '../client/client-host.js';
+import type { ClientHost } from '../client/host-bridge.js';
+import { NativeScreenPeer } from '../meeting/native-screen-peer.js';
 import { ScreenStage } from './screen-stage.js';
 
 function stream() { return {} as MediaStream; }
@@ -36,6 +39,33 @@ function installNativePip(video: HTMLVideoElement) {
   return { request, exit };
 }
 
+function nativeReceiverFixture() {
+  vi.stubGlobal('MediaStream', class {});
+  const listeners = new Set<(event: ClientHostEvent) => void>();
+  const emit = (event: ClientHostEvent) => { for (const listener of listeners) listener(event); };
+  const request = vi.fn(async (...[method, params]: Parameters<ClientHost['request']>) => {
+    if (method === 'nativeReceiver.start') {
+      emit({ v: 1, event: 'nativeReceiver.event', sessionId: String(params?.peerId), data: { type: 'ready' } });
+    }
+    return undefined as never;
+  });
+  const host: ClientHost = {
+    platform: 'windows', request,
+    subscribe(listener) { listeners.add(listener); return () => { listeners.delete(listener); }; }
+  };
+  vi.spyOn(client, 'getClientSnapshot').mockReturnValue({
+    host, info: {
+      platform: 'windows', protocol: 1, appVersion: '0.1.71', screenCapture: true,
+      nativeScreenReceiver: 1, nativeScreenPictureInPicture: 1
+    },
+    joined: true, update: 'current'
+  });
+  const peer = new NativeScreenPeer(host, [], 'all');
+  emit({ v: 1, event: 'nativeReceiver.event', sessionId: peer.id, data: { type: 'video', width: 1920, height: 1080 } });
+  const latestPipId = () => String(request.mock.calls.filter(([method]) => String(method) === 'nativeReceiver.pip.open').at(-1)?.[1]?.pipId);
+  return { emit, request, peer, latestPipId };
+}
+
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
@@ -58,6 +88,51 @@ describe('screen stage header and native display modes', () => {
   it('does not offer receiver PiP on a local preview', () => {
     render(<ScreenStage stream={stream()} />);
     expect(screen.queryByRole('button', { name: 'Picture in picture' })).not.toBeInTheDocument();
+  });
+
+  it('moves a GStreamer receiver to Windows PiP and returns without closing the peer', async () => {
+    const { request, peer, latestPipId } = nativeReceiverFixture();
+    try {
+      const { container } = render(<ScreenStage stream={peer.stream} shareIdentity="native-share" pipAllowed />);
+      const video = container.querySelector('video')!;
+      const browser = installNativePip(video);
+      fireEvent.click(screen.getByRole('button', { name: 'Picture in picture' }));
+
+      const returnButton = await screen.findByRole('button', { name: 'Return to meeting' });
+      expect(request).toHaveBeenCalledWith('nativeReceiver.pip.open',
+        expect.objectContaining({ peerId: peer.id, width: 1920, height: 1080 }), expect.anything());
+      expect(browser.request).not.toHaveBeenCalled();
+      expect(screen.getByText('Playing in picture in picture')).toBeInTheDocument();
+
+      fireEvent.click(returnButton);
+      await screen.findByRole('button', { name: 'Picture in picture' });
+      expect(request.mock.calls).toContainEqual([
+        'nativeReceiver.pip.close', { pipId: latestPipId(), returnToMeeting: true }
+      ]);
+      expect(request.mock.calls.some(([method]) => method === 'nativeReceiver.close')).toBe(false);
+    } finally { peer.close(); }
+  });
+
+  it('honors a closed native window and dismisses PiP when sharing ends', async () => {
+    const { emit, request, peer, latestPipId } = nativeReceiverFixture();
+    try {
+      const { rerender } = render(<ScreenStage stream={peer.stream} shareIdentity="native-share" pipAllowed />);
+      fireEvent.click(screen.getByRole('button', { name: 'Picture in picture' }));
+      await screen.findByRole('button', { name: 'Return to meeting' });
+      const previous = latestPipId();
+      act(() => emit({ v: 1, event: 'nativeReceiver.pip.state', sessionId: previous, active: false }));
+      fireEvent.click(await screen.findByRole('button', { name: 'Picture in picture' }));
+      await screen.findByRole('button', { name: 'Return to meeting' });
+      const current = latestPipId();
+      expect(current).not.toBe(previous);
+      act(() => emit({ v: 1, event: 'nativeReceiver.pip.state', sessionId: previous, active: false }));
+      expect(screen.getByRole('button', { name: 'Return to meeting' })).toBeInTheDocument();
+
+      rerender(<ScreenStage pipAllowed />);
+      await waitFor(() => expect(request.mock.calls).toContainEqual([
+        'nativeReceiver.pip.close', { pipId: current, returnToMeeting: false }
+      ]));
+    } finally { peer.close(); }
   });
 
   it('prefers Document PiP and moves exactly the same audible media element', async () => {

@@ -5,7 +5,7 @@ export const REMOTE_CONTROL_CHANNEL_OPTIONS = { negotiated: true, id: 24, ordere
 export const REMOTE_MOTION_CHANNEL = 'babagan-remote-motion-v1';
 export const REMOTE_MOTION_CHANNEL_OPTIONS = { negotiated: true, id: 25, ordered: false, maxRetransmits: 0 } as const;
 
-export function createRemoteMotionChannel(pc: RTCPeerConnection): RTCDataChannel | undefined {
+export function createRemoteMotionChannel<T>(pc: { createDataChannel(label: string, options: RTCDataChannelInit): T }): T | undefined {
   try { return pc.createDataChannel(REMOTE_MOTION_CHANNEL, REMOTE_MOTION_CHANNEL_OPTIONS); }
   catch { return undefined; }
 }
@@ -452,7 +452,8 @@ export function parseRemoteControlMessage(data: unknown): RemoteControlMessage |
   }
 }
 
-export function sendRemoteControlMessage(channel: RTCDataChannel, message: RemoteControlMessage): boolean {
+export function sendRemoteControlMessage(channel: Pick<RTCDataChannel, 'readyState' | 'bufferedAmount'> &
+  { send(data: string): void }, message: RemoteControlMessage): boolean {
   if (channel.readyState !== 'open' || channel.bufferedAmount > REMOTE_CONTROL_MESSAGE_LIMIT) return false;
   try { channel.send(JSON.stringify(message)); return true; }
   catch { return false; }
