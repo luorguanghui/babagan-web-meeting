@@ -910,6 +910,15 @@ class SenderCongestionTest(unittest.TestCase):
         self.sender.congestion.set_property.assert_called_once_with('estimated-bitrate', 585_000)
         self.assertIn('congestionEstimateBps', self.sender.events.emit.call_args.kwargs)
 
+    def test_recovers_to_a_confirmed_rate_with_minor_loss_and_stable_delay(self):
+        self.sample_recovery([(10, 1.6, True), (11, 2.8, True), (12, 2.0, True)])
+        self.sender.congestion.set_property.assert_called_once_with('estimated-bitrate', 585_000)
+
+    def test_minor_loss_allows_recovery_to_proven_capacity_only(self):
+        self.sample_recovery([(10, 2, True), (11, 2, True), (12, 2, True)], delivered=940_000,
+                             estimates={10: 1_000_000})
+        self.sender.congestion.set_property.assert_not_called()
+
     def test_fully_utilized_low_rate_can_recover_after_three_clean_windows(self):
         self.sample_recovery([(10, 0, True), (11, 0, True), (12, 0, True)], delivered=940_000,
                              estimates={10: 1_000_000})

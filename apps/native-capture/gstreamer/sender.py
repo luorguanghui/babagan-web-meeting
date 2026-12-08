@@ -2029,13 +2029,13 @@ class Sender:
         previous = self.twcc_feedback
         last_pressure = previous[3] if previous is not None and previous[0] == epoch else -float('inf')
         if stats is None or not all(stats.has_field(key) for key in TWCC_DELIVERY_FIELDS):
-            self.twcc_feedback = (epoch, now, 0, now)
+            self.twcc_feedback = (epoch, now, 0, now, 100)
             return
         sent, received, acked, loss, delta = (stats.get_value(key) for key in TWCC_DELIVERY_FIELDS)
-        if sent <= 0 or acked < 4 or loss >= 1 or delta > 300_000 or 10 * received < 9 * sent:
-            self.twcc_feedback = (epoch, now, 0, now)
+        if sent <= 0 or acked < 4 or not loss < 5 or delta > 300_000 or 10 * received < 9 * sent:
+            self.twcc_feedback = (epoch, now, 0, now, loss)
         else:
-            self.twcc_feedback = (epoch, now, min(sent, received), last_pressure)
+            self.twcc_feedback = (epoch, now, min(sent, received), last_pressure, loss)
 
     def reset_gpu_delivery(self):
         self.twcc_feedback = None
@@ -2061,23 +2061,23 @@ class Sender:
         feedback = self.twcc_feedback
         if feedback is None:
             return
-        epoch, at, delivered, last_pressure = feedback
+        epoch, at, delivered, last_pressure, loss = feedback
         if (epoch != self.packetization_epoch or at <= self.twcc_sampled_at
                 or time.monotonic() - at > 1.5 or at - last_pressure < 2):
             self.twcc_delivery_samples.clear()
             return
         self.twcc_sampled_at = at
-        self.twcc_delivery_samples.append(delivered)
+        self.twcc_delivery_samples.append((delivered, loss))
         if len(self.twcc_delivery_samples) < self.twcc_delivery_samples.maxlen:
             return
-        delivered = min(self.twcc_delivery_samples)
+        delivered = min(rate for rate, _ in self.twcc_delivery_samples)
         target = delivered * 9 // 10
-        if target * 4 <= current * 5 and delivered * 10 >= current * 9:
+        if target * 4 <= current * 5:
+            if delivered * 10 < current * 9 or any(loss >= 1 for _, loss in self.twcc_delivery_samples):
+                return
             # A sender filling a low budget cannot demonstrate a higher rate
             # without a small step. Keep the regular GCC response to pressure.
             target = current + current * 15 // 100
-        elif target * 4 <= current * 5:
-            return
         target = min(limit, target)
         latest = self.twcc_feedback
         if (target > current and latest is not None and latest[0] == epoch and latest[3] == last_pressure
