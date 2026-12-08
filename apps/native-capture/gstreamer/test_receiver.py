@@ -1,13 +1,27 @@
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from receiver import DecoderCatalog, FrameTiming, PlaybackTiming, VideoFrameTiming, plain_stats
+from receiver import DecoderCatalog, FrameTiming, PlaybackTiming, Receiver, VideoFrameTiming, plain_stats
 
 
 class ReceiverTests(unittest.TestCase):
+    def test_batches_transport_feedback_for_the_active_rtp_session(self):
+        receiver = Receiver.__new__(Receiver)
+        receiver.gst = Mock(MSECOND=1_000_000)
+        receiver.jitter = {}
+        rtpbin = Mock()
+        session = rtpbin.emit.return_value
+        session.get_property.return_value = (1 << 64) - 1
+
+        receiver.on_jitterbuffer(rtpbin, Mock(), 2, 42)
+
+        rtpbin.emit.assert_called_once_with('get-internal-session', 2)
+        session.set_property.assert_called_once_with('twcc-feedback-interval', 150_000_000)
+
     def test_only_advertises_codecs_with_a_depayloader_and_decoder(self):
         available = {
             'rtph265depay', 'h265parse', 'd3d11h265dec', 'avdec_h265',

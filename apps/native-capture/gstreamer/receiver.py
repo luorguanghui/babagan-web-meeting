@@ -15,6 +15,9 @@ from sender import (CONTROL_LABEL, MOTION_LABEL, MAX_COMMAND_BYTES, MAX_REMOTE_C
 from receiver_window import CURSORS, ReceiverWindow
 
 
+TWCC_FEEDBACK_INTERVAL_MS = 150
+
+
 class DecoderCatalog:
     formats = {
         'H265': ('rtph265depay', 'h265parse', 'd3d11h265dec', 'avdec_h265'),
@@ -426,7 +429,13 @@ class Receiver:
         self.pipeline.recalculate_latency()
         return False
 
-    def on_jitterbuffer(self, _rtpbin, jitterbuffer, _session, ssrc):
+    def on_jitterbuffer(self, rtpbin, jitterbuffer, session_index, ssrc):
+        # A marker can arrive ahead of other packets in its frame. Batch TWCC
+        # reports on the receive clock so more reordered packets can be acknowledged.
+        session = rtpbin.emit('get-internal-session', session_index)
+        interval = TWCC_FEEDBACK_INTERVAL_MS * self.gst.MSECOND
+        if session is not None and session.get_property('twcc-feedback-interval') != interval:
+            session.set_property('twcc-feedback-interval', interval)
         timing = FrameTiming()
         self.jitter[ssrc] = timing
         for side, entering in (('sink', True), ('src', False)):
