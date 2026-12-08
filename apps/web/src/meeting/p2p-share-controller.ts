@@ -50,7 +50,7 @@ import type { Peer } from './p2p-signaling.js';
 import { browserPunchPath, type PunchHooks } from './p2p-punch.js';
 import { advertiseRemoteControl, advertiseRemoteMotion, createRemoteMotionChannel, hasRemoteControl, hasRemoteMotion,
   REMOTE_CONTROL_CHANNEL, REMOTE_CONTROL_CHANNEL_OPTIONS } from './remote-control-protocol.js';
-import { normalizeScreenEncodingEngine, type ScreenEncodingEngine } from './screen-share.js';
+import { hevcFirstVideoCodecs, normalizeScreenEncodingEngine, type ScreenEncodingEngine } from './screen-share.js';
 import { getNativeNvencSource, getNativeRtpSource } from './native-capture.js';
 import { NativeRtpPeer, type NativeRtpSource, type NativeRtpState } from './native-rtp-peer.js';
 import type { RemoteControlTransport } from './remote-control-host.js';
@@ -1084,7 +1084,7 @@ class P2pShareControllerImpl implements P2pShareController {
     if (!source || source.signal.aborted) return false;
     const audioTrack = stream.getAudioTracks()[0];
     if (audioTrack && this.nativeAudioFailed) return false;
-    const preference = options.encodingEngine === 'native-hevc-first' ? ['h265', 'av1', 'h264'] as const : NATIVE_VIDEO_CODECS;
+    const preference = options.encodingEngine === 'native-hevc-first' ? hevcFirstVideoCodecs : NATIVE_VIDEO_CODECS;
     const [codec, ...alternatives] = remainingCodecs ?? preference.filter(item =>
       source.codecs.includes(item) && (options.codec === 'auto' || options.codec === item));
     if (!codec) return false;

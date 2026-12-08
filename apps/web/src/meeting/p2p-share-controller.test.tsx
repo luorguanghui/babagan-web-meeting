@@ -778,7 +778,7 @@ describe('p2p share controller', () => {
   });
 
   it.each(['native-auto', 'native-hevc-first'] as const)('tries the next native codec only when the browser rejects SDP video in %s mode', async engine => {
-    const expected = engine === 'native-auto' ? ['av1', 'h265', 'h264'] : ['h265', 'av1', 'h264'];
+    const expected = engine === 'native-auto' ? ['av1', 'h265', 'h264'] : ['h265', 'h264', 'av1'];
     const { binding, sockets } = mockNativeRtp();
     const { controller, signaling } = makeHarness();
     const identity = viewers[0].identity;
@@ -974,7 +974,7 @@ describe('p2p share controller', () => {
       await vi.advanceTimersByTimeAsync(0);
       expect(sockets).toHaveLength(2);
       sockets[1].open();
-      expect(sockets[1].commands[0]).toMatchObject({ type: 'start', codec: 'av1' });
+      expect(sockets[1].commands[0]).toMatchObject({ type: 'start', codec: 'h264' });
       expect(FakeRTCPeerConnection.instances).toHaveLength(0);
     } finally { await controller.stop(); binding.mockRestore(); }
   });
@@ -989,7 +989,7 @@ describe('p2p share controller', () => {
       await vi.advanceTimersByTimeAsync(0);
       expect(sockets).toHaveLength(2);
       sockets[1].open();
-      expect(sockets[1].commands[0]).toMatchObject({ type: 'start', codec: 'av1' });
+      expect(sockets[1].commands[0]).toMatchObject({ type: 'start', codec: 'h264' });
       expect(FakeRTCPeerConnection.instances).toHaveLength(0);
     } finally { await controller.stop(); binding.mockRestore(); }
   });
@@ -1033,7 +1033,7 @@ describe('p2p share controller', () => {
         } else {
           expect(sockets).toHaveLength(2);
           sockets[1].open();
-          expect(sockets[1].commands[0]).toMatchObject({ type: 'start', codec: 'av1' });
+          expect(sockets[1].commands[0]).toMatchObject({ type: 'start', codec: 'h264' });
         }
       } finally { await controller.stop(); binding.mockRestore(); }
     }

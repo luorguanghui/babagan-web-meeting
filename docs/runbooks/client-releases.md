@@ -67,7 +67,7 @@ Windows 0.1.32（发布序号 33）的构建提交为 `f4505c4b0d98da77d6b17345f
 
 官网 Windows 0.1.7 至 0.1.13 从 `windows-current/stable.json` 检查更新，空闲时准备更新，下次启动生效。Windows 0.1.6 及更早版本，以及带原公钥的 0.1.7 试用包，可通过安装器迁移到当前签名渠道。 [官网 Windows 0.1.14 安装包](https://meet.babagan.cloud/downloads/clients/windows/0.1.14/BabaganClientSetup-0.1.14.exe)
 
-Windows 安装器自带采集助手，按需复用或下载 Node.js、FFmpeg 和 WebView2。在支持原生采集的单显示器上用 P2P 共享整屏，共享编码选“自动”，默认依次尝试 AV1、H.265 和 H.264 NVENC。需要优先使用 H.265 时，在高级设置的“屏幕编码方式”选择“H.265 → AV1 → H.264”。每名观看者独立协商，可在连接信息中查看实际使用的 `av1_nvenc`、`hevc_nvenc` 或 `h264_nvenc`。原生硬件候选均无法使用时，该连接尝试浏览器编码。Cloudflare SFU 使用浏览器编码。
+Windows 安装器自带采集助手，按需复用或下载 Node.js、FFmpeg 和 WebView2。在支持原生采集的单显示器上用 P2P 共享整屏，共享编码选“自动”，默认依次尝试 AV1、H.265 和 H.264 NVENC。需要优先使用 H.265 时，在高级设置的“屏幕编码方式”选择“H.265 → H.264 → AV1”。每名观看者独立协商，可在连接信息中查看实际使用的 `av1_nvenc`、`hevc_nvenc` 或 `h264_nvenc`。原生硬件候选均无法使用时，该连接尝试浏览器编码。Cloudflare SFU 使用浏览器编码。
 
 0.1.14 针对多名观看者同时开始接收 NVENC 的情况，先探测可交付速率，再按每人上限调整码率。升码率时可在新关键帧就绪后交接。网页与 API 同步增加逐观看者反馈和回退日志字段。[双观看者复现记录](../acceptance/nvenc-cold-start-0.1.14.md) · [日志字段](../04-deployment-and-operations.md#屏幕共享掉帧日志) · [发布故障与处理](../acceptance/nvenc-cold-start-0.1.14.md#发布中遇到的问题与处理)
 

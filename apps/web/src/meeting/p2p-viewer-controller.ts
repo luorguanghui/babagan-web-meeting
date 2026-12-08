@@ -13,6 +13,7 @@ import { inspectP2pMediaHealth, normalizedIpAddress, type P2pMediaHealth } from 
 import { InteractiveVideoPlayout } from './interactive-video-playout.js';
 import { DirectMediaQualityComparison, type DirectMediaComparisonResult } from './p2p-direct-quality.js';
 import { hasActiveMedia, readRtpVideoEncoder, supportsNativeRtpRetry, withIndependentNativeScreenAudio } from './native-screen-sdp.js';
+import { preferEfficientAv1Decoding } from './screen-video-decoding.js';
 import { browserPunchPath, supportsNativeProbeRounds, type DirectQualityRecord, type PunchHooks,
   type PunchRetryRound, type PunchRoundWindow } from './p2p-punch.js';
 import {
@@ -80,6 +81,8 @@ export interface P2pViewerControllerDependencies {
   attachRemoteControl?: (channel: RTCDataChannel, pc: RTCPeerConnection, getStream: () => MediaStream | undefined,
     options?: { supportsLocalCursor?: boolean; motionChannel?: RTCDataChannel; initialAvailability?: boolean }) => () => void;
   isRemoteControlEngaged?: (peer: RTCPeerConnection) => boolean;
+  /** Check AV1 decoding performance before accepting screen video on Android. */
+  preferEfficientAv1?: boolean;
   /** Accept the legacy screen-media DataChannels in addition to RTP. */
   allowProjectMedia?: boolean;
   onProjectMediaError?: (message: string) => void;
@@ -239,6 +242,7 @@ interface DirectRetry {
  */
 export class P2pViewerController {
   private readonly allowProjectMedia: boolean;
+  private readonly preferEfficientAv1: boolean;
   private readonly onProjectMediaError?: (message: string) => void;
   private readonly getPlaybackElement?: () => HTMLVideoElement | null;
   private readonly attachRemoteControl?: P2pViewerControllerDependencies['attachRemoteControl'];
@@ -290,6 +294,7 @@ export class P2pViewerController {
     this.turnProvider = dependencies.turnProvider ?? 'coturn';
     this.onFallback = dependencies.onFallback;
     this.allowProjectMedia = dependencies.allowProjectMedia ?? true;
+    this.preferEfficientAv1 = dependencies.preferEfficientAv1 ?? false;
     this.onProjectMediaError = dependencies.onProjectMediaError;
     this.getPlaybackElement = dependencies.getPlaybackElement;
     this.attachRemoteControl = dependencies.attachRemoteControl;
@@ -448,7 +453,13 @@ export class P2pViewerController {
       session.synchronizedScreenAudio = !session.independentScreenAudio && hasActiveMedia(playbackSdp, 'audio', true);
       await session.pc.setRemoteDescription({ type: 'offer', sdp: playbackSdp });
       if (!this.ownsSession(session)) return;
-      const answer = await session.pc.createAnswer();
+      let answer = await session.pc.createAnswer();
+      if (this.preferEfficientAv1) {
+        // A rejected native media section asks the sharer to try its next codec.
+        // Supplemental routes keep the codec of the active connection.
+        const canRetryNativeCodec = session.supportsNativeRtpRetry && this.session === session;
+        answer = await preferEfficientAv1Decoding(session.pc, answer, canRetryNativeCodec, () => this.ownsSession(session));
+      }
       if (!this.ownsSession(session)) return;
       const answerSdp = answer.sdp !== undefined ? configureOpusSdp(answer.sdp) : undefined;
       session.nativeVideoRejected = session.rtpVideoEncoder === 'nvenc' && answerSdp !== undefined
