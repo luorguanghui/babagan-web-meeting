@@ -879,94 +879,59 @@ class SenderCongestionTest(unittest.TestCase):
                 options = {'reset_rate_control': True} if codec == 'av1' else {}
                 self.sender.gpu_video.set_bitrate.assert_called_once_with(self.sender.video_budget(1_000_000), **options)
 
-    def sample_recovery(self, reports, delivered=650_000, estimates=None, reset_at=None):
+    def sample_recovery(self, reports, delivered=650_000, current=100_000, reset_at=None, queue_growth=0):
         self.sender.direct = True
-        self.sender.congestion.get_property.return_value = 100_000
-        self.sender.gpu_video.stats.return_value = {'encodedFrames': 100}
-        self.sender.peer = Mock()
-        session = self.sender.peer.get_by_name.return_value.emit.return_value
-        values = {'bitrate-sent': delivered, 'bitrate-recv': delivered, 'packets-recv': 8,
-                  'packet-loss-pct': 0, 'avg-delta-of-delta': 0}
-        session.get_property.return_value.has_field.side_effect = lambda key: key in values
-        session.get_property.return_value.get_value.side_effect = values.get
-        with patch('sender.time.monotonic') as clock:
-            clock.return_value = 9
-            self.sender.publish_gpu_stats()
-            for now, loss, poll in reports:
-                clock.return_value = now
-                if estimates is not None and now in estimates:
-                    self.sender.congestion.get_property.return_value = estimates[now]
-                if now == reset_at:
-                    self.sender.reset_gpu_delivery()
-                if loss is not None and session.connect.call_args:
-                    values['packet-loss-pct'] = loss
-                    _, callback = session.connect.call_args.args
-                    callback(session, None)
-                if poll:
-                    self.sender.publish_gpu_stats()
+        self.sender.congestion.get_property.return_value = current
+        self.sender.gst = Mock()
+        clock = self.sender.gst.SystemClock.obtain.return_value
+        windows = Mock()
+        self.sender.gpu_delivery_windows = windows
+        for now, lost in reports:
+            clock.get_time.return_value = now * 1_000_000_000
+            if now == reset_at:
+                self.sender.reset_gpu_delivery()
+            windows.record.return_value = sender.DeliveryWindow(delivered, delivered, 1000, lost, 1000, queue_growth)
+            self.sender.observe_gpu_delivery(windows, ())
 
     def test_recovers_to_less_than_the_rate_already_delivered_without_loss(self):
-        self.sample_recovery([(10, 0, True), (11, 0, True), (12, 0, True)])
+        self.sample_recovery([(10, 0), (12, 0)])
         self.sender.congestion.set_property.assert_called_once_with('estimated-bitrate', 585_000)
-        self.assertIn('congestionEstimateBps', self.sender.events.emit.call_args.kwargs)
 
     def test_recovers_to_a_confirmed_rate_with_minor_loss_and_stable_delay(self):
-        self.sample_recovery([(10, 1.6, True), (11, 2.8, True), (12, 2.0, True)])
+        self.sample_recovery([(10, 16), (12, 28)])
         self.sender.congestion.set_property.assert_called_once_with('estimated-bitrate', 585_000)
 
     def test_minor_loss_allows_recovery_to_proven_capacity_only(self):
-        self.sample_recovery([(10, 2, True), (11, 2, True), (12, 2, True)], delivered=940_000,
-                             estimates={10: 1_000_000})
+        self.sample_recovery([(10, 20), (12, 20)], delivered=940_000, current=1_000_000)
         self.sender.congestion.set_property.assert_not_called()
 
-    def test_fully_utilized_low_rate_can_recover_after_three_clean_windows(self):
-        self.sample_recovery([(10, 0, True), (11, 0, True), (12, 0, True)], delivered=940_000,
-                             estimates={10: 1_000_000})
+    def test_fully_utilized_low_rate_can_recover_after_two_clean_windows(self):
+        self.sample_recovery([(10, 0), (12, 0)], delivered=940_000, current=1_000_000)
         self.sender.congestion.set_property.assert_called_once_with('estimated-bitrate', 1_150_000)
 
-    def test_recent_loss_blocks_a_rate_step_at_full_utilization(self):
-        self.sample_recovery([(10, 0, True), (11, 0, True), (11.5, 5, False), (12, 0, True)],
-                             delivered=1_000_000, estimates={10: 1_000_000})
-        self.sender.congestion.set_property.assert_not_called()
-
     def test_recent_packet_loss_blocks_rate_recovery_even_if_latest_report_was_clean(self):
-        self.sample_recovery([(10, 0, True), (11, 0, True), (11.9, 13, False), (12, 0, True)])
+        self.sample_recovery([(10, 0), (12, 130), (14, 0)])
         self.sender.congestion.set_property.assert_not_called()
 
-    def test_fresh_congestion_decrease_discards_prior_delivery_samples(self):
-        self.sample_recovery([(10, 0, True), (11, 0, True), (12, 0, True)], estimates={11: 400_000, 12: 100_000})
+    def test_rising_queue_delay_blocks_rate_recovery(self):
+        self.sample_recovery([(10, 0), (12, 0)], queue_growth=13_000_000)
         self.sender.congestion.set_property.assert_not_called()
 
     def test_recovery_cannot_exceed_the_selected_session_limit(self):
         self.sender.requested_bitrate = 500_000
-        self.sample_recovery([(10, 0, True), (11, 0, True), (12, 0, True)])
+        self.sample_recovery([(10, 0), (12, 0)])
         self.sender.congestion.set_property.assert_called_once_with('estimated-bitrate', 500_000)
 
     def test_new_path_cannot_reuse_previous_delivery_windows(self):
-        self.sample_recovery([(10, 0, True), (11, 0, True), (11.5, None, False), (12, 0, True)], reset_at=11.5)
+        self.sample_recovery([(10, 0), (12, 0)], reset_at=12)
         self.sender.congestion.set_property.assert_not_called()
 
-    def test_feedback_callback_crossing_a_path_change_does_not_publish_old_delivery(self):
-        session = Mock()
-        fields = {'bitrate-sent': 650_000, 'bitrate-recv': 650_000, 'packets-recv': 8,
-                  'packet-loss-pct': 0, 'avg-delta-of-delta': 0}
-        session.get_property.return_value.get_value.side_effect = fields.get
-
-        def switched_path(_key):
-            self.sender.packetization_epoch += 1
-            self.sender.reset_gpu_delivery()
-            return session.get_property.return_value
-
-        session.get_property.side_effect = switched_path
-        self.sender.observe_twcc_feedback(session, None)
-        self.assertIsNone(self.sender.twcc_feedback)
-
     def test_stale_or_underused_delivery_is_not_evidence_for_rate_recovery(self):
-        self.sample_recovery([(10, 0, True), (11, None, True), (12, None, True)])
+        self.sample_recovery([(10, 0), (14, 0)])
         self.sender.congestion.set_property.assert_not_called()
 
         self.setUp()
-        self.sample_recovery([(10, 0, True), (11, 0, True), (12, 0, True)], delivered=45_000)
+        self.sample_recovery([(10, 0), (12, 0)], delivered=45_000)
         self.sender.congestion.set_property.assert_not_called()
 
     def test_applies_each_tighter_wire_budget_before_a_rebound(self):

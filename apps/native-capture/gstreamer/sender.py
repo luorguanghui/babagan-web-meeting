@@ -38,7 +38,6 @@ MAX_BITRATE = 40_000_000
 GCC_MIN_BITRATE = 100_000
 INITIAL_PROBE_BITRATE = 2_500_000
 RELAY_START_BITRATE = 2_000_000
-TWCC_DELIVERY_FIELDS = ('bitrate-sent', 'bitrate-recv', 'packets-recv', 'packet-loss-pct', 'avg-delta-of-delta')
 VIDEO_PAYLOAD = 96
 RTP_VIDEO_MTU = 1200
 COMPACT_IPV6_VIDEO_MTU = 1160
@@ -1265,11 +1264,8 @@ class Sender:
         self.codec = None
         self.audio_source = None
         self.congestion = None
-        self.twcc_session = None
-        self.twcc_feedback = None
-        self.twcc_sampled_at = 0
-        self.twcc_delivery_samples = deque(maxlen=3)
-        self.twcc_previous_budget = None
+        self.gpu_delivery_windows = None
+        self.gpu_delivery_previous = None
         self.channel = None
         self.motion_channel = None
         self.motion_negotiated = False
@@ -1768,18 +1764,27 @@ class Sender:
 
     def twcc_packet_sizes(self, _pad, info):
         feedback = self.packetization_feedback
+        windows = self.gpu_delivery_windows
+        if feedback is None and windows is None:
+            return self.gst.PadProbeReturn.OK
+        structure = info.get_event().get_structure()
+        if structure is None or structure.get_name() != 'RTPTWCCPackets':
+            return self.gst.PadProbeReturn.OK
+        packets = structure.get_value('packets')
+        if not isinstance(packets, list):
+            return self.gst.PadProbeReturn.OK
         if feedback is not None:
-            structure = info.get_event().get_structure()
-            if structure is not None and structure.get_name() == 'RTPTWCCPackets':
-                packets = structure.get_value('packets')
-                if isinstance(packets, list):
-                    epoch, sent_after, mtu = feedback
-                    counts = packet_size_loss(packets, sent_after, mtu)
-                    if counts[0] or counts[2]:
-                        self.glib.idle_add(self.observe_twcc_packet_sizes, epoch, mtu, time.monotonic(), counts)
-                    if self.rtx_rate_probe is not None:
-                        delivery = tuple(twcc_delivery_packets(packets, sent_after))
-                        self.glib.idle_add(self.observe_loss_probe, epoch, mtu, delivery)
+            epoch, sent_after, mtu = feedback
+            counts = packet_size_loss(packets, sent_after, mtu)
+            if counts[0] or counts[2]:
+                self.glib.idle_add(self.observe_twcc_packet_sizes, epoch, mtu, time.monotonic(), counts)
+            if self.rtx_rate_probe is not None:
+                delivery = tuple(twcc_delivery_packets(packets, sent_after))
+                self.glib.idle_add(self.observe_loss_probe, epoch, mtu, delivery)
+        if windows is not None:
+            delivery = tuple(twcc_delivery_packets(packets, windows.sent_after))
+            if delivery:
+                self.glib.idle_add(self.observe_gpu_delivery, windows, delivery)
         return self.gst.PadProbeReturn.OK
 
     def update_packetization_path(self, path):
@@ -2020,71 +2025,51 @@ class Sender:
             self.events.emit('estimated-bitrate', bitsPerSecond=target)
         return False
 
-    def observe_twcc_feedback(self, session, _property):
-        epoch = self.packetization_epoch
-        now = time.monotonic()
-        stats = session.get_property('twcc-stats')
-        if epoch != self.packetization_epoch:
-            return
-        previous = self.twcc_feedback
-        last_pressure = previous[3] if previous is not None and previous[0] == epoch else -float('inf')
-        if stats is None or not all(stats.has_field(key) for key in TWCC_DELIVERY_FIELDS):
-            self.twcc_feedback = (epoch, now, 0, now, 100)
-            return
-        sent, received, acked, loss, delta = (stats.get_value(key) for key in TWCC_DELIVERY_FIELDS)
-        if sent <= 0 or acked < 4 or not loss < 5 or delta > 300_000 or 10 * received < 9 * sent:
-            self.twcc_feedback = (epoch, now, 0, now, loss)
-        else:
-            self.twcc_feedback = (epoch, now, min(sent, received), last_pressure, loss)
-
     def reset_gpu_delivery(self):
-        self.twcc_feedback = None
-        self.twcc_sampled_at = time.monotonic()
-        self.twcc_previous_budget = None
-        self.twcc_delivery_samples.clear()
+        self.gpu_delivery_windows = None
+        self.gpu_delivery_previous = None
 
-    def recover_gpu_delivery(self):
+    def monitor_gpu_delivery(self):
+        if not self.direct or self.wire_budget() >= min(self.initial_wire_bitrate, self.requested_bitrate):
+            self.reset_gpu_delivery()
+        elif self.gpu_delivery_windows is None:
+            self.gpu_delivery_windows = DeliveryWindows(self.gst.SystemClock.obtain().get_time())
+
+    def observe_gpu_delivery(self, windows, packets):
+        if (self.failed or not self.direct or windows is not self.gpu_delivery_windows
+                or self.loss_probe.minimum != GCC_MIN_BITRATE or self.loss_probe.trial is not None):
+            return False
+        now = self.gst.SystemClock.obtain().get_time()
+        window = windows.record(packets, now)
+        if window is None:
+            if windows.reason is not None:
+                self.gpu_delivery_previous = None
+            return False
         current = self.wire_budget()
         limit = min(self.initial_wire_bitrate, self.requested_bitrate)
-        previous = self.twcc_previous_budget
-        self.twcc_previous_budget = current
-        if not self.direct or current >= limit or (previous is not None and current * 10 < previous * 9):
-            self.twcc_delivery_samples.clear()
-            return
-        if self.twcc_session is None:
-            rtpbin = self.peer.get_by_name('rtpbin')
-            session = rtpbin.emit('get-session', 0) if rtpbin is not None else None
-            if session is None or session.find_property('twcc-stats') is None:
-                return
-            self.twcc_session = session
-            session.connect('notify::twcc-stats', self.observe_twcc_feedback)
-        feedback = self.twcc_feedback
-        if feedback is None:
-            return
-        epoch, at, delivered, last_pressure, loss = feedback
-        if (epoch != self.packetization_epoch or at <= self.twcc_sampled_at
-                or time.monotonic() - at > 1.5 or at - last_pressure < 2):
-            self.twcc_delivery_samples.clear()
-            return
-        self.twcc_sampled_at = at
-        self.twcc_delivery_samples.append((delivered, loss))
-        if len(self.twcc_delivery_samples) < self.twcc_delivery_samples.maxlen:
-            return
-        delivered = min(rate for rate, _ in self.twcc_delivery_samples)
+        if current >= limit or window.loss >= .05 or window.queue_growth > 12_000_000:
+            self.gpu_delivery_previous = None
+            return False
+        previous = self.gpu_delivery_previous
+        self.gpu_delivery_previous = now, window
+        if previous is None or now - previous[0] > 3_000_000_000 or window.delay - previous[1].delay > 12_000_000:
+            return False
+        # Complete packet windows let isolated feedback bursts settle before
+        # deciding whether this path can sustain the observed delivery rate.
+        delivered = min(window.received, previous[1].received)
         target = delivered * 9 // 10
         if target * 4 <= current * 5:
-            if delivered * 10 < current * 9 or any(loss >= 1 for _, loss in self.twcc_delivery_samples):
-                return
+            if delivered * 10 < current * 9 or max(window.loss, previous[1].loss) >= .01:
+                return False
             # A sender filling a low budget cannot demonstrate a higher rate
             # without a small step. Keep the regular GCC response to pressure.
             target = current + current * 15 // 100
         target = min(limit, target)
-        latest = self.twcc_feedback
-        if (target > current and latest is not None and latest[0] == epoch and latest[3] == last_pressure
-                and self.wire_budget() >= current):
+        if target > current and self.wire_budget() >= current:
             self.congestion.set_property('estimated-bitrate', target)
-            self.twcc_delivery_samples.clear()
+            self.reset_gpu_delivery()
             self.publish_estimate()
+        return False
 
     def request_keyframe(self):
         if self.gpu_video is not None:
@@ -2106,7 +2091,9 @@ class Sender:
             if trial is not None and self.loss_probe.trial is None:
                 self.finish_loss_trial(trial, self.loss_probe.trial_outcome)
             if self.loss_probe.minimum == GCC_MIN_BITRATE and self.loss_probe.trial is None:
-                self.recover_gpu_delivery()
+                self.monitor_gpu_delivery()
+            else:
+                self.reset_gpu_delivery()
         stats = self.gpu_video.stats()
         if self.congestion is not None:
             stats['congestionEstimateBps'] = self.wire_budget()
