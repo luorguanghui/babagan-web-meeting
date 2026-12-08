@@ -10,7 +10,8 @@ export interface PunchParticipant {
 interface Binding {
   sharer: string; viewer: string; generation: string; sessionId: string;
 }
-type SampleAudit = (room: string, binding: Binding, role: 'host' | 'viewer', submitted: P2pPunchGroup[], verified: P2pPunchGroup[]) => void;
+type SampleAudit = (room: string, binding: Binding, role: 'host' | 'viewer', submitted: P2pPunchGroup[],
+  verified: P2pPunchGroup[], stunUrls: readonly string[]) => void;
 interface Session {
   binding: Binding;
   tokens: Map<string, string>;
@@ -157,7 +158,7 @@ export class PunchCoordinator {
     if (!session.timer || session.samples.has(from)) return;
     const groups = verifiedGroups(message.groups, { participant: this.peer(room, from), token: session.tokens.get(from),
       witness: this.witness, serverCount: this.stunUrls.length });
-    this.sampleAudit?.(room, session.binding, from === sharer ? 'host' : 'viewer', message.groups, groups);
+    this.sampleAudit?.(room, session.binding, from === sharer ? 'host' : 'viewer', message.groups, groups, this.stunUrls);
     if (!groups.length) { this.end(room, pair, 'no-verified-public-address'); return; }
     session.samples.set(from, groups);
     const other = session.samples.get(message.to);

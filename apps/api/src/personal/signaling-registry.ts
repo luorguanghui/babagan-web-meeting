@@ -12,7 +12,7 @@ import type { FastifyBaseLogger } from 'fastify';
 import type { AppConfig } from '../config.js';
 import { createPunchCoordinator, type PunchCoordinator } from '../p2p/punch-coordinator.js';
 import { handoverAttempt, handoverParent, RouteHandover, turnDescription } from '../p2p/route-handover.js';
-import type { PunchWitness } from '../p2p/punch-witness.js';
+import { publicIp, type PunchWitness } from '../p2p/punch-witness.js';
 import type { AccountSession, PersonalDeviceRecord } from '../repositories/sqlite-account-repository.js';
 import { hashSessionToken } from '../security/session-token.js';
 import type { AccountService } from '../services/account-service.js';
@@ -59,6 +59,8 @@ interface LiveSession {
   handover?: RouteHandover;
   supplementalEnhanced?: string;
   transports: Map<string, PunchTransport>;
+  hostStunRetries?: Map<string, boolean>;
+  preferredHostStun?: string;
   ticket?: { hash: Buffer; expiresAt: number };
   leaseProof?: Buffer;
 }
@@ -100,13 +102,38 @@ export class PersonalSignalingRegistry {
       return { observedIp: connection.observedIp, isActive: () => this.eligibleDevice(session, connection) };
     }, (id, device, msg) => {
       try { return this.sendPunch(id, device, msg); } catch { return false; }
-    }, (sessionId, binding, role, submitted, verified) => {
+    }, (sessionId, binding, role, submitted, verified, stunUrls) => {
       const summarize = (groups: P2pPunchGroup[]) => groups.map(group => ({ family: group.family,
         reflectors: [...new Set(group.samples.map(sample => sample.server))],
         ports: new Set(group.samples.map(sample => sample.port)).size }));
       this.log.info({ event: 'personal_punch_samples', sessionId, punchId: binding.sessionId, role,
         submitted: summarize(submitted), verified: summarize(verified) }, 'Personal remote control STUN samples');
+      const session = this.sessions.get(sessionId);
+      if (role === 'host' && session?.handover) this.noteHostStunAlternatives(session, submitted, verified, stunUrls);
     });
+  }
+
+  private noteHostStunAlternatives(session: LiveSession, submitted: P2pPunchGroup[], verified: P2pPunchGroup[],
+    stunUrls: readonly string[]): void {
+    const verifiedIpv4 = verified.filter(group => group.family === 4);
+    if (!verifiedIpv4.length) return;
+    const knownAddresses = new Set(verifiedIpv4.map(group => group.samples[0].ip));
+    const knownReflectors = new Set(verifiedIpv4.flatMap(group => group.samples.map(sample => sample.server)));
+    const alternateReflectors = new Set<number>();
+    for (const group of submitted) {
+      const ip = group.family === 4 && publicIp(group.samples[0]?.ip);
+      if (!ip || knownAddresses.has(ip)) continue;
+      for (const sample of group.samples) {
+        if (!knownReflectors.has(sample.server) && publicIp(sample.ip) === ip) alternateReflectors.add(sample.server);
+      }
+    }
+    // Use the configured reflector for ordinary ICE. An unverified address
+    // still cannot become a target for native punching or port prediction.
+    for (const [index, url] of stunUrls.entries()) {
+      if (!alternateReflectors.has(index)) continue;
+      const retries = session.hostStunRetries ??= new Map();
+      if (!retries.has(url)) retries.set(url, false);
+    }
   }
 
   attach(socket: WebSocket, auth: AccountSession, punchRequested = false, observedIp?: string,
@@ -395,9 +422,10 @@ export class PersonalSignalingRegistry {
     if (!sentHost || !sentViewer) this.end(session, 'offline');
   }
 
-  private iceServers(sessionId: string, deviceId: string): Extract<PersonalServerMessage, { type: 'ice-servers' }>['iceServers'] {
+  private iceServers(sessionId: string, deviceId: string, preferredStun?: string): Extract<PersonalServerMessage, { type: 'ice-servers' }>['iceServers'] {
+    const urls = configuredStunUrls(this.config);
     return [
-      { urls: configuredStunUrls(this.config) },
+      { urls: preferredStun ? [...new Set([preferredStun, ...urls])] : urls },
       { urls: this.config.p2pTurnUrls, ...createTurnCredentials({
         secret: this.config.p2pTurnSecret, participantIdentity: 'personal-' + sessionId + '-' + deviceId,
         ttlSeconds: this.config.p2pTurnTtlSeconds, nowSeconds: this.accounts.clock.now() / 1_000
@@ -444,7 +472,8 @@ export class PersonalSignalingRegistry {
     if (!this.isLive(peer)) return;
 
     if (message.type === 'ice-servers') {
-      this.send(sender, { type: 'ice-servers', sessionId: session.id, iceServers: this.iceServers(session.id, sender.device.id) });
+      const iceServers = this.iceServers(session.id, sender.device.id, isHost ? session.preferredHostStun : undefined);
+      this.send(sender, { type: 'ice-servers', sessionId: session.id, iceServers });
       return;
     }
 
@@ -461,6 +490,20 @@ export class PersonalSignalingRegistry {
         return;
       }
       if (!session.handover?.control(message)) return;
+      if (message.action === 'prepare' && message.route === 'ipv4-direct' && !message.qualityProbe && session.hostStunRetries) {
+        const alternate = [...session.hostStunRetries].find(([, used]) => !used)?.[0];
+        if (alternate !== session.preferredHostStun) {
+          session.preferredHostStun = alternate;
+          const iceServers = this.iceServers(session.id, sharerId, alternate);
+          // Deliver the ICE configuration before the host builds the replacement peer.
+          if (!this.send(peer, { type: 'ice-servers', sessionId: session.id, iceServers })) { this.disconnect(peer); return; }
+          if (alternate) {
+            session.hostStunRetries.set(alternate, true);
+            this.log.info({ event: 'personal_ice_stun_retry', sessionId: session.id, reflector: alternate },
+              'Personal remote control selected another STUN reflector');
+          }
+        }
+      }
       if (!this.send(peer, message)) { this.disconnect(peer); return; }
       if (message.action === 'select' && !message.keepProbing) {
         this.punch?.select(session.id, sharerId, viewerId, message.generation);
