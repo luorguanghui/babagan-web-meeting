@@ -442,14 +442,15 @@ export class P2pViewerController {
   private async answerOffer(session: ViewerPcSession, offer: string): Promise<void> {
     const routeSdp = directRouteSdp(offer, session.route);
     const sdp = session.nativeOnly ? stripHandoverIceCandidates(routeSdp) : routeSdp;
-    const native = session.pc instanceof NativeScreenPeer;
+    const pc = session.pc;
+    const native = pc instanceof NativeScreenPeer;
     session.rtpVideoEncoder = readRtpVideoEncoder(sdp);
     const supportsHevcData = this.allowProjectMedia && this.preferHevcDataChannel && supportsHevcDataChannel(sdp);
     session.hevcDataChannel = supportsHevcData && !hasActiveMedia(sdp, 'video', true) && hasActiveMedia(sdp, 'application', true);
     session.supportsNativeRtpRetry = (session.rtpVideoEncoder === 'nvenc' || session.hevcDataChannel) && supportsNativeRtpRetry(sdp);
     session.supportsIceRestart = !native && hasIceRestartSdp(sdp, '1');
-    const supportsLocalCursor = !native && hasRemoteCursor(sdp)
-      && typeof HTMLVideoElement !== 'undefined' && typeof HTMLVideoElement.prototype.requestVideoFrameCallback === 'function';
+    const supportsLocalCursor = hasRemoteCursor(sdp) && (native ? pc.supportsCursor
+      : typeof HTMLVideoElement !== 'undefined' && typeof HTMLVideoElement.prototype.requestVideoFrameCallback === 'function');
     let motionChannel: ViewerControlChannel | undefined;
     try {
       if (this.attachRemoteControl && hasRemoteControl(sdp)) {

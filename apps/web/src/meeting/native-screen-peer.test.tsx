@@ -4,9 +4,10 @@ import type { ClientHost } from '../client/host-bridge.js';
 import type { ClientHostEvent } from '@meeting/contracts';
 import { NativeScreenPeer, offersNativeRtpVideo } from './native-screen-peer.js';
 import { P2pViewerController } from './p2p-viewer-controller.js';
-import { advertiseRemoteControl, advertiseRemoteMotion } from './remote-control-protocol.js';
+import { advertiseRemoteControl, advertiseRemoteCursor, advertiseRemoteMotion, hasRemoteCursor } from './remote-control-protocol.js';
+import * as clientState from '../client/client-host.js';
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
 function fakeHost(rejectSurface = false) {
   const watchers = new Set<(event: ClientHostEvent) => void>();
@@ -132,4 +133,25 @@ test.each([true, false])('the viewer selects native H265 with legacy media allow
   } finally {
     controller.close();
   }
+});
+
+test.each([true, false])('negotiates a separate native cursor only with presentation support=%s', async (cursorSupported) => {
+  const { host } = fakeHost();
+  vi.spyOn(clientState, 'getClientSnapshot').mockReturnValue({
+    ...clientState.getClientSnapshot(), host,
+    info: { protocol: 1, platform: 'windows', appVersion: '0.1.73', screenCapture: true, systemAudio: false,
+      nativeScreenReceiver: 1, ...(cursorSupported && { nativeScreenCursor: 1 as const }) }
+  });
+  const attachRemoteControl = vi.fn(() => () => undefined);
+  const signaling = { sendAnswer: vi.fn(), sendIce: vi.fn(), sendMediaReady: vi.fn(), sendRetry: vi.fn(), sendBye: vi.fn() };
+  const controller = new P2pViewerController(signaling, [], { attachRemoteControl, scheduleHealthChecks: () => () => undefined });
+  try {
+    await controller.acceptOffer('sharer', advertiseRemoteCursor(advertiseRemoteControl(hevcOffer)));
+    const answer = signaling.sendAnswer.mock.calls[0]?.[1];
+    expect(answer).toContain('H265/90000');
+    expect(hasRemoteCursor(answer)).toBe(cursorSupported);
+    if (cursorSupported) expect(attachRemoteControl).toHaveBeenCalledWith(expect.anything(), expect.anything(),
+      expect.any(Function), { supportsLocalCursor: true });
+    else expect(attachRemoteControl).toHaveBeenCalledWith(expect.anything(), expect.anything(), expect.any(Function));
+  } finally { controller.close(); }
 });

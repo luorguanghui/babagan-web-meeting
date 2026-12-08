@@ -50,6 +50,20 @@ it('shows the recent jitter buffer delay alongside the receive bitrate', () => {
   expect(rowValue('RTC 可用估值')).toHaveTextContent(/^9\.3 Mbps$/);
 });
 
+it('shows the familiar receive rows for native frame counters', () => {
+  render(<LanguageProvider initialLocale="zh-CN"><WebRtcStatsPanel embedded mode="p2p" requestedCodec="auto"
+    actualVideo={{ codec: 'H265', encoder: 'nvenc', mediaTransport: 'webrtc-rtp' }}
+    snapshot={{ sampledAt: 1, counters: {}, receiver: { decodedFramesPerSecond: 59.8, receivedFramesPerSecond: 60,
+      bitrateMbps: 4.62, averageAssemblyTimeMs: 0.72, averageIntervalJitterBufferDelayMs: 2.6, freezeCount: 0 } }}
+  /></LanguageProvider>);
+
+  expect(rowValue('解码帧率')).toHaveTextContent(/^59\.8$/);
+  expect(rowValue('完整帧接收速率（最近采样）')).toHaveTextContent(/^60$/);
+  expect(rowValue('实际接收视频码率')).toHaveTextContent(/^4\.62 Mbps$/);
+  expect(rowValue('卡顿次数')).toHaveTextContent(/^0$/);
+  expect(rowValue('平均帧组装耗时（最近采样）')).toHaveTextContent(/^0\.72 ms$/);
+});
+
 it.each([
   ['NVENC', 'nvenc', 'H265'],
   ['Browser encoding', 'browser', 'AV1']

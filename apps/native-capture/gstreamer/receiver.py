@@ -1,18 +1,18 @@
 """Windows screen-share WebRTC receiver. Its stdin and stdout belong to the desktop host."""
-from collections import OrderedDict
+from collections import OrderedDict, deque
 import json
 import math
 from pathlib import Path
 import sys
-from threading import Thread
+from threading import Lock, Thread
 from time import perf_counter_ns
 
 if __name__ == '__main__' and sys.flags.isolated:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from sender import (CONTROL_LABEL, MOTION_LABEL, MAX_COMMAND_BYTES, MAX_REMOTE_CONTROL_MESSAGE_LENGTH,
-                    MAX_REMOTE_MOTION_MESSAGE_LENGTH, ice_uris, load_gstreamer)
-from receiver_window import ReceiverWindow
+                    MAX_REMOTE_MOTION_MESSAGE_LENGTH, TWCC_URI, ice_uris, load_gstreamer)
+from receiver_window import CURSORS, ReceiverWindow
 
 
 class DecoderCatalog:
@@ -56,6 +56,84 @@ class FrameTiming:
         if start is not None:
             self.count += 1
             self.seconds += (now - start) / 1e9
+
+
+class VideoFrameTiming:
+    """Match packets to access units that survived depayloading, using the jitter buffer PTS."""
+    def __init__(self):
+        self.lock = Lock()
+        self.arrivals = OrderedDict()
+        self.waiting = OrderedDict()
+        self.completed = OrderedDict()
+        self.received = self.multi_packet = 0
+        self.assembly_seconds = 0.0
+
+    @staticmethod
+    def retain(entries, key, value):
+        entries[key] = value
+        if len(entries) > 512:
+            entries.popitem(last=False)
+
+    def packet(self, timestamp, sequence, now):
+        with self.lock:
+            arrival = self.arrivals.get(timestamp)
+            if arrival is None:
+                self.retain(self.arrivals, timestamp, (now, now, {sequence}))
+                return
+            first, _, sequences = arrival
+            if sequence not in sequences and len(sequences) < 4096:
+                sequences.add(sequence)
+                self.retain(self.arrivals, timestamp, (first, now, sequences))
+
+    def marker(self, timestamp, pts):
+        with self.lock:
+            arrival = self.arrivals.pop(timestamp, None)
+            self.retain(self.waiting, pts, (timestamp, arrival))
+
+    def complete(self, pts):
+        with self.lock:
+            if pts in self.completed:
+                return
+            timestamp, arrival = self.waiting.pop(pts, (None, None))
+            self.retain(self.completed, pts, timestamp)
+            self.received += 1
+            if arrival is not None:
+                first, last, packets = arrival
+                if len(packets) > 1:
+                    self.multi_packet += 1
+                    self.assembly_seconds += (last - first) / 1e9
+
+    def timestamp(self, pts):
+        with self.lock:
+            return self.completed.get(pts)
+
+    def stats(self):
+        with self.lock:
+            return dict(framesReceived=self.received, framesAssembledFromMultiplePackets=self.multi_packet,
+                        totalAssemblyTime=self.assembly_seconds)
+
+
+class PlaybackTiming:
+    def __init__(self):
+        self.intervals = deque(maxlen=30)
+        self.last = None
+        self.freezes = 0
+        self.freeze_seconds = 0.0
+
+    def reset(self):
+        self.intervals.clear()
+        self.last = None
+
+    def rendered(self, now, frames):
+        if self.last is not None:
+            elapsed = (now - self.last) / 1e9
+            if self.intervals and frames == 1:
+                average = sum(self.intervals) / len(self.intervals)
+                if elapsed >= max(3 * average, average + .150):
+                    self.freezes += 1
+                    self.freeze_seconds += elapsed
+            self.intervals.extend([elapsed / frames] * min(frames, self.intervals.maxlen))
+        self.last = now
 
 
 def plain_stats(source):
@@ -127,9 +205,11 @@ class Receiver:
         self.audio_output = None
         self.video_decoder = None
         self.video_transceiver = None
+        self.video_ssrc = None
         self.decoded_frames = 0
         self.frame_size = None
         self.decode_timing = FrameTiming()
+        self.video_frames = VideoFrameTiming()
         self.jitter = {}
         self.visible = False
         self.selected = False
@@ -137,6 +217,10 @@ class Receiver:
         self.last_state = None
         self.rendered_before_visible = 0
         self.rendered_while_visible = 0
+        self.sampled_rendered = 0
+        self.playback_timing = PlaybackTiming()
+        self.cursor_tracking = False
+        self.last_cursor_timestamp = None
 
         self.bus = self.pipeline.get_bus()
         self.bus.add_signal_watch()
@@ -147,6 +231,7 @@ class Receiver:
         if self.pipeline.set_state(self.gst.State.PLAYING) == self.gst.StateChangeReturn.FAILURE:
             self.window.close()
             raise RuntimeError('GStreamer receiver could not start')
+        self.playback_sampling = self.glib.timeout_add(16, self.sample_playback)
 
     def make(self, name):
         element = self.gst.ElementFactory.make(name)
@@ -207,6 +292,13 @@ class Receiver:
                 continue
             allowed = self.gst.Caps.new_empty()
             payloads, retransmission = set(), []
+            extension_caps = self.gst.Caps.new_empty_simple('application/x-rtp')
+            message.attributes_to_caps(extension_caps)
+            media.attributes_to_caps(extension_caps)
+            extensions = extension_caps.get_structure(0)
+            twcc = [key for index in range(extensions.n_fields())
+                    if (key := extensions.nth_field_name(index)).startswith('extmap-')
+                    and extensions.get_value(key) == TWCC_URI]
             for i in range(media.formats_len()):
                 fmt = media.get_format(i)
                 if not fmt.isascii() or not fmt.isdecimal() or int(fmt) > 127:
@@ -218,6 +310,8 @@ class Receiver:
                 structure.set_name('application/x-rtp')
                 codec = (structure.get_string('encoding-name') or '').upper()
                 if codec in self.codecs:
+                    for extension in twcc:
+                        structure.set_value(extension, TWCC_URI)
                     payloads.add(fmt)
                     allowed.append_structure(structure)
                 elif codec == 'RTX':
@@ -265,6 +359,15 @@ class Receiver:
         depay_chain = [self.make(name) for name in self.catalog.chain(codec)]
         if depay_chain[0].find_property('request-keyframe') is not None:
             depay_chain[0].set_property('request-keyframe', True)
+        if codec == 'AV1':
+            # Send complete frames from av1parse to decodebin. Passing OBUs
+            # through a second parser can discard the RTP PTS on fragmented frames.
+            aligned = self.make('capsfilter')
+            aligned.set_property('caps', self.gst.Caps.from_string('video/x-av1,alignment=frame,stream-format=obu-stream'))
+            depay_chain.append(aligned)
+            # GstAutoplugSelectResult: SKIP a second parser, TRY the available decoders.
+            decoder.connect('autoplug-select', lambda _bin, _pad, _caps, factory: 2
+                            if 'Parser' in (factory.get_metadata('klass') or '') else 0)
         # Delay real-time playback on the shared clock. The jitter buffer is inside webrtcbin.
         chain = [self.make('queue'), *depay_chain, decoder]
         self.link_track(pad, chain, self.video)
@@ -281,6 +384,8 @@ class Receiver:
         pts = info.get_buffer().pts
         now = perf_counter_ns()
         if entering:
+            if pts != self.gst.CLOCK_TIME_NONE:
+                self.video_frames.complete(pts)
             self.decode_timing.start(pts, now)
         else:
             self.decode_timing.finish(pts, now)
@@ -326,18 +431,40 @@ class Receiver:
         self.jitter[ssrc] = timing
         for side, entering in (('sink', True), ('src', False)):
             jitterbuffer.get_static_pad(side).add_probe(self.gst.PadProbeType.BUFFER, self.measure_jitter,
-                                                        timing, entering)
+                                                        timing, ssrc, entering)
 
-    def measure_jitter(self, _pad, info, timing, entering):
-        ok, packet = self.rtp.RTPBuffer.map(info.get_buffer(), self.gst.MapFlags.READ)
+    def measure_jitter(self, _pad, info, timing, ssrc, entering):
+        buffer = info.get_buffer()
+        ok, packet = self.rtp.RTPBuffer.map(buffer, self.gst.MapFlags.READ)
         if ok:
-            stamp, marker = packet.get_timestamp(), packet.get_marker()
+            stamp, marker, sequence = packet.get_timestamp(), packet.get_marker(), packet.get_seq()
             packet.unmap()
             if entering:
-                timing.start(stamp, perf_counter_ns())
+                now = perf_counter_ns()
+                timing.start(stamp, now)
+                if ssrc == self.video_ssrc:
+                    self.video_frames.packet(stamp, sequence, now)
             elif marker:
                 timing.finish(stamp, perf_counter_ns())
+                if ssrc == self.video_ssrc and buffer.pts != self.gst.CLOCK_TIME_NONE:
+                    self.video_frames.marker(stamp, buffer.pts)
         return self.gst.PadProbeReturn.OK
+
+    def sample_playback(self):
+        if not self.visible or self.video is None:
+            return True
+        rendered = self.video.get_property('stats').get_value('rendered')
+        progress = rendered - self.sampled_rendered
+        if progress > 0:
+            self.sampled_rendered = rendered
+            self.playback_timing.rendered(perf_counter_ns(), progress)
+        if self.cursor_tracking and rendered > self.rendered_before_visible and (progress > 0 or self.last_cursor_timestamp is None):
+            sample = self.video.get_property('last-sample')
+            timestamp = self.video_frames.timestamp(sample.get_buffer().pts) if sample is not None else None
+            if timestamp is not None and timestamp != self.last_cursor_timestamp:
+                self.last_cursor_timestamp = timestamp
+                self.emit('presented-frame', rtpTimestamp=timestamp)
+        return True
 
     def stats(self):
         def collect(reply):
@@ -360,8 +487,10 @@ class Receiver:
                      totalDecodeTime=self.decode_timing.seconds, decodeTimeSamples=self.decode_timing.count,
                      powerEfficientDecoder=bool(self.video_decoder and self.video_decoder.startswith('d3d11')),
                      framesDropped=rendered.get_value('dropped'),
+                     freezeCount=self.playback_timing.freezes, totalFreezesDuration=self.playback_timing.freeze_seconds,
                      framesRendered=self.rendered_while_visible +
                      (max(0, rendered.get_value('rendered') - self.rendered_before_visible) if self.visible else 0))
+        video.update(self.video_frames.stats())
         if timing is not None:
             video.update(jitterBufferDelay=timing.seconds, jitterBufferEmittedCount=timing.count)
         if self.frame_size:
@@ -420,12 +549,25 @@ class Receiver:
             rendered = self.video.get_property('stats').get_value('rendered')
             if visible:
                 self.rendered_before_visible = rendered
+                self.sampled_rendered = rendered
             else:
                 self.rendered_while_visible += max(0, rendered - self.rendered_before_visible)
+            self.playback_timing.reset()
+            self.last_cursor_timestamp = None
         self.visible = visible
         self.window.update(layout)
         self.volume = min(1.0, max(0.0, float(request['volume'])))
         self.apply_volume()
+
+    def set_cursor(self, cursor):
+        if cursor is None:
+            self.window.update_cursor(None)
+            return
+        if not isinstance(cursor, dict) or not isinstance(cursor.get('shape'), str) or cursor['shape'] not in CURSORS or any(
+                type(cursor.get(axis)) is not int or not 0 <= cursor[axis] <= 65_535 for axis in ('x', 'y')):
+            raise ValueError('Invalid native cursor')
+        if self.cursor_tracking and self.frame_size is not None:
+            self.window.update_cursor((cursor['shape'], cursor['x'], cursor['y'], *self.frame_size))
 
     def apply_volume(self):
         if self.audio is not None:
@@ -452,6 +594,13 @@ class Receiver:
             return self.stats()
         elif action == 'select':
             self.select(request)
+        elif action == 'cursor-tracking':
+            self.cursor_tracking = request['enabled'] is True
+            self.last_cursor_timestamp = None
+            if not self.cursor_tracking:
+                self.set_cursor(None)
+        elif action == 'cursor':
+            self.set_cursor(request.get('cursor'))
         elif action == 'channel':
             self.create_channel(request['channel'])
         elif action == 'data':
@@ -468,6 +617,7 @@ class Receiver:
         self.failure('GStreamer receiver pipeline error')
 
     def close(self):
+        self.glib.source_remove(self.playback_sampling)
         self.pipeline.set_state(self.gst.State.NULL)
         self.bus.remove_signal_watch()
         self.window.close()

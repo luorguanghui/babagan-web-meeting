@@ -4,7 +4,7 @@ import { getClientSnapshot } from '../client/client-host.js';
 import type { ClientHost } from '../client/host-bridge.js';
 import { hasActiveMedia } from './native-screen-sdp.js';
 import { iceCandidateMediaIndex } from './p2p-ice.js';
-import { REMOTE_CONTROL_CHANNEL, REMOTE_MOTION_CHANNEL } from './remote-control-protocol.js';
+import { REMOTE_CONTROL_CHANNEL, REMOTE_MOTION_CHANNEL, type RemoteCursorShape, type RemotePosition } from './remote-control-protocol.js';
 
 export type ViewerControlPeer = EventTarget & { readonly connectionState: RTCPeerConnectionState };
 export type ViewerControlChannel = EventTarget & {
@@ -17,6 +17,7 @@ export type ViewerControlChannel = EventTarget & {
 
 export interface NativeSurfaceRect { x: number; y: number; width: number; height: number }
 export interface NativeVideoSize { width: number; height: number }
+type NativeCursor = RemotePosition & { shape: Exclude<RemoteCursorShape, 'hidden'> };
 
 const nativeStreams = new WeakMap<MediaStream, NativeScreenPeer>();
 const supportedCodec = /^a=rtpmap:(\d+) (H264|H265|AV1|VP8|VP9)\/90000\r?$/gim;
@@ -123,6 +124,10 @@ export class NativeScreenPeer extends EventTarget implements ViewerControlPeer {
     void this.started.then(() => clearTimeout(timeout), () => { clearTimeout(timeout); this.fail(); });
   }
 
+  readonly supportsCursor = getClientSnapshot().info?.nativeScreenCursor === 1;
+  private cursor: NativeCursor | null = null;
+  private sendingCursor = false;
+
   private receive(message: Record<string, unknown>): void {
     if (this.closed) return;
     switch (message.type) {
@@ -167,6 +172,9 @@ export class NativeScreenPeer extends EventTarget implements ViewerControlPeer {
         this.dispatchEvent(new Event('video'));
         break;
       }
+      case 'presented-frame':
+        this.dispatchEvent(new MessageEvent('presented-frame', { data: message.rtpTimestamp }));
+        break;
       case 'channel':
         if (typeof message.state === 'string') {
           this.channels.get(Number(message.channel))?.update(message.state as RTCDataChannelState, message.buffered);
@@ -261,6 +269,40 @@ export class NativeScreenPeer extends EventTarget implements ViewerControlPeer {
       if (item && typeof item.id === 'string' && typeof item.type === 'string') entries.set(item.id, item);
     }
     return entries;
+  }
+
+  watchPresentedFrames(read: (timestamp: number) => void): () => void {
+    if (!this.supportsCursor) return () => undefined;
+    const listener = (event: Event) => {
+      const stamp: unknown = (event as MessageEvent).data;
+      if (typeof stamp === 'number' && Number.isInteger(stamp) && stamp >= 0 && stamp <= 0xffff_ffff) read(stamp);
+    };
+    this.addEventListener('presented-frame', listener);
+    void this.command({ type: 'cursor-tracking', enabled: true }).catch(() => undefined);
+    return () => {
+      this.removeEventListener('presented-frame', listener);
+      this.setCursor(null);
+      void this.command({ type: 'cursor-tracking', enabled: false }).catch(() => undefined);
+    };
+  }
+
+  setCursor(cursor: NativeCursor | null): void {
+    if (!this.supportsCursor || this.closed || this.failed ||
+      (cursor?.shape === this.cursor?.shape && cursor?.x === this.cursor?.x && cursor?.y === this.cursor?.y)) return;
+    this.cursor = cursor;
+    if (!this.sendingCursor) void this.sendCursor();
+  }
+
+  private async sendCursor(): Promise<void> {
+    this.sendingCursor = true;
+    try {
+      let sent;
+      do {
+        sent = this.cursor;
+        await this.command({ type: 'cursor', cursor: sent });
+      } while (sent !== this.cursor);
+    } catch { /* The cursor overlay is optional for playback. */ }
+    finally { this.sendingCursor = false; }
   }
 
   setSurface(selected: boolean, volume: number, rect: NativeSurfaceRect | null, holes: NativeSurfaceRect[] = []): void {

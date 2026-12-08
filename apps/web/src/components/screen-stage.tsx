@@ -251,7 +251,7 @@ export function ScreenStage({
   useEffect(() => { setTouchMode('pointer'); }, [isFullscreen, remoteActive]);
   const remoteInput = useRemoteControlInput({ videoRef, viewer: inputViewer,
     touchMode, touchControls, fullscreen: isFullscreen, onReleaseFocus: releaseRemoteFocus,
-    onTextTap, onDragOrScroll, cursorViewport: touchControls ? mediaHostRef : undefined, nativeSize });
+    onTextTap, onDragOrScroll, cursorViewport: touchControls ? mediaHostRef : undefined, nativeSize, nativePeer: native });
   const [displayMessage, setDisplayMessage] = useState<string | null>(null);
   const [dimensions, setDimensions] = useState<{ width: number; height: number } | null>(null);
   const hasSource = Boolean(stream || track);

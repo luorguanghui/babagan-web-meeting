@@ -120,6 +120,7 @@ export function validClientInfo(value: unknown, platform: ClientHostInfo['platfo
     && (value.personalP2pTransport === undefined || value.personalP2pTransport === 1)
     && (value.p2pProbeRound === undefined || value.p2pProbeRound === 1)
     && (value.nativeScreenReceiver === undefined || value.nativeScreenReceiver === 1)
+    && (value.nativeScreenCursor === undefined || value.nativeScreenCursor === 1)
     && (value.nativeScreenPictureInPicture === undefined || value.nativeScreenPictureInPicture === 1)
     && (value.nativeClipboard === undefined || typeof value.nativeClipboard === 'boolean')
     && (value.nativeImeInsets === undefined || typeof value.nativeImeInsets === 'boolean');

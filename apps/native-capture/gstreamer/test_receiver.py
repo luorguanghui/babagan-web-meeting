@@ -4,7 +4,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from receiver import DecoderCatalog, FrameTiming, plain_stats
+from receiver import DecoderCatalog, FrameTiming, PlaybackTiming, VideoFrameTiming, plain_stats
 
 
 class ReceiverTests(unittest.TestCase):
@@ -43,6 +43,35 @@ class ReceiverTests(unittest.TestCase):
         self.assertEqual(result['local']['candidateType'], 'relay')
         self.assertEqual(result['inbound']['codecId'], 'h265')
         self.assertEqual(result['inbound']['packetsReceived'], 42)
+
+    def test_counts_only_assembled_frames_and_keeps_their_presentation_timestamps(self):
+        timing = VideoFrameTiming()
+        timing.packet(100, 1, 1_000_000)
+        timing.packet(100, 2, 3_000_000)
+        timing.packet(100, 2, 6_000_000)  # A duplicate does not extend assembly time.
+        timing.marker(100, 10_000_000)
+        timing.marker(101, 20_000_000)  # A depayloader may discard an incomplete frame.
+        timing.packet(102, 3, 7_000_000)
+        timing.marker(102, 30_000_000)
+        timing.complete(10_000_000)
+        timing.complete(10_000_000)
+        timing.complete(30_000_000)
+        self.assertEqual(timing.received, 2)
+        self.assertEqual(timing.multi_packet, 1)
+        self.assertAlmostEqual(timing.assembly_seconds, .002)
+        self.assertEqual(timing.timestamp(10_000_000), 100)
+        self.assertIsNone(timing.timestamp(20_000_000))
+
+    def test_counts_a_completed_stall_without_counting_hidden_time(self):
+        timing = PlaybackTiming()
+        for index in range(31):
+            timing.rendered(index * 17_000_000, 1)
+        timing.rendered(770_000_000, 1)
+        timing.reset()
+        timing.rendered(3_000_000_000, 1)
+        timing.rendered(3_017_000_000, 1)
+        self.assertEqual(timing.freezes, 1)
+        self.assertAlmostEqual(timing.freeze_seconds, .26)
 
 
 if __name__ == '__main__':

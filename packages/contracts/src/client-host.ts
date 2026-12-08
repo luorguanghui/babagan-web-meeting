@@ -29,6 +29,8 @@ export interface ClientHostInfo {
   p2pProbeRound?: 1;
   /** Windows native receive, decode and presentation for screen-share RTP. */
   nativeScreenReceiver?: 1;
+  /** Can track native frame presentation and composite a separate remote cursor. */
+  nativeScreenCursor?: 1;
   /** Can move the native Windows screen receiver to a floating player. */
   nativeScreenPictureInPicture?: 1;
   /** Native Android clipboard read/write bridge support. */

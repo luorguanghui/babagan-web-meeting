@@ -215,6 +215,7 @@ namespace Babagan {
         switch (type) {
           case "offer": case "answer": case "local": case "candidate": case "stats":
           case "channel": case "data": case "close-channel":
+          case "cursor-tracking": case "cursor":
             if (!(Get(command, "id") is int)) throw new InvalidDataException();
             current.Send(command);
             return;

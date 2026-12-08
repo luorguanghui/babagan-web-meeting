@@ -167,7 +167,8 @@ function StatsSection({ title, stats, actualVideo, sender = false }: {
     [t('stats.codecProfile'), profileText],
     [t('stats.resolution'), stats.width && stats.height ? `${stats.width}×${stats.height}` : undefined],
     [t('stats.captureFps'), sender ? format(stats.sourceFramesPerSecond) : undefined],
-    [t(sender ? 'stats.encodedFps' : 'stats.decodedFps'), format(stats.framesPerSecond)],
+    [t(sender ? 'stats.encodedFps' : 'stats.decodedFps'),
+      format(stats.framesPerSecond ?? (sender ? stats.encodedFramesPerSecond : stats.decodedFramesPerSecond))],
     [t('stats.sentFps'), sender ? format(stats.sentFramesPerSecond) : undefined],
     [t('stats.receivedFps'), sender ? undefined : format(stats.receivedFramesPerSecond)],
     [t(sender ? 'stats.actualOutgoing' : 'stats.actualIncoming'), unit(stats.bitrateMbps, 'Mbps')],
@@ -175,7 +176,6 @@ function StatsSection({ title, stats, actualVideo, sender = false }: {
     [t('stats.packetLoss'), format(stats.packetsLost)],
     [t('stats.rtt'), unit(stats.roundTripTimeMs, 'ms')],
     [t('stats.droppedFrames'), format(stats.framesDropped)],
-      [t('stats.renderedFps'), format(stats.renderedFramesPerSecond)],
     [t('stats.freezes'), format(stats.freezeCount)],
     [t('stats.encodeTime'), unit(stats.averageEncodeTimeMs, 'ms')],
     [t('stats.intervalEncodeTime'), unit(stats.averageIntervalEncodeTimeMs, 'ms')],
@@ -189,7 +189,6 @@ function StatsSection({ title, stats, actualVideo, sender = false }: {
       : t(stats.powerEfficientDecoder ? 'stats.yes' : 'stats.no')],
     [t('stats.jitter'), unit(stats.jitterMs, 'ms')],
     [t('stats.jitterBuffer'), unit(stats.averageIntervalJitterBufferDelayMs, 'ms')],
-    [t('stats.nativeAudioVideoOffset'), unit(stats.nativeAudioVideoOffsetMs, 'ms')],
     [t('stats.rtcEstimate'), sender ? unit(stats.availableOutgoingBitrateMbps, 'Mbps') : undefined],
     [t('stats.selectedCandidate'), stats.selectedCandidateType],
     [t('stats.selectedCandidateAddressFamily'), stats.selectedCandidateAddressFamily],
@@ -198,11 +197,21 @@ function StatsSection({ title, stats, actualVideo, sender = false }: {
     [t('stats.limitation'), stats.qualityLimitationReason],
     ['NACK / PLI / FIR', `${stats.nackCount ?? 0} / ${stats.pliCount ?? 0} / ${stats.firCount ?? 0}`]
   ];
+  const playbackRows: Array<[string, string | undefined]> = [
+    [t('stats.renderedFps'), format(stats.renderedFramesPerSecond)],
+    [t('stats.nativeAudioVideoOffset'), unit(stats.nativeAudioVideoOffsetMs, 'ms')]
+  ];
   return <section>
     <h3>{title}</h3>
     <dl>{actualVideo && <ActualVideoRows video={actualVideo} />}{rows.filter(([, value]) => value !== undefined).map(([label, value]) => <div key={label}>
       <dt>{label}</dt><dd>{value}</dd>
     </div>)}</dl>
+    {playbackRows.some(([, value]) => value !== undefined) && <details>
+      <summary>{t('stats.playbackDetails')}</summary>
+      <dl>{playbackRows.filter(([, value]) => value !== undefined).map(([label, value]) => <div key={label}>
+        <dt>{label}</dt><dd>{value}</dd>
+      </div>)}</dl>
+    </details>}
   </section>;
 }
 

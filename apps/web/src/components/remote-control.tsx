@@ -7,6 +7,7 @@ import { Clipboard, Command, Crosshair, Download, EllipsisVertical, FolderUp, Ga
 
 import { getClientHost } from '../client/client-host.js';
 import { useI18n, type MessageKey } from '../i18n/i18n.js';
+import type { NativeScreenPeer } from '../meeting/native-screen-peer.js';
 import type { RemoteControlHostStatus } from '../meeting/remote-control-host.js';
 import { isRemoteClipboardText, isRemoteInstantClipboardText, isRemoteKeyCode, remotePositionFromFraction, remoteScreenBounds, remoteScreenPosition,
   REMOTE_CLIPBOARD_INSTANT_TEXT_LIMIT, REMOTE_CLIPBOARD_TEXT_LIMIT, REMOTE_MAX_COORDINATE, REMOTE_TEXT_LIMIT,
@@ -963,7 +964,7 @@ function clampFraction(value: number): number { return Math.max(0, Math.min(1, v
 function wheelAmount(delta: number): number { return Math.round(Math.max(-1_200, Math.min(1_200, delta))); }
 
 export function useRemoteControlInput({ videoRef, viewer, touchMode, touchControls, fullscreen, onReleaseFocus,
-  onTextTap, onDragOrScroll, cursorViewport, nativeSize }: {
+  onTextTap, onDragOrScroll, cursorViewport, nativeSize, nativePeer }: {
   videoRef: RefObject<HTMLVideoElement | null>;
   viewer?: RemoteControlViewer;
   touchMode: RemoteTouchMode;
@@ -974,9 +975,13 @@ export function useRemoteControlInput({ videoRef, viewer, touchMode, touchContro
   onDragOrScroll?: () => void;
   cursorViewport?: RefObject<HTMLDivElement | null>;
   nativeSize?: { width: number; height: number };
+  nativePeer?: NativeScreenPeer;
 }) {
   const { t } = useI18n();
   const localCursor = useSyncExternalStore(viewer?.subscribe ?? subscribeToNoCursor, viewer?.getCursorSnapshot ?? readNoCursor);
+  const cursorShape = localCursor === 'video' || localCursor === 'hidden' ? undefined : localCursor ?? 'arrow';
+  const cursorShapeRef = useRef(cursorShape);
+  cursorShapeRef.current = cursorShape;
   const viewerStatus = useSyncExternalStore(viewer?.subscribe ?? subscribeToNoCursor, viewer?.getSnapshot ?? readNoCursor);
   const [screenFileDropActive, setScreenFileDropActive] = useState(false);
   const surface = useRef<HTMLDivElement>(null);
@@ -1010,6 +1015,15 @@ export function useRemoteControlInput({ videoRef, viewer, touchMode, touchContro
     const element = surface.current;
     if (!marker || !element) return;
     marker.hidden = !bounds || element.dataset.pointer === 'direct';
+    if (nativePeer?.supportsCursor) {
+      const shape = cursorShapeRef.current;
+      const touch = element.dataset.pointer === 'touch' || (element.dataset.pointer === undefined
+        && window.matchMedia?.('(pointer: coarse)').matches);
+      nativePeer.setCursor(shape && touch && !marker.hidden
+        ? { shape, ...remotePositionFromFraction(cursor.current.x, cursor.current.y) } : null);
+      marker.hidden = true;
+      return;
+    }
     if (marker.hidden || !bounds) return;
     // The marker shares the keyboard translation with the video. Paint from the unshifted media box.
     const video = videoRef.current;
@@ -1019,7 +1033,15 @@ export function useRemoteControlInput({ videoRef, viewer, touchMode, touchContro
     const x = bounds.left - surfaceBounds.left + cursor.current.x * bounds.width;
     const y = bounds.top - surfaceBounds.top + cursor.current.y * bounds.height;
     marker.style.transform = `translate(${x}px, ${y}px)`;
-  }, [cursorViewport, videoRef]);
+  }, [cursorViewport, nativePeer, videoRef]);
+
+  useLayoutEffect(() => { paintCursor(videoBounds()); }, [cursorShape, paintCursor, videoBounds]);
+
+  useEffect(() => {
+    if (viewer && nativePeer?.supportsCursor) {
+      return nativePeer.watchPresentedFrames(timestamp => viewer.observeVideoFrame(nativePeer.stream ?? null, timestamp));
+    }
+  }, [nativePeer, viewer]);
 
   const selectCursorInput = useCallback((input: 'touch' | 'direct') => {
     const element = surface.current;
@@ -1305,7 +1327,6 @@ export function useRemoteControlInput({ videoRef, viewer, touchMode, touchContro
       event.preventDefault(); event.stopPropagation(); sendKey(event.code, false);
     }
   };
-  const cursorShape = localCursor === 'video' || localCursor === 'hidden' ? undefined : localCursor ?? 'arrow';
   const cursorStyle = localCursor === 'video' || localCursor === 'hidden' ? 'none'
     : localCursor === 'arrow' ? 'default' : localCursor === 'hand' ? 'pointer' : localCursor;
   return {

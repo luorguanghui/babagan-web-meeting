@@ -2070,11 +2070,17 @@ class Sender:
         self.twcc_delivery_samples.append(delivered)
         if len(self.twcc_delivery_samples) < self.twcc_delivery_samples.maxlen:
             return
-        # Bootstrap out of GCC's low-rate recovery only to a rate confirmed by
-        # actual RTP delivery. Loss or rising delay still drives GCC as usual.
-        target = min(limit, min(self.twcc_delivery_samples) * 9 // 10)
+        delivered = min(self.twcc_delivery_samples)
+        target = delivered * 9 // 10
+        if target * 4 <= current * 5 and delivered * 10 >= current * 9:
+            # A sender filling a low budget cannot demonstrate a higher rate
+            # without a small step. Keep the regular GCC response to pressure.
+            target = current + current * 15 // 100
+        elif target * 4 <= current * 5:
+            return
+        target = min(limit, target)
         latest = self.twcc_feedback
-        if (target * 4 > current * 5 and latest is not None and latest[0] == epoch and latest[3] == last_pressure
+        if (target > current and latest is not None and latest[0] == epoch and latest[3] == last_pressure
                 and self.wire_budget() >= current):
             self.congestion.set_property('estimated-bitrate', target)
             self.twcc_delivery_samples.clear()
