@@ -4,6 +4,7 @@ import {
   NATIVE_RTP_PROTOCOL,
   P2P_ICE_DISCONNECT_TIMEOUT_MS,
   P2P_ICE_NEGOTIATION_TIMEOUT_MS,
+  type NativeVideoCodec,
   type P2pScreenBitrate
 } from '@meeting/contracts';
 
@@ -346,10 +347,11 @@ class FakeNativeRtpSocket extends EventTarget {
   finishClose(): void { this.readyState = 3; this.dispatchEvent(new Event('close')); }
 }
 
-function mockNativeRtp(setRawFrameRate?: (rate: 15 | 'full') => Promise<void>, maxVideoHeight?: 1080 | 2160, hevcDataChannel?: true) {
+function mockNativeRtp(setRawFrameRate?: (rate: 15 | 'full') => Promise<void>, maxVideoHeight?: 1080 | 2160,
+  hevcDataChannel?: true, codecs: readonly NativeVideoCodec[] = ['h264', 'h265', 'av1']) {
   const sockets: FakeNativeRtpSocket[] = [];
   const binding = vi.spyOn(nativeCapture, 'getNativeRtpSource').mockReturnValue({
-    codecs: ['h264', 'h265', 'av1'], signal: new AbortController().signal, setRawFrameRate, maxVideoHeight, hevcDataChannel,
+    codecs, signal: new AbortController().signal, setRawFrameRate, maxVideoHeight, hevcDataChannel,
     open: () => { const socket = new FakeNativeRtpSocket(); sockets.push(socket); return socket; }
   });
   return { sockets, binding };
@@ -756,6 +758,34 @@ describe('p2p share controller', () => {
         [identity, JSON.stringify(rtpCandidate), generation], [identity, JSON.stringify(ipv6RtpCandidate), generation],
         [identity, null, generation]
       ]);
+    } finally { await controller.stop(); binding.mockRestore(); }
+  });
+
+  it.each([
+    { engine: 'native-auto', codecs: ['av1', 'h265', 'h264'], chosen: 'av1' },
+    { engine: 'native-auto', codecs: ['h265', 'h264'], chosen: 'h265' },
+    { engine: 'native-hevc-first', codecs: ['av1', 'h265', 'h264'], chosen: 'h265' }
+  ] as const)('flushes a WebView2 candidate with an empty MID for $engine using NVENC $chosen', async ({ engine, codecs, chosen }) => {
+    const { binding, sockets } = mockNativeRtp(undefined, undefined, undefined, codecs);
+    const { controller, signaling } = makeHarness();
+    const identity = viewers[0].identity;
+    try {
+      await controller.start(makeStream(true, false), { ...nativeShareOptions, encodingEngine: engine }, [viewers[0]]);
+      const [socket] = sockets;
+      socket.open();
+      expect(socket.commands[0]).toMatchObject({ type: 'start', codec: chosen });
+      socket.receive({ type: 'offer', sdp: mediaSdp });
+      const [, , generation] = vi.mocked(signaling.sendOffer).mock.calls[0];
+      // WebView2 returns empty strings when constructed from a media index alone.
+      await controller.handleIce(identity, JSON.stringify({
+        ...rtpCandidate, sdpMid: '', usernameFragment: ''
+      }), generation);
+      await controller.handleAnswer(identity, mediaSdp.replace('sendonly', 'recvonly'), generation);
+      expect(socket.commands.slice(-2)).toEqual([
+        { type: 'answer', sdp: mediaSdp.replace('sendonly', 'recvonly') },
+        { type: 'candidate', candidate: rtpCandidate }
+      ]);
+      expect(socket.readyState).toBe(1);
     } finally { await controller.stop(); binding.mockRestore(); }
   });
 

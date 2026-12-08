@@ -184,10 +184,15 @@ export class NativeRtpPeer {
     // The browser sends the final null after any per-media empty candidate
     // markers. Browser candidates can identify a media line by MID alone.
     if (candidate === null) return this.send({ type: 'candidate', candidate: null });
-    if (!candidate.candidate) return true;
-    const sdpMLineIndex = iceCandidateMediaIndex(candidate, this.remoteSdp);
+    const { candidate: line, sdpMid, usernameFragment } = candidate;
+    if (!line) return true;
+    // WebView2 serializes missing optional fields as empty strings for candidates
+    // created from a native media index. The installed helper needs an omitted MID.
+    const sdpMLineIndex = iceCandidateMediaIndex({ ...candidate, sdpMid: sdpMid || undefined }, this.remoteSdp);
     if (sdpMLineIndex === undefined) return true;
-    return this.send({ type: 'candidate', candidate: { ...candidate, sdpMLineIndex }, ...(punchAdapter ? { punchAdapter: true } : {}) });
+    const normalized = { candidate: line, sdpMLineIndex, ...(sdpMid ? { sdpMid } : {}),
+      ...(usernameFragment ? { usernameFragment } : {}) };
+    return this.send({ type: 'candidate', candidate: normalized, ...(punchAdapter ? { punchAdapter: true } : {}) });
   }
   bitrate(maxBitrate: number): void {
     if (this.settings.maxBitrate === maxBitrate) return;
