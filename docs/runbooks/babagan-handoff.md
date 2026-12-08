@@ -2,16 +2,16 @@
 
 ## 接手基线
 
-2026-12-06（香港时间）复核的生产版本如下。后续以服务器发布记录和公网签名清单为准。接手源码先更新 `origin/main` 并确认本机的工作树和未提交改动。
+2026-12-09（香港时间）复核的生产版本如下。后续以服务器发布记录和公网签名清单为准。接手源码先更新 `origin/main` 并确认本机的工作树和未提交改动。
 
 | 运行项 | 版本／序号 | 构建提交 |
 | --- | --- | --- |
-| Web | 仅 Web 更新 | `303dc8576f567109b0bfccb115b33baf12f0b1e4` |
-| API | 沿用现有运行镜像 | `46ad0832a1d3d36a1fd9bdb50c9057cb9407823b` |
-| Windows 稳定渠道 | 0.1.62／63 | `94eafe57f52aca0b4e5b3a11071a391467373f2a` |
+| Web | 仅 Web 更新 | `8b1feaa92a1ba1b004e8c554953f64b01961575a` |
+| API | 生产运行镜像 | `2f9bf46a5c5af76525c807e0c3f3de2d9b51ef57` |
+| Windows 稳定渠道 | 0.1.74／75 | `3844037b4f762998222ec31f00f9396ec8e9950c` |
 | Android 稳定渠道 | 0.1.13／14 | `7a67fc75fc7533ba18433f3cd4209f0711adc8eb` |
 
-生产目录示例为 `/opt/babagan-web-meeting`。本次 Web 提交的发布证据在 `var/releases/update-20261205T201003Z-426768/release.json`，公网入口为 `/assets/index-h8D7_Qod.js`。当次部署验证了 Web 文件哈希及五服务健康，API、Caddy、LiveKit 和 coturn 保留原容器。查阅[生产健康检查](https://meet.babagan.cloud/health/ready)、[Windows 发布证明](https://meet.babagan.cloud/downloads/clients/windows-current/release-proof.json)、[Android 发布证明](https://meet.babagan.cloud/downloads/clients/android-current/release-proof.json)。
+生产目录为 `/opt/babagan-web-meeting`。Web 发布证据位于 `var/releases/update-20261208T195447Z-1606061/release.json`，公网入口引用 `/assets/index-DlOD39RP.js`。0.1.74 的更新清单与两份 Windows 制品已通过公网验收。 [生产健康检查](https://meet.babagan.cloud/health/ready) · [Windows 发布证明](https://meet.babagan.cloud/downloads/clients/windows-current/release-proof.json) · [Android 发布证明](https://meet.babagan.cloud/downloads/clients/android-current/release-proof.json)
 
 ## 签名材料与本地留存
 

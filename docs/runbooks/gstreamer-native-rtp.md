@@ -1,5 +1,11 @@
 # Windows NVENC 与 GStreamer WebRTC RTP
 
+## Windows 0.1.74 的接收端拥塞反馈
+
+GStreamer 原生接收端以 150 ms 周期汇总 RTP 的 TWCC 反馈。高动态画面的帧尾包提前到达时，较迟的分片有机会进入同一份反馈，减少发送端因乱序误判拥塞后降低 NVENC 目标码率。会议共享和个人远控共用该 Windows 原生接收器，覆盖 P2P 直连和 TURN 中继。SFU、MoQ 和浏览器播放走各自的接收链路。
+
+同一 H.265 NVENC 发送端和可控乱序链路的本机复测中，实收码率从 3.25 Mbps 提升到 6.78 Mbps，渲染约 60 fps，采样期间零渲染掉帧。另一组测试在真实限速时触发降速，解除限速后码率回升。实地复测时在 Windows 观看端更新到 0.1.74，重启并重新连接，再对照实际接收码率、完整帧接收速率和抖动缓冲时长。远控输入确认 P90/P99 另行排查。 [GStreamer RTPSession](https://gstreamer.freedesktop.org/documentation/rtpmanager/RTPSession.html) · [客户端发布记录](client-releases.md#windows-0174-和-0173-发布记录)
+
 ## 媒体链路
 
 Windows 0.1.33 的原生整屏共享使用选源窗口授权的单显示器。GStreamer 通过 `d3d11screencapturesrc` 采集 DXGI 纹理，由显示器所在 GPU 的 `d3d11convert` 缩放并转成目标尺寸的 NV12。系统以适配器 LUID 选择采集和编码设备，优先使用显示器所在的合格 NVIDIA 适配器。每名观看者使用独立 NVENC 实例、码率和 WebRTC 会话。

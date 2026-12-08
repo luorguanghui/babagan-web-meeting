@@ -4,9 +4,15 @@
 
 ## 当前版本与安装
 
-截至 2026-12-06（香港时间），Windows 稳定版为 **0.1.62（发布序号 63）**，Android 稳定版为 **0.1.13（发布序号 14）**。Web 可以独立部署，客户端主窗口加载站点最新页面。以后发布时从各自公网签名清单读取当前序号，再分配更高序号与新版本号。 [Windows 安装包](https://meet.babagan.cloud/downloads/clients/windows/0.1.62/BabaganClientSetup-0.1.62.exe) · [Android APK](https://meet.babagan.cloud/downloads/clients/android/0.1.13/Babagan.apk) · [现网构建交接](babagan-handoff.md#接手基线)
+截至 2026-12-09（香港时间），Windows 稳定版为 **0.1.74（发布序号 75）**，Android 稳定版为 **0.1.13（发布序号 14）**。Web 可以独立部署，客户端主窗口加载站点最新页面。以后发布时从各自公网签名清单读取当前序号，再分配更高序号与新版本号。 [Windows 安装包](https://meet.babagan.cloud/downloads/clients/windows/0.1.74/BabaganClientSetup-0.1.74.exe) · [Android APK](https://meet.babagan.cloud/downloads/clients/android/0.1.13/Babagan.apk) · [现网构建交接](babagan-handoff.md#接手基线)
 
 如需同步更新 Windows 高权限远控服务和 Agent，在受控端退出客户端后运行完整安装器，勾选安装高权限远控服务并按提示确认 UAC。更新后检查受控端授权、远控端输入和本地停止。
+
+### Windows 0.1.74 和 0.1.73 发布记录
+
+Windows 0.1.74（序号 75）构建于 `3844037b4f762998222ec31f00f9396ec8e9950c`。Windows 原生 RTP 接收端每 150 ms 汇总 TWCC 反馈，减少画面快速变化时乱序包导致的误降码率。适用场景包括会议屏幕共享和个人远控，传输覆盖 P2P 直连与 TURN 中继。观看端更新后重启客户端并重新连接。 [媒体链路与复测结果](gstreamer-native-rtp.md#windows-0174-的接收端拥塞反馈)
+
+Windows 0.1.73（序号 74）构建于 `8b1feaa92a1ba1b004e8c554953f64b01961575a`，恢复原生画面的独立远控光标与接收统计，并依据完整交付窗口帮助 NVENC 从短暂拥塞中恢复。 [Windows 0.1.73 安装包](https://meet.babagan.cloud/downloads/clients/windows/0.1.73/BabaganClientSetup-0.1.73.exe)
 
 ### Windows 0.1.33 发布记录
 
