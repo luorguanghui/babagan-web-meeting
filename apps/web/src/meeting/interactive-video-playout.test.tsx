@@ -46,13 +46,15 @@ it('leaves relay and stale observations on the browser default', () => {
   expect(receiver.jitterBufferTarget).toBeNull();
 });
 
-it('enables native interactive playback on a healthy direct path and restores it on loss', () => {
+it('keeps native repair active when loss puts remote playback back on the shared clock', () => {
   const setInteractivePlayout = vi.fn();
   const policy = new InteractiveVideoPlayout({ setInteractivePlayout });
   for (let at = 0; at <= 3000; at += 1000) policy.observe(true, stats(at));
-  expect(setInteractivePlayout.mock.calls).toEqual([[true]]);
+  expect(setInteractivePlayout.mock.calls).toEqual([[false, true], [true, true]]);
   policy.observe(true, stats(4000, { packetsReceived: 3010 }));
-  expect(setInteractivePlayout.mock.calls).toEqual([[true]]);
+  expect(setInteractivePlayout.mock.calls).toEqual([[false, true], [true, true]]);
   policy.observe(true, stats(5000, { packetsLost: 20 }));
-  expect(setInteractivePlayout.mock.calls).toEqual([[true], [false]]);
+  expect(setInteractivePlayout.mock.calls).toEqual([[false, true], [true, true], [false, true]]);
+  policy.observe(false, stats(6000));
+  expect(setInteractivePlayout.mock.calls.at(-1)).toEqual([false, false]);
 });

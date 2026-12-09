@@ -3,7 +3,7 @@ import unittest
 from itertools import product
 from pathlib import Path
 from threading import Event, Thread
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -120,12 +120,13 @@ class ReceiverTests(unittest.TestCase):
 
     def test_unanswered_keyframe_request_retries_until_recovery(self):
         receiver = Receiver.__new__(Receiver)
-        receiver.gst = Mock()
+        receiver.gst = Mock(MSECOND=1_000_000)
         receiver.glib = Mock()
         receiver.video_input_queue = Mock()
         receiver.video_force_key_unit = Mock()
         receiver.video_recovery = RtpFrameRecovery()
         receiver.keyframe_retry = None
+        receiver.last_keyframe_request_ns = None
         first_request = Mock()
         first_request.get_event.return_value.get_structure.return_value.get_name.return_value = 'GstForceKeyUnit'
 
@@ -135,7 +136,8 @@ class ReceiverTests(unittest.TestCase):
         receiver.start_keyframe_retry()
         receiver.glib.timeout_add.assert_called_once()
         _, retry = receiver.glib.timeout_add.call_args.args
-        self.assertTrue(retry())
+        with patch('receiver.perf_counter_ns', return_value=receiver.last_keyframe_request_ns + 500_000_000):
+            self.assertTrue(retry())
         receiver.video_input_queue.get_static_pad.return_value.push_event.assert_called_once_with(
             receiver.video_force_key_unit.return_value)
         receiver.video_recovery.packet(1, 100, 10, True)
@@ -147,6 +149,22 @@ class ReceiverTests(unittest.TestCase):
         receiver.stop_keyframe_retry()
         receiver.glib.source_remove.assert_called_once_with(receiver.glib.timeout_add.return_value)
         self.assertIsNone(receiver.keyframe_retry)
+
+    def test_confirmed_gap_starts_keyframe_recovery_without_waiting_for_the_retry_timer(self):
+        receiver = Receiver.__new__(Receiver)
+        receiver.gst, receiver.glib = Mock(MSECOND=1_000_000), Mock()
+        receiver.video_input_queue, receiver.video_force_key_unit = Mock(), Mock()
+        receiver.video_recovery = RtpFrameRecovery()
+        receiver.keyframe_retry = receiver.last_keyframe_request_ns = None
+        receiver.video_recovery.packet(1, 100, 10, True)
+        receiver.video_recovery.packet(3, 200, 20, True)
+
+        receiver.start_keyframe_retry(immediate=True)
+        upstream = receiver.video_input_queue.get_static_pad.return_value
+        upstream.push_event.assert_called_once()
+        receiver.start_keyframe_retry(immediate=True)
+        upstream.push_event.assert_called_once()
+        receiver.glib.timeout_add.assert_called_once()
 
     def test_interactive_playout_keeps_retransmission_window_and_bounds_video_queues(self):
         receiver = Receiver.__new__(Receiver)
@@ -162,6 +180,7 @@ class ReceiverTests(unittest.TestCase):
         video_buffer, audio_buffer = Mock(), Mock()
         receiver.jitter = {42: (video_buffer, FrameTiming()), 43: (audio_buffer, FrameTiming())}
         receiver.interactive_playout = False
+        receiver.remote_control_active = False
 
         receiver.command({'type': 'interactive-playout', 'enabled': True})
         video_buffer.set_property.assert_any_call('latency', 160)
@@ -178,17 +197,21 @@ class ReceiverTests(unittest.TestCase):
         receiver.configure_video_playout()
         self.assertIn(('ts-offset', -30_000_000), [call.args for call in receiver.video.set_property.call_args_list])
         receiver.video.set_property.assert_called_with('sync', True)
-        video_buffer.set_property.assert_any_call('latency', 120)
+        video_buffer.set_property.assert_any_call('latency', 160)
         receiver.audio_output.set_property.assert_not_called()
         audio_buffer.set_property.assert_not_called()
 
         video_buffer.set_property.reset_mock()
-        receiver.command({'type': 'interactive-playout', 'enabled': False})
-        video_buffer.set_property.assert_any_call('latency', 80)
+        receiver.command({'type': 'interactive-playout', 'enabled': False, 'active': True})
+        video_buffer.set_property.assert_any_call('latency', 160)
         receiver.video.set_property.assert_called_with('sync', True)
         receiver.video.set_property.assert_any_call('ts-offset', 0)
         receiver.video_input_queue.set_property.assert_called_with('max-size-time', 80_000_000)
         audio_buffer.set_property.assert_not_called()
+
+        video_buffer.set_property.reset_mock()
+        receiver.command({'type': 'interactive-playout', 'enabled': False, 'active': False})
+        video_buffer.set_property.assert_any_call('latency', 80)
 
     def test_h26x_assembles_access_units_and_applies_negotiated_feedback(self):
         for codec, nack in product(('H264', 'H265'), (True, None)):
@@ -198,6 +221,7 @@ class ReceiverTests(unittest.TestCase):
                 receiver.glib = Mock()
                 receiver.audio_output = None
                 receiver.interactive_playout = False
+                receiver.remote_control_active = False
                 receiver.fec_decoder = None
                 jitterbuffer = Mock()
                 receiver.jitter = {42: (jitterbuffer, FrameTiming())}
@@ -225,7 +249,7 @@ class ReceiverTests(unittest.TestCase):
                     self.assertNotIn(('do-retransmission', True),
                                      [call.args for call in jitterbuffer.set_property.call_args_list])
 
-    def test_batches_transport_feedback_for_the_active_rtp_session(self):
+    def test_batches_twcc_and_schedules_regular_rtcp_for_timely_rtx(self):
         receiver = Receiver.__new__(Receiver)
         receiver.gst = Mock(MSECOND=1_000_000)
         receiver.jitter = {}
@@ -237,7 +261,8 @@ class ReceiverTests(unittest.TestCase):
         receiver.on_jitterbuffer(rtpbin, Mock(), 2, 42)
 
         rtpbin.emit.assert_called_once_with('get-internal-session', 2)
-        session.set_property.assert_called_once_with('twcc-feedback-interval', 250_000_000)
+        session.set_property.assert_any_call('twcc-feedback-interval', 250_000_000)
+        session.set_property.assert_any_call('rtcp-min-interval', 100_000_000)
 
     def test_only_advertises_codecs_with_a_depayloader_and_decoder(self):
         available = {

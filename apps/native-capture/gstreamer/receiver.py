@@ -17,10 +17,10 @@ import rs_fec
 
 
 TWCC_FEEDBACK_INTERVAL_MS = 250
+RTCP_REPORT_INTERVAL_MS = 100
 PLAYOUT_LATENCY_MS = 80
 SYNC_VIDEO_QUEUE_MS = 160
 SYNC_VIDEO_QUEUE_FRAMES = 12
-SYNC_INTERACTIVE_VIDEO_REPAIR_MS = 120
 INTERACTIVE_VIDEO_REPAIR_MS = 160
 INTERACTIVE_VIDEO_QUEUE_MS = 48
 INTERACTIVE_VIDEO_AUDIO_LEAD_MS = 30
@@ -269,6 +269,7 @@ class Receiver:
         self.audio_output = None
         self.video_decoder = None
         self.keyframe_retry = None
+        self.last_keyframe_request_ns = None
         self.video_transceiver = None
         self.video_ssrc = None
         self.video_nack = False
@@ -279,6 +280,7 @@ class Receiver:
         self.video_recovery = RtpFrameRecovery()
         self.jitter = {}
         self.interactive_playout = False
+        self.remote_control_active = False
         self.visible = False
         self.selected = False
         self.volume = 1.0
@@ -509,7 +511,7 @@ class Receiver:
             corrupted = bool(flags & self.gst.BufferFlags.CORRUPTED)
             if not self.video_recovery.accept(pts, keyframe, corrupted):
                 if corrupted:
-                    self.glib.idle_add(self.start_keyframe_retry)
+                    self.glib.idle_add(self.start_keyframe_retry, True)
                 return self.gst.PadProbeReturn.DROP
             if pts != self.gst.CLOCK_TIME_NONE:
                 self.video_frames.complete(pts)
@@ -531,17 +533,25 @@ class Receiver:
     def track_keyframe_request(self, _pad, info):
         structure = info.get_event().get_structure()
         if structure is not None and structure.get_name() == 'GstForceKeyUnit':
+            self.last_keyframe_request_ns = perf_counter_ns()
             self.glib.idle_add(self.start_keyframe_retry)
         return self.gst.PadProbeReturn.OK
 
-    def start_keyframe_retry(self):
+    def start_keyframe_retry(self, immediate=False):
         # A loss can also damage the first requested keyframe. Retry the PLI
         # at a bounded rate while the depayloader is waiting for recovery.
         if self.keyframe_retry is None:
+            if immediate and self.video_recovery.waiting_for_keyframe:
+                self.retry_keyframe()
             self.keyframe_retry = self.glib.timeout_add(KEYFRAME_RETRY_MS, self.retry_keyframe)
         return False
 
     def retry_keyframe(self):
+        now = perf_counter_ns()
+        last = self.last_keyframe_request_ns
+        if last is not None and now - last < KEYFRAME_RETRY_MS * self.gst.MSECOND:
+            return True
+        self.last_keyframe_request_ns = now
         event = self.video_force_key_unit(self.gst.CLOCK_TIME_NONE, True, 0)
         self.video_input_queue.get_static_pad('sink').push_event(event)
         return True
@@ -586,8 +596,14 @@ class Receiver:
         # reports on the receive clock so more reordered packets can be acknowledged.
         session = rtpbin.emit('get-internal-session', session_index)
         interval = TWCC_FEEDBACK_INTERVAL_MS * self.gst.MSECOND
-        if session is not None and session.get_property('twcc-feedback-interval') != interval:
-            session.set_property('twcc-feedback-interval', interval)
+        if session is not None:
+            if session.get_property('twcc-feedback-interval') != interval:
+                session.set_property('twcc-feedback-interval', interval)
+            # AVPF can defer a NACK until the next regular RTCP report.
+            # Keep that report within the repair horizon even on a new link.
+            report_interval = RTCP_REPORT_INTERVAL_MS * self.gst.MSECOND
+            if session.get_property('rtcp-min-interval') > report_interval:
+                session.set_property('rtcp-min-interval', report_interval)
         timing = FrameTiming()
         self.jitter[ssrc] = jitterbuffer, timing
         for side, entering in (('sink', True), ('src', False)):
@@ -605,11 +621,10 @@ class Receiver:
         entry = self.jitter.get(self.video_ssrc)
         if entry is not None:
             jitterbuffer, _ = entry
-            latency = PLAYOUT_LATENCY_MS
-            if immediate:
-                latency = INTERACTIVE_VIDEO_REPAIR_MS
-            elif self.interactive_playout and self.video_nack:
-                latency = SYNC_INTERACTIVE_VIDEO_REPAIR_MS
+            # Falling back to clocked playback must retain the RTX deadline
+            # while remote control is active on a lossy link.
+            repair = immediate or (self.remote_control_active and self.video_nack)
+            latency = INTERACTIVE_VIDEO_REPAIR_MS if repair else PLAYOUT_LATENCY_MS
             jitterbuffer.set_property('latency', latency)
             if self.video_nack:
                 # The bundled webrtcbin can leave RTX disabled when the SSRC
@@ -665,7 +680,7 @@ class Receiver:
                     discontinuity = buffer.has_flags(self.gst.BufferFlags.DISCONT)
                     pts = buffer.pts if buffer.pts != self.gst.CLOCK_TIME_NONE else None
                     if self.video_recovery.packet(sequence, stamp, pts, marker, discontinuity):
-                        self.glib.idle_add(self.start_keyframe_retry)
+                        self.glib.idle_add(self.start_keyframe_retry, True)
                     if marker and pts is not None:
                         self.video_frames.marker(stamp, pts)
         return self.gst.PadProbeReturn.OK
@@ -818,10 +833,12 @@ class Receiver:
             self.select(request)
         elif action == 'interactive-playout':
             enabled = request['enabled']
-            if type(enabled) is not bool:
+            active = request.get('active', enabled)
+            if type(enabled) is not bool or type(active) is not bool or (enabled and not active):
                 raise ValueError('Invalid interactive playout setting')
-            if self.interactive_playout != enabled:
+            if self.interactive_playout != enabled or self.remote_control_active != active:
                 self.interactive_playout = enabled
+                self.remote_control_active = active
                 self.configure_video_playout()
         elif action == 'cursor-tracking':
             self.cursor_tracking = request['enabled'] is True

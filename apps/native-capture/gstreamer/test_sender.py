@@ -9,6 +9,13 @@ from hevc_data_channel import fragments
 
 
 class SenderProtocolTest(unittest.TestCase):
+    def test_prioritizes_retransmissions_even_without_negotiated_fec(self):
+        gst = Mock()
+        active = sender.Sender((Mock(), gst, Mock(), Mock(), Mock()), Mock())
+        active.fec_available = False
+        estimator = active.make_congestion()
+        estimator.set_property.assert_any_call('prioritize-retransmissions', True)
+
     def test_hevc_data_channel_fragments_match_the_browser_screen_media_header(self):
         keyframe = bytes(range(256)) * 17
         first, second = fragments(keyframe, 3, 12, 96000, True)

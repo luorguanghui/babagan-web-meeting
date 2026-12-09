@@ -58,6 +58,7 @@ struct State {
     encoder: Encoder,
     decoder: Decoder,
     fec_packets: u64,
+    rtx_repair_packets: u64,
     recovered_packets: u64,
     prefer_fec_grace: bool,
 }
@@ -74,6 +75,7 @@ impl Default for State {
             encoder: Encoder::default(),
             decoder: Decoder::default(),
             fec_packets: 0,
+            rtx_repair_packets: 0,
             recovered_packets: 0,
             prefer_fec_grace: false,
         }
@@ -134,7 +136,13 @@ impl RtpRsFec {
         };
         let pt = packet.payload_type();
         let parity = state.decode && pt == REPAIR_PT;
-        if pt != VIDEO_PT && !parity {
+        let retransmission = !state.decode && pt != VIDEO_PT && pt != REPAIR_PT && unsafe {
+            // rtprtxsend marks retransmissions before they enter the AUX sender.
+            gst::ffi::gst_buffer_has_flags(
+                buffer.as_ptr().cast_mut(), gst_rtp::RTPBufferFlags::RETRANSMISSION.bits(),
+            ) != 0
+        };
+        if pt != VIDEO_PT && !parity && !retransmission {
             drop(packet);
             drop(state);
             return self.srcpad.push(buffer);
@@ -165,7 +173,14 @@ impl RtpRsFec {
         } else {
             let percent = state.percent;
             let pace = state.paced_bitrate;
-            let repairs = state.encoder.media(&media, percent, pace);
+            let now = Instant::now();
+            let repairs = if retransmission {
+                let repair = state.encoder.retransmission(now, id.timestamp, payload, pace);
+                state.rtx_repair_packets += u64::from(repair.is_some());
+                repair.into_iter().collect()
+            } else {
+                state.encoder.media(now, &media, percent, pace)
+            };
             state.fec_packets += repairs.len() as u64;
             repairs.into_iter()
                 .map(|p| make_rtp(p.id, REPAIR_PT, false, &p.bytes, &buffer))
@@ -267,6 +282,7 @@ impl ObjectImpl for RtpRsFec {
             glib::ParamSpecUInt::builder("protection-percent").maximum(MAX_PROTECTION_PERCENT)
                 .default_value(BASE_PROTECTION_PERCENT).read_only().build(),
             glib::ParamSpecUInt64::builder("fec-packets").read_only().build(),
+            glib::ParamSpecUInt64::builder("rtx-repair-packets").read_only().build(),
             glib::ParamSpecUInt64::builder("recovered-packets").read_only().build(),
             glib::ParamSpecBoolean::builder("prefer-fec-grace").read_only().build(),
         ]);
@@ -296,6 +312,7 @@ impl ObjectImpl for RtpRsFec {
             "paced-bitrate" => state.paced_bitrate.to_value(),
             "protection-percent" => state.effective_percent().to_value(),
             "fec-packets" => state.fec_packets.to_value(),
+            "rtx-repair-packets" => state.rtx_repair_packets.to_value(),
             "recovered-packets" => state.recovered_packets.to_value(),
             "prefer-fec-grace" => state.prefer_fec_grace.to_value(),
             _ => unreachable!(),

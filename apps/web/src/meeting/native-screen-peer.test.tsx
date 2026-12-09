@@ -175,10 +175,12 @@ test('requests lower native playout delay for healthy remote control and restore
     expect(check).toBeDefined();
     for (timestamp = 2000; timestamp <= 4000; timestamp += 1000) await check?.();
     const playoutCommands = () => commands.filter(command => command.type === 'interactive-playout');
-    expect(playoutCommands()).toMatchObject([{ enabled: true }]);
+    expect(playoutCommands()).toMatchObject([{ enabled: false, active: true }, { enabled: true, active: true }]);
     packetsLost = 40;
     await check?.();
-    expect(playoutCommands()).toMatchObject([{ enabled: true }, { enabled: false }]);
+    expect(playoutCommands()).toMatchObject([
+      { enabled: false, active: true }, { enabled: true, active: true }, { enabled: false, active: true }
+    ]);
   } finally { controller.close(); }
 });
 

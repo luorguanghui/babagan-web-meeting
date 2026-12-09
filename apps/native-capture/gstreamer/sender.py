@@ -1770,6 +1770,8 @@ class Sender:
         estimator.set_property('min-bitrate', GCC_MIN_BITRATE)
         estimator.set_property('estimated-bitrate', self.initial_wire_bitrate)
         estimator.set_property('max-bitrate', self.requested_bitrate)
+        if estimator.find_property('prioritize-retransmissions') is not None:
+            estimator.set_property('prioritize-retransmissions', True)
         if self.interactive_rtp and estimator.find_property('interactive-loss-tolerance') is not None:
             estimator.set_property('interactive-loss-tolerance', True)
         self.congestion = estimator
@@ -2006,8 +2008,6 @@ class Sender:
                 if use_fec and not self.fec_encoder.get_property('enabled'):
                     self.fec_encoder.set_property('paced-bitrate', self.wire_budget())
                     self.fec_encoder.set_property('enabled', True)
-                    if self.congestion.find_property('prioritize-retransmissions') is not None:
-                        self.congestion.set_property('prioritize-retransmissions', True)
                     self.glib.idle_add(self.publish_estimate)
                 if mtu == COMPACT_IPV6_VIDEO_MTU:
                     self.glib.idle_add(self.request_keyframe)

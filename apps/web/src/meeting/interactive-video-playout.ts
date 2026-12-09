@@ -6,20 +6,23 @@ interface PlaybackHints {
 }
 
 interface NativePlayback {
-  setInteractivePlayout(enabled: boolean): void;
+  setInteractivePlayout(enabled: boolean, active: boolean): void;
 }
 
 /** Requests the runtime's minimum buffer for a stable interactive video receiver. */
 export class InteractiveVideoPlayout {
-  private readonly configure?: (enabled: boolean) => void;
+  private readonly configure?: (enabled: boolean, active: boolean) => void;
+  private readonly native: boolean = false;
   private previous?: P2pMediaHealth;
   private healthy = 0;
   private applied = false;
+  private active = false;
   private unsupported = false;
 
   constructor(receiver: PlaybackHints | NativePlayback) {
     if ('setInteractivePlayout' in receiver) {
-      this.configure = enabled => receiver.setInteractivePlayout(enabled);
+      this.native = true;
+      this.configure = (enabled, active) => receiver.setInteractivePlayout(enabled, active);
     } else {
       const key = 'jitterBufferTarget' in receiver ? 'jitterBufferTarget'
         : 'playoutDelayHint' in receiver ? 'playoutDelayHint' : undefined;
@@ -32,10 +35,13 @@ export class InteractiveVideoPlayout {
 
   observe(interactive: boolean, health: P2pMediaHealth): void {
     if (!this.configure || this.unsupported) return;
+    if (!interactive) { this.reset(); return; }
+    const active = this.native;
+    if (this.active !== active) this.reset(active);
     const current = health.inboundVideo;
-    if (!interactive || health.path !== 'direct' || !health.pairId || !current
+    if (health.path !== 'direct' || !health.pairId || !current
       || current.jitterMs === undefined || current.jitterMs > 10) {
-      this.reset();
+      this.reset(active);
       return;
     }
 
@@ -43,7 +49,7 @@ export class InteractiveVideoPlayout {
     const previousVideo = previous?.inboundVideo;
     if (!previous || (previous.pairCounterId ?? previous.pairId) !== (health.pairCounterId ?? health.pairId) || !previousVideo
       || current.id !== previousVideo.id || current.ssrc !== previousVideo.ssrc) {
-      this.reset();
+      this.reset(active);
       this.previous = health;
       return;
     }
@@ -59,23 +65,25 @@ export class InteractiveVideoPlayout {
       return;
     }
     if (elapsed < 0 || elapsed > 2500 || received < 20 || lost / (received + lost) > 0.005
-      || health.framesDecoded <= previous.framesDecoded || health.freezeCount !== previous.freezeCount) this.reset();
+      || health.framesDecoded <= previous.framesDecoded || health.freezeCount !== previous.freezeCount) this.reset(active);
     else if (++this.healthy >= 3 && !this.applied) this.setEnabled(true);
     this.previous = health;
   }
 
-  reset(): void {
+  reset(active = false): void {
     this.healthy = 0;
     this.previous = undefined;
-    if (this.applied) this.setEnabled(false);
+    if (this.applied || this.active !== active) this.setEnabled(false, active);
   }
 
-  private setEnabled(enabled: boolean): void {
+  private setEnabled(enabled: boolean, active = this.active): void {
     try {
-      this.configure?.(enabled);
+      this.configure?.(enabled, active);
       this.applied = enabled;
+      this.active = active;
     } catch {
       this.applied = false;
+      this.active = false;
       this.unsupported = true;
     }
   }

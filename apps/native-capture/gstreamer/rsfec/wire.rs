@@ -93,10 +93,34 @@ struct SenderBlock {
     max_len: usize,
 }
 
+struct RetainedBlock {
+    block: SenderBlock,
+    completed_at: Instant,
+    rows: usize,
+    protected_rtx: bool,
+}
+
+fn encode_repair(block: &SenderBlock, row: usize, dense: bool, sequence: &mut u16) -> EncodedRepair {
+    let id = PacketId {
+        ssrc: repair_ssrc(block.first.ssrc),
+        timestamp: block.first.timestamp,
+        sequence: *sequence,
+    };
+    *sequence = sequence.wrapping_add(1);
+    let mut bytes = Vec::with_capacity(HEADER_SIZE + block.max_len);
+    bytes.extend_from_slice(&[1, block.data.len() as u8, row as u8, u8::from(dense)]);
+    bytes.extend_from_slice(&block.first.sequence.to_be_bytes());
+    bytes.extend_from_slice(&block.first.ssrc.to_be_bytes());
+    bytes.extend(codec::encode(&block.data, row));
+    EncodedRepair { id, bytes }
+}
+
 #[derive(Default)]
 pub(super) struct Encoder {
     block: Option<SenderBlock>,
+    retained: VecDeque<RetainedBlock>,
     credit: usize,
+    rtx_credit: usize,
     sequence: u16,
 }
 
@@ -104,20 +128,27 @@ impl Encoder {
     pub fn clear_block(&mut self) {
         // Keep the repair stream's sequence monotonic while its SRTP session is alive.
         self.block = None;
+        self.retained.clear();
         self.credit = 0;
+        self.rtx_credit = 0;
     }
 
-    pub fn media(&mut self, packet: &MediaPacket, percent: u32, paced_bitrate: u32) -> Vec<EncodedRepair> {
+    pub fn media(&mut self, now: Instant, packet: &MediaPacket, percent: u32, paced_bitrate: u32) -> Vec<EncodedRepair> {
         let Some(symbol) = packet.symbol() else {
             self.block = None;
             return Vec::new();
         };
         let percent = percent.min(MAX_PROTECTION_PERCENT) as usize;
+        // Reserve up to three percentage points for parity sent alongside RTX.
+        let rtx_percent = percent.saturating_sub(5).min(3);
+        let primary_percent = percent - rtx_percent;
         let window_bytes = paced_bitrate as usize * SEND_WINDOW_MS / 8000;
         let maximum_packet = RTP_OVERHEAD + HEADER_SIZE + MAX_SYMBOL_SIZE;
         let max_data = (window_bytes / maximum_packet * 100 / (100 + percent))
             .clamp(1, MAX_DATA_SYMBOLS);
-        self.credit = MAX_CREDIT.min(self.credit + (RTP_OVERHEAD + packet.payload.len()) * percent);
+        let media_bytes = RTP_OVERHEAD + packet.payload.len();
+        self.credit = MAX_CREDIT.min(self.credit + media_bytes * primary_percent);
+        self.rtx_credit = (MAX_CREDIT / 2).min(self.rtx_credit + media_bytes * rtx_percent);
         if self.block.as_ref().is_none_or(|block| block.first.offset(block.data.len()) != packet.id) {
             self.block = Some(SenderBlock {
                 first: packet.id,
@@ -138,24 +169,48 @@ impl Encoder {
         let rows = (self.credit / cost)
             .min(MAX_REPAIR_SYMBOLS)
             .min(window_bytes.saturating_sub(media_size) / repair_size)
-            .min((block.data.len() * percent).div_ceil(100));
+            .min((block.data.len() * primary_percent).div_ceil(100));
         self.credit -= rows * cost;
-        let dense_repair = u8::from(block.data.len() >= 4 && rows >= 2);
+        let dense_repair = block.data.len() >= 4 && rows >= 2;
+        let repairs = (0..rows)
+            .map(|row| encode_repair(&block, row, dense_repair, &mut self.sequence))
+            .collect();
+        self.expire_retained(now);
+        if self.retained.len() == MAX_PENDING_BLOCKS {
+            self.retained.pop_front();
+        }
+        self.retained.push_back(RetainedBlock { block, completed_at: now, rows, protected_rtx: false });
+        repairs
+    }
 
-        (0..rows).map(|row| {
-            let id = PacketId {
-                ssrc: repair_ssrc(block.first.ssrc),
-                timestamp: block.first.timestamp,
-                sequence: self.sequence,
-            };
-            self.sequence = self.sequence.wrapping_add(1);
-            let mut bytes = Vec::with_capacity(HEADER_SIZE + block.max_len);
-            bytes.extend_from_slice(&[1, block.data.len() as u8, row as u8, dense_repair]);
-            bytes.extend_from_slice(&block.first.sequence.to_be_bytes());
-            bytes.extend_from_slice(&block.first.ssrc.to_be_bytes());
-            bytes.extend(codec::encode(&block.data, row));
-            EncodedRepair { id, bytes }
-        }).collect()
+    pub fn retransmission(&mut self, now: Instant, timestamp: u32, payload: &[u8], paced_bitrate: u32) -> Option<EncodedRepair> {
+        let sequence = u16::from_be_bytes(payload.get(..2)?.try_into().ok()?);
+        self.expire_retained(now);
+        let retained = self.retained.iter_mut().rev().find(|block| {
+            let offset = sequence.wrapping_sub(block.block.first.sequence) as usize;
+            block.block.first.timestamp == timestamp
+                && block.block.data.get(offset).is_some_and(|symbol| symbol[LENGTH_SIZE..] == payload[2..])
+        })?;
+        if retained.protected_rtx || retained.rows == MAX_REPAIR_SYMBOLS {
+            return None;
+        }
+        let repair_size = RTP_OVERHEAD + HEADER_SIZE + retained.block.max_len;
+        let cost = repair_size * 100;
+        let window_bytes = paced_bitrate as usize * SEND_WINDOW_MS / 8000;
+        if cost > self.rtx_credit || repair_size + RTP_OVERHEAD + payload.len() > window_bytes {
+            return None;
+        }
+        self.rtx_credit -= cost;
+        retained.protected_rtx = true;
+        // RTX carries the original symbol, including its original sequence number.
+        // An extra row for that block protects it with the existing parity format.
+        Some(encode_repair(&retained.block, retained.rows, false, &mut self.sequence))
+    }
+
+    fn expire_retained(&mut self, now: Instant) {
+        while self.retained.front().is_some_and(|block| now.duration_since(block.completed_at) > RETENTION) {
+            self.retained.pop_front();
+        }
     }
 }
 
@@ -303,7 +358,7 @@ mod tests {
         for index in 0..12 {
             let bytes = vec![index as u8; 90 + index];
             let packet = MediaPacket { id: start.offset(index), marker: index == 11, payload: &bytes };
-            parity.extend(sender.media(&packet, 35, 40_000_000));
+            parity.extend(sender.media(time, &packet, 35, 40_000_000));
             if index < 11 && ![3, 8].contains(&index) {
                 assert!(receiver.media(time, &packet).is_empty());
             }
@@ -334,11 +389,44 @@ mod tests {
         let mut sender = Encoder { credit: MAX_CREDIT, ..Default::default() };
         let data = [12; 1100];
         let first = MediaPacket { id: start, marker: false, payload: &data };
-        assert!(sender.media(&first, 35, 3_000_000).is_empty());
+        let now = Instant::now();
+        assert!(sender.media(now, &first, 35, 3_000_000).is_empty());
         let second = MediaPacket { id: start.offset(1), ..first };
-        let rows = sender.media(&second, 35, 3_000_000);
+        let rows = sender.media(now, &second, 35, 3_000_000);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].bytes[1], 2);
+    }
+
+    #[test]
+    fn repair_sent_with_rtx_recovers_the_block_even_when_rtx_is_lost() {
+        let now = Instant::now();
+        let start = PacketId { ssrc: 7, timestamp: 90_000, sequence: 65_534 };
+        let mut encoder = Encoder { credit: MAX_CREDIT, rtx_credit: MAX_CREDIT, ..Default::default() };
+        let mut decoder = Decoder::default();
+        let mut rows = Vec::new();
+        for index in 0..4 {
+            let packet = MediaPacket { id: start.offset(index), marker: index == 3, payload: &[index as u8 + 1; 32] };
+            rows.extend(encoder.media(now, &packet, 8, 40_000_000));
+            if index == 0 || index == 3 {
+                decoder.media(now, &packet);
+            }
+        }
+        let first = rows.pop().unwrap();
+        assert!(rows.is_empty());
+        assert!(decoder.parity(now, first.id, &first.bytes).is_empty());
+        let mut rtx = start.offset(1).sequence.to_be_bytes().to_vec();
+        rtx.extend_from_slice(&[2; 32]);
+        assert!(encoder.retransmission(now, start.timestamp, &rtx, 1).is_none());
+        rtx[2] = 4;
+        assert!(encoder.retransmission(now, start.timestamp, &rtx, 40_000_000).is_none());
+        rtx[2] = 2;
+        let repair = encoder.retransmission(now, start.timestamp, &rtx, 40_000_000).unwrap();
+        assert_eq!(repair.bytes[2], 1);
+        let recovered = decoder.parity(now, repair.id, &repair.bytes);
+        assert_eq!(recovered.iter().map(|p| p.id.sequence).collect::<Vec<_>>(), [65535, 0]);
+        assert_eq!(recovered[0].payload, [2; 32]);
+        assert_eq!(recovered[1].payload, [3; 32]);
+        assert!(encoder.retransmission(now, start.timestamp, &rtx, 40_000_000).is_none());
     }
 
     #[test]
