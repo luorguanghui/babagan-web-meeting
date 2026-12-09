@@ -15,11 +15,12 @@ from sender import (CONTROL_LABEL, MOTION_LABEL, MAX_COMMAND_BYTES, MAX_REMOTE_C
 from receiver_window import CURSORS, ReceiverWindow
 
 
-TWCC_FEEDBACK_INTERVAL_MS = 150
+TWCC_FEEDBACK_INTERVAL_MS = 250
 PLAYOUT_LATENCY_MS = 80
-INTERACTIVE_VIDEO_LATENCY_MS = 24
+INTERACTIVE_VIDEO_REPAIR_MS = 160
 INTERACTIVE_VIDEO_QUEUE_MS = 48
 INTERACTIVE_VIDEO_AUDIO_LEAD_MS = 30
+KEYFRAME_RETRY_MS = 500
 
 
 class DecoderCatalog:
@@ -143,6 +144,51 @@ class PlaybackTiming:
         self.last = now
 
 
+class RtpFrameRecovery:
+    """Allow reference recovery only from a complete independent RTP access unit."""
+    def __init__(self):
+        self.lock = Lock()
+        self.sequence = None
+        self.timestamp = None
+        self.damaged = False
+        self._waiting = False
+        self.complete = OrderedDict()
+
+    @property
+    def waiting_for_keyframe(self):
+        with self.lock:
+            return self._waiting
+
+    def packet(self, sequence, timestamp, pts, marker, discontinuity=False):
+        with self.lock:
+            gap = self.sequence is not None and (discontinuity or sequence != ((self.sequence + 1) & 0xffff))
+            started_recovery = gap and not self._waiting
+            if gap:
+                self._waiting = self.damaged = True
+                self.complete.clear()
+            elif timestamp != self.timestamp:
+                self.damaged = False
+            self.sequence, self.timestamp = sequence, timestamp
+            if marker and pts is not None and not self.damaged:
+                self.complete[pts] = None
+                if len(self.complete) > 512:
+                    self.complete.popitem(last=False)
+            return started_recovery
+
+    def accept(self, pts, keyframe, corrupted=False):
+        with self.lock:
+            if corrupted:
+                self._waiting = True
+                return False
+            if self._waiting:
+                # A depayloader can flag an incomplete IDR as a keyframe if
+                # a later slice survived. Require both RTP continuity and its marker.
+                if not keyframe or pts not in self.complete:
+                    return False
+                self._waiting = False
+            return True
+
+
 def plain_stats(source):
     def camel_case(field):
         first, *rest = field.split('-')
@@ -177,6 +223,7 @@ class Receiver:
         gi.require_version('GstVideo', '1.0')
         from gi.repository import GstVideo
         self.video_overlay = GstVideo.VideoOverlay
+        self.video_force_key_unit = GstVideo.video_event_new_upstream_force_key_unit
         self.emit = emit
         self.failure = failure
         self.audio_sink = audio_sink
@@ -213,12 +260,14 @@ class Receiver:
         self.audio = None
         self.audio_output = None
         self.video_decoder = None
+        self.keyframe_retry = None
         self.video_transceiver = None
         self.video_ssrc = None
         self.decoded_frames = 0
         self.frame_size = None
         self.decode_timing = FrameTiming()
         self.video_frames = VideoFrameTiming()
+        self.video_recovery = RtpFrameRecovery()
         self.jitter = {}
         self.interactive_playout = False
         self.visible = False
@@ -371,12 +420,21 @@ class Receiver:
         if not self.video_output_queue.link(self.video):
             raise RuntimeError('Could not link the native video output queue')
         self.configure_video_playout()
+        self.video_input_queue.get_static_pad('src').add_probe(self.gst.PadProbeType.EVENT_UPSTREAM,
+                                                              self.track_keyframe_request)
         decoder = self.make('decodebin')
         decoder.connect('element-added', self.on_decoder_element)
         decoder.connect('pad-added', lambda _, source: self.link_pad(source, self.video_output_queue))
         depay_chain = [self.make(name) for name in self.catalog.chain(codec)]
-        if depay_chain[0].find_property('request-keyframe') is not None:
-            depay_chain[0].set_property('request-keyframe', True)
+        depayloader = depay_chain[0]
+        for prop in ('request-keyframe', 'wait-for-keyframe'):
+            if depayloader.find_property(prop) is not None:
+                depayloader.set_property(prop, True)
+        if codec in ('H264', 'H265'):
+            # H.26x depayloaders only wait for a keyframe in access-unit mode.
+            aligned = self.make('capsfilter')
+            aligned.set_property('caps', self.gst.Caps.from_string(f'video/x-{codec.lower()},alignment=au'))
+            depay_chain.insert(1, aligned)
         if codec == 'AV1':
             # Send complete frames from av1parse to decodebin. Passing OBUs
             # through a second parser can discard the RTP PTS on fragmented frames.
@@ -394,15 +452,27 @@ class Receiver:
         if factory is None or 'Decoder/Video' not in (factory.get_metadata('klass') or ''):
             return
         self.video_decoder = factory.get_name()
+        if element.find_property('discard-corrupted-frames') is not None:
+            element.set_property('discard-corrupted-frames', True)
         element.get_static_pad('sink').add_probe(self.gst.PadProbeType.BUFFER, self.measure_decode, True)
         element.get_static_pad('src').add_probe(self.gst.PadProbeType.BUFFER, self.measure_decode, False)
 
     def measure_decode(self, pad, info, entering):
-        pts = info.get_buffer().pts
+        buffer = info.get_buffer()
+        pts = buffer.pts
         now = perf_counter_ns()
         if entering:
+            flags = buffer.get_flags()
+            keyframe = not bool(flags & self.gst.BufferFlags.DELTA_UNIT)
+            corrupted = bool(flags & self.gst.BufferFlags.CORRUPTED)
+            if not self.video_recovery.accept(pts, keyframe, corrupted):
+                if corrupted:
+                    self.glib.idle_add(self.start_keyframe_retry)
+                return self.gst.PadProbeReturn.DROP
             if pts != self.gst.CLOCK_TIME_NONE:
                 self.video_frames.complete(pts)
+            if keyframe:
+                self.glib.idle_add(self.stop_keyframe_retry)
             self.decode_timing.start(pts, now)
         else:
             self.decode_timing.finish(pts, now)
@@ -415,6 +485,30 @@ class Receiver:
                     self.frame_size = size
                     self.glib.idle_add(lambda: self.emit('video', width=size[0], height=size[1]))
         return self.gst.PadProbeReturn.OK
+
+    def track_keyframe_request(self, _pad, info):
+        structure = info.get_event().get_structure()
+        if structure is not None and structure.get_name() == 'GstForceKeyUnit':
+            self.glib.idle_add(self.start_keyframe_retry)
+        return self.gst.PadProbeReturn.OK
+
+    def start_keyframe_retry(self):
+        # A loss can also damage the first requested keyframe. Retry the PLI
+        # at a bounded rate while the depayloader is waiting for recovery.
+        if self.keyframe_retry is None:
+            self.keyframe_retry = self.glib.timeout_add(KEYFRAME_RETRY_MS, self.retry_keyframe)
+        return False
+
+    def retry_keyframe(self):
+        event = self.video_force_key_unit(self.gst.CLOCK_TIME_NONE, True, 0)
+        self.video_input_queue.get_static_pad('sink').push_event(event)
+        return True
+
+    def stop_keyframe_retry(self, force=False):
+        if self.keyframe_retry is not None and (force or not self.video_recovery.waiting_for_keyframe):
+            self.glib.source_remove(self.keyframe_retry)
+            self.keyframe_retry = None
+        return False
 
     def attach_audio(self, pad):
         self.audio = self.make('volume')
@@ -464,11 +558,11 @@ class Receiver:
         if self.video is None or self.video_input_queue is None or self.video_output_queue is None:
             return False
         immediate = self.interactive_playout and self.audio_output is None
+        # Complete frames present on arrival in immediate mode. Reserve extra
+        # time only for RTP gap repair and limit the queue ahead of the decoder.
         entry = self.jitter.get(self.video_ssrc)
         if entry is not None:
-            jitterbuffer, _ = entry
-            jitterbuffer.set_property('latency', INTERACTIVE_VIDEO_LATENCY_MS if immediate else PLAYOUT_LATENCY_MS)
-            jitterbuffer.set_property('drop-on-latency', immediate)
+            entry[0].set_property('latency', INTERACTIVE_VIDEO_REPAIR_MS if immediate else PLAYOUT_LATENCY_MS)
         # Bound the queue before decode without leaking reference packets there.
         # If presentation stalls, the output queue replaces already decoded frames.
         self.video_input_queue.set_property('max-size-time',
@@ -493,10 +587,16 @@ class Receiver:
                 timing.start(stamp, now)
                 if ssrc == self.video_ssrc:
                     self.video_frames.packet(stamp, sequence, now)
-            elif marker:
-                timing.finish(stamp, perf_counter_ns())
-                if ssrc == self.video_ssrc and buffer.pts != self.gst.CLOCK_TIME_NONE:
-                    self.video_frames.marker(stamp, buffer.pts)
+            else:
+                if marker:
+                    timing.finish(stamp, perf_counter_ns())
+                if ssrc == self.video_ssrc:
+                    discontinuity = buffer.has_flags(self.gst.BufferFlags.DISCONT)
+                    pts = buffer.pts if buffer.pts != self.gst.CLOCK_TIME_NONE else None
+                    if self.video_recovery.packet(sequence, stamp, pts, marker, discontinuity):
+                        self.glib.idle_add(self.start_keyframe_retry)
+                    if marker and pts is not None:
+                        self.video_frames.marker(stamp, pts)
         return self.gst.PadProbeReturn.OK
 
     def sample_playback(self):
@@ -675,6 +775,7 @@ class Receiver:
 
     def close(self):
         self.glib.source_remove(self.playback_sampling)
+        self.stop_keyframe_retry(force=True)
         self.pipeline.set_state(self.gst.State.NULL)
         self.bus.remove_signal_watch()
         self.window.close()

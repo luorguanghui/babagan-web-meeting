@@ -937,7 +937,7 @@ class SenderCongestionTest(unittest.TestCase):
     def test_applies_each_tighter_wire_budget_before_a_rebound(self):
         self.sender.congestion.get_property.return_value = 1_500_000
         self.sender.publish_estimate()
-        self.sender.gpu_video.set_bitrate.assert_called_once_with(1_211_285)
+        self.sender.gpu_video.set_bitrate.assert_called_once_with(1_211_285 * 97 // 100)
         self.sender.gpu_video.set_bitrate.reset_mock()
 
         self.sender.congestion.get_property.return_value = 4_000_000
@@ -947,40 +947,45 @@ class SenderCongestionTest(unittest.TestCase):
 
         self.sender.congestion.get_property.return_value = 1_420_000
         self.sender.publish_estimate()
-        self.sender.gpu_video.set_bitrate.assert_called_once_with(1_139_857)
+        self.sender.gpu_video.set_bitrate.assert_called_once_with(1_139_857 * 97 // 100)
         self.sender.gpu_video.set_bitrate.reset_mock()
 
         apply_increase()
         self.sender.gpu_video.set_bitrate.assert_not_called()
 
-    def test_brief_direct_estimate_dip_does_not_reconfigure_nvenc(self):
+    def test_direct_downshift_follows_pacer_with_headroom_instead_of_waiting(self):
         self.sender.direct = True
         self.sender.congestion.get_property.return_value = 2_200_000
         self.sender.publish_estimate()
-        self.sender.gpu_video.set_bitrate.assert_not_called()
-        _, apply_decrease = self.sender.glib.timeout_add.call_args.args
-        self.sender.congestion.get_property.return_value = 2_500_000
+        expected = self.sender.video_budget(2_200_000) * 97 // 100
+        self.sender.gpu_video.set_bitrate.assert_called_once_with(expected)
+        self.sender.glib.timeout_add.assert_not_called()
+        self.sender.gpu_video.set_bitrate.reset_mock()
+        # The margin absorbs a second, smaller decrease without another reconfigure.
+        self.sender.congestion.get_property.return_value = 2_150_000
         self.sender.publish_estimate()
-        apply_decrease()
         self.sender.gpu_video.set_bitrate.assert_not_called()
 
-    def test_persistent_direct_dip_applies_the_latest_budget_after_confirmation(self):
+    def test_increase_wait_restarts_if_estimate_loses_headroom(self):
         self.sender.direct = True
-        self.sender.congestion.get_property.return_value = 2_200_000
+        self.sender.glib.timeout_add.side_effect = (1, 2)
+        self.sender.congestion.get_property.return_value = 3_500_000
         self.sender.publish_estimate()
-        self.sender.congestion.get_property.return_value = 2_100_000
+        self.sender.congestion.get_property.return_value = 2_500_000
         self.sender.publish_estimate()
+        self.sender.glib.source_remove.assert_called_once_with(1)
+        self.sender.congestion.get_property.return_value = 3_500_000
+        self.sender.publish_estimate()
+        self.assertEqual(self.sender.glib.timeout_add.call_count, 2)
         self.sender.gpu_video.set_bitrate.assert_not_called()
-        self.sender.glib.timeout_add.assert_called_once()
-        _, apply_decrease = self.sender.glib.timeout_add.call_args.args
-        apply_decrease()
-        self.sender.gpu_video.set_bitrate.assert_called_once_with(self.sender.video_budget(2_100_000))
+        self.sender.apply_video_increase()
+        self.sender.gpu_video.set_bitrate.assert_called_once_with(self.sender.video_budget(3_500_000))
 
     def test_large_direct_drop_and_explicit_cap_are_applied_immediately(self):
         self.sender.direct = True
         self.sender.congestion.get_property.return_value = 1_000_000
         self.sender.publish_estimate()
-        self.sender.gpu_video.set_bitrate.assert_called_once_with(self.sender.video_budget(1_000_000))
+        self.sender.gpu_video.set_bitrate.assert_called_once_with(self.sender.video_budget(1_000_000) * 97 // 100)
         self.sender.glib.timeout_add.assert_not_called()
 
         self.sender.video_bitrate = 2_000_000

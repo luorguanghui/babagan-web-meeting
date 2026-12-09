@@ -1,7 +1,8 @@
 diff --git a/net/rtp/src/gcc/imp.rs b/net/rtp/src/gcc/imp.rs
+index e11b86b..f8b48fa 100644
 --- a/net/rtp/src/gcc/imp.rs
 +++ b/net/rtp/src/gcc/imp.rs
-@@ -30,6 +30,9 @@
+@@ -30,6 +30,9 @@ use std::{
  };
  use time::Duration;
  
@@ -11,7 +12,349 @@ diff --git a/net/rtp/src/gcc/imp.rs b/net/rtp/src/gcc/imp.rs
  type Bitrate = u32;
  type BufferList = SmallVec<[gst::Buffer; 10]>;
  
-@@ -1100,6 +1103,13 @@
+@@ -47,6 +50,8 @@ static CAT: LazyLock<gst::DebugCategory> = LazyLock::new(|| {
+ 
+ // Table1. Time limit in milliseconds  between packet bursts which  identifies a group
+ const BURST_TIME: Duration = Duration::milliseconds(5);
++const LOSS_PACING_INTERVAL: Duration = Duration::milliseconds(2);
++const LOSS_PACING_HOLD: std::time::Duration = std::time::Duration::from_secs(3);
+ 
+ // Table1. Initial value for the adaptive threshold
+ const INITIAL_DEL_VAR_TH: Duration = Duration::microseconds(12500);
+@@ -85,11 +90,18 @@ const MAX_THRESHOLD: Duration = Duration::milliseconds(600);
+ // From 5.5 ""Close" is defined as three standard deviations around this average"
+ const STANDARD_DEVIATION_CLOSE_NUM: f64 = 3.;
+ 
+-// Minimal duration between 2 updates on the lost based rate controller
++// Minimal duration between consecutive loss control updates.
+ const LOSS_UPDATE_INTERVAL: Duration = Duration::milliseconds(200);
++const LOSS_UPDATE_INTERVAL_WITHOUT_QUEUE: Duration = Duration::milliseconds(750);
++const LOSS_GROWTH_INTERVAL_WITHOUT_QUEUE: Duration = Duration::milliseconds(850);
+ const LOSS_DECREASE_THRESHOLD: f64 = 0.1;
++const LOSS_DECREASE_THRESHOLD_WITHOUT_QUEUE: f64 = 0.20;
++const SEVERE_LOSS_THRESHOLD: f64 = 0.25;
+ const LOSS_INCREASE_THRESHOLD: f64 = 0.02;
+ const LOSS_INCREASE_FACTOR: f64 = 1.05;
++const FEEDBACK_HISTORY: std::time::Duration = std::time::Duration::from_millis(1500);
++const MIN_QUEUE_GROWTH: Duration = Duration::milliseconds(12);
++const MIN_SUSTAINED_QUEUE_GROWTH: Duration = Duration::milliseconds(6);
+ 
+ // Minimal duration between 2 updates on the lost based rate controller
+ const DELAY_UPDATE_INTERVAL: Duration = Duration::milliseconds(100);
+@@ -294,16 +306,88 @@ impl Estimator {
+     }
+ }
+ 
++struct FeedbackSample {
++    time: Instant,
++    packets: usize,
++    missing: usize,
++    transit: Option<Duration>,
++}
++
++#[derive(Default)]
++struct FeedbackHistory {
++    samples: VecDeque<FeedbackSample>,
++    queue_pressure: bool,
++}
++
++impl FeedbackHistory {
++    fn record(&mut self, sample: FeedbackSample) {
++        while self.samples.front().is_some_and(|oldest| {
++            self.samples.len() >= 128 || sample.time - oldest.time > FEEDBACK_HISTORY
++        }) {
++            self.samples.pop_front();
++        }
++        // A receive report can omit reordered packets permanently. The flight-time
++        // change of the packets that did arrive corroborates the delay detector.
++        // The clocks have different origins, so compare only relative changes.
++        let mut baseline: SmallVec<[Duration; 16]> = self
++            .samples
++            .iter()
++            .filter_map(|prior| prior.transit)
++            .collect();
++        self.queue_pressure = sample.transit.is_some_and(|latest| {
++            if baseline.len() < 2 {
++                return false;
++            }
++            let lower_quartile = (baseline.len() - 1) / 4;
++            let baseline = *baseline.select_nth_unstable(lower_quartile).1;
++            let growth = latest - baseline;
++            growth >= MIN_QUEUE_GROWTH
++                || (growth >= MIN_SUSTAINED_QUEUE_GROWTH
++                    && self.samples.back().and_then(|prior| prior.transit).is_some_and(|prior| {
++                        prior - baseline >= MIN_SUSTAINED_QUEUE_GROWTH
++                    }))
++        });
++        self.samples.push_back(sample);
++    }
++
++    fn loss_rates(&self) -> (f64, f64) {
++        let Some(latest) = self.samples.back() else {
++            return (0.0, 0.0);
++        };
++        let (packets, missing) = self
++            .samples
++            .iter()
++            .fold((0usize, 0usize), |(p, m), sample| {
++                (p + sample.packets, m + sample.missing)
++            });
++        let recent = missing as f64 / packets as f64;
++        let latest_loss = latest.missing as f64 / latest.packets as f64;
++        let backoff = if latest_loss >= SEVERE_LOSS_THRESHOLD && latest.packets >= 16 {
++            latest_loss
++        } else if self.samples.len() >= 3 {
++            recent.min(latest_loss)
++        } else {
++            0.0
++        };
++        (backoff, recent.max(latest_loss))
++    }
++
++    fn has_repeated_heavy_loss(&self) -> bool {
++        self.samples.len() >= 2
++            && self.samples.iter().rev().take(2).all(|sample| {
++                sample.packets >= 32
++                    && sample.missing as f64 >= sample.packets as f64 * SEVERE_LOSS_THRESHOLD
++            })
++    }
++}
++
+ struct Detector {
+     group: PacketGroup,              // Packet group that is being filled
+     prev_group: Option<PacketGroup>, // Group that is ready to be used once "group" is filled
+ 
+     last_received_packets: BTreeMap<u64, Packet>, // Order by seqnums, front is the newest, back is the oldest
+ 
+-    // Last loss update
+-    last_loss_update: Option<Instant>,
+-    // Moving average of the packet loss
+-    loss_average: f64,
++    feedback: FeedbackHistory,
+ 
+     // Estimator fields
+     estimator_impl: Box<dyn EstimatorImpl>,
+@@ -354,8 +438,7 @@ impl Detector {
+             /* Smallish value to hold PACKETS_RECEIVED_WINDOW packets */
+             last_received_packets: BTreeMap::new(),
+ 
+-            last_loss_update: None,
+-            loss_average: 0.,
++            feedback: FeedbackHistory::default(),
+ 
+             estimator_impl: estimator.to_impl(),
+ 
+@@ -377,10 +460,6 @@ impl Detector {
+         }
+     }
+ 
+-    fn loss_ratio(&self) -> f64 {
+-        self.loss_average
+-    }
+-
+     fn update_last_received_packets(&mut self, packet: Packet) {
+         self.last_received_packets.insert(packet.seqnum, packet);
+         self.evict_old_received_packets();
+@@ -473,8 +552,9 @@ impl Detector {
+ 
+     fn update(&mut self, packets: &mut Vec<Packet>) {
+         self.update_rtts(packets);
+-        let mut lost_packets = 0.;
++        let mut lost_packets = 0;
+         let n_packets = packets.len();
++        let mut transit: SmallVec<[Duration; 32]> = SmallVec::new();
+         for pkt in packets {
+             // We know feedbacks packets will arrive "soon" after the packets they are reported for or considered
+             // lost so we can make the assumption that
+@@ -505,10 +585,11 @@ impl Detector {
+             pkt.seqnum = seqnum;
+ 
+             if pkt.arrival.is_zero() {
+-                lost_packets += 1.;
++                lost_packets += 1;
+                 continue;
+             }
+ 
++            transit.push(pkt.arrival - pkt.departure);
+             self.update_last_received_packets(*pkt);
+ 
+             if self.group.arrival.is_none() {
+@@ -561,22 +642,18 @@ impl Detector {
+             }
+         }
+ 
+-        self.compute_loss_average(lost_packets / n_packets as f64);
+-    }
+-
+-    fn compute_loss_average(&mut self, loss_fraction: f64) {
+-        let now = Instant::now();
+-
+-        if let Some(ref last_update) = self.last_loss_update {
+-            self.loss_average = loss_fraction
+-                + (-Duration::try_from(now - *last_update)
+-                    .unwrap()
+-                    .whole_milliseconds() as f64)
+-                    .exp()
+-                    * (self.loss_average - loss_fraction);
+-        }
+-
+-        self.last_loss_update = Some(now);
++        let midpoint = transit.len() / 2;
++        let median = if transit.len() >= 8 {
++            Some(*transit.select_nth_unstable(midpoint).1)
++        } else {
++            None
++        };
++        self.feedback.record(FeedbackSample {
++            time: Instant::now(),
++            packets: n_packets,
++            missing: lost_packets,
++            transit: median,
++        });
+     }
+ 
+     fn compare_threshold(&mut self) -> (NetworkUsage, Duration) {
+@@ -749,6 +826,7 @@ struct State {
+     buffers: VecDeque<gst::Buffer>,
+     // Number of bits remaining from previous burst
+     budget_offset: i64,
++    loss_pacing_until: Instant,
+ 
+     flow_return: Result<gst::FlowSuccess, gst::FlowError>,
+     last_push: Instant,
+@@ -776,11 +854,18 @@ impl Default for State {
+             clock_entry: None,
+             last_push: Instant::now(),
+             budget_offset: 0,
++            loss_pacing_until: Instant::now(),
+         }
+     }
+ }
+ 
+ impl State {
++    fn update_loss_pacing(&mut self, now: Instant) {
++        if self.detector.feedback.has_repeated_heavy_loss() {
++            self.loss_pacing_until = now + LOSS_PACING_HOLD;
++        }
++    }
++
+     // 4. sending engine implementing a "leaky bucket"
+     fn create_buffer_list(&mut self, bwe: &super::BandwidthEstimator) -> BufferList {
+         let now = Instant::now();
+@@ -792,6 +877,11 @@ impl State {
+             )
+             .unwrap()
+             + self.budget_offset;
++        let loss_pacing = now < self.loss_pacing_until;
++        if loss_pacing {
++            // Prevent idle credit or a late wakeup from releasing another large burst.
++            budget = budget.min(self.estimated_bitrate as i64 * 4 / 1000);
++        }
+         let total_budget = budget;
+         let mut remaining = self.buffers.iter().map(|b| b.size() as f64).sum::<f64>() * 8.;
+         let total_size = remaining;
+@@ -799,8 +889,11 @@ impl State {
+         let mut list_size = 0;
+         let mut list = BufferList::new();
+ 
+-        // Leak the bucket so it can hold at most 30ms of data
+-        let maximum_remaining_bits = 30. * self.estimated_bitrate as f64 / 1000.;
++        // After repeated heavy loss, let recovery frames drain in small batches.
++        // Keep the overflow limit so sustained encoder overshoot cannot build an
++        // unbounded sending delay.
++        let maximum_backlog_ms = if loss_pacing { 100. } else { 30. };
++        let maximum_remaining_bits = maximum_backlog_ms * self.estimated_bitrate as f64 / 1000.;
+         let mut leaked = false;
+         while (budget > 0 || remaining > maximum_remaining_bits) && !self.buffers.is_empty() {
+             let buf = self.buffers.pop_back().unwrap();
+@@ -996,24 +1089,37 @@ impl State {
+     }
+ 
+     fn loss_control(&mut self, bwe: &super::BandwidthEstimator) -> bool {
+-        let loss_ratio = self.detector.loss_ratio();
++        let (loss_ratio, increase_loss) = self.detector.feedback.loss_rates();
+         let now = Instant::now();
++        let queued = self.detector.feedback.queue_pressure;
++        let threshold = if queued {
++            LOSS_DECREASE_THRESHOLD
++        } else {
++            // Isolated loss or reordering can leave the path's capacity intact.
++            // Retain the fast response to competing traffic that builds queues,
++            // and still back off if delivery fails badly on a shallow queue.
++            LOSS_DECREASE_THRESHOLD_WITHOUT_QUEUE
++        };
++        let decrease_interval = if loss_ratio >= SEVERE_LOSS_THRESHOLD || queued {
++            LOSS_UPDATE_INTERVAL
++        } else {
++            LOSS_UPDATE_INTERVAL_WITHOUT_QUEUE
++        };
+ 
+-        if loss_ratio > LOSS_DECREASE_THRESHOLD
+-            && (now - self.last_decrease_on_loss) > LOSS_UPDATE_INTERVAL
++        if loss_ratio > threshold
++            && (now - self.last_decrease_on_loss) > decrease_interval
+         {
+             let factor = 1. - (0.5 * loss_ratio);
+ 
+             self.last_control_op =
+                 BandwidthEstimationOp::Decrease(format!("High loss detected ({loss_ratio:2}"));
+             self.last_decrease_on_loss = now;
+-
+             self.set_bitrate(
+                 bwe,
+                 (self.target_bitrate_on_loss as f64 * factor) as Bitrate,
+                 ControllerType::Loss,
+             )
+-        } else if loss_ratio < LOSS_INCREASE_THRESHOLD
++        } else if increase_loss < LOSS_INCREASE_THRESHOLD
+             && (now - self.last_increase_on_loss) > LOSS_UPDATE_INTERVAL
+         {
+             self.last_control_op = BandwidthEstimationOp::Increase("Low loss".into());
+@@ -1024,6 +1130,22 @@ impl State {
+                 (self.target_bitrate_on_loss as f64 * LOSS_INCREASE_FACTOR) as Bitrate,
+                 ControllerType::Loss,
+             )
++        } else if !queued
++            && increase_loss < LOSS_DECREASE_THRESHOLD_WITHOUT_QUEUE
++            && self.detector.feedback.samples.len() >= 3
++            && now - self.last_increase_on_loss > LOSS_GROWTH_INTERVAL_WITHOUT_QUEUE
++        {
++            // Avoid pinning a lossy path to its startup estimate. Increase
++            // cautiously and only as far as recent acknowledged delivery supports.
++            let next = (self.estimated_bitrate as f64 * LOSS_INCREASE_FACTOR)
++                .min(self.detector.effective_bitrate() as f64 * 1.35)
++                as Bitrate;
++            if next > self.target_bitrate_on_loss {
++                self.last_increase_on_loss = now;
++                self.last_control_op = BandwidthEstimationOp::Increase("Stable delivery under loss".into());
++                return self.set_bitrate(bwe, next, ControllerType::Loss);
++            }
++            false
+         } else {
+             false
+         }
+@@ -1039,7 +1161,7 @@ impl State {
+                 }
+                 _ => (),
+             },
+-            NetworkUsage::Over => {
++            NetworkUsage::Over if self.detector.feedback.queue_pressure => {
+                 let now = Instant::now();
+                 if now - self.last_decrease_on_delay > DELAY_UPDATE_INTERVAL {
+                     let effective_bitrate = self.detector.effective_bitrate();
+@@ -1051,10 +1173,10 @@ impl State {
+                     ));
+                     self.ema.update(effective_bitrate);
+                     self.last_decrease_on_delay = now;
+-
+                     return self.set_bitrate(bwe, target as Bitrate, ControllerType::Delay);
+                 }
+             }
++            NetworkUsage::Over => (),
+             NetworkUsage::Under => {
+                 if let BandwidthEstimationOp::Increase(..) = self.last_control_op
+                     && let Some(bitrate) = self.compute_increased_rate(bwe)
+@@ -1100,6 +1222,13 @@ impl BandwidthEstimator {
          bwe.imp().state.lock().unwrap().clock_entry =
              Some(clock.new_single_shot_id(clock.time() + dur2ts(BURST_TIME)));
  
@@ -25,7 +368,7 @@ diff --git a/net/rtp/src/gcc/imp.rs b/net/rtp/src/gcc/imp.rs
          self.srcpad.start_task(move || {
              let pause = || {
                  if let Some(pad) = weak_pad.upgrade() {
-@@ -1120,7 +1130,24 @@
+@@ -1120,7 +1249,24 @@ impl BandwidthEstimator {
                  }
              };
  
@@ -51,7 +394,7 @@ diff --git a/net/rtp/src/gcc/imp.rs b/net/rtp/src/gcc/imp.rs
                  match err {
                      gst::ClockError::Early => (),
                      _ => {
-@@ -1134,6 +1161,10 @@
+@@ -1134,8 +1280,17 @@ impl BandwidthEstimator {
              }
              let list = {
                  let mut state = lock_state();
@@ -59,11 +402,131 @@ diff --git a/net/rtp/src/gcc/imp.rs b/net/rtp/src/gcc/imp.rs
 +                if state.flow_return.is_err() {
 +                    return;
 +                }
++                let pacing_interval = if Instant::now() < state.loss_pacing_until {
++                    LOSS_PACING_INTERVAL
++                } else {
++                    BURST_TIME
++                };
                  clock
-                     .single_shot_id_reinit(&clock_entry, clock.time() + dur2ts(BURST_TIME))
+-                    .single_shot_id_reinit(&clock_entry, clock.time() + dur2ts(BURST_TIME))
++                    .single_shot_id_reinit(&clock_entry, clock.time() + dur2ts(pacing_interval))
                      .unwrap();
+                 state.clock_entry = Some(clock_entry);
+                 state.create_buffer_list(&bwe)
+@@ -1234,6 +1389,7 @@ impl ObjectSubclass for BandwidthEstimator {
+                                         let mut state = this.state.lock().unwrap();
+ 
+                                         state.detector.update(&mut packets);
++                                        state.update_loss_pacing(Instant::now());
+                                         let bitrate_updated_by_delay = state.delay_control(&bwe);
+                                         let bitrate_updated_by_loss = state.loss_control(&bwe);
+                                         let bitrate_changed = bitrate_updated_by_delay || bitrate_updated_by_loss;
+@@ -1444,8 +1600,101 @@ impl ElementImpl for BandwidthEstimator {
+ 
+ #[cfg(test)]
+ mod tests {
+-    use super::{Detector, Estimator, Packet};
++    use super::{
++        Detector, Estimator, FeedbackHistory, FeedbackSample, LOSS_DECREASE_THRESHOLD,
++        LOSS_DECREASE_THRESHOLD_WITHOUT_QUEUE, LOSS_PACING_HOLD, Packet, State,
++    };
++    use std::time::Instant;
+     use time::Duration;
++
++    fn report(
++        history: &mut FeedbackHistory,
++        start: Instant,
++        elapsed_ms: u64,
++        packets: usize,
++        missing: usize,
++        transit_ms: i64,
++    ) {
++        history.record(FeedbackSample {
++            time: start + std::time::Duration::from_millis(elapsed_ms),
++            packets,
++            missing,
++            transit: Some(Duration::milliseconds(transit_ms)),
++        });
++    }
++
++    #[test]
++    fn sparse_or_isolated_loss_does_not_look_like_sustained_congestion() {
++        let start = Instant::now();
++        let mut history = FeedbackHistory::default();
++        report(&mut history, start, 0, 75, 0, 21);
++        report(&mut history, start, 250, 75, 0, 20);
++        report(&mut history, start, 500, 10, 2, 22);
++        assert!(history.loss_rates().0 < LOSS_DECREASE_THRESHOLD);
++        assert!(!history.queue_pressure);
++    }
++
++    #[test]
++    fn moderate_loss_with_stable_transit_differs_from_queued_loss() {
++        let start = Instant::now();
++        let mut history = FeedbackHistory::default();
++        report(&mut history, start, 0, 100, 15, 20);
++        report(&mut history, start, 250, 100, 15, 20);
++        report(&mut history, start, 500, 100, 15, 21);
++        assert!(!history.queue_pressure);
++        assert!(history.loss_rates().0 < LOSS_DECREASE_THRESHOLD_WITHOUT_QUEUE);
++
++        report(&mut history, start, 750, 100, 15, 28);
++        assert!(!history.queue_pressure);
++        report(&mut history, start, 1000, 100, 15, 28);
++        assert!(history.queue_pressure);
++        assert!(history.loss_rates().0 > LOSS_DECREASE_THRESHOLD);
++    }
++
++    #[test]
++    fn severe_loss_can_back_off_without_waiting_for_a_queue_baseline() {
++        let start = Instant::now();
++        let mut history = FeedbackHistory::default();
++        report(&mut history, start, 0, 100, 35, 21);
++        assert!(history.loss_rates().0 > LOSS_DECREASE_THRESHOLD_WITHOUT_QUEUE);
++    }
++
++    #[test]
++    fn recovery_pacing_needs_heavy_loss_and_outlasts_the_first_report() {
++        gst::init().unwrap();
++        let mut state = State::default();
++        let start = Instant::now();
++        report(&mut state.detector.feedback, start, 0, 12, 10, 20);
++        state.update_loss_pacing(start);
++        assert!(state.loss_pacing_until <= start);
++
++        let spike = start + std::time::Duration::from_millis(250);
++        report(&mut state.detector.feedback, start, 250, 100, 42, 20);
++        state.update_loss_pacing(spike);
++        assert!(state.loss_pacing_until <= start);
++
++        let heavy = start + std::time::Duration::from_millis(500);
++        report(&mut state.detector.feedback, start, 500, 100, 35, 20);
++        state.update_loss_pacing(heavy);
++        assert_eq!(state.loss_pacing_until, heavy + LOSS_PACING_HOLD);
++
++        let clear = start + std::time::Duration::from_millis(750);
++        report(&mut state.detector.feedback, start, 750, 100, 10, 20);
++        state.update_loss_pacing(clear);
++        assert_eq!(state.loss_pacing_until, heavy + LOSS_PACING_HOLD);
++    }
++
++    #[test]
++    fn resumed_delivery_ages_out_old_loss_and_delay_samples() {
++        let start = Instant::now();
++        let mut history = FeedbackHistory::default();
++        report(&mut history, start, 0, 100, 35, 21);
++        report(&mut history, start, 250, 100, 35, 20);
++        report(&mut history, start, 2000, 100, 0, 60);
++        assert!(!history.queue_pressure);
++        assert_eq!(history.loss_rates(), (0.0, 0.0));
++    }
++
+     #[test]
+     fn test_detector_ensure_no_leak() {
+         gst::init().unwrap();
 diff --git a/net/rtp/src/gcc/imp/windows_timer.rs b/net/rtp/src/gcc/imp/windows_timer.rs
 new file mode 100644
+index 0000000..8860ff7
 --- /dev/null
 +++ b/net/rtp/src/gcc/imp/windows_timer.rs
 @@ -0,0 +1,65 @@

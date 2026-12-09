@@ -36,7 +36,7 @@ VIDEO_TAGS = (b'K', b'V')
 VIDEO_LIMIT_BYTES = 4 * 1024 * 1024
 MAX_BITRATE = 40_000_000
 GCC_MIN_BITRATE = 100_000
-VIDEO_DECREASE_CONFIRM_MS = 160
+VIDEO_RATE_HEADROOM_PERCENT = 3
 INITIAL_PROBE_BITRATE = 2_500_000
 RELAY_START_BITRATE = 2_000_000
 VIDEO_PAYLOAD = 96
@@ -1331,8 +1331,7 @@ class Sender:
         self.requested_bitrate = MAX_BITRATE
         self.audio_enabled = False
         self.video_bitrate = 0
-        self.video_increase_pending = False
-        self.video_decrease_timer = None
+        self.video_increase_timer = None
         self.initial_wire_bitrate = INITIAL_PROBE_BITRATE
         self.failed = False
 
@@ -1792,7 +1791,7 @@ class Sender:
     def update_packetization_path(self, path):
         if path == self.packetization_path:
             return
-        self.cancel_video_decrease()
+        self.cancel_video_increase()
         self.loss_recovery_counts['pathChanges'] += 1
         self.packetization_path = path
         self.packetization_epoch += 1
@@ -2005,21 +2004,17 @@ class Sender:
         self.video_bitrate = target
 
     def apply_video_increase(self):
-        self.video_increase_pending = False
+        self.video_increase_timer = None
         target = self.video_budget(self.wire_budget())
         if not self.failed and 10 * target >= 11 * self.video_bitrate:
             self.set_video_bitrate(target, reset_rate_control=self.video_recovery_reset and target >= 450_000)
         self.video_recovery_reset = False
         return False
 
-    def cancel_video_decrease(self):
-        if self.video_decrease_timer is not None:
-            self.glib.source_remove(self.video_decrease_timer)
-            self.video_decrease_timer = None
-
-    def apply_video_decrease(self):
-        self.video_decrease_timer = None
-        return self.publish_estimate(immediate=True)
+    def cancel_video_increase(self):
+        if self.video_increase_timer is not None:
+            self.glib.source_remove(self.video_increase_timer)
+            self.video_increase_timer = None
 
     def publish_estimate(self, *, immediate=False):
         if self.failed:
@@ -2027,21 +2022,17 @@ class Sender:
         target = self.wire_budget()
         if self.gpu_video is not None:
             video = self.video_budget(target)
-            # GCC keeps pacing at its current estimate. Give a modest decrease
-            # on a direct path one feedback interval to recover before changing
-            # the encoder. At most 16% for 160 ms bounds the extra data to
-            # roughly 30 ms at the reduced rate. Larger drops and caps are immediate.
-            if (not immediate and self.direct and self.congestion is not None
-                    and 84 * self.video_bitrate <= 100 * video < 100 * self.video_bitrate):
-                if self.video_decrease_timer is None:
-                    self.video_decrease_timer = self.glib.timeout_add(VIDEO_DECREASE_CONFIRM_MS, self.apply_video_decrease)
-                return False
-            self.cancel_video_decrease()
-            if video < self.video_bitrate:
-                self.set_video_bitrate(video)
-            elif 10 * video >= 11 * self.video_bitrate and not self.video_increase_pending:
-                self.video_increase_pending = True
-                self.glib.timeout_add(300, self.apply_video_increase)
+            if 10 * video >= 11 * self.video_bitrate:
+                if self.video_increase_timer is None:
+                    self.video_increase_timer = self.glib.timeout_add(300, self.apply_video_increase)
+            else:
+                self.cancel_video_increase()
+                if video < self.video_bitrate:
+                    # Follow the reduced pacing budget immediately. Leave a small
+                    # margin for minor estimate variation before reconfiguring again.
+                    if not immediate and self.congestion is not None:
+                        video = max(100_000, video * (100 - VIDEO_RATE_HEADROOM_PERCENT) // 100)
+                    self.set_video_bitrate(video)
         elif (self.congestion is not None or self.hevc_data_channel is not None) and target != self.last_estimate and target > 0:
             self.last_estimate = target
             self.events.emit('estimated-bitrate', bitsPerSecond=target)
