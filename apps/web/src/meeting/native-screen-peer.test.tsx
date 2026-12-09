@@ -4,12 +4,13 @@ import type { ClientHost } from '../client/host-bridge.js';
 import type { ClientHostEvent } from '@meeting/contracts';
 import { NativeScreenPeer, offersNativeRtpVideo } from './native-screen-peer.js';
 import { P2pViewerController } from './p2p-viewer-controller.js';
+import { RemoteControlViewer } from './remote-control-viewer.js';
 import { advertiseRemoteControl, advertiseRemoteCursor, advertiseRemoteMotion, hasRemoteCursor } from './remote-control-protocol.js';
 import * as clientState from '../client/client-host.js';
 
 afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
-function fakeHost(rejectSurface = false, readStats?: () => Record<string, unknown>[]) {
+function fakeHost(rejectSurface = false, readStats?: () => Record<string, unknown>[], motionReplyMs = 0) {
   const watchers = new Set<(event: ClientHostEvent) => void>();
   const commands: Record<string, unknown>[] = [];
   let peerId = '';
@@ -25,6 +26,9 @@ function fakeHost(rejectSurface = false, readStats?: () => Record<string, unknow
       } else if (method === 'nativeReceiver.command') {
         const command = params?.command as Record<string, unknown>;
         commands.push(command);
+        if (motionReplyMs && command.type === 'data' && command.channel === 25) {
+          await new Promise(resolve => setTimeout(resolve, motionReplyMs));
+        }
         emit({ data: { type: 'reply', id: command.id, ok: true,
           value: command.type === 'answer' ? hevcOffer.replace('sendonly', 'recvonly') :
             command.type === 'stats' ? (readStats?.() ?? [{ id: 'video', type: 'inbound-rtp', kind: 'video', framesDecoded: 37,
@@ -38,6 +42,41 @@ function fakeHost(rejectSurface = false, readStats?: () => Record<string, unknow
 }
 
 const hevcOffer = 'v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=rtpmap:96 H265/90000\r\na=sendonly\r\n';
+
+test('forwards 60 distinct drag positions while native motion replies take 30 ms', async () => {
+  vi.useFakeTimers();
+  const { host, commands, emit } = fakeHost(false, undefined, 30);
+  const peer = new NativeScreenPeer(host, [], 'all');
+  const control = peer.createDataChannel('babagan-remote-control-v1', { id: 24, negotiated: true });
+  const motion = peer.createDataChannel('babagan-remote-motion-v1', { id: 25, negotiated: true });
+  const viewer = new RemoteControlViewer();
+  const dispose = viewer.attach(control, peer, () => ({} as MediaStream), { motionChannel: motion });
+  const sendControl = (data: object) => emit({ data: { type: 'message', channel: 24, data: JSON.stringify(data) } });
+  try {
+    await peer.setRemoteDescription({ type: 'offer', sdp: hevcOffer });
+    emit({ data: { type: 'state', connection: 'connected', ice: 'connected' } });
+    for (const channel of [24, 25]) emit({ data: { type: 'channel', channel, state: 'open', buffered: 0 } });
+    viewer.setSignalingAvailable(true);
+    sendControl({ type: 'availability', available: true });
+    viewer.request();
+    await vi.advanceTimersByTimeAsync(0);
+    const { id } = JSON.parse(String(commands.find(c => c.type === 'data' && c.channel === 24)?.data));
+    sendControl({ type: 'granted', id });
+    sendControl({ type: 'drag-motion-ready', id });
+    viewer.sendInput({ kind: 'button', button: 0, down: true, x: 500, y: 600 });
+
+    for (let index = 0; index < 60; index++) {
+      viewer.sendInput({ kind: 'move', x: 501 + index, y: 600 });
+      await vi.advanceTimersByTimeAsync(index % 3 === 0 ? 16 : 17);
+    }
+    const positions = commands.filter(c => c.type === 'data' && c.channel === 25).map(c => JSON.parse(String(c.data)).x);
+    expect(positions).toEqual(Array.from({ length: 60 }, (_, index) => 501 + index));
+  } finally {
+    dispose();
+    peer.close();
+    vi.useRealTimers();
+  }
+});
 
 test('selects native reception only for active supported RTP video', () => {
   for (const codec of ['H265', 'H264', 'AV1', 'VP8', 'VP9']) {

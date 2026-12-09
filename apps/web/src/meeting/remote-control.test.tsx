@@ -115,6 +115,63 @@ describe('Windows host remote-control authorization', () => {
     b.dispose();
   });
 
+  it('submits 60 fast drag positions while keeping release behind pending moves', async () => {
+    const { request, attach, allow } = setup();
+    const motion = new Channel();
+    const { channel, dispose } = attach('attendee-a', motion);
+    const down = { kind: 'button', x: 500, y: 600, button: 0, down: true };
+    const up = { ...down, down: false, x: 560 };
+    const reliable = (event: object) => channel.receive({ type: 'input', id: ID, event });
+    const submitted = () => request.mock.calls.flatMap(([method, params]) => method === 'remoteControl.input' ? [params?.event] : []);
+    try {
+      channel.receive({ type: 'request', id: ID });
+      allow(true);
+      await flushMessages();
+      reliable(down);
+      await flushMessages();
+      request.mockImplementation(() => new Promise(resolve => setTimeout(() => resolve({ ok: true }), 30)));
+
+      for (let index = 0; index < 60; index++) {
+        motion.receive({ type: 'motion', id: ID, sequence: index + 1, after: 1, x: 501 + index, y: 600 });
+        await vi.advanceTimersByTimeAsync(index % 3 === 0 ? 16 : 17);
+      }
+      reliable(up);
+      expect(submitted()).toHaveLength(61);
+      await vi.advanceTimersByTimeAsync(40);
+      expect(submitted()).toEqual([down, ...Array.from({ length: 60 }, (_, index) => ({
+        kind: 'move', x: 501 + index, y: 600
+      })), up]);
+    } finally { dispose(); }
+  });
+
+  it('coalesces fast drag positions during native backpressure and finishes the drag in order', async () => {
+    const { request, attach, allow } = setup();
+    const motion = new Channel();
+    const { channel, dispose } = attach('attendee-a', motion);
+    const down = { kind: 'button', x: 500, y: 600, button: 0, down: true };
+    const up = { ...down, down: false, x: 510 };
+    const reliable = (event: object) => channel.receive({ type: 'input', id: ID, event });
+    const position = (sequence: number) => ({ kind: 'move', x: 500 + sequence, y: 600 });
+    const submitted = () => request.mock.calls.flatMap(([method, params]) => method === 'remoteControl.input' ? [params?.event] : []);
+    try {
+      channel.receive({ type: 'request', id: ID });
+      allow(true);
+      await flushMessages();
+      reliable(down);
+      await flushMessages();
+      request.mockImplementation(() => new Promise(resolve => setTimeout(() => resolve({ ok: true }), 200)));
+      for (let sequence = 1; sequence <= 10; sequence++) {
+        motion.receive({ type: 'motion', id: ID, sequence, after: 1, x: 500 + sequence, y: 600 });
+      }
+      reliable(up);
+      expect(submitted()).toEqual([down, position(1), position(2), position(3)]);
+      await vi.advanceTimersByTimeAsync(399);
+      expect(submitted()).toEqual([down, position(1), position(2), position(3), position(10)]);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(submitted().at(-1)).toEqual(up);
+    } finally { dispose(); }
+  });
+
   it('orders best-effort mouse positions around reliable input and rejects positions outside the grant', async () => {
     const { request, attach, allow, host } = setup();
     const motion = new Channel(), otherMotion = new Channel();
@@ -451,6 +508,7 @@ describe('remote-control viewer lease', () => {
       motion.bufferWrites = true;
       viewer.sendInput(down);
       viewer.sendInput(first);
+      motion.bufferedAmount = motion.bufferedAmountLowThreshold + 1;
       viewer.sendInput(latest);
       expect(channel.bufferedAmount).toBeGreaterThan(0);
       expect(motion.sent).toEqual([{ type: 'motion', id, sequence: 1, after: 1, x: first.x, y: first.y }]);

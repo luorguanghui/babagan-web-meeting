@@ -92,6 +92,19 @@ describe('remote touchpad', () => {
   beforeEach(() => vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'requestAnimationFrame', 'cancelAnimationFrame', 'performance'] }));
   afterEach(() => { cleanup(); vi.useRealTimers(); });
 
+  it('forwards all sixty mouse positions during a one-second title-bar drag', () => {
+    const { mouse, inputs } = setup(false, undefined, false, { width: 1920, height: 1080 });
+    mouse('down', 160, 170);
+    for (let index = 0; index < 60; index++) {
+      mouse('move', 161 + index, 170);
+      advance(index % 3 === 0 ? 16 : 17);
+    }
+    mouse('up', 220, 170);
+    const positions = inputs().flatMap(event => event.kind === 'move' ? [event.x] : []);
+    expect(new Set(positions).size).toBe(60);
+    expect(inputs().at(-1)).toMatchObject({ kind: 'button', button: 0, down: false, x: positions.at(-1) });
+  });
+
   it('maps remote mouse clicks from the native frame size before the browser has video pixels', () => {
     const input = setup(false, undefined, false, { width: 1920, height: 1080 });
     input.mouse('down', 260, 170);

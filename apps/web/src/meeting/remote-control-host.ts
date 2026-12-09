@@ -38,6 +38,7 @@ interface HostLink {
 }
 
 type TextFocusProbe = { kind: 'text-focus-probe'; sequence: number; point: RemotePosition };
+const MAX_PENDING_MOTION_REPLIES = 3;
 
 interface HostSession {
   link: HostLink;
@@ -48,6 +49,7 @@ interface HostSession {
   unsubscribe: () => void;
   active: boolean;
   pending: (RemoteInput | TextFocusProbe)[];
+  motionReplies: Set<Promise<void>>;
   reliableInputs: number;
   reportInputTiming?: boolean;
   inputTimingOffered?: boolean;
@@ -89,6 +91,7 @@ type HostControlLoss = 'transport' | 'preview-ended' | 'input-unavailable' | 're
 
 export class RemoteControlHost {
   private readonly inputTimingSequences = new WeakMap<RemoteInput, number>();
+  private readonly fastMotionInputs = new WeakSet<RemoteInput>();
   private readonly links = new Set<HostLink>();
   private readonly unavailablePeers = new Set<string>();
   private readonly listeners = new Set<() => void>();
@@ -288,7 +291,8 @@ export class RemoteControlHost {
     this.nextPromptAt = Date.now() + 5_000;
     const nativeId = crypto.randomUUID();
     const session: HostSession = {
-      id, nativeId, link, nickname, nativeHost, active: false, pending: [], pressedButtons: new Set(), draining: false, pulsePending: false,
+      id, nativeId, link, nickname, nativeHost, active: false, pending: [], pressedButtons: new Set(),
+      motionReplies: new Set(), draining: false, pulsePending: false,
       reliableInputs: 0, latestMotionSequence: 0,
       clipboardSupported: false, clipboardV2Supported: false, fileTransferSupported: false, cursorHintSupported: false,
       clipboardPending: false, clipboardWindow: Date.now(), clipboardCount: 0,
@@ -758,7 +762,9 @@ export class RemoteControlHost {
   private applyMotion(session: HostSession, motion: RemoteMotionMessage): void {
     if (this.current !== session || motion.after !== session.reliableInputs) return;
     if (session.pressedButtons.has(0)) session.primaryPress = undefined;
-    this.enqueue(session, { kind: 'move', x: motion.x, y: motion.y });
+    const event: RemoteInput = { kind: 'move', x: motion.x, y: motion.y };
+    this.fastMotionInputs.add(event);
+    this.enqueue(session, event);
   }
 
   private async pulse(session: HostSession): Promise<void> {
@@ -818,13 +824,10 @@ export class RemoteControlHost {
 
   private async drain(session: HostSession): Promise<void> {
     session.draining = true;
-    const { link, nativeHost, nativeId } = session;
+    const { link, nativeHost, nativeId, motionReplies } = session;
     const inputUnavailable = () => this.interrupt(session, undefined, link.isAvailable() ? 'input-unavailable' : 'transport');
-    try {
-      while (this.current === session && session.pending.length) {
-        if (!link.isAvailable()) { this.interrupt(session); return; }
-        const event = session.pending.shift()!;
-        if (event.kind === 'text-focus-probe') { void this.probeTextFocus(session, event); continue; }
+    const submit = async (event: RemoteInput) => {
+      try {
         const result = await nativeHost.request<{ ok: boolean }>('remoteControl.input', { sessionId: nativeId, event }, { timeoutMs: 1_500 });
         if (this.current !== session) return;
         if (result?.ok !== true) {
@@ -837,6 +840,26 @@ export class RemoteControlHost {
           try { link.transport.send({ type: 'input-applied', id: session.id, sequence }); }
           catch { /* Input has already been applied. */ }
         }
+      } catch { if (this.current === session) inputUnavailable(); }
+    };
+    try {
+      while (this.current === session) {
+        const event = session.pending[0];
+        if (!event) return;
+        const fastMotion = event.kind === 'move' && this.fastMotionInputs.has(event);
+        // Windows serializes injection. A few motion requests may be awaiting
+        // replies, but ordered input waits for those submissions to finish.
+        if (motionReplies.size > 0 && (!fastMotion || motionReplies.size >= MAX_PENDING_MOTION_REPLIES)) {
+          await Promise.race(motionReplies);
+          continue;
+        }
+        if (!link.isAvailable()) { this.interrupt(session); return; }
+        session.pending.shift();
+        if (event.kind === 'text-focus-probe') { void this.probeTextFocus(session, event); continue; }
+        if (fastMotion) {
+          const reply = submit(event).finally(() => motionReplies.delete(reply));
+          motionReplies.add(reply);
+        } else await submit(event);
       }
     } catch { if (this.current === session) inputUnavailable(); }
     finally { session.draining = false; }

@@ -1,3 +1,4 @@
+import { REMOTE_MOTION_MESSAGE_LIMIT } from '@meeting/contracts';
 import { base64ToBytes, bytesToBase64, isRemoteClipboardText, isRemoteInstantClipboardText, isSafeRemoteFileName, parseRemoteControlMessage,
   sendRemoteControlMessage, supersedesRemoteHover, REMOTE_CHUNK_RAW_BYTES, REMOTE_CLIPBOARD_MAX_BYTES, REMOTE_FILE_MAX_BYTES,
   REMOTE_FILE_MAX_COUNT, REMOTE_IDC_ARROW, REMOTE_IDC_IBEAM, REMOTE_LEASE_TIMEOUT_MS, REMOTE_PULSE_INTERVAL_MS,
@@ -9,6 +10,7 @@ import { base64ToBytes, bytesToBase64, isRemoteClipboardText, isRemoteInstantCli
 import { RemoteInputTiming, type RemoteInputTimingSnapshot } from './remote-input-timing.js';
 
 const MOTION_SETTLE_MS = 80;
+const MOTION_BUFFER_LOW_WATER_BYTES = REMOTE_MOTION_MESSAGE_LIMIT;
 const TEXT_FOCUS_MAX_AGE_MS = 750;
 
 export interface RemoteCursorHint {
@@ -433,7 +435,7 @@ export class RemoteControlViewer {
     channel.addEventListener('close', lost);
     channel.addEventListener('error', lost);
     if (motionChannel) {
-      motionChannel.bufferedAmountLowThreshold = 0;
+      motionChannel.bufferedAmountLowThreshold = MOTION_BUFFER_LOW_WATER_BYTES;
       motionChannel.addEventListener('bufferedamountlow', flushMotion);
       motionChannel.addEventListener('close', flushMotion);
       motionChannel.addEventListener('error', closeMotion);
@@ -517,7 +519,9 @@ export class RemoteControlViewer {
     this.pendingMove = undefined;
     const motion = link.motionChannel;
     if (event.kind === 'move' && (this.dragMotionReady || this.pressedButtons.size === 0) && motion?.readyState === 'open') {
-      if (motion.bufferedAmount > 0) { this.pendingMove = event; return true; }
+      // A native send reply can span multiple pointer updates. Keep a small
+      // byte window on the unordered channel before coalescing positions.
+      if (motion.bufferedAmount > MOTION_BUFFER_LOW_WATER_BYTES) { this.pendingMove = event; return true; }
       const packet: RemoteMotionMessage = { type: 'motion', id, sequence: ++this.motionSequence, after: this.reliableInputs,
         x: event.x, y: event.y };
       try {
