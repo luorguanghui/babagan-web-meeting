@@ -18,6 +18,8 @@ import rs_fec
 
 TWCC_FEEDBACK_INTERVAL_MS = 250
 PLAYOUT_LATENCY_MS = 80
+SYNC_VIDEO_QUEUE_MS = 160
+SYNC_VIDEO_QUEUE_FRAMES = 12
 INTERACTIVE_VIDEO_REPAIR_MS = 160
 INTERACTIVE_VIDEO_QUEUE_MS = 48
 INTERACTIVE_VIDEO_AUDIO_LEAD_MS = 30
@@ -453,9 +455,7 @@ class Receiver:
         self.video_overlay.set_window_handle(self.video, self.window.hwnd)
         self.video_input_queue = self.make('queue')
         self.video_output_queue = self.make('queue')
-        self.video_output_queue.set_property('max-size-buffers', 1)
         self.video_output_queue.set_property('max-size-bytes', 0)
-        self.video_output_queue.set_property('max-size-time', 0)
         if not self.video_output_queue.link(self.video):
             raise RuntimeError('Could not link the native video output queue')
         self.configure_video_playout()
@@ -601,13 +601,20 @@ class Receiver:
         # time only for RTP gap repair and limit the queue ahead of the decoder.
         entry = self.jitter.get(self.video_ssrc)
         if entry is not None:
-            entry[0].set_property('latency', INTERACTIVE_VIDEO_REPAIR_MS if immediate else PLAYOUT_LATENCY_MS)
+            jitterbuffer, _ = entry
+            jitterbuffer.set_property('latency', INTERACTIVE_VIDEO_REPAIR_MS if immediate else PLAYOUT_LATENCY_MS)
+            # Bound stale RTP if the decoder itself cannot keep up.
+            jitterbuffer.set_property('drop-on-latency', True)
             self.configure_fec_rtx()
-        # Bound the queue before decode without leaking reference packets there.
-        # If presentation stalls, the output queue replaces already decoded frames.
         self.video_input_queue.set_property('max-size-time',
-                                            (INTERACTIVE_VIDEO_QUEUE_MS if immediate else 1000) * self.gst.MSECOND)
-        self.gst.util_set_object_arg(self.video_output_queue, 'leaky', 'downstream' if immediate else 'no')
+                                            (INTERACTIVE_VIDEO_QUEUE_MS if immediate else PLAYOUT_LATENCY_MS)
+                                            * self.gst.MSECOND)
+        # Clocked playback needs room for frames whose presentation time is
+        # still ahead. On overload, discard old decoded frames so a blocked
+        # display cannot back up the decoder and RTP receiver.
+        self.video_output_queue.set_property('max-size-buffers', 1 if immediate else SYNC_VIDEO_QUEUE_FRAMES)
+        self.video_output_queue.set_property('max-size-time', 0 if immediate else SYNC_VIDEO_QUEUE_MS * self.gst.MSECOND)
+        self.gst.util_set_object_arg(self.video_output_queue, 'leaky', 'downstream')
         # With screen audio, keep the common clock and advance video by a
         # bounded amount so the latency gain does not become an A/V drift.
         lead = INTERACTIVE_VIDEO_AUDIO_LEAD_MS if self.interactive_playout and not immediate else 0

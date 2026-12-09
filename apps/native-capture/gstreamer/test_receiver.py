@@ -1,6 +1,7 @@
 import sys
 import unittest
 from pathlib import Path
+from threading import Event, Thread
 from unittest.mock import Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -9,6 +10,81 @@ from receiver import DecoderCatalog, FrameTiming, PlaybackTiming, Receiver, RtpF
 
 
 class ReceiverTests(unittest.TestCase):
+    def test_synchronized_playout_keeps_decoding_while_display_is_blocked(self):
+        from sender import load_gstreamer
+        try:
+            glib, gst, *_ = load_gstreamer()
+        except (ImportError, ValueError):
+            self.skipTest('Run with the packaged GStreamer Python runtime')
+
+        pipeline = gst.parse_launch(
+            'queue name=decoded max-size-buffers=1 max-size-bytes=0 max-size-time=0 '
+            '! fakesink name=video async=false signal-handoffs=true')
+        receiver = Receiver.__new__(Receiver)
+        receiver.gst, receiver.glib, receiver.pipeline = gst, glib, pipeline
+        receiver.video = pipeline.get_by_name('video')
+        receiver.audio_output = gst.ElementFactory.make('fakesink')
+        receiver.video_input_queue = gst.ElementFactory.make('queue')
+        receiver.video_output_queue = pipeline.get_by_name('decoded')
+        receiver.jitter, receiver.video_ssrc = {}, 42
+        receiver.interactive_playout = False
+        receiver.configure_video_playout()
+
+        source = gst.Pad.new('decoded-frames', gst.PadDirection.SRC)
+        self.assertTrue(source.set_active(True))
+        self.assertEqual(source.link(receiver.video_output_queue.get_static_pad('sink')), gst.PadLinkReturn.OK)
+        display_blocked, release_display, newest_rendered = Event(), Event(), Event()
+        rendered, pushed = [], []
+        frame_duration = gst.SECOND // 60
+        last_frame = 30
+
+        def render(_sink, buffer, _pad):
+            rendered.append(buffer.pts)
+            if buffer.pts == 0:
+                display_blocked.set()
+                release_display.wait(5)
+            if buffer.pts == last_frame * frame_duration:
+                newest_rendered.set()
+
+        def push(frame):
+            buffer = gst.Buffer.new()
+            buffer.pts = frame * frame_duration
+            buffer.duration = frame_duration
+            return source.push(buffer)
+
+        def submit_frames():
+            for frame in range(1, last_frame + 1):
+                pushed.append(push(frame))
+
+        producer = Thread(target=submit_frames, daemon=True)
+        receiver.video.connect('handoff', render)
+        try:
+            self.assertNotEqual(pipeline.set_state(gst.State.PLAYING), gst.StateChangeReturn.FAILURE)
+            source.push_event(gst.Event.new_stream_start('screen'))
+            segment = gst.Segment.new()
+            segment.init(gst.Format.TIME)
+            source.push_event(gst.Event.new_segment(segment))
+            self.assertEqual(push(0), gst.FlowReturn.OK)
+            self.assertTrue(display_blocked.wait(2))
+            producer.start()
+            producer.join(2)
+            self.assertFalse(producer.is_alive(), 'The renderer is backpressuring the decoder')
+            self.assertEqual(pushed, [gst.FlowReturn.OK] * last_frame)
+            # Clocked playback needs room to schedule consecutive frames.
+            queued = receiver.video_output_queue.get_property('current-level-buffers')
+            self.assertGreater(queued, 1)
+            self.assertLess(queued, last_frame)
+            self.assertTrue(receiver.video.get_property('sync'))
+            release_display.set()
+            self.assertTrue(newest_rendered.wait(2))
+            self.assertGreater(rendered[1], frame_duration)
+        finally:
+            release_display.set()
+            pipeline.set_state(gst.State.NULL)
+            source.set_active(False)
+            if producer.ident is not None:
+                producer.join(2)
+
     def test_fec_grace_keeps_retransmission_quick_without_recent_dense_repair(self):
         receiver = Receiver.__new__(Receiver)
         receiver.video_ssrc = 91
@@ -86,24 +162,28 @@ class ReceiverTests(unittest.TestCase):
         receiver.interactive_playout = False
 
         receiver.command({'type': 'interactive-playout', 'enabled': True})
-        video_buffer.set_property.assert_called_once_with('latency', 160)
+        video_buffer.set_property.assert_any_call('latency', 160)
+        video_buffer.set_property.assert_any_call('drop-on-latency', True)
         receiver.video.set_property.assert_called_with('sync', False)
         receiver.video_input_queue.set_property.assert_called_once_with('max-size-time', 48_000_000)
+        receiver.video_output_queue.set_property.assert_any_call('max-size-buffers', 1)
         audio_buffer.set_property.assert_not_called()
 
+        video_buffer.set_property.reset_mock()
         receiver.audio_output = Mock()
         receiver.configure_video_playout()
         self.assertIn(('ts-offset', -30_000_000), [call.args for call in receiver.video.set_property.call_args_list])
         receiver.video.set_property.assert_called_with('sync', True)
-        video_buffer.set_property.assert_called_with('latency', 80)
+        video_buffer.set_property.assert_any_call('latency', 80)
         receiver.audio_output.set_property.assert_not_called()
         audio_buffer.set_property.assert_not_called()
 
+        video_buffer.set_property.reset_mock()
         receiver.command({'type': 'interactive-playout', 'enabled': False})
-        video_buffer.set_property.assert_called_with('latency', 80)
+        video_buffer.set_property.assert_any_call('latency', 80)
         receiver.video.set_property.assert_called_with('sync', True)
         receiver.video.set_property.assert_any_call('ts-offset', 0)
-        receiver.video_input_queue.set_property.assert_called_with('max-size-time', 1_000_000_000)
+        receiver.video_input_queue.set_property.assert_called_with('max-size-time', 80_000_000)
         audio_buffer.set_property.assert_not_called()
 
     def test_h26x_depayloader_assembles_access_units_and_waits_for_recovery(self):
