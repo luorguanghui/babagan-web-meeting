@@ -128,6 +128,7 @@ describe('Windows host remote-control authorization', () => {
       expect(inputs()).toEqual([]);
       allow(true);
       await flushMessages();
+      expect(channel.sent).toContainEqual({ type: 'drag-motion-ready', id: ID });
       otherMotion.receive(hover(2, 0, 200));
       channel.receive(hover(2, 0, 200)); // A motion packet on the reliable channel is invalid.
       motion.receive(hover(2, 0, 300));
@@ -137,20 +138,23 @@ describe('Windows host remote-control authorization', () => {
 
       const down = { kind: 'button', button: 0, down: true, x: 400, y: 2048 };
       const up = { ...down, down: false, x: 500 };
+      motion.receive(hover(4, 1, 140)); // The first drag position can overtake button-down.
+      await flushMessages();
+      expect(inputs()).toEqual([{ ...move, x: 300 }]);
       channel.receive({ type: 'input', id: ID, event: down });
       motion.receive(hover(3, 0, 100)); // Arrives after the click it predates.
-      motion.receive(hover(4, 1, 140)); // A fast hover is never a drag.
       motion.receive(hover(5, 2, 800)); // The fast lane can overtake button-up.
       motion.receive(hover(6, 2, 900)); // Keep only the newest future position.
       await flushMessages();
-      expect(inputs()).toEqual([{ ...move, x: 300 }, down]);
+      expect(inputs()).toEqual([{ ...move, x: 300 }, down, { ...move, x: 140 }]);
       channel.receive({ type: 'input', id: ID, event: up });
+      motion.receive(hover(7, 1, 200)); // A late drag cannot move the mouse after release.
       await flushMessages();
-      expect(inputs()).toEqual([{ ...move, x: 300 }, down, up, { ...move, x: 900 }]);
+      expect(inputs()).toEqual([{ ...move, x: 300 }, down, { ...move, x: 140 }, up, { ...move, x: 900 }]);
       host.stop();
-      motion.receive(hover(7, 2, 1000));
+      motion.receive(hover(8, 2, 1000));
       await flushMessages();
-      expect(inputs()).toHaveLength(4);
+      expect(inputs()).toHaveLength(5);
     } finally { dispose(); other.dispose(); }
   });
 
@@ -435,6 +439,30 @@ describe('remote-control viewer lease', () => {
     } finally { dispose(); }
   });
 
+  it('sends the first drag position before a busy reliable channel drains with a capable host', () => {
+    const motion = new Channel();
+    const { channel, viewer, dispose, inputs, id } = activeViewer(motion);
+    try {
+      channel.receive({ type: 'drag-motion-ready', id });
+      const down = { kind: 'button', button: 0, down: true, x: 100, y: 200 } as const;
+      const first = { kind: 'move', x: 800, y: 300 } as const;
+      const latest = { ...first, x: 1200 };
+      const up = { ...down, down: false, x: latest.x, y: latest.y };
+      motion.bufferWrites = true;
+      viewer.sendInput(down);
+      viewer.sendInput(first);
+      viewer.sendInput(latest);
+      expect(channel.bufferedAmount).toBeGreaterThan(0);
+      expect(motion.sent).toEqual([{ type: 'motion', id, sequence: 1, after: 1, x: first.x, y: first.y }]);
+      expect(inputs()).toEqual([down]);
+      viewer.sendInput(up);
+      motion.drain();
+      channel.drain();
+      expect(inputs()).toEqual([down, latest, up]);
+      expect(motion.sent).toHaveLength(1);
+    } finally { dispose(); }
+  });
+
   it('lets an absolute click replace unsent movement and never replays the move after it', () => {
     const { channel, viewer, dispose, inputs } = activeViewer();
     const first = { kind: 'move', x: 100, y: 200 } as const;
@@ -446,6 +474,24 @@ describe('remote-control viewer lease', () => {
     channel.drain();
     expect(inputs()).toEqual([first, click, { ...click, down: false }]);
     dispose();
+  });
+
+  it('falls back to reliable drag motion when the optional channel rejects a send', () => {
+    const motion = new Channel();
+    const { channel, viewer, dispose, inputs, id } = activeViewer(motion);
+    try {
+      channel.receive({ type: 'drag-motion-ready', id });
+      const down = { kind: 'button', button: 0, down: true, x: 100, y: 200 } as const;
+      viewer.sendInput(down);
+      channel.drain();
+      motion.bufferWrites = true;
+      viewer.sendInput({ kind: 'move', x: 300, y: 300 });
+      const latest = { kind: 'move', x: 500, y: 300 } as const;
+      viewer.sendInput(latest);
+      motion.dispatchEvent(new Event('error'));
+      expect(inputs()).toEqual([down, latest]);
+      expect(motion.readyState).toBe('closed');
+    } finally { dispose(); }
   });
 
   it('keeps pending drag movement before scrolling and releasing the held button', () => {

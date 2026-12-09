@@ -953,6 +953,45 @@ class SenderCongestionTest(unittest.TestCase):
         apply_increase()
         self.sender.gpu_video.set_bitrate.assert_not_called()
 
+    def test_brief_direct_estimate_dip_does_not_reconfigure_nvenc(self):
+        self.sender.direct = True
+        self.sender.congestion.get_property.return_value = 2_200_000
+        self.sender.publish_estimate()
+        self.sender.gpu_video.set_bitrate.assert_not_called()
+        _, apply_decrease = self.sender.glib.timeout_add.call_args.args
+        self.sender.congestion.get_property.return_value = 2_500_000
+        self.sender.publish_estimate()
+        apply_decrease()
+        self.sender.gpu_video.set_bitrate.assert_not_called()
+
+    def test_persistent_direct_dip_applies_the_latest_budget_after_confirmation(self):
+        self.sender.direct = True
+        self.sender.congestion.get_property.return_value = 2_200_000
+        self.sender.publish_estimate()
+        self.sender.congestion.get_property.return_value = 2_100_000
+        self.sender.publish_estimate()
+        self.sender.gpu_video.set_bitrate.assert_not_called()
+        self.sender.glib.timeout_add.assert_called_once()
+        _, apply_decrease = self.sender.glib.timeout_add.call_args.args
+        apply_decrease()
+        self.sender.gpu_video.set_bitrate.assert_called_once_with(self.sender.video_budget(2_100_000))
+
+    def test_large_direct_drop_and_explicit_cap_are_applied_immediately(self):
+        self.sender.direct = True
+        self.sender.congestion.get_property.return_value = 1_000_000
+        self.sender.publish_estimate()
+        self.sender.gpu_video.set_bitrate.assert_called_once_with(self.sender.video_budget(1_000_000))
+        self.sender.glib.timeout_add.assert_not_called()
+
+        self.sender.video_bitrate = 2_000_000
+        self.sender.pipeline = object()
+        self.sender.gst = Mock()
+        self.sender.congestion.get_property.return_value = 4_000_000
+        self.sender.gpu_video.set_bitrate.reset_mock()
+        self.sender.command({'type': 'bitrate', 'maxBitrate': 2_200_000})
+        self.sender.gpu_video.set_bitrate.assert_called_once_with(self.sender.video_budget(2_200_000))
+        self.sender.glib.timeout_add.assert_not_called()
+
     def test_applies_an_explicit_reduced_cap_without_transport_feedback(self):
         self.sender.pipeline = object()
         self.sender.congestion = None

@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 from threading import Event, Thread
+from time import monotonic
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -630,6 +631,7 @@ class SecureDesktopHandoffTest(unittest.TestCase):
                 def packet(kind, width, height, data):
                     return (gpu_video._SECURE_HEADER.pack(gpu_video._SECURE_MAGIC, kind, width, height, 0, len(data)), data)
 
+                yield from packet(1, 0, 0, b'\x00Default')
                 if ordinary_seen.wait(5):
                     yield from packet(1, 0, 0, b'\x01Winlogon')
                     yield from packet(2, frame_width, frame_height, bytes((0, 255, 0, 255)) * frame_width * frame_height)
@@ -654,7 +656,14 @@ class SecureDesktopHandoffTest(unittest.TestCase):
             try:
                 self.assertNotEqual(pipeline.set_state(Gst.State.PLAYING), Gst.StateChangeReturn.FAILURE)
                 reader.start()
-                self.assertTrue(ordinary_seen.wait(5), 'The ordinary desktop frame never decoded')
+                # Let the confirmed Default state start the ordinary source.
+                # Subsequent handoffs have to work with this loop idle.
+                context = capture.glib.MainContext.default()
+                deadline = monotonic() + 5
+                while not ordinary_seen.is_set() and monotonic() < deadline:
+                    if not context.iteration(False):
+                        ordinary_seen.wait(.01)
+                self.assertTrue(ordinary_seen.is_set(), 'The ordinary desktop frame never decoded')
                 self.assertTrue(secure_seen.wait(5), 'The only secure desktop frame was lost')
                 self.assertEqual(secure_sizes, {(width, height)})
                 self.assertEqual(capture_profile, [(1356, 762, 60)])

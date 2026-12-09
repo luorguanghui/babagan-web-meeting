@@ -149,6 +149,7 @@ export class NativeRtpPeer {
 
   readonly control: RemoteControlTransport = {
     key: this,
+    supportsMotion: () => this.motionOffered && !!this.remoteSdp && hasRemoteMotion(this.remoteSdp),
     available: () => this.controlOpen && !this.closed && this.state?.connectionState === 'connected'
       && (this.state.iceConnectionState === 'connected' || this.state.iceConnectionState === 'completed')
       && ((this.state.direct && this.state.localCandidateType !== 'relay' && this.state.remoteCandidateType !== 'relay')
@@ -322,7 +323,7 @@ export class NativeRtpPeer {
         }
         break;
       case 'control-motion':
-        if (this.control.available() && this.motionOffered && this.remoteSdp && hasRemoteMotion(this.remoteSdp)
+        if (this.control.available() && this.control.supportsMotion?.()
             && typeof message.message === 'string' && message.message.length <= REMOTE_MOTION_MESSAGE_LIMIT) {
           for (const { message: listener } of this.controlListeners) listener(message.message, 'motion');
         }

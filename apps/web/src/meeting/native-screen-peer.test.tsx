@@ -9,7 +9,7 @@ import * as clientState from '../client/client-host.js';
 
 afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
-function fakeHost(rejectSurface = false) {
+function fakeHost(rejectSurface = false, readStats?: () => Record<string, unknown>[]) {
   const watchers = new Set<(event: ClientHostEvent) => void>();
   const commands: Record<string, unknown>[] = [];
   let peerId = '';
@@ -27,8 +27,8 @@ function fakeHost(rejectSurface = false) {
         commands.push(command);
         emit({ data: { type: 'reply', id: command.id, ok: true,
           value: command.type === 'answer' ? hevcOffer.replace('sendonly', 'recvonly') :
-            command.type === 'stats' ? [{ id: 'video', type: 'inbound-rtp', kind: 'video', framesDecoded: 37,
-              framesRendered: 33, bytesReceived: 1200 }] : 0 } });
+            command.type === 'stats' ? (readStats?.() ?? [{ id: 'video', type: 'inbound-rtp', kind: 'video', framesDecoded: 37,
+              framesRendered: 33, bytesReceived: 1200 }]) : 0 } });
       } else if (method === 'nativeReceiver.surface' && rejectSurface) throw new Error('Bad surface');
       return undefined as never;
     },
@@ -108,6 +108,39 @@ test('bridges negotiated reliable control and unordered motion data channels', a
   expect(control.readyState).toBe('open');
   peer.close();
   expect(control.readyState).toBe('closed');
+});
+
+test('requests lower native playout delay for healthy remote control and restores it on loss', async () => {
+  vi.stubGlobal('MediaStream', class extends EventTarget {});
+  let timestamp = 1000;
+  let packetsLost = 0;
+  const { host, commands, emit } = fakeHost(false, () => [
+    { id: 'video', type: 'inbound-rtp', kind: 'video', transportId: 'transport', ssrc: 42,
+      timestamp, jitter: .002, bytesReceived: timestamp * 100, packetsReceived: timestamp, packetsLost,
+      framesDecoded: timestamp / 20 },
+    { id: 'transport', type: 'transport', selectedCandidatePairId: 'pair' },
+    { id: 'pair', type: 'candidate-pair', state: 'succeeded', localCandidateId: 'local', remoteCandidateId: 'remote' },
+    { id: 'local', type: 'local-candidate', candidateType: 'host' },
+    { id: 'remote', type: 'remote-candidate', candidateType: 'host' }
+  ]);
+  const signaling = { sendAnswer: vi.fn(), sendIce: vi.fn(), sendMediaReady: vi.fn(), sendRetry: vi.fn(), sendBye: vi.fn() };
+  let check: (() => Promise<void>) | undefined;
+  const controller = new P2pViewerController(signaling, [], {
+    nativeReceiver: () => host, isRemoteControlEngaged: () => true,
+    scheduleHealthChecks: callback => { check = callback; return () => undefined; }
+  });
+  try {
+    await controller.acceptOffer('sharer', hevcOffer);
+    emit({ data: { type: 'video', width: 1920, height: 1080 } });
+    await vi.waitFor(() => expect(commands.some(command => command.type === 'stats')).toBe(true));
+    expect(check).toBeDefined();
+    for (timestamp = 2000; timestamp <= 4000; timestamp += 1000) await check?.();
+    const playoutCommands = () => commands.filter(command => command.type === 'interactive-playout');
+    expect(playoutCommands()).toMatchObject([{ enabled: true }]);
+    packetsLost = 40;
+    await check?.();
+    expect(playoutCommands()).toMatchObject([{ enabled: true }, { enabled: false }]);
+  } finally { controller.close(); }
 });
 
 test.each([true, false])('the viewer selects native H265 with legacy media allowed=%s', async (allowProjectMedia) => {

@@ -36,6 +36,7 @@ VIDEO_TAGS = (b'K', b'V')
 VIDEO_LIMIT_BYTES = 4 * 1024 * 1024
 MAX_BITRATE = 40_000_000
 GCC_MIN_BITRATE = 100_000
+VIDEO_DECREASE_CONFIRM_MS = 160
 INITIAL_PROBE_BITRATE = 2_500_000
 RELAY_START_BITRATE = 2_000_000
 VIDEO_PAYLOAD = 96
@@ -1331,6 +1332,7 @@ class Sender:
         self.audio_enabled = False
         self.video_bitrate = 0
         self.video_increase_pending = False
+        self.video_decrease_timer = None
         self.initial_wire_bitrate = INITIAL_PROBE_BITRATE
         self.failed = False
 
@@ -1405,7 +1407,7 @@ class Sender:
             if self.congestion is not None:
                 self.reset_loss_probe('cap-change')
                 self.congestion.set_property('max-bitrate', self.requested_bitrate)
-            self.publish_estimate()
+            self.publish_estimate(immediate=True)
         elif kind == 'control':
             message = command['message']
             if isinstance(message, str) and len(message) <= MAX_REMOTE_CONTROL_MESSAGE_LENGTH and self.can_send_control():
@@ -1790,6 +1792,7 @@ class Sender:
     def update_packetization_path(self, path):
         if path == self.packetization_path:
             return
+        self.cancel_video_decrease()
         self.loss_recovery_counts['pathChanges'] += 1
         self.packetization_path = path
         self.packetization_epoch += 1
@@ -1856,7 +1859,7 @@ class Sender:
                 self.video_recovery_reset = True
         if adjustment.estimate is not None:
             self.congestion.set_property('estimated-bitrate', min(adjustment.estimate, self.requested_bitrate))
-        self.publish_estimate()
+        self.publish_estimate(immediate=True)
 
     def reset_loss_probe(self, outcome='path-reset'):
         if self.rtx_rate_probe is not None:
@@ -2009,12 +2012,31 @@ class Sender:
         self.video_recovery_reset = False
         return False
 
-    def publish_estimate(self):
+    def cancel_video_decrease(self):
+        if self.video_decrease_timer is not None:
+            self.glib.source_remove(self.video_decrease_timer)
+            self.video_decrease_timer = None
+
+    def apply_video_decrease(self):
+        self.video_decrease_timer = None
+        return self.publish_estimate(immediate=True)
+
+    def publish_estimate(self, *, immediate=False):
+        if self.failed:
+            return False
         target = self.wire_budget()
         if self.gpu_video is not None:
             video = self.video_budget(target)
-            # The hardware encoder and pacer live in this process. Apply decreases
-            # here before sending another burst at the former bitrate.
+            # GCC keeps pacing at its current estimate. Give a modest decrease
+            # on a direct path one feedback interval to recover before changing
+            # the encoder. At most 16% for 160 ms bounds the extra data to
+            # roughly 30 ms at the reduced rate. Larger drops and caps are immediate.
+            if (not immediate and self.direct and self.congestion is not None
+                    and 84 * self.video_bitrate <= 100 * video < 100 * self.video_bitrate):
+                if self.video_decrease_timer is None:
+                    self.video_decrease_timer = self.glib.timeout_add(VIDEO_DECREASE_CONFIRM_MS, self.apply_video_decrease)
+                return False
+            self.cancel_video_decrease()
             if video < self.video_bitrate:
                 self.set_video_bitrate(video)
             elif 10 * video >= 11 * self.video_bitrate and not self.video_increase_pending:
@@ -2372,7 +2394,7 @@ class Sender:
             elif self.direct:
                 self.last_resolved_path = 'direct'
             if connected:
-                self.publish_estimate()
+                self.publish_estimate(immediate=True)
             if connected and not was_connected:
                 self.recalculate_latency()
                 if self.gpu_video is not None:

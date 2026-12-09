@@ -16,6 +16,10 @@ from receiver_window import CURSORS, ReceiverWindow
 
 
 TWCC_FEEDBACK_INTERVAL_MS = 150
+PLAYOUT_LATENCY_MS = 80
+INTERACTIVE_VIDEO_LATENCY_MS = 24
+INTERACTIVE_VIDEO_QUEUE_MS = 48
+INTERACTIVE_VIDEO_AUDIO_LEAD_MS = 30
 
 
 class DecoderCatalog:
@@ -190,7 +194,7 @@ class Receiver:
         self.pipeline = self.gst.Pipeline.new('babagan-screen-receiver')
         self.peer = self.make('webrtcbin')
         self.peer.set_property('bundle-policy', self.webrtc.WebRTCBundlePolicy.MAX_BUNDLE)
-        self.peer.set_property('latency', 80)
+        self.peer.set_property('latency', PLAYOUT_LATENCY_MS)
         self.peer.set_property('ice-transport-policy',
                                self.webrtc.WebRTCICETransportPolicy.RELAY if options['policy'] == 'relay'
                                else self.webrtc.WebRTCICETransportPolicy.ALL)
@@ -204,6 +208,8 @@ class Receiver:
 
         self.channels = {}
         self.video = None
+        self.video_input_queue = None
+        self.video_output_queue = None
         self.audio = None
         self.audio_output = None
         self.video_decoder = None
@@ -214,6 +220,7 @@ class Receiver:
         self.decode_timing = FrameTiming()
         self.video_frames = VideoFrameTiming()
         self.jitter = {}
+        self.interactive_playout = False
         self.visible = False
         self.selected = False
         self.volume = 1.0
@@ -356,9 +363,17 @@ class Receiver:
         self.video.set_property('qos', True)
         self.video.set_property('max-lateness', 25 * self.gst.MSECOND)
         self.video_overlay.set_window_handle(self.video, self.window.hwnd)
+        self.video_input_queue = self.make('queue')
+        self.video_output_queue = self.make('queue')
+        self.video_output_queue.set_property('max-size-buffers', 1)
+        self.video_output_queue.set_property('max-size-bytes', 0)
+        self.video_output_queue.set_property('max-size-time', 0)
+        if not self.video_output_queue.link(self.video):
+            raise RuntimeError('Could not link the native video output queue')
+        self.configure_video_playout()
         decoder = self.make('decodebin')
         decoder.connect('element-added', self.on_decoder_element)
-        decoder.connect('pad-added', lambda _, source: self.link_pad(source, self.video))
+        decoder.connect('pad-added', lambda _, source: self.link_pad(source, self.video_output_queue))
         depay_chain = [self.make(name) for name in self.catalog.chain(codec)]
         if depay_chain[0].find_property('request-keyframe') is not None:
             depay_chain[0].set_property('request-keyframe', True)
@@ -371,9 +386,8 @@ class Receiver:
             # GstAutoplugSelectResult: SKIP a second parser, TRY the available decoders.
             decoder.connect('autoplug-select', lambda _bin, _pad, _caps, factory: 2
                             if 'Parser' in (factory.get_metadata('klass') or '') else 0)
-        # Delay real-time playback on the shared clock. The jitter buffer is inside webrtcbin.
-        chain = [self.make('queue'), *depay_chain, decoder]
-        self.link_track(pad, chain, self.video)
+        chain = [self.video_input_queue, *depay_chain, decoder]
+        self.link_track(pad, chain, (self.video_output_queue, self.video))
 
     def on_decoder_element(self, _bin, element):
         factory = element.get_factory()
@@ -408,6 +422,8 @@ class Receiver:
         sink_name = self.audio_sink or ('wasapi2sink' if self.gst.ElementFactory.find('wasapi2sink') else 'wasapisink')
         self.audio_output = self.make(sink_name)
         self.audio_output.set_property('enable-last-sample', True)
+        if self.interactive_playout:
+            self.glib.idle_add(self.configure_video_playout)
         chain = [self.make(name) for name in ('queue', 'rtpopusdepay', 'opusdec', 'audioconvert', 'audioresample')]
         self.link_track(pad, [*chain, self.audio, self.audio_output])
 
@@ -415,11 +431,11 @@ class Receiver:
         if pad.link(sink.get_static_pad('sink')) != self.gst.PadLinkReturn.OK:
             self.glib.idle_add(self.failure, 'Could not link the incoming screen media')
 
-    def link_track(self, pad, chain, tail=None):
+    def link_track(self, pad, chain, tail=()):
         for left, right in zip(chain, chain[1:]):
             if not left.link(right):
                 raise RuntimeError('Could not build the native screen playback pipeline')
-        for element in reversed(chain + ([tail] if tail is not None else [])):
+        for element in reversed([*chain, *tail]):
             if not element.sync_state_with_parent():
                 raise RuntimeError('Could not start the native screen playback pipeline')
         self.link_pad(pad, chain[0])
@@ -437,10 +453,34 @@ class Receiver:
         if session is not None and session.get_property('twcc-feedback-interval') != interval:
             session.set_property('twcc-feedback-interval', interval)
         timing = FrameTiming()
-        self.jitter[ssrc] = timing
+        self.jitter[ssrc] = jitterbuffer, timing
         for side, entering in (('sink', True), ('src', False)):
             jitterbuffer.get_static_pad(side).add_probe(self.gst.PadProbeType.BUFFER, self.measure_jitter,
                                                         timing, ssrc, entering)
+        if ssrc == self.video_ssrc:
+            self.glib.idle_add(self.configure_video_playout)
+
+    def configure_video_playout(self):
+        if self.video is None or self.video_input_queue is None or self.video_output_queue is None:
+            return False
+        immediate = self.interactive_playout and self.audio_output is None
+        entry = self.jitter.get(self.video_ssrc)
+        if entry is not None:
+            jitterbuffer, _ = entry
+            jitterbuffer.set_property('latency', INTERACTIVE_VIDEO_LATENCY_MS if immediate else PLAYOUT_LATENCY_MS)
+            jitterbuffer.set_property('drop-on-latency', immediate)
+        # Bound the queue before decode without leaking reference packets there.
+        # If presentation stalls, the output queue replaces already decoded frames.
+        self.video_input_queue.set_property('max-size-time',
+                                            (INTERACTIVE_VIDEO_QUEUE_MS if immediate else 1000) * self.gst.MSECOND)
+        self.gst.util_set_object_arg(self.video_output_queue, 'leaky', 'downstream' if immediate else 'no')
+        # With screen audio, keep the common clock and advance video by a
+        # bounded amount so the latency gain does not become an A/V drift.
+        lead = INTERACTIVE_VIDEO_AUDIO_LEAD_MS if self.interactive_playout and not immediate else 0
+        self.video.set_property('ts-offset', -lead * self.gst.MSECOND)
+        self.video.set_property('sync', not immediate)
+        self.glib.idle_add(self.recalculate_latency)
+        return False
 
     def measure_jitter(self, _pad, info, timing, ssrc, entering):
         buffer = info.get_buffer()
@@ -490,7 +530,7 @@ class Receiver:
                       and stat.get('ssrc') == self.video_ssrc), None)
         if video is None:
             return report
-        timing = self.jitter.get(self.video_ssrc)
+        jitter = self.jitter.get(self.video_ssrc)
         video.update(kind='video', framesDecoded=self.decoded_frames,
                      decoderImplementation=self.video_decoder,
                      totalDecodeTime=self.decode_timing.seconds, decodeTimeSamples=self.decode_timing.count,
@@ -500,7 +540,8 @@ class Receiver:
                      framesRendered=self.rendered_while_visible +
                      (max(0, rendered.get_value('rendered') - self.rendered_before_visible) if self.visible else 0))
         video.update(self.video_frames.stats())
-        if timing is not None:
+        if jitter is not None:
+            _, timing = jitter
             video.update(jitterBufferDelay=timing.seconds, jitterBufferEmittedCount=timing.count)
         if self.frame_size:
             video.update(frameWidth=self.frame_size[0], frameHeight=self.frame_size[1])
@@ -603,6 +644,13 @@ class Receiver:
             return self.stats()
         elif action == 'select':
             self.select(request)
+        elif action == 'interactive-playout':
+            enabled = request['enabled']
+            if type(enabled) is not bool:
+                raise ValueError('Invalid interactive playout setting')
+            if self.interactive_playout != enabled:
+                self.interactive_playout = enabled
+                self.configure_video_playout()
         elif action == 'cursor-tracking':
             self.cursor_tracking = request['enabled'] is True
             self.last_cursor_timestamp = None

@@ -317,6 +317,12 @@ export class NativeScreenPeer extends EventTarget implements ViewerControlPeer {
 
   reportRenderFailure(): void { this.fail(); }
 
+  setInteractivePlayout(enabled: boolean): void {
+    if (this.closed || this.failed) return;
+    // The host bundled with an older Windows client may not accept this command.
+    void this.command({ type: 'interactive-playout', enabled }).catch(() => undefined);
+  }
+
   close(): void {
     if (this.closed) return;
     this.closed = true;

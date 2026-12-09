@@ -1205,6 +1205,7 @@ export function useRemoteControlInput({ videoRef, viewer, touchMode, touchContro
       if (isDirectTapMode) placeCursor(origin);
     }
     cancelMove();
+    lastMoveAt.current = -Infinity;
     const mode = touch ? touchMode : 'pointer';
     const base: PointerPress = {
       id: event.pointerId, target: event.currentTarget, button: mode === 'right' ? 2 : event.button as 0 | 1 | 2,

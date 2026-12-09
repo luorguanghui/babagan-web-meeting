@@ -140,6 +140,7 @@ export class RemoteControlViewer {
   private lastFastMove?: Extract<RemoteInput, { kind: 'move' }>;
   private motionSettle?: ReturnType<typeof setTimeout>;
   private motionSequence = 0;
+  private dragMotionReady = false;
   private reliableInputs = 0;
   private firstInputReported = false;
   private inputTimingEnabled = false;
@@ -233,6 +234,7 @@ export class RemoteControlViewer {
       channel.removeEventListener('error', lost);
       motionChannel?.removeEventListener('bufferedamountlow', flushMotion);
       motionChannel?.removeEventListener('close', flushMotion);
+      motionChannel?.removeEventListener('error', closeMotion);
       pc.removeEventListener('connectionstatechange', refresh);
       if (channel.readyState !== 'closed') channel.close();
       if (motionChannel && motionChannel.readyState !== 'closed') motionChannel.close();
@@ -254,6 +256,7 @@ export class RemoteControlViewer {
       const move = this.pendingMove ?? (motionChannel?.readyState === 'closed' ? this.lastFastMove : undefined);
       if (move) this.sendInput(move);
     };
+    const closeMotion = () => { motionChannel?.close(); };
     const receive = (event: Event) => {
       if (this.link !== link) return;
       const message = parseRemoteControlMessage((event as MessageEvent).data);
@@ -420,6 +423,7 @@ export class RemoteControlViewer {
         this.pulse = setInterval(() => this.sendPulse(), REMOTE_PULSE_INTERVAL_MS);
         this.sendPulse();
       }
+      if (message.type === 'drag-motion-ready' && this.status?.phase === 'active') this.dragMotionReady = true;
     };
     const link: ViewerLink = { channel, motionChannel, pc, getStream, supportsLocalCursor, advertised: initialAvailability, dispose };
     this.link = link;
@@ -432,6 +436,7 @@ export class RemoteControlViewer {
       motionChannel.bufferedAmountLowThreshold = 0;
       motionChannel.addEventListener('bufferedamountlow', flushMotion);
       motionChannel.addEventListener('close', flushMotion);
+      motionChannel.addEventListener('error', closeMotion);
     }
     pc.addEventListener('connectionstatechange', refresh);
     this.updateIdle();
@@ -511,7 +516,7 @@ export class RemoteControlViewer {
     const pending = this.pendingMove;
     this.pendingMove = undefined;
     const motion = link.motionChannel;
-    if (event.kind === 'move' && this.pressedButtons.size === 0 && motion?.readyState === 'open') {
+    if (event.kind === 'move' && (this.dragMotionReady || this.pressedButtons.size === 0) && motion?.readyState === 'open') {
       if (motion.bufferedAmount > 0) { this.pendingMove = event; return true; }
       const packet: RemoteMotionMessage = { type: 'motion', id, sequence: ++this.motionSequence, after: this.reliableInputs,
         x: event.x, y: event.y };
@@ -573,10 +578,11 @@ export class RemoteControlViewer {
   }
 
   private settleMotion(): void {
-    const { link, id, lastFastMove } = this;
+    const { link, id } = this;
+    const move = this.pendingMove ?? this.lastFastMove;
     // A lost final position must still reach a resting pointer, once the reliable lane can accept it.
-    if (link && id && lastFastMove && !this.pendingMove && link.channel.bufferedAmount === 0 && this.available()
-        && this.sendReliableInput(link, id, lastFastMove)) this.lastFastMove = undefined;
+    if (link && id && move && link.channel.bufferedAmount === 0 && this.available()
+        && this.sendReliableInput(link, id, move)) this.pendingMove = this.lastFastMove = undefined;
   }
 
   stop = (): void => { if (this.id) this.finish(); };
@@ -1160,6 +1166,7 @@ export class RemoteControlViewer {
     clearTimeout(this.motionSettle);
     this.motionSettle = undefined;
     this.reliableInputs = this.motionSequence = 0;
+    this.dragMotionReady = false;
     this.firstInputReported = false;
     this.inputTimingEnabled = false;
     this.inputTiming.reset();

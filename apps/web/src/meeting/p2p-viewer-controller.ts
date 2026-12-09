@@ -928,6 +928,7 @@ export class P2pViewerController {
       mediaTimerExtended: false
     };
     if (pc instanceof NativeScreenPeer) {
+      session.interactivePlayout = new InteractiveVideoPlayout(pc);
       pc.onicecandidate = event => this.handleLocalCandidate(session, event);
       pc.oniceconnectionstatechange = () => {
         if (pc.failed && this.ownsSession(session)) this.nativeReceiverFailed = true;
@@ -1070,7 +1071,8 @@ export class P2pViewerController {
         }
         return;
       }
-      session.interactivePlayout?.observe(!project && hasDecodedVideo && !session.synchronizedScreenAudio
+      session.interactivePlayout?.observe(!project && hasDecodedVideo
+        && (!session.synchronizedScreenAudio || session.pc instanceof NativeScreenPeer)
         && this.isRemoteControlEngaged?.(session.pc) === true, health);
       if (this.handover?.initial && this.handover.base === session && hasDecodedVideo && progressed && health.path === 'direct') {
         this.sendMediaReady(session);

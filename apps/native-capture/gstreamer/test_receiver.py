@@ -9,10 +9,47 @@ from receiver import DecoderCatalog, FrameTiming, PlaybackTiming, Receiver, Vide
 
 
 class ReceiverTests(unittest.TestCase):
+    def test_interactive_playout_changes_only_video_and_restores_normal_playback(self):
+        receiver = Receiver.__new__(Receiver)
+        receiver.gst = Mock(MSECOND=1_000_000)
+        receiver.glib = Mock()
+        receiver.video = Mock()
+        receiver.audio_output = None
+        receiver.video_input_queue = Mock()
+        receiver.video_output_queue = Mock()
+        receiver.video_ssrc = 42
+        video_buffer, audio_buffer = Mock(), Mock()
+        receiver.jitter = {42: (video_buffer, FrameTiming()), 43: (audio_buffer, FrameTiming())}
+        receiver.interactive_playout = False
+
+        receiver.command({'type': 'interactive-playout', 'enabled': True})
+        self.assertIn(('latency', 24), [call.args for call in video_buffer.set_property.call_args_list])
+        self.assertIn(('drop-on-latency', True), [call.args for call in video_buffer.set_property.call_args_list])
+        receiver.video.set_property.assert_called_with('sync', False)
+        receiver.video_input_queue.set_property.assert_called_once_with('max-size-time', 48_000_000)
+        audio_buffer.set_property.assert_not_called()
+
+        receiver.audio_output = Mock()
+        receiver.configure_video_playout()
+        self.assertIn(('ts-offset', -30_000_000), [call.args for call in receiver.video.set_property.call_args_list])
+        receiver.video.set_property.assert_called_with('sync', True)
+        video_buffer.set_property.assert_any_call('latency', 80)
+        receiver.audio_output.set_property.assert_not_called()
+        audio_buffer.set_property.assert_not_called()
+
+        receiver.command({'type': 'interactive-playout', 'enabled': False})
+        self.assertIn(('latency', 80), [call.args for call in video_buffer.set_property.call_args_list])
+        self.assertIn(('drop-on-latency', False), [call.args for call in video_buffer.set_property.call_args_list])
+        receiver.video.set_property.assert_called_with('sync', True)
+        receiver.video.set_property.assert_any_call('ts-offset', 0)
+        receiver.video_input_queue.set_property.assert_called_with('max-size-time', 1_000_000_000)
+        audio_buffer.set_property.assert_not_called()
+
     def test_batches_transport_feedback_for_the_active_rtp_session(self):
         receiver = Receiver.__new__(Receiver)
         receiver.gst = Mock(MSECOND=1_000_000)
         receiver.jitter = {}
+        receiver.video_ssrc = None
         rtpbin = Mock()
         session = rtpbin.emit.return_value
         session.get_property.return_value = (1 << 64) - 1

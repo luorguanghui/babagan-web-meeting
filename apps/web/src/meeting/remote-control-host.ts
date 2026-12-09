@@ -21,6 +21,7 @@ export interface RemoteCursorTransport {
 export interface RemoteControlTransport {
   readonly key: object;
   available(): boolean;
+  supportsMotion?(): boolean;
   send(message: RemoteControlMessage): boolean;
   subscribe(message: (data: unknown, lane?: 'motion') => void, refresh: () => void): () => void;
   readonly cursor?: RemoteCursorTransport;
@@ -124,6 +125,7 @@ export class RemoteControlHost {
     return this.attachTransport(identity, {
       key: pc,
       available: () => usable && channel.readyState === 'open' && eligibleConnection(pc, this.allowRelay),
+      supportsMotion: () => motion !== undefined && motion.readyState !== 'closed',
       send: message => sendRemoteControlMessage(channel, message),
       subscribe: (message, refresh) => {
         let iceTransport: RTCIceTransport | undefined;
@@ -336,6 +338,7 @@ export class RemoteControlHost {
     }
     session.active = true;
     session.rateWindow = Date.now();
+    if (link.transport.supportsMotion?.()) link.transport.send({ type: 'drag-motion-ready', id });
     if (session.clipboardSupported) link.transport.send({ type: 'clipboard-ready', id });
     if (session.clipboardV2Supported || session.fileTransferSupported || session.cursorHintSupported) {
       link.transport.send({
@@ -753,9 +756,9 @@ export class RemoteControlHost {
   }
 
   private applyMotion(session: HostSession, motion: RemoteMotionMessage): void {
-    if (this.current === session && motion.after === session.reliableInputs && session.pressedButtons.size === 0) {
-      this.enqueue(session, { kind: 'move', x: motion.x, y: motion.y });
-    }
+    if (this.current !== session || motion.after !== session.reliableInputs) return;
+    if (session.pressedButtons.has(0)) session.primaryPress = undefined;
+    this.enqueue(session, { kind: 'move', x: motion.x, y: motion.y });
   }
 
   private async pulse(session: HostSession): Promise<void> {

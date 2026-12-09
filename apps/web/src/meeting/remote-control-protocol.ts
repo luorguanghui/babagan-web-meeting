@@ -114,7 +114,7 @@ export type RemoteControlMessage =
   | { type: 'availability'; available: boolean }
   | { type: 'request' | 'cancel' | 'cancel-request' | 'granted' | 'pulse' | 'ack' | 'cursor-ready' | 'clipboard-ready'; id: string }
   | { type: 'features-ready'; id: string; clipboardV2?: true; fileTransfer?: true; cursorHint?: true }
-  | { type: 'input-timing-ready' | 'input-timing-on'; id: string }
+  | { type: 'input-timing-ready' | 'input-timing-on' | 'drag-motion-ready'; id: string }
   | { type: 'input-applied'; id: string; sequence: number }
   | { type: 'ended'; id: string; reason: RemoteEndReason }
   | { type: 'input'; id: string; event: RemoteInput }
@@ -193,7 +193,7 @@ export function isSafeRemoteFileName(value: unknown): value is string {
 
 export function isRemoteSaveDirectory(value: unknown): value is string {
   return typeof value === 'string' && value.length <= 1_024 && /^(?:[a-z]:\\|\\\\[^\\]+\\[^\\]+\\)/i.test(value)
-    && !/[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/u.test(value);
+    && !/[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/u.test(value); // eslint-disable-line no-control-regex -- Reject control characters in remote save paths.
 }
 
 function isBase64Chunk(value: unknown): value is string {
@@ -423,7 +423,7 @@ export function parseRemoteControlMessage(data: unknown): RemoteControlMessage |
     if (count !== 6 + (hasLocked ? 1 : 0)) return;
     return { type, id, cursorType, shape, x: value.x, y: value.y, ...(hasLocked ? { locked: locked as boolean } : {}) };
   }
-  if (count === 2 && (type === 'input-timing-ready' || type === 'input-timing-on')) return { type, id };
+  if (count === 2 && (type === 'input-timing-ready' || type === 'input-timing-on' || type === 'drag-motion-ready')) return { type, id };
   if (type === 'input-applied' && count === 3 && integer(value.sequence, 1, Number.MAX_SAFE_INTEGER)) {
     return { type, id, sequence: value.sequence };
   }

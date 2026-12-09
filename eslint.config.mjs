@@ -12,6 +12,8 @@ export default tseslint.config(
       '**/.superpowers/**',
       '**/artifacts/**',
       '**/output/**',
+      'var/**',
+      'infra/cloudflare-observability/var/**',
       '**/.playwright-cli/**',
       '**/public/screen-codecs/**'
     ]

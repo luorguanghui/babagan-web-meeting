@@ -498,7 +498,10 @@ class _WinPipeClient:
     def read_exact(self, size):
         if size == 0:
             return b''
-        buf = ctypes.create_string_buffer(size)
+        # Read directly into the payload passed to GStreamer. ctypes buffer.raw
+        # would copy every multi-megabyte frame before the appsrc upload.
+        payload = bytearray(size)
+        buf = (ctypes.c_ubyte * size).from_buffer(payload)
         read = wintypes.DWORD()
         offset = 0
         while offset < size:
@@ -506,7 +509,7 @@ class _WinPipeClient:
             if not ok or read.value == 0:
                 return None
             offset += read.value
-        return buf.raw
+        return payload
 
     def close(self):
         with self._lock:
