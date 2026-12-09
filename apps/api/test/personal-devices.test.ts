@@ -153,22 +153,29 @@ describe('personal device API and signaling', () => {
 
   it('accepts opt-in diagnostics from both devices, including the final report after the session closes', async () => {
     const owner = await fixture.login();
-    const host = await fixture.connect(owner, 'windows', true, deviceKey(), false, false, false, false, true);
+    const host = await fixture.connect(owner, 'windows', true, deviceKey(), false, false, false, false, true, undefined, true);
     const viewer = await fixture.connect(owner, 'android', false, deviceKey(), false, false, false, false, true);
     expect(host.ready).toHaveProperty('diagnostics', true);
+    expect(host.ready).toHaveProperty('rtpLoss', true);
     expect(viewer.ready).toHaveProperty('diagnostics', true);
+    expect(viewer.ready).not.toHaveProperty('rtpLoss');
     const { host: session } = await startPersonalSession(host, viewer);
     const logged = vi.spyOn(fixture.app.log, 'info');
     const batch = { type: 'diagnostics', sessionId: session.sessionId, final: false,
       events: [{ at: initialTime, event: 'session-start' }], punch: [] };
-    host.send(batch);
+    const window = { streamId: '0123456789abcdef', startedAt: initialTime, durationMs: 2000,
+      video: { sent: 100, lost: 20, unknown: 1 }, fec: { sent: 20, lost: 4, unknown: 0 }, rtx: { sent: 10, lost: 2, unknown: 0 } };
+    host.send({ ...batch, rtpLossWindows: [window, { ...window, video: { sent: 5, lost: 4, unknown: 2 } }] });
     viewer.send({ ...batch, sessionId: randomUUID() });
-    viewer.send(batch);
+    viewer.send({ ...batch, rtpLossWindows: [window] });
     const diagnosticCalls = () => logged.mock.calls.filter(([row]) =>
       typeof row === 'object' && row !== null && 'event' in row && row.event === 'personal_remote_diagnostics');
     await vi.waitFor(() => expect(diagnosticCalls()).toHaveLength(2));
-    expect(logged).toHaveBeenCalledWith(expect.objectContaining({ role: 'host', sessionId: session.sessionId }), expect.any(String));
+    expect(logged).toHaveBeenCalledWith(expect.objectContaining({
+      role: 'host', sessionId: session.sessionId, rtpLossWindows: [window]
+    }), expect.any(String));
     expect(logged).toHaveBeenCalledWith(expect.objectContaining({ role: 'viewer', sessionId: session.sessionId }), expect.any(String));
+    expect(diagnosticCalls().find(([row]) => (row as { role: string }).role === 'viewer')?.[0]).not.toHaveProperty('rtpLossWindows');
     host.send({ type: 'end', sessionId: session.sessionId, reason: 'stopped' });
     await viewer.next('ended');
     viewer.send({ ...batch, final: true });
@@ -765,7 +772,7 @@ async function createFixture() {
   }
 
   async function open(cookie?: string, requestOrigin: string | null = origin, punch = false, handover = false, qualityHandover = false,
-    resume = false, diagnostics = false, hevc?: { send?: boolean; receive?: boolean }) {
+    resume = false, diagnostics = false, hevc?: { send?: boolean; receive?: boolean }, rtpLoss = false) {
     const messages: PersonalServerMessage[] = [];
     const url = new URL('/api/v1/personal/signal', 'ws://127.0.0.1:' + port);
     if (punch) url.searchParams.set('punch', '1');
@@ -773,6 +780,7 @@ async function createFixture() {
     if (qualityHandover) url.searchParams.set('quality-handover', '1');
     if (resume) url.searchParams.set('resume', '1');
     if (diagnostics) url.searchParams.set('diagnostics', '1');
+    if (rtpLoss) url.searchParams.set('rtp-loss', '1');
     if (hevc?.send) url.searchParams.set('hevc-dc-send', '1');
     if (hevc?.receive) url.searchParams.set('hevc-dc-receive', '1');
     const socket = new WebSocket(url, {
@@ -814,9 +822,9 @@ async function createFixture() {
     },
     async connect(owner: SignedIn, platform: PersonalDevice['platform'], acceptsControl = platform === 'windows', key = deviceKey(),
       punch = false, handover = false, qualityHandover = false, resume = false, diagnostics = false,
-      hevc?: { send?: boolean; receive?: boolean }) {
+      hevc?: { send?: boolean; receive?: boolean }, rtpLoss = false) {
       const enrolled = await device(owner, platform, key);
-      const connection = await open(owner.cookie, origin, punch, handover, qualityHandover, resume, diagnostics, hevc);
+      const connection = await open(owner.cookie, origin, punch, handover, qualityHandover, resume, diagnostics, hevc, rtpLoss);
       connection.send({ type: 'hello', deviceId: enrolled.id, key, acceptsControl });
       const ready = await connection.next('ready');
       return { ...connection, device: enrolled, key, ready };

@@ -32,6 +32,10 @@ GStreamer 通过对应的 RTP payloader 和 `webrtcbin` 发送标准媒体轨。
 
 ## 码率恢复与诊断
 
+Windows 原生 RTP 远控发送端以 2 秒为固定窗口，按原始视频 `video`、RS-FEC 校验包 `fec` 和视频重传包 `rtx` 记录 `sent`、`lost` 和 `unknown`。发送数在 RTP 交给传输层时累计。丢失数来自接收端 TWCC 反馈，窗口结束后预留 1 秒收集反馈。到期仍未反馈的发送包计为 `unknown`。统计已知包的丢包率时用 `lost / (sent - unknown)`，同时保留反馈覆盖率。没有发出该类包时三个计数均为零。
+
+会议远控在 `screen_share_quality.samples[].links[].rtpLossWindows` 记录，个人远控在受控端的 `personal_remote_diagnostics.rtpLossWindows` 记录。查询滚动 API 日志时，用 `streamId` 和 `startedAt` 去重，按相邻窗口的计数求和再计算丢包率。新 Windows 客户端配合新 Web/API 提供此字段。浏览器发送和 HEVC DataChannel 不提供这组原生 RTP 计数。
+
 GStreamer 的 GCC 估计受每名观看者上限约束。扣除 RTP 分包预算和已选 Opus 音轨后，发送端更新运行中的 NVENC `bitrate`。初始 VBV 按约 100 ms 配置，常规调码率保留 VBV。RTP 会话的关键帧请求以 `GstForceKeyUnit` 传到编码器。 [GStreamer D3D11 NVENC](https://gstreamer.freedesktop.org/documentation/nvcodec/nvd3d11av1enc.html) · [NVIDIA 编码器重配置](https://docs.nvidia.com/video-technologies/video-codec-sdk/13.1/nvenc-video-encoder-api-prog-guide/index.html#reconfigure-api)
 
 原生 GPU 路径使用 UDP IPv6 直连、双方协商了视频 RTX，且 TWCC 显示持续丢包、队列时延稳定、当前估计偏低时，可发送有上限的短时 RTX 探测。只有两次基线相近的探测都显示实际发送量和确认量提升，才临时抬高 GCC 下限。队列压力、交付恶化、反馈超时或所选 ICE 路径改变会撤销或重置本轮验证。对 AV1 和 H.265，编码目标曾在 300 kbps 或以下至少 4 秒，恢复后视频预算达到 450 kbps 且距上次尝试满 30 秒，才随实际升码率尝试一次按新目标重设 VBV。H.264 继续沿用常规码率更新。

@@ -1,5 +1,5 @@
 import {
-  PersonalDeviceListSchema, PersonalDeviceResponseSchema, PersonalServerMessageSchema, P2P_MESSAGE_MAX_BYTES,
+  PersonalDeviceListSchema, PersonalDeviceResponseSchema, PersonalServerMessageSchema, P2P_MESSAGE_MAX_BYTES, RTP_LOSS_MAX_WINDOWS,
   type PersonalAccount, type PersonalClientMessage, type PersonalDevice, type PersonalHostStatus, type PersonalServerMessage
 } from '@meeting/contracts';
 import { Value } from '@sinclair/typebox/value';
@@ -38,6 +38,8 @@ export class PersonalDeviceDirectory {
   private statusTimer?: ReturnType<typeof setInterval>;
   private diagnosticsTimer?: ReturnType<typeof setInterval>;
   private diagnosticsEnabled = false;
+  private rtpLossEnabled = false;
+  private readonly sentRtpLossWindows = new Set<string>();
   private lastDiagnostics?: string;
   private reconnectDeadline?: ReturnType<typeof setTimeout>;
   private retryDelay = 500;
@@ -216,6 +218,7 @@ export class PersonalDeviceDirectory {
     url.searchParams.set('quality-handover', '1');
     url.searchParams.set('resume', '1');
     url.searchParams.set('diagnostics', '1');
+    url.searchParams.set('rtp-loss', '1');
     if (this.options.transportHost) url.searchParams.set('punch', '1');
     const resuming = this.session?.resumable ? this.session.id : undefined;
     const socket = this.socket = new WebSocket(url);
@@ -235,6 +238,7 @@ export class PersonalDeviceDirectory {
       if (this.socket !== socket) return;
       this.socket = undefined;
       this.diagnosticsEnabled = false;
+      this.rtpLossEnabled = false;
       this.lastDiagnostics = undefined;
       const transient = ![4003, 4004, 4009, 1008].includes(event.code);
       this.session?.log.record('signaling-closed', { code: event.code });
@@ -254,6 +258,7 @@ export class PersonalDeviceDirectory {
     switch (frame.type) {
       case 'ready':
         this.diagnosticsEnabled = frame.diagnostics === true;
+        this.rtpLossEnabled = frame.rtpLoss === true;
         if (resuming && this.session?.id === resuming && frame.resumedSessionId !== resuming) {
           this.endSession('offline', 'signaling-resume-refused');
         }
@@ -290,6 +295,7 @@ export class PersonalDeviceDirectory {
         this.publishSession();
         session.start();
         this.lastDiagnostics = undefined;
+        this.sentRtpLossWindows.clear();
         this.diagnosticsTimer = setInterval(() => this.uploadDiagnostics(session, false), 10_000);
         return;
       }
@@ -331,8 +337,8 @@ export class PersonalDeviceDirectory {
     this.reconnectDeadline = undefined;
     if (notify && reason !== 'offline') this.send({ type: 'end', sessionId: session.id, reason });
     session.log.record('session-ended', { reason, detail });
-    session.close();
     this.uploadDiagnostics(session, true);
+    session.close();
     const lastRemoteLog = session.log.toJson();
     try { localStorage.setItem(this.remoteLogKey, lastRemoteLog); }
     catch { /* Keep the completed log on the device page even if storage is full. */ }
@@ -344,7 +350,19 @@ export class PersonalDeviceDirectory {
     if (!this.diagnosticsEnabled) return;
     const batch = session.diagnostics(final);
     const signature = JSON.stringify(batch);
-    if (signature !== this.lastDiagnostics && this.send(batch)) this.lastDiagnostics = signature;
+    const windows = this.rtpLossEnabled && session.role === 'host'
+      ? session.getRtpLossWindows().map(window => ({ window, key: `${window.streamId}/${window.startedAt}` }))
+        .filter(({ key }) => !this.sentRtpLossWindows.has(key)).slice(-RTP_LOSS_MAX_WINDOWS)
+      : [];
+    if (windows.length) batch.rtpLossWindows = windows.map(({ window }) => window);
+    if ((windows.length || signature !== this.lastDiagnostics) && this.send(batch)) {
+      this.lastDiagnostics = signature;
+      for (const { key } of windows) this.sentRtpLossWindows.add(key);
+      for (const key of this.sentRtpLossWindows) {
+        if (this.sentRtpLossWindows.size <= 4 * RTP_LOSS_MAX_WINDOWS) break;
+        this.sentRtpLossWindows.delete(key);
+      }
+    }
   }
 
   private send(data: PersonalClientMessage): boolean {

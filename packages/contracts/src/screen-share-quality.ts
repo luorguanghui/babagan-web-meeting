@@ -1,4 +1,5 @@
 import { Type, type Static } from '@sinclair/typebox';
+import { RtpLossWindowsSchema } from './rtp-loss.js';
 
 const textEnum = <T extends string>(...values: T[]) => Type.Union(values.map(value => Type.Literal(value)));
 const number = () => Type.Number({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER });
@@ -212,6 +213,7 @@ const LinkSchema = Type.Object({
   turnProvider: Type.Optional(textEnum('coturn', 'cloudflare')),
   ice: Type.Optional(IceQualitySchema),
   rtc: Type.Optional(RtcQualitySchema),
+  rtpLossWindows: Type.Optional(RtpLossWindowsSchema),
   encoding: Type.Optional(EncodingSchema),
   project: Type.Optional(ProjectQualitySchema)
 }, { additionalProperties: false });

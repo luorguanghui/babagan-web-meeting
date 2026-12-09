@@ -5,6 +5,7 @@ export * from './cloudflare-sfu.js';
 export * from './native-capture.js';
 export * from './client-host.js';
 export * from './screen-share-quality.js';
+export * from './rtp-loss.js';
 export * from './screen-moq.js';
 export * from './frame-cadence.js';
 export * from './personal-devices.js';

@@ -52,6 +52,9 @@ MOTION_SDP_ATTRIBUTE = 'a=x-babagan-remote-motion:1'
 MAX_REMOTE_MOTION_MESSAGE_LENGTH = 256
 CURSOR_SDP_ATTRIBUTE = 'a=x-babagan-remote-cursor:1'
 TWCC_URI = 'http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01'
+TWCC_EXTENSION_ID = 3
+RTP_LOSS_WINDOW_MS = 2000
+RTP_LOSS_FEEDBACK_GRACE_MS = 1000
 _FAKE_IPV4_NET = ipaddress.IPv4Network('198.18.0.0/15')
 _FAKE_IPV6_NET = ipaddress.IPv6Network('2001:2::/48')
 _ULA_IPV6_NET = ipaddress.IPv6Network('fc00::/7')
@@ -167,6 +170,79 @@ def ice_path_family(path):
         if _parse_ip(path[1][0]).version == version:
             return f'IPv{version}'
     return None
+
+
+def video_rtx_payloads(sdp):
+    sections = re.split(r'(?m)^m=', sdp)
+    video = next((section for section in sections[1:] if section.startswith('video ')), '')
+    lines = video.splitlines()
+    if not lines:
+        return frozenset()
+    formats = set(lines[0].split()[3:])
+    rtx = set(re.findall(r'(?im)^a=rtpmap:(\d+) rtx/90000\s*$', video))
+    apt = {pt for pt, parameters in re.findall(r'(?im)^a=fmtp:(\d+) ([^\r\n]+)', video)
+           if any(field.strip().lower() == f'apt={VIDEO_PAYLOAD}' for field in parameters.split(';'))}
+    return frozenset(int(pt) for pt in formats & rtx & apt if 0 <= int(pt) <= 127)
+
+
+class RtpLossWindows:
+    """Account for sends at the transport handoff and match TWCC by transport sequence."""
+
+    def __init__(self, origin, started_at):
+        self.origin = origin
+        self.started_at = started_at
+        self.stream_id = secrets.token_hex(8)
+        self.lock = threading.Lock()
+        self.windows = {}
+        self.pending = {}
+        self.closed_before = 0
+
+    def sent(self, at, seq, kind):
+        window = (at - self.origin) // RTP_LOSS_WINDOW_MS
+        with self.lock:
+            if window < self.closed_before:
+                return
+            if window not in self.windows:
+                self.windows[window] = {
+                    kind: {'sent': 0, 'lost': 0, 'unknown': 0} for kind in ('video', 'fec', 'rtx')
+                }
+            counts = self.windows[window][kind]
+            counts['sent'] += 1
+            counts['unknown'] += 1
+            if seq is not None:
+                self.pending[seq] = (window, counts, None)
+
+    def feedback(self, packets):
+        with self.lock:
+            for seq, lost in packets:
+                previous = self.pending.get(seq)
+                if previous is None:
+                    continue
+                window, counts, was_lost = previous
+                if was_lost is None:
+                    counts['unknown'] -= 1
+                    counts['lost'] += lost
+                elif was_lost and not lost:
+                    counts['lost'] -= 1
+                else:
+                    continue
+                self.pending[seq] = (window, counts, lost)
+
+    def finish(self, now):
+        cutoff = (now - self.origin - RTP_LOSS_FEEDBACK_GRACE_MS) // RTP_LOSS_WINDOW_MS
+        with self.lock:
+            if cutoff <= self.closed_before:
+                return []
+            self.closed_before = cutoff
+            ready = []
+            for window in sorted(self.windows):
+                if window >= cutoff:
+                    break
+                ready.append(dict(self.windows.pop(window), streamId=self.stream_id,
+                                  startedAt=self.started_at + window * RTP_LOSS_WINDOW_MS,
+                                  durationMs=RTP_LOSS_WINDOW_MS))
+            self.pending = {seq: record for seq, record in self.pending.items() if record[0] >= cutoff}
+        return ready
 
 
 def packet_size_loss(packets, sent_after=0, mtu=RTP_VIDEO_MTU):
@@ -1273,6 +1349,8 @@ class Sender:
         self.fec_encoder = None
         self.gpu_delivery_windows = None
         self.gpu_delivery_previous = None
+        self.rtp_loss = None
+        self.rtp_loss_payloads = {}
         self.channel = None
         self.motion_channel = None
         self.motion_negotiated = False
@@ -1603,6 +1681,8 @@ class Sender:
                                 and (policy == 'all' or self.allow_relay_control))
         if add_twcc:
             self.peer.connect('request-aux-sender', self.make_congestion)
+            if options.get('remoteControl') is True:
+                self.peer.connect('request-post-rtp-aux-sender', self.make_rtp_loss_probe)
 
         gpu = options.get('gpu')
         # Native GPU encoding can give back parity bandwidth in place. Leave
@@ -1733,9 +1813,9 @@ class Sender:
         if add_twcc:
             extension = self.rtp.RTPHeaderExtension.create_from_uri(TWCC_URI)
             if extension is not None:
-                extension.set_id(3)
+                extension.set_id(TWCC_EXTENSION_ID)
                 pay.emit('add-extension', extension)
-                caps_str += f',extmap-3=(string){TWCC_URI},rtcp-fb-transport-cc=(boolean)true'
+                caps_str += f',extmap-{TWCC_EXTENSION_ID}=(string){TWCC_URI},rtcp-fb-transport-cc=(boolean)true'
         caps = gst.Caps.from_string(caps_str)
         capsfilter = self.make('capsfilter')
         capsfilter.set_property('caps', caps)
@@ -1802,10 +1882,49 @@ class Sender:
             self.set_video_mtu(COMPACT_IPV6_VIDEO_MTU if self.packetization_compact else RTP_VIDEO_MTU)
         return False
 
+    def make_rtp_loss_probe(self, *_):
+        identity = self.gst.ElementFactory.make('identity')
+        if identity is not None:
+            identity.get_static_pad('src').add_probe(
+                self.gst.PadProbeType.BUFFER | self.gst.PadProbeType.BUFFER_LIST, self.observe_rtp_send)
+        return identity
+
+    def observe_rtp_send(self, _pad, info):
+        windows = self.rtp_loss
+        if windows is None:
+            return self.gst.PadProbeReturn.OK
+        if info.type & self.gst.PadProbeType.BUFFER_LIST:
+            batch = info.get_buffer_list()
+            buffers = (batch.get(index) for index in range(batch.length()))
+        else:
+            buffers = (info.get_buffer(),)
+        at = time.monotonic_ns() // 1_000_000
+        for buffer in buffers:
+            mapped, rtp = self.rtp.RTPBuffer.map(buffer, self.gst.MapFlags.READ)
+            if not mapped:
+                continue
+            try:
+                kind = self.rtp_loss_payloads.get(rtp.get_payload_type())
+                if kind is not None:
+                    found, extension = rtp.get_extension_onebyte_header(TWCC_EXTENSION_ID, 0)
+                    seq = int.from_bytes(extension, 'big') if found and len(extension) == 2 else None
+                    windows.sent(at, seq, kind)
+            finally:
+                rtp.unmap()
+        return self.gst.PadProbeReturn.OK
+
+    def publish_rtp_loss(self):
+        if self.failed:
+            return False
+        for window in self.rtp_loss.finish(time.monotonic_ns() // 1_000_000):
+            self.events.emit('rtp-loss-window', window=window)
+        return True
+
     def twcc_packet_sizes(self, _pad, info):
         feedback = self.packetization_feedback
         windows = self.gpu_delivery_windows
-        if feedback is None and windows is None:
+        rtp_loss = self.rtp_loss
+        if feedback is None and windows is None and rtp_loss is None:
             return self.gst.PadProbeReturn.OK
         structure = info.get_event().get_structure()
         if structure is None or structure.get_name() != 'RTPTWCCPackets':
@@ -1813,6 +1932,14 @@ class Sender:
         packets = structure.get_value('packets')
         if not isinstance(packets, list):
             return self.gst.PadProbeReturn.OK
+        if rtp_loss is not None:
+            observations = []
+            for packet in packets:
+                local = packet.get_value('local-ts')
+                seq, lost = packet.get_value('seqnum'), packet.get_value('lost')
+                if type(local) is int and 0 <= local < (1 << 64) - 1 and type(seq) is int and type(lost) is bool:
+                    observations.append((seq, lost))
+            rtp_loss.feedback(observations)
         if feedback is not None:
             epoch, sent_after, mtu = feedback
             counts = packet_size_loss(packets, sent_after, mtu)
@@ -2327,6 +2454,14 @@ class Sender:
         if remote_fec:
             self.fec_negotiated = True
             self.apply_fec_mtu()
+        if self.congestion is not None and self.channel is not None:
+            sdp = self.peer.get_property('remote-description').sdp.as_text()
+            self.rtp_loss_payloads = {pt: 'rtx' for pt in video_rtx_payloads(sdp)}
+            self.rtp_loss_payloads[VIDEO_PAYLOAD] = 'video'
+            if remote_fec:
+                self.rtp_loss_payloads[rs_fec.FEC_PAYLOAD] = 'fec'
+            self.rtp_loss = RtpLossWindows(time.monotonic_ns() // 1_000_000, time.time_ns() // 1_000_000)
+            self.glib.timeout_add(500, self.publish_rtp_loss)
         if needs_periodic_keyframe:
             # A peer without PLI or FIR still needs an independent recovery point.
             self.glib.timeout_add_seconds(2, self.refresh_feedbackless_video)

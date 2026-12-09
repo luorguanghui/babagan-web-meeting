@@ -2,7 +2,7 @@ import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 
 import type { WebSocket } from '@fastify/websocket';
 import {
-  P2P_MESSAGE_MAX_BYTES, PersonalClientMessageSchema,
+  P2P_MESSAGE_MAX_BYTES, PersonalClientMessageSchema, rtpLossCountsConsistent,
   type PersonalClientMessage, type PersonalDevice, type PersonalDiagnostics, type PersonalServerMessage, type VerifyPersonalHost,
   type P2pPunchGroup, type P2pPunchServerMessage, type VerifyPersonalTransport
 } from '@meeting/contracts';
@@ -25,6 +25,7 @@ interface Connection {
   qualityHandoverRequested: boolean;
   resumeRequested: boolean;
   diagnosticsRequested: boolean;
+  rtpLossRequested: boolean;
   diagnosticReport?: { sessionId: string; sentAt: number; final: boolean };
   endedDiagnostic?: { sessionId: string; role: 'host' | 'viewer'; until: number };
   detachedUntil?: number;
@@ -137,12 +138,13 @@ export class PersonalSignalingRegistry {
   }
 
   attach(socket: WebSocket, auth: AccountSession, punchRequested = false, observedIp?: string,
-    handoverRequested = false, qualityHandoverRequested = false, resumeRequested = false, diagnosticsRequested = false): void {
+    handoverRequested = false, qualityHandoverRequested = false, resumeRequested = false, diagnosticsRequested = false,
+    rtpLossRequested = false): void {
     const now = this.accounts.clock.now();
     const connection: Connection = {
       socket, auth, acceptsControl: false, punchRequested, observedIp, handoverRequested, qualityHandoverRequested, resumeRequested,
       helloDeadline: now + messageWindowMs, nextPingAt: now + pingIntervalMs,
-      waitingForPong: false, windowStartedAt: now, messageCount: 0, diagnosticsRequested
+      waitingForPong: false, windowStartedAt: now, messageCount: 0, diagnosticsRequested, rtpLossRequested
     };
     socket.on('error', () => this.disconnect(connection));
     socket.on('close', () => this.disconnect(connection));
@@ -351,7 +353,7 @@ export class PersonalSignalingRegistry {
     connection.acceptsControl = device.platform === 'windows' && input.acceptsControl;
     this.devices.set(device.id, connection);
     this.send(connection, { type: 'ready', ...(canResume && { resumedSessionId: session.id }),
-      ...(connection.diagnosticsRequested && { diagnostics: true }) });
+      ...(connection.diagnosticsRequested && { diagnostics: true, ...(connection.rtpLossRequested && { rtpLoss: true }) }) });
     if (canResume && this.sockets.has(session.host) && this.sockets.has(session.viewer)) {
       if (session.locked) this.send(session.viewer, { type: 'desktop-lock', sessionId: session.id, locked: true });
       for (const member of [session.host, session.viewer]) {
@@ -436,18 +438,20 @@ export class PersonalSignalingRegistry {
   private recordDiagnostics(connection: Connection, report: PersonalDiagnostics, now: number): void {
     if (!connection.diagnosticsRequested || !connection.device || !this.isBoundToAccount(connection, this.accountId(connection))) return;
     const { sessionId, events, punch, final } = report;
-    if (events.length === 0 && punch.length === 0) return;
     const session = connection.session;
     const ended = connection.endedDiagnostic;
     const role = session?.id === sessionId ? (session.host === connection ? 'host' : 'viewer')
       : final && ended?.sessionId === sessionId && now < ended.until ? ended.role : undefined;
     if (!role) return;
+    const rtpLossWindows = role === 'host' && connection.rtpLossRequested
+      ? report.rtpLossWindows?.filter(rtpLossCountsConsistent) : undefined;
+    if (!events.length && !punch.length && !rtpLossWindows?.length) return;
     const previous = connection.diagnosticReport;
     if (previous?.sessionId === sessionId && (previous.final || (!final && now - previous.sentAt < 5_000))) return;
     connection.diagnosticReport = { sessionId, sentAt: now, final };
     if (final && ended?.sessionId === sessionId) connection.endedDiagnostic = undefined;
     this.log.info({ event: 'personal_remote_diagnostics', sessionId, role, platform: connection.device.platform,
-      final, events, punch }, 'Personal remote control diagnostics');
+      final, events, punch, ...(rtpLossWindows?.length && { rtpLossWindows }) }, 'Personal remote control diagnostics');
   }
 
   private relay(sender: Connection, message: Exclude<PersonalClientMessage, { type: 'hello' | 'availability' | 'connect' | 'diagnostics' }>): void {

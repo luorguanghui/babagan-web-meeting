@@ -8,6 +8,37 @@ import sender
 from hevc_data_channel import fragments
 
 
+class RtpLossWindowsTest(unittest.TestCase):
+    def test_same_send_window_counts_each_packet_type_and_missing_feedback(self):
+        windows = sender.RtpLossWindows(10000, 1_800_000_000_000)
+        for seq, kind in [(65535, 'video'), (0, 'fec'), (1, 'rtx'), (2, 'video'), (None, 'fec')]:
+            windows.sent(11999, seq, kind)
+        windows.sent(12000, 3, 'video')
+        windows.feedback([(65535, True), (0, True), (1, True), (1, False), (3, True), (99, True)])
+        windows.feedback([(1, True)])
+        self.assertEqual(windows.finish(12999), [])
+        first, = windows.finish(13000)
+        self.assertEqual(first['startedAt'], 1_800_000_000_000)
+        self.assertEqual(first['durationMs'], 2000)
+        self.assertEqual(first['video'], {'sent': 2, 'lost': 1, 'unknown': 1})
+        self.assertEqual(first['fec'], {'sent': 2, 'lost': 1, 'unknown': 1})
+        self.assertEqual(first['rtx'], {'sent': 1, 'lost': 0, 'unknown': 0})
+        windows.feedback([(65535, False)])
+        next_window, = windows.finish(15000)
+        self.assertEqual(next_window['streamId'], first['streamId'])
+        self.assertEqual(next_window['startedAt'], first['startedAt'] + 2000)
+        self.assertEqual(next_window['video'], {'sent': 1, 'lost': 1, 'unknown': 0})
+        self.assertEqual(windows.finish(20000), [])
+
+    def test_rtx_payload_is_the_negotiated_mapping_for_primary_video(self):
+        sdp = ('m=video 9 UDP/TLS/RTP/SAVPF 96 112 113 114\r\n'
+               'a=rtpmap:112 rtx/90000\r\na=fmtp:112 apt=96;rtx-time=200\r\n'
+               'a=rtpmap:113 rtx/90000\r\na=fmtp:113 apt=98\r\n'
+               'a=fmtp:114 apt=96\r\n'
+               'm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:114 rtx/90000\r\n')
+        self.assertEqual(sender.video_rtx_payloads(sdp), {112})
+
+
 class SenderProtocolTest(unittest.TestCase):
     def test_prioritizes_retransmissions_even_without_negotiated_fec(self):
         gst = Mock()

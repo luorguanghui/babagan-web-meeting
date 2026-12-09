@@ -11,6 +11,7 @@ import {
   type P2pHandoverRoute,
   type P2pRecoveryRoute,
   type P2pTurnProvider,
+  type RtpLossWindow,
   type ScreenShareActualVideo,
   type ScreenShareCodec
 } from '@meeting/contracts';
@@ -120,6 +121,7 @@ export interface P2pShareController {
   refreshIceServers?(configuration: P2pIceServerConfiguration): void;
   getStatsReports(): Promise<RTCStatsReport[]>;
   getQualitySources?(): Promise<ScreenQualitySource[]>;
+  getRtpLossWindows?(): readonly RtpLossWindow[];
   subscribe(listener: (states: ReadonlyMap<string, ViewerSessionState>) => void): () => void;
 }
 
@@ -980,6 +982,10 @@ class P2pShareControllerImpl implements P2pShareController {
     return Promise.all(active.map((session) => session.pc.getStats()));
   }
 
+  getRtpLossWindows(): readonly RtpLossWindow[] {
+    return [...this.nativeSessions.values()].flatMap(session => session.peer.getRtpLossWindows());
+  }
+
   async getQualitySources(): Promise<ScreenQualitySource[]> {
     const requestedPolicy = this.deps.iceTransportPolicy ?? 'all';
     const policyReason = this.deps.icePolicyReason ?? 'default';
@@ -992,6 +998,7 @@ class P2pShareControllerImpl implements P2pShareController {
         userCapBps: this.activeOptions?.maxBitrate, key: session.peer, transport: session.state,
         actualVideo: this.activeNativeVideo(session),
         nativeRtpStats: session.peer.getVideoStats(),
+        rtpLossWindows: session.peer.getRtpLossWindows(),
         encoding: { maxBitrate: session.maxBitrate },
         turnProvider: session.state === 'turn' ? session.configuration.turnProvider : undefined,
         ice: { requestedPolicy, appliedPolicy: requestedPolicy, policyReason: session.route ? 'ipv6-loss' : policyReason,

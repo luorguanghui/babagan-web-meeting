@@ -412,6 +412,7 @@ function sidecarEvent(raw: Buffer): Json | undefined {
         return { type: 'video-progress', runningTimeUs: value.runningTimeUs };
       }
       break;
+    case 'rtp-loss-window':
     case 'gpu-stats':
       // The isolated, bundled sidecar is the producer. The stdout line and
       // WebSocket event are already size-bounded by the generic IPC framing.

@@ -1,6 +1,7 @@
 import { NATIVE_RTP_PROTOCOL, REMOTE_CONTROL_MESSAGE_LIMIT, REMOTE_MOTION_MESSAGE_LIMIT, ScreenShareRtpPacketizationSchema, ScreenShareRtpRateRecoverySchema,
   type NativeCaptureRawFrameRate, type NativeCaptureVideoHeight, type NativeVideoCodec, type ScreenShareRtpPacketization,
-  type ScreenShareRtpRateRecovery } from '@meeting/contracts';
+  type ScreenShareRtpRateRecovery, RTP_LOSS_MAX_WINDOWS, RtpLossWindowSchema, rtpLossCountsConsistent,
+  type RtpLossWindow } from '@meeting/contracts';
 import { Value } from '@sinclair/typebox/value';
 import { iceCandidateMediaIndex } from './p2p-ice.js';
 import type { RemoteCaptureCursorEvent, RemoteControlTransport } from './remote-control-host.js';
@@ -124,6 +125,7 @@ function readRtpRateRecovery(value: unknown): ScreenShareRtpRateRecovery | undef
 
 export class NativeRtpPeer {
   private readonly socket: NativeRtpSocket;
+  private rtpLossWindows: RtpLossWindow[] = [];
   private state?: NativeRtpState;
   private controlOpen = false;
   private closed = false;
@@ -179,6 +181,7 @@ export class NativeRtpPeer {
   }
 
   getVideoStats(): NativeRtpVideoStats | undefined { return this.videoStats; }
+  getRtpLossWindows(): readonly RtpLossWindow[] { return this.rtpLossWindows; }
   getVideoRunningTimeUs(): number | undefined { return this.videoRunningTimeUs; }
 
   candidate(candidate: RTCIceCandidateInit | null, punchAdapter = false): boolean {
@@ -304,6 +307,15 @@ export class NativeRtpPeer {
       case 'video-progress':
         this.videoRunningTimeUs = counter(message.runningTimeUs);
         break;
+      case 'rtp-loss-window': {
+        const window = message.window;
+        const previous = this.rtpLossWindows.at(-1);
+        if (this.settings.remoteControl && Value.Check(RtpLossWindowSchema, window) && rtpLossCountsConsistent(window)
+          && (!previous || (window.streamId === previous.streamId && window.startedAt > previous.startedAt))) {
+          this.rtpLossWindows = [...this.rtpLossWindows.slice(1 - RTP_LOSS_MAX_WINDOWS), window];
+        }
+        break;
+      }
       case 'gpu-stats': {
         // Keep encoded byte counts separate from on-wire RTP throughput.
         const stats = { capturedFrames: counter(message.capturedFrames), encodedFrames: counter(message.encodedFrames),

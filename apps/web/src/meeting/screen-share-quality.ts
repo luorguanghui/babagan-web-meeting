@@ -3,6 +3,7 @@ import {
   SCREEN_SHARE_QUALITY_BODY_LIMIT,
   SCREEN_SHARE_QUALITY_MAX_LINKS,
   type ClientHostInfo,
+  type RtpLossWindow,
   type ScreenShareActualVideo,
   type ScreenShareEncoding,
   type ScreenShareFrameCadence,
@@ -43,6 +44,7 @@ export interface ScreenQualitySource {
   transport: Transport;
   report?: RTCStatsReport;
   nativeRtpStats?: NativeRtpVideoStats;
+  rtpLossWindows?: readonly RtpLossWindow[];
   ice?: ScreenIceSource;
   turnProvider?: ScreenShareQualityLink['turnProvider'];
   encoding?: ScreenShareEncoding;
@@ -87,7 +89,8 @@ type SampleInput = Pick<ScreenShareQualitySample, 'at' | 'mode' | 'recovering'> 
 
 export class ScreenShareQualityRecorder {
   private readonly traceId = crypto.randomUUID().replaceAll('-', '');
-  private readonly connections = new WeakMap<object, { link: number; snapshot?: WebRtcStatsSnapshot; nativeRtpStats?: NativeRtpVideoStats }>();
+  private readonly connections = new WeakMap<object, { link: number; snapshot?: WebRtcStatsSnapshot;
+    nativeRtpStats?: NativeRtpVideoStats; lastRtpLossAt?: number }>();
   private lastLink = 0;
   private sequence = 0;
   private samples: ScreenShareQualitySample[] = [];
@@ -102,6 +105,7 @@ export class ScreenShareQualityRecorder {
   private legacyActualVideo = false;
   private legacyRtpPacketization = false;
   private legacyNativeRecovery = false;
+  private legacyRtpLoss = false;
   private retry?: Batch;
   private retryAt = 0;
 
@@ -173,6 +177,21 @@ export class ScreenShareQualityRecorder {
   }
 
   private async uploadReport(report: ScreenShareQualityReport): Promise<void> {
+    if (report.samples.some(sample => sample.links.some(link => link.rtpLossWindows !== undefined))) {
+      if (!this.legacyRtpLoss && !this.legacyQualitySchema) {
+        try { return await this.upload(report); }
+        catch (error) {
+          if (!(error instanceof ApiRequestError) || error.status !== 400) throw error;
+        }
+      }
+      await this.uploadReport({
+        ...report, samples: report.samples.map(sample => ({
+          ...sample, links: sample.links.map(link => ({ ...link, rtpLossWindows: undefined }))
+        }))
+      });
+      this.legacyRtpLoss = true;
+      return;
+    }
     if (report.samples.some(sample => sample.links.some(link =>
       link.rtc?.rtpRateRecovery !== undefined || link.rtc?.encoderOutputMbps !== undefined))) {
       if (!this.legacyNativeRecovery && !this.legacyQualitySchema) {
@@ -281,7 +300,10 @@ export class ScreenShareQualityRecorder {
     this.connections.set(source.key, entry);
     const { transport, turnProvider, encoding, project } = source;
     const sending = this.role === 'sender';
+    const loss = sending ? source.rtpLossWindows?.filter(window => window.startedAt > (entry.lastRtpLossAt ?? -1)) : undefined;
+    if (loss?.length) entry.lastRtpLossAt = loss[loss.length - 1].startedAt;
     return { link: entry.link, transport, turnProvider, encoding, viewerLinkKey: source.viewerLinkKey,
+      rtpLossWindows: loss?.length ? loss : undefined,
       actualVideo: readActualScreenVideo(source, this.role, snapshot),
       nativeFallback: source.nativeFallback, nativeFailure: source.nativeFailure,
       previousNativeCodec: source.previousNativeCodec, rejectedNativeCodecs: source.rejectedNativeCodecs,

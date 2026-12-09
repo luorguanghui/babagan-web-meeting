@@ -1,6 +1,7 @@
 import {
   SCREEN_SHARE_QUALITY_BODY_LIMIT,
   ScreenShareQualityReportSchema,
+  rtpLossCountsConsistent,
   type ScreenShareQualityReport
 } from '@meeting/contracts';
 import { Type, type TSchema } from '@sinclair/typebox';
@@ -40,6 +41,8 @@ export function registerScreenShareQualityRoutes(app: FastifyInstance, dependenc
     const { participants, config } = dependencies;
     const report = request.body;
     const session = participants.authenticate(token, slug);
+    if (report.samples.some(sample => sample.links.some(link => link.rtpLossWindows?.some(window =>
+      report.role !== 'sender' || !rtpLossCountsConsistent(window))))) return reply.status(400).send();
     const meetingKey = screenShareMeetingKey(config.cookieSecret, session.meetingId);
     // The rotating API log is the sink. Use the app logger so the telemetry
     // row does not inherit request URL, headers or client address.

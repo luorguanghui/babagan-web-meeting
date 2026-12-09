@@ -139,6 +139,8 @@ export class PersonalRemoteSession {
     return { type: 'diagnostics', sessionId: this.id, final, events, punch };
   }
 
+  getRtpLossWindows() { return this.share?.getRtpLossWindows?.() ?? []; }
+
   get resumable(): boolean { return this.attachment.resumable === true; }
   get pausedNetwork(): boolean { return this.networkPaused; }
   get lockedDesktop(): boolean { return this.desktopLocked; }

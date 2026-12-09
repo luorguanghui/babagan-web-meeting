@@ -46,19 +46,42 @@ function nativePlaybackStream(): MediaStream {
   return stream;
 }
 
-function nativeRtpTelemetryPeer() {
+function nativeRtpTelemetryPeer(remoteControl = false) {
   const socket = Object.assign(new EventTarget(), { readyState: 1, protocol: NATIVE_RTP_PROTOCOL, bufferedAmount: 0,
     send: vi.fn(), close: vi.fn() });
   const peer = new NativeRtpPeer({ codecs: ['h265'], signal: new AbortController().signal, open: () => socket },
-    { codec: 'h265', maxBitrate: 10_000_000, audio: false, remoteControl: false, iceServers: [], iceTransportPolicy: 'all' },
+    { codec: 'h265', maxBitrate: 10_000_000, audio: false, remoteControl, iceServers: [], iceTransportPolicy: 'all' },
     { offer: vi.fn(), candidate: vi.fn(), state: vi.fn(), error: vi.fn() });
   socket.dispatchEvent(new Event('open'));
-  return { peer, receive(stats: object) {
-    socket.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({ type: 'gpu-stats', ...stats }) }));
+  return { peer, receive(stats: object, type = 'gpu-stats') {
+    socket.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({ type, ...stats }) }));
   } };
 }
 
 describe('screen sharing quality uploads', () => {
+  it('reports each native RTP loss window once and retries without the new field on legacy APIs', async () => {
+    const upload = vi.fn<(body: ScreenShareQualityReport) => Promise<void>>()
+      .mockRejectedValueOnce(new ApiRequestError('unsupported loss windows', 400)).mockResolvedValue(undefined);
+    const recorder = new ScreenShareQualityRecorder('room', 'sender', Promise.resolve('a'.repeat(32)), upload);
+    const { peer, receive } = nativeRtpTelemetryPeer(true);
+    const window = { streamId: '0123456789abcdef', startedAt: 1000, durationMs: 2000,
+      video: { sent: 100, lost: 20, unknown: 1 }, fec: { sent: 20, lost: 4, unknown: 0 }, rtx: { sent: 10, lost: 2, unknown: 0 } };
+    receive({ window: { ...window, video: { sent: 10, lost: 9, unknown: 2 } } }, 'rtp-loss-window');
+    expect(peer.getRtpLossWindows()).toEqual([]);
+    receive({ window }, 'rtp-loss-window');
+    receive({ window }, 'rtp-loss-window');
+    for (const at of [1000, 2000]) {
+      recorder.sample({ at, mode: 'p2p', links: [{ key: peer, transport: 'p2p', rtpLossWindows: peer.getRtpLossWindows() }] });
+    }
+    await recorder.finish();
+    expect(upload).toHaveBeenCalledTimes(2);
+    const [original, retry] = upload.mock.calls.map(([body]) => JSON.parse(JSON.stringify(body)) as ScreenShareQualityReport);
+    expect(Value.Check(ScreenShareQualityReportSchema, original)).toBe(true);
+    expect(original.samples.map(sample => sample.links[0].rtpLossWindows)).toEqual([[window], undefined]);
+    expect(retry.samples.map(sample => sample.links[0].rtpLossWindows)).toEqual([undefined, undefined]);
+    peer.close();
+  });
+
   it('uploads native recovery evidence and computed encoder output without raw addresses or a fabricated RTP rate', async () => {
     const upload = vi.fn<(body: ScreenShareQualityReport) => Promise<void>>().mockResolvedValue(undefined);
     const recorder = new ScreenShareQualityRecorder('room', 'sender', Promise.resolve('a'.repeat(32)), upload);

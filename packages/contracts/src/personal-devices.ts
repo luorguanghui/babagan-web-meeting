@@ -1,5 +1,6 @@
 import { Static, Type } from '@sinclair/typebox';
 import { P2pPunchClientMessageSchema, P2pPunchStartSchema, P2pPunchUpdateSchema, P2pRecoveryRouteSchema, p2pHandoverSchema } from './p2p.js';
+import { RtpLossWindowsSchema } from './rtp-loss.js';
 
 const exact = { additionalProperties: false } as const;
 export const PersonalIdSchema = Type.String({ pattern: '^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$' });
@@ -99,7 +100,8 @@ export const PersonalPunchDiagnosticSchema = Type.Object({
 export type PersonalPunchDiagnostic = Static<typeof PersonalPunchDiagnosticSchema>;
 export const PersonalDiagnosticsSchema = Type.Object({ type: Type.Literal('diagnostics'), ...session, final: Type.Boolean(),
   events: Type.Array(PersonalDiagnosticEventSchema, { maxItems: 24 }),
-  punch: Type.Array(PersonalPunchDiagnosticSchema, { maxItems: 24 })
+  punch: Type.Array(PersonalPunchDiagnosticSchema, { maxItems: 24 }),
+  rtpLossWindows: Type.Optional(RtpLossWindowsSchema)
 }, exact);
 export type PersonalDiagnostics = Static<typeof PersonalDiagnosticsSchema>;
 export const PersonalClientMessageSchema = Type.Union([
@@ -131,7 +133,8 @@ export type PersonalSession = Static<typeof PersonalSessionSchema>;
 export const PersonalServerMessageSchema = Type.Union([
   Type.Object({ type: Type.Literal('punch'), ...session, message: P2pPunchStartSchema, transportTicket: PersonalKeySchema }, exact),
   Type.Object({ type: Type.Literal('punch'), ...session, message: P2pPunchUpdateSchema, transportTicket: Type.Optional(Type.Never()) }, exact),
-  Type.Object({ type: Type.Literal('ready'), resumedSessionId: Type.Optional(PersonalIdSchema), diagnostics: Type.Optional(Type.Literal(true)) }, exact),
+  Type.Object({ type: Type.Literal('ready'), resumedSessionId: Type.Optional(PersonalIdSchema),
+    diagnostics: Type.Optional(Type.Literal(true)), rtpLoss: Type.Optional(Type.Literal(true)) }, exact),
   Type.Object({ type: Type.Literal('session-network'), ...session,
     state: Type.Union([Type.Literal('reconnecting'), Type.Literal('resumed')]) }, exact),
   Type.Object({ type: Type.Literal('devices-changed') }, exact),
