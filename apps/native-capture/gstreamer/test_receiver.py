@@ -9,6 +9,21 @@ from receiver import DecoderCatalog, FrameTiming, PlaybackTiming, Receiver, RtpF
 
 
 class ReceiverTests(unittest.TestCase):
+    def test_fec_grace_keeps_retransmission_quick_without_recent_dense_repair(self):
+        receiver = Receiver.__new__(Receiver)
+        receiver.video_ssrc = 91
+        jitter = Mock()
+        receiver.jitter = {91: (jitter, None)}
+        receiver.fec_decoder = Mock()
+        receiver.fec_decoder.get_property.return_value = False
+        receiver.configure_fec_rtx()
+        self.assertIn(('rtx-delay', -1), [call.args for call in jitter.set_property.call_args_list])
+        self.assertIn(('rtx-delay-reorder', 3), [call.args for call in jitter.set_property.call_args_list])
+        jitter.set_property.reset_mock()
+        receiver.fec_decoder.get_property.return_value = True
+        receiver.configure_fec_rtx()
+        self.assertIn(('rtx-delay', 10), [call.args for call in jitter.set_property.call_args_list])
+
     def test_partial_recovery_idr_never_releases_dependent_frames(self):
         recovery = RtpFrameRecovery()
         recovery.packet(65535, 100, 10, True)
@@ -64,6 +79,7 @@ class ReceiverTests(unittest.TestCase):
         receiver.audio_output = None
         receiver.video_input_queue = Mock()
         receiver.video_output_queue = Mock()
+        receiver.fec_decoder = None
         receiver.video_ssrc = 42
         video_buffer, audio_buffer = Mock(), Mock()
         receiver.jitter = {42: (video_buffer, FrameTiming()), 43: (audio_buffer, FrameTiming())}

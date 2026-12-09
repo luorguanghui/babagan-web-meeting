@@ -13,6 +13,7 @@ if __name__ == '__main__' and sys.flags.isolated:
 from sender import (CONTROL_LABEL, MOTION_LABEL, MAX_COMMAND_BYTES, MAX_REMOTE_CONTROL_MESSAGE_LENGTH,
                     MAX_REMOTE_MOTION_MESSAGE_LENGTH, TWCC_URI, ice_uris, load_gstreamer)
 from receiver_window import CURSORS, ReceiverWindow
+import rs_fec
 
 
 TWCC_FEEDBACK_INTERVAL_MS = 250
@@ -252,6 +253,10 @@ class Receiver:
         self.peer.connect('pad-added', self.on_pad_added)
         self.peer.connect('on-data-channel', lambda _, channel: channel.close())
         self.peer.get_by_name('rtpbin').connect('new-jitterbuffer', self.on_jitterbuffer)
+        self.fec_offered = False
+        self.fec_decoder = None
+        if self.gst.ElementFactory.find(rs_fec.ELEMENT) is not None:
+            self.peer.connect('deep-element-added', self.on_aux_receiver_added)
 
         self.channels = {}
         self.video = None
@@ -341,6 +346,7 @@ class Receiver:
         if status != self.sdp.SDPResult.OK:
             raise ValueError('Invalid receiver SDP text')
         if sdp_type == self.webrtc.WebRTCSDPType.OFFER:
+            self.fec_offered = rs_fec.has_fec(text) and self.gst.ElementFactory.find(rs_fec.ELEMENT) is not None
             self.configure_video_preferences(message)
         self.promise(action, self.webrtc.WebRTCSessionDescription.new(sdp_type, message))
 
@@ -380,6 +386,12 @@ class Receiver:
             for structure in retransmission:
                 if str(structure.get_value('apt')) in payloads:
                     allowed.append_structure(structure)
+            if self.fec_offered and (caps := media.get_caps_from_media(rs_fec.FEC_PAYLOAD)) and not caps.is_empty():
+                structure = caps.get_structure(0).copy()
+                structure.set_name('application/x-rtp')
+                for extension in twcc:
+                    structure.set_value(extension, TWCC_URI)
+                allowed.append_structure(structure)
             if self.video_transceiver is None:
                 self.video_transceiver = self.peer.emit('add-transceiver',
                     self.webrtc.WebRTCRTPTransceiverDirection.RECVONLY, allowed)
@@ -388,6 +400,33 @@ class Receiver:
             self.video_transceiver.set_property('do-nack', True)
             return
         raise ValueError('The offer has no video track')
+
+    def on_aux_receiver_added(self, _peer, _parent, element):
+        if not self.fec_offered or self.fec_decoder is not None or not isinstance(element, self.gst.Bin):
+            return
+        if not any(child.get_factory() and child.get_factory().get_name() == 'rtprtxreceive'
+                   for child in element.children):
+            return
+        source = element.get_static_pad('src_0')
+        if not isinstance(source, self.gst.GhostPad) or (original := source.get_target()) is None:
+            return
+        # GStreamer 1.28 exposes the RTX/RED receive bin before linking it.
+        # Repair after TWCC has recorded wire arrivals and before SSRC demux and jitter buffering.
+        decoder = self.gst.ElementFactory.make(rs_fec.ELEMENT)
+        decoder.set_property('decode', True)
+        decoder.set_property('enabled', True)
+        element.add(decoder)
+        sink = decoder.get_static_pad('sink')
+        if (source.set_target(None) and original.link(sink) == self.gst.PadLinkReturn.OK
+                and source.set_target(decoder.get_static_pad('src')) and decoder.sync_state_with_parent()):
+            self.fec_decoder = decoder
+            decoder.connect('notify::prefer-fec-grace', lambda *_: self.glib.idle_add(self.configure_fec_rtx))
+            return
+        if original.is_linked():
+            original.unlink(sink)
+        source.set_target(original)
+        decoder.set_state(self.gst.State.NULL)
+        element.remove(decoder)
 
     def on_pad_added(self, _peer, pad):
         caps = pad.get_current_caps()
@@ -563,6 +602,7 @@ class Receiver:
         entry = self.jitter.get(self.video_ssrc)
         if entry is not None:
             entry[0].set_property('latency', INTERACTIVE_VIDEO_REPAIR_MS if immediate else PLAYOUT_LATENCY_MS)
+            self.configure_fec_rtx()
         # Bound the queue before decode without leaking reference packets there.
         # If presentation stalls, the output queue replaces already decoded frames.
         self.video_input_queue.set_property('max-size-time',
@@ -574,6 +614,15 @@ class Receiver:
         self.video.set_property('ts-offset', -lead * self.gst.MSECOND)
         self.video.set_property('sync', not immediate)
         self.glib.idle_add(self.recalculate_latency)
+        return False
+
+    def configure_fec_rtx(self):
+        entry = self.jitter.get(self.video_ssrc)
+        if self.fec_decoder is not None and entry is not None:
+            wait_for_parity = self.fec_decoder.get_property('prefer-fec-grace')
+            # Keep the jitter buffer's own RTX timing when parity is sparse or suspended.
+            entry[0].set_property('rtx-delay', rs_fec.REPAIR_GRACE_MS if wait_for_parity else -1)
+            entry[0].set_property('rtx-delay-reorder', rs_fec.REPAIR_REORDER_PACKETS if wait_for_parity else 3)
         return False
 
     def measure_jitter(self, _pad, info, timing, ssrc, entering):
@@ -728,7 +777,8 @@ class Receiver:
         if action == 'offer':
             self.description('set-remote-description', self.webrtc.WebRTCSDPType.OFFER, request['sdp'])
         elif action == 'answer':
-            return self.promise('create-answer', None, extract=lambda reply: reply.get_value('answer').sdp.as_text())
+            answer = self.promise('create-answer', None, extract=lambda reply: reply.get_value('answer').sdp.as_text())
+            return rs_fec.confirm_fec(answer) if self.fec_decoder is not None else answer
         elif action == 'local':
             self.description('set-local-description', self.webrtc.WebRTCSDPType.ANSWER, request['sdp'])
         elif action == 'candidate':

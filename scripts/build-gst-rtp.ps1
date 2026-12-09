@@ -22,6 +22,11 @@ if (!$Patch) {
   }
 }
 $patchPath = (Resolve-Path -LiteralPath $Patch).Path
+$fecSource = Join-Path $PSScriptRoot 'rsfec'
+if (!(Test-Path -LiteralPath $fecSource -PathType Container)) {
+  $fecSource = Join-Path $PSScriptRoot '../apps/native-capture/gstreamer/rsfec'
+}
+$fecSource = (Resolve-Path -LiteralPath $fecSource).Path
 $sdkPath = (Resolve-Path -LiteralPath $GStreamerSdk).Path
 $vcPath = (Resolve-Path -LiteralPath $VcVars64).Path
 if (!$WorkRoot) { $WorkRoot = $env:BABAGAN_GST_RTP_BUILD_ROOT }
@@ -55,6 +60,7 @@ try {
   if ($LASTEXITCODE -ne 0) { throw 'Unable to isolate RTP patch application.' }
   & git -C $source apply --whitespace=error $patchPath
   if ($LASTEXITCODE -ne 0) { throw 'RTP timer patch does not apply to the pinned source.' }
+  Copy-Item -LiteralPath $fecSource -Destination (Join-Path $source 'net/rtp/src/rsfec') -Recurse
 
   $toolchain = '1.92.0-x86_64-pc-windows-msvc'
   $env:CARGO_HOME = Join-Path $workBase 'pacer-rust/cargo'
@@ -98,6 +104,8 @@ try {
   foreach ($file in @($archive, $patchPath, $PSCommandPath, (Join-Path $source 'LICENSE-MPL-2.0'))) {
     Copy-Item -LiteralPath $file -Destination $srcOut -Force
   }
+  $publishedFec = (New-Item -ItemType Directory -Path (Join-Path $srcOut 'rsfec') -Force).FullName
+  Get-ChildItem -LiteralPath $fecSource -File | Copy-Item -Destination $publishedFec -Force
 } finally {
   if ($sdkJunction -and [IO.Directory]::Exists($sdkJunction)) { [IO.Directory]::Delete($sdkJunction) }
   $resolvedRun = Get-Item -LiteralPath $run

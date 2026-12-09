@@ -26,6 +26,7 @@ if __name__ == '__main__' and sys.flags.isolated:
 import gpu_video
 from cursor_bitmap import CursorBitmap
 from hevc_data_channel import HEVC_START_BITRATE, HevcDataChannel
+import rs_fec
 
 MAX_RECORD = 2 * 1024 * 1024 + 9
 MAX_COMMAND_BYTES = 256 * 1024
@@ -1265,6 +1266,11 @@ class Sender:
         self.codec = None
         self.audio_source = None
         self.congestion = None
+        self.interactive_rtp = False
+        self.fec_available = False
+        self.fec_offered = False
+        self.fec_negotiated = False
+        self.fec_encoder = None
         self.gpu_delivery_windows = None
         self.gpu_delivery_previous = None
         self.channel = None
@@ -1593,10 +1599,16 @@ class Sender:
         for name in ('connection-state', 'ice-connection-state', 'ice-gathering-state'):
             self.peer.connect('notify::' + name, lambda *_: self.glib.idle_add(self.transport_changed))
         add_twcc = not hevc_data_channel and gst.ElementFactory.find('rtpgccbwe') is not None
+        self.interactive_rtp = (add_twcc and options.get('remoteControl') is True
+                                and (policy == 'all' or self.allow_relay_control))
         if add_twcc:
             self.peer.connect('request-aux-sender', self.make_congestion)
 
         gpu = options.get('gpu')
+        # Native GPU encoding can give back parity bandwidth in place. Leave
+        # external encoders on their existing RTP path and replacement policy.
+        self.fec_available = (gpu is not None and self.interactive_rtp
+                              and gst.ElementFactory.find(rs_fec.ELEMENT) is not None)
         if gpu is not None:
             handle = gpu['monitorHandle']
             if not isinstance(handle, str) or not handle.isascii() or not handle.isdecimal() or not 0 < int(handle) < 2**64:
@@ -1758,10 +1770,35 @@ class Sender:
         estimator.set_property('min-bitrate', GCC_MIN_BITRATE)
         estimator.set_property('estimated-bitrate', self.initial_wire_bitrate)
         estimator.set_property('max-bitrate', self.requested_bitrate)
+        if self.interactive_rtp and estimator.find_property('interactive-loss-tolerance') is not None:
+            estimator.set_property('interactive-loss-tolerance', True)
         self.congestion = estimator
         estimator.connect('notify::estimated-bitrate', lambda *_: self.glib.idle_add(self.publish_estimate))
         estimator.get_static_pad('src').add_probe(self.gst.PadProbeType.EVENT_UPSTREAM, self.twcc_packet_sizes)
-        return estimator
+        if not self.fec_available:
+            return estimator
+        # webrtcbin places the AUX sender after rtprtxsend and ahead of RTPSession.
+        # Media, repair packets and retransmissions share the same paced budget.
+        aux = self.gst.Bin.new('babagan-video-protection')
+        encoder = self.gst.ElementFactory.make(rs_fec.ELEMENT)
+        aux.add(encoder)
+        aux.add(estimator)
+        if not (encoder.link(estimator)
+                and aux.add_pad(self.gst.GhostPad.new('sink', encoder.get_static_pad('sink')))
+                and aux.add_pad(self.gst.GhostPad.new('src', estimator.get_static_pad('src')))):
+            self.fec_available = False
+            aux.remove(estimator)
+            return estimator
+        encoder.connect('notify::protection-percent', lambda *_: self.glib.idle_add(self.publish_estimate))
+        self.fec_encoder = encoder
+        if self.fec_negotiated:
+            self.glib.idle_add(self.apply_fec_mtu)
+        return aux
+
+    def apply_fec_mtu(self):
+        if not self.failed and self.fec_encoder is not None:
+            self.set_video_mtu(COMPACT_IPV6_VIDEO_MTU if self.packetization_compact else RTP_VIDEO_MTU)
+        return False
 
     def twcc_packet_sizes(self, _pad, info):
         feedback = self.packetization_feedback
@@ -1961,10 +1998,22 @@ class Sender:
             # Change the property outside of packetization on its streaming
             # pad, and skip decisions left behind by a path change.
             if not self.failed and epoch == self.packetization_epoch:
-                self.video_payloader.set_property('mtu', mtu)
-                self.glib.idle_add(self.arm_packetization_feedback, epoch, mtu, self.gst.SystemClock.obtain().get_time())
+                use_fec = self.fec_negotiated and self.fec_encoder is not None
+                payload_mtu = mtu - rs_fec.MTU_RESERVE if use_fec else mtu
+                self.video_payloader.set_property('mtu', payload_mtu)
+                self.glib.idle_add(self.arm_packetization_feedback, epoch, payload_mtu,
+                                   self.gst.SystemClock.obtain().get_time())
+                if use_fec and not self.fec_encoder.get_property('enabled'):
+                    self.fec_encoder.set_property('paced-bitrate', self.wire_budget())
+                    self.fec_encoder.set_property('enabled', True)
+                    if self.congestion.find_property('prioritize-retransmissions') is not None:
+                        self.congestion.set_property('prioritize-retransmissions', True)
+                    self.glib.idle_add(self.publish_estimate)
                 if mtu == COMPACT_IPV6_VIDEO_MTU:
                     self.glib.idle_add(self.request_keyframe)
+            elif (not self.failed and self.fec_negotiated and self.fec_encoder is not None
+                  and not self.fec_encoder.get_property('enabled')):
+                self.glib.idle_add(self.apply_fec_mtu)
             return self.gst.PadProbeReturn.REMOVE
 
         self.video_payloader.get_static_pad('sink').add_probe(self.gst.PadProbeType.IDLE, apply)
@@ -1986,7 +2035,10 @@ class Sender:
     def video_budget(self, wire_bps):
         # Match screenVideoBitrateBudget in @meeting/contracts: 12% RTP overhead and Opus.
         audio_bps = 128_000 if self.audio_enabled else 0
-        return max(100_000, wire_bps * 100 // 112 - audio_bps)
+        video = wire_bps * 100 // 112 - audio_bps
+        if self.fec_negotiated and self.fec_encoder is not None:
+            video = video * 100 // (100 + self.fec_encoder.get_property('protection-percent'))
+        return max(100_000, video)
 
     def set_video_bitrate(self, target, *, reset_rate_control=False):
         now = time.monotonic()
@@ -2020,6 +2072,8 @@ class Sender:
         if self.failed:
             return False
         target = self.wire_budget()
+        if self.fec_negotiated and self.fec_encoder is not None:
+            self.fec_encoder.set_property('paced-bitrate', target)
         if self.gpu_video is not None:
             video = self.video_budget(target)
             if 10 * video >= 11 * self.video_bitrate:
@@ -2207,6 +2261,12 @@ class Sender:
         if offer is None:
             return self.fail('GStreamer could not create an RTP offer')
         sdp = offer.sdp.as_text()
+        if self.fec_available and (protected := rs_fec.advertise_fec(sdp)) != sdp:
+            status, message = self.sdp.SDPMessage.new_from_text(protected)
+            if status == self.sdp.SDPResult.OK:
+                offer = self.webrtc.WebRTCSessionDescription.new(self.webrtc.WebRTCSDPType.OFFER, message)
+                self.fec_offered = True
+                sdp = protected
         self.peer.emit('set-local-description', offer, self.promise(
             lambda result: self.local_description_set(result, sdp)))
         return False
@@ -2246,21 +2306,27 @@ class Sender:
         answer = self.webrtc.WebRTCSessionDescription.new(self.webrtc.WebRTCSDPType.ANSWER, message)
         remote_cursor = self.cursor_offered and CURSOR_SDP_ATTRIBUTE in sdp.splitlines()
         remote_motion = self.motion_channel is not None and MOTION_SDP_ATTRIBUTE in sdp.splitlines()
+        remote_fec = self.fec_offered and rs_fec.has_fec(sdp)
         self.answer_pending = True
         self.peer.emit('set-remote-description', answer, self.promise(
-            lambda done: self.remote_description_set(done, needs_periodic_keyframe, remote_cursor, remote_motion)))
+            lambda done: self.remote_description_set(
+                done, needs_periodic_keyframe, remote_cursor, remote_motion, remote_fec)))
 
     def description_succeeded(self, promise, property_name):
         reply = promise.get_reply()
         return not (reply and reply.has_field('error')) and self.peer.get_property(property_name) is not None
 
-    def remote_description_set(self, promise, needs_periodic_keyframe, remote_cursor=False, remote_motion=False):
+    def remote_description_set(self, promise, needs_periodic_keyframe, remote_cursor=False,
+                               remote_motion=False, remote_fec=False):
         if not self.description_succeeded(promise, 'remote-description'):
             return self.fail('GStreamer could not set the RTP answer')
         self.answer_pending = False
         self.answer_received = True
         self.cursor_negotiated = remote_cursor
         self.motion_negotiated = remote_motion
+        if remote_fec:
+            self.fec_negotiated = True
+            self.apply_fec_mtu()
         if needs_periodic_keyframe:
             # A peer without PLI or FIR still needs an independent recovery point.
             self.glib.timeout_add_seconds(2, self.refresh_feedbackless_video)

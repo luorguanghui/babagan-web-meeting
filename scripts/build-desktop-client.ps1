@@ -76,7 +76,7 @@ const viteRequire = createRequire(require.resolve('vite/package.json'));
 const { build } = await import(pathToFileURL(viteRequire.resolve('esbuild')).href);
 await mkdir(resolve(output, 'apps/native-capture/dist'), { recursive: true });
 await mkdir(resolve(output, 'apps/native-capture/gstreamer'), { recursive: true });
-for (const name of ['sender.py', 'receiver.py', 'receiver_window.py', 'gpu_video.py', 'cursor_bitmap.py', 'hevc_data_channel.py']) {
+for (const name of ['sender.py', 'receiver.py', 'receiver_window.py', 'gpu_video.py', 'cursor_bitmap.py', 'hevc_data_channel.py', 'rs_fec.py']) {
   await copyFile(resolve(root, 'apps/native-capture/gstreamer', name), resolve(output, 'apps/native-capture/gstreamer', name));
 }
 await build({ entryPoints: [resolve(root, 'apps/native-capture/src/desktop-host.ts')], outfile: resolve(output, 'apps/native-capture/dist/desktop-host.js'), bundle: true, platform: 'node', format: 'esm', target: 'node24', banner: { js: 'import { createRequire } from "node:module"; const require = createRequire(import.meta.url);' }, logLevel: 'warning' });
@@ -137,7 +137,7 @@ if ($GStreamerRuntime) {
   if ($LASTEXITCODE -ne 0) { throw 'Bundled GStreamer RTP timer build failed.' }
   Copy-Item -LiteralPath (Join-Path $rtpBuild 'gstrsrtp.dll') -Destination $rtpDll -Force
   Copy-Item -Recurse -LiteralPath (Join-Path $rtpBuild 'source') -Destination (Join-Path $sources.FullName 'gst-rtp')
-  Add-Content -LiteralPath (Join-Path $payload 'THIRD-PARTY-NOTICES.txt') -Value 'GStreamer Rust RTP plug-in 0.15.4 (5d373ca68), modified by Babagan for the Windows waitable timer under MPL-2.0. Original source, patch, license and build script are in sources/gst-rtp/.'
+  Add-Content -LiteralPath (Join-Path $payload 'THIRD-PARTY-NOTICES.txt') -Value 'GStreamer Rust RTP plug-in 0.15.4 (5d373ca68), modified by Babagan for Windows pacing, bandwidth estimation and native RS-FEC under MPL-2.0. Original source, changes, license and build script are in sources/gst-rtp/.'
   $bridgeBuild = Join-Path $buildRoot 'adapter-bridge'
   New-Item -ItemType Directory -Path $bridgeBuild -Force | Out-Null
   $bridgeDll = Join-Path $payload 'apps/native-capture/gstreamer/gstbabaganadapterbridge.dll'

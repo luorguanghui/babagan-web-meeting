@@ -1,5 +1,5 @@
 diff --git a/net/rtp/src/gcc/imp.rs b/net/rtp/src/gcc/imp.rs
-index e11b86b..f8b48fa 100644
+index e11b86b..b714179 100644
 --- a/net/rtp/src/gcc/imp.rs
 +++ b/net/rtp/src/gcc/imp.rs
 @@ -30,6 +30,9 @@ use std::{
@@ -21,7 +21,7 @@ index e11b86b..f8b48fa 100644
  
  // Table1. Initial value for the adaptive threshold
  const INITIAL_DEL_VAR_TH: Duration = Duration::microseconds(12500);
-@@ -85,11 +90,18 @@ const MAX_THRESHOLD: Duration = Duration::milliseconds(600);
+@@ -85,11 +90,22 @@ const MAX_THRESHOLD: Duration = Duration::milliseconds(600);
  // From 5.5 ""Close" is defined as three standard deviations around this average"
  const STANDARD_DEVIATION_CLOSE_NUM: f64 = 3.;
  
@@ -32,7 +32,11 @@ index e11b86b..f8b48fa 100644
 +const LOSS_GROWTH_INTERVAL_WITHOUT_QUEUE: Duration = Duration::milliseconds(850);
  const LOSS_DECREASE_THRESHOLD: f64 = 0.1;
 +const LOSS_DECREASE_THRESHOLD_WITHOUT_QUEUE: f64 = 0.20;
++const INTERACTIVE_LOSS_THRESHOLD_WITHOUT_QUEUE: f64 = 0.28;
 +const SEVERE_LOSS_THRESHOLD: f64 = 0.25;
++const SEVERE_LOSS_WITHOUT_QUEUE: f64 = 0.42;
++const PACING_LOSS_WITHOUT_QUEUE: f64 = 0.35;
++const MAX_PRIORITY_RTX_PER_BATCH: usize = 3;
  const LOSS_INCREASE_THRESHOLD: f64 = 0.02;
  const LOSS_INCREASE_FACTOR: f64 = 1.05;
 +const FEEDBACK_HISTORY: std::time::Duration = std::time::Duration::from_millis(1500);
@@ -41,7 +45,7 @@ index e11b86b..f8b48fa 100644
  
  // Minimal duration between 2 updates on the lost based rate controller
  const DELAY_UPDATE_INTERVAL: Duration = Duration::milliseconds(100);
-@@ -294,16 +306,88 @@ impl Estimator {
+@@ -294,16 +310,114 @@ impl Estimator {
      }
  }
  
@@ -56,9 +60,26 @@ index e11b86b..f8b48fa 100644
 +struct FeedbackHistory {
 +    samples: VecDeque<FeedbackSample>,
 +    queue_pressure: bool,
++    interactive_loss_tolerance: bool,
 +}
 +
 +impl FeedbackHistory {
++    fn unqueued_loss_threshold(&self) -> f64 {
++        if self.interactive_loss_tolerance {
++            INTERACTIVE_LOSS_THRESHOLD_WITHOUT_QUEUE
++        } else {
++            LOSS_DECREASE_THRESHOLD_WITHOUT_QUEUE
++        }
++    }
++
++    fn severe_threshold(&self) -> f64 {
++        if self.interactive_loss_tolerance && !self.queue_pressure {
++            SEVERE_LOSS_WITHOUT_QUEUE
++        } else {
++            SEVERE_LOSS_THRESHOLD
++        }
++    }
++
 +    fn record(&mut self, sample: FeedbackSample) {
 +        while self.samples.front().is_some_and(|oldest| {
 +            self.samples.len() >= 128 || sample.time - oldest.time > FEEDBACK_HISTORY
@@ -101,7 +122,11 @@ index e11b86b..f8b48fa 100644
 +            });
 +        let recent = missing as f64 / packets as f64;
 +        let latest_loss = latest.missing as f64 / latest.packets as f64;
-+        let backoff = if latest_loss >= SEVERE_LOSS_THRESHOLD && latest.packets >= 16 {
++        // A short burst around a lossy but unqueued 20% interactive path is
++        // not enough evidence for repeated multiplicative cuts.
++        let min_packets = if self.interactive_loss_tolerance && !self.queue_pressure { 32 } else { 16 };
++        let severe = latest_loss >= self.severe_threshold() && latest.packets >= min_packets;
++        let backoff = if severe {
 +            latest_loss
 +        } else if self.samples.len() >= 3 {
 +            recent.min(latest_loss)
@@ -112,10 +137,15 @@ index e11b86b..f8b48fa 100644
 +    }
 +
 +    fn has_repeated_heavy_loss(&self) -> bool {
++        let threshold = if self.interactive_loss_tolerance && !self.queue_pressure {
++            PACING_LOSS_WITHOUT_QUEUE
++        } else {
++            SEVERE_LOSS_THRESHOLD
++        };
 +        self.samples.len() >= 2
 +            && self.samples.iter().rev().take(2).all(|sample| {
 +                sample.packets >= 32
-+                    && sample.missing as f64 >= sample.packets as f64 * SEVERE_LOSS_THRESHOLD
++                    && sample.missing as f64 >= sample.packets as f64 * threshold
 +            })
 +    }
 +}
@@ -134,7 +164,7 @@ index e11b86b..f8b48fa 100644
  
      // Estimator fields
      estimator_impl: Box<dyn EstimatorImpl>,
-@@ -354,8 +438,7 @@ impl Detector {
+@@ -354,8 +468,7 @@ impl Detector {
              /* Smallish value to hold PACKETS_RECEIVED_WINDOW packets */
              last_received_packets: BTreeMap::new(),
  
@@ -144,7 +174,7 @@ index e11b86b..f8b48fa 100644
  
              estimator_impl: estimator.to_impl(),
  
-@@ -377,10 +460,6 @@ impl Detector {
+@@ -377,10 +490,6 @@ impl Detector {
          }
      }
  
@@ -155,7 +185,7 @@ index e11b86b..f8b48fa 100644
      fn update_last_received_packets(&mut self, packet: Packet) {
          self.last_received_packets.insert(packet.seqnum, packet);
          self.evict_old_received_packets();
-@@ -473,8 +552,9 @@ impl Detector {
+@@ -473,8 +582,9 @@ impl Detector {
  
      fn update(&mut self, packets: &mut Vec<Packet>) {
          self.update_rtts(packets);
@@ -166,7 +196,7 @@ index e11b86b..f8b48fa 100644
          for pkt in packets {
              // We know feedbacks packets will arrive "soon" after the packets they are reported for or considered
              // lost so we can make the assumption that
-@@ -505,10 +585,11 @@ impl Detector {
+@@ -505,10 +615,11 @@ impl Detector {
              pkt.seqnum = seqnum;
  
              if pkt.arrival.is_zero() {
@@ -179,7 +209,7 @@ index e11b86b..f8b48fa 100644
              self.update_last_received_packets(*pkt);
  
              if self.group.arrival.is_none() {
-@@ -561,22 +642,18 @@ impl Detector {
+@@ -561,22 +672,18 @@ impl Detector {
              }
          }
  
@@ -214,15 +244,27 @@ index e11b86b..f8b48fa 100644
      }
  
      fn compare_threshold(&mut self) -> (NetworkUsage, Duration) {
-@@ -749,6 +826,7 @@ struct State {
+@@ -747,8 +854,11 @@ struct State {
+ 
+     // Implemented like a leaky bucket
      buffers: VecDeque<gst::Buffer>,
++    retransmissions: VecDeque<gst::Buffer>,
++    prioritize_retransmissions: bool,
      // Number of bits remaining from previous burst
      budget_offset: i64,
 +    loss_pacing_until: Instant,
  
      flow_return: Result<gst::FlowSuccess, gst::FlowError>,
      last_push: Instant,
-@@ -776,11 +854,18 @@ impl Default for State {
+@@ -770,17 +880,41 @@ impl Default for State {
+             estimator,
+             detector: Detector::new(estimator),
+             buffers: Default::default(),
++            retransmissions: Default::default(),
++            prioritize_retransmissions: false,
+             estimated_bitrate: DEFAULT_ESTIMATED_BITRATE,
+             last_control_op: BandwidthEstimationOp::Increase("Initial increase".into()),
+             flow_return: Err(gst::FlowError::Flushing),
              clock_entry: None,
              last_push: Instant::now(),
              budget_offset: 0,
@@ -232,6 +274,21 @@ index e11b86b..f8b48fa 100644
  }
  
  impl State {
++    fn enqueue(&mut self, buffer: gst::Buffer) {
++        // GStreamer uses an RTP-specific flag above GstBufferFlags::LAST.
++        // The C getter takes a mutable pointer but only reads the buffer flags.
++        let retransmission = self.prioritize_retransmissions && unsafe {
++            gst::ffi::gst_buffer_has_flags(
++                buffer.as_ptr().cast_mut(), gst_rtp::RTPBufferFlags::RETRANSMISSION.bits(),
++            ) != 0
++        };
++        if retransmission {
++            self.retransmissions.push_front(buffer);
++        } else {
++            self.buffers.push_front(buffer);
++        }
++    }
++
 +    fn update_loss_pacing(&mut self, now: Instant) {
 +        if self.detector.feedback.has_repeated_heavy_loss() {
 +            self.loss_pacing_until = now + LOSS_PACING_HOLD;
@@ -241,7 +298,7 @@ index e11b86b..f8b48fa 100644
      // 4. sending engine implementing a "leaky bucket"
      fn create_buffer_list(&mut self, bwe: &super::BandwidthEstimator) -> BufferList {
          let now = Instant::now();
-@@ -792,6 +877,11 @@ impl State {
+@@ -792,18 +926,37 @@ impl State {
              )
              .unwrap()
              + self.budget_offset;
@@ -251,11 +308,14 @@ index e11b86b..f8b48fa 100644
 +            budget = budget.min(self.estimated_bitrate as i64 * 4 / 1000);
 +        }
          let total_budget = budget;
-         let mut remaining = self.buffers.iter().map(|b| b.size() as f64).sum::<f64>() * 8.;
+-        let mut remaining = self.buffers.iter().map(|b| b.size() as f64).sum::<f64>() * 8.;
++        let mut remaining = self.buffers.iter().chain(self.retransmissions.iter())
++            .map(|b| b.size() as f64).sum::<f64>() * 8.;
          let total_size = remaining;
-@@ -799,8 +889,11 @@ impl State {
+ 
          let mut list_size = 0;
          let mut list = BufferList::new();
++        let mut priority_packets = 0;
  
 -        // Leak the bucket so it can hold at most 30ms of data
 -        let maximum_remaining_bits = 30. * self.estimated_bitrate as f64 / 1000.;
@@ -265,9 +325,23 @@ index e11b86b..f8b48fa 100644
 +        let maximum_backlog_ms = if loss_pacing { 100. } else { 30. };
 +        let maximum_remaining_bits = maximum_backlog_ms * self.estimated_bitrate as f64 / 1000.;
          let mut leaked = false;
-         while (budget > 0 || remaining > maximum_remaining_bits) && !self.buffers.is_empty() {
-             let buf = self.buffers.pop_back().unwrap();
-@@ -996,24 +1089,37 @@ impl State {
+-        while (budget > 0 || remaining > maximum_remaining_bits) && !self.buffers.is_empty() {
+-            let buf = self.buffers.pop_back().unwrap();
++        while budget > 0 || remaining > maximum_remaining_bits {
++            let buf = match self.retransmissions.back() {
++                Some(_) if priority_packets < MAX_PRIORITY_RTX_PER_BATCH || self.buffers.is_empty() => {
++                    priority_packets += 1;
++                    self.retransmissions.pop_back().unwrap()
++                }
++                _ => match self.buffers.pop_back() {
++                    Some(packet) => packet,
++                    None => break,
++                },
++            };
+             let n_bits = buf.size() * 8;
+ 
+             leaked = budget <= 0 && remaining > maximum_remaining_bits;
+@@ -996,24 +1149,38 @@ impl State {
      }
  
      fn loss_control(&mut self, bwe: &super::BandwidthEstimator) -> bool {
@@ -275,15 +349,16 @@ index e11b86b..f8b48fa 100644
 +        let (loss_ratio, increase_loss) = self.detector.feedback.loss_rates();
          let now = Instant::now();
 +        let queued = self.detector.feedback.queue_pressure;
++        let unqueued = self.detector.feedback.unqueued_loss_threshold();
 +        let threshold = if queued {
 +            LOSS_DECREASE_THRESHOLD
 +        } else {
 +            // Isolated loss or reordering can leave the path's capacity intact.
 +            // Retain the fast response to competing traffic that builds queues,
 +            // and still back off if delivery fails badly on a shallow queue.
-+            LOSS_DECREASE_THRESHOLD_WITHOUT_QUEUE
++            unqueued
 +        };
-+        let decrease_interval = if loss_ratio >= SEVERE_LOSS_THRESHOLD || queued {
++        let decrease_interval = if loss_ratio >= self.detector.feedback.severe_threshold() || queued {
 +            LOSS_UPDATE_INTERVAL
 +        } else {
 +            LOSS_UPDATE_INTERVAL_WITHOUT_QUEUE
@@ -297,7 +372,8 @@ index e11b86b..f8b48fa 100644
              let factor = 1. - (0.5 * loss_ratio);
  
              self.last_control_op =
-                 BandwidthEstimationOp::Decrease(format!("High loss detected ({loss_ratio:2}"));
+-                BandwidthEstimationOp::Decrease(format!("High loss detected ({loss_ratio:2}"));
++                BandwidthEstimationOp::Decrease(format!("High loss detected ({loss_ratio:.2})"));
              self.last_decrease_on_loss = now;
 -
              self.set_bitrate(
@@ -310,12 +386,12 @@ index e11b86b..f8b48fa 100644
              && (now - self.last_increase_on_loss) > LOSS_UPDATE_INTERVAL
          {
              self.last_control_op = BandwidthEstimationOp::Increase("Low loss".into());
-@@ -1024,6 +1130,22 @@ impl State {
+@@ -1024,6 +1191,22 @@ impl State {
                  (self.target_bitrate_on_loss as f64 * LOSS_INCREASE_FACTOR) as Bitrate,
                  ControllerType::Loss,
              )
 +        } else if !queued
-+            && increase_loss < LOSS_DECREASE_THRESHOLD_WITHOUT_QUEUE
++            && increase_loss < unqueued
 +            && self.detector.feedback.samples.len() >= 3
 +            && now - self.last_increase_on_loss > LOSS_GROWTH_INTERVAL_WITHOUT_QUEUE
 +        {
@@ -333,7 +409,7 @@ index e11b86b..f8b48fa 100644
          } else {
              false
          }
-@@ -1039,7 +1161,7 @@ impl State {
+@@ -1039,7 +1222,7 @@ impl State {
                  }
                  _ => (),
              },
@@ -342,7 +418,7 @@ index e11b86b..f8b48fa 100644
                  let now = Instant::now();
                  if now - self.last_decrease_on_delay > DELAY_UPDATE_INTERVAL {
                      let effective_bitrate = self.detector.effective_bitrate();
-@@ -1051,10 +1173,10 @@ impl State {
+@@ -1051,10 +1234,10 @@ impl State {
                      ));
                      self.ema.update(effective_bitrate);
                      self.last_decrease_on_delay = now;
@@ -354,7 +430,7 @@ index e11b86b..f8b48fa 100644
              NetworkUsage::Under => {
                  if let BandwidthEstimationOp::Increase(..) = self.last_control_op
                      && let Some(bitrate) = self.compute_increased_rate(bwe)
-@@ -1100,6 +1222,13 @@ impl BandwidthEstimator {
+@@ -1100,6 +1283,13 @@ impl BandwidthEstimator {
          bwe.imp().state.lock().unwrap().clock_entry =
              Some(clock.new_single_shot_id(clock.time() + dur2ts(BURST_TIME)));
  
@@ -368,7 +444,7 @@ index e11b86b..f8b48fa 100644
          self.srcpad.start_task(move || {
              let pause = || {
                  if let Some(pad) = weak_pad.upgrade() {
-@@ -1120,7 +1249,24 @@ impl BandwidthEstimator {
+@@ -1120,7 +1310,24 @@ impl BandwidthEstimator {
                  }
              };
  
@@ -394,7 +470,7 @@ index e11b86b..f8b48fa 100644
                  match err {
                      gst::ClockError::Early => (),
                      _ => {
-@@ -1134,8 +1280,17 @@ impl BandwidthEstimator {
+@@ -1134,8 +1341,17 @@ impl BandwidthEstimator {
              }
              let list = {
                  let mut state = lock_state();
@@ -413,7 +489,16 @@ index e11b86b..f8b48fa 100644
                      .unwrap();
                  state.clock_entry = Some(clock_entry);
                  state.create_buffer_list(&bwe)
-@@ -1234,6 +1389,7 @@ impl ObjectSubclass for BandwidthEstimator {
+@@ -1198,7 +1414,7 @@ impl ObjectSubclass for BandwidthEstimator {
+                     || Err(gst::FlowError::Error),
+                     |this| {
+                         let mut state = this.state.lock().unwrap();
+-                        state.buffers.push_front(buffer);
++                        state.enqueue(buffer);
+ 
+                         state.flow_return
+                     },
+@@ -1234,6 +1450,7 @@ impl ObjectSubclass for BandwidthEstimator {
                                          let mut state = this.state.lock().unwrap();
  
                                          state.detector.update(&mut packets);
@@ -421,7 +506,48 @@ index e11b86b..f8b48fa 100644
                                          let bitrate_updated_by_delay = state.delay_control(&bwe);
                                          let bitrate_updated_by_loss = state.loss_control(&bwe);
                                          let bitrate_changed = bitrate_updated_by_delay || bitrate_updated_by_loss;
-@@ -1444,8 +1600,101 @@ impl ElementImpl for BandwidthEstimator {
+@@ -1341,6 +1558,14 @@ impl ObjectImpl for BandwidthEstimator {
+                     .blurb("How to calculate the delay estimate that will be compared against the dynamic delay threshold.")
+                     .mutable_ready()
+                     .build(),
++                glib::ParamSpecBoolean::builder("prioritize-retransmissions")
++                    .blurb("Prioritize a bounded number of RTX packets within the current pace budget.")
++                    .mutable_playing()
++                    .build(),
++                glib::ParamSpecBoolean::builder("interactive-loss-tolerance")
++                    .blurb("Allow more unqueued packet loss on remote-control video before reducing the rate.")
++                    .mutable_ready()
++                    .build(),
+             ]
+         });
+ 
+@@ -1369,6 +1594,12 @@ impl ObjectImpl for BandwidthEstimator {
+                 state.estimator = value.get().unwrap();
+                 state.detector.estimator_impl = state.estimator.to_impl()
+             }
++            "prioritize-retransmissions" => {
++                self.state.lock().unwrap().prioritize_retransmissions = value.get().unwrap();
++            }
++            "interactive-loss-tolerance" => {
++                self.state.lock().unwrap().detector.feedback.interactive_loss_tolerance = value.get().unwrap();
++            }
+             _ => unimplemented!(),
+         }
+     }
+@@ -1391,6 +1622,12 @@ impl ObjectImpl for BandwidthEstimator {
+                 let state = self.state.lock().unwrap();
+                 state.estimator.to_value()
+             }
++            "prioritize-retransmissions" => {
++                self.state.lock().unwrap().prioritize_retransmissions.to_value()
++            }
++            "interactive-loss-tolerance" => {
++                self.state.lock().unwrap().detector.feedback.interactive_loss_tolerance.to_value()
++            }
+             _ => unimplemented!(),
+         }
+     }
+@@ -1444,8 +1681,137 @@ impl ElementImpl for BandwidthEstimator {
  
  #[cfg(test)]
  mod tests {
@@ -481,8 +607,44 @@ index e11b86b..f8b48fa 100644
 +    fn severe_loss_can_back_off_without_waiting_for_a_queue_baseline() {
 +        let start = Instant::now();
 +        let mut history = FeedbackHistory::default();
-+        report(&mut history, start, 0, 100, 35, 21);
++        report(&mut history, start, 0, 100, 50, 21);
 +        assert!(history.loss_rates().0 > LOSS_DECREASE_THRESHOLD_WITHOUT_QUEUE);
++    }
++
++    #[test]
++    fn around_twenty_percent_loss_and_a_noisy_report_do_not_reduce_an_unqueued_link() {
++        let start = Instant::now();
++        let mut history = FeedbackHistory { interactive_loss_tolerance: true, ..Default::default() };
++        report(&mut history, start, 0, 200, 40, 20);
++        report(&mut history, start, 250, 200, 43, 20);
++        report(&mut history, start, 500, 75, 24, 21);
++        assert!(!history.queue_pressure);
++        assert!(history.loss_rates().0 < history.unqueued_loss_threshold());
++        assert!(!history.has_repeated_heavy_loss());
++    }
++
++    #[test]
++    fn rtx_priority_keeps_media_order_and_the_same_pace_budget() {
++        gst::init().unwrap();
++        let element: super::super::BandwidthEstimator = gst::glib::Object::new();
++        let mut state = State {
++            prioritize_retransmissions: true,
++            last_push: Instant::now() - std::time::Duration::from_millis(10),
++            ..State::default()
++        };
++        for (index, retransmission) in [false, false, true, true, true, true].into_iter().enumerate() {
++            let mut buffer = gst::Buffer::with_size(100).unwrap();
++            let packet = buffer.get_mut().unwrap();
++            packet.set_offset(index as u64);
++            if retransmission {
++                packet.set_flags(gst::BufferFlags::from_bits_retain(
++                    gst_rtp::RTPBufferFlags::RETRANSMISSION.bits(),
++                ));
++            }
++            state.enqueue(buffer);
++        }
++        let sent: Vec<_> = state.create_buffer_list(&element).iter().map(|packet| packet.offset()).collect();
++        assert_eq!(sent, [2, 3, 4, 0, 1, 5]);
 +    }
 +
 +    #[test]
@@ -596,9 +758,26 @@ index 0000000..8860ff7
 +    }
 +}
 diff --git a/net/rtp/src/lib.rs b/net/rtp/src/lib.rs
+index 4aa227a..434f9ea 100644
 --- a/net/rtp/src/lib.rs
 +++ b/net/rtp/src/lib.rs
-@@ -116,7 +116,7 @@
+@@ -24,6 +24,7 @@ mod utils;
+ 
+ mod gcc;
+ mod rtpbin2;
++mod rsfec;
+ 
+ mod audio_discont;
+ mod baseaudiopay;
+@@ -52,6 +53,7 @@ mod tests;
+ fn plugin_init(plugin: &gst::Plugin) -> Result<(), glib::BoolError> {
+     gcc::register(plugin)?;
+     rtpbin2::register(plugin)?;
++    rsfec::register(plugin)?;
+ 
+     #[cfg(feature = "doc")]
+     {
+@@ -116,7 +118,7 @@ gst::plugin_define!(
      rsrtp,
      env!("CARGO_PKG_DESCRIPTION"),
      plugin_init,
