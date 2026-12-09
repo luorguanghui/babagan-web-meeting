@@ -1,5 +1,6 @@
 import sys
 import unittest
+from itertools import product
 from pathlib import Path
 from threading import Event, Thread
 from unittest.mock import Mock
@@ -157,6 +158,7 @@ class ReceiverTests(unittest.TestCase):
         receiver.video_output_queue = Mock()
         receiver.fec_decoder = None
         receiver.video_ssrc = 42
+        receiver.video_nack = True
         video_buffer, audio_buffer = Mock(), Mock()
         receiver.jitter = {42: (video_buffer, FrameTiming()), 43: (audio_buffer, FrameTiming())}
         receiver.interactive_playout = False
@@ -164,6 +166,8 @@ class ReceiverTests(unittest.TestCase):
         receiver.command({'type': 'interactive-playout', 'enabled': True})
         video_buffer.set_property.assert_any_call('latency', 160)
         video_buffer.set_property.assert_any_call('drop-on-latency', True)
+        video_buffer.set_property.assert_any_call('do-retransmission', True)
+        video_buffer.set_property.assert_any_call('rtx-next-seqnum', False)
         receiver.video.set_property.assert_called_with('sync', False)
         receiver.video_input_queue.set_property.assert_called_once_with('max-size-time', 48_000_000)
         receiver.video_output_queue.set_property.assert_any_call('max-size-buffers', 1)
@@ -174,7 +178,7 @@ class ReceiverTests(unittest.TestCase):
         receiver.configure_video_playout()
         self.assertIn(('ts-offset', -30_000_000), [call.args for call in receiver.video.set_property.call_args_list])
         receiver.video.set_property.assert_called_with('sync', True)
-        video_buffer.set_property.assert_any_call('latency', 80)
+        video_buffer.set_property.assert_any_call('latency', 120)
         receiver.audio_output.set_property.assert_not_called()
         audio_buffer.set_property.assert_not_called()
 
@@ -186,15 +190,17 @@ class ReceiverTests(unittest.TestCase):
         receiver.video_input_queue.set_property.assert_called_with('max-size-time', 80_000_000)
         audio_buffer.set_property.assert_not_called()
 
-    def test_h26x_depayloader_assembles_access_units_and_waits_for_recovery(self):
-        for codec in ('H264', 'H265'):
-            with self.subTest(codec=codec):
+    def test_h26x_assembles_access_units_and_applies_negotiated_feedback(self):
+        for codec, nack in product(('H264', 'H265'), (True, None)):
+            with self.subTest(codec=codec, nack=nack):
                 receiver = Receiver.__new__(Receiver)
                 receiver.gst = Mock(MSECOND=1_000_000)
                 receiver.glib = Mock()
                 receiver.audio_output = None
                 receiver.interactive_playout = False
-                receiver.jitter = {}
+                receiver.fec_decoder = None
+                jitterbuffer = Mock()
+                receiver.jitter = {42: (jitterbuffer, FrameTiming())}
                 receiver.video_overlay = Mock()
                 receiver.window = Mock()
                 receiver.catalog = DecoderCatalog(lambda _: True)
@@ -202,7 +208,9 @@ class ReceiverTests(unittest.TestCase):
                 receiver.make = lambda name: elements.setdefault(name, Mock())
                 receiver.link_track = Mock()
 
-                receiver.attach_video(Mock(), codec, Mock())
+                caps = Mock()
+                caps.get_value.side_effect = {'ssrc': 42, 'rtcp-fb-nack': nack, 'rtcp-fb-nack-pli': True}.get
+                receiver.attach_video(Mock(), codec, caps)
 
                 fmt = codec.lower()
                 depay = elements[f'rtp{fmt}depay']
@@ -211,6 +219,11 @@ class ReceiverTests(unittest.TestCase):
                 receiver.gst.Caps.from_string.assert_called_once_with(f'video/x-{fmt},alignment=au')
                 chain = receiver.link_track.call_args.args[1]
                 self.assertEqual(chain[1:4], [depay, elements['capsfilter'], elements[f'{fmt}parse']])
+                if nack:
+                    jitterbuffer.set_property.assert_any_call('do-retransmission', True)
+                else:
+                    self.assertNotIn(('do-retransmission', True),
+                                     [call.args for call in jitterbuffer.set_property.call_args_list])
 
     def test_batches_transport_feedback_for_the_active_rtp_session(self):
         receiver = Receiver.__new__(Receiver)

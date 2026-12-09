@@ -20,6 +20,7 @@ TWCC_FEEDBACK_INTERVAL_MS = 250
 PLAYOUT_LATENCY_MS = 80
 SYNC_VIDEO_QUEUE_MS = 160
 SYNC_VIDEO_QUEUE_FRAMES = 12
+SYNC_INTERACTIVE_VIDEO_REPAIR_MS = 120
 INTERACTIVE_VIDEO_REPAIR_MS = 160
 INTERACTIVE_VIDEO_QUEUE_MS = 48
 INTERACTIVE_VIDEO_AUDIO_LEAD_MS = 30
@@ -270,6 +271,7 @@ class Receiver:
         self.keyframe_retry = None
         self.video_transceiver = None
         self.video_ssrc = None
+        self.video_nack = False
         self.decoded_frames = 0
         self.frame_size = None
         self.decode_timing = FrameTiming()
@@ -446,6 +448,7 @@ class Receiver:
 
     def attach_video(self, pad, codec, caps):
         self.video_ssrc = caps.get_value('ssrc')
+        self.video_nack = caps.get_value('rtcp-fb-nack') is True
         self.video = self.make('d3d11videosink')
         self.video.set_property('enable-navigation-events', False)
         self.video.set_property('force-aspect-ratio', True)
@@ -602,7 +605,19 @@ class Receiver:
         entry = self.jitter.get(self.video_ssrc)
         if entry is not None:
             jitterbuffer, _ = entry
-            jitterbuffer.set_property('latency', INTERACTIVE_VIDEO_REPAIR_MS if immediate else PLAYOUT_LATENCY_MS)
+            latency = PLAYOUT_LATENCY_MS
+            if immediate:
+                latency = INTERACTIVE_VIDEO_REPAIR_MS
+            elif self.interactive_playout and self.video_nack:
+                latency = SYNC_INTERACTIVE_VIDEO_REPAIR_MS
+            jitterbuffer.set_property('latency', latency)
+            if self.video_nack:
+                # The bundled webrtcbin can leave RTX disabled when the SSRC
+                # is first mapped. Apply the negotiated video feedback here.
+                jitterbuffer.set_property('do-retransmission', True)
+                # Screen frames arrive in bursts. Request observed sequence
+                # gaps without predicting a missing packet between frames.
+                jitterbuffer.set_property('rtx-next-seqnum', False)
             # Bound stale RTP if the decoder itself cannot keep up.
             jitterbuffer.set_property('drop-on-latency', True)
             self.configure_fec_rtx()
