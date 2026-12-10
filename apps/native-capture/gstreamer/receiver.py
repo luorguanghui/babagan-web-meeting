@@ -11,7 +11,7 @@ if __name__ == '__main__' and sys.flags.isolated:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from sender import (CONTROL_LABEL, MOTION_LABEL, MAX_COMMAND_BYTES, MAX_REMOTE_CONTROL_MESSAGE_LENGTH,
-                    MAX_REMOTE_MOTION_MESSAGE_LENGTH, TWCC_URI, ice_uris, load_gstreamer)
+                    MAX_REMOTE_MOTION_MESSAGE_LENGTH, TWCC_URI, ice_pair_path, ice_uris, load_gstreamer)
 from receiver_window import CURSORS, ReceiverWindow
 import rs_fec
 
@@ -25,6 +25,8 @@ INTERACTIVE_VIDEO_REPAIR_MS = 160
 INTERACTIVE_VIDEO_QUEUE_MS = 48
 INTERACTIVE_VIDEO_AUDIO_LEAD_MS = 30
 KEYFRAME_RETRY_MS = 500
+RTX_RETRY_SAMPLE_MS = 500
+DEFAULT_RTX_RETRY = (-1, -1, -1)
 
 
 class DecoderCatalog:
@@ -146,6 +148,34 @@ class PlaybackTiming:
                     self.freeze_seconds += elapsed
             self.intervals.extend([elapsed / frames] * min(frames, self.intervals.maxlen))
         self.last = now
+
+
+class RtxRetry:
+    """Fit another repair attempt before playout on persistently lossy video."""
+
+    def __init__(self):
+        self.previous = None
+        self.repair_hold = 0
+
+    def update(self, pushed, repaired, lost, rtt_ms, latency_ms, jitter_ms=0):
+        current = pushed, repaired, lost
+        previous, self.previous = self.previous, current
+        if previous is None or any(new < old for new, old in zip(current, previous)):
+            self.repair_hold = 0
+            return DEFAULT_RTX_RETRY
+        received, recovered, missing = (new - old for new, old in zip(current, previous))
+        packets = received + missing
+        # Successful RTX and expired gaps measure repair pressure without counting duplicate NACKs.
+        threshold = 15 if self.repair_hold else 20
+        if recovered > 0 and packets >= 64 and (recovered + missing) * 1000 >= packets * threshold:
+            self.repair_hold = 3
+        else:
+            self.repair_hold = max(0, self.repair_hold - 1)
+        period = latency_ms - rtt_ms - 2 * jitter_ms
+        interval = min(40, rtt_ms // 2, period)
+        if self.repair_hold and interval >= 25 and rtt_ms * 2 + 25 >= latency_ms:
+            return interval, period, 3
+        return DEFAULT_RTX_RETRY
 
 
 class RtpFrameRecovery:
@@ -279,6 +309,10 @@ class Receiver:
         self.video_frames = VideoFrameTiming()
         self.video_recovery = RtpFrameRecovery()
         self.jitter = {}
+        self.video_rtx_retry = RtxRetry()
+        self.video_rtx_buffer = None
+        self.video_rtx_path = None
+        self.video_rtx_settings = DEFAULT_RTX_RETRY
         self.interactive_playout = False
         self.remote_control_active = False
         self.visible = False
@@ -302,6 +336,7 @@ class Receiver:
             self.window.close()
             raise RuntimeError('GStreamer receiver could not start')
         self.playback_sampling = self.glib.timeout_add(16, self.sample_playback)
+        self.rtx_sampling = self.glib.timeout_add(RTX_RETRY_SAMPLE_MS, self.sample_video_rtx)
 
     def make(self, name):
         element = self.gst.ElementFactory.make(name)
@@ -662,6 +697,45 @@ class Receiver:
             entry[0].set_property('rtx-delay-reorder', rs_fec.REPAIR_REORDER_PACKETS if wait_for_parity else 3)
         return False
 
+    @staticmethod
+    def set_rtx_retry(buffer, settings):
+        timeout, period, retries = settings
+        buffer.set_property('rtx-retry-timeout', timeout)
+        buffer.set_property('rtx-retry-period', period)
+        buffer.set_property('rtx-max-retries', retries)
+
+    def video_ice_path(self):
+        rtp = self.video_transceiver.get_property('receiver') if self.video_transceiver is not None else None
+        dtls = rtp.get_property('transport') if rtp is not None else None
+        ice = dtls.get_property('transport') if dtls is not None else None
+        return ice_pair_path(ice.get_selected_candidate_pair()) if ice is not None else None
+
+    def sample_video_rtx(self):
+        entry = None
+        if self.remote_control_active and self.video_nack and self.fec_decoder is not None:
+            entry = self.jitter.get(self.video_ssrc)
+        buffer = entry[0] if entry else None
+        path = self.video_ice_path() if buffer is not None else None
+        if buffer is not self.video_rtx_buffer or path != self.video_rtx_path:
+            if self.video_rtx_buffer is not None and self.video_rtx_settings != DEFAULT_RTX_RETRY:
+                self.set_rtx_retry(self.video_rtx_buffer, DEFAULT_RTX_RETRY)
+            self.video_rtx_buffer = buffer
+            self.video_rtx_path = path
+            self.video_rtx_settings = DEFAULT_RTX_RETRY
+            self.video_rtx_retry = RtxRetry()
+        if buffer is not None and path is not None:
+            stats = buffer.get_property('stats')
+            if stats is None:
+                return True
+            settings = self.video_rtx_retry.update(
+                stats.get_value('num-pushed'), stats.get_value('rtx-success-count'), stats.get_value('num-lost'),
+                stats.get_value('rtx-rtt') // self.gst.MSECOND, buffer.get_property('latency'),
+                stats.get_value('avg-jitter') // self.gst.MSECOND)
+            if settings != self.video_rtx_settings:
+                self.set_rtx_retry(buffer, settings)
+                self.video_rtx_settings = settings
+        return True
+
     def measure_jitter(self, _pad, info, timing, ssrc, entering):
         buffer = info.get_buffer()
         ok, packet = self.rtp.RTPBuffer.map(buffer, self.gst.MapFlags.READ)
@@ -864,6 +938,7 @@ class Receiver:
 
     def close(self):
         self.glib.source_remove(self.playback_sampling)
+        self.glib.source_remove(self.rtx_sampling)
         self.stop_keyframe_retry(force=True)
         self.pipeline.set_state(self.gst.State.NULL)
         self.bus.remove_signal_watch()

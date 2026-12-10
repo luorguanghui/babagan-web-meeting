@@ -9,10 +9,10 @@ use std::{
 };
 
 use super::wire::{
-    Decoder, Encoder, MAX_PROTECTION_PERCENT, MIN_REPAIR_BITRATE, MediaPacket, PacketId, REPAIR_PT, VIDEO_PT,
+    Decoder, Encoder, MAX_PROTECTION_PERCENT, MIN_REPAIR_BITRATE, MediaPacket, PacketId, Protection,
+    REPAIR_PT, VIDEO_PT,
 };
 
-const BASE_PROTECTION_PERCENT: u32 = 7;
 const FEEDBACK_AGE: Duration = Duration::from_millis(900);
 const MAX_FEEDBACK_REPORTS: usize = 32;
 // Sender.attach_track negotiates TWCC with this id. The RTP session fills the sequence.
@@ -24,7 +24,7 @@ struct Feedback {
 }
 
 impl Feedback {
-    fn observe(&mut self, now: Instant, total: usize, lost: usize) -> Option<u32> {
+    fn observe(&mut self, now: Instant, total: usize, lost: usize) -> Option<Protection> {
         if total == 0 {
             return None;
         }
@@ -36,22 +36,21 @@ impl Feedback {
         self.reports.push_back((now, total, lost));
         if total >= 32 && lost * 100 >= total * 14 {
             // Let a well-sampled burst raise protection on its first report.
-            return Some(MAX_PROTECTION_PERCENT);
+            return Some(Protection::MAX);
         }
         let (total, lost) = self.reports.iter().fold((0, 0), |(t, l), (_, n, m)| (t + n, l + m));
         if total < 24 {
             return None;
         }
-        // Reserve parity in proportion to measured primary-packet loss. Both the
-        // protected media and its parity are charged to the existing RTP pacer.
-        Some((BASE_PROTECTION_PERCENT + (200 * lost / total) as u32).min(MAX_PROTECTION_PERCENT))
+        Some(Protection::from_loss(total, lost))
     }
 }
 
 struct State {
     enabled: bool,
     decode: bool,
-    percent: u32,
+    protection: Protection,
+    keyframe_pts: u64,
     paced_bitrate: u32,
     repair_fits: bool,
     feedback: Feedback,
@@ -68,7 +67,8 @@ impl Default for State {
         Self {
             enabled: false,
             decode: false,
-            percent: BASE_PROTECTION_PERCENT,
+            protection: Protection::BASE,
+            keyframe_pts: u64::MAX,
             paced_bitrate: 2_500_000,
             repair_fits: true,
             feedback: Feedback::default(),
@@ -84,7 +84,7 @@ impl Default for State {
 
 impl State {
     fn effective_percent(&self) -> u32 {
-        if self.repair_fits { self.percent } else { 0 }
+        if self.repair_fits { self.protection.budget() } else { 0 }
     }
 
     fn set_paced_bitrate(&mut self, bps: u32) {
@@ -171,7 +171,7 @@ impl RtpRsFec {
                 .map(|p| make_rtp(p.id, VIDEO_PT, p.marker, &p.payload, &buffer))
                 .collect()
         } else {
-            let percent = state.percent;
+            let protection = state.protection;
             let pace = state.paced_bitrate;
             let now = Instant::now();
             let repairs = if retransmission {
@@ -179,7 +179,8 @@ impl RtpRsFec {
                 state.rtx_repair_packets += u64::from(repair.is_some());
                 repair.into_iter().collect()
             } else {
-                state.encoder.media(now, &media, percent, pace)
+                let keyframe = buffer.pts().is_some_and(|pts| pts.nseconds() == state.keyframe_pts);
+                state.encoder.media(now, &media, protection, keyframe, pace)
             };
             state.fec_packets += repairs.len() as u64;
             repairs.into_iter()
@@ -223,8 +224,8 @@ impl RtpRsFec {
         }).fold((0, 0), |(t, l), missing| (t + 1, l + usize::from(missing)));
         let mut state = self.state.lock().unwrap();
         let previous = state.effective_percent();
-        if let Some(percent) = state.feedback.observe(Instant::now(), total, lost) {
-            state.percent = percent;
+        if let Some(protection) = state.feedback.observe(Instant::now(), total, lost) {
+            state.protection = protection;
         }
         if previous != state.effective_percent() {
             drop(state);
@@ -250,6 +251,7 @@ impl ObjectSubclass for RtpRsFec {
                     let mut state = this.state.lock().unwrap();
                     state.encoder.clear_block();
                     state.decoder = Decoder::default();
+                    state.keyframe_pts = u64::MAX;
                 }
                 gst::Pad::event_default(pad, parent, event)
             }))
@@ -280,7 +282,8 @@ impl ObjectImpl for RtpRsFec {
             glib::ParamSpecUInt::builder("paced-bitrate").minimum(1).default_value(2_500_000)
                 .mutable_playing().build(),
             glib::ParamSpecUInt::builder("protection-percent").maximum(MAX_PROTECTION_PERCENT)
-                .default_value(BASE_PROTECTION_PERCENT).read_only().build(),
+                .default_value(Protection::BASE.budget()).read_only().build(),
+            glib::ParamSpecUInt64::builder("keyframe-pts").default_value(u64::MAX).mutable_playing().build(),
             glib::ParamSpecUInt64::builder("fec-packets").read_only().build(),
             glib::ParamSpecUInt64::builder("rtx-repair-packets").read_only().build(),
             glib::ParamSpecUInt64::builder("recovered-packets").read_only().build(),
@@ -296,6 +299,7 @@ impl ObjectImpl for RtpRsFec {
             "decode" => state.decode = value.get().unwrap(),
             "enabled" => state.enabled = value.get().unwrap(),
             "paced-bitrate" => state.set_paced_bitrate(value.get().unwrap()),
+            "keyframe-pts" => state.keyframe_pts = value.get().unwrap(),
             _ => unreachable!(),
         }
         if previous != state.effective_percent() {
@@ -311,6 +315,7 @@ impl ObjectImpl for RtpRsFec {
             "enabled" => state.enabled.to_value(),
             "paced-bitrate" => state.paced_bitrate.to_value(),
             "protection-percent" => state.effective_percent().to_value(),
+            "keyframe-pts" => state.keyframe_pts.to_value(),
             "fec-packets" => state.fec_packets.to_value(),
             "rtx-repair-packets" => state.rtx_repair_packets.to_value(),
             "recovered-packets" => state.recovered_packets.to_value(),
@@ -350,18 +355,57 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_keyframe_uses_saved_parity_to_repair_two_fragments_without_a_round_trip() {
+        let now = Instant::now();
+        let mut feedback = Feedback::default();
+        for report in 0..3 {
+            feedback.observe(now + Duration::from_millis(report * 250), 100, 4);
+        }
+        let protection = feedback.observe(now + Duration::from_millis(750), 100, 4).unwrap();
+        assert_eq!(protection, Protection { delta: 19, keyframe: 26 });
+        let mut encoder = Encoder::default();
+        let mut decoder = Decoder::default();
+        let mut repaired = Vec::new();
+
+        for frame in 0..4 {
+            let at = now + Duration::from_millis(800 + frame * 17);
+            let keyframe = frame == 3;
+            for fragment in 0..14 {
+                let packet = MediaPacket {
+                    id: PacketId {
+                        ssrc: 7,
+                        timestamp: 90_000 + frame as u32 * 1_500,
+                        sequence: (frame * 14 + fragment) as u16,
+                    },
+                    marker: fragment == 13,
+                    payload: &[fragment as u8; 1100],
+                };
+                if !keyframe || !matches!(fragment, 2 | 5) {
+                    decoder.media(at, &packet);
+                }
+                for parity in encoder.media(at, &packet, protection, keyframe, 10_000_000) {
+                    repaired.extend(decoder.parity(at, parity.id, &parity.bytes));
+                }
+            }
+        }
+
+        assert_eq!(repaired.len(), 2);
+        assert_eq!((repaired[0].id.sequence, repaired[1].id.sequence), (44, 47));
+    }
+
+    #[test]
     fn repairs_twenty_percent_within_the_wire_budget() {
         let now = Instant::now();
         let mut history = Feedback::default();
-        assert_eq!(history.observe(now, 150, 0), Some(BASE_PROTECTION_PERCENT));
+        assert_eq!(history.observe(now, 150, 0), Some(Protection::BASE));
         let spike = now + Duration::from_millis(250);
-        assert_eq!(history.observe(spike, 100, 20), Some(MAX_PROTECTION_PERCENT));
-        assert_eq!(history.observe(spike + FEEDBACK_AGE * 2, 100, 0), Some(BASE_PROTECTION_PERCENT));
+        assert_eq!(history.observe(spike, 100, 20), Some(Protection::MAX));
+        assert_eq!(history.observe(spike + FEEDBACK_AGE * 2, 100, 0), Some(Protection::BASE));
     }
 
     #[test]
     fn the_encoder_keeps_its_budget_when_parity_cannot_fit_in_the_repair_window() {
-        let mut state = State { percent: MAX_PROTECTION_PERCENT, ..State::default() };
+        let mut state = State { protection: Protection::MAX, ..State::default() };
         state.set_paced_bitrate(1_400_000);
         assert_eq!(state.effective_percent(), 0);
         state.set_paced_bitrate(MIN_REPAIR_BITRATE + 10_000);
