@@ -571,10 +571,9 @@ export class PersonalRemoteSession {
       sendAnswer: (_to, sdp, generation) => this.sendDescription('answer', sdp, generation),
       sendIce: (_to, candidate, generation) => this.sendIce(candidate, generation),
       sendMediaReady: (_to, generation) => {
-        if (!this.send({ type: 'media-ready', sessionId, generation })) return false;
         this.mediaReady = true;
+        this.send({ type: 'media-ready', sessionId, generation });
         queueMicrotask(update);
-        return true;
       },
       sendRetry: () => this.send({ type: 'retry', sessionId }),
       sendRouteRetry: (_to, iceRestartGeneration, route) => this.send({ type: 'retry', sessionId, iceRestartGeneration, route }),
@@ -586,7 +585,6 @@ export class PersonalRemoteSession {
     }, this.iceServers, {
       iceTransportPolicy: this.iceTransportPolicy,
       allowProjectMedia: false,
-      recoverDirectViaTurn: () => !this.networkPaused && !this.desktopLocked,
       attachRemoteControl: (channel, pc, getStream, options) => remote.attach(channel, pc, getStream, options),
       isRemoteControlEngaged: remote.isEngagedOn,
       onMediaRecovery: (reason, generation) => this.log.record('media-recovery', { reason, generation }),

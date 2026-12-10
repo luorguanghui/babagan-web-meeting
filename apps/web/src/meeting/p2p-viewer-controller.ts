@@ -27,7 +27,6 @@ import {
   stripHandoverIceCandidates, supportsQualityHandover, supportsRouteHandover, withDefaultIceMediaLine
 } from './p2p-ice.js';
 import { viewerLinkKey, type ScreenQualitySource } from './screen-share-quality.js';
-import { sameCounter } from './webrtc-stats.js';
 import { iceElapsedMs, incrementIceCounter, type ScreenIceAttemptReason,
   type ScreenIcePolicyReason, type ScreenIceRetryReason } from './screen-ice-diagnostics.js';
 import { configureOpusSdp } from './p2p-share-controller.js';
@@ -53,11 +52,6 @@ const P2P_QUALITY_PROBE_SAMPLE_LIMIT = 3;
 const P2P_QUALITY_FIRST_PROBE_MS = 12_000;
 const P2P_QUALITY_COOLDOWN_MS = 120_000;
 const P2P_QUALITY_COMPARISON_MS = 8_000;
-const TURN_RECOVERY_DIRECT_FPS = 12;
-const TURN_RECOVERY_RELAY_FPS = 18;
-const TURN_RECOVERY_SLOW_MS = 3_000;
-const TURN_RECOVERY_READY_MS = 2_000;
-const TURN_RECOVERY_RETRY_MS = 30_000;
 const P2P_EARLY_ICE_MAX_CANDIDATES = 32;
 const P2P_RECENT_OFFER_LIMIT = 64;
 const P2P_ROUTE_RETRY_INTERVAL_MS = 2_000;
@@ -74,7 +68,7 @@ const P2P_AUTO_RETRY_DELAYS_MS = [2_000, 30_000, 60_000] as const;
 export interface P2pViewerSignaling extends PunchHooks {
   sendAnswer(to: string, sdp: string, generation?: string): void;
   sendIce(to: string, candidate: string | null, generation?: string): void;
-  sendMediaReady(to: string, generation?: string): boolean | void;
+  sendMediaReady(to: string, generation?: string): void;
   sendRetry(to: string): void;
   sendRouteRetry?(to: string, generation: string, route: P2pRecoveryRoute): boolean;
   supportsHandover?(): boolean;
@@ -92,8 +86,6 @@ export interface P2pViewerControllerDependencies {
   attachRemoteControl?: (channel: ViewerControlChannel, pc: ViewerControlPeer, getStream: () => MediaStream | undefined,
     options?: { supportsLocalCursor?: boolean; motionChannel?: ViewerControlChannel; initialAvailability?: boolean }) => () => void;
   isRemoteControlEngaged?: (peer: ViewerControlPeer) => boolean;
-  /** Whether this session currently allows automatic recovery over TURN. */
-  recoverDirectViaTurn?: () => boolean;
   /** Check AV1 decoding performance before accepting screen video on Android. */
   preferEfficientAv1?: boolean;
   /** WebView2 can use WebCodecs when its native RTP answer rejects HEVC. */
@@ -132,10 +124,6 @@ interface ViewerPcSession {
   qualityPair?: string;
   qualityDegradedSamples?: number;
   qualityDegradedSince?: number;
-  lastTurnHealth?: P2pMediaHealth;
-  slowDirectVideoMs?: number;
-  healthyVideoMs?: number;
-  nextTurnRecoveryAt?: number;
   initialRelayTimer?: ReturnType<typeof setTimeout>;
   lastDirectMediaAt?: number;
   nextPunchAttemptAt?: number;
@@ -218,7 +206,7 @@ interface ViewerHandover {
   directRetry?: DirectRetry;
   retryAfterTurn?: DirectRetry;
   quality?: QualityHandover;
-  turnSwitch?: 'manual' | 'degraded';
+  manualTurn?: true;
 }
 
 interface QualityRoute {
@@ -270,7 +258,6 @@ export class P2pViewerController {
   private readonly getPlaybackElement?: () => HTMLVideoElement | null;
   private readonly attachRemoteControl?: P2pViewerControllerDependencies['attachRemoteControl'];
   private readonly isRemoteControlEngaged?: P2pViewerControllerDependencies['isRemoteControlEngaged'];
-  private readonly recoverDirectViaTurn?: () => boolean;
   private readonly createPeerConnection: (iceServers: RTCIceServer[], policy: RTCIceTransportPolicy) => RTCPeerConnection;
   private readonly nativeReceiver: () => ClientHost | undefined;
   private nativeReceiverFailed = false;
@@ -327,7 +314,6 @@ export class P2pViewerController {
     this.getPlaybackElement = dependencies.getPlaybackElement;
     this.attachRemoteControl = dependencies.attachRemoteControl;
     this.isRemoteControlEngaged = dependencies.isRemoteControlEngaged;
-    this.recoverDirectViaTurn = dependencies.recoverDirectViaTurn;
     this.onFallbackRequested = dependencies.onFallbackRequested;
     this.onPeerRecovery = dependencies.onPeerRecovery;
     this.onMediaRecovery = dependencies.onMediaRecovery;
@@ -366,7 +352,7 @@ export class P2pViewerController {
         || handover.base.generation !== handoverBase || handover.route !== advertisedRoute
         || handover.attemptId !== handoverAttemptId(sdp)
         || !!handover.quality?.nativeOnly !== isNativeOnlyHandover(sdp)
-        || !this.canHandover(handover.base, !!handover.turnSwitch) || !this.recordNewOffer(generation)) return;
+        || !this.canHandover(handover.base, handover.manualTurn) || !this.recordNewOffer(generation)) return;
       const candidate = this.createSession('remote-offer', generation, handover.route, sdp);
       candidate.supportsHandover = supportsRouteHandover(sdp);
       candidate.supportsHandoverAttempts = supportsHandoverAttempts(sdp);
@@ -381,11 +367,7 @@ export class P2pViewerController {
       return;
     }
     if (advertisedRoute === 'ipv6-direct' || (generation !== undefined && !this.recordNewOffer(generation))) return;
-    if (handover && this.session?.mediaReadySent) {
-      if (handover.turnSwitch !== 'degraded') return;
-      // An ordinary replacement can overtake the optional TURN probe.
-      this.clearHandover();
-    }
+    if (handover && this.session?.mediaReadySent) return;
     const precedingSession = this.session;
     const requestedRoute = this.desiredRoute;
     const followingIpv4 = requestedRoute === 'ipv4-direct'
@@ -718,33 +700,29 @@ export class P2pViewerController {
     if (this.iceTransportPolicy === 'relay') return 'pinned';
     const session = this.session;
     if (!session?.mediaReadySent || (this.state !== 'p2p' && this.state !== 'turn')) return;
-    if (this.handover?.turnSwitch) return 'switching';
+    if (this.handover?.manualTurn) return 'switching';
     if (session.iceTransportPolicy !== 'relay' && !this.canHandover(session, true)) return;
     return this.turnSwitchFailed ? 'failed' : 'available';
   }
 
   requestTurnSwitch(): void {
-    this.startTurnSwitch('manual');
-  }
-
-  private startTurnSwitch(mode: NonNullable<ViewerHandover['turnSwitch']>): boolean {
     const session = this.session;
     const state = this.getTurnSwitchState();
-    if (!session || (state !== 'available' && state !== 'failed')) return false;
+    if (!session || (state !== 'available' && state !== 'failed')) return;
     // A timed-out attempt can still occupy the sender's alternate slot if signaling was offline.
     if ((this.handover || session.iceTransportPolicy !== 'relay') && !this.sendHandoverSelection(session)) {
       this.turnSwitchFailed = true;
       this.emit();
-      return false;
+      return;
     }
     this.clearHandover();
     this.turnSwitchFailed = false;
     if (session.iceTransportPolicy === 'relay') {
       this.setIceTransportPolicy('relay');
       this.emit();
-      return true;
+      return;
     }
-    return this.beginHandover(session, 'turn', false, undefined, undefined, mode);
+    this.beginHandover(session, 'turn', false, undefined, undefined, true);
   }
 
   /** Requests an immediate handover to the LiveKit SFU path. */
@@ -1082,11 +1060,6 @@ export class P2pViewerController {
         ? session.stream !== undefined && health.framesDecoded > 0 : project ? project.renderedFrames > 0 : session.videoTrack !== undefined
         && !session.videoTrack.muted && health.bytesReceived > 0 && health.framesDecoded > 0;
       const progressed = health.framesDecoded > session.lastFramesDecoded;
-      if (this.recoverDirectViaTurn?.() && !project) this.observeTurnHealth(session, health);
-      else if (session.lastTurnHealth) {
-        session.lastTurnHealth = undefined;
-        session.slowDirectVideoMs = session.healthyVideoMs = 0;
-      }
       if (this.background === session) {
         session.interactivePlayout?.reset();
         session.lastFramesDecoded = health.framesDecoded;
@@ -1094,11 +1067,7 @@ export class P2pViewerController {
         if (hasDecodedVideo && (session.route !== 'auto' || progressed)) {
           const handover = this.handover;
           if (handover?.quality) await this.compareDirectCandidate(handover, session, health, project);
-          else if (handover?.turnSwitch === 'degraded') {
-            if ((session.healthyVideoMs ?? 0) >= TURN_RECOVERY_READY_MS && health.path === 'relay') {
-              await this.confirmTurnRecovery(handover, session, health);
-            }
-          } else this.selectBackground(session, health);
+          else this.selectBackground(session, health);
         }
         return;
       }
@@ -1106,7 +1075,8 @@ export class P2pViewerController {
         && (!session.synchronizedScreenAudio || session.pc instanceof NativeScreenPeer)
         && this.isRemoteControlEngaged?.(session.pc) === true, health);
       if (this.handover?.initial && this.handover.base === session && hasDecodedVideo && progressed && health.path === 'direct') {
-        if (this.sendMediaReady(session) && this.sendHandoverSelection(session)) {
+        this.sendMediaReady(session);
+        if (this.sendHandoverSelection(session)) {
           this.clearHandover();
           this.emit();
         }
@@ -1192,7 +1162,6 @@ export class P2pViewerController {
         }
         else if (health.path === 'direct' || session.ipv4DeliveredVideo) this.transition('p2p');
       } else if ((this.state === 'p2p' || this.state === 'turn') && health.path !== 'unknown') {
-        if (hasDecodedVideo) this.sendMediaReady(session);
         const classifiedState: ViewerP2pState = health.path === 'relay' ? 'turn' : 'p2p';
         const directPlaying = hasDecodedVideo && progressed && (receivingMedia || session.directMediaPair !== undefined);
         if (this.state === 'turn' && classifiedState === 'p2p' && directPlaying
@@ -1203,7 +1172,6 @@ export class P2pViewerController {
         if (classifiedState === 'turn') this.watchAutoOnRelay(session);
         if (classifiedState !== this.state && (classifiedState === 'turn' || directPlaying)) this.transition(classifiedState);
       }
-      if (this.maybeRecoverViaTurn(session)) return;
       if (qualityRetry === 'ipv4-probe' && this.handover?.base === session && this.handover.quality
         && this.handover.route === 'ipv4-direct') this.handover.quality.recoverOnFailure = true;
       if (session.requestedRoute || (this.handover?.base === session && !this.handover.quality
@@ -1276,75 +1244,6 @@ export class P2pViewerController {
       .catch(() => undefined)
       .then(() => { if (this.session === session) this.updateAutoProbeStatus(); });
     await session.healthSampleTail;
-  }
-
-  private observeTurnHealth(session: ViewerPcSession, health: P2pMediaHealth): void {
-    const previous = session.lastTurnHealth;
-    const before = previous?.inboundVideo, video = health.inboundVideo;
-    const samePath = !!health.pairId && previous?.path === health.path
-      && (previous.pairCounterId ?? previous.pairId) === (health.pairCounterId ?? health.pairId);
-    if (samePath && before && video && before.id === video.id && before.ssrc === video.ssrc
-      && video.timestamp >= before.timestamp && video.timestamp - before.timestamp < this.healthSampleIntervalMs / 2) return;
-    session.lastTurnHealth = health;
-    if (!samePath || !before || !video || !sameCounter(video, before)) {
-      session.slowDirectVideoMs = session.healthyVideoMs = 0;
-      return;
-    }
-    const elapsed = video.timestamp - before.timestamp;
-    const decoded = (video.framesDecoded ?? -1) - (before.framesDecoded ?? Infinity);
-    if (elapsed > 3 * this.healthSampleIntervalMs || decoded < 0) {
-      session.slowDirectVideoMs = session.healthyVideoMs = 0;
-      return;
-    }
-
-    // An alternate native receiver decodes while its video surface is still hidden.
-    const rendered = session === this.session && before.framesRendered && video.framesRendered !== undefined
-      ? video.framesRendered - before.framesRendered : decoded;
-    const frames = rendered > 0 ? rendered : decoded;
-    const fps = frames * 1_000 / elapsed;
-    const received = health.packetsReceived - previous.packetsReceived;
-    const lost = Math.max(0, health.packetsLost - previous.packetsLost);
-    const packets = received + lost;
-    const emitted = (video.jitterBufferEmittedCount ?? 0) - (before.jitterBufferEmittedCount ?? 0);
-    const waited = (video.jitterBufferDelay ?? 0) - (before.jitterBufferDelay ?? 0);
-    const delayed = emitted > 0 && waited / emitted >= .035;
-    const slow = health.path === 'direct' && received >= 0 && packets * 1_000 / elapsed >= P2P_QUALITY_MIN_INTERVAL_PACKETS
-      && fps <= TURN_RECOVERY_DIRECT_FPS && (lost / packets >= .07 || delayed || health.freezeCount > previous.freezeCount);
-    session.slowDirectVideoMs = slow ? (session.slowDirectVideoMs ?? 0) + elapsed : 0;
-    session.healthyVideoMs = fps >= TURN_RECOVERY_RELAY_FPS ? (session.healthyVideoMs ?? 0) + elapsed : 0;
-  }
-
-  private maybeRecoverViaTurn(session: ViewerPcSession): boolean {
-    if (!this.recoverDirectViaTurn?.()) return false;
-    if (this.handover?.turnSwitch === 'degraded' && (session.healthyVideoMs ?? 0) >= TURN_RECOVERY_READY_MS
-      && this.sendHandoverSelection(session)) {
-      this.clearHandover();
-      this.emit();
-      return false;
-    }
-    const now = this.now();
-    if (this.state !== 'p2p' || (session.slowDirectVideoMs ?? 0) < TURN_RECOVERY_SLOW_MS
-      || now - session.lastProgressAt >= P2P_RTP_STALL_TIMEOUT_MS
-      || session.requestedRoute || session.recoveringPeer
-      || now < (session.nextTurnRecoveryAt ?? 0) || (this.handover && !this.handover.quality)
-      || !this.canHandover(session, true)) return false;
-    session.nextTurnRecoveryAt = now + TURN_RECOVERY_RETRY_MS;
-    if (!this.startTurnSwitch('degraded')) return false;
-    this.onMediaRecovery?.('media-quality', session.generation);
-    return true;
-  }
-
-  private async confirmTurnRecovery(handover: ViewerHandover, relay: ViewerPcSession, health: P2pMediaHealth): Promise<void> {
-    if (!this.recoverDirectViaTurn?.()) return;
-    // Give a recovering direct peer a fresh sample without waiting on a stalled receiver.
-    let timeout: ReturnType<typeof setTimeout> | undefined;
-    try {
-      await Promise.race([this.queueMediaHealthSample(handover.base), new Promise<void>(resolve => {
-        timeout = setTimeout(resolve, 250);
-      })]);
-    } finally { clearTimeout(timeout); }
-    if (this.handover === handover && this.background === relay && this.recoverDirectViaTurn?.()
-      && !handover.base.healthyVideoMs) this.selectBackground(relay, health);
   }
 
   private observeQuality(session: ViewerPcSession, health: P2pMediaHealth): 'ipv4-probe' | 'media-quality' | undefined {
@@ -1462,8 +1361,8 @@ export class P2pViewerController {
     if (notify && stoppingHandover) this.emit();
   }
 
-  private canHandover(session: ViewerPcSession, switchToTurn = false): boolean {
-    return this.ownsSession(session) && (switchToTurn || !session.routeRecoveryCancelled) && !this.explicitSfu
+  private canHandover(session: ViewerPcSession, manualTurn = false): boolean {
+    return this.ownsSession(session) && (manualTurn || !session.routeRecoveryCancelled) && !this.explicitSfu
       && this.iceTransportPolicy === 'all' && (session.iceTransportPolicy === 'all' || session.route === 'turn')
       && !!session.generation
       && !!session.supportsHandover && this.signaling.supportsHandover?.() === true && !!this.signaling.sendHandover;
@@ -1588,12 +1487,11 @@ export class P2pViewerController {
   }
 
   private beginHandover(base: ViewerPcSession, route: P2pHandoverRoute, initial: boolean, directRetry?: DirectRetry,
-    quality?: QualityHandover, turnSwitch?: ViewerHandover['turnSwitch']): boolean {
-    if (this.handover || !this.canHandover(base, !!turnSwitch)) return false;
-    const duration = turnSwitch === 'degraded' ? P2P_ICE_NEGOTIATION_TIMEOUT_MS + TURN_RECOVERY_READY_MS
-      : route === 'turn' ? P2P_ICE_NEGOTIATION_MAX_MS : P2P_ICE_NEGOTIATION_TIMEOUT_MS;
+    quality?: QualityHandover, manualTurn?: true): boolean {
+    if (this.handover || !this.canHandover(base, manualTurn)) return false;
+    const duration = route === 'turn' ? P2P_ICE_NEGOTIATION_MAX_MS : P2P_ICE_NEGOTIATION_TIMEOUT_MS;
     const deadline = Math.max(this.now(), directRetry?.at ?? 0) + duration;
-    const handover: ViewerHandover = { base, route, initial, deadline, prepared: false, directRetry, quality, turnSwitch };
+    const handover: ViewerHandover = { base, route, initial, deadline, prepared: false, directRetry, quality, manualTurn };
     this.handover = handover;
     this.clearAutoRetry();
     this.clearRecoveryTimer(base);
@@ -1608,7 +1506,6 @@ export class P2pViewerController {
   private prepareHandover(handover: ViewerHandover): void {
     const { base, route } = handover;
     if (handover.prepared || !this.sharerIdentity || !base.generation
-      || (handover.turnSwitch === 'degraded' && !this.recoverDirectViaTurn?.())
       || (handover.directRetry && this.now() < handover.directRetry.at)) return;
     if (handover.replaceIpv4) {
       if (!this.sendHandoverSelection(base)) return;
@@ -1701,7 +1598,7 @@ export class P2pViewerController {
     const selected = this.sendHandoverSelection(base);
     this.clearHandover();
     if (selected && retry && this.beginHandover(base, 'ipv4-direct', false, retry)) return;
-    if (handover.turnSwitch) this.turnSwitchFailed = true;
+    if (handover.manualTurn) this.turnSwitchFailed = true;
     else if (!handover.initial) base.routeRecoveryCancelled = true;
     if (this.state === 'negotiating') this.armMediaTimer(base);
     this.emit();
@@ -1726,14 +1623,11 @@ export class P2pViewerController {
     }) === true;
   }
 
-  private sendMediaReady(session: ViewerPcSession): boolean {
-    if (session.mediaReadySent) return true;
-    if (this.sharerIdentity === undefined) return false;
-    const sent = session.generation === undefined ? this.signaling.sendMediaReady(this.sharerIdentity)
-      : this.signaling.sendMediaReady(this.sharerIdentity, session.generation);
-    if (sent === false) return false;
+  private sendMediaReady(session: ViewerPcSession): void {
+    if (session.mediaReadySent || this.sharerIdentity === undefined) return;
     session.mediaReadySent = true;
-    return true;
+    if (session.generation === undefined) this.signaling.sendMediaReady(this.sharerIdentity);
+    else this.signaling.sendMediaReady(this.sharerIdentity, session.generation);
   }
 
   private selectBackground(session: ViewerPcSession, health: P2pMediaHealth): boolean {
@@ -1747,7 +1641,7 @@ export class P2pViewerController {
     if (family && this.state === 'turn' && health.path !== 'direct') return false;
     if (family && (health.path === 'relay' || (health.addressFamily && health.addressFamily !== family))) return false;
     const keepProbing = handover.initial && previous === handover.base && session.route === 'turn';
-    if (!this.sendMediaReady(session)) return false;
+    this.sendMediaReady(session);
     if (!this.sendHandoverSelection(session, keepProbing ? true : undefined)) return false;
     if (handover.quality) {
       this.recordQuality(handover, 'quality-switch', session);
@@ -1772,7 +1666,7 @@ export class P2pViewerController {
     }
     this.latestOfferGeneration = session.generation;
     this.stream = session.stream;
-    if (handover.turnSwitch) this.iceTransportPolicy = 'relay';
+    if (handover.manualTurn) this.iceTransportPolicy = 'relay';
     session.ipv4DeliveredVideo = session.route === 'ipv4-direct';
     session.lastProgressAt = this.now();
     this.desiredRoute = session.route === 'ipv4-direct' || (!handover.initial && session.route === 'turn')

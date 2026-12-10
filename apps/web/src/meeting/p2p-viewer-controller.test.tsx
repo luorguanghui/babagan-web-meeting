@@ -59,8 +59,6 @@ class FakeRTCPeerConnection {
   statsPacketsLost = 0;
   statsAddress?: string;
   statsFreezeCount = 0;
-  statsJitterBufferDelay = 0;
-  statsJitterBufferEmittedCount = 0;
   autoProgress = true;
   /** When true, getStats omits the transport/pair/candidate entries (path 'unknown'). */
   statsOmitPair = false;
@@ -91,9 +89,7 @@ class FakeRTCPeerConnection {
       : statsReport(this.statsCandidateType, this.statsBytes, this.statsFrames, {
         packetsReceived: this.statsPacketsReceived,
         packetsLost: this.statsPacketsLost,
-        freezeCount: this.statsFreezeCount,
-        jitterBufferDelay: this.statsJitterBufferDelay,
-        jitterBufferEmittedCount: this.statsJitterBufferEmittedCount
+        freezeCount: this.statsFreezeCount
       }, this.statsAddress);
     if (this.autoProgress) {
       this.statsBytes += 1_000;
@@ -132,8 +128,7 @@ function statsReport(
   candidateType: RTCIceCandidateType,
   bytesReceived: number,
   framesDecoded: number,
-  counters: { packetsReceived: number; packetsLost: number; freezeCount: number;
-    jitterBufferDelay?: number; jitterBufferEmittedCount?: number }, address?: string
+  counters: { packetsReceived: number; packetsLost: number; freezeCount: number }, address?: string
 ): RTCStatsReport {
   return new Map<string, RTCStats>([
     ['transport', { id: 'transport', type: 'transport', timestamp: 1, selectedCandidatePairId: 'pair' } as RTCStats],
@@ -172,7 +167,6 @@ function makeHarness(options: {
   preferHevcDataChannel?: boolean;
   attachRemoteControl?: P2pViewerControllerDependencies['attachRemoteControl'];
   isRemoteControlEngaged?: P2pViewerControllerDependencies['isRemoteControlEngaged'];
-  recoverDirectViaTurn?: boolean | (() => boolean);
   getPlaybackElement?: () => HTMLVideoElement | null;
 } = {}) {
   let healthCheck: (() => Promise<void>) | undefined;
@@ -183,8 +177,6 @@ function makeHarness(options: {
   const controller = new P2pViewerController(signaling, iceServers, {
     attachRemoteControl: options.attachRemoteControl,
     isRemoteControlEngaged: options.isRemoteControlEngaged,
-    recoverDirectViaTurn: typeof options.recoverDirectViaTurn === 'function'
-      ? options.recoverDirectViaTurn : () => options.recoverDirectViaTurn === true,
     getPlaybackElement: options.getPlaybackElement,
     preferEfficientAv1: options.preferEfficientAv1,
     preferHevcDataChannel: options.preferHevcDataChannel,
@@ -586,168 +578,6 @@ describe('p2p viewer controller', () => {
   const qualityOffer = (route: string, base?: string, attemptId?: string) => handoverOffer(route, base)
     .replace('m=video', 'a=x-babagan-handover-attempts:1\r\na=x-babagan-handover-quality:1\r\n'
       + (attemptId ? `a=x-babagan-handover-attempt:${attemptId}\r\n` : '') + 'm=video');
-
-  it.each([{ lost: 26, wait: 0 }, { lost: 0, wait: .070 }])(
-    'verifies relay video before leaving a persistently slow personal RTP path (%o)', async ({ lost, wait }) => {
-      let canRecover = true, sendRelayReady = false;
-      const { controller, signaling, runHealthCheck } = makeHarness({
-        recoverDirectViaTurn: () => canRecover, isRemoteControlEngaged: () => true
-      });
-      const handovers = vi.fn<NonNullable<P2pViewerSignaling['sendHandover']>>().mockReturnValue(true);
-      signaling.supportsHandover = () => true;
-      signaling.sendHandover = handovers;
-      vi.mocked(signaling.sendMediaReady).mockImplementation((_peer, generation) => generation !== 'relay' || sendRelayReady);
-      await controller.acceptOffer('host', handoverOffer('auto'), 'direct');
-      const direct = FakeRTCPeerConnection.instances[0];
-      direct.autoProgress = false;
-      const original = makeStream();
-      direct.fireTrack('video', original).unmute();
-      await runHealthCheck();
-      for (let i = 0; i < 2; i++) {
-        direct.statsFrames += 8;
-        direct.statsBytes += 80_000;
-        direct.statsPacketsReceived += 100 - lost;
-        direct.statsPacketsLost += lost;
-        direct.statsJitterBufferEmittedCount += 8;
-        direct.statsJitterBufferDelay += wait * 8;
-        await vi.advanceTimersByTimeAsync(1_000);
-        await runHealthCheck();
-      }
-      expect(handovers).not.toHaveBeenCalled();
-      direct.statsFrames += 8;
-      direct.statsBytes += 80_000;
-      direct.statsPacketsReceived += 100 - lost;
-      direct.statsPacketsLost += lost;
-      direct.statsJitterBufferEmittedCount += 8;
-      direct.statsJitterBufferDelay += wait * 8;
-      await vi.advanceTimersByTimeAsync(1_000);
-      await runHealthCheck();
-      expect(handovers).toHaveBeenLastCalledWith('host', { action: 'prepare', generation: 'direct', route: 'turn' });
-      expect(controller.getStream()).toBe(original);
-      expect(direct.closed).toBe(false);
-
-      await controller.acceptOffer('host', handoverOffer('turn', 'direct'), 'relay');
-      const relayPeer = FakeRTCPeerConnection.instances[1];
-      relayPeer.statsCandidateType = 'relay';
-      relayPeer.autoProgress = false;
-      const replacement = makeStream();
-      relayPeer.fireTrack('video', replacement).unmute();
-      await runHealthCheck();
-      expect(controller.getStream()).toBe(original);
-      relayPeer.statsFrames += 6;
-      relayPeer.statsBytes += 40_000;
-      await vi.advanceTimersByTimeAsync(1_000);
-      await runHealthCheck();
-      expect(direct.closed).toBe(false);
-      if (wait) canRecover = false;
-      for (let i = 0; i < 2; i++) {
-        relayPeer.statsFrames += 30;
-        relayPeer.statsBytes += 100_000;
-        await vi.advanceTimersByTimeAsync(1_000);
-        await runHealthCheck();
-      }
-      expect(direct.closed).toBe(false);
-      expect(handovers).toHaveBeenLastCalledWith('host', { action: 'prepare', generation: 'direct', route: 'turn' });
-      if (canRecover) expect(signaling.sendMediaReady).toHaveBeenCalledWith('host', 'relay');
-      else expect(signaling.sendMediaReady).not.toHaveBeenCalledWith('host', 'relay');
-      const intervals = canRecover ? 1 : 3;
-      canRecover = sendRelayReady = true;
-      for (let i = 0; i < intervals; i++) {
-        relayPeer.statsFrames += 30;
-        relayPeer.statsBytes += 100_000;
-        await vi.advanceTimersByTimeAsync(1_000);
-        await runHealthCheck();
-      }
-      expect(handovers).toHaveBeenLastCalledWith('host', { action: 'select', generation: 'relay' });
-      expect(controller.getStream()).toBe(replacement);
-      expect(controller.getTurnSwitchState()).toBe('pinned');
-      expect(direct.closed).toBe(true);
-      controller.close();
-    });
-
-  it('allows decode-stall recovery after an unsuccessful automatic TURN attempt', async () => {
-    const { controller, signaling, runHealthCheck } = makeHarness({ recoverDirectViaTurn: true });
-    const handovers = vi.fn<NonNullable<P2pViewerSignaling['sendHandover']>>().mockReturnValue(true);
-    signaling.supportsHandover = () => true;
-    signaling.sendHandover = handovers;
-    await controller.acceptOffer('host', handoverOffer('auto'), 'direct');
-    const direct = FakeRTCPeerConnection.instances[0];
-    direct.autoProgress = false;
-    direct.fireTrack('video', makeStream()).unmute();
-    await runHealthCheck();
-    for (let i = 0; i < 35; i++) {
-      direct.statsBytes += 80_000;
-      direct.statsPacketsReceived += 74;
-      direct.statsPacketsLost += 26;
-      await vi.advanceTimersByTimeAsync(1_000);
-      await runHealthCheck();
-    }
-    expect(handovers.mock.calls.filter(([, message]) => message.action === 'prepare')).toHaveLength(1);
-    expect(signaling.sendRetry).toHaveBeenCalledWith('host');
-    controller.close();
-  });
-
-  it.each([{ frames: 3, lost: 0 }, { frames: 56, lost: 26 }])(
-    'leaves quiet or smoothly decoding personal video on its direct path (%o)', async ({ frames, lost }) => {
-      const { controller, signaling, runHealthCheck } = makeHarness({ recoverDirectViaTurn: true });
-      signaling.supportsHandover = () => true;
-      signaling.sendHandover = vi.fn(() => true);
-      await controller.acceptOffer('host', handoverOffer('auto'), 'direct');
-      const direct = FakeRTCPeerConnection.instances[0];
-      direct.autoProgress = false;
-      direct.fireTrack('video', makeStream()).unmute();
-      await runHealthCheck();
-      for (let i = 0; i < 8; i++) {
-        direct.statsFrames += frames;
-        direct.statsBytes += 80_000;
-        direct.statsPacketsReceived += 100 - lost;
-        direct.statsPacketsLost += lost;
-        await vi.advanceTimersByTimeAsync(1_000);
-        await runHealthCheck();
-      }
-      expect(signaling.sendHandover).not.toHaveBeenCalled();
-      expect(controller.getState()).toBe('p2p');
-      controller.close();
-    });
-
-  it('releases an inconclusive direct probe for TURN and keeps direct playback if it recovers', async () => {
-    const { controller, signaling, runHealthCheck } = makeHarness({ recoverDirectViaTurn: true });
-    const handovers = vi.fn<NonNullable<P2pViewerSignaling['sendHandover']>>().mockReturnValue(true);
-    signaling.supportsHandover = () => true;
-    signaling.supportsQualityHandover = () => true;
-    signaling.sendHandover = handovers;
-    await controller.acceptOffer('host', qualityOffer('auto'), 'direct');
-    const direct = FakeRTCPeerConnection.instances[0];
-    direct.autoProgress = false;
-    direct.statsAddress = '192.0.2.8';
-    const original = makeStream();
-    direct.fireTrack('video', original).unmute();
-    await runHealthCheck();
-    async function progress(frames: number, lost: number, samples: number) {
-      for (let i = 0; i < samples; i++) {
-        direct.statsFrames += frames;
-        direct.statsBytes += 90_000;
-        direct.statsPacketsReceived += 100 - lost;
-        direct.statsPacketsLost += lost;
-        await vi.advanceTimersByTimeAsync(1_000);
-        await runHealthCheck();
-      }
-    }
-    await progress(35, 8, 12);
-    expect(handovers).toHaveBeenLastCalledWith('host', expect.objectContaining({
-      action: 'prepare', route: 'ipv6-direct', qualityProbe: true
-    }));
-    await progress(8, 26, 3);
-    expect(handovers).toHaveBeenNthCalledWith(2, 'host', { action: 'select', generation: 'direct' });
-    expect(handovers).toHaveBeenLastCalledWith('host', expect.objectContaining({ action: 'prepare', route: 'turn' }));
-
-    await progress(40, 0, 2);
-    expect(handovers).toHaveBeenLastCalledWith('host', { action: 'select', generation: 'direct' });
-    expect(controller.getTurnSwitchState()).toBe('available');
-    expect(controller.getStream()).toBe(original);
-    expect(direct.closed).toBe(false);
-    controller.close();
-  });
 
   it.each([0, 2])('keeps one direct stream after %s intervals of transient loss', async lossSamples => {
     const { controller, signaling, runHealthCheck } = makeHarness();

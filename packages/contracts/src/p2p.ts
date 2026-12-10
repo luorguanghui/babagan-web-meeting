@@ -14,7 +14,7 @@ export const P2P_RTP_STALL_TIMEOUT_MS = 5000;
 export const P2P_MESSAGE_MAX_BYTES = 64 * 1024;
 /** Terminal for this socket when its participant session is revoked or displaced. */
 export const P2P_CLOSE_PARTICIPANT_SESSION = 4003;
-export const P2P_SCREEN_BITRATES = [5_000_000, 8_000_000, 10_000_000, 12_000_000, 15_000_000, 20_000_000] as const;
+export const P2P_SCREEN_BITRATES = [5_000_000, 8_000_000, 10_000_000, 15_000_000, 20_000_000] as const;
 /**
  * Sharer uplink safety cap for the whole P2P screen share: the selected tier
  * applies per viewer, but the sum of all live session caps never exceeds this

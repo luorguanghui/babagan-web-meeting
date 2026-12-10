@@ -7,61 +7,10 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from receiver import DecoderCatalog, FrameTiming, PlaybackTiming, Receiver, RtpFrameRecovery, RtxRetry, VideoFrameTiming, plain_stats
+from receiver import DecoderCatalog, FrameTiming, PlaybackTiming, Receiver, RtpFrameRecovery, VideoFrameTiming, plain_stats
 
 
 class ReceiverTests(unittest.TestCase):
-    def test_retries_before_the_deadline_on_a_heavily_repaired_video_stream(self):
-        retry = RtxRetry()
-        self.assertEqual(retry.update(1000, 50, 2, 68, 160), (-1, -1, -1))
-        self.assertEqual(retry.update(1400, 74, 3, 68, 160), (34, 92, 3))
-        self.assertEqual(retry.update(1800, 89, 3, 68, 160), (34, 92, 3))
-        self.assertEqual(retry.update(2200, 94, 3, 68, 160), (34, 92, 3))
-        retry.update(2600, 94, 3, 68, 160)
-        self.assertEqual(retry.update(3000, 94, 3, 68, 160), (-1, -1, -1))
-
-    def test_retries_earlier_when_a_small_share_of_video_needs_rtx_on_a_long_round_trip(self):
-        retry = RtxRetry()
-        retry.update(1000, 50, 0, 68, 160)
-        self.assertEqual(retry.update(1400, 61, 0, 68, 160), (34, 92, 3))
-
-    def test_normal_rtx_timing_applies_when_short_or_long_rtt_makes_early_retries_unhelpful(self):
-        for rtt in (0, 22, 141):
-            with self.subTest(rtt=rtt):
-                retry = RtxRetry()
-                retry.update(400, 25, 4, rtt, 160)
-                self.assertEqual(retry.update(800, 50, 8, rtt, 160), (-1, -1, -1))
-
-    def test_video_rtx_relearns_repair_timing_after_an_ice_pair_change(self):
-        receiver = Receiver.__new__(Receiver)
-        receiver.remote_control_active = receiver.video_nack = True
-        receiver.fec_decoder = Mock()
-        receiver.gst = Mock(MSECOND=1_000_000)
-        receiver.video_ssrc = 42
-        receiver.video_rtx_retry = RtxRetry()
-        receiver.video_rtx_buffer = receiver.video_rtx_path = None
-        receiver.video_rtx_settings = (-1, -1, -1)
-        receiver.video_ice_path = Mock(return_value=('route-one',))
-        jitter = Mock()
-        receiver.jitter = {42: (jitter, None)}
-        counters = {'num-pushed': 1000, 'rtx-success-count': 50, 'num-lost': 2,
-                    'rtx-rtt': 68_000_000, 'avg-jitter': 0}
-        stats = Mock()
-        stats.get_value.side_effect = counters.__getitem__
-        jitter.get_property.side_effect = {'stats': stats, 'latency': 160}.__getitem__
-
-        receiver.sample_video_rtx()
-        counters.update({'num-pushed': 1400, 'rtx-success-count': 74, 'num-lost': 3})
-        receiver.sample_video_rtx()
-        self.assertEqual(receiver.video_rtx_settings, (34, 92, 3))
-
-        receiver.video_ice_path.return_value = ('route-two',)
-        receiver.sample_video_rtx()
-        self.assertEqual(receiver.video_rtx_settings, (-1, -1, -1))
-        counters.update({'num-pushed': 1800, 'num-lost': 23})
-        receiver.sample_video_rtx()
-        self.assertEqual(receiver.video_rtx_settings, (-1, -1, -1))
-
     def test_synchronized_playout_keeps_decoding_while_display_is_blocked(self):
         from sender import load_gstreamer
         try:
@@ -151,7 +100,6 @@ class ReceiverTests(unittest.TestCase):
         receiver.fec_decoder.get_property.return_value = True
         receiver.configure_fec_rtx()
         self.assertIn(('rtx-delay', 10), [call.args for call in jitter.set_property.call_args_list])
-        self.assertIn(('rtx-delay-reorder', 12), [call.args for call in jitter.set_property.call_args_list])
 
     def test_partial_recovery_idr_never_releases_dependent_frames(self):
         recovery = RtpFrameRecovery()

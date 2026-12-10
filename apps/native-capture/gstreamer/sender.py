@@ -1838,22 +1838,10 @@ class Sender:
             raise ValueError('GStreamer WebRTC RTP track could not link')
         if media == 'video' and self.gpu_video is not None:
             self.gpu_video.observe_rtp(sink)
-            if self.fec_available:
-                pay.get_static_pad('sink').add_probe(gst.PadProbeType.BUFFER, self.protect_rtp_keyframe)
             # Register the original video packets before the RTP session caches them for RTX.
             self.rtx_rate_probe = RtxRateProbe(self.glib, self.gst, self.peer, pay, self.can_probe_rtx,
                                               lambda extra: self.wire_budget() + extra <= self.requested_bitrate)
         return pay.get_static_pad('src'), transceiver, caps
-
-    def protect_rtp_keyframe(self, _pad, info):
-        # RTP payloaders preserve the access unit PTS even when they drop its keyframe flag.
-        buffer = info.get_buffer()
-        encoder = self.fec_encoder
-        if (encoder is not None and buffer is not None and buffer.pts != self.gst.CLOCK_TIME_NONE
-                and not buffer.has_flags(self.gst.BufferFlags.DELTA_UNIT)
-                and encoder.find_property('keyframe-pts') is not None):
-            encoder.set_property('keyframe-pts', buffer.pts)
-        return self.gst.PadProbeReturn.OK
 
     def make_congestion(self, *_):
         estimator = self.gst.ElementFactory.make('rtpgccbwe')

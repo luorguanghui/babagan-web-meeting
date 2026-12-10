@@ -8,7 +8,7 @@ FEC_RTPMAP = f'a=rtpmap:{FEC_PAYLOAD} BABAGAN-RS-FEC/90000'
 FEC_ATTRIBUTE = 'a=x-babagan-rs-fec:1'
 MTU_RESERVE = 20
 REPAIR_GRACE_MS = 10
-REPAIR_REORDER_PACKETS = 12  # Matches MAX_DATA_SYMBOLS in the RTP repair codec.
+REPAIR_REORDER_PACKETS = 10
 
 
 def video_section(sdp):

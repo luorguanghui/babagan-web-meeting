@@ -13,9 +13,7 @@ const HEADER_SIZE: usize = 10;
 const LENGTH_SIZE: usize = 2;
 const MAX_SYMBOL_SIZE: usize = 1180;
 const RTP_OVERHEAD: usize = 20; // fixed RTP header and one-byte TWCC extension
-const SEND_WINDOW_MS: usize = 12;
-const HEAVY_LOSS_SEND_WINDOW_MS: usize = 16;
-const HEAVY_LOSS_PROTECTION_PERCENT: usize = 28;
+const SEND_WINDOW_MS: usize = 12; // Leave time for the pacer before the receiver's RTX grace expires.
 pub(super) const MIN_REPAIR_BITRATE: u32 =
     ((2 * (RTP_OVERHEAD + MAX_SYMBOL_SIZE) + HEADER_SIZE) * 8000).div_ceil(SEND_WINDOW_MS) as u32;
 const MAX_CREDIT: usize = MAX_REPAIR_SYMBOLS * (RTP_OVERHEAD + HEADER_SIZE + MAX_SYMBOL_SIZE) * 100;
@@ -23,30 +21,6 @@ const RETENTION: Duration = Duration::from_millis(120);
 const REPAIR_GRACE_HOLD: Duration = Duration::from_millis(250);
 const MAX_CACHED_PACKETS: usize = 512;
 const MAX_PENDING_BLOCKS: usize = 64;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct Protection {
-    pub delta: u32,
-    pub keyframe: u32,
-}
-
-impl Protection {
-    pub const BASE: Self = Self { delta: 5, keyframe: 8 };
-    pub const MAX: Self = Self { delta: MAX_PROTECTION_PERCENT, keyframe: MAX_PROTECTION_PERCENT };
-
-    pub fn from_loss(total: usize, lost: usize) -> Self {
-        // Short RTP blocks need more parity than larger blocks to tolerate the
-        // same losses. Give keyframes a higher limit within the shared budget.
-        Self {
-            delta: (Self::BASE.delta + (350 * lost / total) as u32).min(MAX_PROTECTION_PERCENT),
-            keyframe: (Self::BASE.keyframe + (450 * lost / total) as u32).min(MAX_PROTECTION_PERCENT),
-        }
-    }
-
-    pub const fn budget(self) -> u32 {
-        self.delta + (self.keyframe - self.delta).div_ceil(4)
-    }
-}
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(super) struct PacketId {
@@ -146,7 +120,6 @@ pub(super) struct Encoder {
     block: Option<SenderBlock>,
     retained: VecDeque<RetainedBlock>,
     credit: usize,
-    keyframe_credit: usize,
     rtx_credit: usize,
     sequence: u16,
 }
@@ -157,38 +130,24 @@ impl Encoder {
         self.block = None;
         self.retained.clear();
         self.credit = 0;
-        self.keyframe_credit = 0;
         self.rtx_credit = 0;
     }
 
-    pub fn media(
-        &mut self, now: Instant, packet: &MediaPacket, protection: Protection, keyframe: bool, paced_bitrate: u32,
-    ) -> Vec<EncodedRepair> {
+    pub fn media(&mut self, now: Instant, packet: &MediaPacket, percent: u32, paced_bitrate: u32) -> Vec<EncodedRepair> {
         let Some(symbol) = packet.symbol() else {
             self.block = None;
             return Vec::new();
         };
-        let budget_percent = protection.budget() as usize;
-        // Reserve RTX parity out of the same byte budget. On lightly lossy links,
-        // most of that budget is available before the first retransmission.
-        let rtx_percent = budget_percent.saturating_sub(12).div_ceil(5).min(3);
-        let primary_percent = (protection.delta as usize).saturating_sub(rtx_percent);
-        let keyframe_percent = (protection.keyframe as usize).saturating_sub(rtx_percent);
-        let keyframe_budget = budget_percent - protection.delta as usize;
-        // Under sustained loss, parity shared across more fragments tolerates
-        // erasures better than the same rows split between two small blocks.
-        let window_ms = if budget_percent >= HEAVY_LOSS_PROTECTION_PERCENT {
-            HEAVY_LOSS_SEND_WINDOW_MS
-        } else {
-            SEND_WINDOW_MS
-        };
-        let window_bytes = paced_bitrate as usize * window_ms / 8000;
+        let percent = percent.min(MAX_PROTECTION_PERCENT) as usize;
+        // Reserve up to three percentage points for parity sent alongside RTX.
+        let rtx_percent = percent.saturating_sub(5).min(3);
+        let primary_percent = percent - rtx_percent;
+        let window_bytes = paced_bitrate as usize * SEND_WINDOW_MS / 8000;
         let maximum_packet = RTP_OVERHEAD + HEADER_SIZE + MAX_SYMBOL_SIZE;
-        let max_data = (window_bytes / maximum_packet * 100 / (100 + budget_percent))
+        let max_data = (window_bytes / maximum_packet * 100 / (100 + percent))
             .clamp(1, MAX_DATA_SYMBOLS);
         let media_bytes = RTP_OVERHEAD + packet.payload.len();
         self.credit = MAX_CREDIT.min(self.credit + media_bytes * primary_percent);
-        self.keyframe_credit = MAX_CREDIT.min(self.keyframe_credit + media_bytes * keyframe_budget);
         self.rtx_credit = (MAX_CREDIT / 2).min(self.rtx_credit + media_bytes * rtx_percent);
         if self.block.as_ref().is_none_or(|block| block.first.offset(block.data.len()) != packet.id) {
             self.block = Some(SenderBlock {
@@ -207,18 +166,11 @@ impl Encoder {
         let repair_size = RTP_OVERHEAD + HEADER_SIZE + block.max_len;
         let cost = repair_size * 100;
         let media_size: usize = block.data.iter().map(|symbol| RTP_OVERHEAD + symbol.len() - LENGTH_SIZE).sum();
-        let row_limit = MAX_REPAIR_SYMBOLS.min(window_bytes.saturating_sub(media_size) / repair_size);
-        let primary_rows = (self.credit / cost).min(row_limit)
+        let rows = (self.credit / cost)
+            .min(MAX_REPAIR_SYMBOLS)
+            .min(window_bytes.saturating_sub(media_size) / repair_size)
             .min((block.data.len() * primary_percent).div_ceil(100));
-        // Early keyframe rows spend their own part of the shared budget. They
-        // cannot take the ordinary rows that protect later fragments of the frame.
-        let keyframe_rows = if keyframe && keyframe_budget > 0 {
-            (self.keyframe_credit / cost).min(row_limit - primary_rows)
-                .min((block.data.len() * keyframe_percent).div_ceil(100).saturating_sub(primary_rows))
-        } else { 0 };
-        self.credit -= primary_rows * cost;
-        self.keyframe_credit -= keyframe_rows * cost;
-        let rows = primary_rows + keyframe_rows;
+        self.credit -= rows * cost;
         let dense_repair = block.data.len() >= 4 && rows >= 2;
         let repairs = (0..rows)
             .map(|row| encode_repair(&block, row, dense_repair, &mut self.sequence))
@@ -397,74 +349,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn extra_keyframe_parity_does_not_leave_the_frame_tail_unprotected() {
-        let now = Instant::now();
-        let protection = Protection { delta: 19, keyframe: 26 };
-        for keyframe in [false, true] {
-            let mut sender = Encoder { credit: MAX_CREDIT, keyframe_credit: MAX_CREDIT, ..Default::default() };
-            let mut receiver = Decoder::default();
-            let mut repairs = Vec::new();
-            for sequence in 0..28 {
-                let packet = MediaPacket {
-                    id: PacketId { ssrc: 7, timestamp: 90_000, sequence },
-                    marker: sequence == 27,
-                    payload: &[sequence as u8; 1160],
-                };
-                repairs.extend(sender.media(now, &packet, protection, keyframe, 10_000_000));
-                if !packet.marker {
-                    receiver.media(now, &packet);
-                }
-            }
-            let recovered: Vec<_> = repairs.iter().flat_map(|row| receiver.parity(now, row.id, &row.bytes)).collect();
-            assert_eq!(recovered.len(), 1, "keyframe: {keyframe}");
-            assert!(recovered[0].marker);
-        }
-    }
-
-    #[test]
-    fn heavy_loss_repairs_an_entire_motion_frame_even_when_one_parity_packet_is_lost() {
-        let now = Instant::now();
-        let mut sender = Encoder { credit: MAX_CREDIT, ..Default::default() };
-        let mut receiver = Decoder::default();
-        let mut parity = Vec::new();
-        for sequence in 0..11 {
-            let packet = MediaPacket {
-                id: PacketId { ssrc: 7, timestamp: 90_000, sequence },
-                marker: sequence == 10,
-                payload: &[sequence as u8; 1100],
-            };
-            parity.extend(sender.media(now, &packet, Protection::MAX, false, 10_000_000));
-            if !matches!(sequence, 2 | 5 | 10) {
-                receiver.media(now, &packet);
-            }
-        }
-        parity.pop().unwrap();
-        let recovered: Vec<_> = parity.iter().flat_map(|row| receiver.parity(now, row.id, &row.bytes)).collect();
-        assert_eq!(recovered.iter().map(|packet| packet.id.sequence).collect::<Vec<_>>(), [2, 5, 10]);
-        assert!(recovered[2].marker);
-    }
-
-    #[test]
-    fn reserves_more_repair_rows_for_a_keyframe_from_the_same_credit() {
-        let now = Instant::now();
-        let mut delta = Encoder { credit: MAX_CREDIT, ..Default::default() };
-        let mut key = Encoder { credit: MAX_CREDIT, keyframe_credit: MAX_CREDIT, ..Default::default() };
-        let protection = Protection { delta: 11, keyframe: 16 };
-        let mut delta_rows = 0;
-        let mut key_rows = 0;
-        for sequence in 0..10 {
-            let packet = MediaPacket {
-                id: PacketId { ssrc: 7, timestamp: 90_000, sequence },
-                marker: sequence == 9,
-                payload: &[sequence as u8; 1100],
-            };
-            delta_rows += delta.media(now, &packet, protection, false, 12_000_000).len();
-            key_rows += key.media(now, &packet, protection, true, 12_000_000).len();
-        }
-        assert_eq!((delta_rows, key_rows), (1, 2));
-    }
-
-    #[test]
     fn repairs_wrapped_sequence_and_frame_marker_from_reordered_repair() {
         let time = Instant::now();
         let mut sender = Encoder { credit: MAX_CREDIT, ..Default::default() };
@@ -474,7 +358,7 @@ mod tests {
         for index in 0..12 {
             let bytes = vec![index as u8; 90 + index];
             let packet = MediaPacket { id: start.offset(index), marker: index == 11, payload: &bytes };
-            parity.extend(sender.media(time, &packet, Protection::MAX, true, 40_000_000));
+            parity.extend(sender.media(time, &packet, 35, 40_000_000));
             if index < 11 && ![3, 8].contains(&index) {
                 assert!(receiver.media(time, &packet).is_empty());
             }
@@ -506,9 +390,9 @@ mod tests {
         let data = [12; 1100];
         let first = MediaPacket { id: start, marker: false, payload: &data };
         let now = Instant::now();
-        assert!(sender.media(now, &first, Protection::MAX, false, 3_000_000).is_empty());
+        assert!(sender.media(now, &first, 35, 3_000_000).is_empty());
         let second = MediaPacket { id: start.offset(1), ..first };
-        let rows = sender.media(now, &second, Protection::MAX, false, 3_000_000);
+        let rows = sender.media(now, &second, 35, 3_000_000);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].bytes[1], 2);
     }
@@ -522,7 +406,7 @@ mod tests {
         let mut rows = Vec::new();
         for index in 0..4 {
             let packet = MediaPacket { id: start.offset(index), marker: index == 3, payload: &[index as u8 + 1; 32] };
-            rows.extend(encoder.media(now, &packet, Protection { delta: 13, keyframe: 13 }, false, 40_000_000));
+            rows.extend(encoder.media(now, &packet, 8, 40_000_000));
             if index == 0 || index == 3 {
                 decoder.media(now, &packet);
             }
