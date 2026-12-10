@@ -20,11 +20,14 @@ interface InboundVideoCounters {
   trackIdentifier?: string;
   bytesReceived?: number;
   framesDecoded?: number;
+  framesRendered?: number;
   packetsReceived?: number;
   packetsLost?: number;
   freezeCount?: number;
   totalFreezesMs?: number;
   jitterMs?: number;
+  jitterBufferDelay?: number;
+  jitterBufferEmittedCount?: number;
 }
 
 export interface P2pMediaHealth {
@@ -167,9 +170,11 @@ export function inspectP2pMediaHealth(report: RTCStatsReport): P2pMediaHealth {
     result.inboundVideo = { id: video.id, timestamp, ssrc,
       trackIdentifier: typeof video.trackIdentifier === 'string' ? video.trackIdentifier : undefined,
       bytesReceived: nonnegative(video.bytesReceived), framesDecoded: nonnegative(video.framesDecoded),
+      framesRendered: nonnegative(video.framesRendered),
       packetsReceived: nonnegative(video.packetsReceived), packetsLost: finite(video.packetsLost),
       freezeCount: nonnegative(video.freezeCount), totalFreezesMs: milliseconds(video.totalFreezesDuration),
-      jitterMs: milliseconds(video.jitter) };
+      jitterMs: milliseconds(video.jitter), jitterBufferDelay: nonnegative(video.jitterBufferDelay),
+      jitterBufferEmittedCount: nonnegative(video.jitterBufferEmittedCount) };
     const remoteVideo = typeof video.remoteId === 'string' ? report.get(video.remoteId) as StatsRecord | undefined
       : Array.from(report.values()).find((stat: StatsRecord) => stat.type === 'remote-outbound-rtp' && stat.localId === video.id) as StatsRecord | undefined;
     if (remoteVideo?.type === 'remote-outbound-rtp') {
