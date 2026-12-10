@@ -1071,6 +1071,89 @@ class SenderCongestionTest(unittest.TestCase):
         self.sender.congestion.set_property.assert_not_called()
 
 
+class SenderFixedRtpRateTest(unittest.TestCase):
+    def start_sender(self, *, policy='all', fec=False, remote_control=True, cap_during_setup=None):
+        gst = Mock()
+        properties = {'min-bitrate': 1_000, 'max-bitrate': 8_192_000}
+        estimator = Mock()
+        estimator.get_property.side_effect = properties.__getitem__
+
+        def set_property(name, value):
+            nonlocal cap_during_setup
+            properties[name] = value
+            self.assertLessEqual(properties['min-bitrate'], properties['max-bitrate'])
+            if cap_during_setup is not None:
+                cap, cap_during_setup = cap_during_setup, None
+                active.command({'type': 'bitrate', 'maxBitrate': cap})
+
+        estimator.set_property.side_effect = set_property
+        repair = Mock()
+        repair.find_property.return_value.maximum = 35
+        gst.ElementFactory.find.side_effect = lambda name: name == 'rtpgccbwe' or (fec and name == sender.rs_fec.ELEMENT)
+        gst.ElementFactory.make.side_effect = {'rtpgccbwe': estimator, sender.rs_fec.ELEMENT: repair}.__getitem__
+        active = sender.Sender((Mock(), gst, Mock(), Mock(), Mock()), Mock())
+        active.make = Mock(side_effect=lambda _: Mock())
+        active.attach_track = Mock()
+        active.create_offer = Mock()
+        active.glib.idle_add.side_effect = lambda callback, *args: callback(*args)
+        with (patch.object(sender, '_discover_windows_physical_ips', return_value=((), (), ())),
+              patch.object(sender.gpu_video, 'create')):
+            active.start({'width': 1920, 'height': 1080, 'frameRate': 60, 'codec': 'av1', 'audio': True,
+                          'maxBitrate': 5_000_000, 'remoteControl': remote_control, 'iceTransportPolicy': policy,
+                          'allowRelayControl': True, 'gpu': {'monitorHandle': '1'}})
+        active.make_congestion()
+        return active, properties
+
+    def test_starts_at_the_allocated_rate_and_keeps_it_when_feedback_is_low(self):
+        for policy in ('all', 'relay'):
+            with self.subTest(policy=policy):
+                active, pacer = self.start_sender(policy=policy)
+                self.assertEqual(active.video_bitrate, 4_336_285)
+                if policy == 'relay':
+                    active._seed_relay_bitrate()
+                self.assertEqual([pacer[name] for name in ('min-bitrate', 'max-bitrate', 'estimated-bitrate')],
+                                 [5_000_000] * 3)
+                # A low estimate can persist after receiver feedback shows delivery has recovered.
+                pacer['estimated-bitrate'] = 360_000
+                active.publish_estimate()
+                self.assertEqual(active.video_bitrate, 4_336_285)
+                active.gpu_video.set_bitrate.assert_not_called()
+
+    def test_budget_for_negotiated_repair_is_stable_as_loss_feedback_changes(self):
+        active, _ = self.start_sender(fec=True)
+        active.fec_negotiated = True
+        active.fec_encoder.get_property.return_value = 6
+        active.publish_estimate()
+        self.assertEqual(active.video_bitrate, 3_212_062)
+        active.fec_encoder.get_property.return_value = 35
+        active.publish_estimate()
+        self.assertEqual(active.video_bitrate, 3_212_062)
+        active.gpu_video.set_bitrate.assert_called_once_with(3_212_062)
+
+    def test_small_budget_changes_update_the_encoder_and_both_pacer_bounds(self):
+        active, pacer = self.start_sender()
+        for cap, expected_video in ((5_200_000, 4_514_857), (4_800_000, 4_157_714)):
+            with self.subTest(cap=cap):
+                active.command({'type': 'bitrate', 'maxBitrate': cap})
+                self.assertEqual(active.video_bitrate, expected_video)
+                self.assertEqual([pacer[name] for name in ('min-bitrate', 'max-bitrate', 'estimated-bitrate')],
+                                 [cap] * 3)
+
+    def test_cap_change_during_pacer_setup_uses_the_latest_budget(self):
+        active, pacer = self.start_sender(cap_during_setup=8_000_000)
+        self.assertEqual(active.video_bitrate, 7_014_857)
+        self.assertEqual([pacer[name] for name in ('min-bitrate', 'max-bitrate', 'estimated-bitrate')],
+                         [8_000_000] * 3)
+
+    def test_native_rtp_without_remote_control_still_uses_the_bandwidth_estimate(self):
+        active, pacer = self.start_sender(remote_control=False)
+        self.assertEqual(pacer['min-bitrate'], 100_000)
+        self.assertEqual(active.wire_budget(), 2_500_000)
+        pacer['estimated-bitrate'] = 1_500_000
+        active.publish_estimate()
+        self.assertEqual(active.video_bitrate, 1_174_946)
+
+
 class SenderVideoRecoveryTest(unittest.TestCase):
     def remote_answer(self, feedback):
         sdp = Mock()

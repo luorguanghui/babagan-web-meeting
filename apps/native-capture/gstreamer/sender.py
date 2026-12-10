@@ -1343,6 +1343,7 @@ class Sender:
         self.audio_source = None
         self.congestion = None
         self.interactive_rtp = False
+        self.fixed_rtp_rate = False
         self.fec_available = False
         self.fec_offered = False
         self.fec_negotiated = False
@@ -1488,8 +1489,11 @@ class Sender:
         elif kind == 'bitrate':
             self.requested_bitrate = self.valid_bitrate(command['maxBitrate'])
             if self.congestion is not None:
-                self.reset_loss_probe('cap-change')
-                self.congestion.set_property('max-bitrate', self.requested_bitrate)
+                if self.fixed_rtp_rate:
+                    self.set_fixed_pacing_rate(self.congestion, self.requested_bitrate)
+                else:
+                    self.reset_loss_probe('cap-change')
+                    self.congestion.set_property('max-bitrate', self.requested_bitrate)
             self.publish_estimate(immediate=True)
         elif kind == 'control':
             message = command['message']
@@ -1648,6 +1652,9 @@ class Sender:
         self.fps = fps
         self.requested_bitrate = self.valid_bitrate(options['maxBitrate'])
         self.audio_enabled = options.get('audio') is True
+        gpu = options.get('gpu')
+        remote_control = options.get('remoteControl') is True
+        self.fixed_rtp_rate = gpu is not None and remote_control and not hevc_data_channel
         self.pipeline = gst.Pipeline.new('babagan-native-rtp')
         self.peer = self.make('webrtcbin')
         self.peer.set_property('bundle-policy', self.webrtc.WebRTCBundlePolicy.MAX_BUNDLE)
@@ -1656,7 +1663,8 @@ class Sender:
         if policy not in ('all', 'relay'):
             raise ValueError('Unsupported ICE transport policy')
         start_bitrate = HEVC_START_BITRATE if hevc_data_channel else INITIAL_PROBE_BITRATE
-        self.initial_wire_bitrate = min(self.requested_bitrate, RELAY_START_BITRATE if policy == 'relay' else start_bitrate)
+        self.initial_wire_bitrate = self.requested_bitrate if self.fixed_rtp_rate else min(
+            self.requested_bitrate, RELAY_START_BITRATE if policy == 'relay' else start_bitrate)
         if policy == 'relay':
             self.peer.set_property('ice-transport-policy', self.webrtc.WebRTCICETransportPolicy.RELAY)
         uplink_ipv4s, nice_local_ips, uplink_families = _discover_windows_physical_ips()
@@ -1677,14 +1685,12 @@ class Sender:
         for name in ('connection-state', 'ice-connection-state', 'ice-gathering-state'):
             self.peer.connect('notify::' + name, lambda *_: self.glib.idle_add(self.transport_changed))
         add_twcc = not hevc_data_channel and gst.ElementFactory.find('rtpgccbwe') is not None
-        self.interactive_rtp = (add_twcc and options.get('remoteControl') is True
-                                and (policy == 'all' or self.allow_relay_control))
+        self.interactive_rtp = add_twcc and remote_control and (policy == 'all' or self.allow_relay_control)
         if add_twcc:
             self.peer.connect('request-aux-sender', self.make_congestion)
-            if options.get('remoteControl') is True:
+            if remote_control:
                 self.peer.connect('request-post-rtp-aux-sender', self.make_rtp_loss_probe)
 
-        gpu = options.get('gpu')
         # Native GPU encoding can give back parity bandwidth in place. Leave
         # external encoders on their existing RTP path and replacement policy.
         self.fec_available = (gpu is not None and self.interactive_rtp
@@ -1746,7 +1752,7 @@ class Sender:
             self.hevc_data_channel = HevcDataChannel(self, sink)
         if self.gpu_video is not None:
             self.gpu_video.start_secure_bridge()
-        if options.get('remoteControl') is True and (policy == 'all' or self.allow_relay_control):
+        if remote_control and (policy == 'all' or self.allow_relay_control):
             channel_options = gst.Structure.new_empty('application/data-channel')
             for key, value in (('negotiated', True), ('ordered', True), ('id', 24)):
                 channel_options.set_value(key, value)
@@ -1838,24 +1844,32 @@ class Sender:
             raise ValueError('GStreamer WebRTC RTP track could not link')
         if media == 'video' and self.gpu_video is not None:
             self.gpu_video.observe_rtp(sink)
-            # Register the original video packets before the RTP session caches them for RTX.
-            self.rtx_rate_probe = RtxRateProbe(self.glib, self.gst, self.peer, pay, self.can_probe_rtx,
-                                              lambda extra: self.wire_budget() + extra <= self.requested_bitrate)
+            if not self.fixed_rtp_rate:
+                # Register original video packets before the RTP session caches them for RTX probes.
+                self.rtx_rate_probe = RtxRateProbe(self.glib, self.gst, self.peer, pay, self.can_probe_rtx,
+                                                  lambda extra: self.wire_budget() + extra <= self.requested_bitrate)
         return pay.get_static_pad('src'), transceiver, caps
 
     def make_congestion(self, *_):
         estimator = self.gst.ElementFactory.make('rtpgccbwe')
         if estimator is None:
             return None
-        estimator.set_property('min-bitrate', GCC_MIN_BITRATE)
-        estimator.set_property('estimated-bitrate', self.initial_wire_bitrate)
-        estimator.set_property('max-bitrate', self.requested_bitrate)
+        cap = self.requested_bitrate
+        if self.fixed_rtp_rate:
+            self.set_fixed_pacing_rate(estimator, cap)
+        else:
+            estimator.set_property('min-bitrate', GCC_MIN_BITRATE)
+            estimator.set_property('max-bitrate', cap)
+            estimator.set_property('estimated-bitrate', self.initial_wire_bitrate)
+            estimator.connect('notify::estimated-bitrate', lambda *_: self.glib.idle_add(self.publish_estimate))
         if estimator.find_property('prioritize-retransmissions') is not None:
             estimator.set_property('prioritize-retransmissions', True)
         if self.interactive_rtp and estimator.find_property('interactive-loss-tolerance') is not None:
             estimator.set_property('interactive-loss-tolerance', True)
         self.congestion = estimator
-        estimator.connect('notify::estimated-bitrate', lambda *_: self.glib.idle_add(self.publish_estimate))
+        if self.fixed_rtp_rate and cap != self.requested_bitrate:
+            # Reconcile any cap update received before the RTP thread published the pacer.
+            self.glib.idle_add(lambda: self.set_fixed_pacing_rate(estimator, self.requested_bitrate))
         estimator.get_static_pad('src').add_probe(self.gst.PadProbeType.EVENT_UPSTREAM, self.twcc_packet_sizes)
         if not self.fec_available:
             return estimator
@@ -1871,7 +1885,8 @@ class Sender:
             self.fec_available = False
             aux.remove(estimator)
             return estimator
-        encoder.connect('notify::protection-percent', lambda *_: self.glib.idle_add(self.publish_estimate))
+        if not self.fixed_rtp_rate:
+            encoder.connect('notify::protection-percent', lambda *_: self.glib.idle_add(self.publish_estimate))
         self.fec_encoder = encoder
         if self.fec_negotiated:
             self.glib.idle_add(self.apply_fec_mtu)
@@ -2146,16 +2161,28 @@ class Sender:
         self.video_payloader.get_static_pad('sink').add_probe(self.gst.PadProbeType.IDLE, apply)
 
     def _seed_relay_bitrate(self):
-        if self.congestion is None:
+        if self.congestion is None or self.fixed_rtp_rate:
             return
         relay_cap = min(self.requested_bitrate, RELAY_START_BITRATE)
         if self.congestion.get_property('estimated-bitrate') > relay_cap:
             self.congestion.set_property('estimated-bitrate', relay_cap)
 
+    @staticmethod
+    def set_fixed_pacing_rate(pacer, rate):
+        # Keep both bounds equal so TWCC can still drive packet repair without lowering pacing.
+        # Feedback can arrive between the property writes. Keep the bounds ordered.
+        if rate < pacer.get_property('min-bitrate'):
+            pacer.set_property('min-bitrate', rate)
+            pacer.set_property('max-bitrate', rate)
+        else:
+            pacer.set_property('max-bitrate', rate)
+            pacer.set_property('min-bitrate', rate)
+        pacer.set_property('estimated-bitrate', rate)
+
     def wire_budget(self):
         if self.hevc_data_channel is not None:
             return min(self.requested_bitrate, self.hevc_data_channel.target_bitrate)
-        if self.congestion is None:
+        if self.congestion is None or self.fixed_rtp_rate:
             return self.requested_bitrate
         return min(self.requested_bitrate, self.congestion.get_property('estimated-bitrate'))
 
@@ -2164,7 +2191,11 @@ class Sender:
         audio_bps = 128_000 if self.audio_enabled else 0
         video = wire_bps * 100 // 112 - audio_bps
         if self.fec_negotiated and self.fec_encoder is not None:
-            video = video * 100 // (100 + self.fec_encoder.get_property('protection-percent'))
+            # Reserve negotiated FEC headroom up front so a loss burst can use it
+            # without another NVENC bitrate change.
+            protection = (self.fec_encoder.find_property('protection-percent').maximum if self.fixed_rtp_rate
+                          else self.fec_encoder.get_property('protection-percent'))
+            video = video * 100 // (100 + protection)
         return max(100_000, video)
 
     def set_video_bitrate(self, target, *, reset_rate_control=False):
@@ -2203,7 +2234,10 @@ class Sender:
             self.fec_encoder.set_property('paced-bitrate', target)
         if self.gpu_video is not None:
             video = self.video_budget(target)
-            if 10 * video >= 11 * self.video_bitrate:
+            if self.fixed_rtp_rate:
+                if video != self.video_bitrate:
+                    self.set_video_bitrate(video)
+            elif 10 * video >= 11 * self.video_bitrate:
                 if self.video_increase_timer is None:
                     self.video_increase_timer = self.glib.timeout_add(300, self.apply_video_increase)
             else:
@@ -2279,7 +2313,8 @@ class Sender:
         if self.failed or self.gpu_video is None:
             return False
         now = time.monotonic()
-        if self.congestion is not None:
+        use_congestion_estimate = self.congestion is not None and not self.fixed_rtp_rate
+        if use_congestion_estimate:
             trial = self.loss_probe.trial
             self.apply_loss_adjustment(self.loss_probe.expire(now))
             if trial is not None and self.loss_probe.trial is None:
@@ -2289,7 +2324,7 @@ class Sender:
             else:
                 self.reset_gpu_delivery()
         stats = self.gpu_video.stats()
-        if self.congestion is not None:
+        if use_congestion_estimate:
             stats['congestionEstimateBps'] = self.wire_budget()
         if self.rtx_rate_probe is not None:
             stats['rtpRateRecovery'] = self.loss_recovery_stats(now)
