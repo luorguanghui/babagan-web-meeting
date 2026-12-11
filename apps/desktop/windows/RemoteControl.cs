@@ -140,8 +140,14 @@ namespace Babagan {
     const int Ready = 0, Submitting = 1, Revoked = 2;
     readonly IRemoteInputBackend backend;
     readonly Func<bool> authorized;
-    Task<bool> tail = Task.FromResult(true);
+    readonly object queueLock = new object();
+    volatile Task<bool> tail = Task.FromResult(true);
+    QueuedMove pendingMove;
     int authority;
+
+    sealed class QueuedMove {
+      internal Dictionary<string, object> Command;
+    }
 
     internal RemoteControlDispatch(IRemoteInputBackend backend, Func<bool> authorized = null) {
       this.backend = backend;
@@ -157,17 +163,35 @@ namespace Babagan {
     internal Task<bool> CheckDesktop() { return Enqueue(backend.IsDesktopEligible); }
 
     internal Task<bool> Apply(Dictionary<string, object> command, bool protectStopHotkey) {
-      return Enqueue(() => {
-        if (!backend.IsDesktopEligible() || !AuthorizedForInput
-            || Interlocked.CompareExchange(ref authority, Submitting, Ready) != Ready) return false;
-        try {
-          var result = backend.Apply(command, protectStopHotkey);
-          // Only a privileged backend may report a transient Default/Winlogon transition.
-          return (result.Accepted || Privileged && result.TransientFailure) && AuthorizedForInput;
-        } finally {
-          Interlocked.CompareExchange(ref authority, Ready, Submitting);
+      if (!RemoteInput.IsAbsoluteMove(command)) return Enqueue(() => Submit(command, protectStopHotkey));
+      lock (queueLock) {
+        // Keep one pending absolute position until an ordered command intervenes.
+        if (pendingMove != null) {
+          pendingMove.Command = command;
+          return tail;
         }
-      });
+        var move = pendingMove = new QueuedMove { Command = command };
+        return EnqueueLocked(() => {
+          Dictionary<string, object> latest;
+          lock (queueLock) {
+            latest = move.Command;
+            if (pendingMove == move) pendingMove = null;
+          }
+          return Submit(latest, protectStopHotkey);
+        }, false);
+      }
+    }
+
+    bool Submit(Dictionary<string, object> command, bool protectStopHotkey) {
+      if (!backend.IsDesktopEligible() || !AuthorizedForInput
+          || Interlocked.CompareExchange(ref authority, Submitting, Ready) != Ready) return false;
+      try {
+        var result = backend.Apply(command, protectStopHotkey);
+        // Only a privileged backend may report a transient Default/Winlogon transition.
+        return (result.Accepted || Privileged && result.TransientFailure) && AuthorizedForInput;
+      } finally {
+        Interlocked.CompareExchange(ref authority, Ready, Submitting);
+      }
     }
 
     internal void Revoke() { Interlocked.Exchange(ref authority, Revoked); }
@@ -179,6 +203,13 @@ namespace Babagan {
     }
 
     Task<bool> Enqueue(Func<bool> work, bool cleanup = false) {
+      lock (queueLock) {
+        pendingMove = null;
+        return EnqueueLocked(work, cleanup);
+      }
+    }
+
+    Task<bool> EnqueueLocked(Func<bool> work, bool cleanup) {
       tail = tail.ContinueWith(_ => {
         if (!cleanup && Volatile.Read(ref authority) == Revoked) return false;
         try { return work(); } catch { return false; }

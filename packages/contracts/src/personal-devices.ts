@@ -72,15 +72,46 @@ export type PersonalSignal = Static<typeof PersonalSignalSchema>;
 const EndReasonSchema = Type.Union([Type.Literal('stopped'), Type.Literal('offline'), Type.Literal('unavailable')]);
 const DiagnosticGeneration = Type.Optional(Type.String({ pattern: '^share-[a-f0-9]{32}-[0-9]{1,9}(?:-restart)?$' }));
 const DiagnosticTimestamp = Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER });
+const DiagnosticDuration = Type.Number({ minimum: 0, maximum: 60_000 });
+const DiagnosticFrameRate = Type.Number({ minimum: 0, maximum: 240 });
+const SecureCaptureDiagnosticSchema = Type.Object({
+  backend: Type.Union([Type.Literal('dxgi'), Type.Literal('dxgi-cached'), Type.Literal('gdi'), Type.Literal('unknown')]),
+  width: Type.Optional(Type.Integer({ minimum: 1, maximum: 4096 })),
+  height: Type.Optional(Type.Integer({ minimum: 1, maximum: 4096 })),
+  grabMs: Type.Optional(DiagnosticDuration),
+  pipeFps: Type.Optional(DiagnosticFrameRate),
+  uploadFps: Type.Optional(DiagnosticFrameRate),
+  encodedFps: Type.Optional(DiagnosticFrameRate),
+  captureToRtpP95Ms: Type.Optional(DiagnosticDuration)
+}, exact);
+export type SecureCaptureDiagnostic = Static<typeof SecureCaptureDiagnosticSchema>;
+const MotionApplyDiagnosticSchema = Type.Object({
+  queueMs: DiagnosticDuration,
+  nativeMs: DiagnosticDuration,
+  accepted: Type.Boolean()
+}, exact);
+export type MotionApplyDiagnostic = Static<typeof MotionApplyDiagnosticSchema>;
+const MotionRoundTripSchema = Type.Object({
+  samples: Type.Integer({ minimum: 1, maximum: 100 }),
+  p90Ms: DiagnosticDuration,
+  p99Ms: DiagnosticDuration
+}, exact);
+
 export const PersonalDiagnosticEventSchema = Type.Object({
   at: DiagnosticTimestamp,
   event: Type.Union(['session-start', 'session-ended', 'offer', 'answer', 'media-ready', 'media-route',
     'playback-confirmed', 'signaling-closed', 'signaling-resumed', 'media-recovery', 'handover-prepare',
-    'handover-select', 'native-encoder-error', 'native-encoder-retry', 'browser-encoder-fallback'].map(name => Type.Literal(name))),
+    'handover-select', 'native-encoder-error', 'native-encoder-retry', 'browser-encoder-fallback',
+    'control-input-sent', 'control-input-confirmed', 'motion-apply', 'motion-round-trip', 'secure-capture'].map(name => Type.Literal(name))),
   generation: DiagnosticGeneration,
   route: Type.Optional(Type.Union(['auto', 'p2p', 'turn', 'ipv4-direct', 'ipv6-direct'].map(name => Type.Literal(name)))),
   encoder: Type.Optional(Type.Union([Type.Literal('nvenc'), Type.Literal('browser')])),
-  codec: Type.Optional(Type.Union(['av1', 'h265', 'h264'].map(name => Type.Literal(name))))
+  codec: Type.Optional(Type.Union(['av1', 'h265', 'h264'].map(name => Type.Literal(name)))),
+  reason: Type.Optional(Type.Union(['pipeline-error', 'helper-exited', 'local-connection-lost', 'sender-error']
+    .map(name => Type.Literal(name)))),
+  secureCapture: Type.Optional(SecureCaptureDiagnosticSchema),
+  motionApply: Type.Optional(MotionApplyDiagnosticSchema),
+  motionRoundTrip: Type.Optional(MotionRoundTripSchema)
 }, exact);
 const SampleCount = Type.Optional(Type.Integer({ minimum: 1, maximum: 8 }));
 export const PersonalPunchDiagnosticSchema = Type.Object({

@@ -1,3 +1,4 @@
+import type { MotionApplyDiagnostic } from '@meeting/contracts';
 import type { ClientHost } from '../client/host-bridge.js';
 import { base64ToBytes, bytesToBase64, isRemoteClipboardText, isRemoteCursorShape, isRemoteInstantClipboardText, isRemotePosition, isRemoteSaveDirectory, isSafeRemoteFileName,
   isValidRemoteCursorType, parseRemoteControlMessage, parseRemoteMotionMessage, sendRemoteControlMessage, supersedesRemoteHover,
@@ -54,6 +55,7 @@ interface HostSession {
   reportInputTiming?: boolean;
   inputTimingOffered?: boolean;
   lastInputTimingAt?: number;
+  lastMotionDiagnosticAt?: number;
   primaryPress?: RemotePosition;
   textFocusClick?: { point: RemotePosition; receivedAt: number };
   textFocusPending?: true;
@@ -91,7 +93,8 @@ type HostControlLoss = 'transport' | 'preview-ended' | 'input-unavailable' | 're
 
 export class RemoteControlHost {
   private readonly inputTimingSequences = new WeakMap<RemoteInput, number>();
-  private readonly fastMotionInputs = new WeakSet<RemoteInput>();
+  private readonly fastMotionInputs = new WeakMap<RemoteInput, number>();
+  private readonly motionQueuedAt = new WeakMap<RemoteInput, number>();
   private readonly links = new Set<HostLink>();
   private readonly unavailablePeers = new Set<string>();
   private readonly listeners = new Set<() => void>();
@@ -104,7 +107,8 @@ export class RemoteControlHost {
   constructor(private readonly getNativeHost: () => ClientHost | undefined,
     private readonly getNickname: (identity: string) => string | undefined,
     private readonly allowRelay = false,
-    private readonly onTransportLost?: (reason: HostControlLoss) => void) {}
+    private readonly onTransportLost?: (reason: HostControlLoss) => void,
+    private readonly onMotionApply?: (sample: MotionApplyDiagnostic) => void) {}
 
   getSnapshot = () => this.status;
   isEngagedOn = (peer: object): boolean => this.current?.link.transport.key === peer;
@@ -763,7 +767,7 @@ export class RemoteControlHost {
     if (this.current !== session || motion.after !== session.reliableInputs) return;
     if (session.pressedButtons.has(0)) session.primaryPress = undefined;
     const event: RemoteInput = { kind: 'move', x: motion.x, y: motion.y };
-    this.fastMotionInputs.add(event);
+    this.fastMotionInputs.set(event, motion.sequence);
     this.enqueue(session, event);
   }
 
@@ -795,6 +799,7 @@ export class RemoteControlHost {
       if (event.down) session.pressedButtons.add(event.button);
       else session.pressedButtons.delete(event.button);
     } else if (event.kind === 'release') session.pressedButtons.clear();
+    if (this.onMotionApply && event.kind === 'move') this.motionQueuedAt.set(event, performance.now());
     session.pending.push(event);
     if (!session.draining) void this.drain(session);
   }
@@ -827,9 +832,24 @@ export class RemoteControlHost {
     const { link, nativeHost, nativeId, motionReplies } = session;
     const inputUnavailable = () => this.interrupt(session, undefined, link.isAvailable() ? 'input-unavailable' : 'transport');
     const submit = async (event: RemoteInput) => {
+      const startedAt = performance.now();
+      const queuedAt = this.motionQueuedAt.get(event);
+      const reportMotion = (accepted: boolean) => {
+        const now = performance.now();
+        if (queuedAt === undefined || this.current !== session ||
+          (accepted && now - (session.lastMotionDiagnosticAt ?? -Infinity) < 5_000)) return;
+        session.lastMotionDiagnosticAt = now;
+        try {
+          this.onMotionApply?.({ queueMs: Math.round(startedAt - queuedAt), nativeMs: Math.round(now - startedAt), accepted });
+          const sequence = this.fastMotionInputs.get(event);
+          if (accepted && sequence !== undefined && session.reportInputTiming)
+            link.transport.send({ type: 'motion-applied', id: session.id, sequence });
+        } catch { /* Diagnostics cannot interrupt input. */ }
+      };
       try {
         const result = await nativeHost.request<{ ok: boolean }>('remoteControl.input', { sessionId: nativeId, event }, { timeoutMs: 1_500 });
         if (this.current !== session) return;
+        reportMotion(result?.ok === true);
         if (result?.ok !== true) {
           inputUnavailable();
           return;
@@ -840,7 +860,10 @@ export class RemoteControlHost {
           try { link.transport.send({ type: 'input-applied', id: session.id, sequence }); }
           catch { /* Input has already been applied. */ }
         }
-      } catch { if (this.current === session) inputUnavailable(); }
+      } catch {
+        reportMotion(false);
+        if (this.current === session) inputUnavailable();
+      }
     };
     try {
       while (this.current === session) {

@@ -573,7 +573,7 @@ class GpuVideo:
         self._stats = {'capturedFrames': 0, 'convertedFrames': 0, 'encoderInputFrames': 0,
                        'encodedFrames': 0, 'encodedBytes': 0, 'keyframes': 0,
                        'encoderKeyEvents': 0, 'captureToRtpMatchedFrames': 0,
-                       'secureDesktopFrames': 0}
+                       'secureDesktopFrames': 0, 'secureFramesRead': 0, 'secureDesktopActive': False}
         for pad, stage in ((self.source.get_static_pad('src'), 'capture'),
                            (converted.get_static_pad('src'), 'convert'),
                            (self.encoder.get_static_pad('sink'), 'encoder')):
@@ -648,12 +648,16 @@ class GpuVideo:
             if self._secure_desktop != secure or (secure and state_packet):
                 self._secure_desktop = secure
                 self._pending_secure_frame = None
+                with self._lock:
+                    self._stats['secureDesktopActive'] = secure is True
+                    for name in ('secureCaptureBackend', 'secureCaptureGrabMs', 'secureCaptureWidth', 'secureCaptureHeight'):
+                        self._stats.pop(name, None)
+                    if secure:
+                        self._restart_clean_capture = self._cursor_separation_verified
                 if secure:
                     # An upload queued on the previous secure desktop may still be in flight.
                     self._previous_secure_pts = self._last_secure_pts
                     self._ordinary_frame_ready = False
-                    with self._lock:
-                        self._restart_clean_capture = self._cursor_separation_verified
             start_ordinary = self._ordinary_start_pending and secure is not True and not self._stopped
         if start_ordinary:
             self.glib.idle_add(self._start_ordinary_capture)
@@ -754,6 +758,7 @@ class GpuVideo:
                         continue
                     with self._lock:
                         stats = self._stats
+                        stats['secureFramesRead'] += 1
                         stats['secureCaptureWidth'] = width
                         stats['secureCaptureHeight'] = height
                         if sample_info is not None:

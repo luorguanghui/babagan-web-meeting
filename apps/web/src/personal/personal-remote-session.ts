@@ -5,6 +5,7 @@ import { Value } from '@sinclair/typebox/value';
 import type { ClientHost, HostRequestOptions } from '../client/host-bridge.js';
 import { iceCredentialsExpireSoon, turnCredentialsExpirySeconds } from '../meeting/ice-credentials.js';
 import { capturePersonalWindowsScreen, getNativeCaptureVideoHeight } from '../meeting/native-capture.js';
+import type { NativeRtpVideoStats } from '../meeting/native-rtp-peer.js';
 import { createP2pShareController, type P2pShareController } from '../meeting/p2p-share-controller.js';
 import { P2pViewerController, type P2pViewerVideoStatsSource, type ViewerP2pState, type ViewerTurnSwitchState } from '../meeting/p2p-viewer-controller.js';
 import { readRtpVideoEncoder } from '../meeting/native-screen-sdp.js';
@@ -61,6 +62,8 @@ export class PersonalRemoteSession {
   readonly log: PersonalRemoteLog;
   private lastLoggedControl?: string;
   private lastLoggedRoute?: string;
+  private lastNativeVideoStats?: { generation: string; stats: NativeRtpVideoStats };
+  private lastSecureCaptureLog?: { generation: string; backend: string; at: number };
   private readonly lifetime = new AbortController();
   private viewer?: P2pViewerController;
   private remoteViewer?: RemoteControlViewer;
@@ -123,8 +126,11 @@ export class PersonalRemoteSession {
   }
 
   diagnostics(final: boolean): PersonalDiagnostics {
-    const events = this.log.getSnapshot().flatMap(({ at, event, generation, route, encoder, codec }) => {
-      const entry = { at: Date.parse(at), event, generation, route, encoder, codec };
+    const events = this.log.getSnapshot().flatMap(({ at, event, generation, route, encoder, codec, reason, secureCapture, motionApply, motionRoundTrip }) => {
+      const entry = { at: Date.parse(at), event, generation, route, encoder, codec,
+        ...(event === 'native-encoder-error' && reason ? { reason } : {}),
+        ...(secureCapture ? { secureCapture } : {}), ...(motionApply ? { motionApply } : {}),
+        ...(motionRoundTrip ? { motionRoundTrip } : {}) };
       return Value.Check(PersonalDiagnosticEventSchema, entry) ? [entry] : [];
     }).slice(-24);
     const punch = (this.punch?.coordinator.history() ?? []).flatMap(({ at, id, stage, generation, detail }) => {
@@ -140,6 +146,35 @@ export class PersonalRemoteSession {
   }
 
   getRtpLossWindows() { return this.share?.getRtpLossWindows?.() ?? []; }
+
+  private recordNativeVideoStats(generation: string, stats: NativeRtpVideoStats): void {
+    const previous = this.lastNativeVideoStats?.generation === generation ? this.lastNativeVideoStats.stats : undefined;
+    this.lastNativeVideoStats = { generation, stats };
+    const secure = stats.secureCapture;
+    const wasSecure = previous?.secureCapture;
+    // Older host packages report a cumulative count without a desktop flag.
+    if (!secure || !(secure.active ?? (secure.uploadedFrames > (wasSecure?.uploadedFrames ?? 0)))) {
+      this.lastSecureCaptureLog = undefined;
+      return;
+    }
+    const backend = secure.backend === 'dxgi-cached' ? 'dxgi' : secure.backend;
+    const last = this.lastSecureCaptureLog;
+    if (last?.generation === generation && last.backend === backend && stats.at - last.at < 5_000) return;
+    this.lastSecureCaptureLog = { generation, backend, at: stats.at };
+    const elapsed = previous ? stats.at - previous.at : 0;
+    const rate = (current?: number, before?: number) => {
+      if (elapsed <= 0 || current === undefined || before === undefined || current < before) return;
+      const fps = 1000 * (current - before) / elapsed;
+      if (fps <= 240) return Math.round(fps * 10) / 10;
+    };
+    const { backend: source, width, height, grabMs, captureToRtpP95Ms } = secure;
+    this.log.record('secure-capture', { generation, secureCapture: {
+      backend: source, width, height, grabMs, captureToRtpP95Ms,
+      pipeFps: rate(secure.readFrames, wasSecure?.readFrames),
+      uploadFps: rate(secure.uploadedFrames, wasSecure?.uploadedFrames),
+      encodedFps: rate(stats.encodedFrames, previous?.encodedFrames)
+    } });
+  }
 
   get resumable(): boolean { return this.attachment.resumable === true; }
   get pausedNetwork(): boolean { return this.networkPaused; }
@@ -564,6 +599,9 @@ export class PersonalRemoteSession {
     const remote = this.remoteViewer = new RemoteControlViewer({
       onTransportLost: () => this.markTransportLoss(),
       onFirstInput: stage => this.log.record(`control-input-${stage}`, { generation: this.getVideoStatsSource()?.generation }),
+      onMotionRoundTrip: motionRoundTrip => this.log.record('motion-round-trip', {
+        generation: this.getVideoStatsSource()?.generation, motionRoundTrip
+      }),
       preserveSessionOnTransportLoss: true
     });
     this.viewer = new P2pViewerController({
@@ -707,7 +745,8 @@ export class PersonalRemoteSession {
         subscribe: listener => host.subscribe(listener)
       };
       const remote = this.remoteHost = new RemoteControlHost(
-        () => controlHost, identity => identity === this.peer.id ? this.peer.label : undefined, true, this.markTransportLoss
+        () => controlHost, identity => identity === this.peer.id ? this.peer.label : undefined, true, this.markTransportLoss,
+        motionApply => this.log.record('motion-apply', { motionApply })
       );
       this.unsubscribe.push(remote.subscribe(() => {
         const status = remote.getSnapshot();
@@ -747,6 +786,7 @@ export class PersonalRemoteSession {
         isRemoteControlEngaged: remote.isEngagedOn,
         allowRelayedControl: true,
         onNativeEncoding: ({ event, ...details }) => this.log.record(event, details),
+        onNativeVideoStats: (generation, stats) => this.recordNativeVideoStats(generation, stats),
         onMediaRecovery: (reason, generation) => this.log.record('media-recovery', { reason, generation }),
         onPeerRecovery: () => this.markTransportLoss('peer-replaced'),
         onViewerFallback: () => { if (!this.networkPaused && !this.desktopLocked) this.end('unavailable', 'video-recovery-exhausted'); }

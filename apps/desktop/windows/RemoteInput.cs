@@ -93,6 +93,13 @@ namespace Babagan {
     }
     internal bool HasHeldInput { get { return pendingTextRelease.HasValue || heldKeys.Count != 0 || heldButtons.Count != 0; } }
 
+    internal static bool IsAbsoluteMove(Dictionary<string, object> input) {
+      string kind;
+      int x, y;
+      return input != null && input.Count == 3 && StringValue(input, "kind", out kind) && kind == "move"
+        && IntegerValue(input, "x", 0, 65535, out x) && IntegerValue(input, "y", 0, 65535, out y);
+    }
+
     internal bool Apply(Dictionary<string, object> input, bool protectStopHotkey = false) {
       string kind;
       if (input == null || !StringValue(input, "kind", out kind)) return false;

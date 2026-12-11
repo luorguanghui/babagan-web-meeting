@@ -13,8 +13,10 @@ export class RemoteInputTiming {
   private readonly samples: number[] = [];
   private lastPublishedAt = -Infinity;
 
+  constructor(private readonly maxPending = MAX_PENDING) {}
+
   track(sequence: number, at: number): void {
-    if (this.sent.size === MAX_PENDING) {
+    if (this.sent.size === this.maxPending) {
       const oldest = this.sent.keys().next().value;
       if (oldest !== undefined) this.sent.delete(oldest);
     }

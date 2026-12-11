@@ -54,7 +54,7 @@ import { advertiseRemoteControl, advertiseRemoteMotion, createRemoteMotionChanne
   REMOTE_CONTROL_CHANNEL, REMOTE_CONTROL_CHANNEL_OPTIONS } from './remote-control-protocol.js';
 import { hevcFirstVideoCodecs, normalizeScreenEncodingEngine, type ScreenEncodingEngine } from './screen-share.js';
 import { getNativeNvencSource, getNativeRtpSource } from './native-capture.js';
-import { NativeRtpPeer, type NativeRtpSource, type NativeRtpState } from './native-rtp-peer.js';
+import { NativeRtpPeer, type NativeRtpSource, type NativeRtpState, type NativeRtpVideoStats } from './native-rtp-peer.js';
 import type { RemoteControlTransport } from './remote-control-host.js';
 import { ProjectAudioCapture } from './software-media/audio.js';
 import { readActualScreenVideo, readScreenSenderEncoding, viewerLinkKey, type ScreenQualitySource } from './screen-share-quality.js';
@@ -160,6 +160,7 @@ export interface NativeEncodingDiagnostic {
 
 export interface P2pShareControllerDependencies {
   onNativeEncoding?: (diagnostic: NativeEncodingDiagnostic) => void;
+  onNativeVideoStats?: (generation: string, stats: NativeRtpVideoStats) => void;
   onMediaRecovery?: (reason: ScreenIceRetryReason, generation: string) => void;
   attachRemoteControl?: (identity: string, channel: RTCDataChannel, pc: RTCPeerConnection, track: MediaStreamTrack,
     motion?: RTCDataChannel) => () => void;
@@ -1176,6 +1177,9 @@ class P2pShareControllerImpl implements P2pShareController {
             if (handover) this.fallbackSupplementalNative(session, handover);
             else void this.replaceNativeSession(session, session.remainingCodecs);
           } else this.fallbackNative(session);
+        },
+        videoStats: stats => {
+          if (ownsSession() && this.activeSender(identity) === session) this.deps.onNativeVideoStats?.(generation, stats);
         }
       });
       session = { identity, generation, route, handover, nativeOnly: handover?.nativeOnly,

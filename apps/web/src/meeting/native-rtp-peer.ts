@@ -1,7 +1,7 @@
 import { NATIVE_RTP_PROTOCOL, REMOTE_CONTROL_MESSAGE_LIMIT, REMOTE_MOTION_MESSAGE_LIMIT, ScreenShareRtpPacketizationSchema, ScreenShareRtpRateRecoverySchema,
   type NativeCaptureRawFrameRate, type NativeCaptureVideoHeight, type NativeVideoCodec, type ScreenShareRtpPacketization,
   type ScreenShareRtpRateRecovery, RTP_LOSS_MAX_WINDOWS, RtpLossWindowSchema, rtpLossCountsConsistent,
-  type RtpLossWindow } from '@meeting/contracts';
+  type RtpLossWindow, type SecureCaptureDiagnostic } from '@meeting/contracts';
 import { Value } from '@sinclair/typebox/value';
 import { iceCandidateMediaIndex } from './p2p-ice.js';
 import type { RemoteCaptureCursorEvent, RemoteControlTransport } from './remote-control-host.js';
@@ -64,6 +64,8 @@ export interface NativeRtpVideoStats {
   congestionEstimateBps?: number;
   rtpPacketization?: ScreenShareRtpPacketization;
   rtpRateRecovery?: ScreenShareRtpRateRecovery;
+  secureCapture?: Pick<SecureCaptureDiagnostic, 'backend' | 'width' | 'height' | 'grabMs' | 'captureToRtpP95Ms'>
+    & { active?: boolean; uploadedFrames: number; readFrames?: number };
 }
 
 type NativeRtpCandidate = Pick<RTCIceCandidateInit, 'candidate' | 'sdpMLineIndex' | 'sdpMid'>;
@@ -73,6 +75,7 @@ export interface NativeRtpEvents {
   candidate(candidate: NativeRtpCandidate | null): void;
   state(state: NativeRtpState): void;
   error(message: string): void;
+  videoStats?(stats: NativeRtpVideoStats): void;
 }
 
 const connectionStates = ['new', 'connecting', 'connected', 'disconnected', 'failed', 'closed'] as const;
@@ -94,6 +97,20 @@ function readCandidate(value: unknown): NativeRtpCandidate | null | undefined {
 
 function counter(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
+function readSecureCapture(value: Record<string, unknown>): NativeRtpVideoStats['secureCapture'] {
+  const uploadedFrames = counter(value.secureDesktopFrames);
+  if (uploadedFrames === undefined) return;
+  const milliseconds = (raw: unknown) => typeof raw === 'number' && raw >= 0 && raw <= 60_000 ? raw : undefined;
+  const dimension = (raw: unknown) => typeof raw === 'number' && Number.isInteger(raw) && raw > 0 && raw <= 4096 ? raw : undefined;
+  return {
+    uploadedFrames, readFrames: counter(value.secureFramesRead),
+    active: typeof value.secureDesktopActive === 'boolean' ? value.secureDesktopActive : undefined,
+    backend: member(value.secureCaptureBackend, ['dxgi', 'dxgi-cached', 'gdi']) ?? 'unknown',
+    width: dimension(value.secureCaptureWidth), height: dimension(value.secureCaptureHeight),
+    grabMs: milliseconds(value.secureCaptureGrabMs), captureToRtpP95Ms: milliseconds(value.captureToRtpP95Ms)
+  };
 }
 
 function readCaptureCursorEvent(value: Record<string, unknown>): RemoteCaptureCursorEvent | undefined {
@@ -321,8 +338,12 @@ export class NativeRtpPeer {
         const stats = { capturedFrames: counter(message.capturedFrames), encodedFrames: counter(message.encodedFrames),
           encodedBytes: counter(message.encodedBytes),
           encoderBitrateBps: counter(message.encoderBitrateBps), congestionEstimateBps: counter(message.congestionEstimateBps),
-          rtpPacketization: readRtpPacketization(message.rtpPacketization), rtpRateRecovery: readRtpRateRecovery(message.rtpRateRecovery) };
-        if (Object.values(stats).some(value => value !== undefined)) this.videoStats = { at: performance.now(), ...stats };
+          rtpPacketization: readRtpPacketization(message.rtpPacketization), rtpRateRecovery: readRtpRateRecovery(message.rtpRateRecovery),
+          secureCapture: readSecureCapture(message) };
+        if (Object.values(stats).some(value => value !== undefined)) {
+          this.videoStats = { at: performance.now(), ...stats };
+          this.events.videoStats?.(this.videoStats);
+        }
         break;
       }
       case 'control-state':

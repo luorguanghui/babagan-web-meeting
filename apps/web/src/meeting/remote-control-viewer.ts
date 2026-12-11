@@ -147,6 +147,7 @@ export class RemoteControlViewer {
   private firstInputReported = false;
   private inputTimingEnabled = false;
   private readonly inputTiming = new RemoteInputTiming();
+  private readonly motionTiming = new RemoteInputTiming(512);
   private readonly pressedButtons = new Set<number>();
   private cursorStream?: MediaStream;
   private cursorEpoch = 0;
@@ -163,6 +164,7 @@ export class RemoteControlViewer {
   constructor(private readonly options: {
     onTransportLost?: (peer: ViewerControlPeer) => void;
     onFirstInput?: (stage: 'sent' | 'confirmed') => void;
+    onMotionRoundTrip?: (sample: RemoteInputTimingSnapshot) => void;
     /** Personal sessions resume without treating a lost peer as an explicit user stop. */
     preserveSessionOnTransportLoss?: boolean;
   } = {}) {}
@@ -355,6 +357,10 @@ export class RemoteControlViewer {
           this.update({ ...this.status, inputTiming });
         }
       }
+      if (message.type === 'motion-applied' && this.status?.phase === 'active' && this.inputTimingEnabled) {
+        const sample = this.motionTiming.confirm(message.sequence, performance.now());
+        if (sample) this.options.onMotionRoundTrip?.(sample);
+      }
       if (message.type === 'clipboard-ready' && this.status?.phase === 'active') {
         this.update({ ...this.status, clipboard: true });
       }
@@ -525,6 +531,7 @@ export class RemoteControlViewer {
       const packet: RemoteMotionMessage = { type: 'motion', id, sequence: ++this.motionSequence, after: this.reliableInputs,
         x: event.x, y: event.y };
       try {
+        if (this.inputTimingEnabled && this.options.onMotionRoundTrip) this.motionTiming.track(packet.sequence, performance.now());
         motion.send(JSON.stringify(packet));
         this.lastFastMove = event;
         clearTimeout(this.motionSettle);
@@ -1174,6 +1181,7 @@ export class RemoteControlViewer {
     this.firstInputReported = false;
     this.inputTimingEnabled = false;
     this.inputTiming.reset();
+    this.motionTiming.reset();
     this.pressedButtons.clear();
     this.cursorStream = undefined;
     this.cursorReady = false;

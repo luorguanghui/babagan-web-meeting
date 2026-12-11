@@ -218,8 +218,12 @@ class GpuVideoSettingsTest(unittest.TestCase):
             self.assertFalse(gpu.cursor_separation_available)
             self.assertEqual(gpu._stats['secureCaptureBackend'], 'gdi')
             self.assertEqual(gpu._stats['secureCaptureGrabMs'], 14)
+            self.assertTrue(gpu._stats['secureDesktopActive'])
+            self.assertEqual(gpu._stats['secureFramesRead'], 1)
 
             yield from self.secure_packet(1, 0, 0, b'\x00Default')
+            self.assertFalse(gpu._stats['secureDesktopActive'])
+            self.assertNotIn('secureCaptureBackend', gpu._stats)
             resume = gpu.glib.idle_add.call_args.args[0]
             self.assertFalse(resume())
             gpu.source.set_locked_state.assert_called_with(False)

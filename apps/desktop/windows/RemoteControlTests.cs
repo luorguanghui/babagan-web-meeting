@@ -14,7 +14,10 @@ namespace Babagan {
     static int assertions;
 
     static void Check(bool condition, string message) {
-      if (!condition) throw new Exception(message);
+      if (!condition) {
+        Console.Error.WriteLine(message);
+        throw new Exception(message);
+      }
       assertions++;
     }
 
@@ -293,6 +296,32 @@ namespace Babagan {
       var owner = Thread.CurrentThread.ManagedThreadId;
       using (var backend = new PumpInputBackend(owner)) {
         var dispatch = new RemoteControlDispatch(backend);
+        Func<int, Dictionary<string, object>> move = x => new Dictionary<string, object> {
+          { "kind", "move" }, { "x", x }, { "y", 10 }
+        };
+        var first = dispatch.Apply(move(10), true);
+        Action reply;
+        Check(backend.Replies.TryTake(out reply, 1000), "First motion reached the native input backend");
+        var stale = dispatch.Apply(move(20), true);
+        var newestBeforeKey = dispatch.Apply(move(30), true);
+        var key = dispatch.Apply(Key("KeyA", true), true);
+        var latest = dispatch.Apply(move(40), true);
+        reply();
+        Check(backend.Replies.TryTake(out reply, 1000) && backend.LastCommand["x"].Equals(30),
+          "A stalled native input worker resumes with the latest queued absolute position");
+        reply();
+        Check(backend.Replies.TryTake(out reply, 1000) && backend.LastCommand["kind"].Equals("key"),
+          "The keyboard event remains a barrier between pointer positions");
+        reply();
+        Check(backend.Replies.TryTake(out reply, 1000) && backend.LastCommand["x"].Equals(40),
+          "A pointer position after a key cannot overtake the key");
+        reply();
+        Check(Task.WhenAll(first, stale, newestBeforeKey, key, latest).Wait(1000) &&
+          first.Result && stale.Result && newestBeforeKey.Result && key.Result && latest.Result && backend.ApplyCount == 4,
+          "Coalesced requests complete without replaying superseded positions");
+      }
+      using (var backend = new PumpInputBackend(owner)) {
+        var dispatch = new RemoteControlDispatch(backend);
         var click = dispatch.Apply(new Dictionary<string, object>(), true);
         Action reply;
         Check(backend.Replies.TryTake(out reply, 1000), "Input reached backend without waiting on the owner");
@@ -421,6 +450,7 @@ namespace Babagan {
       internal readonly BlockingCollection<Action> Replies = new BlockingCollection<Action>();
       internal bool Eligible = true, ProtectedHotkey;
       internal int ApplyCount, ReleaseCount;
+      internal Dictionary<string, object> LastCommand;
       internal PumpInputBackend(int owner) { this.owner = owner; }
       public bool SupportsSecureDesktop { get { return true; } }
       public bool HasHeldInput { get { return false; } }
@@ -431,6 +461,7 @@ namespace Babagan {
       public RemoteInputResult Apply(Dictionary<string, object> command, bool protectStopHotkey) {
         if (Thread.CurrentThread.ManagedThreadId == owner) throw new Exception("Input IPC ran on the owner");
         ApplyCount++;
+        LastCommand = command;
         ProtectedHotkey = protectStopHotkey;
         using (var reply = new ManualResetEventSlim()) {
           Replies.Add(reply.Set);

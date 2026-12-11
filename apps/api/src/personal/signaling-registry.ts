@@ -451,6 +451,7 @@ export class PersonalSignalingRegistry {
     connection.diagnosticReport = { sessionId, sentAt: now, final };
     if (final && ended?.sessionId === sessionId) connection.endedDiagnostic = undefined;
     this.log.info({ event: 'personal_remote_diagnostics', sessionId, role, platform: connection.device.platform,
+      deviceSuffix: connection.device.id.slice(-6),
       final, events, punch, ...(rtpLossWindows?.length && { rtpLossWindows }) }, 'Personal remote control diagnostics');
   }
 

@@ -122,6 +122,18 @@ it('starts with NVENC priority and applies a viewer resolution change to the sam
     expect(send).toHaveBeenCalledWith({ type: 'video-resolution-state', sessionId, videoHeight: 1080, maxVideoHeight: 2160 });
     const link = controlLink();
     const dependencies = vi.mocked(createP2pShareController).mock.lastCall![0];
+    const generation = 'share-0123456789abcdef0123456789abcdef-1';
+    dependencies.onNativeVideoStats!(generation, { at: 1000, encodedFrames: 110, secureCapture: {
+      active: false, backend: 'unknown', readFrames: 0, uploadedFrames: 0
+    } });
+    dependencies.onNativeVideoStats!(generation, { at: 2000, encodedFrames: 135, secureCapture: {
+      active: true, backend: 'gdi', width: 1728, height: 1080, grabMs: 22, readFrames: 36, uploadedFrames: 30
+    } });
+    expect(session.diagnostics(false).events).toContainEqual(expect.objectContaining({
+      event: 'secure-capture', generation, secureCapture: expect.objectContaining({
+        backend: 'gdi', width: 1728, height: 1080, grabMs: 22, pipeFps: 36, uploadFps: 30, encodedFps: 25
+      })
+    }));
     dependencies.attachNativeRemoteControl!(viewer.id, link.transport, track);
     vi.mocked(host.request).mockResolvedValue({ allowed: true });
     link.receive({ type: 'request', id: firstGrant });

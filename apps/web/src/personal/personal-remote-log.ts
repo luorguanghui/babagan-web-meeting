@@ -1,5 +1,6 @@
-import type { NativeVideoCodec, P2pHandoverRoute, PersonalDevice, PersonalSession } from '@meeting/contracts';
+import type { MotionApplyDiagnostic, NativeVideoCodec, P2pHandoverRoute, PersonalDevice, PersonalSession, SecureCaptureDiagnostic } from '@meeting/contracts';
 import { viewerLinkKey } from '../meeting/screen-share-quality.js';
+import type { RemoteInputTimingSnapshot } from '../meeting/remote-input-timing.js';
 
 const MAX_EVENTS = 128;
 export const PERSONAL_LOG_MAX_LENGTH = 65_536;
@@ -14,6 +15,9 @@ interface PersonalRemoteLogDetails {
   reason?: string;
   detail?: string;
   code?: number;
+  secureCapture?: SecureCaptureDiagnostic;
+  motionApply?: MotionApplyDiagnostic;
+  motionRoundTrip?: RemoteInputTimingSnapshot;
 }
 
 interface PersonalRemoteLogEntry extends PersonalRemoteLogDetails {

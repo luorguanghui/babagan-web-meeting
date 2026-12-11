@@ -78,12 +78,13 @@ describe('Windows host remote-control authorization', () => {
   beforeEach(() => vi.useFakeTimers());
   afterEach(() => vi.useRealTimers());
 
-  function setup() {
+  function setup(onMotionApply?: ConstructorParameters<typeof RemoteControlHost>[4]) {
     let allow!: (result: { allowed: boolean; clipboard?: boolean }) => void;
     const request = vi.fn<(method: string, params?: Record<string, unknown>) => Promise<unknown>>(method => method === 'remoteControl.request'
       ? new Promise(resolve => { allow = resolve; }) : Promise.resolve({ ok: true }));
     const native = { platform: 'windows', request, subscribe: () => () => undefined } as unknown as ClientHost;
-    const host = new RemoteControlHost(() => native, identity => identity === 'attendee-a' ? 'Alex' : 'Jo');
+    const host = new RemoteControlHost(() => native, identity => identity === 'attendee-a' ? 'Alex' : 'Jo',
+      false, undefined, onMotionApply);
     host.setSignalingAvailable(true);
     function attach(identity: string, motion?: Channel) {
       const channel = new Channel(), { pc, track, ice } = connection();
@@ -213,6 +214,25 @@ describe('Windows host remote-control authorization', () => {
       await flushMessages();
       expect(inputs()).toHaveLength(5);
     } finally { dispose(); other.dispose(); }
+  });
+
+  it('acknowledges a sampled motion only after the native reply, without sending coordinates in diagnostics', async () => {
+    const sample = vi.fn();
+    const { request, attach, allow } = setup(sample);
+    const motion = new Channel(), { channel, dispose } = attach('attendee-a', motion);
+    try {
+      channel.receive({ type: 'request', id: ID });
+      allow(true);
+      await flushMessages();
+      channel.receive({ type: 'input-timing-on', id: ID });
+      request.mockImplementation(() => new Promise(resolve => setTimeout(() => resolve({ ok: true }), 250)));
+      motion.receive({ type: 'motion', id: ID, sequence: 12, after: 0, x: 100, y: 901 });
+      const ack = { type: 'motion-applied', id: ID, sequence: 12 };
+      expect(channel.sent).not.toContainEqual(ack);
+      await vi.advanceTimersByTimeAsync(250);
+      expect(sample).toHaveBeenCalledExactlyOnceWith({ queueMs: expect.any(Number), nativeMs: expect.any(Number), accepted: true });
+      expect(channel.sent).toContainEqual(ack);
+    } finally { dispose(); }
   });
 
   it('revokes on relay migration and ignores a late native grant after the request is cancelled', async () => {

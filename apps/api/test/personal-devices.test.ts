@@ -165,14 +165,17 @@ describe('personal device API and signaling', () => {
       events: [{ at: initialTime, event: 'session-start' }], punch: [] };
     const window = { streamId: '0123456789abcdef', startedAt: initialTime, durationMs: 2000,
       video: { sent: 100, lost: 20, unknown: 1 }, fec: { sent: 20, lost: 4, unknown: 0 }, rtx: { sent: 10, lost: 2, unknown: 0 } };
-    host.send({ ...batch, rtpLossWindows: [window, { ...window, video: { sent: 5, lost: 4, unknown: 2 } }] });
+    const secureCapture = { at: initialTime, event: 'secure-capture',
+      secureCapture: { backend: 'dxgi-cached', grabMs: 1, uploadFps: 59.9, encodedFps: 58 } };
+    host.send({ ...batch, events: [...batch.events, secureCapture],
+      rtpLossWindows: [window, { ...window, video: { sent: 5, lost: 4, unknown: 2 } }] });
     viewer.send({ ...batch, sessionId: randomUUID() });
     viewer.send({ ...batch, rtpLossWindows: [window] });
     const diagnosticCalls = () => logged.mock.calls.filter(([row]) =>
       typeof row === 'object' && row !== null && 'event' in row && row.event === 'personal_remote_diagnostics');
     await vi.waitFor(() => expect(diagnosticCalls()).toHaveLength(2));
     expect(logged).toHaveBeenCalledWith(expect.objectContaining({
-      role: 'host', sessionId: session.sessionId, rtpLossWindows: [window]
+      role: 'host', sessionId: session.sessionId, events: [...batch.events, secureCapture], rtpLossWindows: [window]
     }), expect.any(String));
     expect(logged).toHaveBeenCalledWith(expect.objectContaining({ role: 'viewer', sessionId: session.sessionId }), expect.any(String));
     expect(diagnosticCalls().find(([row]) => (row as { role: string }).role === 'viewer')?.[0]).not.toHaveProperty('rtpLossWindows');
