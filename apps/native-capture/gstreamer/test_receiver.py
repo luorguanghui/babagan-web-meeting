@@ -3,6 +3,7 @@ import unittest
 from itertools import product
 from pathlib import Path
 from threading import Event, Thread
+from time import sleep
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -11,6 +12,49 @@ from receiver import DecoderCatalog, FrameTiming, PlaybackTiming, Receiver, RtpF
 
 
 class ReceiverTests(unittest.TestCase):
+    def test_clocked_playout_keeps_presenting_when_latency_exceeds_the_decoded_queue(self):
+        from sender import load_gstreamer
+        try:
+            glib, gst, *_ = load_gstreamer()
+        except (ImportError, ValueError):
+            self.skipTest('Run with the packaged GStreamer Python runtime')
+
+        pipeline = gst.parse_launch(
+            'videotestsrc is-live=true ! video/x-raw,width=32,height=32,framerate=60/1 '
+            '! queue name=decoded max-size-bytes=0 ! fakesink name=video async=false '
+            'audiotestsrc is-live=true wave=silence ! fakesink name=audio sync=true async=false')
+        receiver = Receiver.__new__(Receiver)
+        receiver.gst, receiver.glib, receiver.pipeline = gst, glib, pipeline
+        receiver.video = pipeline.get_by_name('video')
+        receiver.video.set_property('max-lateness', 25 * gst.MSECOND)
+        receiver.audio_output = pipeline.get_by_name('audio')
+        receiver.video_input_queue = gst.ElementFactory.make('queue')
+        receiver.video_output_queue = pipeline.get_by_name('decoded')
+        receiver.video_clock = None
+        receiver.jitter, receiver.video_ssrc = {}, 42
+        receiver.interactive_playout = False
+        receiver.configure_video_playout()
+
+        def presented():
+            return receiver.video.get_property('stats').get_value('rendered')
+
+        try:
+            self.assertNotEqual(pipeline.set_state(gst.State.PLAYING), gst.StateChangeReturn.FAILURE)
+            for latency in (110, 300, 450, 110):
+                with self.subTest(latency=latency):
+                    pipeline.set_latency(latency * gst.MSECOND)
+                    self.assertTrue(pipeline.recalculate_latency())
+                    sleep(.65)
+                    before = presented()
+                    sleep(.75)
+                    self.assertGreaterEqual(presented() - before, 36)
+                    self.assertTrue(receiver.video.get_sync())
+                    self.assertEqual(receiver.audio_output.get_ts_offset(), 0)
+                    if latency == 110:
+                        self.assertEqual(receiver.video.get_ts_offset(), 0)
+        finally:
+            pipeline.set_state(gst.State.NULL)
+
     def test_synchronized_playout_keeps_decoding_while_display_is_blocked(self):
         from sender import load_gstreamer
         try:
@@ -27,6 +71,7 @@ class ReceiverTests(unittest.TestCase):
         receiver.audio_output = gst.ElementFactory.make('fakesink')
         receiver.video_input_queue = gst.ElementFactory.make('queue')
         receiver.video_output_queue = pipeline.get_by_name('decoded')
+        receiver.video_clock = None
         receiver.jitter, receiver.video_ssrc = {}, 42
         receiver.interactive_playout = False
         receiver.configure_video_playout()
@@ -174,6 +219,7 @@ class ReceiverTests(unittest.TestCase):
         receiver.audio_output = None
         receiver.video_input_queue = Mock()
         receiver.video_output_queue = Mock()
+        receiver.video_clock = Mock()
         receiver.fec_decoder = None
         receiver.video_ssrc = 42
         receiver.video_nack = True
@@ -195,7 +241,7 @@ class ReceiverTests(unittest.TestCase):
         video_buffer.set_property.reset_mock()
         receiver.audio_output = Mock()
         receiver.configure_video_playout()
-        self.assertIn(('ts-offset', -30_000_000), [call.args for call in receiver.video.set_property.call_args_list])
+        self.assertEqual(receiver.video_clock.offset, -30_000_000)
         receiver.video.set_property.assert_called_with('sync', True)
         video_buffer.set_property.assert_any_call('latency', 160)
         receiver.audio_output.set_property.assert_not_called()
@@ -205,7 +251,7 @@ class ReceiverTests(unittest.TestCase):
         receiver.command({'type': 'interactive-playout', 'enabled': False, 'active': True})
         video_buffer.set_property.assert_any_call('latency', 160)
         receiver.video.set_property.assert_called_with('sync', True)
-        receiver.video.set_property.assert_any_call('ts-offset', 0)
+        self.assertEqual(receiver.video_clock.offset, 0)
         receiver.video_input_queue.set_property.assert_called_with('max-size-time', 80_000_000)
         audio_buffer.set_property.assert_not_called()
 
@@ -219,7 +265,9 @@ class ReceiverTests(unittest.TestCase):
                 receiver = Receiver.__new__(Receiver)
                 receiver.gst = Mock(MSECOND=1_000_000)
                 receiver.glib = Mock()
+                receiver.pipeline = Mock()
                 receiver.audio_output = None
+                receiver.video_clock = None
                 receiver.interactive_playout = False
                 receiver.remote_control_active = False
                 receiver.fec_decoder = None
