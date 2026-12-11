@@ -171,6 +171,7 @@ function StatsSection({ title, stats, actualVideo, sender = false }: {
       format(stats.framesPerSecond ?? (sender ? stats.encodedFramesPerSecond : stats.decodedFramesPerSecond))],
     [t('stats.sentFps'), sender ? format(stats.sentFramesPerSecond) : undefined],
     [t('stats.receivedFps'), sender ? undefined : format(stats.receivedFramesPerSecond)],
+    [t('stats.renderedFps'), sender ? undefined : format(stats.renderedFramesPerSecond)],
     [t(sender ? 'stats.actualOutgoing' : 'stats.actualIncoming'), unit(stats.bitrateMbps, 'Mbps')],
     [t('stats.encoderTarget'), sender ? unit(stats.encoderTargetBitrateMbps, 'Mbps') : undefined],
     [t('stats.packetLoss'), format(stats.packetsLost)],
@@ -197,20 +198,15 @@ function StatsSection({ title, stats, actualVideo, sender = false }: {
     [t('stats.limitation'), stats.qualityLimitationReason],
     ['NACK / PLI / FIR', `${stats.nackCount ?? 0} / ${stats.pliCount ?? 0} / ${stats.firCount ?? 0}`]
   ];
-  const playbackRows: Array<[string, string | undefined]> = [
-    [t('stats.renderedFps'), format(stats.renderedFramesPerSecond)],
-    [t('stats.nativeAudioVideoOffset'), unit(stats.nativeAudioVideoOffsetMs, 'ms')]
-  ];
+  const audioVideoOffset = unit(stats.nativeAudioVideoOffsetMs, 'ms');
   return <section>
     <h3>{title}</h3>
     <dl>{actualVideo && <ActualVideoRows video={actualVideo} />}{rows.filter(([, value]) => value !== undefined).map(([label, value]) => <div key={label}>
       <dt>{label}</dt><dd>{value}</dd>
     </div>)}</dl>
-    {playbackRows.some(([, value]) => value !== undefined) && <details>
+    {audioVideoOffset !== undefined && <details>
       <summary>{t('stats.playbackDetails')}</summary>
-      <dl>{playbackRows.filter(([, value]) => value !== undefined).map(([label, value]) => <div key={label}>
-        <dt>{label}</dt><dd>{value}</dd>
-      </div>)}</dl>
+      <dl><div><dt>{t('stats.nativeAudioVideoOffset')}</dt><dd>{audioVideoOffset}</dd></div></dl>
     </details>}
   </section>;
 }
