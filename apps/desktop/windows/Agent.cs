@@ -267,9 +267,9 @@ namespace Babagan {
           bool onlySecure = req.ContainsKey("onlySecureDesktop") && req["onlySecureDesktop"] is bool && (bool)req["onlySecureDesktop"];
 
           if (fps < 1 || fps > 60) return;
-          if (mode == "secure_bgra") {
+          if (mode == "secure_bgra" || mode == "secure_nv12") {
             if (width < 160 || width > 4096 || (width & 1) != 0 || height < 64 || height > 4096 || (height & 1) != 0) return;
-            captureManager.ServeSecureBgra(stream, width, height, fps, onlySecure);
+            captureManager.ServeSecureFrames(stream, width, height, fps, onlySecure, mode == "secure_nv12");
           } else if (mode == "y4m_i420") {
             if ((width != 0 || height != 0) && (width < 160 || width > 4096 || (width & 1) != 0 || height < 64 || height > 4096 || (height & 1) != 0)) return;
             captureManager.ServeY4mI420(stream, width, height, fps);
@@ -292,7 +292,7 @@ namespace Babagan {
     [DllImport("kernel32.dll", SetLastError = true)] static extern bool CloseHandle(IntPtr hObject);
   }
 
-  // Dedicated windowless MTA thread for SendInput with per-event OpenInputDesktop + SetThreadDesktop.
+  // Dedicated windowless MTA thread for SendInput with per-event input desktop checks.
   internal sealed class PureMtaInputWorker : IDisposable {
     internal struct InputOutcome {
       internal bool Ok;
@@ -314,6 +314,8 @@ namespace Babagan {
     readonly RemoteInput input;
     readonly int inputTimeoutMs;
     volatile string lastDesktop = "Default";
+    IntPtr assignedDesktop;
+    string assignedDesktopName;
     bool lastInjectFailed;
     volatile bool disposed;
 
@@ -333,20 +335,14 @@ namespace Babagan {
 
     uint InjectWithDesktopSync(RemoteInput.NativeInput[] events) {
       lastInjectFailed = false;
-      string desk;
-      PrivilegedProtocol.SyncInputDesktopToCurrentThread(out desk);
-      if (!String.IsNullOrEmpty(desk)) lastDesktop = desk;
-
       int size = Marshal.SizeOf(typeof(RemoteInput.NativeInput));
-      uint sent = SendInput((uint)events.Length, events, size);
-      if (sent == 0 && events.Length > 0) {
+      uint sent = 0;
+      for (int attempt = 0; attempt < 3 && sent == 0 && events.Length > 0; attempt++) {
         // Retry briefly if Windows is mid-transition between Default and Winlogon.
-        for (int attempt = 0; attempt < 2 && sent == 0; attempt++) {
-          Thread.Sleep(15);
-          PrivilegedProtocol.SyncInputDesktopToCurrentThread(out desk);
-          if (!String.IsNullOrEmpty(desk)) lastDesktop = desk;
-          sent = SendInput((uint)events.Length, events, size);
-        }
+        if (attempt > 0) Thread.Sleep(15);
+        if (!PrivilegedProtocol.SyncInputDesktopToCurrentThread(ref assignedDesktop, ref assignedDesktopName)) continue;
+        lastDesktop = assignedDesktopName;
+        sent = SendInput((uint)events.Length, events, size);
       }
       if (sent != events.Length) lastInjectFailed = true;
       return sent;
@@ -415,7 +411,10 @@ namespace Babagan {
       ReleaseBlocking();
       disposed = true;
       queue.CompleteAdding();
-      if (workerThread.Join(1000)) queue.Dispose();
+      if (workerThread.Join(1000)) {
+        PrivilegedProtocol.CloseAssignedDesktop(assignedDesktop);
+        queue.Dispose();
+      }
     }
 
     [DllImport("user32.dll")] static extern uint SendInput(uint count, RemoteInput.NativeInput[] input, int size);
@@ -436,15 +435,15 @@ namespace Babagan {
       return Path.Combine(serviceDir, "Babagan.SecureCapture.exe");
     }
 
-    internal void ServeSecureBgra(Stream clientStream, int width, int height, int fps, bool onlySecure) {
+    internal void ServeSecureFrames(Stream clientStream, int width, int height, int fps, bool onlySecure, bool nv12) {
       if (stopping || !File.Exists(CaptureExePath())) return;
-      string key = width + "x" + height + "@" + fps + ":" + (onlySecure ? "1" : "0");
+      string key = width + "x" + height + "@" + fps + ":" + onlySecure + ":" + nv12;
       BgraFanoutHub hub;
       BgraSubscriber subscriber;
       lock (hubLock) {
         if (stopping) return;
         if (!bgraHubs.TryGetValue(key, out hub) || hub.Stopped) {
-          hub = new BgraFanoutHub(CaptureExePath(), width, height, fps, onlySecure, () => {
+          hub = new BgraFanoutHub(CaptureExePath(), width, height, fps, onlySecure, nv12, () => {
             lock (hubLock) {
               BgraFanoutHub current;
               if (bgraHubs.TryGetValue(key, out current) && current == hub) bgraHubs.Remove(key);
@@ -597,7 +596,7 @@ namespace Babagan {
     sealed class BgraFanoutHub {
       readonly string exePath;
       readonly int width, height, fps;
-      readonly bool onlySecure;
+      readonly bool onlySecure, nv12;
       readonly Action onEmpty;
       readonly object subLock = new object();
       readonly List<BgraSubscriber> subscribers = new List<BgraSubscriber>();
@@ -608,18 +607,19 @@ namespace Babagan {
 
       internal bool Stopped { get { return stopped; } }
 
-      internal BgraFanoutHub(string exePath, int width, int height, int fps, bool onlySecure, Action onEmpty) {
+      internal BgraFanoutHub(string exePath, int width, int height, int fps, bool onlySecure, bool nv12, Action onEmpty) {
         this.exePath = exePath;
         this.width = width;
         this.height = height;
         this.fps = fps;
         this.onlySecure = onlySecure;
+        this.nv12 = nv12;
         this.onEmpty = onEmpty;
         StartProcess();
       }
 
       void StartProcess() {
-        var args = "--mode secure-bgra --width " + width + " --height " + height + " --fps " + fps
+        var args = "--mode " + (nv12 ? "secure-nv12" : "secure-bgra") + " --width " + width + " --height " + height + " --fps " + fps
           + (onlySecure ? " --only-secure-desktop" : "");
         var info = new ProcessStartInfo(exePath) {
           UseShellExecute = false,

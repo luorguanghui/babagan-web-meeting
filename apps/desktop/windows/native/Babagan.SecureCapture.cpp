@@ -46,9 +46,9 @@ namespace {
 constexpr uint32_t kFrameMagic = 0x4247464Du; // 'BGFM'
 constexpr uint8_t kPacketState = 1;
 constexpr uint8_t kPacketBgraFrame = 2;
+constexpr uint8_t kPacketNv12Frame = 3;
 constexpr int kInitialDxgiTimeouts = 3;
 constexpr int kGdiDxgiRecoveryIntervalMs = 2000;
-constexpr int kSecureIdlePollMs = 40;
 constexpr int kKeepaliveIntervalMs = 200;
 
 std::atomic<bool> g_stop{false};
@@ -83,8 +83,16 @@ class SecureFrameTimer {
     Sleep(static_cast<DWORD>((remainingUs + 999) / 1000));
   }
 
+  void WaitForNextFrame(uint64_t frameIntervalUs) {
+    // Small wake-up errors must not accumulate, and a slow frame must not
+    // schedule a burst of catch-up captures.
+    nextFrameUs_ = std::max(nextFrameUs_ + frameIntervalUs, NowMicros());
+    WaitUntil(nextFrameUs_);
+  }
+
  private:
   HANDLE timer_;
+  uint64_t nextFrameUs_ = NowMicros();
 };
 
 void EnableDpiAwareness() {
@@ -190,15 +198,17 @@ void WriteBE64(uint8_t* dst, uint64_t v) {
 }
 
 bool EmitBinaryPacket(uint8_t type, uint32_t width, uint32_t height,
-                      uint64_t timestampUs, const void* payload, uint32_t payloadLen) {
+                      uint64_t timestampUs, const void* payload, uint32_t payloadLen,
+                      const uint8_t* frameInfo = nullptr) {
   uint8_t header[25];
   WriteBE32(header + 0, kFrameMagic);
   header[4] = type;
   WriteBE32(header + 5, width);
   WriteBE32(header + 9, height);
   WriteBE64(header + 13, timestampUs);
-  WriteBE32(header + 21, payloadLen);
+  WriteBE32(header + 21, payloadLen + (frameInfo ? 4 : 0));
   if (!WriteAllStdout(header, sizeof(header))) return false;
+  if (frameInfo && !WriteAllStdout(frameInfo, 4)) return false;
   if (payloadLen > 0 && !WriteAllStdout(payload, payloadLen)) return false;
   return std::fflush(stdout) == 0;
 }
@@ -302,15 +312,17 @@ void ScaleBgraFit(const uint8_t* src, int srcW, int srcH, int srcStride,
   }
 }
 
-// Exact BT.709 TV-range BGRA -> I420 conversion (matches FFmpeg bt709 tv).
-void BgraToI420Bt709(const uint8_t* bgra, int width, int height, uint8_t* i420) {
-  uint8_t* yPlane = i420;
-  uint8_t* uPlane = i420 + static_cast<size_t>(width) * height;
-  uint8_t* vPlane = uPlane + (static_cast<size_t>(width) / 2) * (static_cast<size_t>(height) / 2);
+// BT.709 limited range. NV12 uses GStreamer's default four-byte row alignment.
+template <bool Nv12>
+void BgraToYuv420Bt709(const uint8_t* bgra, int width, int height, uint8_t* dst) {
+  const int yStride = Nv12 ? (width + 3) & ~3 : width;
+  const int chromaStride = Nv12 ? yStride : width / 2;
+  uint8_t* uPlane = dst + static_cast<size_t>(yStride) * height;
+  uint8_t* vPlane = Nv12 ? uPlane + 1 : uPlane + static_cast<size_t>(chromaStride) * (height / 2);
 
   for (int y = 0; y < height; ++y) {
     const uint8_t* row = bgra + static_cast<size_t>(y) * width * 4;
-    uint8_t* yOut = yPlane + static_cast<size_t>(y) * width;
+    uint8_t* yOut = dst + static_cast<size_t>(y) * yStride;
     for (int x = 0; x < width; ++x) {
       int b = row[x * 4 + 0];
       int g = row[x * 4 + 1];
@@ -325,8 +337,8 @@ void BgraToI420Bt709(const uint8_t* bgra, int width, int height, uint8_t* i420) 
   for (int y = 0; y < halfH; ++y) {
     const uint8_t* row0 = bgra + static_cast<size_t>(y * 2) * width * 4;
     const uint8_t* row1 = bgra + static_cast<size_t>(y * 2 + 1) * width * 4;
-    uint8_t* uOut = uPlane + static_cast<size_t>(y) * halfW;
-    uint8_t* vOut = vPlane + static_cast<size_t>(y) * halfW;
+    uint8_t* uOut = uPlane + static_cast<size_t>(y) * chromaStride;
+    uint8_t* vOut = vPlane + static_cast<size_t>(y) * chromaStride;
     for (int x = 0; x < halfW; ++x) {
       int x0 = x * 8;
       int x1 = x0 + 4;
@@ -335,8 +347,8 @@ void BgraToI420Bt709(const uint8_t* bgra, int width, int height, uint8_t* i420) 
       int r = (row0[x0 + 2] + row0[x1 + 2] + row1[x0 + 2] + row1[x1 + 2] + 2) >> 2;
       int uVal = 128 + ((-26 * r - 87 * g + 112 * b + 128) >> 8);
       int vVal = 128 + ((112 * r - 102 * g - 10 * b + 128) >> 8);
-      uOut[x] = static_cast<uint8_t>(std::clamp(uVal, 16, 240));
-      vOut[x] = static_cast<uint8_t>(std::clamp(vVal, 16, 240));
+      uOut[x * (Nv12 ? 2 : 1)] = static_cast<uint8_t>(std::clamp(uVal, 16, 240));
+      vOut[x * (Nv12 ? 2 : 1)] = static_cast<uint8_t>(std::clamp(vVal, 16, 240));
     }
   }
 }
@@ -780,10 +792,15 @@ class GdiCapturer {
 
     HDC screenDc = GetDC(nullptr);
     if (!screenDc) return false;
+    if (GetObjectType(screenDc) != OBJ_DC || GetDeviceCaps(screenDc, HORZRES) <= 0) {
+      ReleaseDC(nullptr, screenDc);
+      return false;
+    }
 
     bool ok = EnsureDib(screenDc, w, h);
     if (ok) {
-      if (!BitBlt(memDc_, 0, 0, w, h, screenDc, 0, 0, SRCCOPY)) {
+      if (!BitBlt(memDc_, 0, 0, w, h, screenDc, 0, 0, SRCCOPY | CAPTUREBLT) &&
+          !BitBlt(memDc_, 0, 0, w, h, screenDc, 0, 0, SRCCOPY)) {
         ok = false;
       } else {
         DrawCursorGdi(memDc_);
@@ -825,6 +842,11 @@ class GdiCapturer {
       return false;
     }
     oldBitmap_ = SelectObject(memDc_, dib_);
+    if (!oldBitmap_ || oldBitmap_ == HGDI_ERROR) {
+      oldBitmap_ = nullptr;
+      Reset();
+      return false;
+    }
     dibBits_ = bits;
     width_ = w;
     height_ = h;
@@ -885,7 +907,8 @@ bool ParseArgs(int argc, wchar_t** argv, Config& cfg) {
   }
   if (cfg.fps < 1 || cfg.fps > 120) cfg.fps = 30;
   if (cfg.width < 0 || cfg.width > 4096 || cfg.height < 0 || cfg.height > 4096) return false;
-  return cfg.mode == "secure-bgra" || cfg.mode == "y4m-i420" || cfg.mode == "self-test";
+  return cfg.mode == "secure-bgra" || cfg.mode == "secure-nv12" ||
+         cfg.mode == "y4m-i420" || cfg.mode == "self-test";
 }
 
 void StartStdinWatchdog() {
@@ -928,6 +951,10 @@ int RunSelfTest() {
 
 class UnifiedCapturer {
  public:
+  enum class FrameSource { Dxgi, DxgiCached, Gdi };
+
+  FrameSource Source() const { return source_; }
+
   void Reset() {
     dxgi_.Reset();
     gdi_.Reset();
@@ -949,9 +976,11 @@ class UnifiedCapturer {
         if (useGdi_ || initialTimeouts_ != 0) gdi_.Reset();
         useGdi_ = false;
         initialTimeouts_ = 0;
+        source_ = FrameSource::Dxgi;
         return true;
       }
       if (status == CaptureStatus::Timeout && dxgi_.HasFrame()) {
+        source_ = FrameSource::DxgiCached;
         return useCached && dxgi_.CopyLatestWithCursor(outBgra, outW, outH);
       }
       // A newly created duplicator can time out before its initial image.
@@ -965,6 +994,7 @@ class UnifiedCapturer {
     }
 
     std::wstring deskName;
+    source_ = FrameSource::Gdi;
     return gdi_.CaptureFrame(outBgra, outW, outH, deskName, gdiW, gdiH, expectedDesktop);
   }
 
@@ -980,24 +1010,28 @@ class UnifiedCapturer {
 
   DxgiCapturer dxgi_;
   GdiCapturer gdi_;
+  FrameSource source_ = FrameSource::Dxgi;
   bool useGdi_ = false;
   int initialTimeouts_ = 0;
   uint64_t nextDxgiRetryUs_ = 0;
 };
 
-int RunSecureBgraMode(const Config& cfg) {
+int RunSecureFrameMode(const Config& cfg) {
   if (cfg.width < 2 || cfg.height < 2 || (cfg.width & 1) || (cfg.height & 1)) {
     return 2;
   }
   const int outW = cfg.width;
   const int outH = cfg.height;
+  const bool nv12 = cfg.mode == "secure-nv12";
   const uint64_t frameIntervalUs = 1000000ULL / static_cast<uint64_t>(cfg.fps);
   const int acquireTimeoutMs = static_cast<int>(std::clamp(frameIntervalUs / 2000, 1ULL, 8ULL));
 
   UnifiedCapturer capturer;
   SecureFrameTimer frameTimer;
   std::vector<uint8_t> rawBgra;
-  std::vector<uint8_t> scaledBgra(static_cast<size_t>(outW) * outH * 4);
+  std::vector<uint8_t> scaledBgra;
+  std::vector<uint8_t> packedNv12;
+  if (nv12) packedNv12.resize(static_cast<size_t>((outW + 3) & ~3) * outH * 3 / 2);
 
   std::wstring activeDesktop;
   bool inSecure = false;
@@ -1017,31 +1051,46 @@ int RunSecureBgraMode(const Config& cfg) {
     }
 
     if (!queried || (cfg.onlySecureDesktop && !inSecure)) {
-      frameTimer.WaitUntil(tickStart + kSecureIdlePollMs * 1000ULL);
+      frameTimer.WaitForNextFrame(frameIntervalUs);
       continue;
     }
 
     int srcW = 0, srcH = 0;
     const bool keepalive = lastEmitUs == 0 || tickStart - lastEmitUs >= kKeepaliveIntervalMs * 1000ULL;
+    const uint64_t captureStart = NowMicros();
     const bool haveFrame = capturer.GrabFrame(acquireTimeoutMs, rawBgra, srcW, srcH, keepalive,
-                                             outW, outH, &activeDesktop);
+                                              outW, outH, &activeDesktop);
     const uint64_t now = NowMicros();
 
     if (haveFrame && srcW > 0 && srcH > 0) {
+      // The input desktop may have switched while acquiring or reading back the image.
+      if (!QueryInputDesktopName(deskName) || _wcsicmp(activeDesktop.c_str(), deskName.c_str()) != 0) {
+        frameTimer.WaitForNextFrame(frameIntervalUs);
+        continue;
+      }
       const auto* pixels = &rawBgra;
       if (srcW != outW || srcH != outH) {
+        scaledBgra.resize(static_cast<size_t>(outW) * outH * 4);
         ScaleBgraFit(rawBgra.data(), srcW, srcH, srcW * 4, scaledBgra.data(), outW, outH);
         pixels = &scaledBgra;
       }
-      if (!EmitBinaryPacket(kPacketBgraFrame, static_cast<uint32_t>(outW),
+      uint8_t frameInfo[4];
+      if (nv12) {
+        BgraToYuv420Bt709<true>(pixels->data(), outW, outH, packedNv12.data());
+        pixels = &packedNv12;
+        // Two source bits and the elapsed GrabFrame time (including DXGI wait).
+        const auto source = static_cast<uint32_t>(capturer.Source());
+        WriteBE32(frameInfo, (source << 30) | static_cast<uint32_t>(std::min<uint64_t>(now - captureStart, 0x3fffffff)));
+      }
+      if (!EmitBinaryPacket(nv12 ? kPacketNv12Frame : kPacketBgraFrame, static_cast<uint32_t>(outW),
                             static_cast<uint32_t>(outH), now,
-                            pixels->data(), static_cast<uint32_t>(pixels->size()))) {
+                            pixels->data(), static_cast<uint32_t>(pixels->size()), nv12 ? frameInfo : nullptr)) {
         return 0;
       }
       lastEmitUs = now;
     }
 
-    frameTimer.WaitUntil(tickStart + frameIntervalUs);
+    frameTimer.WaitForNextFrame(frameIntervalUs);
   }
   return 0;
 }
@@ -1083,7 +1132,7 @@ int RunY4mI420Mode(const Config& cfg) {
       }
 
       ScaleBgraFit(rawBgra.data(), srcW, srcH, srcW * 4, scaledBgra.data(), outW, outH);
-      BgraToI420Bt709(scaledBgra.data(), outW, outH, i420.data());
+      BgraToYuv420Bt709<false>(scaledBgra.data(), outW, outH, i420.data());
       if (!WriteAllStdout("FRAME\n", 6) ||
           !WriteAllStdout(i420.data(), i420.size()) ||
           std::fflush(stdout) != 0) {
@@ -1120,8 +1169,8 @@ int wmain(int argc, wchar_t** argv) {
 
   StartStdinWatchdog();
   int rc = 0;
-  if (cfg.mode == "secure-bgra") {
-    rc = RunSecureBgraMode(cfg);
+  if (cfg.mode == "secure-bgra" || cfg.mode == "secure-nv12") {
+    rc = RunSecureFrameMode(cfg);
   } else {
     rc = RunY4mI420Mode(cfg);
   }

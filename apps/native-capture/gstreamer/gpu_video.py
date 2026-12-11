@@ -20,7 +20,10 @@ _D3D11 = 'memory:D3D11Memory'
 _SECURE_MAGIC = 0x4247464D
 _SECURE_STATE = 1
 _SECURE_BGRA_FRAME = 2
+_SECURE_NV12_FRAME = 3
 _SECURE_HEADER = struct.Struct('>IBIIQI')
+_SECURE_FRAME_INFO = struct.Struct('>I')
+_SECURE_BACKENDS = ('dxgi', 'dxgi-cached', 'gdi')
 _SECURE_PIPE_RE = re.compile(r'^BabaganCapture\.[a-f0-9]{32}$')
 _SECURE_TOKEN_RE = re.compile(r'^[a-f0-9]{64}$')
 _SECURE_PIPE_PIXELS_PER_SECOND = 1920 * 1080 * 30
@@ -44,10 +47,11 @@ def _validate_secure_capture(secure_capture):
     return {'pipe': pipe, 'token': token}
 
 
-def _secure_capture_size(width, height, fps):
-    # Let a 60 fps session keep its cadence without doubling the raw BGRA pipe load.
-    scale = min(1.0, math.sqrt(_SECURE_PIPE_PIXELS_PER_SECOND / (width * height * fps)))
-    return (int(width * scale) & ~1, int(height * scale) & ~1)
+def _secure_capture_size(width, height, fps, nv12=True):
+    # Full 1080p60 at 1.5 B/pixel costs less pipe bandwidth than the legacy BGRA path.
+    pixel_budget = 1920 * 1080 * 60 if nv12 else _SECURE_PIPE_PIXELS_PER_SECOND
+    scale = min(1.0, math.sqrt(pixel_budget / (width * height * fps)))
+    return (max(160, int(width * scale) & ~1), max(64, int(height * scale) & ~1))
 
 
 def _video_rate(bitrate_bps):
@@ -301,8 +305,6 @@ def _build(gst, pipeline, source, codec, width, height, fps, bitrate_bps, adapte
 
     secure_bridge = None
     if secure_capture is not None and gst.ElementFactory.find('input-selector') and gst.ElementFactory.find('d3d11upload'):
-        secure_width, secure_height = _secure_capture_size(width, height, fps)
-        secure_geometry = f'width={secure_width},height={secure_height},framerate={fps}/1,pixel-aspect-ratio=1/1'
         selector = _make(gst, 'input-selector')
         selector.set_property('sync-streams', False)
         if selector.find_property('drop-backwards') is not None:
@@ -315,16 +317,13 @@ def _build(gst, pipeline, source, codec, width, height, fps, bitrate_bps, adapte
         secure_src.set_property('max-buffers', 1)
         secure_src.set_property('max-bytes', 0)
         gst.util_set_object_arg(secure_src, 'leaky-type', 'downstream')
-        secure_src.set_property('caps', gst.Caps.from_string(f'video/x-raw,format=BGRA,{secure_geometry}'))
         secure_upload = _make(gst, 'd3d11upload')
         secure_upload.set_property('adapter', device.get_property('adapter'))
-        secure_bgra = _make(gst, 'capsfilter')
-        secure_bgra.set_property('caps', gst.Caps.from_string(f'video/x-raw({_D3D11}),format=BGRA,{secure_geometry}'))
         secure_convert = _make(gst, 'd3d11convert')
         secure_convert.set_property('adapter', device.get_property('adapter'))
         secure_nv12 = _make(gst, 'capsfilter')
         secure_nv12.set_property('caps', nv12_caps)
-        secure_elements = (secure_src, secure_upload, secure_bgra, secure_convert, secure_nv12)
+        secure_elements = (secure_src, secure_upload, secure_convert, secure_nv12)
 
         for element in (*ordinary_elements, *secure_elements, selector, queue, encoder, output):
             pipeline.add(element)
@@ -347,9 +346,9 @@ def _build(gst, pipeline, source, codec, width, height, fps, bitrate_bps, adapte
             'dxgi_pad': dxgi_pad,
             'secure_pad': secure_pad,
             'secure_src': secure_src,
-            'secure_bgra': secure_bgra,
-            'width': secure_width,
-            'height': secure_height,
+            'secure_upload': secure_upload,
+            'width': width,
+            'height': height,
             'fps': fps,
         }
     else:
@@ -584,7 +583,7 @@ class GpuVideo:
             # state change runs on Winlogon. Keep the encoder and the secure
             # branch live while the agent determines when Default is available.
             self.source.set_locked_state(True)
-            secure_bridge['secure_bgra'].get_static_pad('src').add_probe(
+            secure_bridge['secure_upload'].get_static_pad('src').add_probe(
                 gst.PadProbeType.BUFFER, self._raw_frame, 'secure_capture')
             secure_bridge['dxgi_pad'].add_probe(gst.PadProbeType.BUFFER, self._select_desktop_input, False)
             secure_bridge['secure_pad'].add_probe(gst.PadProbeType.BUFFER, self._select_desktop_input, True)
@@ -644,9 +643,9 @@ class GpuVideo:
                 self._ordinary_frame_ready = True
         return self.gst.PadProbeReturn.OK
 
-    def _set_secure_desktop(self, secure):
+    def _set_secure_desktop(self, secure, *, state_packet=False):
         with self._desktop_lock:
-            if self._secure_desktop != secure:
+            if self._secure_desktop != secure or (secure and state_packet):
                 self._secure_desktop = secure
                 self._pending_secure_frame = None
                 if secure:
@@ -689,23 +688,32 @@ class GpuVideo:
         bridge['secure_src'].emit('push-buffer', buf)
 
     def _run_secure_reader(self):
+        if not self._read_secure_pipe(nv12=True) and not self._stopped and not self._failed:
+            # Older installed services close an unrecognized mode without sending state.
+            self._read_secure_pipe(nv12=False)
+        self._set_secure_desktop(None)
+
+    def _read_secure_pipe(self, *, nv12):
         bridge = self._secure_bridge
         cfg = bridge['config']
-        width, height = bridge['width'], bridge['height']
-        expected_bytes = width * height * 4
         secure_fps = bridge['fps']
+        width, height = _secure_capture_size(bridge['width'], bridge['height'], secure_fps, nv12)
+        info_size = _SECURE_FRAME_INFO.size if nv12 else 0
+        expected_bytes = ((width + 3) & ~3) * height * 3 // 2 if nv12 else width * height * 4
+        frame_type = _SECURE_NV12_FRAME if nv12 else _SECURE_BGRA_FRAME
+        received_state = False
         pipe = None
         try:
             pipe = _WinPipeClient(cfg['pipe'])
             with self._lock:
                 if self._stopped:
                     pipe.close()
-                    return
+                    return False
                 self._secure_pipe = pipe
             req = json.dumps({
                 'v': 1,
                 'token': cfg['token'],
-                'mode': 'secure_bgra',
+                'mode': 'secure_nv12' if nv12 else 'secure_bgra',
                 'width': width,
                 'height': height,
                 'fps': secure_fps,
@@ -718,33 +726,56 @@ class GpuVideo:
                 if header is None:
                     break
                 magic, pkt_type, pkt_w, pkt_h, _ts_us, payload_len = _SECURE_HEADER.unpack(header)
-                if magic != _SECURE_MAGIC or payload_len > 64 * 1024 * 1024:
+                if magic != _SECURE_MAGIC:
                     break
-                payload = pipe.read_exact(payload_len)
+                if pkt_type == _SECURE_STATE and 1 <= payload_len <= 512:
+                    payload = pipe.read_exact(payload_len)
+                    if not payload or payload[0] not in (0, 1):
+                        break
+                    if not received_state:
+                        pixel_format = 'NV12,colorimetry=bt709' if nv12 else 'BGRA'
+                        bridge['secure_src'].set_property('caps', self.gst.Caps.from_string(
+                            f'video/x-raw,format={pixel_format},width={width},height={height},'
+                            f'framerate={secure_fps}/1,pixel-aspect-ratio=1/1'))
+                        received_state = True
+                    self._set_secure_desktop(payload[0] == 1, state_packet=True)
+                    continue
+                if (not received_state or pkt_type != frame_type or pkt_w != width or pkt_h != height
+                        or payload_len != expected_bytes + info_size):
+                    break
+                sample_info = pipe.read_exact(info_size) if nv12 else None
+                if nv12 and sample_info is None:
+                    break
+                payload = pipe.read_exact(expected_bytes)
                 if payload is None:
                     break
-                if pkt_type == _SECURE_STATE and payload and payload[0] in (0, 1):
-                    self._set_secure_desktop(payload[0] == 1)
-                elif pkt_type == _SECURE_BGRA_FRAME:
-                    if pkt_w != width or pkt_h != height or len(payload) != expected_bytes:
+                with self._desktop_lock:
+                    if self._secure_desktop is not True:
                         continue
-                    with self._desktop_lock:
-                        if self._secure_desktop is not True:
-                            continue
-                        if self._cursor_request is not None and not self._cursor_request[1]:
-                            # A static prompt may not send another frame after the reset ACK.
-                            self._pending_secure_frame = payload
-                        else:
-                            self._push_secure_frame(payload)
+                    with self._lock:
+                        stats = self._stats
+                        stats['secureCaptureWidth'] = width
+                        stats['secureCaptureHeight'] = height
+                        if sample_info is not None:
+                            value, = _SECURE_FRAME_INFO.unpack(sample_info)
+                            source, elapsed_us = value >> 30, value & 0x3fffffff
+                            if source < len(_SECURE_BACKENDS):
+                                stats['secureCaptureBackend'] = _SECURE_BACKENDS[source]
+                                stats['secureCaptureGrabMs'] = elapsed_us / 1000
+                    if self._cursor_request is not None and not self._cursor_request[1]:
+                        # A static prompt may not send another frame after the reset ACK.
+                        self._pending_secure_frame = payload
+                    else:
+                        self._push_secure_frame(payload)
         except OSError:
             # Secure desktop bridge is optional; never tear down the active DXGI pipeline.
             pass
         finally:
-            self._set_secure_desktop(None)
             with self._lock:
                 self._secure_pipe = None
             if pipe is not None:
                 pipe.close()
+        return received_state
 
     def observe_rtp(self, pad):
         """Measure the first actual RTP packet for each matched captured frame."""

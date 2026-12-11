@@ -70,16 +70,27 @@ namespace Babagan {
       } finally { CloseDesktop(desk); }
     }
 
-    // Pure windowless MTA worker threads call this before SendInput / capture.
-    internal static bool SyncInputDesktopToCurrentThread(out string desktopName) {
-      desktopName = null;
+    // Keep the thread's assigned handle open until the next successful switch or thread exit.
+    internal static bool SyncInputDesktopToCurrentThread(ref IntPtr assignedDesktop, ref string assignedName) {
       var desk = OpenInputDesktop(0x0001, false, 0x10000000);
       if (desk == IntPtr.Zero) desk = OpenInputDesktop(0, false, 0x10000000);
       if (desk == IntPtr.Zero) return false;
       try {
-        desktopName = ReadDesktopName(desk);
-        return SetThreadDesktop(desk);
-      } finally { CloseDesktop(desk); }
+        var name = ReadDesktopName(desk);
+        if (String.IsNullOrEmpty(name)) return false;
+        if (assignedDesktop != IntPtr.Zero && String.Equals(name, assignedName, StringComparison.OrdinalIgnoreCase)) return true;
+        if (!SetThreadDesktop(desk)) return false;
+        CloseAssignedDesktop(assignedDesktop);
+        assignedDesktop = desk;
+        assignedName = name;
+        return true;
+      } finally {
+        if (desk != assignedDesktop) CloseDesktop(desk);
+      }
+    }
+
+    internal static void CloseAssignedDesktop(IntPtr desk) {
+      if (desk != IntPtr.Zero) CloseDesktop(desk);
     }
 
     static string ReadDesktopName(IntPtr desk) {

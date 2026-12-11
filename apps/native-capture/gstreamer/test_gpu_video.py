@@ -4,7 +4,7 @@ import json
 import os
 from pathlib import Path
 from threading import Event, Thread
-from time import monotonic
+from time import monotonic, sleep
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -37,10 +37,11 @@ class GpuVideoSettingsTest(unittest.TestCase):
 
     def test_secure_capture_size_bounds_pipe_bandwidth_at_the_session_frame_rate(self):
         self.assertEqual(gpu_video._secure_capture_size(1920, 1080, 30), (1920, 1080))
-        self.assertEqual(gpu_video._secure_capture_size(1920, 1080, 60), (1356, 762))
+        self.assertEqual(gpu_video._secure_capture_size(1920, 1080, 60), (1920, 1080))
+        self.assertEqual(gpu_video._secure_capture_size(1920, 1080, 60, nv12=False), (1356, 762))
         self.assertEqual(gpu_video._secure_capture_size(320, 180, 60), (320, 180))
         width, height = gpu_video._secure_capture_size(3440, 1440, 60)
-        self.assertLessEqual(width * height * 60, 1920 * 1080 * 30)
+        self.assertLessEqual(((width + 3) & ~3) * height * 60, 1920 * 1080 * 60)
         self.assertAlmostEqual(width / height, 3440 / 1440, delta=0.01)
 
     def cursor_source(self, *, verified=True, dxgi=True, secure_bridge=None, plugin_version='1.28.9', locked_start=False):
@@ -130,7 +131,7 @@ class GpuVideoSettingsTest(unittest.TestCase):
             self.assertFalse(gpu_video._supports_cursor_control(source))
 
     def test_cursor_switch_uses_an_ordinary_dxgi_branch_of_a_secure_capable_capture(self):
-        bridge = {key: Mock() for key in ('secure_bgra', 'dxgi_pad', 'secure_pad', 'selector')}
+        bridge = {key: Mock() for key in ('secure_upload', 'dxgi_pad', 'secure_pad', 'selector')}
         gpu = self.cursor_source(secure_bridge=bridge)
         self.assertTrue(gpu.cursor_separation_supported)
         # The agent has reported Default and the DXGI source is running.
@@ -163,7 +164,7 @@ class GpuVideoSettingsTest(unittest.TestCase):
         self.assertTrue(gpu.request_cursor_mode(False, 3))
 
     def test_secure_capture_switches_without_waiting_if_no_local_cursor_was_requested(self):
-        bridge = {key: Mock() for key in ('secure_bgra', 'dxgi_pad', 'secure_pad', 'selector')}
+        bridge = {key: Mock() for key in ('secure_upload', 'dxgi_pad', 'secure_pad', 'selector')}
         gpu = self.cursor_source(secure_bridge=bridge)
         gpu._secure_desktop = True
         gpu.request_keyframe = Mock()
@@ -175,15 +176,23 @@ class GpuVideoSettingsTest(unittest.TestCase):
     def secure_packet(kind, width, height, data):
         return (gpu_video._SECURE_HEADER.pack(gpu_video._SECURE_MAGIC, kind, width, height, 0, len(data)), data)
 
+    @staticmethod
+    def nv12_packet(pixel):
+        metadata = gpu_video._SECURE_FRAME_INFO.pack((2 << 30) | 14000)
+        payload = bytes([pixel]) * (164 * 64 * 3 // 2)
+        return (gpu_video._SECURE_HEADER.pack(gpu_video._SECURE_MAGIC, 3, 162, 64, 0,
+                                              len(metadata) + len(payload)), metadata, payload)
+
     def secure_pipe_bridge(self, *, locked_start=False):
-        bridge = {key: Mock() for key in ('secure_bgra', 'dxgi_pad', 'secure_pad', 'selector', 'pipeline', 'secure_src')}
-        bridge.update(config={'pipe': 'test pipe', 'token': 'test token'}, width=2, height=2, fps=60)
+        bridge = {key: Mock() for key in ('secure_upload', 'dxgi_pad', 'secure_pad', 'selector', 'pipeline', 'secure_src')}
+        bridge.update(config={'pipe': 'test pipe', 'token': 'test token'}, width=162, height=64, fps=60)
         clock = bridge['pipeline'].get_clock.return_value
         clock.get_time.return_value = 200
         bridge['pipeline'].get_base_time.return_value = 100
         gpu = self.cursor_source(secure_bridge=bridge, locked_start=locked_start)
         gpu.gst.SECOND = 1_000_000_000
         gpu.gst.Buffer = Mock()
+        gpu.gst.Caps = Mock()
         return gpu, bridge, clock
 
     def read_secure_packets(self, gpu, packets):
@@ -200,13 +209,15 @@ class GpuVideoSettingsTest(unittest.TestCase):
 
         def packets():
             yield from self.secure_packet(1, 0, 0, b'\x01Winlogon')
-            yield from self.secure_packet(2, 2, 2, b'\x01' * 16)
+            yield from self.nv12_packet(1)
             secure_frame = bridge['secure_src'].emit.call_args.args[1]
             info = SimpleNamespace(get_buffer=lambda: secure_frame)
             self.assertEqual(gpu._select_desktop_input(bridge['secure_pad'], info, True), 'ok')
             gpu.source.sync_state_with_parent.assert_not_called()
             gpu.glib.idle_add.assert_not_called()
             self.assertFalse(gpu.cursor_separation_available)
+            self.assertEqual(gpu._stats['secureCaptureBackend'], 'gdi')
+            self.assertEqual(gpu._stats['secureCaptureGrabMs'], 14)
 
             yield from self.secure_packet(1, 0, 0, b'\x00Default')
             resume = gpu.glib.idle_add.call_args.args[0]
@@ -240,15 +251,15 @@ class GpuVideoSettingsTest(unittest.TestCase):
 
         def packets():
             yield from self.secure_packet(1, 0, 0, b'\x01Winlogon')
-            yield from self.secure_packet(2, 2, 2, b'\x01' * 16)
-            yield from self.secure_packet(2, 2, 2, b'\x02' * 16)
+            yield from self.nv12_packet(1)
+            yield from self.nv12_packet(2)
             bridge['secure_src'].emit.assert_not_called()
 
             clock.get_time.return_value = 300
             self.assertTrue(gpu.request_cursor_mode(True, 2))
             frame = gpu.gst.Buffer.new_allocate.return_value
             bridge['secure_src'].emit.assert_called_once_with('push-buffer', frame)
-            frame.fill.assert_called_once_with(0, b'\x02' * 16)
+            frame.fill.assert_called_once_with(0, self.nv12_packet(2)[2])
             self.assertEqual(frame.pts, 200)
 
         self.read_secure_packets(gpu, packets())
@@ -259,7 +270,7 @@ class GpuVideoSettingsTest(unittest.TestCase):
 
         def packets():
             yield from self.secure_packet(1, 0, 0, b'\x01Winlogon')
-            yield from self.secure_packet(2, 2, 2, b'\x01' * 16)
+            yield from self.nv12_packet(1)
             yield from self.secure_packet(1, 0, 0, b'\x00Default')
             self.assertFalse(gpu.cursor_separation_available)
             self.assertTrue(gpu.request_cursor_mode(True, 2))
@@ -273,9 +284,10 @@ class GpuVideoSettingsTest(unittest.TestCase):
 
         def packets():
             yield from self.secure_packet(1, 0, 0, b'\x01Winlogon')
-            yield from self.secure_packet(2, 2, 2, b'\x01' * 16)
+            yield from self.nv12_packet(1)
             previous_frame = bridge['secure_src'].emit.call_args.args[1]
-            yield from self.secure_packet(1, 0, 0, b'\x00Default')
+            # A stalled subscriber can replace the pending Default packet with
+            # the next Winlogon packet before the reader receives either.
             yield from self.secure_packet(1, 0, 0, b'\x01Winlogon')
             info = SimpleNamespace(get_buffer=lambda: previous_frame)
             self.assertEqual(gpu._select_desktop_input(bridge['secure_pad'], info, True), 'drop')
@@ -565,7 +577,13 @@ class SecureDesktopHandoffTest(unittest.TestCase):
     def test_keeps_2160p_during_secure_capture_handoff(self):
         self._check_secure_handoff(3840, 2160)
 
-    def _check_secure_handoff(self, width, height):
+    def test_older_service_negotiates_bgra_and_resumes_ordinary_capture(self):
+        self._check_secure_handoff(1920, 1080, legacy=True)
+
+    def test_dynamic_secure_nv12_through_nvenc_and_rtp(self):
+        self._check_secure_handoff(1920, 1080, dynamic=True)
+
+    def _check_secure_handoff(self, width, height, legacy=False, dynamic=False):
         try:
             from gstreamer_libs import setup_python_environment
         except ImportError:
@@ -582,6 +600,7 @@ class SecureDesktopHandoffTest(unittest.TestCase):
 
         ordinary_seen, secure_seen, ordinary_resumed, resume = (Event() for _ in range(4))
         secure_sizes = set()
+        secure_samples = []
         ordinary_source = Gst.ElementFactory.make('d3d11testsrc')
         ordinary_source.set_property('is-live', True)
         Gst.util_set_object_arg(ordinary_source, 'pattern', 'black')
@@ -615,6 +634,7 @@ class SecureDesktopHandoffTest(unittest.TestCase):
             if pixel[1] > 180 and max(pixel[0], pixel[2]) < 50:
                 geometry = sample.get_caps().get_structure(0)
                 secure_sizes.add((geometry.get_value('width'), geometry.get_value('height')))
+                secure_samples.append((monotonic(), bytes(pixel)))
                 secure_seen.set()
             elif secure_seen.is_set():
                 ordinary_resumed.set()
@@ -627,14 +647,28 @@ class SecureDesktopHandoffTest(unittest.TestCase):
                 self.packets = None
 
             @staticmethod
-            def capture_packets(frame_width, frame_height):
+            def capture_packets(frame_width, frame_height, nv12):
                 def packet(kind, width, height, data):
                     return (gpu_video._SECURE_HEADER.pack(gpu_video._SECURE_MAGIC, kind, width, height, 0, len(data)), data)
 
                 yield from packet(1, 0, 0, b'\x00Default')
                 if ordinary_seen.wait(5):
                     yield from packet(1, 0, 0, b'\x01Winlogon')
-                    yield from packet(2, frame_width, frame_height, bytes((0, 255, 0, 255)) * frame_width * frame_height)
+                    if nv12:
+                        stride = (frame_width + 3) & ~3
+                        metadata = gpu_video._SECURE_FRAME_INFO.pack(8000)
+                        chroma = bytes((41, 26)) * (stride * frame_height // 4)
+                        pictures = [bytes((luma,)) * stride * frame_height + chroma for luma in (158, 172)]
+                        header = gpu_video._SECURE_HEADER.pack(gpu_video._SECURE_MAGIC, 3, frame_width,
+                                                               frame_height, 0, len(metadata) + len(pictures[0]))
+                        start = monotonic()
+                        for index in range(120 if dynamic else 1):
+                            sleep(max(0, start + index / 60 - monotonic()))
+                            yield header
+                            yield metadata
+                            yield pictures[index % 2]
+                    else:
+                        yield from packet(2, frame_width, frame_height, bytes((0, 255, 0, 255)) * frame_width * frame_height)
                     resume.wait(5)
                     yield from packet(1, 0, 0, b'\x00Default')
 
@@ -643,8 +677,10 @@ class SecureDesktopHandoffTest(unittest.TestCase):
 
             def write_all(self, request):
                 configuration = json.loads(request)
-                capture_profile.append((configuration['width'], configuration['height'], configuration['fps']))
-                self.packets = self.capture_packets(configuration['width'], configuration['height'])
+                mode = configuration['mode']
+                capture_profile.append((mode, configuration['width'], configuration['height'], configuration['fps']))
+                self.packets = (iter(()) if legacy and mode == 'secure_nv12' else
+                                self.capture_packets(configuration['width'], configuration['height'], mode == 'secure_nv12'))
 
             def close(self):
                 pass
@@ -666,9 +702,20 @@ class SecureDesktopHandoffTest(unittest.TestCase):
                 self.assertTrue(ordinary_seen.is_set(), 'The ordinary desktop frame never decoded')
                 self.assertTrue(secure_seen.wait(5), 'The only secure desktop frame was lost')
                 self.assertEqual(secure_sizes, {(width, height)})
-                self.assertEqual(capture_profile, [(1356, 762, 60)])
+                self.assertEqual(capture_profile, [('secure_nv12', 1920, 1080, 60)] +
+                                 ([('secure_bgra', 1356, 762, 60)] if legacy else []))
                 secure_stats = capture.stats()
                 self.assertEqual(secure_stats['lastKeyEventOutputPtsNs'], secure_stats['lastKeyEventRequestedPtsNs'])
+                if dynamic:
+                    deadline = monotonic() + 4
+                    while len(secure_samples) < 120 and monotonic() < deadline:
+                        sleep(.01)
+                    changes = sum(left[1] != right[1] for left, right in zip(secure_samples, secure_samples[1:]))
+                    self.assertGreaterEqual(changes, 100)
+                    fps = (len(secure_samples) - 1) / (secure_samples[-1][0] - secure_samples[0][0])
+                    print(f'Synthetic secure NV12/NVENC/RTP at {width}x{height}: '
+                          f'{len(secure_samples)}/120 decoded, {changes} changes, {fps:.2f} fps')
+                    self.assertGreaterEqual(fps, 50)
                 resume.set()
                 self.assertTrue(ordinary_resumed.wait(5), 'The ordinary desktop did not resume')
             finally:
