@@ -21,6 +21,8 @@ RTCP_REPORT_INTERVAL_MS = 100
 PLAYOUT_LATENCY_MS = 80
 SYNC_VIDEO_QUEUE_MS = 160
 SYNC_VIDEO_QUEUE_FRAMES = 12
+# Leave 30 ms of the decoded queue for scheduling jitter at 60 fps.
+MAX_VIDEO_CLOCK_WAIT_MS = SYNC_VIDEO_QUEUE_MS - 30
 INTERACTIVE_VIDEO_REPAIR_MS = 160
 INTERACTIVE_VIDEO_QUEUE_MS = 48
 INTERACTIVE_VIDEO_AUDIO_LEAD_MS = 30
@@ -148,6 +150,50 @@ class PlaybackTiming:
         self.last = now
 
 
+class VideoPlayoutClock:
+    def __init__(self, gst, pipeline, queue, sink):
+        self.gst, self.pipeline, self.sink = gst, pipeline, sink
+        self.offset = 0
+        self.applied_offset = 0
+        self.decoded_lead = None
+        queue.get_static_pad('sink').add_probe(gst.PadProbeType.BUFFER, self.observe_decoded_frame)
+        queue.get_static_pad('src').add_probe(gst.PadProbeType.BUFFER, self.schedule_frame)
+
+    def frame_lead(self, pad, info):
+        gst = self.gst
+        pts = info.get_buffer().pts
+        event = pad.get_sticky_event(gst.EventType.SEGMENT, 0)
+        if pts == gst.CLOCK_TIME_NONE or event is None:
+            return None
+        running_time = event.parse_segment().to_running_time(gst.Format.TIME, pts)
+        now = self.pipeline.get_current_running_time()
+        if running_time == gst.CLOCK_TIME_NONE or now == gst.CLOCK_TIME_NONE:
+            return None
+        return running_time - now
+
+    def observe_decoded_frame(self, pad, info):
+        self.decoded_lead = self.frame_lead(pad, info)
+        return self.gst.PadProbeReturn.OK
+
+    def schedule_frame(self, pad, info):
+        # Recompute from the configured offset so scheduling corrections cannot accumulate.
+        offset = self.offset
+        if self.sink.get_sync():
+            lead = self.frame_lead(pad, info)
+            if lead is not None:
+                decoded_lead = self.decoded_lead
+                # The dequeued frame can already be old. Use the decoder's current
+                # lead as well so the rest of the queue fits before the deadline.
+                if decoded_lead is not None:
+                    lead = max(lead, decoded_lead)
+                wait = lead + self.sink.get_latency() + offset - self.sink.get_render_delay()
+                offset -= max(0, wait - MAX_VIDEO_CLOCK_WAIT_MS * self.gst.MSECOND)
+        if offset != self.applied_offset:
+            self.sink.set_ts_offset(offset)
+            self.applied_offset = offset
+        return self.gst.PadProbeReturn.OK
+
+
 class RtpFrameRecovery:
     """Allow reference recovery only from a complete independent RTP access unit."""
     def __init__(self):
@@ -265,6 +311,7 @@ class Receiver:
         self.video = None
         self.video_input_queue = None
         self.video_output_queue = None
+        self.video_clock = None
         self.audio = None
         self.audio_output = None
         self.video_decoder = None
@@ -648,7 +695,9 @@ class Receiver:
         # With screen audio, keep the common clock and advance video by a
         # bounded amount so the latency gain does not become an A/V drift.
         lead = INTERACTIVE_VIDEO_AUDIO_LEAD_MS if self.interactive_playout and not immediate else 0
-        self.video.set_property('ts-offset', -lead * self.gst.MSECOND)
+        if self.video_clock is None:
+            self.video_clock = VideoPlayoutClock(self.gst, self.pipeline, self.video_output_queue, self.video)
+        self.video_clock.offset = -lead * self.gst.MSECOND
         self.video.set_property('sync', not immediate)
         self.glib.idle_add(self.recalculate_latency)
         return False
