@@ -64,7 +64,7 @@ export interface NativeRtpVideoStats {
   congestionEstimateBps?: number;
   rtpPacketization?: ScreenShareRtpPacketization;
   rtpRateRecovery?: ScreenShareRtpRateRecovery;
-  secureCapture?: Pick<SecureCaptureDiagnostic, 'backend' | 'width' | 'height' | 'grabMs' | 'captureToRtpP95Ms'>
+  secureCapture?: Pick<SecureCaptureDiagnostic, 'backend' | 'transfer' | 'width' | 'height' | 'grabMs' | 'captureToRtpP95Ms'>
     & { active?: boolean; uploadedFrames: number; readFrames?: number };
 }
 
@@ -108,6 +108,7 @@ function readSecureCapture(value: Record<string, unknown>): NativeRtpVideoStats[
     uploadedFrames, readFrames: counter(value.secureFramesRead),
     active: typeof value.secureDesktopActive === 'boolean' ? value.secureDesktopActive : undefined,
     backend: member(value.secureCaptureBackend, ['dxgi', 'dxgi-cached', 'gdi']) ?? 'unknown',
+    transfer: member(value.secureCaptureTransfer, ['gpu-shared', 'cpu-pipe']),
     width: dimension(value.secureCaptureWidth), height: dimension(value.secureCaptureHeight),
     grabMs: milliseconds(value.secureCaptureGrabMs), captureToRtpP95Ms: milliseconds(value.captureToRtpP95Ms)
   };

@@ -63,7 +63,7 @@ export class PersonalRemoteSession {
   private lastLoggedControl?: string;
   private lastLoggedRoute?: string;
   private lastNativeVideoStats?: { generation: string; stats: NativeRtpVideoStats };
-  private lastSecureCaptureLog?: { generation: string; backend: string; at: number };
+  private lastSecureCaptureLog?: { generation: string; backend: string; transfer?: string; at: number };
   private readonly lifetime = new AbortController();
   private viewer?: P2pViewerController;
   private remoteViewer?: RemoteControlViewer;
@@ -159,17 +159,18 @@ export class PersonalRemoteSession {
     }
     const backend = secure.backend === 'dxgi-cached' ? 'dxgi' : secure.backend;
     const last = this.lastSecureCaptureLog;
-    if (last?.generation === generation && last.backend === backend && stats.at - last.at < 5_000) return;
-    this.lastSecureCaptureLog = { generation, backend, at: stats.at };
+    if (last?.generation === generation && last.backend === backend && last.transfer === secure.transfer
+        && stats.at - last.at < 5_000) return;
+    this.lastSecureCaptureLog = { generation, backend, transfer: secure.transfer, at: stats.at };
     const elapsed = previous ? stats.at - previous.at : 0;
     const rate = (current?: number, before?: number) => {
       if (elapsed <= 0 || current === undefined || before === undefined || current < before) return;
       const fps = 1000 * (current - before) / elapsed;
       if (fps <= 240) return Math.round(fps * 10) / 10;
     };
-    const { backend: source, width, height, grabMs, captureToRtpP95Ms } = secure;
+    const { backend: source, transfer, width, height, grabMs, captureToRtpP95Ms } = secure;
     this.log.record('secure-capture', { generation, secureCapture: {
-      backend: source, width, height, grabMs, captureToRtpP95Ms,
+      backend: source, transfer, width, height, grabMs, captureToRtpP95Ms,
       pipeFps: rate(secure.readFrames, wasSecure?.readFrames),
       uploadFps: rate(secure.uploadedFrames, wasSecure?.uploadedFrames),
       encodedFps: rate(stats.encodedFrames, previous?.encodedFrames)

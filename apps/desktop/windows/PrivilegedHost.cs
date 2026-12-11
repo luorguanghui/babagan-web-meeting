@@ -25,10 +25,14 @@ namespace Babagan {
   internal sealed class PrivilegedServiceStatus {
     internal bool Installed;
     internal bool Running;
-    internal bool UpToDate;
-    internal string InstalledVersion;
-    internal int InstalledProtocol;
-    internal bool NeedsUpgrade { get { return Installed && PrivilegedProtocol.IsOlderServiceVersion(InstalledVersion); } }
+    internal PrivilegedServiceReceipt Receipt;
+    internal bool UpToDate {
+      get { return Installed && Running && Receipt != null && Receipt.serviceProtocol == PrivilegedProtocol.ServiceProtocolVersion
+          && PrivilegedProtocol.BundledServiceRevision != null && Receipt.revision == PrivilegedProtocol.BundledServiceRevision; }
+    }
+    internal bool NeedsUpgrade {
+      get { return Installed && PrivilegedProtocol.ShouldUpgradeService(Receipt, Package.Version, PrivilegedProtocol.BundledServiceRevision); }
+    }
   }
 
   internal sealed class PrivilegedHost : IRemoteInputBackend, IDisposable {
@@ -283,12 +287,13 @@ namespace Babagan {
       NotifyChanged();
     }
 
-    internal static bool RecordAutomaticUpgradeAttempt(string root, string version) {
+    internal static bool RecordAutomaticUpgradeAttempt(string root, string revision) {
+      if (!PrivilegedProtocol.ValidServiceRevision(revision)) return false;
       try {
         string path = Package.Child(root, "service-update-attempt.json");
-        if (File.Exists(path) && new FileInfo(path).Length <= 256 && File.ReadAllText(path) == Package.Json().Serialize(version))
+        if (File.Exists(path) && new FileInfo(path).Length <= 256 && File.ReadAllText(path) == Package.Json().Serialize(revision))
           return false;
-        Package.AtomicJson(path, version);
+        Package.AtomicJson(path, revision);
         return true;
       } catch (IOException) { return false; }
       catch (UnauthorizedAccessException) { return false; }
@@ -303,19 +308,7 @@ namespace Babagan {
           status.Running = state == ServiceControllerStatus.Running;
         }
       } catch {}
-      try {
-        string verPath = Path.Combine(PrivilegedProtocol.ServiceInstallDir, "service-version.json");
-        if (File.Exists(verPath)) {
-          var meta = Package.Json().Deserialize<Dictionary<string, object>>(File.ReadAllText(verPath));
-          if (meta != null) {
-            if (meta.ContainsKey("version")) status.InstalledVersion = meta["version"] as string;
-            if (meta.ContainsKey("serviceProtocol")) status.InstalledProtocol = Convert.ToInt32(meta["serviceProtocol"]);
-          }
-        }
-      } catch {}
-      status.UpToDate = status.Installed && status.Running
-        && status.InstalledProtocol == PrivilegedProtocol.ServiceProtocolVersion
-        && String.Equals(status.InstalledVersion, Package.Version, StringComparison.Ordinal);
+      if (status.Installed) status.Receipt = PrivilegedProtocol.ReadServiceReceipt(PrivilegedProtocol.ServiceInstallDir);
       return status;
     }
 

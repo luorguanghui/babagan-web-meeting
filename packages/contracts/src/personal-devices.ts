@@ -76,6 +76,7 @@ const DiagnosticDuration = Type.Number({ minimum: 0, maximum: 60_000 });
 const DiagnosticFrameRate = Type.Number({ minimum: 0, maximum: 240 });
 const SecureCaptureDiagnosticSchema = Type.Object({
   backend: Type.Union([Type.Literal('dxgi'), Type.Literal('dxgi-cached'), Type.Literal('gdi'), Type.Literal('unknown')]),
+  transfer: Type.Optional(Type.Union([Type.Literal('gpu-shared'), Type.Literal('cpu-pipe')])),
   width: Type.Optional(Type.Integer({ minimum: 1, maximum: 4096 })),
   height: Type.Optional(Type.Integer({ minimum: 1, maximum: 4096 })),
   grabMs: Type.Optional(DiagnosticDuration),

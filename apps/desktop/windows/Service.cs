@@ -574,7 +574,8 @@ namespace Babagan {
       byte[][] previousFiles = null;
       bool wasRunning = false;
       string targetDir = PrivilegedProtocol.ServiceInstallDir;
-      var receipt = Path.Combine(targetDir, "service-version.json");
+      var revision = PrivilegedProtocol.BundledServiceRevision;
+      if (revision == null) return 2;
       try {
         sourceDir = Path.GetFullPath(sourceDir);
         foreach (var file in RequiredFiles) {
@@ -590,10 +591,8 @@ namespace Babagan {
           using (var sc = new ServiceController(PrivilegedProtocol.ServiceName)) {
             wasRunning = sc.Status == ServiceControllerStatus.Running;
           }
-          var metadata = Package.Json().Deserialize<Dictionary<string, object>>(File.ReadAllText(receipt));
-          object version;
-          if (metadata == null || !metadata.TryGetValue("version", out version) ||
-            !PrivilegedProtocol.IsOlderServiceVersion(version as string)) return 2;
+          if (!PrivilegedProtocol.ShouldUpgradeService(PrivilegedProtocol.ReadServiceReceipt(targetDir), Package.Version, revision))
+            return 2;
         }
         Directory.CreateDirectory(targetDir);
         HardenDirectoryAcl(targetDir);
@@ -616,7 +615,9 @@ namespace Babagan {
         string serviceBinary = Path.Combine(targetDir, "Babagan.Service.exe");
         if (!onlyUpgrade) CreateOrUpdateScmService(serviceBinary);
         StartServiceAndWait();
-        Package.AtomicJson(receipt, new { serviceProtocol = PrivilegedProtocol.ServiceProtocolVersion, version = Package.Version });
+        Package.AtomicJson(Package.Child(targetDir, PrivilegedProtocol.ServiceReceiptFile), new PrivilegedServiceReceipt {
+          serviceProtocol = PrivilegedProtocol.ServiceProtocolVersion, version = Package.Version, revision = revision
+        });
         if (webRtcUdp.HasValue) {
           try { WebRtcFirewall.SetEnabled(webRtcUdp.Value); }
           catch (Exception error) { Console.Error.WriteLine("WebRTC UDP permission: " + error.Message); }
@@ -659,8 +660,6 @@ namespace Babagan {
     internal static int PrintStatus() {
       bool installed = false;
       bool running = false;
-      string version = null;
-      int protocol = 0;
       try {
         using (var sc = new ServiceController(PrivilegedProtocol.ServiceName)) {
           var st = sc.Status;
@@ -668,21 +667,13 @@ namespace Babagan {
           running = st == ServiceControllerStatus.Running;
         }
       } catch {}
-      try {
-        string verFile = Path.Combine(PrivilegedProtocol.ServiceInstallDir, "service-version.json");
-        if (File.Exists(verFile)) {
-          var meta = Package.Json().Deserialize<Dictionary<string, object>>(File.ReadAllText(verFile));
-          if (meta != null) {
-            if (meta.ContainsKey("version")) version = meta["version"] as string;
-            if (meta.ContainsKey("serviceProtocol")) protocol = Convert.ToInt32(meta["serviceProtocol"]);
-          }
-        }
-      } catch {}
+      var receipt = PrivilegedProtocol.ReadServiceReceipt(PrivilegedProtocol.ServiceInstallDir);
       Console.WriteLine(Package.Json().Serialize(new {
         installed = installed,
         running = running,
-        serviceProtocol = protocol,
-        version = version
+        serviceProtocol = receipt == null ? 0 : receipt.serviceProtocol,
+        version = receipt == null ? null : receipt.version,
+        revision = receipt == null ? null : receipt.revision
       }));
       return 0;
     }

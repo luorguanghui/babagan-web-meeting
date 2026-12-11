@@ -32,6 +32,8 @@
 #include <thread>
 #include <vector>
 
+#include "SecureDesktopTexture.h"
+
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "dxgi.lib")
 #pragma comment(lib, "gdi32.lib")
@@ -47,6 +49,7 @@ constexpr uint32_t kFrameMagic = 0x4247464Du; // 'BGFM'
 constexpr uint8_t kPacketState = 1;
 constexpr uint8_t kPacketBgraFrame = 2;
 constexpr uint8_t kPacketNv12Frame = 3;
+constexpr uint8_t kPacketSharedTexture = 4;
 constexpr int kInitialDxgiTimeouts = 3;
 constexpr int kGdiDxgiRecoveryIntervalMs = 2000;
 constexpr int kKeepaliveIntervalMs = 200;
@@ -454,6 +457,21 @@ enum class CaptureStatus {
 
 class DxgiCapturer {
  public:
+  explicit DxgiCapturer(std::wstring shareUserSid = {})
+      : shareUserSid_(std::move(shareUserSid)), useSharedTexture_(!shareUserSid_.empty()) {}
+
+  void ResetDesktop() {
+    Reset();
+    useSharedTexture_ = !shareUserSid_.empty();
+  }
+
+  bool DisableSharedTexture() {
+    if (!useSharedTexture_) return false;
+    useSharedTexture_ = false;
+    ReleaseDuplicatorOnly();
+    return true;
+  }
+
   void Reset() {
     ReleaseDuplicatorOnly();
     staging_.Reset();
@@ -467,6 +485,7 @@ class DxgiCapturer {
 
   void ReleaseDuplicatorOnly() {
     dupl_.Reset();
+    sharedTexture_.Reset();
     hasBaseFrame_ = false;
     cursor_ = {};
   }
@@ -476,6 +495,7 @@ class DxgiCapturer {
   int Width() const { return width_; }
   int Height() const { return height_; }
   const std::wstring& DesktopName() const { return desktopName_; }
+  const std::string& SharedTextureName() const { return sharedTexture_.Name(); }
 
   bool InitOrRecreate() {
     ReleaseDuplicatorOnly();
@@ -496,18 +516,22 @@ class DxgiCapturer {
           DXGI_FORMAT_R16G16B16A16_FLOAT,
           DXGI_FORMAT_R10G10B10A2_UNORM,
       };
-      HRESULT hr = output5->DuplicateOutput1(device_.Get(), 0,
-                                             static_cast<UINT>(std::size(formats)),
-                                             formats, &dupl_);
-      if (SUCCEEDED(hr) && dupl_) {
-        UpdateOutputDims();
-        return true;
+      // The shared-texture path uses a BGRA render target. Ask DXGI to do
+      // the format conversion on the GPU, including on HDR displays.
+      if (!useSharedTexture_) {
+        const HRESULT hr = output5->DuplicateOutput1(device_.Get(), 0,
+                                                     static_cast<UINT>(std::size(formats)),
+                                                     formats, &dupl_);
+        if (SUCCEEDED(hr) && dupl_) {
+          UpdateOutputDims();
+          return true;
+        }
       }
 
       // 2. Retry single-format SDR (some drivers reject HDR format lists on Winlogon).
       if (!SyncInputDesktopToCurrentThread(desktopName_)) return false;
       const DXGI_FORMAT sdrOnly[] = {DXGI_FORMAT_B8G8R8A8_UNORM};
-      hr = output5->DuplicateOutput1(device_.Get(), 0, 1, sdrOnly, &dupl_);
+      const HRESULT hr = output5->DuplicateOutput1(device_.Get(), 0, 1, sdrOnly, &dupl_);
       if (SUCCEEDED(hr) && dupl_) {
         UpdateOutputDims();
         return true;
@@ -555,6 +579,7 @@ class DxgiCapturer {
     } releaser{dupl_.Get()};
 
     bool mouseUpdated = false;
+    bool pointerShapeUpdated = false;
     if (frameInfo.LastMouseUpdateTime.QuadPart != 0) {
       cursor_.visible = frameInfo.PointerPosition.Visible != FALSE;
       cursor_.x = frameInfo.PointerPosition.Position.x;
@@ -562,6 +587,7 @@ class DxgiCapturer {
       mouseUpdated = true;
 
       if (frameInfo.PointerShapeBufferSize > 0) {
+        pointerShapeUpdated = true;
         cursor_.shape.resize(frameInfo.PointerShapeBufferSize);
         UINT required = 0;
         HRESULT shapeHr = dupl_->GetFramePointerShape(
@@ -573,6 +599,28 @@ class DxgiCapturer {
     }
 
     const bool contentUpdated = frameInfo.LastPresentTime.QuadPart != 0 && desktopRes;
+    if (useSharedTexture_) {
+      if (contentUpdated) {
+        ComPtr<ID3D11Texture2D> texture;
+        if (FAILED(desktopRes.As(&texture))) return CaptureStatus::Error;
+        D3D11_TEXTURE2D_DESC desc{};
+        texture->GetDesc(&desc);
+        pointerShapeUpdated |= !hasBaseFrame_ || width_ != static_cast<int>(desc.Width) || height_ != static_cast<int>(desc.Height);
+        if (!sharedTexture_.UpdateDesktop(device_.Get(), context_.Get(), texture.Get(), desc, shareUserSid_))
+          return CaptureStatus::Error;
+        width_ = static_cast<int>(desc.Width);
+        height_ = static_cast<int>(desc.Height);
+        hasBaseFrame_ = true;
+      }
+      if (!hasBaseFrame_) return CaptureStatus::Timeout;
+      if (pointerShapeUpdated && !sharedTexture_.UpdatePointer(cursor_.info, cursor_.shape)) return CaptureStatus::Error;
+      if (!contentUpdated && !mouseUpdated) return CaptureStatus::Timeout;
+      if (!sharedTexture_.Present(context_.Get(), cursor_.visible, cursor_.x, cursor_.y)) return CaptureStatus::Error;
+      if (!sharedTexture_.Ready()) return CaptureStatus::Timeout;
+      outW = width_;
+      outH = height_;
+      return CaptureStatus::Ok;
+    }
     if (contentUpdated) {
       ComPtr<ID3D11Texture2D> tex;
       if (FAILED(desktopRes.As(&tex))) return CaptureStatus::Error;
@@ -644,10 +692,18 @@ class DxgiCapturer {
     return CaptureStatus::Timeout;
   }
 
-  bool CopyLatestWithCursor(std::vector<uint8_t>& outBgra, int& outW, int& outH) const {
+  bool CopyLatestWithCursor(std::vector<uint8_t>& outBgra, int& outW, int& outH) {
     if (!hasBaseFrame_ || width_ <= 0 || height_ <= 0) return false;
-    outBgra = baseBgra_;
-    cursor_.DrawOntoBgra(outBgra.data(), width_, height_);
+    if (useSharedTexture_) {
+      if (!sharedTexture_.Present(context_.Get(), cursor_.visible, cursor_.x, cursor_.y)) {
+        DisableSharedTexture();
+        return false;
+      }
+      if (!sharedTexture_.Ready()) return false;
+    } else {
+      outBgra = baseBgra_;
+      cursor_.DrawOntoBgra(outBgra.data(), width_, height_);
+    }
     outW = width_;
     outH = height_;
     return true;
@@ -754,6 +810,9 @@ class DxgiCapturer {
   std::wstring desktopName_;
   std::vector<uint8_t> baseBgra_;
   CursorState cursor_;
+  std::wstring shareUserSid_;
+  bool useSharedTexture_;
+  SecureDesktopTexture sharedTexture_;
 };
 
 class GdiCapturer {
@@ -883,6 +942,7 @@ struct Config {
   int height = 0;
   int fps = 30;
   bool onlySecureDesktop = false;
+  std::wstring shareUserSid;
 };
 
 bool ParseArgs(int argc, wchar_t** argv, Config& cfg) {
@@ -892,6 +952,8 @@ bool ParseArgs(int argc, wchar_t** argv, Config& cfg) {
       cfg.mode = "self-test";
     } else if (arg == L"--only-secure-desktop") {
       cfg.onlySecureDesktop = true;
+    } else if (arg == L"--share-user-sid" && i + 1 < argc) {
+      cfg.shareUserSid = argv[++i];
     } else if (arg == L"--mode" && i + 1 < argc) {
       std::wstring val(argv[++i]);
       cfg.mode = WideToUtf8(val);
@@ -907,6 +969,8 @@ bool ParseArgs(int argc, wchar_t** argv, Config& cfg) {
   }
   if (cfg.fps < 1 || cfg.fps > 120) cfg.fps = 30;
   if (cfg.width < 0 || cfg.width > 4096 || cfg.height < 0 || cfg.height > 4096) return false;
+  if (cfg.mode == "secure-dxgi") return !cfg.shareUserSid.empty();
+  if (!cfg.shareUserSid.empty()) return false;
   return cfg.mode == "secure-bgra" || cfg.mode == "secure-nv12" ||
          cfg.mode == "y4m-i420" || cfg.mode == "self-test";
 }
@@ -953,11 +1017,14 @@ class UnifiedCapturer {
  public:
   enum class FrameSource { Dxgi, DxgiCached, Gdi };
 
+  explicit UnifiedCapturer(std::wstring shareUserSid = {}) : dxgi_(std::move(shareUserSid)) {}
+
   FrameSource Source() const { return source_; }
+  const std::string& SharedTextureName() const { return dxgi_.SharedTextureName(); }
   bool HasDxgiFrame() const { return dxgi_.HasFrame(); }
 
   void Reset() {
-    dxgi_.Reset();
+    dxgi_.ResetDesktop();
     gdi_.Reset();
     useGdi_ = false;
     initialTimeouts_ = 0;
@@ -973,6 +1040,8 @@ class UnifiedCapturer {
         dxgi_.ReleaseDuplicatorOnly();
         status = GrabDxgi(timeoutMs, outBgra, outW, outH, expectedDesktop);
       }
+      if (status == CaptureStatus::Error && dxgi_.DisableSharedTexture())
+        status = GrabDxgi(timeoutMs, outBgra, outW, outH, expectedDesktop);
       if (status == CaptureStatus::Ok) {
         if (useGdi_ || initialTimeouts_ != 0) gdi_.Reset();
         useGdi_ = false;
@@ -1023,11 +1092,11 @@ int RunSecureFrameMode(const Config& cfg) {
   }
   const int outW = cfg.width;
   const int outH = cfg.height;
-  const bool nv12 = cfg.mode == "secure-nv12";
+  const bool nv12 = cfg.mode != "secure-bgra";
   const uint64_t frameIntervalUs = 1000000ULL / static_cast<uint64_t>(cfg.fps);
   const int acquireTimeoutMs = static_cast<int>(std::clamp(frameIntervalUs / 2000, 1ULL, 8ULL));
 
-  UnifiedCapturer capturer;
+  UnifiedCapturer capturer(cfg.shareUserSid);
   SecureFrameTimer frameTimer;
   std::vector<uint8_t> rawBgra;
   std::vector<uint8_t> scaledBgra;
@@ -1071,6 +1140,17 @@ int RunSecureFrameMode(const Config& cfg) {
     if (haveFrame && srcW > 0 && srcH > 0) {
       // The input desktop may have switched while acquiring or reading back the image.
       if (!QueryInputDesktopName(deskName) || _wcsicmp(activeDesktop.c_str(), deskName.c_str()) != 0) {
+        frameTimer.WaitForNextFrame(frameIntervalUs);
+        continue;
+      }
+      const auto& textureName = capturer.SharedTextureName();
+      if (capturer.Source() != UnifiedCapturer::FrameSource::Gdi && !textureName.empty()) {
+        uint8_t frameInfo[4];
+        const auto source = static_cast<uint32_t>(capturer.Source());
+        WriteBE32(frameInfo, (source << 30) | static_cast<uint32_t>(std::min<uint64_t>(now - captureStart, 0x3fffffff)));
+        if (!EmitBinaryPacket(kPacketSharedTexture, static_cast<uint32_t>(srcW), static_cast<uint32_t>(srcH), now,
+                              textureName.data(), static_cast<uint32_t>(textureName.size()), frameInfo)) return 0;
+        lastEmitUs = now;
         frameTimer.WaitForNextFrame(frameIntervalUs);
         continue;
       }
@@ -1175,7 +1255,7 @@ int wmain(int argc, wchar_t** argv) {
 
   StartStdinWatchdog();
   int rc = 0;
-  if (cfg.mode == "secure-bgra" || cfg.mode == "secure-nv12") {
+  if (cfg.mode == "secure-bgra" || cfg.mode == "secure-nv12" || cfg.mode == "secure-dxgi") {
     rc = RunSecureFrameMode(cfg);
   } else {
     rc = RunY4mI420Mode(cfg);

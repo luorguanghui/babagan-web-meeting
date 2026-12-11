@@ -397,7 +397,7 @@ namespace Babagan {
         checkedAutomaticServiceUpgrade = true;
         if (!PrivilegedHost.QueryServiceStatus().NeedsUpgrade ||
           !PrivilegedHost.HasServiceBinaries(AppDomain.CurrentDomain.BaseDirectory) ||
-          !PrivilegedHost.RecordAutomaticUpgradeAttempt(Package.Root, Package.Version)) return false;
+          !PrivilegedHost.RecordAutomaticUpgradeAttempt(Package.Root, PrivilegedProtocol.BundledServiceRevision)) return false;
       } catch (IOException) { return false; }
       catch (UnauthorizedAccessException) { return false; }
       catch (ArgumentException) { return false; }

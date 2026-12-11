@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using System.IO.Pipes;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Security.Principal;
@@ -9,20 +10,55 @@ using System.Text.RegularExpressions;
 using Microsoft.Win32.SafeHandles;
 
 namespace Babagan {
+  internal sealed class PrivilegedServiceReceipt {
+    public string version;
+    public int serviceProtocol;
+    public string revision;
+  }
+
   internal static class PrivilegedProtocol {
     internal const string ServiceName = "BabaganRemoteService";
     internal const string ServiceDisplayName = "Babagan Remote Assistance Service";
     internal const string ServiceDescription = "Provides secure desktop (UAC) screen capture and elevated window remote input for Babagan desktop client.";
     internal const string ServicePipeName = "BabaganRemoteService.v1";
     internal const int ServiceProtocolVersion = 1;
+    internal const string ServiceReceiptFile = "service-version.json";
+    internal static readonly string BundledServiceRevision = ReadBundledServiceRevision();
 
     internal static string ServiceInstallDir {
       get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Babagan", "Service"); }
     }
 
-    internal static bool IsOlderServiceVersion(string value) {
-      Version installed;
-      return Version.TryParse(value, out installed) && installed < Version.Parse(Package.Version);
+    static string ReadBundledServiceRevision() {
+      using (var resource = Assembly.GetExecutingAssembly().GetManifestResourceStream("service-revision.txt")) {
+        if (resource == null || resource.Length > 128) return null;
+        using (var reader = new StreamReader(resource)) {
+          var digest = reader.ReadToEnd().Trim();
+          return ValidServiceRevision(digest) ? digest : null;
+        }
+      }
+    }
+
+    internal static bool ValidServiceRevision(string value) {
+      return value != null && Regex.IsMatch(value, @"\A[a-f0-9]{64}\z");
+    }
+
+    internal static PrivilegedServiceReceipt ReadServiceReceipt(string directory) {
+      try {
+        var path = Package.Child(directory, ServiceReceiptFile);
+        if (File.Exists(path) && new FileInfo(path).Length <= 4096)
+          return Package.Json().Deserialize<PrivilegedServiceReceipt>(File.ReadAllText(path));
+      } catch (IOException) {}
+      catch (UnauthorizedAccessException) {}
+      catch (ArgumentException) {}
+      catch (InvalidOperationException) {}
+      return null;
+    }
+
+    internal static bool ShouldUpgradeService(PrivilegedServiceReceipt receipt, string clientVersion, string revision) {
+      Version installed, bundled;
+      return receipt != null && ValidServiceRevision(revision) && receipt.revision != revision
+        && Version.TryParse(receipt.version, out installed) && Version.TryParse(clientVersion, out bundled) && installed < bundled;
     }
 
     internal static string RandomHex(int byteCount) {

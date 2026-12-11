@@ -236,6 +236,45 @@ class GpuVideoSettingsTest(unittest.TestCase):
 
         self.read_secure_packets(gpu, packets())
 
+    def test_shared_dxgi_frame_uses_a_gpu_buffer_and_falls_back_after_import_failure(self):
+        gpu, bridge, _clock = self.secure_pipe_bridge(locked_start=True)
+        imported = Mock()
+        reader = bridge['texture_reader'] = Mock()
+        bridge['device'] = Mock()
+        reader.emit.side_effect = lambda command, *_: imported if command == 'read-texture' else None
+        state = self.secure_packet(1, 0, 0, b'\x01Winlogon')
+        name = rb'Local\BabaganSecureTexture.' + b'a' * 32
+        metadata = gpu_video._SECURE_FRAME_INFO.pack(1500)
+        header, _ = self.secure_packet(4, 1920, 1080, metadata + name)
+        descriptor = (header, metadata, name)
+        first, fallback = Mock(), Mock()
+
+        def shared_packets():
+            yield from state
+            yield from descriptor
+            bridge['secure_src'].emit.assert_called_once_with('push-buffer', imported)
+            self.assertEqual(gpu._stats['secureCaptureTransfer'], 'gpu-shared')
+            gpu.gst.Buffer.new_allocate.assert_not_called()
+            reader.emit.side_effect = None
+            reader.emit.return_value = None
+            for _ in range(8):
+                yield from descriptor
+
+        def cpu_packets():
+            yield from state
+            yield from self.nv12_packet(1)
+            self.assertEqual(gpu._stats['secureCaptureTransfer'], 'cpu-pipe')
+
+        shared_frames, cpu_frames = shared_packets(), cpu_packets()
+        first.read_exact.side_effect = lambda _size: next(shared_frames, None)
+        fallback.read_exact.side_effect = lambda _size: next(cpu_frames, None)
+        with patch.object(gpu_video, '_WinPipeClient', side_effect=[first, fallback]) as pipe:
+            gpu._run_secure_reader()
+        self.assertEqual(pipe.call_count, 2)
+        self.assertEqual(json.loads(first.write_all.call_args.args[0])['mode'], 'secure_dxgi')
+        self.assertEqual(json.loads(fallback.write_all.call_args.args[0])['mode'], 'secure_nv12')
+        self.assertEqual(bridge['secure_src'].emit.call_count, 2)
+
     def test_relock_invalidates_a_queued_dxgi_start(self):
         gpu, _, _ = self.secure_pipe_bridge(locked_start=True)
         gpu._set_secure_desktop(True)

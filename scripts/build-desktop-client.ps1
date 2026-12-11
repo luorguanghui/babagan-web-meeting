@@ -159,7 +159,7 @@ if ($GStreamerRuntime) {
     & $bundledPython -I -B (Join-Path $bridgeSource 'test_rtp_pacing.py')
     if ($LASTEXITCODE -ne 0) { throw 'The packaged RTP sender exceeded the frame assembly delay threshold.' }
   }
-  & $bundledPython -I -B -c 'from pathlib import Path; import sys; path = Path(sys.argv[1]); sys.path.insert(0, str(path.parent)); from sender import load_gstreamer; _, gst, *_ = load_gstreamer(); assert gst.version()[:3] == (1, 28, 9); assert gst.Plugin.load_file(str(path)); assert gst.ElementFactory.find("babaganadapterbridge")' $bridgeDll
+  & $bundledPython -I -B -c 'from pathlib import Path; import sys; path = Path(sys.argv[1]); sys.path.insert(0, str(path.parent)); from sender import load_gstreamer; _, gst, *_ = load_gstreamer(); assert gst.version()[:3] == (1, 28, 9); assert gst.Plugin.load_file(str(path)); assert gst.ElementFactory.find("babaganadapterbridge"); assert gst.ElementFactory.find("babagansecuretexture")' $bridgeDll
   if ($LASTEXITCODE -ne 0) { throw 'The packaged GStreamer runtime could not load the adapter bridge.' }
   # Resolve the actual process module after webrtcbin creates its ICE agent.
   $checkNice = @'
@@ -209,15 +209,25 @@ $physicalWeb = Join-Path $source 'PhysicalWebConnection.cs'
 $secureCaptureSrc = Join-Path $source 'native/Babagan.SecureCapture.cpp'
 $secureCaptureObj = Join-Path $buildRoot 'Babagan.SecureCapture.obj'
 $secureCaptureExe = Join-Path $payload 'Babagan.SecureCapture.exe'
+$serviceShared = @('AssemblyInfo.cs', 'Package.cs', 'PrivilegedProtocol.cs') | ForEach-Object { Join-Path $source $_ }
+$serviceSources = @($serviceShared) + @(@('WebRtcFirewall.cs', 'Service.cs') | ForEach-Object { Join-Path $source $_ })
+$agentSources = @($serviceShared) + @(@('RemoteInput.cs', 'Agent.cs') | ForEach-Object { Join-Path $source $_ })
+$captureSources = @(Get-ChildItem -LiteralPath (Join-Path $source 'native') -File -Recurse | Select-Object -ExpandProperty FullName)
+$revisionSources = @(($serviceSources + $agentSources + $captureSources) | Sort-Object -Unique)
+$serviceRevision = & (Join-Path $PSScriptRoot 'privileged-service-revision.ps1') -SourceFiles $revisionSources
+if ($serviceRevision -cnotmatch '^[a-f0-9]{64}$') { throw 'Invalid privileged service revision.' }
+$serviceRevisionFile = Join-Path $buildRoot 'service-revision.txt'
+Set-Content -LiteralPath $serviceRevisionFile -Value $serviceRevision -Encoding utf8NoBOM
+$serviceRevisionResource = "/resource:$serviceRevisionFile,service-revision.txt"
 & cmd.exe /c "`"$vcvars64`" >nul && cl.exe /nologo /O2 /W4 /EHsc /std:c++20 /MT /utf-8 `"$secureCaptureSrc`" /Fo:`"$secureCaptureObj`" /Fe:`"$secureCaptureExe`""
 if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $secureCaptureExe)) { throw 'Secure desktop capturer C++ build failed.' }
-& $compiler /nologo /target:exe /platform:x64 /optimize+ /utf8output "/win32icon:$icon" /reference:System.Core.dll /reference:System.ServiceProcess.dll /reference:System.Web.Extensions.dll /reference:System.IO.Compression.dll /reference:Microsoft.CSharp.dll "/out:$(Join-Path $payload 'Babagan.Service.exe')" (Join-Path $source 'AssemblyInfo.cs') (Join-Path $source 'Package.cs') (Join-Path $source 'PrivilegedProtocol.cs') (Join-Path $source 'WebRtcFirewall.cs') (Join-Path $source 'Service.cs')
+& $compiler /nologo /target:exe /platform:x64 /optimize+ /utf8output "/win32icon:$icon" /reference:System.Core.dll /reference:System.ServiceProcess.dll /reference:System.Web.Extensions.dll /reference:System.IO.Compression.dll /reference:Microsoft.CSharp.dll "/out:$(Join-Path $payload 'Babagan.Service.exe')" $serviceRevisionResource @serviceSources
 if ($LASTEXITCODE -ne 0) { throw 'Desktop privileged service build failed.' }
-& $compiler /nologo /target:exe /platform:x64 /optimize+ /utf8output "/win32icon:$icon" /reference:System.Core.dll /reference:System.Web.Extensions.dll /reference:System.IO.Compression.dll "/out:$(Join-Path $payload 'Babagan.Agent.exe')" (Join-Path $source 'AssemblyInfo.cs') (Join-Path $source 'Package.cs') (Join-Path $source 'PrivilegedProtocol.cs') (Join-Path $source 'RemoteInput.cs') (Join-Path $source 'Agent.cs')
+& $compiler /nologo /target:exe /platform:x64 /optimize+ /utf8output "/win32icon:$icon" /reference:System.Core.dll /reference:System.Web.Extensions.dll /reference:System.IO.Compression.dll "/out:$(Join-Path $payload 'Babagan.Agent.exe')" @agentSources
 if ($LASTEXITCODE -ne 0) { throw 'Desktop privileged agent build failed.' }
 & $compiler @options "/out:$(Join-Path $payload 'Babagan.exe')" @minimal (Join-Path $source 'Bootstrap.cs')
 if ($LASTEXITCODE -ne 0) { throw 'Desktop bootstrap build failed.' }
-& $compiler @options @webViewReferences @automationReferences "/out:$(Join-Path $payload 'Babagan.Client.exe')" "/resource:$key,update-key.json" "/resource:$(Join-Path $source 'runtime-artifacts.json'),webview-runtime.json" $pickerResource @common @remoteControl $displayPicker $shellIdentity $desktopTray $desktopTaskbar $playerWindow $personalDevices $physicalWeb (Join-Path $source 'PersonalDeviceWindow.cs') (Join-Path $source 'Helper.cs') (Join-Path $source 'P2pTransport.cs') (Join-Path $source 'NativeScreenReceiver.cs') (Join-Path $source 'Client.cs')
+& $compiler @options @webViewReferences @automationReferences "/out:$(Join-Path $payload 'Babagan.Client.exe')" "/resource:$key,update-key.json" "/resource:$(Join-Path $source 'runtime-artifacts.json'),webview-runtime.json" $serviceRevisionResource $pickerResource @common @remoteControl $displayPicker $shellIdentity $desktopTray $desktopTaskbar $playerWindow $personalDevices $physicalWeb (Join-Path $source 'PersonalDeviceWindow.cs') (Join-Path $source 'Helper.cs') (Join-Path $source 'P2pTransport.cs') (Join-Path $source 'NativeScreenReceiver.cs') (Join-Path $source 'Client.cs')
 if ($LASTEXITCODE -ne 0) { throw 'Desktop client build failed.' }
 if (-not $SkipTests) {
   $test = Join-Path $buildRoot 'WebRtcFirewallTests.exe'
@@ -287,5 +297,6 @@ $installer = Join-Path $buildRoot "BabaganClientSetup-$version.exe"
 if ($LASTEXITCODE -ne 0) { throw 'Desktop installer build failed.' }
 $manifest = @{ schema = 1; product = 'babagan-client'; platform = 'windows'; channel = 'stable'; version = $version; sequence = $Sequence; source = (& git -C $projectRoot rev-parse HEAD).Trim(); dirty = [bool](& git -C $projectRoot status --porcelain); payload = $payload; zip = @{ file = 'client.zip'; sha256 = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant(); bytes = (Get-Item -LiteralPath $zip).Length }; installer = @{ file = [IO.Path]::GetFileName($installer); sha256 = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLowerInvariant(); bytes = (Get-Item -LiteralPath $installer).Length }; webViewSdk = $sdkVersion }
 $manifest.updateKeyId = $keyInfo.keyId
+$manifest.serviceRevision = $serviceRevision
 $manifest | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $buildRoot 'release.json') -Encoding utf8
 Write-Output "Desktop client built: $installer"

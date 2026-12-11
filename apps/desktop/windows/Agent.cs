@@ -267,9 +267,12 @@ namespace Babagan {
           bool onlySecure = req.ContainsKey("onlySecureDesktop") && req["onlySecureDesktop"] is bool && (bool)req["onlySecureDesktop"];
 
           if (fps < 1 || fps > 60) return;
-          if (mode == "secure_bgra" || mode == "secure_nv12") {
+          bool gpu = mode == "secure_dxgi";
+          if (gpu && !onlySecure) return;
+          if (mode == "secure_bgra" || mode == "secure_nv12" || gpu) {
             if (width < 160 || width > 4096 || (width & 1) != 0 || height < 64 || height > 4096 || (height & 1) != 0) return;
-            captureManager.ServeSecureFrames(stream, width, height, fps, onlySecure, mode == "secure_nv12");
+            captureManager.ServeSecureFrames(stream, width, height, fps, onlySecure, mode != "secure_bgra",
+              gpu ? clientUserSid : null);
           } else if (mode == "y4m_i420") {
             if ((width != 0 || height != 0) && (width < 160 || width > 4096 || (width & 1) != 0 || height < 64 || height > 4096 || (height & 1) != 0)) return;
             captureManager.ServeY4mI420(stream, width, height, fps);
@@ -435,15 +438,16 @@ namespace Babagan {
       return Path.Combine(serviceDir, "Babagan.SecureCapture.exe");
     }
 
-    internal void ServeSecureFrames(Stream clientStream, int width, int height, int fps, bool onlySecure, bool nv12) {
+    internal void ServeSecureFrames(Stream clientStream, int width, int height, int fps, bool onlySecure, bool nv12,
+        string shareUserSid = null) {
       if (stopping || !File.Exists(CaptureExePath())) return;
-      string key = width + "x" + height + "@" + fps + ":" + onlySecure + ":" + nv12;
+      string key = width + "x" + height + "@" + fps + ":" + onlySecure + ":" + nv12 + ":" + shareUserSid;
       BgraFanoutHub hub;
       BgraSubscriber subscriber;
       lock (hubLock) {
         if (stopping) return;
         if (!bgraHubs.TryGetValue(key, out hub) || hub.Stopped) {
-          hub = new BgraFanoutHub(CaptureExePath(), width, height, fps, onlySecure, nv12, () => {
+          hub = new BgraFanoutHub(CaptureExePath(), width, height, fps, onlySecure, nv12, shareUserSid, () => {
             lock (hubLock) {
               BgraFanoutHub current;
               if (bgraHubs.TryGetValue(key, out current) && current == hub) bgraHubs.Remove(key);
@@ -597,6 +601,7 @@ namespace Babagan {
       readonly string exePath;
       readonly int width, height, fps;
       readonly bool onlySecure, nv12;
+      readonly string shareUserSid;
       readonly Action onEmpty;
       readonly object subLock = new object();
       readonly List<BgraSubscriber> subscribers = new List<BgraSubscriber>();
@@ -607,20 +612,23 @@ namespace Babagan {
 
       internal bool Stopped { get { return stopped; } }
 
-      internal BgraFanoutHub(string exePath, int width, int height, int fps, bool onlySecure, bool nv12, Action onEmpty) {
+      internal BgraFanoutHub(string exePath, int width, int height, int fps, bool onlySecure, bool nv12, string shareUserSid, Action onEmpty) {
         this.exePath = exePath;
         this.width = width;
         this.height = height;
         this.fps = fps;
         this.onlySecure = onlySecure;
         this.nv12 = nv12;
+        this.shareUserSid = shareUserSid;
         this.onEmpty = onEmpty;
         StartProcess();
       }
 
       void StartProcess() {
-        var args = "--mode " + (nv12 ? "secure-nv12" : "secure-bgra") + " --width " + width + " --height " + height + " --fps " + fps
-          + (onlySecure ? " --only-secure-desktop" : "");
+        string mode = shareUserSid == null ? (nv12 ? "secure-nv12" : "secure-bgra") : "secure-dxgi";
+        var args = "--mode " + mode + " --width " + width + " --height " + height + " --fps " + fps
+          + (onlySecure ? " --only-secure-desktop" : "")
+          + (shareUserSid == null ? "" : " --share-user-sid " + Package.Quote(shareUserSid));
         var info = new ProcessStartInfo(exePath) {
           UseShellExecute = false,
           CreateNoWindow = true,

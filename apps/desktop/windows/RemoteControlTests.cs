@@ -22,21 +22,27 @@ namespace Babagan {
     }
 
     static void CheckServiceUpgrade() {
-      var old = new PrivilegedServiceStatus { Installed = true, InstalledVersion = "0.1.75" };
-      Check(old.NeedsUpgrade, "An installed older service upgrades with the client");
-      Check(!new PrivilegedServiceStatus { InstalledVersion = "0.1.75" }.NeedsUpgrade,
-        "An update does not enable the optional service on another installation");
-      Check(!new PrivilegedServiceStatus { Installed = true, InstalledVersion = Package.Version }.NeedsUpgrade,
-        "A matching service does not prompt for elevation again");
-      Check(!new PrivilegedServiceStatus { Installed = true, InstalledVersion = "99.0.0" }.NeedsUpgrade,
-        "A client rollback cannot downgrade the service");
-      Check(!new PrivilegedServiceStatus { Installed = true, InstalledVersion = "invalid" }.NeedsUpgrade,
-        "An unknown installed version needs a manual repair");
+      string first = new string('a', 64), next = new string('b', 64);
+      var receipt = new PrivilegedServiceReceipt { version = "0.1.86", serviceProtocol = 1 };
+      Check(PrivilegedProtocol.ShouldUpgradeService(receipt, "0.1.87", first), "A legacy service migrates to the bundled revision");
+      receipt.revision = first;
+      Check(!PrivilegedProtocol.ShouldUpgradeService(receipt, "0.1.87", first),
+        "A client-only version bump does not request elevation for unchanged service components");
+      Check(PrivilegedProtocol.ShouldUpgradeService(receipt, "0.1.87", next),
+        "A change to the bundled service components requests elevation");
+      Check(!PrivilegedProtocol.ShouldUpgradeService(receipt, "0.1.86", next) &&
+        !PrivilegedProtocol.ShouldUpgradeService(receipt, "0.1.85", next), "Automatic updates refuse same-version replacements and downgrades");
+      Check(!PrivilegedProtocol.ShouldUpgradeService(null, "0.1.87", first),
+        "Automatic updates do not enable the optional service on a new installation");
+      Check(!PrivilegedProtocol.ShouldUpgradeService(receipt, "0.1.87", null),
+        "A package without a valid service revision cannot start an automatic elevated update");
+      receipt.version = "invalid";
+      Check(!PrivilegedProtocol.ShouldUpgradeService(receipt, "0.1.87", next), "An unknown installed version needs a manual repair");
       string root = Path.Combine(Path.GetTempPath(), "babagan-service-upgrade-" + Guid.NewGuid().ToString("N"));
       try {
-        Check(PrivilegedHost.RecordAutomaticUpgradeAttempt(root, "0.1.85"), "The first automatic upgrade prompts for consent");
-        Check(!PrivilegedHost.RecordAutomaticUpgradeAttempt(root, "0.1.85"), "The same update does not repeat a cancelled prompt");
-        Check(PrivilegedHost.RecordAutomaticUpgradeAttempt(root, "0.1.86"), "The next update prompts for consent");
+        Check(PrivilegedHost.RecordAutomaticUpgradeAttempt(root, first), "The first service revision prompts for consent");
+        Check(!PrivilegedHost.RecordAutomaticUpgradeAttempt(root, first), "The same service revision does not repeat a cancelled prompt");
+        Check(PrivilegedHost.RecordAutomaticUpgradeAttempt(root, next), "A new service revision prompts for consent");
       } finally { Directory.Delete(root, true); }
     }
 

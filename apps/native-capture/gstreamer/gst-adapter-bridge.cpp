@@ -4,9 +4,16 @@
 #include <gst/d3d11/gstd3d11.h>
 #include <gst/video/video.h>
 
+#include <d3d11_1.h>
+#include <dxgi1_2.h>
+#include <wrl/client.h>
+
+#include <algorithm>
 #include <atomic>
 #include <deque>
 #include <new>
+#include <string>
+#include <string_view>
 #include <utility>
 
 GST_DEBUG_CATEGORY_STATIC(adapter_bridge_debug);
@@ -344,9 +351,141 @@ void gst_babagan_adapter_bridge_init(GstBabaganAdapterBridge* self) {
   gst_base_transform_set_passthrough(&self->base, FALSE);
 }
 
+struct SecureTextureReader {
+  std::string name;
+  Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
+  Microsoft::WRL::ComPtr<IDXGIKeyedMutex> mutex;
+  D3D11_TEXTURE2D_DESC desc{};
+  GstD3D11Device* device = nullptr;
+  GstBufferPool* frames = nullptr;
+
+  void Reset() {
+    if (frames) gst_buffer_pool_set_active(frames, FALSE);
+    gst_clear_object(&frames);
+    texture.Reset();
+    mutex.Reset();
+    name.clear();
+    device = nullptr;
+  }
+
+  ~SecureTextureReader() { Reset(); }
+
+  bool Allocate(GstD3D11Device* target, guint width, guint height) {
+    GstVideoInfo info{};
+    if (!gst_video_info_set_format(&info, GST_VIDEO_FORMAT_BGRA, width, height)) return false;
+    GstD3D11AllocationParams* params = gst_d3d11_allocation_params_new(target, &info,
+        GST_D3D11_ALLOCATION_FLAG_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0);
+    if (!params) return false;
+    auto* caps = gst_video_info_to_caps(&info);
+    gst_caps_set_features(caps, 0, gst_caps_features_new(GST_CAPS_FEATURE_MEMORY_D3D11_MEMORY, nullptr));
+    frames = gst_d3d11_buffer_pool_new(target);
+    auto* config = gst_buffer_pool_get_config(frames);
+    gst_buffer_pool_config_set_params(config, caps, static_cast<guint>(info.size), 0, 8);
+    gst_buffer_pool_config_add_option(config, GST_BUFFER_POOL_OPTION_VIDEO_META);
+    gst_buffer_pool_config_set_d3d11_allocation_params(config, params);
+    gst_d3d11_allocation_params_free(params);
+    gst_caps_unref(caps);
+    return gst_buffer_pool_set_config(frames, config) && gst_buffer_pool_set_active(frames, TRUE);
+  }
+};
+
+typedef struct _GstBabaganSecureTexture {
+  GstElement parent;
+  SecureTextureReader* reader;
+} GstBabaganSecureTexture;
+
+typedef struct _GstBabaganSecureTextureClass {
+  GstElementClass parent;
+} GstBabaganSecureTextureClass;
+
+G_DEFINE_TYPE(GstBabaganSecureTexture, gst_babagan_secure_texture, GST_TYPE_ELEMENT)
+
+GstBuffer* ReadSecureTexture(GstBabaganSecureTexture* self, GstD3D11Device* device, const gchar* name,
+                            guint width, guint height, gpointer) {
+  if (!device || !name || width < 2 || height < 2 || width > 8192 || height > 8192) return nullptr;
+  const std::string_view token(name);
+  constexpr std::string_view prefix = "Local\\BabaganSecureTexture.";
+  if (!token.starts_with(prefix) || token.size() != prefix.size() + 32 ||
+      token.find_first_not_of("0123456789abcdef", prefix.size()) != std::string_view::npos) return nullptr;
+
+  auto& reader = *self->reader;
+  auto* d3d = gst_d3d11_device_get_device_handle(device);
+  if (reader.name != token || reader.device != device) {
+    reader.Reset();
+    Microsoft::WRL::ComPtr<ID3D11Device1> device1;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
+    const std::wstring wideName(token.begin(), token.end());
+    if (FAILED(d3d->QueryInterface(IID_PPV_ARGS(&device1))) ||
+        FAILED(device1->OpenSharedResourceByName(wideName.c_str(), DXGI_SHARED_RESOURCE_READ,
+                                               IID_PPV_ARGS(&texture))) || FAILED(texture.As(&reader.mutex)))
+      return nullptr;
+    texture->GetDesc(&reader.desc);
+    if (reader.desc.Width != width || reader.desc.Height != height || reader.desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM ||
+        reader.desc.ArraySize != 1 || reader.desc.MipLevels != 1 || reader.desc.SampleDesc.Count != 1 ||
+        (reader.desc.MiscFlags & D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX) == 0 ||
+        !reader.Allocate(device, width, height)) return nullptr;
+    reader.texture = std::move(texture);
+    reader.name = token;
+    reader.device = device;
+  }
+  if (reader.desc.Width != width || reader.desc.Height != height) return nullptr;
+
+  // Copy into an encoder-owned texture on the same GPU. A slow encoder may
+  // retain the private frame without ever holding the capture surface's mutex.
+  GstBufferPoolAcquireParams request{};
+  request.flags = GST_BUFFER_POOL_ACQUIRE_FLAG_DONTWAIT;
+  GstBuffer* result = nullptr;
+  if (gst_buffer_pool_acquire_buffer(reader.frames, &result, &request) != GST_FLOW_OK) return nullptr;
+  auto* memory = gst_buffer_peek_memory(result, 0);
+  GstMapInfo destination{};
+  if (!gst_memory_map(memory, &destination, static_cast<GstMapFlags>(GST_MAP_WRITE | GST_MAP_D3D11))) {
+    gst_buffer_unref(result);
+    return nullptr;
+  }
+  bool copied = false;
+  {
+    DeviceLock lock(device);
+    if (reader.mutex->AcquireSync(0, 0) == S_OK) {
+      auto* context = gst_d3d11_device_get_device_context_handle(device);
+      auto* target = GST_D3D11_MEMORY_CAST(memory);
+      context->CopySubresourceRegion(gst_d3d11_memory_get_resource_handle(target),
+          gst_d3d11_memory_get_subresource_index(target), 0, 0, 0, reader.texture.Get(), 0, nullptr);
+      context->Flush();
+      copied = SUCCEEDED(reader.mutex->ReleaseSync(0));
+    }
+  }
+  gst_memory_unmap(memory, &destination);
+  if (!copied) gst_clear_buffer(&result);
+  return result;
+}
+
+void ResetSecureTexture(GstBabaganSecureTexture* self, gpointer) { self->reader->Reset(); }
+
+void FinalizeSecureTexture(GObject* object) {
+  delete reinterpret_cast<GstBabaganSecureTexture*>(object)->reader;
+  G_OBJECT_CLASS(gst_babagan_secure_texture_parent_class)->finalize(object);
+}
+
+void gst_babagan_secure_texture_class_init(GstBabaganSecureTextureClass* klass) {
+  G_OBJECT_CLASS(klass)->finalize = FinalizeSecureTexture;
+  gst_element_class_set_static_metadata(GST_ELEMENT_CLASS(klass), "Babagan secure DXGI texture reader",
+      "Video", "Reads a protected shared D3D11 surface without mapping video pixels", "Babagan");
+  const auto flags = static_cast<GSignalFlags>(G_SIGNAL_RUN_LAST | G_SIGNAL_ACTION);
+  g_signal_new_class_handler("read-texture", G_TYPE_FROM_CLASS(klass), flags, G_CALLBACK(ReadSecureTexture),
+      nullptr, nullptr, g_cclosure_marshal_generic, GST_TYPE_BUFFER, 4,
+      GST_TYPE_D3D11_DEVICE, G_TYPE_STRING, G_TYPE_UINT, G_TYPE_UINT);
+  g_signal_new_class_handler("reset-reader", G_TYPE_FROM_CLASS(klass), flags, G_CALLBACK(ResetSecureTexture),
+      nullptr, nullptr, g_cclosure_marshal_generic, G_TYPE_NONE, 0);
+}
+
+void gst_babagan_secure_texture_init(GstBabaganSecureTexture* self) {
+  self->reader = new SecureTextureReader();
+}
+
 gboolean Init(GstPlugin* plugin) {
   GST_DEBUG_CATEGORY_INIT(adapter_bridge_debug, "babaganadapterbridge", 0, "Babagan NV12 adapter bridge");
-  return gst_element_register(plugin, "babaganadapterbridge", GST_RANK_NONE, gst_babagan_adapter_bridge_get_type());
+  return gst_element_register(plugin, "babaganadapterbridge", GST_RANK_NONE, gst_babagan_adapter_bridge_get_type()) &&
+         gst_element_register(plugin, "babagansecuretexture", GST_RANK_NONE, gst_babagan_secure_texture_get_type());
 }
 
 } // namespace
