@@ -21,10 +21,13 @@ namespace Babagan {
           if (args.Length == 3 && args[2] == "--allow-webrtc-udp") webRtcUdp = true;
           else if (args.Length == 3 && args[2] == "--revoke-webrtc-udp") webRtcUdp = false;
           else if (args.Length > 2) return 2;
-          return ServiceInstaller.Install(sourceDir, webRtcUdp);
+          return ServiceInstaller.RunMaintenance(() => ServiceInstaller.Install(sourceDir, webRtcUdp));
+        }
+        if (args[0] == "--upgrade" && args.Length == 2) {
+          return ServiceInstaller.RunMaintenance(() => ServiceInstaller.Install(args[1], onlyUpgrade: true));
         }
         if (args[0] == "--uninstall") {
-          return ServiceInstaller.Uninstall();
+          return ServiceInstaller.RunMaintenance(ServiceInstaller.Uninstall);
         }
         if (args[0] == "--status") {
           return ServiceInstaller.PrintStatus();
@@ -548,11 +551,30 @@ namespace Babagan {
       "Babagan.SecureCapture.exe"
     };
 
-    internal static int Install(string sourceDir, bool? webRtcUdp = null) {
+    internal static int RunMaintenance(Func<int> operation) {
       if (!PrivilegedProtocol.IsAdministrator()) {
-        Console.Error.WriteLine("Administrator privileges are required to install BabaganRemoteService.");
+        Console.Error.WriteLine("Administrator privileges are required to maintain BabaganRemoteService.");
         return 5;
       }
+      try {
+        using (var gate = new Mutex(false, @"Global\Babagan.RemoteService.Maintenance")) {
+          try {
+            if (!gate.WaitOne(0)) return 1;
+          } catch (AbandonedMutexException) {}
+          try { return operation(); }
+          finally { gate.ReleaseMutex(); }
+        }
+      } catch (Exception error) {
+        Console.Error.WriteLine(error.Message);
+        return 1;
+      }
+    }
+
+    internal static int Install(string sourceDir, bool? webRtcUdp = null, bool onlyUpgrade = false) {
+      byte[][] previousFiles = null;
+      bool wasRunning = false;
+      string targetDir = PrivilegedProtocol.ServiceInstallDir;
+      var receipt = Path.Combine(targetDir, "service-version.json");
       try {
         sourceDir = Path.GetFullPath(sourceDir);
         foreach (var file in RequiredFiles) {
@@ -562,10 +584,25 @@ namespace Babagan {
           }
         }
 
-        string targetDir = PrivilegedProtocol.ServiceInstallDir;
+        if (onlyUpgrade) {
+          if (!String.Equals(sourceDir.TrimEnd(Path.DirectorySeparatorChar),
+            AppDomain.CurrentDomain.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar), StringComparison.OrdinalIgnoreCase)) return 2;
+          using (var sc = new ServiceController(PrivilegedProtocol.ServiceName)) {
+            wasRunning = sc.Status == ServiceControllerStatus.Running;
+          }
+          var metadata = Package.Json().Deserialize<Dictionary<string, object>>(File.ReadAllText(receipt));
+          object version;
+          if (metadata == null || !metadata.TryGetValue("version", out version) ||
+            !PrivilegedProtocol.IsOlderServiceVersion(version as string)) return 2;
+        }
         Directory.CreateDirectory(targetDir);
         HardenDirectoryAcl(targetDir);
 
+        if (onlyUpgrade) {
+          var backup = new byte[RequiredFiles.Length][];
+          for (int i = 0; i < RequiredFiles.Length; i++) backup[i] = File.ReadAllBytes(Package.Child(targetDir, RequiredFiles[i]));
+          previousFiles = backup;
+        }
         StopServiceIfRunning();
         StopLingeringProcesses(targetDir);
 
@@ -576,13 +613,10 @@ namespace Babagan {
             File.Copy(src, dst, true);
           }
         }
-        File.WriteAllText(Path.Combine(targetDir, "service-version.json"),
-          Package.Json().Serialize(new { serviceProtocol = PrivilegedProtocol.ServiceProtocolVersion, version = Package.Version }),
-          new UTF8Encoding(false));
-
         string serviceBinary = Path.Combine(targetDir, "Babagan.Service.exe");
-        CreateOrUpdateScmService(serviceBinary);
+        if (!onlyUpgrade) CreateOrUpdateScmService(serviceBinary);
         StartServiceAndWait();
+        Package.AtomicJson(receipt, new { serviceProtocol = PrivilegedProtocol.ServiceProtocolVersion, version = Package.Version });
         if (webRtcUdp.HasValue) {
           try { WebRtcFirewall.SetEnabled(webRtcUdp.Value); }
           catch (Exception error) { Console.Error.WriteLine("WebRTC UDP permission: " + error.Message); }
@@ -590,15 +624,22 @@ namespace Babagan {
         return 0;
       } catch (Exception ex) {
         Console.Error.WriteLine(ex.Message);
+        if (previousFiles != null) {
+          try {
+            StopServiceIfRunning();
+            StopLingeringProcesses(targetDir);
+            for (int i = 0; i < RequiredFiles.Length; i++)
+              File.WriteAllBytes(Package.Child(targetDir, RequiredFiles[i]), previousFiles[i]);
+            if (wasRunning) StartServiceAndWait();
+          } catch (Exception rollbackError) {
+            Console.Error.WriteLine(rollbackError.Message);
+          }
+        }
         return 1;
       }
     }
 
     internal static int Uninstall() {
-      if (!PrivilegedProtocol.IsAdministrator()) {
-        Console.Error.WriteLine("Administrator privileges are required to uninstall BabaganRemoteService.");
-        return 5;
-      }
       try {
         StopServiceIfRunning();
         string targetDir = PrivilegedProtocol.ServiceInstallDir;

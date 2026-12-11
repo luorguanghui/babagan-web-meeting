@@ -74,6 +74,7 @@ namespace Babagan {
     Screen pickerMonitor;
     bool joined, closing, closeReady, initialized, resourcesDisposed, enablingService; string updateState = "current";
     bool recoveringHelper;
+    bool checkedAutomaticServiceUpgrade;
     DateTime nextHelperAttempt;
     internal MeetingWindow(string healthFile) {
       health = healthFile; Text = "Babagan · 会议"; Width = 1240; Height = 840; MinimumSize = new Size(860, 620); StartPosition = FormStartPosition.CenterScreen;
@@ -162,6 +163,7 @@ namespace Babagan {
         if (open.WaitOne(0)) tray.ShowWindow();
         if (!initialized || closing) return;
         if (await updater.TryActivate(cancel.Token) || closing) return;
+        if (await TryUpgradeInstalledServiceAsync() || closing) return;
         if ((!UpdateBusy() && updateState == "available") || DateTime.UtcNow >= nextCheck) {
           nextCheck = DateTime.UtcNow.AddMinutes(30);
           await updater.Check(cancel.Token);
@@ -373,32 +375,56 @@ namespace Babagan {
     }
     void SyncPrivilegedState() {
       if (closing || IsDisposed) return;
-      if (privilegedHost.Connected) {
+      bool connected = privilegedHost.Connected;
+      if (connected) {
         helper.SetSecureCaptureConfig(privilegedHost.CapturePipeName, privilegedHost.CaptureToken);
-        serviceAction.Visible = false;
       } else {
         helper.SetSecureCaptureConfig(null, null);
-        if (PrivilegedHost.HasServiceBinaries(AppDomain.CurrentDomain.BaseDirectory)) {
-          var svc = PrivilegedHost.QueryServiceStatus();
-          serviceAction.Text = svc.Installed && !svc.UpToDate ? "更新 UAC/管理员远控服务" : "启用 UAC/管理员远控";
-          serviceAction.Enabled = !enablingService;
-          serviceAction.Visible = true;
-        } else {
-          serviceAction.Visible = false;
-        }
       }
+      var svc = PrivilegedHost.QueryServiceStatus();
+      serviceAction.Text = svc.Installed && !svc.UpToDate ? "更新 UAC/管理员远控服务" : "启用 UAC/管理员远控";
+      serviceAction.Enabled = !enablingService;
+      serviceAction.Visible = (svc.NeedsUpgrade || !connected) && PrivilegedHost.HasServiceBinaries(AppDomain.CurrentDomain.BaseDirectory);
       if (captureDocumentReady && !enablingService) status.Text = DefaultStatusText();
     }
-    async Task EnablePrivilegedServiceAsync(PersonalEnrollment enrollment = null) {
-      if (closing || enablingService || privilegedHost.Connected) return;
+    async Task<bool> TryUpgradeInstalledServiceAsync() {
+      if (checkedAutomaticServiceUpgrade || UpdateBusy() || !RemoteInput.IsOrdinaryDesktop()) return false;
+      try {
+        var installed = VersionStore.Read(Package.Root);
+        if (installed == null || installed.pendingHealth || installed.version != Package.Version ||
+          !String.Equals(Package.Child(Package.Root, installed.current).TrimEnd(Path.DirectorySeparatorChar),
+            AppDomain.CurrentDomain.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar), StringComparison.OrdinalIgnoreCase)) return false;
+        checkedAutomaticServiceUpgrade = true;
+        if (!PrivilegedHost.QueryServiceStatus().NeedsUpgrade ||
+          !PrivilegedHost.HasServiceBinaries(AppDomain.CurrentDomain.BaseDirectory) ||
+          !PrivilegedHost.RecordAutomaticUpgradeAttempt(Package.Root, Package.Version)) return false;
+      } catch (IOException) { return false; }
+      catch (UnauthorizedAccessException) { return false; }
+      catch (ArgumentException) { return false; }
+      catch (InvalidOperationException) { return false; }
+      await EnablePrivilegedServiceAsync(onlyUpgrade: true);
+      return true;
+    }
+    async Task EnablePrivilegedServiceAsync(PersonalEnrollment enrollment = null, bool onlyUpgrade = false) {
+      if (closing || enablingService) return;
+      bool upgrade = PrivilegedHost.QueryServiceStatus().NeedsUpgrade;
+      if ((onlyUpgrade && !upgrade) || (privilegedHost.Connected && !upgrade)) return;
+      if (upgrade && enrollment == null && UpdateBusy()) return;
       enablingService = true;
       serviceAction.Enabled = false;
-      status.Text = "正在启用 UAC / 管理员远控服务（请在系统弹窗中确认）…";
+      status.Text = upgrade ? "正在随客户端更新 UAC／管理员远控服务（请在系统弹窗中确认）…"
+        : "正在启用 UAC／管理员远控服务（请在系统弹窗中确认）…";
       try {
-        if (await ConnectPrivilegedService(1000) || closing || enrollment != null && enrollment.Cancelled) return;
-        bool installed = await Task.Run(() => (enrollment == null || !enrollment.Cancelled)
-          && PrivilegedHost.InstallOrUpgradeServiceElevated(AppDomain.CurrentDomain.BaseDirectory));
-        if (installed) await ConnectPrivilegedService(3000);
+        if (!upgrade && await ConnectPrivilegedService(1000)) return;
+        if (privilegedConnection != null) await privilegedConnection;
+        if (closing || enrollment != null && enrollment.Cancelled) return;
+        bool installed = await Task.Run(() => {
+          if (enrollment != null && enrollment.Cancelled) return false;
+          bool applied = PrivilegedHost.InstallOrUpgradeServiceElevated(AppDomain.CurrentDomain.BaseDirectory, onlyUpgrade: upgrade);
+          if (upgrade || applied) privilegedHost.Disconnect();
+          return applied;
+        });
+        if (upgrade || installed) await ConnectPrivilegedService(3000);
       } finally {
         enablingService = false;
         SyncPrivilegedState();

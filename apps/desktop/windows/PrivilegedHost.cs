@@ -28,6 +28,7 @@ namespace Babagan {
     internal bool UpToDate;
     internal string InstalledVersion;
     internal int InstalledProtocol;
+    internal bool NeedsUpgrade { get { return Installed && PrivilegedProtocol.IsOlderServiceVersion(InstalledVersion); } }
   }
 
   internal sealed class PrivilegedHost : IRemoteInputBackend, IDisposable {
@@ -277,6 +278,22 @@ namespace Babagan {
       }
     }
 
+    internal void Disconnect() {
+      ShutdownPipe();
+      NotifyChanged();
+    }
+
+    internal static bool RecordAutomaticUpgradeAttempt(string root, string version) {
+      try {
+        string path = Package.Child(root, "service-update-attempt.json");
+        if (File.Exists(path) && new FileInfo(path).Length <= 256 && File.ReadAllText(path) == Package.Json().Serialize(version))
+          return false;
+        Package.AtomicJson(path, version);
+        return true;
+      } catch (IOException) { return false; }
+      catch (UnauthorizedAccessException) { return false; }
+    }
+
     internal static PrivilegedServiceStatus QueryServiceStatus() {
       var status = new PrivilegedServiceStatus();
       try {
@@ -309,11 +326,11 @@ namespace Babagan {
         && File.Exists(Path.Combine(appDirectory, "Babagan.SecureCapture.exe"));
     }
 
-    internal static bool InstallOrUpgradeServiceElevated(string appDirectory, bool? allowWebRtcUdp = null) {
+    internal static bool InstallOrUpgradeServiceElevated(string appDirectory, bool? allowWebRtcUdp = null, bool onlyUpgrade = false) {
       if (!HasServiceBinaries(appDirectory)) return false;
       string serviceExe = Path.Combine(appDirectory, "Babagan.Service.exe");
       try {
-        var arguments = "--install " + Package.Quote(appDirectory);
+        var arguments = (onlyUpgrade ? "--upgrade " : "--install ") + Package.Quote(appDirectory);
         if (allowWebRtcUdp.HasValue) arguments += allowWebRtcUdp.Value ? " --allow-webrtc-udp" : " --revoke-webrtc-udp";
         var info = new ProcessStartInfo(serviceExe, arguments) {
           UseShellExecute = true,

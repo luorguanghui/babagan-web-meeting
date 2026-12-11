@@ -20,6 +20,11 @@ namespace Babagan {
       get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Babagan", "Service"); }
     }
 
+    internal static bool IsOlderServiceVersion(string value) {
+      Version installed;
+      return Version.TryParse(value, out installed) && installed < Version.Parse(Package.Version);
+    }
+
     internal static string RandomHex(int byteCount) {
       var bytes = new byte[byteCount];
       using (var rng = RandomNumberGenerator.Create()) rng.GetBytes(bytes);

@@ -954,6 +954,7 @@ class UnifiedCapturer {
   enum class FrameSource { Dxgi, DxgiCached, Gdi };
 
   FrameSource Source() const { return source_; }
+  bool HasDxgiFrame() const { return dxgi_.HasFrame(); }
 
   void Reset() {
     dxgi_.Reset();
@@ -1056,10 +1057,15 @@ int RunSecureFrameMode(const Config& cfg) {
     }
 
     int srcW = 0, srcH = 0;
-    const bool keepalive = lastEmitUs == 0 || tickStart - lastEmitUs >= kKeepaliveIntervalMs * 1000ULL;
+    // DXGI only reports changes. Keep the negotiated cadence while the
+    // secure desktop is static, using the current desktop's cached frame
+    // if no new picture or cursor update is available on this tick.
+    const bool useCached = inSecure || lastEmitUs == 0 ||
+                           tickStart - lastEmitUs >= kKeepaliveIntervalMs * 1000ULL;
+    const int timeoutMs = inSecure && capturer.HasDxgiFrame() ? 0 : acquireTimeoutMs;
     const uint64_t captureStart = NowMicros();
-    const bool haveFrame = capturer.GrabFrame(acquireTimeoutMs, rawBgra, srcW, srcH, keepalive,
-                                              outW, outH, &activeDesktop);
+    const bool haveFrame = capturer.GrabFrame(timeoutMs, rawBgra, srcW, srcH, useCached,
+                                            outW, outH, &activeDesktop);
     const uint64_t now = NowMicros();
 
     if (haveFrame && srcW > 0 && srcH > 0) {

@@ -18,7 +18,27 @@ namespace Babagan {
       assertions++;
     }
 
+    static void CheckServiceUpgrade() {
+      var old = new PrivilegedServiceStatus { Installed = true, InstalledVersion = "0.1.75" };
+      Check(old.NeedsUpgrade, "An installed older service upgrades with the client");
+      Check(!new PrivilegedServiceStatus { InstalledVersion = "0.1.75" }.NeedsUpgrade,
+        "An update does not enable the optional service on another installation");
+      Check(!new PrivilegedServiceStatus { Installed = true, InstalledVersion = Package.Version }.NeedsUpgrade,
+        "A matching service does not prompt for elevation again");
+      Check(!new PrivilegedServiceStatus { Installed = true, InstalledVersion = "99.0.0" }.NeedsUpgrade,
+        "A client rollback cannot downgrade the service");
+      Check(!new PrivilegedServiceStatus { Installed = true, InstalledVersion = "invalid" }.NeedsUpgrade,
+        "An unknown installed version needs a manual repair");
+      string root = Path.Combine(Path.GetTempPath(), "babagan-service-upgrade-" + Guid.NewGuid().ToString("N"));
+      try {
+        Check(PrivilegedHost.RecordAutomaticUpgradeAttempt(root, "0.1.85"), "The first automatic upgrade prompts for consent");
+        Check(!PrivilegedHost.RecordAutomaticUpgradeAttempt(root, "0.1.85"), "The same update does not repeat a cancelled prompt");
+        Check(PrivilegedHost.RecordAutomaticUpgradeAttempt(root, "0.1.86"), "The next update prompts for consent");
+      } finally { Directory.Delete(root, true); }
+    }
+
     public static void Main() {
+      CheckServiceUpgrade();
       Check(RemoteClipboard.ValidText("多行🙂\n第二行") && RemoteClipboard.ValidText(new String('测', 2048)),
         "The Windows clipboard accepts bounded Unicode including surrogate pairs");
       Check(!RemoteClipboard.ValidText(new String('x', 2049)) && !RemoteClipboard.ValidText("\ud800") && !RemoteClipboard.ValidText("a\0b"),
