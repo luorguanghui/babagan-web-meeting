@@ -20,6 +20,14 @@ pwsh -NoProfile -File ./scripts/build-virtual-display.ps1
 
 脚本使用固定版本、校验 SHA-256 的 Microsoft.Windows.WDK.x64，编译驱动合约及客户端生命周期测试，再构建 UMDF 2.25、IddCx 1.4 驱动。结果在 `output/virtual-display/package/` 下，包括 BabaganDisplay.dll、BabaganDisplay.inf 和 BabaganDisplay.cat。脚本运行 [Inf2Cat](https://learn.microsoft.com/en-us/windows-hardware/drivers/devtest/inf2cat) 生成目录文件。该步骤不进行签名、安装、启用或显示设置变更。客户端按原有 `scripts/build-desktop-client.ps1` 流程构建。驱动单独交付，未加入客户端静默更新，也不要求更新高权限远控服务。
 
+## 待签名包
+
+构建同时生成 `output/virtual-display/signing/BabaganDisplay-x64-unsigned.cab` 和同名 `.sha256`。交接时保留两者。CAB 根目录只有一个 `BabaganDisplay` 子目录，包含 x64 驱动 DLL、INF、CAT 和同次链接生成的公开 PDB。完整调试符号留在本机。普通桌面客户端安装器不进入这个 CAB。
+
+按需运行 `pwsh -NoProfile -File ./scripts/test-virtual-display-cab.ps1`，将 CAB 解包并核对四个文件的 SHA-256。安装了 Windows Debugging Tools x64 时还会用 SymChk 检查 DLL 与 PDB 是否匹配。重新编译会更改二进制、目录及摘要，送签后应保留送签时那一份，避免与后续构建混用。
+
+目前没有对外提交。取得签名渠道后，按[微软签名要求](https://learn.microsoft.com/en-us/windows-hardware/drivers/dashboard/code-signing-reqs)确认账号和证书，再根据[硬件中心提交流程](https://learn.microsoft.com/en-us/windows-hardware/drivers/dashboard/code-signing-attestation)为 CAB 签名并提交。送签前的哈希仅用于核对原始构建，签名后的文件应重新校验并记录哈希。安装时使用签名服务返回的完整、受信任的驱动包。请勿用本地未签名 CAT 替换签名服务返回的 CAT。
+
 ## 驱动与客户端边界
 
 驱动通过一个项目专用设备接口和一条无输入的申请命令工作。每个成功申请持有一个文件句柄，其他句柄不能占用或释放它。驱动只公布单一模式，按 Windows 提供的渲染适配器消费 DWM 交换链。没有桌面图像导出、远程输入、文件路径或任意显示拓扑控制命令。文件清理回调负责报告屏幕离开，包括客户端异常退出。驱动层本身不验证账号，允许本机交互用户使用显示设备，远控和采集许可仍由客户端及服务端管理。

@@ -9,6 +9,8 @@ $src = Join-Path $root 'apps/desktop/windows/idd'
 $client = Split-Path $src -Parent
 $build = (New-Item -ItemType Directory -Force -Path (Join-Path $root 'output/virtual-display')).FullName
 $package = (New-Item -ItemType Directory -Force -Path (Join-Path $build 'package')).FullName
+$symbols = (New-Item -ItemType Directory -Force -Path (Join-Path $build 'symbols')).FullName
+$signing = (New-Item -ItemType Directory -Force -Path (Join-Path $build 'signing')).FullName
 $cache = (New-Item -ItemType Directory -Force -Path (Join-Path $root 'output/wdk')).FullName
 $version = '10.0.26100.6584'
 $kitVersion = '10.0.26100.0'
@@ -53,11 +55,13 @@ if ($LASTEXITCODE) { throw 'Virtual display lifecycle tests failed.' }
 $inc = Join-Path $kit "Include/$kitVersion"
 $lib = Join-Path $kit "Lib/$kitVersion/um/x64"
 $dll = Join-Path $package 'BabaganDisplay.dll'
-$compile = @('/nologo','/std:c++17','/O2','/W4','/MT','/EHsc','/utf-8','/LD','/DUNICODE','/D_UNICODE',
+$compile = @('/nologo','/std:c++17','/O2','/Z7','/W4','/MT','/EHsc','/utf-8','/LD','/DUNICODE','/D_UNICODE',
   '/D_WIN32_WINNT=0x0A00','/DUMDF_USING_NTSTATUS','/DIDDCX_VERSION_MAJOR=1','/DIDDCX_VERSION_MINOR=4',
   '/DUMDF_VERSION_MAJOR=2','/DUMDF_VERSION_MINOR=25',"/I$kit\Include\wdf\umdf\2.25",
   "/I$inc\um\iddcx\1.4","/I$inc\um","/I$inc\shared","/Fo:$build\BabaganDisplay.obj","/Fe:$dll")
-$link = @('/INCLUDE:FxDriverEntryUm',"/IMPLIB:$build\BabaganDisplay.lib","/LIBPATH:$kit\Lib\wdf\umdf\x64\2.25",
+$link = @('/DEBUG:FULL','/INCREMENTAL:NO','/OPT:REF','/OPT:ICF',"/PDB:$build\BabaganDisplay.pdb",
+  "/PDBSTRIPPED:$symbols\BabaganDisplay.pdb",'/PDBALTPATH:BabaganDisplay.pdb',
+  '/INCLUDE:FxDriverEntryUm',"/IMPLIB:$build\BabaganDisplay.lib","/LIBPATH:$kit\Lib\wdf\umdf\x64\2.25",
   "/LIBPATH:$lib\iddcx\1.4",'WdfDriverStubUm.lib','IddCxStub.lib','ntdll.lib','dxgi.lib','d3d11.lib')
 & cl.exe @compile "$src\BabaganDisplay.cpp" /link @link
 if ($LASTEXITCODE) { throw 'IDD build failed.' }
@@ -71,3 +75,32 @@ if ($LASTEXITCODE) { throw 'InfVerif failed.' }
 & "$kit\bin\$kitVersion\x86\Inf2Cat.exe" "/driver:$package" /os:10_19H1_X64,10_VB_X64,10_CO_X64,10_NI_X64,10_GE_X64
 if ($LASTEXITCODE -or !(Test-Path -LiteralPath "$package\BabaganDisplay.cat")) { throw 'Catalog generation failed.' }
 Write-Output "Unsigned development package: $package"
+
+# Microsoft Hardware Center expects one folder per driver with no root files.
+# Include public symbols from this link; keep the full PDB in the build directory.
+$ddf = @'
+.OPTION EXPLICIT
+.Set Cabinet=on
+.Set Compress=on
+.Set CompressionType=MSZIP
+.Set MaxDiskSize=0
+.Set MaxCabinetSize=0
+.Set DiskDirectoryTemplate=signing
+.Set CabinetNameTemplate=BabaganDisplay-x64-unsigned.cab
+.Set DestinationDir=BabaganDisplay
+package\BabaganDisplay.inf
+package\BabaganDisplay.dll
+package\BabaganDisplay.cat
+symbols\BabaganDisplay.pdb
+'@
+Push-Location $build
+try {
+  Set-Content -LiteralPath 'BabaganDisplay.ddf' -Value $ddf -Encoding ascii
+  & "$env:WINDIR\System32\makecab.exe" /F BabaganDisplay.ddf
+  if ($LASTEXITCODE) { throw 'Virtual display submission CAB creation failed.' }
+} finally { Pop-Location }
+& (Join-Path $PSScriptRoot 'test-virtual-display-cab.ps1')
+$cab = Join-Path $signing 'BabaganDisplay-x64-unsigned.cab'
+$digest = (Get-FileHash -Algorithm SHA256 -LiteralPath $cab).Hash.ToLowerInvariant()
+Set-Content -LiteralPath "$cab.sha256" -Value "$digest  BabaganDisplay-x64-unsigned.cab" -Encoding ascii
+Write-Output "Unsigned submission CAB: $cab"
