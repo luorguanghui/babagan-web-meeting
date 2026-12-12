@@ -79,6 +79,34 @@ describe('P2pSignalingSession', () => {
     networkResumeId: identity, sessionKey: identity, routeHandover: true, isSessionActive: () => true
   });
 
+  it('ends revoked signaling before an ordinary transport request can affect the sharer', () => {
+    const harness = createHarness();
+    harness.shareIdentity = 'ada';
+    const sharer = createSession(harness, 'ada', 'Ada');
+    let valid = true;
+    const viewer = createSession(harness, 'bob', 'Bob', { isSessionActive: () => valid });
+    valid = false;
+    viewer.session.handleMessage(JSON.stringify({ type: 'screen-transport', transport: 'sfu' }));
+    expect(viewer.socket.closeCode).toBe(P2P_CLOSE_PARTICIPANT_SESSION);
+    expect(sharer.socket.messages()).not.toContainEqual(expect.objectContaining({ type: 'screen-transport' }));
+    expect(sharer.socket.messages().at(-1)).toEqual({ type: 'peer-left', peer: { identity: 'bob' } });
+  });
+
+  it('keeps revoked viewers out of discovery and stops offers before their next heartbeat', () => {
+    const harness = createHarness();
+    harness.shareIdentity = 'ada';
+    const sharer = createSession(harness, 'ada', 'Ada');
+    let valid = true;
+    const viewer = createSession(harness, 'bob', 'Bob', { isSessionActive: () => valid });
+    valid = false;
+    const fresh = createSession(harness, 'carol', 'Carol');
+    expect(fresh.socket.messages()[0]).toMatchObject({ peers: [{ identity: 'ada', nickname: 'Ada' }] });
+    sharer.session.handleMessage(JSON.stringify({ type: 'offer', to: 'bob', sdp: 'offer' }));
+    expect(viewer.socket.messages().map(message => (message as { type: string }).type)).toEqual(['welcome']);
+    expect(viewer.socket.closeCode).toBe(P2P_CLOSE_PARTICIPANT_SESSION);
+    expect(sharer.socket.messages().at(-1)).toEqual(errorMessage('P2P_PEER_NOT_FOUND'));
+  });
+
   it('preserves the route state across a transient close and rejects signaling while detached', () => {
     const harness = createHarness();
     harness.shareIdentity = 'ada';

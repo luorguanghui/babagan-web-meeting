@@ -38,6 +38,8 @@ VIDEO_LIMIT_BYTES = 4 * 1024 * 1024
 MAX_BITRATE = 40_000_000
 GCC_MIN_BITRATE = 100_000
 VIDEO_RATE_HEADROOM_PERCENT = 3
+BURST_RESERVE_PERCENT = 35
+CLEAN_RESERVE_PERCENT = 10
 INITIAL_PROBE_BITRATE = 2_500_000
 RELAY_START_BITRATE = 2_000_000
 VIDEO_PAYLOAD = 96
@@ -245,31 +247,50 @@ class RtpLossWindows:
         return ready
 
 
-def packet_size_loss(packets, sent_after=0, mtu=RTP_VIDEO_MTU):
+def read_twcc_feedback(packets, *, packetization=None, delivery_after=None, track_loss=False):
+    """Cross the GStreamer/Python boundary once per field, even with all monitors active."""
+    observations, delivery = [], []
     small = small_lost = large = large_lost = 0
     for packet in packets:
-        # GStreamer records the size and PT in the local send history, even
-        # when the remote feedback reports a packet as missing. Ignore RTX,
-        # audio, and reports with no matching record from this path.
-        payload_type = packet.get_value('payload-type')
-        # GI exposes the unsigned byte as a one-byte bytes object on Windows.
-        if isinstance(payload_type, bytes) and len(payload_type) == 1:
-            payload_type = payload_type[0]
-        if payload_type != VIDEO_PAYLOAD:
-            continue
+        # Loss accounting covers the whole transport. Path and delivery
+        # measurements have separate cutoffs and require matching send records.
         sent = packet.get_value('local-ts')
-        if type(sent) is not int or sent < sent_after or sent == (1 << 64) - 1:
+        if type(sent) is not int or not 0 <= sent < (1 << 64) - 1:
             continue
-        size, lost = packet.get_value('size'), packet.get_value('lost')
-        if type(size) is not int or type(lost) is not bool:
+        lost = packet.get_value('lost')
+        if type(lost) is not bool:
             continue
-        if 32 <= size <= 1000:
-            small += 1
-            small_lost += lost
-        elif size >= mtu - 30:
-            large += 1
-            large_lost += lost
-    return small, small_lost, large, large_lost
+        measure = delivery_after is not None and sent >= delivery_after
+        seq = packet.get_value('seqnum') if track_loss or measure else None
+        if track_loss and type(seq) is int:
+            observations.append((seq, lost))
+        check_mtu = packetization is not None and sent >= packetization[1]
+        if not measure and not check_mtu:
+            continue
+        size = packet.get_value('size')
+        if type(size) is not int or size <= 0:
+            continue
+        if measure and type(seq) is int:
+            received = 0 if lost else packet.get_value('remote-ts')
+            if type(received) is int and 0 <= received < (1 << 64) - 1:
+                delivery.append((seq, sent, received, size, lost))
+        if check_mtu:
+            # GI can expose the unsigned payload type as a one-byte bytes object.
+            pt = packet.get_value('payload-type')
+            if isinstance(pt, bytes) and len(pt) == 1:
+                pt = pt[0]
+            if pt == VIDEO_PAYLOAD:
+                if 32 <= size <= 1000:
+                    small += 1
+                    small_lost += lost
+                elif size >= packetization[2] - 30:
+                    large += 1
+                    large_lost += lost
+    return observations, (small, small_lost, large, large_lost), tuple(delivery)
+
+
+def packet_size_loss(packets, sent_after=0, mtu=RTP_VIDEO_MTU):
+    return read_twcc_feedback(packets, packetization=(0, sent_after, mtu))[1]
 
 
 class PacketSizeLossEvidence:
@@ -311,16 +332,7 @@ class DeliveryWindow(NamedTuple):
 
 
 def twcc_delivery_packets(packets, sent_after):
-    for packet in packets:
-        seq, sent, size = (packet.get_value(key) for key in ('seqnum', 'local-ts', 'size'))
-        lost = packet.get_value('lost')
-        if (type(seq) is not int or type(sent) is not int or not sent_after <= sent < (1 << 64) - 1
-                or type(size) is not int or size <= 0 or type(lost) is not bool):
-            continue
-        received = packet.get_value('remote-ts')
-        if not lost and (type(received) is not int or not 0 <= received < (1 << 64) - 1):
-            continue
-        yield seq, sent, 0 if lost else received, size, lost
+    return read_twcc_feedback(packets, delivery_after=sent_after)[2]
 
 
 class DeliveryWindows:
@@ -1350,6 +1362,7 @@ class Sender:
         self.fec_encoder = None
         self.gpu_delivery_windows = None
         self.gpu_delivery_previous = None
+        self.clean_video_budget = False
         self.rtp_loss = None
         self.rtp_loss_payloads = {}
         self.channel = None
@@ -1490,6 +1503,7 @@ class Sender:
             self.requested_bitrate = self.valid_bitrate(command['maxBitrate'])
             if self.congestion is not None:
                 if self.fixed_rtp_rate:
+                    self.reset_gpu_delivery()
                     self.set_fixed_pacing_rate(self.congestion, self.requested_bitrate)
                 else:
                     self.reset_loss_probe('cap-change')
@@ -1685,7 +1699,10 @@ class Sender:
         for name in ('connection-state', 'ice-connection-state', 'ice-gathering-state'):
             self.peer.connect('notify::' + name, lambda *_: self.glib.idle_add(self.transport_changed))
         add_twcc = not hevc_data_channel and gst.ElementFactory.find('rtpgccbwe') is not None
-        self.interactive_rtp = add_twcc and remote_control and (policy == 'all' or self.allow_relay_control)
+        # Native screen repair is a media capability. It must also work for
+        # view-only meetings, independently of the input channel and its grant.
+        self.interactive_rtp = add_twcc and (gpu is not None or
+                                            (remote_control and (policy == 'all' or self.allow_relay_control)))
         if add_twcc:
             self.peer.connect('request-aux-sender', self.make_congestion)
             if remote_control:
@@ -1885,8 +1902,9 @@ class Sender:
             self.fec_available = False
             aux.remove(estimator)
             return estimator
-        if not self.fixed_rtp_rate:
-            encoder.connect('notify::protection-percent', lambda *_: self.glib.idle_add(self.publish_estimate))
+        if self.fixed_rtp_rate and encoder.find_property('burst-reserved') is not None:
+            encoder.set_property('burst-reserved', True)
+        encoder.connect('notify::protection-percent', lambda *_: self.glib.idle_add(self.publish_estimate))
         self.fec_encoder = encoder
         if self.fec_negotiated:
             self.glib.idle_add(self.apply_fec_mtu)
@@ -1947,26 +1965,24 @@ class Sender:
         packets = structure.get_value('packets')
         if not isinstance(packets, list):
             return self.gst.PadProbeReturn.OK
+        cutoffs = []
+        if feedback is not None and self.rtx_rate_probe is not None:
+            cutoffs.append(feedback[1])
+        if windows is not None:
+            cutoffs.append(windows.sent_after)
+        # DeliveryWindows.record filters the shared batch against each monitor's own cutoff.
+        observations, counts, delivery = read_twcc_feedback(
+            packets, packetization=feedback, delivery_after=min(cutoffs, default=None), track_loss=rtp_loss is not None)
         if rtp_loss is not None:
-            observations = []
-            for packet in packets:
-                local = packet.get_value('local-ts')
-                seq, lost = packet.get_value('seqnum'), packet.get_value('lost')
-                if type(local) is int and 0 <= local < (1 << 64) - 1 and type(seq) is int and type(lost) is bool:
-                    observations.append((seq, lost))
             rtp_loss.feedback(observations)
         if feedback is not None:
-            epoch, sent_after, mtu = feedback
-            counts = packet_size_loss(packets, sent_after, mtu)
+            epoch, _, mtu = feedback
             if counts[0] or counts[2]:
                 self.glib.idle_add(self.observe_twcc_packet_sizes, epoch, mtu, time.monotonic(), counts)
             if self.rtx_rate_probe is not None:
-                delivery = tuple(twcc_delivery_packets(packets, sent_after))
                 self.glib.idle_add(self.observe_loss_probe, epoch, mtu, delivery)
-        if windows is not None:
-            delivery = tuple(twcc_delivery_packets(packets, windows.sent_after))
-            if delivery:
-                self.glib.idle_add(self.observe_gpu_delivery, windows, delivery)
+        if windows is not None and delivery:
+            self.glib.idle_add(self.observe_gpu_delivery, windows, delivery)
         return self.gst.PadProbeReturn.OK
 
     def update_packetization_path(self, path):
@@ -2191,10 +2207,12 @@ class Sender:
         audio_bps = 128_000 if self.audio_enabled else 0
         video = wire_bps * 100 // 112 - audio_bps
         if self.fec_negotiated and self.fec_encoder is not None:
-            # Reserve negotiated FEC headroom up front so a loss burst can use it
-            # without another NVENC bitrate change.
-            protection = (self.fec_encoder.find_property('protection-percent').maximum if self.fixed_rtp_rate
-                          else self.fec_encoder.get_property('protection-percent'))
+            # On a proven clean link put unused parity headroom into moving
+            # detail. Active repair always takes priority within the same cap.
+            protection = self.fec_encoder.get_property('protection-percent')
+            if self.fixed_rtp_rate:
+                reserve = CLEAN_RESERVE_PERCENT if self.clean_video_budget else BURST_RESERVE_PERCENT
+                protection = max(reserve, protection)
             video = video * 100 // (100 + protection)
         return max(100_000, video)
 
@@ -2232,6 +2250,10 @@ class Sender:
         target = self.wire_budget()
         if self.fec_negotiated and self.fec_encoder is not None:
             self.fec_encoder.set_property('paced-bitrate', target)
+            if self.clean_video_budget and self.fec_encoder.get_property('protection-percent') > CLEAN_RESERVE_PERCENT:
+                # The path did not change. Keep its delay baseline so an actual
+                # bottleneck can be detected on the very next delivery report.
+                self.clean_video_budget = False
         if self.gpu_video is not None:
             video = self.video_budget(target)
             if self.fixed_rtp_rate:
@@ -2256,9 +2278,11 @@ class Sender:
     def reset_gpu_delivery(self):
         self.gpu_delivery_windows = None
         self.gpu_delivery_previous = None
+        self.clean_video_budget = False
 
     def monitor_gpu_delivery(self):
-        if not self.direct or self.wire_budget() >= min(self.initial_wire_bitrate, self.requested_bitrate):
+        if not self.direct or (not self.fixed_rtp_rate
+                               and self.wire_budget() >= min(self.initial_wire_bitrate, self.requested_bitrate)):
             self.reset_gpu_delivery()
         elif self.gpu_delivery_windows is None:
             self.gpu_delivery_windows = DeliveryWindows(self.gst.SystemClock.obtain().get_time())
@@ -2274,6 +2298,40 @@ class Sender:
                 self.gpu_delivery_previous = None
             return False
         current = self.wire_budget()
+        if self.fixed_rtp_rate:
+            previous = self.gpu_delivery_previous
+            self.gpu_delivery_previous = now, window
+            if not previous or now - previous[0] > 3_000_000_000:
+                return False
+            # Loss alone in the 20–30% range is not a bandwidth estimate.
+            # Require a growing queue or repeated, severe delivery failure
+            # before handing this sender back to the normal GCC controller.
+            queued = window.queue_growth > 20_000_000 or window.delay - previous[1].delay > 20_000_000
+            severe = min(previous[1].loss, window.loss) > .42
+            if (severe or (queued and window.loss > .10)) and window.received < current * .85:
+                seed = max(GCC_MIN_BITRATE, window.received * 9 // 10)
+                self.reset_gpu_delivery()
+                self.fixed_rtp_rate = False
+                if self.fec_encoder is not None and self.fec_encoder.find_property('burst-reserved') is not None:
+                    self.fec_encoder.set_property('burst-reserved', False)
+                self.congestion.set_property('min-bitrate', GCC_MIN_BITRATE)
+                self.congestion.set_property('estimated-bitrate', seed)
+                self.congestion.connect('notify::estimated-bitrate', lambda *_: self.glib.idle_add(self.publish_estimate))
+                self.publish_estimate(immediate=True)
+            elif self.fec_negotiated and self.fec_encoder is not None:
+                # Require two busy, loss-free windows before using the reserve.
+                # Idle desktops are not evidence of spare capacity. Leave NVENC
+                # alone when an already validated desktop becomes static.
+                clean = (abs(window.delay - previous[1].delay) <= 6_000_000
+                         and all(w.lost == 0 and w.queue_growth <= 6_000_000
+                                 and w.received * 2 >= current for w in (previous[1], window)))
+                if clean and not self.clean_video_budget:
+                    self.clean_video_budget = True
+                    self.publish_estimate()
+                elif self.clean_video_budget and (queued or window.loss >= .005):
+                    self.clean_video_budget = False
+                    self.publish_estimate()
+            return False
         limit = min(self.initial_wire_bitrate, self.requested_bitrate)
         if current >= limit or window.loss >= .05 or window.queue_growth > 12_000_000:
             self.gpu_delivery_previous = None
@@ -2314,6 +2372,8 @@ class Sender:
             return False
         now = time.monotonic()
         use_congestion_estimate = self.congestion is not None and not self.fixed_rtp_rate
+        if self.congestion is not None and self.fixed_rtp_rate:
+            self.monitor_gpu_delivery()
         if use_congestion_estimate:
             trial = self.loss_probe.trial
             self.apply_loss_adjustment(self.loss_probe.expire(now))

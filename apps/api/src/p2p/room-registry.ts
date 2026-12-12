@@ -145,6 +145,12 @@ export class P2pRoomRegistry {
     return !!this.rooms.get(slug)?.get(identity)?.detached;
   }
 
+  /** Presence for ICE rate accounting. Delivery rechecks the target's grant. */
+  connected(slug: string, identity: string): boolean {
+    const entry = this.rooms.get(slug)?.get(identity);
+    return !!entry && !entry.detached;
+  }
+
   broadcastPeerNetwork(slug: string, identity: string, state: 'reconnecting' | 'resumed'): void {
     this.broadcast(slug, { type: 'peer-network', peer: { identity }, state }, identity);
   }
@@ -185,7 +191,7 @@ export class P2pRoomRegistry {
   listPeers(slug: string): P2pPeer[] {
     const room = this.rooms.get(slug);
     if (!room) return [];
-    return [...room.entries()].map(([identity, entry]) => ({
+    return [...room.entries()].filter(([, entry]) => entry.isActive?.() !== false).map(([identity, entry]) => ({
       identity,
       nickname: entry.nickname
     }));
@@ -195,6 +201,12 @@ export class P2pRoomRegistry {
   sendTo(slug: string, identity: string, message: P2pServerMessage): boolean {
     const entry = this.rooms.get(slug)?.get(identity);
     if (!entry || entry.detached) return false;
+    // A punch-stop only retires the already issued binding. Never deliver new
+    // negotiation data to a participant whose session has since been revoked.
+    if (message.type !== 'punch-stop' && entry.isActive?.() === false) {
+      this.disconnectParticipant(slug, identity);
+      return false;
+    }
     entry.socket.send(JSON.stringify(message));
     return true;
   }
@@ -205,6 +217,7 @@ export class P2pRoomRegistry {
     const raw = JSON.stringify(message);
     for (const [identity, entry] of room) {
       if (identity === exceptIdentity) continue;
+      if (entry.isActive?.() === false) continue;
       if (entry.detached) {
         // The same identity might rejoin before this socket returns. A welcome
         // containing that identity cannot distinguish its old and new media state.

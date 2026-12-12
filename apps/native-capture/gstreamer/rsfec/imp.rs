@@ -9,10 +9,12 @@ use std::{
 };
 
 use super::wire::{
-    Decoder, Encoder, MAX_PROTECTION_PERCENT, MIN_REPAIR_BITRATE, MediaPacket, PacketId, REPAIR_PT, VIDEO_PT,
+    BURST_PROTECTION_PERCENT, Decoder, Encoder, MAX_PROTECTION_PERCENT, MIN_REPAIR_BITRATE, MediaPacket, PacketId,
+    REPAIR_PT, VIDEO_PT,
 };
 
 const BASE_PROTECTION_PERCENT: u32 = 7;
+const SUSTAINED_PROTECTION_PERCENT: u32 = 60;
 const FEEDBACK_AGE: Duration = Duration::from_millis(900);
 const MAX_FEEDBACK_REPORTS: usize = 32;
 // Sender.attach_track negotiates TWCC with this id. The RTP session fills the sequence.
@@ -21,6 +23,7 @@ const TWCC_EXTENSION: [u8; 8] = [0xbe, 0xde, 0, 1, 0x31, 0, 0, 0];
 #[derive(Default)]
 struct Feedback {
     reports: VecDeque<(Instant, usize, usize)>,
+    sustained: u32,
 }
 
 impl Feedback {
@@ -33,24 +36,44 @@ impl Feedback {
         }) {
             self.reports.pop_front();
         }
-        self.reports.push_back((now, total, lost));
-        if total >= 32 && lost * 100 >= total * 14 {
-            // Let a well-sampled burst raise protection on its first report.
-            return Some(MAX_PROTECTION_PERCENT);
+        if self.reports.is_empty() {
+            self.sustained = 0;
         }
+        self.reports.push_back((now, total, lost));
+        let burst = total >= 32 && lost * 100 >= total * 14;
         let (total, lost) = self.reports.iter().fold((0, 0), |(t, l), (_, n, m)| (t + n, l + m));
         if total < 24 {
             return None;
         }
+        // Additional parity costs encoder bandwidth. Require repeated evidence
+        // and use different entry/exit thresholds to avoid cycling NVENC.
+        if self.reports.len() >= 2 && total >= 96 {
+            let high = if self.sustained == MAX_PROTECTION_PERCENT { 21 } else { 26 };
+            let moderate = if self.sustained >= SUSTAINED_PROTECTION_PERCENT { 12 } else { 17 };
+            self.sustained = if lost * 100 >= total * high {
+                MAX_PROTECTION_PERCENT
+            } else if lost * 100 >= total * moderate {
+                SUSTAINED_PROTECTION_PERCENT
+            } else {
+                0
+            };
+        }
+        if self.sustained != 0 {
+            return Some(self.sustained);
+        }
+        if burst {
+            return Some(BURST_PROTECTION_PERCENT);
+        }
         // Reserve parity in proportion to measured primary-packet loss. Both the
         // protected media and its parity are charged to the existing RTP pacer.
-        Some((BASE_PROTECTION_PERCENT + (200 * lost / total) as u32).min(MAX_PROTECTION_PERCENT))
+        Some((BASE_PROTECTION_PERCENT + (200 * lost / total) as u32).min(BURST_PROTECTION_PERCENT))
     }
 }
 
 struct State {
     enabled: bool,
     decode: bool,
+    burst_reserved: bool,
     percent: u32,
     paced_bitrate: u32,
     repair_fits: bool,
@@ -68,6 +91,7 @@ impl Default for State {
         Self {
             enabled: false,
             decode: false,
+            burst_reserved: false,
             percent: BASE_PROTECTION_PERCENT,
             paced_bitrate: 2_500_000,
             repair_fits: true,
@@ -84,7 +108,15 @@ impl Default for State {
 
 impl State {
     fn effective_percent(&self) -> u32 {
-        if self.repair_fits { self.percent } else { 0 }
+        if !self.repair_fits {
+            0
+        } else if self.burst_reserved && self.percent > BASE_PROTECTION_PERCENT {
+            // The encoder already left this space in the paced budget. Use it
+            // to repair isolated losses locally instead of waiting for an RTT.
+            self.percent.max(BURST_PROTECTION_PERCENT)
+        } else {
+            self.percent
+        }
     }
 
     fn set_paced_bitrate(&mut self, bps: u32) {
@@ -171,7 +203,8 @@ impl RtpRsFec {
                 .map(|p| make_rtp(p.id, VIDEO_PT, p.marker, &p.payload, &buffer))
                 .collect()
         } else {
-            let percent = state.percent;
+            let percent = state.effective_percent();
+            let burst = state.percent >= BURST_PROTECTION_PERCENT;
             let pace = state.paced_bitrate;
             let now = Instant::now();
             let repairs = if retransmission {
@@ -179,7 +212,7 @@ impl RtpRsFec {
                 state.rtx_repair_packets += u64::from(repair.is_some());
                 repair.into_iter().collect()
             } else {
-                state.encoder.media(now, &media, percent, pace)
+                state.encoder.media(now, &media, percent, pace, burst)
             };
             state.fec_packets += repairs.len() as u64;
             repairs.into_iter()
@@ -277,6 +310,7 @@ impl ObjectImpl for RtpRsFec {
         static PROPERTIES: LazyLock<Vec<glib::ParamSpec>> = LazyLock::new(|| vec![
             glib::ParamSpecBoolean::builder("decode").mutable_ready().build(),
             glib::ParamSpecBoolean::builder("enabled").mutable_playing().build(),
+            glib::ParamSpecBoolean::builder("burst-reserved").mutable_playing().build(),
             glib::ParamSpecUInt::builder("paced-bitrate").minimum(1).default_value(2_500_000)
                 .mutable_playing().build(),
             glib::ParamSpecUInt::builder("protection-percent").maximum(MAX_PROTECTION_PERCENT)
@@ -295,6 +329,7 @@ impl ObjectImpl for RtpRsFec {
         match spec.name() {
             "decode" => state.decode = value.get().unwrap(),
             "enabled" => state.enabled = value.get().unwrap(),
+            "burst-reserved" => state.burst_reserved = value.get().unwrap(),
             "paced-bitrate" => state.set_paced_bitrate(value.get().unwrap()),
             _ => unreachable!(),
         }
@@ -309,6 +344,7 @@ impl ObjectImpl for RtpRsFec {
         match spec.name() {
             "decode" => state.decode.to_value(),
             "enabled" => state.enabled.to_value(),
+            "burst-reserved" => state.burst_reserved.to_value(),
             "paced-bitrate" => state.paced_bitrate.to_value(),
             "protection-percent" => state.effective_percent().to_value(),
             "fec-packets" => state.fec_packets.to_value(),
@@ -355,8 +391,37 @@ mod tests {
         let mut history = Feedback::default();
         assert_eq!(history.observe(now, 150, 0), Some(BASE_PROTECTION_PERCENT));
         let spike = now + Duration::from_millis(250);
-        assert_eq!(history.observe(spike, 100, 20), Some(MAX_PROTECTION_PERCENT));
+        assert_eq!(history.observe(spike, 100, 20), Some(35));
         assert_eq!(history.observe(spike + FEEDBACK_AGE * 2, 100, 0), Some(BASE_PROTECTION_PERCENT));
+    }
+
+    #[test]
+    fn sustained_loss_increases_parity_without_chasing_every_report() {
+        let mut history = Feedback::default();
+        let now = Instant::now();
+        let mut observe = |tick: u64, lost| history.observe(now + Duration::from_millis(tick * 250), 200, lost);
+        assert_eq!(observe(0, 40), Some(35));
+        let moderate = observe(1, 40).unwrap();
+        assert!(moderate > 35);
+        observe(2, 60);
+        observe(3, 60);
+        let high = observe(4, 60).unwrap();
+        assert!(high > moderate);
+        assert_eq!(observe(5, 38), Some(high));
+        assert_eq!(observe(10, 0), Some(BASE_PROTECTION_PERCENT));
+    }
+
+    #[test]
+    fn only_spend_the_preallocated_burst_budget_when_packets_are_missing() {
+        let mut state = State::default();
+        state.percent = 9;
+        assert_eq!(state.effective_percent(), 9);
+        state.burst_reserved = true;
+        assert_eq!(state.effective_percent(), BURST_PROTECTION_PERCENT);
+        state.percent = BASE_PROTECTION_PERCENT;
+        assert_eq!(state.effective_percent(), BASE_PROTECTION_PERCENT);
+        state.percent = SUSTAINED_PROTECTION_PERCENT;
+        assert_eq!(state.effective_percent(), SUSTAINED_PROTECTION_PERCENT);
     }
 
     #[test]

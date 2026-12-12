@@ -32,7 +32,7 @@ index e11b86b..b714179 100644
 +const LOSS_GROWTH_INTERVAL_WITHOUT_QUEUE: Duration = Duration::milliseconds(850);
  const LOSS_DECREASE_THRESHOLD: f64 = 0.1;
 +const LOSS_DECREASE_THRESHOLD_WITHOUT_QUEUE: f64 = 0.20;
-+const INTERACTIVE_LOSS_THRESHOLD_WITHOUT_QUEUE: f64 = 0.28;
++const INTERACTIVE_LOSS_THRESHOLD_WITHOUT_QUEUE: f64 = 0.35;
 +const SEVERE_LOSS_THRESHOLD: f64 = 0.25;
 +const SEVERE_LOSS_WITHOUT_QUEUE: f64 = 0.42;
 +const PACING_LOSS_WITHOUT_QUEUE: f64 = 0.35;
@@ -612,11 +612,11 @@ index e11b86b..b714179 100644
 +    }
 +
 +    #[test]
-+    fn around_twenty_percent_loss_and_a_noisy_report_do_not_reduce_an_unqueued_link() {
++    fn thirty_percent_loss_and_a_noisy_report_do_not_reduce_an_unqueued_link() {
 +        let start = Instant::now();
 +        let mut history = FeedbackHistory { interactive_loss_tolerance: true, ..Default::default() };
-+        report(&mut history, start, 0, 200, 40, 20);
-+        report(&mut history, start, 250, 200, 43, 20);
++        report(&mut history, start, 0, 200, 60, 20);
++        report(&mut history, start, 250, 200, 62, 20);
 +        report(&mut history, start, 500, 75, 24, 21);
 +        assert!(!history.queue_pressure);
 +        assert!(history.loss_rates().0 < history.unqueued_loss_threshold());

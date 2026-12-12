@@ -86,6 +86,15 @@ namespace Babagan {
       now += 25001;
       Check(!lease.Approve(First) && stopped == 3, "An expired prompt cannot be approved");
 
+      var allowedDuringCleanup = true;
+      RemoteControlLease stopping = null;
+      stopping = new RemoteControlLease(() => true, () => now, (_, transportRecovery) => {
+        allowedDuringCleanup = stopping.IsUnexpired;
+      });
+      Check(stopping.Request(First) && stopping.Approve(First), "A live meeting grant can be stopped");
+      stopping.Stop();
+      Check(!allowedDuringCleanup, "Stop invalidates the worker deadline before clipboard or file cleanup starts");
+
       Check(lease.Request(First) && lease.Approve(First), "A new grant is active before transport replacement");
       Check(!lease.StopForTransportRecovery(Second) && lease.AcceptsInput(First), "A different grant cannot release active input");
       Check(lease.StopForTransportRecovery(First) && recovering && !lease.AcceptsInput(First),
@@ -300,8 +309,11 @@ namespace Babagan {
 
     static void TestRemoteDispatch() {
       var owner = Thread.CurrentThread.ManagedThreadId;
+      long now = 0;
+      var grant = new RemoteControlLease(() => true, () => Interlocked.Read(ref now), (_, recovering) => {});
+      Check(grant.Request(First) && grant.Approve(First), "The input worker has a live meeting grant");
       using (var backend = new PumpInputBackend(owner)) {
-        var dispatch = new RemoteControlDispatch(backend);
+        var dispatch = new RemoteControlDispatch(backend, grant);
         Func<int, Dictionary<string, object>> move = x => new Dictionary<string, object> {
           { "kind", "move" }, { "x", x }, { "y", 10 }
         };
@@ -327,7 +339,7 @@ namespace Babagan {
           "Coalesced requests complete without replaying superseded positions");
       }
       using (var backend = new PumpInputBackend(owner)) {
-        var dispatch = new RemoteControlDispatch(backend);
+        var dispatch = new RemoteControlDispatch(backend, grant);
         var click = dispatch.Apply(new Dictionary<string, object>(), true);
         Action reply;
         Check(backend.Replies.TryTake(out reply, 1000), "Input reached backend without waiting on the owner");
@@ -337,14 +349,15 @@ namespace Babagan {
         Check(backend.ApplyCount == 1 && backend.ProtectedHotkey, "Worker preserves the stop hotkey protection");
       }
       using (var backend = new PumpInputBackend(owner)) {
-        var dispatch = new RemoteControlDispatch(backend);
+        RemoteControlDispatch dispatch = null;
+        bool revoked = false;
+        var lease = new RemoteControlLease(() => true, () => 0, (_, recovering) => { dispatch.Revoke(); revoked = true; });
+        Check(lease.Request(First) && lease.Approve(First), "Current lease authorizes remote input");
+        dispatch = new RemoteControlDispatch(backend, lease);
         var active = dispatch.Apply(new Dictionary<string, object>(), true);
         Action reply;
         Check(backend.Replies.TryTake(out reply, 1000), "First remote click is in flight");
         var queued = dispatch.Apply(new Dictionary<string, object>(), true);
-        bool revoked = false;
-        var lease = new RemoteControlLease(() => true, () => 0, (_, recovering) => { dispatch.Revoke(); revoked = true; });
-        Check(lease.Request(First) && lease.Approve(First), "Current lease authorizes remote input");
         lease.Stop(First);
         Check(revoked && !lease.AcceptsInput(First), "The local stop invalidates consent while backend still waits");
         var cleanup = dispatch.Release();
@@ -356,7 +369,7 @@ namespace Babagan {
       }
       using (var backend = new PumpInputBackend(owner)) {
         int authorized = 1;
-        var dispatch = new RemoteControlDispatch(backend, () => Volatile.Read(ref authorized) == 1);
+        var dispatch = new RemoteControlDispatch(backend, grant, () => Volatile.Read(ref authorized) == 1);
         var active = dispatch.Apply(new Dictionary<string, object>(), true);
         Action reply;
         Check(backend.Replies.TryTake(out reply, 1000), "Personal input reaches the worker during server authorization.");
@@ -368,10 +381,22 @@ namespace Babagan {
       }
       using (var backend = new PumpInputBackend(owner)) {
         backend.Eligible = false;
-        var dispatch = new RemoteControlDispatch(backend);
+        var dispatch = new RemoteControlDispatch(backend, grant);
         var staleClick = dispatch.Apply(new Dictionary<string, object>(), true);
         Check(staleClick.Wait(1000) && !staleClick.Result && backend.ApplyCount == 0,
           "Eligibility is rechecked on the worker before dispatch to a changed desktop");
+      }
+      using (var backend = new PumpInputBackend(owner)) {
+        var dispatch = new RemoteControlDispatch(backend, grant);
+        var active = dispatch.Apply(Key("KeyA", true), true);
+        Action reply;
+        Check(backend.Replies.TryTake(out reply, 1000), "The first key is in flight before the deadline");
+        var queued = dispatch.Apply(Key("KeyB", true), true);
+        Interlocked.Exchange(ref now, 5000);
+        reply();
+        Check(active.Wait(1000) && queued.Wait(1000) && !active.Result && !queued.Result && backend.ApplyCount == 1,
+          "Queued input and late replies expire even before the owner pumps the watchdog");
+        Check(dispatch.Release().Result && backend.ReleaseCount == 1, "Expiry still permits held input cleanup");
       }
     }
 

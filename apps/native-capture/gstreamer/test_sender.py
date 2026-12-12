@@ -9,6 +9,36 @@ from hevc_data_channel import fragments
 
 
 class RtpLossWindowsTest(unittest.TestCase):
+    def test_transport_feedback_shares_native_reads_without_mixing_counter_scopes(self):
+        active = sender.Sender((Mock(), Mock(), Mock(), Mock(), Mock()), Mock())
+        active.packetization_feedback = (1, 100, 1200)
+        active.gpu_delivery_windows = sender.DeliveryWindows(200)
+        active.rtp_loss = sender.RtpLossWindows(0, 1000)
+        active.rtp_loss.sent(0, 10, 'video')
+        active.rtp_loss.sent(0, 11, 'rtx')
+        active.rtp_loss.sent(0, 12, 'video')
+        reads = []
+
+        def record(seq, sent, received, size, pt, lost):
+            fields = {'seqnum': seq, 'local-ts': sent, 'remote-ts': received, 'size': size, 'payload-type': pt, 'lost': lost}
+            def read(key):
+                reads.append((seq, key))
+                return fields.get(key)
+            return SimpleNamespace(get_value=read)
+
+        packets = [record(10, 120, 190, 1188, b'\x60', False),
+                   record(11, 220, 250, 1176, 97, False), record(12, 240, None, 512, 96, True)]
+        info = Mock()
+        report = info.get_event.return_value.get_structure.return_value
+        report.get_name.return_value = 'RTPTWCCPackets'
+        report.get_value.return_value = packets
+        active.twcc_packet_sizes(None, info)
+        self.assertEqual(active.rtp_loss.finish(3100)[0]['video'], {'sent': 2, 'lost': 1, 'unknown': 0})
+        sizes, delivered = active.glib.idle_add.call_args_list
+        self.assertEqual(sizes.args[-1], (1, 1, 1, 0))
+        self.assertEqual(delivered.args[-1], ((11, 220, 250, 1176, False), (12, 240, 0, 512, True)))
+        self.assertEqual(len(reads), len(set(reads)), 'Avoid duplicate native field reads on the feedback thread')
+
     def test_same_send_window_counts_each_packet_type_and_missing_feedback(self):
         windows = sender.RtpLossWindows(10000, 1_800_000_000_000)
         for seq, kind in [(65535, 'video'), (0, 'fec'), (1, 'rtx'), (2, 'video'), (None, 'fec')]:
@@ -1121,6 +1151,7 @@ class SenderFixedRtpRateTest(unittest.TestCase):
 
     def test_budget_for_negotiated_repair_is_stable_as_loss_feedback_changes(self):
         active, _ = self.start_sender(fec=True)
+        active.fec_encoder.set_property.assert_any_call('burst-reserved', True)
         active.fec_negotiated = True
         active.fec_encoder.get_property.return_value = 6
         active.publish_estimate()
@@ -1129,6 +1160,135 @@ class SenderFixedRtpRateTest(unittest.TestCase):
         active.publish_estimate()
         self.assertEqual(active.video_bitrate, 3_212_062)
         active.gpu_video.set_bitrate.assert_called_once_with(3_212_062)
+
+    def test_heavy_repair_borrows_only_its_active_budget_and_returns_it_after_recovery(self):
+        active, pacer = self.start_sender(fec=True)
+        active.fec_negotiated = True
+        active.fec_encoder.find_property.return_value.maximum = 90
+        for protection, target in [(7, 3_212_062), (60, 2_710_178), (90, 2_282_255), (20, 3_212_062)]:
+            active.fec_encoder.get_property.return_value = protection
+            active.publish_estimate()
+            self.assertEqual(active.video_bitrate, target)
+            self.assertEqual(pacer['estimated-bitrate'], 5_000_000)
+
+    def test_meeting_video_can_negotiate_loss_protection_without_granting_input(self):
+        active, pacer = self.start_sender(fec=True, remote_control=False)
+        self.assertTrue(active.fec_available)
+        self.assertIsNotNone(active.fec_encoder)
+        self.assertNotIn(call('burst-reserved', True), active.fec_encoder.set_property.call_args_list)
+        self.assertIsNone(active.channel)
+        self.assertIsNone(active.motion_channel)
+        self.assertTrue(pacer['interactive-loss-tolerance'])
+        self.assertLess(pacer['min-bitrate'], pacer['max-bitrate'])
+
+    def test_direct_rate_ignores_random_loss_but_yields_to_a_confirmed_bottleneck(self):
+        active, pacer = self.start_sender()
+        active.direct = True
+        clock = active.gst.SystemClock.obtain.return_value
+        windows = active.gpu_delivery_windows = Mock()
+
+        def observe(second, lost, received, growth=0):
+            clock.get_time.return_value = second * 1_000_000_000
+            windows.record.return_value = sender.DeliveryWindow(5_000_000, received, 1000, lost, 0, growth)
+            active.observe_gpu_delivery(windows, ())
+
+        observe(2, 200, 4_000_000)
+        observe(4, 300, 3_500_000)
+        observe(6, 310, 3_450_000)
+        self.assertEqual(active.wire_budget(), 5_000_000)
+        observe(8, 560, 2_200_000)
+        self.assertEqual(active.wire_budget(), 5_000_000)
+        observe(10, 550, 2_250_000)
+        self.assertLessEqual(active.wire_budget(), 2_250_000)
+        self.assertGreater(active.video_bitrate, 1_000_000)
+        self.assertLess(pacer['min-bitrate'], pacer['max-bitrate'])
+        self.assertEqual(pacer['max-bitrate'], 5_000_000)
+        self.assertIsNone(active.gpu_delivery_windows)
+
+    def test_route_change_discards_old_overload_evidence(self):
+        active, _ = self.start_sender()
+        active.direct = True
+        active.gst.SystemClock.obtain.return_value.get_time.return_value = 2_000_000_000
+        active.monitor_gpu_delivery()
+        self.assertIsNotNone(active.gpu_delivery_windows)
+        previous = active.gpu_delivery_windows
+        active.update_packetization_path((('10.0.0.1', 123, 'udp', 'host'), ('10.0.0.2', 456, 'udp', 'host')))
+        active.observe_gpu_delivery(previous, ())
+        self.assertIsNone(active.gpu_delivery_previous)
+        self.assertEqual(active.wire_budget(), 5_000_000)
+
+    def test_queue_growth_can_identify_congestion_even_at_moderate_loss(self):
+        active, pacer = self.start_sender()
+        active.direct = True
+        clock = active.gst.SystemClock.obtain.return_value
+        windows = active.gpu_delivery_windows = Mock()
+        windows.record.side_effect = [
+            sender.DeliveryWindow(5_000_000, 4_950_000, 1000, 10, 0, 0),
+            sender.DeliveryWindow(5_000_000, 3_800_000, 1000, 240, 25_000_000, 23_000_000)
+        ]
+        for second in (2, 4):
+            clock.get_time.return_value = second * 1_000_000_000
+            active.observe_gpu_delivery(windows, ())
+        self.assertEqual(active.wire_budget(), 3_420_000)
+        self.assertLess(pacer['min-bitrate'], pacer['max-bitrate'])
+        active.command({'type': 'bitrate', 'maxBitrate': 2_500_000})
+        self.assertEqual(active.wire_budget(), 2_500_000)
+
+    def test_busy_clean_direct_link_can_use_idle_repair_budget_without_increasing_pacing(self):
+        active, pacer = self.start_sender(fec=True)
+        active.fec_negotiated = active.direct = True
+        active.fec_encoder.get_property.return_value = 7
+        active.publish_estimate()
+        clock = active.gst.SystemClock.obtain.return_value
+        windows = active.gpu_delivery_windows = Mock()
+
+        def observe(second, sent=3_600_000, lost=0, growth=0):
+            clock.get_time.return_value = second * 1_000_000_000
+            windows.record.return_value = sender.DeliveryWindow(sent, sent, 1000, lost, 0, growth)
+            active.observe_gpu_delivery(windows, ())
+
+        observe(2, sent=200_000)
+        observe(4)
+        observe(6, growth=25_000_000)
+        observe(8)
+        self.assertEqual(active.video_bitrate, 3_212_062)
+        observe(10)
+        self.assertEqual(active.video_bitrate, 3_942_077)
+        self.assertEqual(pacer['estimated-bitrate'], 5_000_000)
+        active.fec_encoder.get_property.return_value = 35
+        active.publish_estimate()
+        self.assertEqual(active.video_bitrate, 3_212_062)
+        active.fec_encoder.get_property.return_value = 7
+        active.publish_estimate()
+        self.assertEqual(active.video_bitrate, 3_212_062)
+        observe(12, lost=20)
+        observe(14)
+        self.assertEqual(active.video_bitrate, 3_212_062)
+        observe(16)
+        self.assertEqual(active.video_bitrate, 3_942_077)
+        active.command({'type': 'bitrate', 'maxBitrate': 4_800_000})
+        self.assertEqual(pacer['estimated-bitrate'], 4_800_000)
+        self.assertEqual(active.video_bitrate, 3_079_788)
+
+    def test_returning_spare_bandwidth_keeps_the_last_network_delay_for_congestion_detection(self):
+        active, pacer = self.start_sender(fec=True)
+        active.fec_negotiated = active.direct = True
+        active.fec_encoder.get_property.return_value = 7
+        windows = active.gpu_delivery_windows = Mock()
+        clock = active.gst.SystemClock.obtain.return_value
+        windows.record.return_value = sender.DeliveryWindow(4_000_000, 4_000_000, 500, 0, 5_000_000, 0)
+        for second in (2, 4):
+            clock.get_time.return_value = second * 1_000_000_000
+            active.observe_gpu_delivery(windows, ())
+        active.fec_encoder.get_property.return_value = 60
+        active.publish_estimate()
+        # Feedback may reach the repair encoder before the next complete delivery window.
+        clock.get_time.return_value = 6_000_000_000
+        windows.record.return_value = sender.DeliveryWindow(5_000_000, 3_000_000, 500, 200, 55_000_000, 0)
+        active.observe_gpu_delivery(windows, ())
+        self.assertEqual(active.wire_budget(), 2_700_000)
+        self.assertLess(pacer['min-bitrate'], pacer['max-bitrate'])
+        active.fec_encoder.set_property.assert_any_call('burst-reserved', False)
 
     def test_small_budget_changes_update_the_encoder_and_both_pacer_bounds(self):
         active, pacer = self.start_sender()

@@ -101,6 +101,7 @@ namespace Babagan {
     void End(string id, bool transportRecovery) {
       if (session == null || id != null && session != id) return;
       var former = session;
+      Interlocked.Exchange(ref deadline, 0);
       session = null;
       Active = false;
       recoverInputOnLoss = false;
@@ -139,6 +140,7 @@ namespace Babagan {
   internal sealed class RemoteControlDispatch {
     const int Ready = 0, Submitting = 1, Revoked = 2;
     readonly IRemoteInputBackend backend;
+    readonly RemoteControlLease lease;
     readonly Func<bool> authorized;
     readonly object queueLock = new object();
     volatile Task<bool> tail = Task.FromResult(true);
@@ -149,14 +151,17 @@ namespace Babagan {
       internal Dictionary<string, object> Command;
     }
 
-    internal RemoteControlDispatch(IRemoteInputBackend backend, Func<bool> authorized = null) {
+    internal RemoteControlDispatch(IRemoteInputBackend backend, RemoteControlLease lease, Func<bool> authorized = null) {
       this.backend = backend;
+      this.lease = lease;
       this.authorized = authorized;
       Privileged = backend.SupportsSecureDesktop;
     }
     internal bool Privileged { get; private set; }
     internal bool Busy { get { return !tail.IsCompleted; } }
-    internal bool AuthorizedForInput { get { return !IsRevoked && (authorized == null || authorized()); } }
+    // The UI watchdog may be delayed. Check the atomic deadline without calling
+    // the UI-owned eligibility or stop callbacks from the input worker.
+    internal bool AuthorizedForInput { get { return !IsRevoked && lease.IsUnexpired && (authorized == null || authorized()); } }
     bool IsRevoked { get { return Volatile.Read(ref authority) == Revoked; } }
 
     internal Task<bool> CheckReady() { return Enqueue(() => !backend.HasHeldInput && backend.IsDesktopEligible()); }
@@ -289,7 +294,7 @@ namespace Babagan {
       if (disposed || current != null || releasing != null || nickname == null || nickname.Length == 0 || nickname.Length > 80)
         return false;
       var backend = getPrivilegedBackend != null ? getPrivilegedBackend() : null;
-      var session = new RemoteControlDispatch(backend ?? localBackend, authorized);
+      var session = new RemoteControlDispatch(backend ?? localBackend, lease, authorized);
       if (requireSecureDesktop && !session.Privileged) return false;
       if ((!session.Privileged && !normalUser) || !lease.Request(id, recoverOnLoss: personalNotice != null)) return false;
       current = session;
@@ -375,7 +380,7 @@ namespace Babagan {
           return session == current && lease.AcceptsInput(id) ? new { ok = wrote } : new { ok = false };
         }
         var response = await Task.Run<object>(() => {
-          Func<bool> authorized = () => RemoteInput.IsOrdinaryDesktop() && lease.IsUnexpired && session.AuthorizedForInput;
+          Func<bool> authorized = () => RemoteInput.IsOrdinaryDesktop() && session.AuthorizedForInput;
           if (text != null) return new { ok = RemoteClipboard.WriteBoundedText(owner, text, RemoteClipboard.InstantTextLimit, authorized) };
           var received = RemoteClipboard.Read(authorized);
           return new { ok = received != null, text = received };
@@ -428,7 +433,7 @@ namespace Babagan {
       if (!lease.AcceptsInput(id) || String.IsNullOrEmpty(canonicalFormat)) return new { ok = false };
       var session = current;
       var payload = await Task.Run(() => {
-        Func<bool> authorized = () => RemoteInput.IsOrdinaryDesktop() && lease.IsUnexpired && session.AuthorizedForInput;
+        Func<bool> authorized = () => RemoteInput.IsOrdinaryDesktop() && session.AuthorizedForInput;
         return RemoteClipboard.ReadCanonicalFormat(canonicalFormat, authorized);
       });
       if (session != current || !lease.AcceptsInput(id) || payload == null) return new { ok = false };
@@ -668,7 +673,6 @@ namespace Babagan {
     }
 
     void OnStopped(string id, bool transportRecovery) {
-      StopSessionAuxiliaries();
       var session = current;
       current = null;
       approving = false;
@@ -677,6 +681,7 @@ namespace Babagan {
         releasing = session;
         StartRelease(session);
       }
+      StopSessionAuxiliaries();
       DismissConsent();
       var notice = activity;
       activity = null;
@@ -711,7 +716,6 @@ namespace Babagan {
     public void Dispose() {
       if (disposed) return;
       disposed = true;
-      StopSessionAuxiliaries();
       lease.Stop();
       cursorPoller.Dispose();
       fileTransfer.Dispose();

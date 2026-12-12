@@ -8,7 +8,8 @@ use std::{
 
 pub(super) const VIDEO_PT: u8 = 96;
 pub(super) const REPAIR_PT: u8 = 126;
-pub(super) const MAX_PROTECTION_PERCENT: u32 = 35;
+pub(super) const BURST_PROTECTION_PERCENT: u32 = 35;
+pub(super) const MAX_PROTECTION_PERCENT: u32 = 90;
 const HEADER_SIZE: usize = 10;
 const LENGTH_SIZE: usize = 2;
 const MAX_SYMBOL_SIZE: usize = 1180;
@@ -133,7 +134,8 @@ impl Encoder {
         self.rtx_credit = 0;
     }
 
-    pub fn media(&mut self, now: Instant, packet: &MediaPacket, percent: u32, paced_bitrate: u32) -> Vec<EncodedRepair> {
+    pub fn media(&mut self, now: Instant, packet: &MediaPacket, percent: u32, paced_bitrate: u32,
+                 burst: bool) -> Vec<EncodedRepair> {
         let Some(symbol) = packet.symbol() else {
             self.block = None;
             return Vec::new();
@@ -144,8 +146,11 @@ impl Encoder {
         let primary_percent = percent - rtx_percent;
         let window_bytes = paced_bitrate as usize * SEND_WINDOW_MS / 8000;
         let maximum_packet = RTP_OVERHEAD + HEADER_SIZE + MAX_SYMBOL_SIZE;
+        // Keep the same four repair rows understood by existing receivers.
+        // Shorter blocks let a dense repair budget protect the entire frame.
+        let row_limit = MAX_REPAIR_SYMBOLS * 100 / primary_percent.max(1);
         let max_data = (window_bytes / maximum_packet * 100 / (100 + percent))
-            .clamp(1, MAX_DATA_SYMBOLS);
+            .clamp(1, MAX_DATA_SYMBOLS.min(row_limit));
         let media_bytes = RTP_OVERHEAD + packet.payload.len();
         self.credit = MAX_CREDIT.min(self.credit + media_bytes * primary_percent);
         self.rtx_credit = (MAX_CREDIT / 2).min(self.rtx_credit + media_bytes * rtx_percent);
@@ -171,7 +176,10 @@ impl Encoder {
             .min(window_bytes.saturating_sub(media_size) / repair_size)
             .min((block.data.len() * primary_percent).div_ceil(100));
         self.credit -= rows * cost;
-        let dense_repair = block.data.len() >= 4 && rows >= 2;
+        // At lower rates the send window can fit fewer than four originals.
+        // Still signal sustained protection so the receiver preserves RTX time.
+        // Spending already reserved parity on mild loss must not extend playout.
+        let dense_repair = burst && (percent > BURST_PROTECTION_PERCENT as usize || (block.data.len() >= 4 && rows >= 2));
         let repairs = (0..rows)
             .map(|row| encode_repair(&block, row, dense_repair, &mut self.sequence))
             .collect();
@@ -349,6 +357,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn short_blocks_keep_the_repair_grace_during_sustained_loss() {
+        let now = Instant::now();
+        let mut decoder = Decoder::default();
+        let mut encoder = Encoder::default();
+        let first = PacketId { ssrc: 7, timestamp: 90_000, sequence: 11 };
+        for index in 0..3 {
+            let packet = MediaPacket { id: first.offset(index), marker: index == 2, payload: &[1; 1100] };
+            for row in encoder.media(now, &packet, MAX_PROTECTION_PERCENT, 5_000_000, true) {
+                decoder.parity(now, row.id, &row.bytes);
+            }
+        }
+        assert!(decoder.prefer_fec_grace(now));
+    }
+
+    #[test]
+    fn dense_protection_closes_blocks_before_the_four_row_limit_wastes_credit() {
+        let now = Instant::now();
+        let start = PacketId { ssrc: 7, timestamp: 90_000, sequence: 11 };
+        let mut sender = Encoder::default();
+        let mut rows = Vec::new();
+        for index in 0..12 {
+            let packet = MediaPacket { id: start.offset(index), marker: index == 11, payload: &[1; 1100] };
+            rows.extend(sender.media(now, &packet, MAX_PROTECTION_PERCENT, 40_000_000, true));
+        }
+        assert!(rows.len() >= 9);
+        assert!(rows.iter().all(|p| p.bytes[2] < 4 && p.bytes[1] <= 4));
+        let spent: usize = rows.iter().map(|p| p.bytes.len() + RTP_OVERHEAD).sum();
+        assert!(spent * 100 <= 12 * (1100 + RTP_OVERHEAD) * MAX_PROTECTION_PERCENT as usize);
+    }
+
+    #[test]
     fn repairs_wrapped_sequence_and_frame_marker_from_reordered_repair() {
         let time = Instant::now();
         let mut sender = Encoder { credit: MAX_CREDIT, ..Default::default() };
@@ -358,7 +397,7 @@ mod tests {
         for index in 0..12 {
             let bytes = vec![index as u8; 90 + index];
             let packet = MediaPacket { id: start.offset(index), marker: index == 11, payload: &bytes };
-            parity.extend(sender.media(time, &packet, 35, 40_000_000));
+            parity.extend(sender.media(time, &packet, 35, 40_000_000, true));
             if index < 11 && ![3, 8].contains(&index) {
                 assert!(receiver.media(time, &packet).is_empty());
             }
@@ -390,9 +429,9 @@ mod tests {
         let data = [12; 1100];
         let first = MediaPacket { id: start, marker: false, payload: &data };
         let now = Instant::now();
-        assert!(sender.media(now, &first, 35, 3_000_000).is_empty());
+        assert!(sender.media(now, &first, 35, 3_000_000, true).is_empty());
         let second = MediaPacket { id: start.offset(1), ..first };
-        let rows = sender.media(now, &second, 35, 3_000_000);
+        let rows = sender.media(now, &second, 35, 3_000_000, true);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].bytes[1], 2);
     }
@@ -406,7 +445,7 @@ mod tests {
         let mut rows = Vec::new();
         for index in 0..4 {
             let packet = MediaPacket { id: start.offset(index), marker: index == 3, payload: &[index as u8 + 1; 32] };
-            rows.extend(encoder.media(now, &packet, 8, 40_000_000));
+            rows.extend(encoder.media(now, &packet, 8, 40_000_000, false));
             if index == 0 || index == 3 {
                 decoder.media(now, &packet);
             }

@@ -292,6 +292,27 @@ describe('P2P signaling websocket endpoint', () => {
     }
   });
 
+  it('closes screen signaling as soon as the meeting ends even if media cleanup is pending', async () => {
+    const { slug, hostCookie } = await fixture.createMeeting();
+    const joined = await fixture.join(slug, 'Sharer');
+    const ws = await fixture.connect(slug, joined.cookie);
+    const inbox = collect(ws);
+    await inbox.waitFor(message => message.type === 'welcome');
+    const cleanup = Promise.withResolvers<void>();
+    const started = Promise.withResolvers<void>();
+    fixture.media.deleteRoom = () => { started.resolve(); return cleanup.promise; };
+    const ending = fixture.endMeeting(slug, hostCookie);
+    try {
+      await started.promise;
+      expect(fixture.registry.listPeers(slug)).toEqual([]);
+      expect(await inbox.waitFor(message => message.type === 'share-gone')).toMatchObject({ reason: 'meeting ended' });
+    } finally {
+      cleanup.resolve();
+      await ending;
+      ws.close();
+    }
+  });
+
   it('rechecks the participant session before acknowledging a heartbeat', async () => {
     const created = await fixture.createMeeting();
     const joined = await fixture.join(created.slug, 'Viewer');

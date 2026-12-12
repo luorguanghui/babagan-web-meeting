@@ -266,7 +266,11 @@ def _build(gst, pipeline, source, codec, width, height, fps, bitrate_bps, adapte
     for name, value in {'gop-size': -1, 'bframes': 0, 'rc-lookahead': 0, 'zerolatency': True,
                         'bitrate': rate, 'vbv-buffer-size': vbv}.items():
         encoder.set_property(name, value)
-    for name, nick in (('preset', 'p3'), ('tune', 'ultra-low-latency'), ('rc-mode', 'cbr')):
+    # P4 preserved more moving text at the same AV1 rate in the 1080p
+    # screen tests. Keep single-pass, zero-lookahead encoding and leave the
+    # higher pixel rates and other codecs on their existing throughput preset.
+    preset = 'p4' if codec == 'av1' and width * height <= 1920 * 1080 else 'p3'
+    for name, nick in (('preset', preset), ('tune', 'ultra-low-latency'), ('rc-mode', 'cbr')):
         gst.util_set_object_arg(encoder, name, nick)
     if encoder.find_property('repeat-sequence-header') is not None:
         encoder.set_property('repeat-sequence-header', True)

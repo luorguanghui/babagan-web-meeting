@@ -148,6 +148,7 @@ export class P2pSignalingSession {
   /** Processes one raw client frame. Any frame counts as activity. */
   handleMessage(raw: string): void {
     if (this.closed || !this.registry.current(this.slug, this.identity, this.socket)) return;
+    if (this.isSessionActive?.() === false) { this.close(P2P_CLOSE_PARTICIPANT_SESSION); return; }
     this.resetHeartbeat();
 
     let message: P2pClientMessage;
@@ -163,8 +164,6 @@ export class P2pSignalingSession {
       this.close(P2P_CLOSE_POLICY_VIOLATION);
       return;
     }
-    if ((message.type === 'route-handover' || message.type === 'punch-samples' || message.type === 'punch-cancel' || ('punch' in message && message.punch))
-      && this.isSessionActive?.() === false) { this.close(P2P_CLOSE_PARTICIPANT_SESSION); return; }
     this.dispatch(message);
   }
 
@@ -212,7 +211,6 @@ export class P2pSignalingSession {
         }
         return;
       case 'ping':
-        if (this.isSessionActive?.() === false) { this.close(P2P_CLOSE_PARTICIPANT_SESSION); return; }
         this.send({ type: 'pong' });
         return;
       case 'screen-transport': {
@@ -340,8 +338,7 @@ export class P2pSignalingSession {
     // online destinations get a separate bucket; arbitrary identities and
     // unauthorized traffic cannot grow this map or bypass the control limit.
     if (message.type === 'ice' && message.to !== this.identity && this.mayTalkTo(message.to)
-      && !this.registry.isDetached(this.slug, message.to)
-      && this.registry.listPeers(this.slug).some(peer => peer.identity === message.to)
+      && this.registry.connected(this.slug, message.to)
       && (this.iceRateWindowCounts.has(message.to) || this.iceRateWindowCounts.size < P2P_ICE_PEERS_PER_WINDOW)) {
       const count = (this.iceRateWindowCounts.get(message.to) ?? 0) + 1;
       this.iceRateWindowCounts.set(message.to, count);

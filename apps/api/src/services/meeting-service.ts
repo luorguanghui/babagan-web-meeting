@@ -72,6 +72,7 @@ export interface JoinMeetingResult {
 export class MeetingService {
   private readonly mutex: KeyedMutex;
   private readonly pendingTerminalNotifications = new Set<string>();
+  private readonly terminalListeners = new Set<(slug: string) => void>();
 
   public constructor(private readonly dependencies: {
     repository: MeetingRepository;
@@ -83,6 +84,11 @@ export class MeetingService {
     mutex?: KeyedMutex;
   }) {
     this.mutex = dependencies.mutex ?? new KeyedMutex();
+  }
+
+  onTerminal(listener: (slug: string) => void): () => void {
+    this.terminalListeners.add(listener);
+    return () => this.terminalListeners.delete(listener);
   }
 
   async createMeeting(
@@ -331,6 +337,8 @@ export class MeetingService {
     // A public summary can expire a room before the scheduled sweep runs.
     // Preserve its signaling notification even if media deletion already succeeded.
     this.pendingTerminalNotifications.add(meeting.slug);
+    // Revoke direct peer sessions at commit, before any external media cleanup.
+    for (const listener of this.terminalListeners) listener(meeting.slug);
   }
 
   /**

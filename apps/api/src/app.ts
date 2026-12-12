@@ -85,6 +85,8 @@ export async function buildApp(dependencies: AppDependencies): Promise<FastifyIn
     registerPersonalDeviceRoutes(app, dependencies.accounts, signaling, dependencies.config);
   }
   const p2p = dependencies.p2p ?? new P2pRoomRegistry();
+  const detachTerminal = dependencies.meetings.onTerminal(slug => p2p.closeRoom(slug, 'meeting ended'));
+  app.addHook('onClose', async () => { detachTerminal(); });
   const punchConfig = dependencies.config.p2pPunch;
   if (punchConfig) {
     let witness: PunchWitness | undefined;

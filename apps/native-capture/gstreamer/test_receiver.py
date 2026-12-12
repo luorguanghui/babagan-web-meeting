@@ -2,8 +2,9 @@ import sys
 import unittest
 from itertools import product
 from pathlib import Path
+from statistics import median
 from threading import Event, Thread
-from time import sleep
+from time import perf_counter, sleep
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -12,7 +13,7 @@ from receiver import DecoderCatalog, FrameTiming, PlaybackTiming, Receiver, RtpF
 
 
 class ReceiverTests(unittest.TestCase):
-    def test_clocked_playout_keeps_presenting_when_latency_exceeds_the_decoded_queue(self):
+    def screen_with_audio(self):
         from sender import load_gstreamer
         try:
             glib, gst, *_ = load_gstreamer()
@@ -21,7 +22,7 @@ class ReceiverTests(unittest.TestCase):
 
         pipeline = gst.parse_launch(
             'videotestsrc is-live=true ! video/x-raw,width=32,height=32,framerate=60/1 '
-            '! queue name=decoded max-size-bytes=0 ! fakesink name=video async=false '
+            '! queue name=decoded max-size-bytes=0 ! fakesink name=video async=false signal-handoffs=true '
             'audiotestsrc is-live=true wave=silence ! fakesink name=audio sync=true async=false')
         receiver = Receiver.__new__(Receiver)
         receiver.gst, receiver.glib, receiver.pipeline = gst, glib, pipeline
@@ -32,8 +33,54 @@ class ReceiverTests(unittest.TestCase):
         receiver.video_output_queue = pipeline.get_by_name('decoded')
         receiver.video_clock = None
         receiver.jitter, receiver.video_ssrc = {}, 42
-        receiver.interactive_playout = False
+        receiver.video_nack = True
+        receiver.interactive_playout = receiver.remote_control_active = False
         receiver.configure_video_playout()
+        return receiver
+
+    def test_interactive_screen_with_audio_does_not_queue_decoded_video_on_the_audio_clock(self):
+        receiver = self.screen_with_audio()
+        pipeline, gst = receiver.pipeline, receiver.gst
+        decoded, waits, presented = {}, [], []
+
+        def decode(_pad, info):
+            decoded[info.get_buffer().pts] = perf_counter()
+            return gst.PadProbeReturn.OK
+
+        def present(_sink, buffer, _pad):
+            presented.append(perf_counter())
+            waits.append(presented[-1] - decoded.pop(buffer.pts))
+
+        receiver.video_output_queue.get_static_pad('sink').add_probe(gst.PadProbeType.BUFFER, decode)
+        receiver.video.connect('handoff', present)
+        try:
+            pipeline.set_latency(180 * gst.MSECOND)
+            self.assertNotEqual(pipeline.set_state(gst.State.PLAYING), gst.StateChangeReturn.FAILURE)
+            sleep(.5)
+            receiver.command({'type': 'interactive-playout', 'enabled': True, 'active': True})
+            sleep(.3)
+            start = len(waits)
+            audio = receiver.audio_output.get_property('stats').get_value('rendered')
+            sleep(.6)
+            self.assertGreaterEqual(len(waits) - start, 24)
+            self.assertLess(median(waits[start:]), .020)
+            self.assertTrue(receiver.audio_output.get_sync())
+            self.assertGreater(receiver.audio_output.get_property('stats').get_value('rendered'), audio)
+            last = len(waits) - 1
+            receiver.command({'type': 'interactive-playout', 'enabled': False, 'active': True})
+            self.assertTrue(receiver.video.get_sync())
+            sleep(1.8)
+            self.assertGreater(len(waits) - last, 80)
+            self.assertLess(max(b - a for a, b in zip(presented[last:], presented[last + 1:])), .090)
+            self.assertGreater(median(waits[-10:]), .090)
+            receiver.command({'type': 'interactive-playout', 'enabled': False, 'active': False})
+            self.assertEqual(receiver.audio_output.get_ts_offset(), 0)
+        finally:
+            pipeline.set_state(gst.State.NULL)
+
+    def test_clocked_playout_keeps_presenting_when_latency_exceeds_the_decoded_queue(self):
+        receiver = self.screen_with_audio()
+        pipeline, gst = receiver.pipeline, receiver.gst
 
         def presented():
             return receiver.video.get_property('stats').get_value('rendered')
@@ -134,6 +181,11 @@ class ReceiverTests(unittest.TestCase):
     def test_fec_grace_keeps_retransmission_quick_without_recent_dense_repair(self):
         receiver = Receiver.__new__(Receiver)
         receiver.video_ssrc = 91
+        receiver.gst = Mock(MSECOND=1_000_000)
+        receiver.video_nack = True
+        receiver.interactive_playout = receiver.remote_control_active = False
+        receiver.pipeline = Mock()
+        receiver.audio_output = None
         jitter = Mock()
         receiver.jitter = {91: (jitter, None)}
         receiver.fec_decoder = Mock()
@@ -143,8 +195,20 @@ class ReceiverTests(unittest.TestCase):
         self.assertIn(('rtx-delay-reorder', 3), [call.args for call in jitter.set_property.call_args_list])
         jitter.set_property.reset_mock()
         receiver.fec_decoder.get_property.return_value = True
+        jitter.get_property.return_value.get_value.return_value = 70_000_000
         receiver.configure_fec_rtx()
         self.assertIn(('rtx-delay', 10), [call.args for call in jitter.set_property.call_args_list])
+        jitter.set_property.assert_any_call('latency', 160)
+        jitter.set_property.assert_any_call('rtx-retry-timeout', 36)
+        jitter.set_property.assert_any_call('rtx-max-retries', 3)
+        jitter.set_property.reset_mock()
+        jitter.get_property.return_value.get_value.return_value = 28_000_000
+        receiver.configure_fec_rtx()
+        jitter.set_property.assert_any_call('rtx-retry-timeout', -1)
+        jitter.set_property.assert_any_call('rtx-max-retries', -1)
+        receiver.fec_decoder.get_property.return_value = False
+        receiver.configure_fec_rtx()
+        jitter.set_property.assert_any_call('latency', 80)
 
     def test_partial_recovery_idr_never_releases_dependent_frames(self):
         recovery = RtpFrameRecovery()
@@ -213,7 +277,7 @@ class ReceiverTests(unittest.TestCase):
 
     def test_interactive_playout_keeps_retransmission_window_and_bounds_video_queues(self):
         receiver = Receiver.__new__(Receiver)
-        receiver.gst = Mock(MSECOND=1_000_000)
+        receiver.gst = Mock(MSECOND=1_000_000, CLOCK_TIME_NONE=2**64 - 1)
         receiver.glib = Mock()
         receiver.video = Mock()
         receiver.audio_output = None
@@ -239,24 +303,34 @@ class ReceiverTests(unittest.TestCase):
         audio_buffer.set_property.assert_not_called()
 
         video_buffer.set_property.reset_mock()
+        receiver.video_output_queue.set_property.reset_mock()
         receiver.audio_output = Mock()
+        receiver.audio_output.get_latency.return_value = 100_000_000
+        receiver.configure_audio_playout()
+        receiver.audio_output.set_ts_offset.assert_called_with(-30_000_000)
         receiver.configure_video_playout()
-        self.assertEqual(receiver.video_clock.offset, -30_000_000)
-        receiver.video.set_property.assert_called_with('sync', True)
+        receiver.video.set_property.assert_called_with('sync', False)
+        receiver.video_output_queue.set_property.assert_any_call('max-size-buffers', 1)
         video_buffer.set_property.assert_any_call('latency', 160)
         receiver.audio_output.set_property.assert_not_called()
         audio_buffer.set_property.assert_not_called()
 
         video_buffer.set_property.reset_mock()
         receiver.command({'type': 'interactive-playout', 'enabled': False, 'active': True})
+        receiver.pipeline = Mock()
+        receiver.audio_output.get_latency.return_value = 180_000_000
+        receiver.recalculate_latency()
+        # Clocked video now reserves another 80 ms for retransmission. This must
+        # not push audio out by that entire window while video rebuilds its queue.
+        receiver.audio_output.set_ts_offset.assert_called_with(-80_000_000)
         video_buffer.set_property.assert_any_call('latency', 160)
         receiver.video.set_property.assert_called_with('sync', True)
-        self.assertEqual(receiver.video_clock.offset, 0)
         receiver.video_input_queue.set_property.assert_called_with('max-size-time', 80_000_000)
         audio_buffer.set_property.assert_not_called()
 
         video_buffer.set_property.reset_mock()
         receiver.command({'type': 'interactive-playout', 'enabled': False, 'active': False})
+        receiver.audio_output.set_ts_offset.assert_called_with(0)
         video_buffer.set_property.assert_any_call('latency', 80)
 
     def test_h26x_assembles_access_units_and_applies_negotiated_feedback(self):
