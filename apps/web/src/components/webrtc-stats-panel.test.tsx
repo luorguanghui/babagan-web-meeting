@@ -36,12 +36,16 @@ it('shows the recent jitter buffer delay alongside the receive bitrate', () => {
     snapshot={{ sampledAt: 1, counters: {},
       sender: { bitrateMbps: 8.2, encoderTargetBitrateMbps: 8.4, availableOutgoingBitrateMbps: 9.3 },
       receiver: { bitrateMbps: 8.9, availableOutgoingBitrateMbps: 0.3,
-        averageJitterBufferDelayMs: 10.75, averageIntervalJitterBufferDelayMs: 4.1 }
+        averageJitterBufferDelayMs: 10.75, averageIntervalJitterBufferDelayMs: 4.1,
+        playout: { videoMinimumMs: 3, videoTargetMs: 8, audioMs: 32.5 } }
     }}
   /></LanguageProvider>);
 
   expect(rowValue('实际接收视频码率')).toHaveTextContent(/^8\.9 Mbps$/);
   expect(rowValue('抖动缓冲时长（最近采样）')).toHaveTextContent(/^4\.1 ms$/);
+  expect(rowValue('视频最低缓冲')).toHaveTextContent(/^3 ms$/);
+  expect(rowValue('视频目标缓冲')).toHaveTextContent(/^8 ms$/);
+  expect(rowValue('共享音频缓冲')).toHaveTextContent(/^32\.5 ms$/);
   expect(screen.queryByText('10.75 ms')).not.toBeInTheDocument();
   expect(screen.queryByText('可用上行带宽')).not.toBeInTheDocument();
   expect(screen.queryByText('0.3 Mbps')).not.toBeInTheDocument();

@@ -30,6 +30,7 @@ type Transport = ScreenShareQualityLink['transport'];
 export { viewerLinkKey } from '@meeting/contracts';
 
 export interface ScreenQualitySource {
+  matchedVideoTargetMs?: number;
   actualVideo?: ScreenShareActualVideo;
   rtpVideoEncoder?: 'nvenc' | 'browser';
   viewerLinkKey?: string;
@@ -106,6 +107,7 @@ export class ScreenShareQualityRecorder {
   private legacyRtpPacketization = false;
   private legacyNativeRecovery = false;
   private legacyRtpLoss = false;
+  private legacyPlayout = false;
   private retry?: Batch;
   private retryAt = 0;
 
@@ -177,6 +179,22 @@ export class ScreenShareQualityRecorder {
   }
 
   private async uploadReport(report: ScreenShareQualityReport): Promise<void> {
+    if (report.samples.some(sample => sample.links.some(link => link.rtc?.playout))) {
+      if (!this.legacyPlayout && !this.legacyQualitySchema) {
+        try { return await this.upload(report); }
+        catch (error) {
+          if (!(error instanceof ApiRequestError) || error.status !== 400) throw error;
+        }
+      }
+      await this.uploadReport({
+        ...report, samples: report.samples.map(sample => ({
+          ...sample, links: sample.links.map(link => link.rtc?.playout
+            ? { ...link, rtc: { ...link.rtc, playout: undefined } } : link)
+        }))
+      });
+      this.legacyPlayout = true;
+      return;
+    }
     if (report.samples.some(sample => sample.links.some(link => link.rtpLossWindows !== undefined))) {
       if (!this.legacyRtpLoss && !this.legacyQualitySchema) {
         try { return await this.upload(report); }
@@ -311,7 +329,7 @@ export class ScreenShareQualityRecorder {
       ice: source.ice && readScreenIceQuality(source.ice, source.report, transport),
       rtc: sending && source.nativeRtpStats
         ? readNativeRtpQuality(source.nativeRtpStats, previousNativeRtp)
-        : readRtcQuality(this.role, snapshot, previous),
+        : readRtcQuality(this.role, snapshot, previous, source.matchedVideoTargetMs),
       project: project && {
         codec: project.codec, width: project.width, height: project.height, implementation: project.implementation,
         nativeCadence: project.implementation ? project.nativeCadence : undefined,
@@ -457,7 +475,8 @@ function readNativeRtpQuality(current: NativeRtpVideoStats, previous?: NativeRtp
   };
 }
 
-function readRtcQuality(role: Role, snapshot?: WebRtcStatsSnapshot, previous?: WebRtcStatsSnapshot): ScreenShareRtcQuality | undefined {
+function readRtcQuality(role: Role, snapshot?: WebRtcStatsSnapshot, previous?: WebRtcStatsSnapshot,
+  matchedVideoTargetMs?: number): ScreenShareRtcQuality | undefined {
   const sender = role === 'sender';
   const current = (sender ? snapshot?.sender : snapshot?.receiver) ?? snapshot?.connection;
   if (!current) return undefined;
@@ -484,6 +503,7 @@ function readRtcQuality(role: Role, snapshot?: WebRtcStatsSnapshot, previous?: W
     freezes: delta(current.freezeCount, before?.freezeCount), freezeMs: delta(current.totalFreezesMs, before?.totalFreezesMs),
     rttMs: finite(current.roundTripTimeMs), jitterMs: finite(current.jitterMs),
     jitterBufferMs: finite(current.averageIntervalJitterBufferDelayMs),
+    playout: matchedVideoTargetMs === undefined ? current.playout : { ...current.playout, matchedVideoTargetMs },
     candidateType: pick(current.selectedCandidateType, 'host', 'srflx', 'prflx', 'relay'),
     relayProtocol: pick(current.relayProtocol, 'udp', 'tcp', 'tls')
   };

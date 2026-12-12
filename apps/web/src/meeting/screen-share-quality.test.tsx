@@ -352,6 +352,29 @@ describe('screen sharing quality uploads', () => {
     } finally { stats.mockRestore(); }
   });
 
+  it('reports only interval playout times and preserves existing stats on an older API', async () => {
+    const upload = vi.fn<(body: ScreenShareQualityReport) => Promise<void>>()
+      .mockRejectedValueOnce(new ApiRequestError('unsupported playout', 400)).mockResolvedValue(undefined);
+    const recorder = new ScreenShareQualityRecorder('room', 'viewer', Promise.resolve('a'.repeat(32)), upload);
+    const key = {};
+    for (const n of [1, 2]) {
+      const report = new Map(['video', 'audio'].map(kind => [kind, {
+        id: kind, kind, type: 'inbound-rtp', timestamp: n * 1000, jitterBufferEmittedCount: n * 100,
+        jitterBufferDelay: n * (kind === 'audio' ? 6 : 8), jitterBufferMinimumDelay: n, jitterBufferTargetDelay: n * 4
+      }])) as unknown as RTCStatsReport;
+      recorder.sample({ at: 1000 * n, mode: 'p2p', links: [{ key, transport: 'p2p', report, matchedVideoTargetMs: 65 }] });
+    }
+    await recorder.finish();
+    const original = upload.mock.calls[0][0];
+    expect(original.samples[1].links[0].rtc?.playout).toEqual({
+      videoMinimumMs: 10, videoTargetMs: 40, audioMs: 60, audioMinimumMs: 10, audioTargetMs: 40, matchedVideoTargetMs: 65
+    });
+    expect(Value.Check(ScreenShareQualityReportSchema, JSON.parse(JSON.stringify(original)))).toBe(true);
+    const retry = upload.mock.calls[1][0].samples[1].links[0].rtc;
+    expect(retry?.playout).toBeUndefined();
+    expect(retry?.jitterBufferMs).toBe(80);
+  });
+
   it('measures viewer buffering, decoding and playback over the sample interval', async () => {
     const upload = vi.fn<(body: ScreenShareQualityReport) => Promise<void>>().mockResolvedValue(undefined);
     const recorder = new ScreenShareQualityRecorder('room', 'viewer', Promise.resolve('a'.repeat(32)), upload);

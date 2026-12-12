@@ -12,6 +12,29 @@ function report(values: Record<string, Record<string, unknown>>): RTCStatsReport
 }
 
 describe('WebRTC screen-share statistics', () => {
+  it('uses independent audio sample and video frame deltas for the current peer only', () => {
+    const sample = (timestamp: number, audioId = 'audio') => report({
+      video: { id: 'v', type: 'inbound-rtp', kind: 'video', ssrc: 8, timestamp,
+        jitterBufferDelay: 10 + timestamp * .004, jitterBufferMinimumDelay: 2 + timestamp * .0006,
+        jitterBufferTargetDelay: 7 + timestamp * .0045, jitterBufferEmittedCount: 100 + timestamp / 20 },
+      audio: { id: audioId, type: 'inbound-rtp', kind: 'audio', ssrc: 9, timestamp,
+        jitterBufferDelay: 7000 + timestamp * 2.88, jitterBufferMinimumDelay: 3000 + timestamp * 1.92,
+        jitterBufferTargetDelay: 3200 + timestamp * 2.4, jitterBufferEmittedCount: 96000 + 48 * timestamp }
+    });
+    const first = summarizeWebRtcStats([sample(1000)]);
+    expect(first.receiver?.playout).toBeUndefined();
+    const next = summarizeWebRtcStats([sample(2000)], first);
+    expect(next.receiver).toMatchObject({ averageIntervalJitterBufferDelayMs: 80, playout: {
+      videoMinimumMs: 12, videoTargetMs: 90, audioMs: 60, audioMinimumMs: 40, audioTargetMs: 50
+    } });
+    expect(summarizeWebRtcStats([sample(3000, 'other')], next).receiver?.playout).toEqual({
+      videoMinimumMs: 12, videoTargetMs: 90
+    });
+    expect(summarizeWebRtcStats([sample(2000)], next).receiver?.playout).toBeUndefined();
+    const videoOnly = report({ v: { id: 'v', type: 'inbound-rtp', kind: 'video', timestamp: 3000, ssrc: 8 } });
+    expect(summarizeWebRtcStats([videoOnly, sample(3000)], next).receiver?.playout).toBeUndefined();
+  });
+
   it('distinguishes live capture from encoding drops and reports interval encode cost', () => {
     const values = (timestamp: number, framesEncoded: number, totalEncodeTime: number) => report({
       camera: { id: 'camera', type: 'media-source', kind: 'video', framesPerSecond: 30 },

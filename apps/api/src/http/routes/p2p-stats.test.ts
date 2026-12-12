@@ -200,6 +200,25 @@ describe('screen-share quality uploads', () => {
     }
   });
 
+  it('logs only the permitted playout intervals without RTP identifiers', async () => {
+    const log = vi.spyOn(fixture.app.log, 'info');
+    const { slug } = await fixture.createMeeting();
+    const joined = await fixture.join(slug, 'Diagnostics');
+    const headers = { cookie: cookiePair(joined.headers['set-cookie']), origin: config.publicBaseUrl.origin };
+    const url = `/api/v1/meetings/${slug}/screen-share-quality`;
+    const report = (playout: unknown) => ({ ...payload, role: 'viewer', samples: [{ at: 2000, mode: 'p2p',
+      links: [{ link: 1, transport: 'p2p', rtc: { jitterBufferMs: 48, playout } }] }] });
+    const times = { videoMinimumMs: 12, videoTargetMs: 60, audioMs: 57, audioMinimumMs: 40, audioTargetMs: 40 };
+    const accepted = await fixture.app.inject({ method: 'POST', url, headers, payload: report(times) });
+    expect(accepted.statusCode, accepted.body).toBe(204);
+    const entry = log.mock.calls.find(([row]) => typeof row === 'object' && row !== null
+      && 'event' in row && row.event === 'screen_share_quality');
+    expect(entry?.[0]).toMatchObject({ event: 'screen_share_quality', samples: report(times).samples });
+    for (const extra of [{ audioMs: -1 }, { ssrc: 1234 }, { rtpTimestamp: 54000 }]) {
+      expect((await fixture.app.inject({ method: 'POST', url, headers, payload: report({ ...times, ...extra }) })).statusCode).toBe(400);
+    }
+  });
+
   it('retains completed packetization windows and rejects raw fields inside the aggregate', async () => {
     const log = vi.spyOn(fixture.app.log, 'info');
     const { slug } = await fixture.createMeeting();

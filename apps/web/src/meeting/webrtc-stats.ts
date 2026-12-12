@@ -1,3 +1,5 @@
+import type { ScreenShareRtcQuality } from '@meeting/contracts';
+
 type StatsRecord = Record<string, unknown> & { id?: string; type?: string };
 
 interface VideoFrameCounters {
@@ -17,6 +19,8 @@ interface VideoFrameCounters {
   qpSum?: number;
   frames?: number;
   jitterBufferDelay?: number;
+  jitterBufferMinimumDelay?: number;
+  jitterBufferTargetDelay?: number;
   jitterBufferEmittedCount?: number;
 }
 
@@ -58,6 +62,7 @@ export interface WebRtcMediaStats {
   jitterMs?: number;
   averageJitterBufferDelayMs?: number;
   averageIntervalJitterBufferDelayMs?: number;
+  playout?: ScreenShareRtcQuality['playout'];
   availableOutgoingBitrateMbps?: number;
   /** Encoder-reported instantaneous target; distinct from the RTC estimate. */
   encoderTargetBitrateMbps?: number;
@@ -82,6 +87,7 @@ export interface WebRtcStatsSnapshot {
     inbound?: { bytes: number; timestamp: number };
     outboundFrames?: VideoFrameCounters;
     inboundFrames?: VideoFrameCounters;
+    inboundAudio?: VideoFrameCounters;
     sourceFrames?: VideoFrameCounters;
   };
 }
@@ -191,7 +197,24 @@ export function summarizeWebRtcStats(
     if (bytes !== undefined) counters.inbound = { bytes, timestamp };
     const frames = frameCounters(inbound, timestamp);
     counters.inboundFrames = frames;
+    // Never combine unrelated audio, multiple tracks or different peer reports.
+    const audio = entries.filter(item => item.type === 'inbound-rtp' && mediaKind(item) === 'audio'
+      && item.transportId === inbound.transportId);
+    if (audio.length === 1) counters.inboundAudio = frameCounters(audio[0], numberValue(audio[0].timestamp) ?? sampledAt);
+    const playout = compact({
+      videoMinimumMs: intervalMilliseconds(frames, previous?.counters.inboundFrames,
+        'jitterBufferMinimumDelay', 'jitterBufferEmittedCount'),
+      videoTargetMs: intervalMilliseconds(frames, previous?.counters.inboundFrames,
+        'jitterBufferTargetDelay', 'jitterBufferEmittedCount'),
+      audioMs: counters.inboundAudio && intervalMilliseconds(counters.inboundAudio, previous?.counters.inboundAudio,
+        'jitterBufferDelay', 'jitterBufferEmittedCount'),
+      audioMinimumMs: counters.inboundAudio && intervalMilliseconds(counters.inboundAudio, previous?.counters.inboundAudio,
+        'jitterBufferMinimumDelay', 'jitterBufferEmittedCount'),
+      audioTargetMs: counters.inboundAudio && intervalMilliseconds(counters.inboundAudio, previous?.counters.inboundAudio,
+        'jitterBufferTargetDelay', 'jitterBufferEmittedCount')
+    });
     receiver = compact({
+      playout: Object.keys(playout).length ? playout : undefined,
       ...connection,
       codec: codecName(byId.get(stringValue(inbound.codecId) ?? '')),
       codecProfile: h264Profile(byId.get(stringValue(inbound.codecId) ?? '')),
@@ -258,6 +281,8 @@ function frameCounters(value: StatsRecord, timestamp: number): VideoFrameCounter
     qpSum: numberValue(value.qpSum),
     frames: numberValue(value.frames),
     jitterBufferDelay: numberValue(value.jitterBufferDelay),
+    jitterBufferMinimumDelay: numberValue(value.jitterBufferMinimumDelay),
+    jitterBufferTargetDelay: numberValue(value.jitterBufferTargetDelay),
     jitterBufferEmittedCount: numberValue(value.jitterBufferEmittedCount)
   };
 }
@@ -287,7 +312,7 @@ function frameRate(current: VideoFrameCounters, previous: VideoFrameCounters | u
 }
 
 function intervalMilliseconds(current: VideoFrameCounters, previous: VideoFrameCounters | undefined,
-  total: 'totalEncodeTime' | 'totalDecodeTime' | 'totalAssemblyTime' | 'jitterBufferDelay',
+  total: 'totalEncodeTime' | 'totalDecodeTime' | 'totalAssemblyTime' | 'jitterBufferDelay' | 'jitterBufferMinimumDelay' | 'jitterBufferTargetDelay',
   count: 'framesEncoded' | 'framesDecoded' | 'decodeTimeSamples' | 'framesAssembledFromMultiplePackets' | 'jitterBufferEmittedCount'): number | undefined {
   return averageMilliseconds(frameDelta(current, previous, total), frameDelta(current, previous, count));
 }

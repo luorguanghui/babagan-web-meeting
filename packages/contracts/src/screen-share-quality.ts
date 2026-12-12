@@ -102,6 +102,11 @@ const RtcQualitySchema = Type.Object({
   rttMs: optionalNumber(),
   jitterMs: optionalNumber(),
   jitterBufferMs: optionalNumber(),
+  playout: Type.Optional(Type.Object({
+    matchedVideoTargetMs: Type.Optional(Type.Integer({ minimum: 0, maximum: 4000 })),
+    videoMinimumMs: optionalNumber(), videoTargetMs: optionalNumber(),
+    audioMs: optionalNumber(), audioMinimumMs: optionalNumber(), audioTargetMs: optionalNumber()
+  }, { additionalProperties: false })),
   candidateType: Type.Optional(textEnum('host', 'srflx', 'prflx', 'relay')),
   relayProtocol: Type.Optional(textEnum('udp', 'tcp', 'tls'))
 }, { additionalProperties: false });

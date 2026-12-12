@@ -394,6 +394,37 @@ describe('p2p viewer controller', () => {
     + 'm=audio 0 UDP/TLS/RTP/SAVPF 111\r\na=bundle-only\r\na=msid:babagan-screen screen-audio\r\n'
     + 'a=ssrc:200 msid:babagan-screen screen-audio\r\nm=application 0 UDP/DTLS/SCTP webrtc-datachannel\r\n';
 
+  it('matches native AV1 video to the shared Opus timeline on capable Android receivers', async () => {
+    class Receiver {
+      get jitterBufferTarget(): number | null { return null; }
+      set jitterBufferTarget(_value: number | null) {}
+      getSynchronizationSources() { return []; }
+    }
+    vi.stubGlobal('RTCRtpReceiver', Receiver);
+    vi.stubGlobal('MediaStream', class {
+      tracks: FakeTrack[] = [];
+      addTrack(track: FakeTrack) { this.tracks.push(track); }
+      getTracks() { return this.tracks; }
+    });
+    const { controller } = makeHarness({ preserveScreenAudioSync: true, attachRemoteControl: () => vi.fn() });
+    const offer = advertiseRemoteControl(sharedScreenOffer
+      .replace('a=ssrc:100', 'a=rtpmap:96 AV1/90000\r\na=ssrc:100')
+      .replace('a=bundle-only', 'a=bundle-only\r\na=rtpmap:111 OPUS/48000/2'));
+    await controller.acceptOffer('sharer-1', offer, 'meeting');
+    const pc = FakeRTCPeerConnection.instances[0];
+    const video = { track: new FakeTrack('video'), jitterBufferTarget: null };
+    const audio = { track: new FakeTrack('audio'), jitterBufferTarget: null };
+    for (const receiver of [audio, video]) {
+      pc.ontrack?.({ track: receiver.track, receiver, streams: [makeStream()] } as unknown as RTCTrackEvent);
+    }
+    expect(video.jitterBufferTarget).toBeGreaterThan(0);
+    expect(controller.getStream()?.getTracks()).toEqual([audio.track, video.track]);
+    expect((await controller.getQualitySource())?.matchedVideoTargetMs).toBe(video.jitterBufferTarget);
+    expect(audio.jitterBufferTarget).toBeNull();
+    controller.close();
+    expect(video.jitterBufferTarget).toBeNull();
+  });
+
   it.each(['video', 'audio'] as const)('keeps Android meeting A/V synchronized with idle control and %s first', async first => {
     const { controller, signaling } = makeHarness({
       preserveScreenAudioSync: true, preferEfficientAv1: true,

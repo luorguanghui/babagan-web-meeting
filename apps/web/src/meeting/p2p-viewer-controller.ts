@@ -11,6 +11,7 @@ import type { ProjectStats } from './software-media/encoder.js';
 
 import { inspectP2pMediaHealth, normalizedIpAddress, type P2pMediaHealth } from './p2p-media-health.js';
 import { InteractiveVideoPlayout } from './interactive-video-playout.js';
+import { AndroidScreenPlayout, supportsAndroidScreenPlayout } from './android-screen-playout.js';
 import type { ClientHost } from '../client/host-bridge.js';
 import { NativeScreenPeer, offersNativeRtpVideo, windowsScreenReceiver, type ViewerControlChannel,
   type ViewerControlPeer } from './native-screen-peer.js';
@@ -88,7 +89,7 @@ export interface P2pViewerControllerDependencies {
   isRemoteControlEngaged?: (peer: ViewerControlPeer) => boolean;
   /** Check AV1 decoding performance before accepting screen video on Android. */
   preferEfficientAv1?: boolean;
-  /** Keep the sender's A/V sync group even when screen control is available. */
+  /** Synchronize Android meeting audio with the screen even when control is available. */
   preserveScreenAudioSync?: boolean;
   /** WebView2 can use WebCodecs when its native RTP answer rejects HEVC. */
   preferHevcDataChannel?: boolean;
@@ -180,6 +181,7 @@ interface ViewerPcSession {
   videoTrack?: MediaStreamTrack;
   videoReceiver?: RTCRtpReceiver;
   interactivePlayout?: InteractiveVideoPlayout;
+  androidPlayout?: AndroidScreenPlayout;
   stopHealthMonitor?: () => void;
   lastBytesReceived: number;
   lastFramesDecoded: number;
@@ -470,12 +472,15 @@ export class P2pViewerController {
           }
         } catch { this.clearControlChannels(session); motionChannel = undefined; }
       }
-      // Full-screen offers include a control channel even for passive viewers.
-      // Splitting the MSID prevents WebRTC from realigning audio after a video stall.
-      const playbackSdp = !native && !this.preserveScreenAudioSync && session.rtpVideoEncoder === 'nvenc'
+      // A control channel alone doesn't imply active control. Android either follows
+      // the measured Opus clock or retains WebRTC sync on unsupported receivers.
+      const canMatch = this.preserveScreenAudioSync && hasActiveMedia(sdp, 'audio', true)
+        && supportsAndroidScreenPlayout(sdp);
+      const playbackSdp = !native && (!this.preserveScreenAudioSync || canMatch) && session.rtpVideoEncoder === 'nvenc'
         && session.controlChannel && session.iceTransportPolicy === 'all'
         ? withIndependentNativeScreenAudio(sdp) : sdp;
       session.independentScreenAudio = playbackSdp !== sdp;
+      if (session.independentScreenAudio && canMatch) session.androidPlayout = new AndroidScreenPlayout();
       session.synchronizedScreenAudio = !session.independentScreenAudio && hasActiveMedia(playbackSdp, 'audio', true);
       await session.pc.setRemoteDescription({ type: 'offer', sdp: playbackSdp });
       if (!this.ownsSession(session)) return;
@@ -818,7 +823,8 @@ export class P2pViewerController {
         iceServerUnreachableErrors: session.iceServerUnreachableErrors,
         remoteCandidateErrors: session.remoteCandidateErrors
       },
-      report, project: session.project?.getStats(), rtpVideoEncoder: session.rtpVideoEncoder
+      report, project: session.project?.getStats(), rtpVideoEncoder: session.rtpVideoEncoder,
+      matchedVideoTargetMs: session.androidPlayout?.requestedVideoMs
     };
   }
 
@@ -1027,6 +1033,7 @@ export class P2pViewerController {
     }
     if (session.independentScreenAudio) {
       // Keep one playback stream while the RTCRtpReceivers keep their separate sync groups.
+      if (event.receiver) session.androidPlayout?.attach(event.receiver);
       session.stream ??= new MediaStream();
       session.stream.addTrack(track);
     } else if (event.streams.length > 0) {
@@ -1040,7 +1047,8 @@ export class P2pViewerController {
     if (track.kind === 'video') {
       session.interactivePlayout?.reset();
       session.videoReceiver = event.receiver;
-      session.interactivePlayout = event.receiver && new InteractiveVideoPlayout(event.receiver);
+      session.interactivePlayout = !session.androidPlayout && event.receiver
+        ? new InteractiveVideoPlayout(event.receiver) : undefined;
       this.watchVideoMedia(session, track);
     }
   }
@@ -1059,7 +1067,8 @@ export class P2pViewerController {
   private async sampleMediaHealth(session: ViewerPcSession): Promise<void> {
     if (!this.ownsSession(session) || session.fallbackPending || session.nativeVideoRejected) return;
     try {
-      const health = this.inspectMediaHealth(session, await session.pc.getStats());
+      const report = await session.pc.getStats();
+      const health = this.inspectMediaHealth(session, report);
       const project = session.project?.getStats();
       if (project) { health.bytesReceived = project.receivedBytes; health.framesDecoded = project.decodedFrames; }
       if (!this.ownsSession(session) || session.fallbackPending) return;
@@ -1078,6 +1087,7 @@ export class P2pViewerController {
         }
         return;
       }
+      if (!project && hasDecodedVideo) session.androidPlayout?.observe(report);
       session.interactivePlayout?.observe(!project && hasDecodedVideo
         && (!session.synchronizedScreenAudio || session.pc instanceof NativeScreenPeer)
         && this.isRemoteControlEngaged?.(session.pc) === true, health);
@@ -1946,6 +1956,7 @@ export class P2pViewerController {
   private closePc(session: ViewerPcSession): void {
     void session.project?.close();
     if (session.pcClosed) return;
+    session.androidPlayout?.reset();
     if (this.sharerIdentity && session.generation) this.signaling.releasePunch?.(this.sharerIdentity, session.generation,
       session.recoveringPeer ? session.recoveryReason : undefined);
     session.pcClosed = true;
