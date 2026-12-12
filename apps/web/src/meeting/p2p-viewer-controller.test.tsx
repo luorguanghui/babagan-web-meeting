@@ -164,6 +164,7 @@ function makeHarness(options: {
   turnProvider?: 'coturn';
   now?: () => number;
   preferEfficientAv1?: boolean;
+  preserveScreenAudioSync?: boolean;
   preferHevcDataChannel?: boolean;
   attachRemoteControl?: P2pViewerControllerDependencies['attachRemoteControl'];
   isRemoteControlEngaged?: P2pViewerControllerDependencies['isRemoteControlEngaged'];
@@ -179,6 +180,7 @@ function makeHarness(options: {
     isRemoteControlEngaged: options.isRemoteControlEngaged,
     getPlaybackElement: options.getPlaybackElement,
     preferEfficientAv1: options.preferEfficientAv1,
+    preserveScreenAudioSync: options.preserveScreenAudioSync,
     preferHevcDataChannel: options.preferHevcDataChannel,
     createPeerConnection: (servers, policy) => {
       const pc = new FakeRTCPeerConnection({ iceServers: servers, iceTransportPolicy: policy });
@@ -391,6 +393,28 @@ describe('p2p viewer controller', () => {
     + 'm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=ssrc:100 msid:babagan-screen screen-video\r\n'
     + 'm=audio 0 UDP/TLS/RTP/SAVPF 111\r\na=bundle-only\r\na=msid:babagan-screen screen-audio\r\n'
     + 'a=ssrc:200 msid:babagan-screen screen-audio\r\nm=application 0 UDP/DTLS/SCTP webrtc-datachannel\r\n';
+
+  it.each(['video', 'audio'] as const)('keeps Android meeting A/V synchronized with idle control and %s first', async first => {
+    const { controller, signaling } = makeHarness({
+      preserveScreenAudioSync: true, preferEfficientAv1: true,
+      attachRemoteControl: () => vi.fn(), isRemoteControlEngaged: () => false,
+      onPcCreated: pc => pc.createAnswer.mockResolvedValue({ type: 'answer',
+        sdp: 'v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n' })
+    });
+    const offer = advertiseRemoteControl(sharedScreenOffer);
+    await controller.acceptOffer('sharer-1', offer, 'meeting');
+    const pc = FakeRTCPeerConnection.instances[0];
+    expect(pc.remoteDescription?.sdp).toBe(offer);
+    expect(pc.createDataChannel).toHaveBeenCalledWith(REMOTE_CONTROL_CHANNEL, REMOTE_CONTROL_CHANNEL_OPTIONS);
+    expect(hasRemoteControl(vi.mocked(signaling.sendAnswer).mock.calls[0][1])).toBe(true);
+    const stream = makeStream();
+    pc.fireTrack(first, stream).unmute();
+    pc.fireTrack(first === 'video' ? 'audio' : 'video', stream).unmute();
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(controller.getStream()).toBe(stream);
+    expect(controller.getState()).toBe('p2p');
+    controller.close();
+  });
 
   it.each(['video', 'audio'] as const)('plays native remote video independently with the %s track arriving first', async (first) => {
     vi.stubGlobal('MediaStream', class {

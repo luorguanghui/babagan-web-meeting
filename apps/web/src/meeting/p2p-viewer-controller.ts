@@ -88,6 +88,8 @@ export interface P2pViewerControllerDependencies {
   isRemoteControlEngaged?: (peer: ViewerControlPeer) => boolean;
   /** Check AV1 decoding performance before accepting screen video on Android. */
   preferEfficientAv1?: boolean;
+  /** Keep the sender's A/V sync group even when screen control is available. */
+  preserveScreenAudioSync?: boolean;
   /** WebView2 can use WebCodecs when its native RTP answer rejects HEVC. */
   preferHevcDataChannel?: boolean;
   /** Accept the legacy screen-media DataChannels in addition to RTP. */
@@ -253,6 +255,7 @@ interface DirectRetry {
 export class P2pViewerController {
   private readonly allowProjectMedia: boolean;
   private readonly preferEfficientAv1: boolean;
+  private readonly preserveScreenAudioSync: boolean;
   private readonly preferHevcDataChannel: boolean;
   private readonly onProjectMediaError?: (message: string) => void;
   private readonly getPlaybackElement?: () => HTMLVideoElement | null;
@@ -309,6 +312,7 @@ export class P2pViewerController {
     this.onFallback = dependencies.onFallback;
     this.allowProjectMedia = dependencies.allowProjectMedia ?? true;
     this.preferEfficientAv1 = dependencies.preferEfficientAv1 ?? false;
+    this.preserveScreenAudioSync = dependencies.preserveScreenAudioSync ?? false;
     this.preferHevcDataChannel = dependencies.preferHevcDataChannel ?? false;
     this.onProjectMediaError = dependencies.onProjectMediaError;
     this.getPlaybackElement = dependencies.getPlaybackElement;
@@ -466,7 +470,10 @@ export class P2pViewerController {
           }
         } catch { this.clearControlChannels(session); motionChannel = undefined; }
       }
-      const playbackSdp = !native && session.rtpVideoEncoder === 'nvenc' && session.controlChannel && session.iceTransportPolicy === 'all'
+      // Full-screen offers include a control channel even for passive viewers.
+      // Splitting the MSID prevents WebRTC from realigning audio after a video stall.
+      const playbackSdp = !native && !this.preserveScreenAudioSync && session.rtpVideoEncoder === 'nvenc'
+        && session.controlChannel && session.iceTransportPolicy === 'all'
         ? withIndependentNativeScreenAudio(sdp) : sdp;
       session.independentScreenAudio = playbackSdp !== sdp;
       session.synchronizedScreenAudio = !session.independentScreenAudio && hasActiveMedia(playbackSdp, 'audio', true);

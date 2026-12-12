@@ -2210,6 +2210,30 @@ describe('P2P-first screen sharing in the room', () => {
     expect(screen.getByRole('button', { name: 'Share screen' })).toBeEnabled();
   });
 
+  it.each([
+    ['Android', 'babagan-screen'],
+    ['Windows NT', 'babagan-screen-audio']
+  ])('selects the meeting audio sync group for %s with remote control advertised', async (agent, group) => {
+    vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue(`Mozilla/5.0 (${agent})`);
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL) => String(input).includes('/ice-servers')
+      ? Response.json({ iceServers: [], turnProvider: 'coturn' })
+      : Response.json({ available: false, publication: null }));
+    vi.stubGlobal('RTCPeerConnection', class extends PageFakePc {
+      addEventListener = vi.fn();
+      removeEventListener = vi.fn();
+      createDataChannel(label: string) { return Object.assign(new EventTarget(), { label, close: vi.fn() }); }
+    });
+    const signaling = fakeSignalingClient();
+    renderP2pRoom({ createSignalingClient: signaling.factory, shareControllerFactory: fakeShareControllerFactory });
+    const offer = 'v=0\r\na=x-babagan-rtp-video-encoder:nvenc\r\na=x-babagan-remote-control:1\r\n'
+      + 'm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=msid:babagan-screen screen-video\r\n'
+      + 'm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=msid:babagan-screen screen-audio\r\n'
+      + 'm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n';
+    await act(async () => signaling.offer('sharer-1', offer, 'meeting', 'coturn'));
+    await waitFor(() => expect(signaling.client.sendAnswer).toHaveBeenCalled());
+    expect(PageFakePc.instances[0].remoteDescription?.sdp).toContain(`a=msid:${group} screen-audio\r\n`);
+  });
+
   it('closes the viewer P2P session when the sharer leaves the room', async () => {
     PageFakePc.instances = [];
     let resolveIce!: (response: Response) => void;

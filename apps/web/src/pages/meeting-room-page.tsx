@@ -740,10 +740,13 @@ export function MeetingRoomPage({
     const ensureController = (): P2pViewerController | undefined => {
       if (iceConfiguration === undefined) return undefined;
       if (viewerP2pRef.current === undefined) {
+        const platform = getClientSnapshot().host?.platform;
+        const androidBrowser = /\bAndroid\b/i.test(navigator.userAgent);
         const viewerController = new P2pViewerController(signaling, iceConfiguration.iceServers, {
           getPlaybackElement: () => screenPlaybackRef.current,
-          preferEfficientAv1: /\bAndroid\b/i.test(navigator.userAgent),
-          preferHevcDataChannel: getClientSnapshot().host?.platform === 'windows',
+          preferEfficientAv1: androidBrowser,
+          preserveScreenAudioSync: platform === 'android' || (!platform && androidBrowser),
+          preferHevcDataChannel: platform === 'windows',
           attachRemoteControl: (channel, pc, getStream, options) => remoteViewer.attach(channel, pc, getStream, options),
           isRemoteControlEngaged: remoteViewer.isEngagedOn,
           onProjectMediaError: setProjectMediaError,
