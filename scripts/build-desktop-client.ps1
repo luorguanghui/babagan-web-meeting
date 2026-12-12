@@ -205,6 +205,7 @@ $webViewReferences = @("/reference:$(Join-Path $payload 'Microsoft.Web.WebView2.
 $wpf = Join-Path (Split-Path $compiler) 'WPF'
 $automationReferences = @("/reference:$(Join-Path $wpf 'UIAutomationClient.dll')", "/reference:$(Join-Path $wpf 'UIAutomationTypes.dll')")
 $personalDevices = Join-Path $source 'PersonalDevices.cs'
+$virtualDisplay = Join-Path $source 'VirtualDisplay.cs'
 $physicalWeb = Join-Path $source 'PhysicalWebConnection.cs'
 $secureCaptureSrc = Join-Path $source 'native/Babagan.SecureCapture.cpp'
 $secureCaptureObj = Join-Path $buildRoot 'Babagan.SecureCapture.obj'
@@ -227,7 +228,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Desktop privileged service build failed.' }
 if ($LASTEXITCODE -ne 0) { throw 'Desktop privileged agent build failed.' }
 & $compiler @options "/out:$(Join-Path $payload 'Babagan.exe')" @minimal (Join-Path $source 'Bootstrap.cs')
 if ($LASTEXITCODE -ne 0) { throw 'Desktop bootstrap build failed.' }
-& $compiler @options @webViewReferences @automationReferences "/out:$(Join-Path $payload 'Babagan.Client.exe')" "/resource:$key,update-key.json" "/resource:$(Join-Path $source 'runtime-artifacts.json'),webview-runtime.json" $serviceRevisionResource $pickerResource @common @remoteControl $displayPicker $shellIdentity $desktopTray $desktopTaskbar $playerWindow $personalDevices $physicalWeb (Join-Path $source 'PersonalDeviceWindow.cs') (Join-Path $source 'Helper.cs') (Join-Path $source 'P2pTransport.cs') (Join-Path $source 'NativeScreenReceiver.cs') (Join-Path $source 'Client.cs')
+& $compiler @options @webViewReferences @automationReferences "/out:$(Join-Path $payload 'Babagan.Client.exe')" "/resource:$key,update-key.json" "/resource:$(Join-Path $source 'runtime-artifacts.json'),webview-runtime.json" $serviceRevisionResource $pickerResource @common @remoteControl $displayPicker $shellIdentity $desktopTray $desktopTaskbar $playerWindow $personalDevices $virtualDisplay $physicalWeb (Join-Path $source 'PersonalDeviceWindow.cs') (Join-Path $source 'Helper.cs') (Join-Path $source 'P2pTransport.cs') (Join-Path $source 'NativeScreenReceiver.cs') (Join-Path $source 'Client.cs')
 if ($LASTEXITCODE -ne 0) { throw 'Desktop client build failed.' }
 if (-not $SkipTests) {
   $test = Join-Path $buildRoot 'WebRtcFirewallTests.exe'
@@ -276,6 +277,11 @@ if (-not $SkipTests) {
   if ($LASTEXITCODE -ne 0) { throw 'Personal device tests did not compile.' }
   & $test $buildRoot
   if ($LASTEXITCODE -ne 0) { throw 'Personal device tests failed.' }
+  $test = Join-Path $buildRoot 'VirtualDisplayTests.exe'
+  & $compiler /nologo /target:exe /platform:x64 /utf8output /reference:System.Windows.Forms.dll /reference:System.Drawing.dll "/out:$test" $virtualDisplay (Join-Path $source 'VirtualDisplayTests.cs')
+  if ($LASTEXITCODE -ne 0) { throw 'Virtual display tests did not compile.' }
+  & $test
+  if ($LASTEXITCODE -ne 0) { throw 'Virtual display lifecycle tests failed.' }
   $test = Join-Path $buildRoot 'RemoteControlTests.exe'
   & $compiler /nologo /target:exe /platform:x64 /utf8output /main:Babagan.RemoteControlTests /reference:System.Core.dll /reference:System.ServiceProcess.dll /reference:System.Web.Extensions.dll /reference:System.IO.Compression.dll /reference:System.Windows.Forms.dll /reference:System.Drawing.dll "/out:$test" (Join-Path $source 'Package.cs') @remoteControl (Join-Path $source 'Agent.cs') (Join-Path $source 'RemoteControlTests.cs')
   if ($LASTEXITCODE -ne 0) { throw 'Remote control tests compilation failed.' }

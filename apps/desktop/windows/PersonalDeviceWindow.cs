@@ -3,7 +3,6 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Threading.Tasks;
-using System.Windows.Forms;
 
 namespace Babagan {
   internal sealed partial class MeetingWindow {
@@ -28,13 +27,13 @@ namespace Babagan {
 
     sealed class PersonalCapture {
       internal readonly string AccountId, DeviceId, SessionId;
-      internal readonly Screen Monitor;
+      internal readonly PersonalDisplay Display;
       internal readonly PersonalHostLease Authorization;
       internal bool GrantRequested, InputSuspended;
       internal DesktopActivityNotice Notice;
 
-      internal PersonalCapture(string accountId, string deviceId, string sessionId, Screen monitor, PersonalHostLease authorization) {
-        AccountId = accountId; DeviceId = deviceId; SessionId = sessionId; Monitor = monitor; Authorization = authorization;
+      internal PersonalCapture(string accountId, string deviceId, string sessionId, PersonalDisplay display, PersonalHostLease authorization) {
+        AccountId = accountId; DeviceId = deviceId; SessionId = sessionId; Display = display; Authorization = authorization;
       }
 
       internal bool Matches(string accountId, string deviceId) {
@@ -115,10 +114,6 @@ namespace Babagan {
       throw new InvalidDataException();
     }
 
-    static Screen PersonalMonitor() {
-      return Environment.UserInteractive && SystemInformation.ScreenOrientation == ScreenOrientation.Angle0 ? SoleMonitor() : null;
-    }
-
     bool PersonalEnvironmentReady() {
       return !closing && captureDocumentReady && !joined && !enablingService && helper.Available;
     }
@@ -129,12 +124,17 @@ namespace Babagan {
       return personalDesktop.CanAccess(RemoteInput.IsOrdinaryDesktop, PersonalSecureDesktopReady);
     }
 
+    DisplayOutput ReadPersonalDisplay() {
+      return WindowsDisplay.Read(personalDesktop.Suspended && PersonalSecureDesktopReady);
+    }
+
     object PersonalStatus(string accountId, string deviceId) {
       var enrolled = personalApprovals.Contains(accountId, deviceId);
       return new {
         enrolled,
-        ready = enrolled && PersonalEnvironmentReady() && PersonalMonitor() != null && CanAccessPersonalDesktop()
-          && (personalCapture != null ? personalCapture.Matches(accountId, deviceId) : !helper.CaptureActive),
+        ready = enrolled && PersonalEnvironmentReady() && CanAccessPersonalDesktop()
+          && (personalCapture != null ? personalCapture.Matches(accountId, deviceId)
+            : !helper.CaptureActive && WindowsDisplay.CanStart(ReadPersonalDisplay())),
         privileged = privilegedHost.Connected
       };
     }
@@ -163,7 +163,7 @@ namespace Babagan {
       personalDecision = pending;
       try {
         personalConsent = new DesktopConsentNotice(this, "启用个人设备连接？",
-          "当前客户端打开并登录此账号时，同账号已授权设备可连接查看和操作屏幕，并交换纯文本剪贴板。连接时本机会显示停止按钮和可用快捷键。Windows 将单独确认管理员远控安装。",
+          "当前客户端打开并登录此账号时，同账号已授权设备可查看、操作屏幕并交换剪贴板。已安装虚拟显示驱动时，关屏后可临时创建显示器。连接时显示停止按钮和可用快捷键。Windows 将单独确认管理员远控安装。",
           "允许个人设备连接", "取消", () => FinishPersonalConsent(true), () => FinishPersonalConsent(false),
           "账号  " + username, "Babagan · 个人设备");
         personalConsent.Show();
@@ -190,18 +190,22 @@ namespace Babagan {
     }
 
     async Task<object> RequestPersonalCapture(string accountId, string deviceId, string sessionId, string ticket) {
-      var monitor = PersonalMonitor();
-      if (!PersonalEnvironmentReady() || monitor == null || personalEnrollment != null || personalCapture != null
+      if (!PersonalEnvironmentReady() || personalEnrollment != null || personalCapture != null
           || helper.CaptureActive || !CanAccessPersonalDesktop() || !personalApprovals.Contains(accountId, deviceId))
         throw new InvalidOperationException();
 
+      var initial = ReadPersonalDisplay();
+      if (!WindowsDisplay.CanStart(initial)) throw new InvalidOperationException();
+      var display = new PersonalDisplay(initial, ReadPersonalDisplay, WindowsDisplay.Acquire, 4000);
       var authorization = new PersonalHostLease(() => personalClock.ElapsedMilliseconds, ticket, (renewal, proof, cancellation) => renewal
         ? PersonalDeviceVerification.RenewHost(accountId, deviceId, sessionId, proof, cancellation)
         : PersonalDeviceVerification.VerifyHost(accountId, deviceId, sessionId, proof, cancellation));
-      var active = personalCapture = new PersonalCapture(accountId, deviceId, sessionId, monitor, authorization);
+      var active = personalCapture = new PersonalCapture(accountId, deviceId, sessionId, display, authorization);
       var granted = false;
       try {
-        if (!await authorization.Verify() || !IsCurrentPersonalCapture(active) || !CanAccessPersonalDesktop())
+        Func<bool> authorized = () => personalCapture == active && authorization.Active && PersonalEnvironmentReady()
+          && CanAccessPersonalDesktop() && personalApprovals.Contains(accountId, deviceId) && !helper.CaptureActive;
+        if (!await authorization.Verify() || !await display.Prepare(authorized) || !authorized() || !display.Matches())
           throw new InvalidOperationException();
 
         active.Notice = new DesktopActivityNotice(this);
@@ -228,7 +232,9 @@ namespace Babagan {
     }
 
     bool PersonalMonitorMatches(PersonalCapture active) {
-      return personalDesktop.MonitorMatches(RemoteInput.IsOrdinaryDesktop, () => SameMonitor(active.Monitor, PersonalMonitor()));
+      // Hotplug emits display notifications before Windows publishes the new
+      // primary target. Prepare performs its own identity check before capture.
+      return active.Display.Preparing || personalDesktop.MonitorMatches(RemoteInput.IsOrdinaryDesktop, active.Display.Matches);
     }
 
     bool PersonalSharing() {
@@ -274,13 +280,15 @@ namespace Babagan {
       if (!joined && !personalTransport.InUse) p2p.Reset(null);
       personalCapture = null;
       captureStartup.Stop();
-      active.Authorization.Dispose();
-      remoteControl.Stop();
-      if (active.Notice != null) active.Notice.Dispose();
-      if (active.GrantRequested) {
-        helper.RevokeCapture(active.SessionId);
-        if (helper.CaptureActiveFor(active.SessionId)) RecoverRevokedCapture(active.SessionId);
-      }
+      try {
+        active.Authorization.Dispose();
+        remoteControl.Stop();
+        if (active.Notice != null) active.Notice.Dispose();
+        if (active.GrantRequested) {
+          helper.RevokeCapture(active.SessionId);
+          if (helper.CaptureActiveFor(active.SessionId)) RecoverRevokedCapture(active.SessionId);
+        }
+      } finally { active.Display.Dispose(); }
       updater.ActivityChanged();
       Reply(new { v = 1, @event = "capture.ended", sessionId = active.SessionId });
     }
