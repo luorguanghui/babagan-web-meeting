@@ -190,9 +190,14 @@
 }
 
 .meeting-room.meeting-room .meeting-controls .meeting-quick-popover {
-  left: 50%;
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  transform: none;
+  transform-origin: bottom center;
+  color: var(--text-primary);
+  grid-template-columns: minmax(0, 1fr);
   width: min(22rem, calc(100vw - 24px));
-  max-height: min(36rem, calc(100dvh - 136px));
   border-color: var(--border-subtle);
   border-radius: 18px;
   background: var(--bg-surface);
@@ -283,8 +288,6 @@
   }
   .meeting-room.meeting-room .meeting-controls .meeting-primary-actions button:hover:not(:disabled) { background: transparent; box-shadow: none; }
   .meeting-room.meeting-room .meeting-controls .meeting-primary-actions button:hover:not(:disabled) .meeting-action-icon { filter: brightness(0.97); }
-  .meeting-room.meeting-room .meeting-controls .meeting-quick-popover { max-height: calc(100dvh - 144px); }
-  .meeting-room.meeting-room .meeting-controls:has(.meeting-resume-audio) .meeting-quick-popover { max-height: calc(100dvh - 200px); }
 }
 @media (max-width: 1000px) and (max-height: 500px) {
   .meeting-room.meeting-room .meeting-controls.meeting-control-dock { min-height: 76px; padding-block: 5px max(5px, env(safe-area-inset-bottom)); }

@@ -171,8 +171,8 @@
 }
 
 .personal-enrollment[data-status='pending'] .personal-enrollment-icon {
-  background: #FFEBD5;
-  color: var(--accent);
+  background: var(--bg-soft);
+  color: var(--accent-strong);
 }
 
 .personal-enrollment h2 {
@@ -354,8 +354,7 @@
 }
 
 .personal-device-icon[data-online='true'] {
-  background: var(--bg-apricot);
-  color: var(--accent);
+  color: var(--text-primary);
 }
 
 .personal-device-info {
@@ -543,8 +542,15 @@
   border-radius: .85rem;
 }
 .personal-session .remote-control-bar .remote-control-active-label { display: none; }
-.personal-session-settings { --panel-width: 26rem; --mobile-status-height: 0px; }
-.personal-session-settings .meeting-drawer { width: min(100%, var(--panel-width)); }
+.personal-session-settings { position: fixed; inset: 0; z-index: 40; --panel-width: 26rem; --mobile-status-height: 0px; }
+.personal-session-settings .meeting-drawer {
+  width: min(100%, var(--panel-width));
+  box-shadow: var(--shadow-md);
+  max-height: 100dvh;
+}
+.personal-session-settings .meeting-drawer-backdrop { background: #231b162e; }
+.personal-session-settings .meeting-drawer-header { min-height: 64px; padding: 10px 20px; }
+.personal-session-settings .meeting-drawer-header h2 { font-size: 1.05rem; }
 .personal-resolution-settings { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .5rem 1rem; align-items: center; padding: 0 24px 1rem; }
 
 .personal-remote-log {
@@ -636,11 +642,6 @@
   .personal-session .remote-control-console .remote-control-bar[data-has-fullscreen-button] > button > span:not(.t-ico) {
     display: none;
   }
-  .personal-session .remote-control-console .remote-control-tool-panel {
-    inset: 0 calc(100% + 8px) auto auto;
-    width: min(19rem, 44vw);
-    max-height: 68dvh;
-  }
 }
 
 .app-personal-active { font-size: .84rem; align-self: center; }
@@ -651,6 +652,12 @@
   .personal-device { display: grid; grid-template-columns: auto minmax(0, 1fr); }
   .personal-device .personal-actions { grid-column: 1 / -1; justify-content: flex-end; }
   .personal-session { padding: .75rem; }
-  .personal-session-settings .meeting-drawer { bottom: env(safe-area-inset-bottom); max-height: 85dvh; width: 100%; }
+  .personal-session-settings .meeting-drawer {
+    inset: auto 0 0;
+    max-height: calc(100dvh - max(12px, env(safe-area-inset-top)));
+    padding-bottom: env(safe-area-inset-bottom);
+    border-radius: 18px 18px 0 0;
+    width: 100%;
+  }
   .personal-resolution-settings { padding-inline: 20px; }
 }

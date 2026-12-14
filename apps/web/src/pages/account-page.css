@@ -182,15 +182,7 @@
   color: var(--text-secondary);
 }
 
-.account-tile-icon[data-tone='amber'] {
-  background: var(--bg-apricot);
-  color: var(--accent);
-}
-
-.account-tile-icon[data-tone='soft'] {
-  background: #FFF1E2;
-  color: var(--accent-strong);
-}
+.account-quick-tile:hover .account-tile-icon { color: var(--accent-strong); }
 
 .account-tile-copy {
   display: grid;
@@ -306,6 +298,25 @@
 }
 
 /* Sign-in / Register Native Card */
+.account-page[data-auth] {
+  max-width: 508px;
+  padding-top: clamp(28px, 12dvh, 112px);
+  grid-template-columns: minmax(0, 1fr);
+}
+.account-page[data-auth] .account-header { text-align: center; }
+.account-status-card[aria-busy] { justify-items: center; }
+.account-status-card[aria-busy] p { display: flex; align-items: center; gap: 10px; }
+.account-status-card[aria-busy] p::before {
+  content: '';
+  width: 14px;
+  height: 14px;
+  border: 2px solid var(--border-strong);
+  border-top-color: var(--accent);
+  border-radius: 50%;
+  animation: account-check .8s linear infinite;
+}
+@keyframes account-check { to { transform: rotate(1turn); } }
+
 .account-auth-card {
   max-width: 460px;
   display: grid;
@@ -314,6 +325,8 @@
 }
 
 .account-mode-switch {
+  isolation: isolate;
+  position: relative;
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 4px;
@@ -322,6 +335,19 @@
   border-radius: 12px;
   background: var(--bg-soft);
 }
+
+.account-mode-switch::before {
+  content: '';
+  position: absolute;
+  inset: 4px auto 4px 4px;
+  width: calc(50% - 6px);
+  background: var(--bg-surface);
+  border-radius: 9px;
+  box-shadow: var(--shadow-sm);
+  z-index: -1;
+  transition: transform 220ms var(--ease-out);
+}
+.account-mode-switch:has(:last-child.is-active)::before { transform: translateX(calc(100% + 4px)); }
 
 .account-mode-tab {
   display: inline-flex;
@@ -346,9 +372,6 @@
 }
 
 .account-mode-tab.is-active {
-  background: var(--bg-surface);
-  border-color: var(--border-subtle);
-  box-shadow: var(--shadow-xs);
   color: var(--text-primary);
 }
 
@@ -357,6 +380,7 @@
 }
 
 .account-auth-form {
+  animation: studio-content-enter var(--motion-enter) var(--ease-out);
   display: grid;
   gap: 14px;
 }
@@ -402,11 +426,15 @@
   font-size: 0.9rem;
 }
 
-.account-toggle-link {
-  justify-self: center;
-  min-height: 34px;
-  padding: 4px 8px;
-  font-size: 0.8rem;
+.account-input-wrap:focus-within .account-input-icon { color: var(--accent-strong); }
+@media (max-width: 620px), (max-height: 540px) {
+  .account-page[data-auth] { padding-block: 24px 16px; }
+  .account-auth-card { padding: 18px; }
+  .account-mode-tab { min-height: 44px; padding-inline: 4px; }
+}
+@media (max-height: 600px) {
+  .account-page[data-auth] { gap: 14px; padding-top: 12px; }
+  .account-auth-form { gap: 10px; }
 }
 
 .account-error-banner {

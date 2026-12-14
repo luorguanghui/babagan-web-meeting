@@ -4,6 +4,7 @@ import { useCallback, useEffect, useId, useRef, useState, type RefObject } from 
 
 import { useI18n } from '../i18n/i18n.js';
 import { useExitPresence } from './use-exit-presence.js';
+import { useViewportPanel } from './use-viewport-panel.js';
 import { AndroidAudioSettings } from '../client/android-audio-settings.js';
 import type { AndroidAudioControls } from '../client/android-audio-routes.js';
 import type { MeetingConnectionState } from '../meeting/room-controller.js';
@@ -116,6 +117,8 @@ export function MeetingControls(props: MeetingControlsProps) {
   const quickPanelRef = useRef<HTMLDivElement>(null);
   const audioActionsRef = useRef<HTMLDivElement>(null);
   const shareActionsRef = useRef<HTMLDivElement>(null);
+  useViewportPanel(quickPanelRef, quickPresence.value === 'audio' ? audioActionsRef : shareActionsRef,
+    Boolean(quickPresence.value), 'meeting');
   const internalAudioTriggerRef = useRef<HTMLButtonElement>(null);
   const internalShareTriggerRef = useRef<HTMLButtonElement>(null);
   const audioTriggerRef = props.audioSettingsButtonRef ?? internalAudioTriggerRef;

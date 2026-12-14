@@ -1,10 +1,11 @@
 import { LayoutGrid, Monitor, Square, User } from 'lucide-react';
 import { useState, type ReactNode } from 'react';
-import { Link, NavLink, useInRouterContext, useLocation, useMatch } from 'react-router-dom';
+import { Link, NavLink, useInRouterContext, useLocation, useMatch, useNavigate } from 'react-router-dom';
 
 import { useAccount } from '../account/account-context.js';
 import { usePersonalDevices } from '../personal/personal-devices-context.js';
 import { LanguageSelector } from './language-selector.js';
+import { useAppBack } from './use-app-back.js';
 import { useI18n } from '../i18n/i18n.js';
 import { homeCopy } from '../pages/home-copy.js';
 import { ClientUpdateStatus } from '../client/client-update-status.js';
@@ -20,7 +21,7 @@ export function AppShell({ children }: { children: ReactNode }) {
 function RoutedAppShell({ children }: { children: ReactNode }) {
   const { locale, t } = useI18n();
   const copy = homeCopy[locale];
-  const { host } = useClientHost();
+  const { host, joined } = useClientHost();
   const { state } = useAccount();
   const { directory, snapshot } = usePersonalDevices();
   const { pathname } = useLocation();
@@ -33,6 +34,19 @@ function RoutedAppShell({ children }: { children: ReactNode }) {
   const isPublicMarketing = !host && (pathname === '/' || pathname === '/download' || pathname === '/native');
   const onlineDevices = snapshot.devices.filter(device => device.online).length;
   const stageKey = pathname.startsWith('/m/') || pathname.startsWith('/meetings/') ? '/m' : pathname;
+  const navigate = useNavigate();
+  useAppBack('navigation', host?.platform === 'android', () => {
+    if (joined || document.fullscreenElement || document.querySelector('.meeting-room')) return false;
+    const disclosure = document.querySelector<HTMLDetailsElement>('.app-stage-view details[open]');
+    if (disclosure) {
+      disclosure.open = false;
+      disclosure.querySelector('summary')?.focus({ preventScroll: true });
+      return;
+    }
+    // Top-level tabs are peers. Only secondary screens return to the workspace.
+    if (snapshot.active || ['/client', '/account', '/devices'].includes(pathname)) return false;
+    void navigate('/client', { replace: true });
+  });
 
   if (isPublicMarketing) {
     return <div className="app-root app-shell">
@@ -68,16 +82,16 @@ function RoutedAppShell({ children }: { children: ReactNode }) {
 
       <nav className="app-nav" aria-label={t('nav.navigation')}>
         <NavLink className="app-nav-item app-workspace-link" to="/client" end>
-          <LayoutGrid size={17} strokeWidth={2} aria-hidden="true" />
+          <LayoutGrid size={19} strokeWidth={2} aria-hidden="true" />
           <span className="app-nav-label">{workspaceLabel}</span>
         </NavLink>
         {state.account && <NavLink className="app-nav-item app-account-link" to="/devices" aria-label={t('personal.heading')}>
-          <Monitor size={17} strokeWidth={2} aria-hidden="true" />
+          <Monitor size={19} strokeWidth={2} aria-hidden="true" />
           <span className="app-nav-label">{t('personal.heading')}</span>
           {onlineDevices > 0 && <span className="app-nav-badge" aria-hidden="true">{t('nav.onlineBadge', { count: onlineDevices })}</span>}
         </NavLink>}
-        {(state.kind === 'ready' || state.kind === 'sign-out-pending') && <NavLink className="app-nav-item app-account-link" to="/account">
-          <User size={17} strokeWidth={2} aria-hidden="true" />
+        {(state.kind === 'ready' || state.kind === 'sign-out-pending' || pathname === '/account') && <NavLink className="app-nav-item app-account-link" to="/account">
+          <User size={19} strokeWidth={2} aria-hidden="true" />
           <span className="app-nav-label">{t(state.account || state.kind === 'sign-out-pending' ? 'account.heading' : 'account.signIn')}</span>
         </NavLink>}
       </nav>

@@ -1,5 +1,6 @@
 import { ArrowLeft, X } from 'lucide-react';
 import { useCallback, useEffect, useId, useRef, type ReactNode, type RefObject } from 'react';
+import { useAppBack } from './use-app-back.js';
 
 export type MeetingPanel = 'participants' | 'settings' | 'stats' | 'more' | null;
 
@@ -33,10 +34,12 @@ export function MeetingDrawer({
   onCloseRef.current = onClose;
   returnFocusRefRef.current = returnFocusRef;
   const close = useCallback(() => {
-    const focusTarget = returnFocusRefRef.current?.current;
+    const focusTarget = returnFocusRefRef.current?.current
+      ?? drawerRef.current?.closest('.screen-stage')?.querySelector<HTMLButtonElement>('.remote-control-tools-trigger, .remote-control-edge-trigger');
     onCloseRef.current();
-    queueMicrotask(() => focusTarget?.focus());
+    queueMicrotask(() => focusTarget?.focus({ preventScroll: true }));
   }, []);
+  useAppBack('panel', !exiting, onBack ?? close);
   useEffect(() => {
     if (exiting) return;
     const drawer = drawerRef.current;
@@ -48,7 +51,7 @@ export function MeetingDrawer({
       element, inert: element.hasAttribute('inert'), ariaHidden: element.getAttribute('aria-hidden')
     }));
     background.forEach((element) => { element.setAttribute('inert', ''); element.setAttribute('aria-hidden', 'true'); });
-    closeButtonRef.current?.focus();
+    closeButtonRef.current?.focus({ preventScroll: true });
     const keydown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         event.preventDefault();

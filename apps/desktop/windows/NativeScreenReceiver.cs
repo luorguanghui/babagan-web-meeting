@@ -26,11 +26,29 @@ namespace Babagan {
 
     sealed class PictureInPictureWindow : Form {
       internal readonly Panel VideoHost = new Panel { Dock = DockStyle.Fill, BackColor = Color.Black };
-      readonly Button returnButton = new Button { AutoSize = true, Anchor = AnchorStyles.Right, UseMnemonic = false };
-      readonly FlowLayoutPanel controls = new FlowLayoutPanel {
-        AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Dock = DockStyle.Bottom,
-        FlowDirection = FlowDirection.RightToLeft, WrapContents = false, Padding = new Padding(6, 3, 6, 3)
+      readonly Button returnButton = new Button {
+        AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Anchor = AnchorStyles.Right,
+        FlatStyle = FlatStyle.Flat, UseMnemonic = false, Margin = Padding.Empty
       };
+      readonly Label brand = new Label {
+        Text = "Babagan", Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft, AutoEllipsis = true,
+        Margin = Padding.Empty
+      };
+      readonly TableLayoutPanel controls = new TableLayoutPanel {
+        AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Dock = DockStyle.Bottom,
+        ColumnCount = 2, RowCount = 1
+      };
+
+      [System.Runtime.InteropServices.DllImport("dwmapi.dll")]
+      static extern int DwmSetWindowAttribute(IntPtr window, int attribute, ref int value, int size);
+
+      protected override void OnHandleCreated(EventArgs e) {
+        base.OnHandleCreated(e);
+        if (SystemInformation.HighContrast) return;
+        int dark = 1;
+        // Retain the system caption, drag region, close button and resize grips.
+        DwmSetWindowAttribute(Handle, 20, ref dark, sizeof(int));
+      }
 
       protected override bool ShowWithoutActivation { get { return true; } }
 
@@ -41,9 +59,20 @@ namespace Babagan {
         ShowInTaskbar = false;
         StartPosition = FormStartPosition.Manual;
         TopMost = true;
-        MinimumSize = new Size(230, 150);
-        BackColor = SystemColors.Control;
-        controls.Controls.Add(returnButton);
+        Font = SystemFonts.MessageBoxFont;
+        if (!SystemInformation.HighContrast) {
+          BackColor = Color.FromArgb(25, 25, 27);
+          brand.ForeColor = Color.FromArgb(216, 213, 210);
+          returnButton.BackColor = Color.FromArgb(52, 52, 56);
+          returnButton.ForeColor = Color.White;
+          returnButton.FlatAppearance.BorderColor = Color.FromArgb(79, 79, 83);
+          returnButton.FlatAppearance.MouseOverBackColor = Color.FromArgb(73, 73, 78);
+          returnButton.FlatAppearance.MouseDownBackColor = Color.FromArgb(173, 65, 9);
+        }
+        controls.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        controls.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        controls.Controls.Add(brand, 0, 0);
+        controls.Controls.Add(returnButton, 1, 0);
         Controls.Add(VideoHost);
         Controls.Add(controls);
         returnButton.Click += (_, e) => returnToMeeting();
@@ -63,6 +92,10 @@ namespace Babagan {
       internal void Place(Form owner, int videoWidth, int videoHeight) {
         var area = Screen.FromControl(owner).WorkingArea;
         double scale = owner.DeviceDpi / 96.0;
+        int unit = (int)Math.Round(4 * scale);
+        controls.Padding = new Padding(4 * unit, 2 * unit, 3 * unit, 2 * unit);
+        returnButton.Padding = new Padding(2 * unit, unit, 2 * unit, unit);
+        MinimumSize = new Size((int)Math.Round(248 * scale), (int)Math.Round(160 * scale));
         int margin = (int)Math.Round(20 * scale);
         int width = Math.Max(1, Math.Min((int)Math.Round(440 * scale), area.Width - 2 * margin));
         double aspect = Math.Max(.5, Math.Min(3, (double)videoWidth / videoHeight));

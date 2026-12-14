@@ -25,6 +25,7 @@ import { HostMenu } from '../components/host-menu.js';
 import { ConnectionBanner } from '../components/connection-banner.js';
 import { MeetingControls, MeetingSettings, type MeetingControlsProps } from '../components/meeting-controls.js';
 import { MeetingDrawer, type MeetingPanel } from '../components/meeting-drawer.js';
+import { useAppBack } from '../components/use-app-back.js';
 import { MeetingMenu, type MeetingMenuAction } from '../components/meeting-menu.js';
 import { MeetingTopBar } from '../components/meeting-top-bar.js';
 import { ParticipantList } from '../components/participant-list.js';
@@ -1512,7 +1513,7 @@ export function MeetingRoomPage({
       // Hand off before the menu unmounts, including reduced-motion mode.
       const trigger = (action === 'audio-devices' ? audioSettingsButtonRef : shareSettingsButtonRef).current;
       if (trigger && getComputedStyle(trigger).display !== 'none') trigger.focus();
-      setMeetingPanel(null); setMeetingPanelParent(null); setQuickPanel(action === 'audio-devices' ? 'audio' : 'share');
+      setMeetingPanel(null); setMeetingPanelParent('more'); setQuickPanel(action === 'audio-devices' ? 'audio' : 'share');
     }
     else if (action === 'webrtc-stats') { setMeetingPanelParent('more'); setMeetingPanel('stats'); }
     else void leave();
@@ -1520,6 +1521,17 @@ export function MeetingRoomPage({
   const closeMeetingPanel = () => { setMeetingPanel(null); setMeetingPanelParent(null); };
   const openMeetingPanel = (panel: MeetingPanel) => { setQuickPanel(null); setMeetingPanelParent(null); setMeetingPanel(panel); };
   const backToMore = () => { setMeetingPanelParent(null); setMeetingPanel('more'); };
+  useAppBack('dialog', !!systemAudioDecision, () => resolveSystemAudioDecision('cancel'));
+  useAppBack('panel', !!quickPanel, () => {
+    setQuickPanel(null);
+    if (meetingPanelParent === 'more') backToMore();
+    else (quickPanel === 'audio' ? audioSettingsButtonRef : shareSettingsButtonRef).current?.focus({ preventScroll: true });
+  });
+  useAppBack('roster', membersExpanded, () => {
+    if (document.fullscreenElement) return false;
+    setMembersExpanded(false);
+    participantButtonRef.current?.focus({ preventScroll: true });
+  });
 
   return <main className={`meeting-room${hasActiveScreenShare ? ' meeting-room-sharing' : ''}`} data-panel={meetingPanel ?? undefined} data-displayed-panel={displayedPanel} data-members-expanded={membersExpanded || undefined}>
     <MeetingTopBar

@@ -33,16 +33,53 @@ function pipError(error: unknown): ScreenPictureInPictureError {
 }
 
 const pipStyles = `
-  :root{color-scheme:dark;font-family:Inter,system-ui,-apple-system,"Segoe UI",sans-serif;background:#202422;color:#f5f7f4}
-  *{box-sizing:border-box}html,body{margin:0;width:100%;height:100%;overflow:hidden}
-  body{display:flex;flex-direction:column}header,footer{display:flex;align-items:center;gap:10px;flex-shrink:0;padding:10px 14px;background:#262b28}
-  header{min-height:52px;font-size:14px}header strong{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600;flex:1}
-  .pip-avatar{display:grid;place-items:center;border-radius:50%;width:30px;height:30px;flex-shrink:0;background:#e4ecdd;color:#46673b;font-weight:700}
-  button{font:inherit;color:inherit;background:transparent;border:1px solid #68716b;border-radius:8px;padding:8px 12px;cursor:pointer}
-  button:hover{background:#414b43}button:focus-visible{outline:3px solid #bbd8a1;outline-offset:2px}.pip-close{border:0;font-size:24px;line-height:1;padding:4px 8px}
-  .screen-stage-media{flex:1;min-height:0;width:100%;display:flex;background:#151a17;align-items:center;justify-content:center;overflow:hidden}
-  .screen-stage-media video{width:100%;height:100%;display:block;object-fit:contain;background:#151a17}
-  footer{justify-content:space-between;min-height:54px;font-size:12px;color:#d6ded6}footer span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}footer button{flex-shrink:0}
+  :root {
+    color-scheme: dark;
+    font-family: 'Segoe UI Variable Text', 'PingFang SC', 'Microsoft YaHei UI', system-ui, sans-serif;
+    background: #19191b;
+    color: #faf9f8;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; }
+  body { display: flex; flex-direction: column; }
+  header, footer { display: flex; align-items: center; gap: 10px; flex-shrink: 0; padding: 8px 12px; user-select: none; }
+  header { min-height: 50px; font-size: 13px; }
+  header strong, footer span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  header strong { flex: 1; font-weight: 600; }
+  .pip-avatar {
+    display: grid; place-items: center; width: 28px; height: 28px; flex-shrink: 0;
+    border-radius: 50%; background: #47332b; color: #ffbf96; font-weight: 650;
+  }
+  button {
+    font: inherit; font-weight: 600; color: inherit; background: #343438;
+    border: 1px solid #ffffff21; border-radius: 9px; min-height: 34px;
+    padding: 6px 12px; cursor: pointer; white-space: nowrap;
+    transition: background-color 140ms ease, transform 140ms ease;
+  }
+  button:hover { background: #49494e; }
+  button:active { transform: scale(.96); }
+  button:focus-visible { outline: 2px solid #ffb281; outline-offset: 2px; }
+  .pip-close { border: 0; background: transparent; font: 22px/1 system-ui; width: 34px; padding: 0; }
+  .pip-close:hover { background: #af3534; }
+  .screen-stage-media {
+    flex: 1; min-height: 0; width: 100%; display: flex; align-items: center;
+    justify-content: center; overflow: hidden; background: #080809;
+  }
+  .screen-stage-media video { width: 100%; height: 100%; display: block; object-fit: contain; }
+  footer { justify-content: space-between; min-height: 56px; font-size: 12px; color: #ccc9c7; }
+  footer button { margin-left: auto; color: #fff; flex: none; }
+  @media (max-width: 320px), (max-height: 288px) {
+    header, footer { min-height: 0; padding: 4px 8px; gap: 6px; }
+    footer span { display: none; }
+    footer button { min-height: 30px; }
+  }
+  @media (max-height: 224px) {
+    .pip-avatar, header strong { display: none; }
+    header { position: absolute; right: 0; bottom: 0; }
+    footer { padding-right: 56px; }
+    footer button { margin-left: 0; min-height: 34px; }
+  }
+  @media (prefers-reduced-motion: reduce) { button { transition: none; } button:active { transform: none; } }
 `;
 
 export async function openScreenPictureInPicture(options: {

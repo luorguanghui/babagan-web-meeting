@@ -21,6 +21,7 @@ import { useAccount } from '../account/account-context.js';
 import { apiRequest } from '../api/client.js';
 import { apiErrorText, useI18n } from '../i18n/i18n.js';
 import { usePersonalDevices } from '../personal/personal-devices-context.js';
+import { useAppBack } from '../components/use-app-back.js';
 import './account-page.css';
 
 export function AccountPage() {
@@ -33,6 +34,10 @@ export function AccountPage() {
   const [invite, setInvite] = useState<AccountInvitation>();
   const [copied, setCopied] = useState(false);
   const account = state.account;
+  useAppBack('panel', !account && register && !pending, () => {
+    setRegister(false);
+    setError(undefined);
+  });
   const onlineDevices = snapshot.devices.filter(device => device.online).length;
 
   async function submit(event: FormEvent<HTMLFormElement>) {
@@ -77,13 +82,13 @@ export function AccountPage() {
 
   const title = account || state.kind === 'sign-out-pending' ? t('account.heading') : register ? t('account.register') : t('account.signIn');
 
-  return <main className="account-page" aria-labelledby="account-page-heading">
+  return <main className="account-page" data-auth={!account || undefined} aria-labelledby="account-page-heading">
     <header className="account-header">
       <h1 id="account-page-heading">{title}</h1>
       <p>{t('account.intro')}</p>
     </header>
 
-    {state.kind === 'loading' ? <section className="account-card account-status-card">
+    {state.kind === 'loading' ? <section className="account-card account-status-card" aria-busy="true">
       <p role="status">{t('account.loading')}</p>
     </section>
       : state.kind === 'legacy' ? <section className="account-card account-status-card">
@@ -117,7 +122,7 @@ export function AccountPage() {
 
         <div className="account-quick-grid">
           <Link className="account-quick-tile" to="/devices">
-            <span className="account-tile-icon" data-tone="amber" aria-hidden="true"><Monitor size={19} strokeWidth={2} /></span>
+            <span className="account-tile-icon" aria-hidden="true"><Monitor size={19} strokeWidth={2} /></span>
             <span className="account-tile-copy">
               <strong>{t('personal.heading')}</strong>
               <span>{onlineDevices > 0 ? t('account.onlineDevices', { count: onlineDevices }) : t('account.quickDevicesHint')}</span>
@@ -125,7 +130,7 @@ export function AccountPage() {
             <ChevronRight className="account-tile-chevron" size={16} strokeWidth={2} aria-hidden="true" />
           </Link>
           <Link className="account-quick-tile" to="/create">
-            <span className="account-tile-icon" data-tone="soft" aria-hidden="true"><Plus size={19} strokeWidth={2} /></span>
+            <span className="account-tile-icon" aria-hidden="true"><Plus size={19} strokeWidth={2} /></span>
             <span className="account-tile-copy">
               <strong>{t('create.submit')}</strong>
               <span>{t('account.quickCreateHint')}</span>
@@ -163,7 +168,7 @@ export function AccountPage() {
           </button>
           <button type="button" className={`account-mode-tab${register ? ' is-active' : ''}`}
             aria-pressed={register} disabled={pending} onClick={() => { setRegister(true); setError(undefined); }}>
-            <UserPlus size={15} strokeWidth={2} aria-hidden="true" /><span>{t('account.register')}</span>
+            <UserPlus size={15} strokeWidth={2} aria-hidden="true" /><span>{t('account.registerTab')}</span>
           </button>
         </div>
 
@@ -194,10 +199,6 @@ export function AccountPage() {
           <button type="submit" className="account-submit-button" disabled={pending}>
             {register ? <UserPlus size={16} strokeWidth={2} aria-hidden="true" /> : <LogIn size={16} strokeWidth={2} aria-hidden="true" />}
             <span>{title}</span>
-          </button>
-          <button className="text-button account-toggle-link" type="button" disabled={pending}
-            onClick={() => { setRegister(!register); setError(undefined); }}>
-            {t(register ? 'account.signIn' : 'account.register')}
           </button>
         </form>
       </section>}

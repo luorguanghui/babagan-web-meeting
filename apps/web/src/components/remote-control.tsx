@@ -16,6 +16,8 @@ import { isRemoteClipboardText, isRemoteInstantClipboardText, isRemoteKeyCode, r
 import type { RemoteControlViewer, RemoteControlViewerStatus, RemoteFileTransferProgress } from '../meeting/remote-control-viewer.js';
 import type { MobileControlMode } from './mobile-ime-controller.js';
 import { useExitPresence } from './use-exit-presence.js';
+import { useViewportPanel } from './use-viewport-panel.js';
+import { useAppBack } from './use-app-back.js';
 import './remote-control.css';
 
 export type RemoteTouchMode = 'pointer' | 'direct' | 'right' | 'scroll';
@@ -173,6 +175,8 @@ export function RemoteControlBar({ viewer, status, touchMode, onTouchMode, stopR
   const keyboardButton = useRef<HTMLButtonElement>(null);
   const localToolsButton = useRef<HTMLButtonElement>(null);
   const toolsButton = toolsRef ?? localToolsButton;
+  const toolsPanel = useRef<HTMLDivElement>(null);
+  useViewportPanel(toolsPanel, toolsButton, toolsOpen && !fullscreen, 'remote');
   const detailsTrigger = useRef<HTMLButtonElement | null>(null);
   const bar = fullscreen ? 'remote-control-floating' : 'remote-control-bar';
   const compact = touchControls || (fullscreen && compactFullscreenTools);
@@ -324,6 +328,12 @@ export function RemoteControlBar({ viewer, status, touchMode, onTouchMode, stopR
     setKeyboard(false);
     toolsButton.current?.focus({ preventScroll: true });
   };
+  useAppBack('dialog', !!details, () => setDetails(null));
+  useAppBack('tools', toolsOpen || keyboard, () => {
+    if (keysOpen) setKeysOpen(false);
+    else if (keyboard) dismissKeyboard();
+    else closeTools();
+  });
   const openDetails = (next: 'clipboard' | 'files', trigger: HTMLButtonElement) => {
     closeKeyboard();
     detailsTrigger.current = compact ? toolsButton.current : trigger;
@@ -578,7 +588,10 @@ export function RemoteControlBar({ viewer, status, touchMode, onTouchMode, stopR
         aria-label={t('screen.fullscreen')} title={t('screen.fullscreen')} onClick={onToggleFullscreen}>
         <Maximize size={17} strokeWidth={2} aria-hidden="true" />
       </button>}
-      {toolsOpen && <div id={toolPanelId} role="group" aria-label={t('remote.tools')} className="remote-control-tool-panel">{controls}</div>}
+      {toolsOpen && <div ref={toolsPanel} id={toolPanelId} role="group" aria-label={t('remote.tools')}
+        className="remote-control-tool-panel" onClick={event => {
+          if (event.target instanceof Element && event.target.closest('[aria-haspopup="dialog"]')) setToolsOpen(false);
+        }}>{controls}</div>}
     </> : controls}
   </div>;
 

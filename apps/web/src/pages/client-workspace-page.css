@@ -7,6 +7,9 @@
   color: var(--text-primary);
 }
 
+.client-workspace-settings[open] .client-workspace-settings-body {
+  animation: studio-content-enter var(--motion-enter) var(--ease-out);
+}
 .client-workspace-heading {
   display: flex;
   align-items: center;
@@ -39,24 +42,7 @@
   min-width: 0;
 }
 
-.client-workspace-platform {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  padding: 7px 12px;
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-pill);
-  background: var(--bg-surface);
-  box-shadow: var(--shadow-xs);
-  color: var(--text-secondary);
-  font-size: 0.78rem;
-  font-weight: 550;
-  white-space: nowrap;
-}
-
-.client-workspace-platform svg {
-  color: var(--accent);
-}
+.client-workspace-tools:empty { display: none; }
 
 /* Top Quick Entry Bar + Asymmetric 2-Column Workspace Grid */
 .client-workspace-grid {
@@ -247,6 +233,7 @@
 
 .client-workspace-panel-heading {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
@@ -264,11 +251,7 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 30px;
-  height: 30px;
-  border-radius: 9px;
-  background: var(--bg-apricot);
-  color: var(--accent);
+  color: var(--text-secondary);
   flex: none;
 }
 
@@ -385,20 +368,11 @@
   align-items: center;
   justify-content: space-between;
   gap: 14px;
-  padding: 14px 16px;
-  border: 1px solid var(--border-subtle);
-  border-radius: 13px;
-  background: var(--bg-canvas);
-  transition: background-color var(--motion-quick) var(--ease-out),
-    border-color var(--motion-quick) var(--ease-out),
-    box-shadow var(--motion-quick) var(--ease-out);
+  padding: 12px 0;
+  border-top: 1px solid var(--border-subtle);
 }
 
-.client-workspace-meeting:hover {
-  background: var(--bg-surface);
-  border-color: var(--border-strong);
-  box-shadow: var(--shadow-xs);
-}
+.client-workspace-meeting:first-child { border-top: 0; padding-top: 0; }
 
 .client-workspace-meeting-info {
   min-width: 0;
@@ -488,13 +462,13 @@
   justify-content: center;
   gap: 6px;
   flex: none;
-  min-height: 36px;
-  padding: 7px 14px;
-  border: 1px solid rgba(212, 92, 14, 0.26);
+  min-height: 40px;
+  padding: 7px 12px;
+  border: 1px solid var(--border-subtle);
   border-radius: 10px;
-  background: var(--accent-gradient);
-  box-shadow: var(--shadow-accent);
-  color: var(--on-accent);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-xs);
+  color: var(--accent-strong);
   font-size: 0.82rem;
   font-weight: 650;
   text-decoration: none;
@@ -505,8 +479,11 @@
 }
 
 .client-workspace-meeting-link:hover {
-  background: var(--accent-gradient-hover);
+  background: var(--bg-apricot);
+  border-color: var(--border-warm);
 }
+.client-workspace-meeting-link svg { transition: transform var(--motion-quick) var(--ease-out); }
+.client-workspace-meeting-link:hover svg { transform: translateX(2px); }
 
 .client-workspace-meeting-link:active {
   scale: 0.965;
@@ -564,17 +541,14 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 36px;
-  height: 36px;
+  width: 20px;
+  height: 20px;
   flex: none;
-  border-radius: 10px;
-  background: var(--bg-soft);
   color: var(--text-secondary);
 }
 
 .client-workspace-cap-badge[data-tone='amber'] {
-  background: var(--bg-apricot);
-  color: var(--accent);
+  color: var(--accent-strong);
 }
 
 .client-workspace-cap-badge[data-tone='green'] {
@@ -752,16 +726,10 @@
     grid-template-columns: 1fr 1fr;
   }
 
-  .client-workspace-meeting {
-    flex-direction: column;
-    align-items: stretch;
-    gap: 12px;
-  }
-
-  .client-workspace-meeting-link,
-  .client-workspace-meeting-disabled {
-    width: 100%;
-  }
+  .client-workspace-meeting { gap: 8px; }
+  .client-workspace-meeting-link, .client-workspace-meeting-disabled { min-height: 44px; }
+  .client-workspace-current, .client-workspace-device { padding: 16px; }
+  .client-workspace-quickbar { padding-inline: 14px; }
 }
 
 @media (max-width: 520px) {
@@ -769,7 +737,12 @@
     display: none;
   }
 
-  .client-workspace-quick-actions {
-    grid-template-columns: 1fr;
-  }
+  .client-workspace-quick-actions :is(button, a) { padding-inline: 6px; font-size: .8rem; }
+  .client-workspace-device-header { flex-wrap: wrap; }
+}
+
+@media (max-width: 420px) {
+  .client-workspace-quick-actions:lang(en) { grid-template-columns: 1fr; }
+  .client-workspace-meeting-link { padding-inline: 9px; }
+  .client-workspace-meeting-link svg { display: none; }
 }

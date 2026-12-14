@@ -28,7 +28,6 @@ const words = {
   en: {
     title: 'Meetings', intro: 'Paste an invitation link to join quickly, or start a new room.',
     windows: 'Windows client', android: 'Android client', browser: 'Browser workspace',
-    windowsShort: 'Windows', androidShort: 'Android', browserShort: 'Browser',
     join: 'Quick entry', inputLabel: 'Meeting link or ID', inputHint: 'Paste a Babagan invitation or enter its full meeting ID.',
     inputPlaceholder: 'Paste a Babagan meeting link or enter ID…', joinButton: 'Join meeting', beforeJoin: 'You can choose your name and check your devices before joining.',
     inputError: 'Enter a valid meeting ID or a meeting link from this Babagan site.',
@@ -44,12 +43,11 @@ const words = {
     unavailable: 'Screen capture is unavailable', unavailableDetail: 'This device has not reported screen-sharing support. Opening a meeting does not start capture.',
     updates: 'Client updates', version: 'Version', versionPending: 'Version not confirmed', checkUpdate: 'Check for updates',
     updateDetail: 'Downloads and installation wait until you leave the meeting.', windowsUpdateDetail: 'An installed update takes effect the next time you open the client.', androidUpdateDetail: 'Android may ask you to confirm installation when you are idle.',
-    settings: 'Devices and preferences', settingsDevice: 'Choose your microphone, speakers and sharing options in the meeting settings.', settingsPermission: 'This workspace does not turn on your microphone, camera or screen sharing.', settingsLanguage: 'Change the interface language from the sidebar.', webUpdates: 'The web app loads updates when you open it again.',
+    settings: 'Devices and preferences', settingsDevice: 'Choose your microphone, speakers and sharing options in the meeting settings.', settingsPermission: 'This workspace does not turn on your microphone, camera or screen sharing.', settingsLanguage: 'Change the language in the navigation bar.', webUpdates: 'The web app loads updates when you open it again.',
   },
   'zh-CN': {
     title: '会议工作台', intro: '粘贴邀请链接快速进入，或直接发起新会议。',
     windows: 'Windows 客户端', android: 'Android 客户端', browser: '浏览器工作台',
-    windowsShort: 'Windows 壳', androidShort: 'Android 壳', browserShort: '网页版',
     join: '快速入场', inputLabel: '会议链接或 ID', inputHint: '粘贴收到的 Babagan 邀请链接，或输入完整会议 ID。',
     inputPlaceholder: '粘贴 Babagan 会议链接，或输入会议 ID…', joinButton: '加入会议', beforeJoin: '进入会议前可先确认昵称、麦克风与音频设备，再正式入会。',
     inputError: '请输入有效的会议 ID，或当前 Babagan 站点的会议链接。',
@@ -65,7 +63,7 @@ const words = {
     unavailable: '屏幕采集暂不可用', unavailableDetail: '当前设备未报告屏幕共享支持。打开会议不会启动采集。',
     updates: '客户端更新', version: '版本', versionPending: '版本尚未确认', checkUpdate: '检查更新',
     updateDetail: '下载和安装会等待你离开会议后进行。', windowsUpdateDetail: '安装完成后，下次打开客户端时生效。', androidUpdateDetail: '空闲时 Android 可能会请你确认安装。',
-    settings: '设备与偏好设置', settingsDevice: '麦克风、扬声器和共享选项，可在会议设置中调整。', settingsPermission: '此工作台不会自动打开麦克风、摄像头或屏幕共享。', settingsLanguage: '界面语言可在侧栏底部切换。', webUpdates: '重新打开网页时会加载新版应用。',
+    settings: '设备与偏好设置', settingsDevice: '麦克风、扬声器和共享选项，可在会议设置中调整。', settingsPermission: '此工作台不会自动打开麦克风、摄像头或屏幕共享。', settingsLanguage: '可在应用导航区切换界面语言。', webUpdates: '重新打开网页时会加载新版应用。',
   },
 } as const;
 
@@ -89,7 +87,6 @@ export function ClientWorkspacePage() {
   const platform = client.host?.platform;
   const info = client.info?.platform === platform ? client.info : undefined;
   const platformLabel = platform === 'windows' ? text.windows : platform === 'android' ? text.android : text.browser;
-  const platformShort = platform === 'windows' ? text.windowsShort : platform === 'android' ? text.androidShort : text.browserShort;
   const DeviceIcon = platform === 'windows' ? Monitor : platform === 'android' ? Smartphone : Globe2;
   let capability: string = text.capabilityPending;
   let capabilityDetail: string = text.capabilityPendingDetail;
@@ -111,7 +108,7 @@ export function ClientWorkspacePage() {
   const currentMeetings = <section className="client-workspace-current" aria-labelledby="client-current-heading" aria-busy={open.loading}>
     <div className="client-workspace-panel-heading">
       <div className="client-workspace-panel-title">
-        <span className="client-workspace-title-icon" aria-hidden="true"><Video size={17} strokeWidth={2} /></span>
+        <span className="client-workspace-title-icon" aria-hidden="true"><Video size={20} strokeWidth={2} /></span>
         <h2 id="client-current-heading">{text.current}</h2>
       </div>
       <div className="client-workspace-panel-meta">
@@ -197,10 +194,6 @@ export function ClientWorkspacePage() {
       </div>
       <div className="client-workspace-tools">
         <ClientUpdateProgress />
-        <span className="client-workspace-platform">
-          <DeviceIcon size={15} strokeWidth={2} aria-hidden="true" />
-          <span>{platformLabel}</span>
-        </span>
       </div>
     </header>
 
@@ -212,7 +205,7 @@ export function ClientWorkspacePage() {
       <aside className="client-workspace-device" aria-labelledby="client-device-heading">
         <div className="client-workspace-device-header">
           <h2 id="client-device-heading">{text.deviceHeading}</h2>
-          <span className="client-workspace-device-tag">{platformShort}</span>
+          <span className="client-workspace-device-tag">{platformLabel}</span>
         </div>
 
         <div className="client-workspace-capability">

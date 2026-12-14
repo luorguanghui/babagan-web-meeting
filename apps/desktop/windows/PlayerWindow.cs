@@ -26,8 +26,8 @@ namespace Babagan {
       playerFooter = footer;
       normalBorder = FormBorderStyle;
       maximizedTitleBar.Height = Math.Max(32, SystemInformation.CaptionHeight);
-      maximizedTitleBar.BackColor = SystemColors.Control;
-      maximizedTitleBar.ForeColor = SystemColors.ControlText;
+      maximizedTitleBar.BackColor = SystemInformation.HighContrast ? SystemColors.Control : ColorTranslator.FromHtml("#f1f0ee");
+      maximizedTitleBar.ForeColor = SystemInformation.HighContrast ? SystemColors.ControlText : ColorTranslator.FromHtml("#221b16");
       maximizedTitle.Text = Text;
       maximizedTitle.DoubleClick += (_, e) => WindowState = FormWindowState.Normal;
       maximizedTitleBar.Controls.Add(maximizedTitle);
@@ -41,6 +41,10 @@ namespace Babagan {
       var button = new Button { Text = glyph, AccessibleName = name, Font = captionButtonFont,
         Dock = DockStyle.Right, Width = Math.Max(44, SystemInformation.CaptionButtonSize.Width), FlatStyle = FlatStyle.Flat };
       button.FlatAppearance.BorderSize = 0;
+      if (!SystemInformation.HighContrast) {
+        button.FlatAppearance.MouseOverBackColor = ColorTranslator.FromHtml(glyph == "\ue8bb" ? "#f8d9d6" : "#e6e4e1");
+        button.FlatAppearance.MouseDownBackColor = ColorTranslator.FromHtml(glyph == "\ue8bb" ? "#f2bcb8" : "#dbd8d4");
+      }
       button.Click += (_, e) => action();
       return button;
     }

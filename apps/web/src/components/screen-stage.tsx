@@ -1,5 +1,5 @@
 import { type CSSProperties, type ReactNode, type RefObject, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { Maximize, Minimize, MonitorUp, PictureInPicture2 } from 'lucide-react';
+import { ArrowUpLeft, Maximize, Minimize, MonitorUp, PictureInPicture2 } from 'lucide-react';
 import { useI18n } from '../i18n/i18n.js';
 import type { LiveKitTrackAdapter } from '../meeting/room-controller.js';
 import { keepTrackVisibleInPictureInPicture, openScreenPictureInPicture, ScreenPictureInPictureError, type ScreenPictureInPictureSession } from './screen-picture-in-picture.js';
@@ -11,6 +11,7 @@ import { MobileImeTriggerController, normalizedToRemotePosition, type MobileCont
 import { useRemoteImeViewport } from './remote-ime-viewport.js';
 import { nativeScreenFor } from '../meeting/native-screen-peer.js';
 import { useNativeScreenSurface } from './native-screen-surface.js';
+import { useAppBack } from './use-app-back.js';
 import { REMOTE_MAX_COORDINATE, type RemotePosition } from '../meeting/remote-control-protocol.js';
 import type { RemoteControlViewer, RemoteControlViewerStatus } from '../meeting/remote-control-viewer.js';
 
@@ -396,6 +397,7 @@ export function ScreenStage({
       setViewportFullscreen(true);
     } catch { setDisplayMessage(t('screen.fullscreenFailed')); }
   };
+  useAppBack('fullscreen', viewportFullscreen, () => { void toggleFullscreen(); });
   const [sourceAspectRatio, setSourceAspectRatio] = useState(16 / 9);
   useEffect(() => {
     if (nativeSize) {
@@ -607,6 +609,7 @@ export function ScreenStage({
   }, [hasSource, updateAspectRatio]);
 
   const stageStyle = { '--stage-aspect-ratio': String(sourceAspectRatio) } as CSSProperties;
+  const showPipStatus = pipKind !== null && pipKind !== 'android';
   return <section
     ref={stageRef}
     className={`screen-stage${hasSource ? '' : ' screen-stage-empty'}`}
@@ -659,13 +662,17 @@ export function ScreenStage({
       </div>
       {hasSource && improvingRoute && !pipKind &&
         <span className="screen-stage-route-status" role="status">{t('screen.improvingRoute')}</span>}
-      {(pipKind === 'document' || pipKind === 'windows-receiver') && <div className="screen-stage-pip-placeholder">
-        <PictureInPicture2 size={36} aria-hidden="true" />
-        <p>{t('screen.pipActive')}</p>
+      {showPipStatus && <div className="screen-stage-pip-placeholder">
+        <PictureInPicture2 size={38} strokeWidth={1.6} aria-hidden="true" />
+        <p role="status">{t('screen.pipActive')}</p>
+        <button type="button" aria-pressed="true" className="screen-stage-pip-return" disabled={pipBusy}
+          onClick={() => { void togglePip(); }}>
+          <ArrowUpLeft size={17} aria-hidden="true" />{t('screen.pipReturn')}
+        </button>
       </div>}
     </div>
     {hasSource && !mobileControls && <div className="screen-stage-actions screen-stage-tools" hidden={isFullscreen}>
-      {pipAllowed && <button type="button" className="screen-stage-pip" aria-label={pipKind ? t('screen.pipReturn') : t('screen.pip')} title={pipKind ? t('screen.pipReturn') : t('screen.pip')} aria-pressed={Boolean(pipKind)} disabled={pipBusy || (!pipKind && (remoteRequested || remoteActive || sourcePending))} onClick={() => { void togglePip(); }}>
+      {pipAllowed && !showPipStatus && <button type="button" className="screen-stage-pip" aria-label={pipKind ? t('screen.pipReturn') : t('screen.pip')} title={pipKind ? t('screen.pipReturn') : t('screen.pip')} aria-pressed={Boolean(pipKind)} disabled={pipBusy || (!pipKind && (remoteRequested || remoteActive || sourcePending))} onClick={() => { void togglePip(); }}>
         <PictureInPicture2 size={17} strokeWidth={2} aria-hidden="true" /><span>{pipKind ? t('screen.pipReturnAction') : t('screen.pipAction')}</span>
       </button>}
       <button ref={fullscreenButtonRef} type="button" className="screen-stage-fullscreen" disabled={pipBusy} aria-label={t('screen.fullscreen')} title={t('screen.fullscreen')} onClick={() => { void toggleFullscreen(); }}>

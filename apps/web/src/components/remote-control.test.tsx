@@ -598,6 +598,30 @@ it('shows the receiver-confirmed folder and collision-renamed file in the transf
   } finally { view.unmount(); restoreDialog(); }
 });
 
+it('consumes Android Back at the open remote layer without sending a key or stopping control', () => {
+  const restoreDialog = mockNativeDialog();
+  const viewer = new RemoteControlViewer();
+  const stop = vi.spyOn(viewer, 'stop');
+  const send = vi.spyOn(viewer, 'sendInput');
+  const view = render(<RemoteControlBar viewer={viewer} status={{ phase: 'active', clipboard: true }}
+    touchMode="pointer" touchControls onTouchMode={vi.fn()} stopRef={{ current: null }} />);
+  const back = () => fireEvent(window, new Event('babagan:back', { cancelable: true }));
+  try {
+    const tools = screen.getByRole('button', { name: /control tools/i });
+    fireEvent.click(tools);
+    expect(back()).toBe(false);
+    expect(tools.getAttribute('aria-expanded')).toBe('false');
+    expect(document.activeElement).toBe(tools);
+    fireEvent.click(tools);
+    fireEvent.click(screen.getByRole('button', { name: 'Clipboard' }));
+    expect(back()).toBe(false);
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(back()).toBe(true);
+    expect(stop).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
+  } finally { view.unmount(); restoreDialog(); }
+});
+
 it('opens clipboard and files outside the collapsed menu, and returns focus to the dock', () => {
   const restoreDialog = mockNativeDialog();
   const viewer = new RemoteControlViewer();

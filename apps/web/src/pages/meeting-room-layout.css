@@ -62,12 +62,19 @@
 .meeting-room .meeting-stage-panel {
   position: absolute; z-index: 21; inset: auto; top: 50%; left: 50%; bottom: auto; right: auto;
   transform: translate(-50%,-50%); translate: 0; border: 1px solid #eadfd2; border-radius: 18px;
-  width: min(560px,calc(100% - 48px)); max-height: calc(100% - 40px);
+  width: min(520px,calc(100% - 32px)); max-height: calc(100% - 24px);
+  grid-template-columns: minmax(0, 1fr);
+  overflow: clip;
   box-shadow: 0 20px 60px #0004;
 }
-.meeting-room .meeting-stage-panel .meeting-drawer-header { min-height: 76px; padding: 18px 24px 12px; }
-.meeting-room .meeting-stage-panel .meeting-drawer-header h2 { font-size: 1.25rem; }
-.meeting-room .meeting-stage-panel .meeting-drawer-body { padding-bottom: 24px; }
+.meeting-room .meeting-stage-panel:has(.meeting-menu) { width: min(380px, calc(100% - 24px)); }
+.meeting-room .meeting-stage-panel .meeting-drawer-header { min-height: 62px; padding: 10px 12px 8px 24px; }
+.meeting-room .meeting-stage-panel .meeting-drawer-header h2 { font-size: 1.08rem; }
+.meeting-room .meeting-stage-panel .meeting-drawer-body { padding-bottom: 16px; }
+.meeting-room .meeting-stage-panel[data-state='exiting'] { translate: 0 6px; }
+@starting-style {
+  .meeting-room .meeting-stage-panel[data-state='open'] { translate: 0 8px; }
+}
 .meeting-room .meeting-settings-description { color: var(--muted); font-size: .85rem; margin: 0 24px 20px; }
 .meeting-room .meeting-general-language { margin: 0 24px 18px; border: 1px solid var(--border); border-radius: 10px; padding: 14px; }
 .meeting-room .meeting-general-language .language-selector { display: flex; justify-content: space-between; }
@@ -109,7 +116,7 @@
   .meeting-room .meeting-primary-actions > button { min-height: 44px; padding: 8px; font-size: .7rem; }
   .meeting-room .meeting-primary-actions .meeting-leave-action span { display: none; }
   .meeting-room .meeting-stage-panel { width: calc(100% - 24px); max-height: calc(100% - 24px); border-radius: 12px; }
-  .meeting-room .meeting-stage-panel .meeting-drawer-header { min-height: 64px; padding: 12px 16px; }
+  .meeting-room .meeting-stage-panel .meeting-drawer-header { min-height: 56px; padding: 6px 10px 6px 20px; }
   .meeting-room .screen-stage-empty { padding: 24px; }
   .meeting-room .screen-empty-content h2 { font-size: 1.15rem; }
 }

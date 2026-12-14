@@ -523,7 +523,31 @@ public final class MainActivity extends Activity implements ScreenCaptureService
     @Override public void onConfigurationChanged(android.content.res.Configuration configuration){super.onConfigurationChanged(configuration);if(fullscreen!=null)fullscreen.reapply();}
     @Override public void onWindowFocusChanged(boolean focused){super.onWindowFocusChanged(focused);if(focused&&fullscreen!=null)fullscreen.reapply();}
     @Override public void onPictureInPictureModeChanged(boolean active,android.content.res.Configuration configuration){super.onPictureInPictureModeChanged(active,configuration);if(pictureInPicture!=null)pictureInPicture.modeChanged(active);updateBusyState();}
-    private void handleBack(){if(fullscreen!=null&&fullscreen.exit())return;if(web!=null&&web.canGoBack())web.goBack();else if(joined)new AlertDialog.Builder(this).setMessage("Leave the meeting and close Babagan?").setPositiveButton("Leave",(dialog,which)->finish()).setNegativeButton("Stay",null).show();else finish();}
+    private boolean backPending;
+    private void handleBack() {
+        if (backPending || isFinishing() || isDestroyed()) return;
+        if (web == null || !trusted(web.getUrl())) { handleRootBack(); return; }
+        backPending = true;
+        // Let the foreground UI dismiss one layer. WebView history can contain
+        // old meeting links and must never decide which session to open.
+        web.evaluateJavascript("window.dispatchEvent(new Event('babagan:back',{cancelable:true}))", result -> {
+            backPending = false;
+            if (isFinishing() || isDestroyed() || !visible || "false".equals(result)) return;
+            handleRootBack();
+        });
+    }
+    private void handleRootBack() {
+        if (fullscreen != null && fullscreen.exit()) return;
+        if (joined) {
+            boolean zh = "zh".equals(Locale.getDefault().getLanguage());
+            new AlertDialog.Builder(this)
+                .setMessage(zh ? "离开会议并关闭 Babagan？" : "Leave the meeting and close Babagan?")
+                .setPositiveButton(zh ? "离开" : "Leave", (dialog, which) -> finish())
+                .setNegativeButton(zh ? "继续会议" : "Stay", null).show();
+        } else {
+            moveTaskToBack(true);
+        }
+    }
     // API 33+ uses the registered predictive-back callback above; retain this only for API 26–32.
     @android.annotation.SuppressLint("GestureBackNavigation") @Override public void onBackPressed(){handleBack();}
     @Override protected void onDestroy(){updateTimer.removeCallbacks(periodicUpdate);runtimePermissions.close();cancelFileChooser();if(!ownsActivity){super.onDestroy();return;}if(appNetwork!=null)appNetwork.removeListener(networkListener);if(p2p!=null)p2p.close();if(transportVerifier!=null)transportVerifier.close();cancelWebMicrophonePermission();releaseAudioRouting();if(audioRoutes!=null)audioRoutes.close();if(pictureInPicture!=null)pictureInPicture.destroy();if(fullscreen!=null)fullscreen.destroy();if(Build.VERSION.SDK_INT>=33&&backCallback!=null)getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(backCallback);if(active.get()==this)active.clear();MicrophoneService.disable(this);cancelCapture("app-closed");if(capture!=null)capture.detachListener(this);if(bound)unbindService(connection);if(updater!=null)updater.close();if(web!=null){web.stopLoading();web.destroy();web=null;}super.onDestroy();}

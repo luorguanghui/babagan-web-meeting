@@ -1,5 +1,5 @@
 import '@testing-library/jest-dom/vitest';
-import { cleanup, render, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { MemoryRouter, useLocation } from 'react-router-dom';
 
@@ -24,6 +24,28 @@ beforeEach(() => {
     : Response.json({ schema: 1, releases: {} })));
 });
 afterEach(() => { cleanup(); localStorage.clear(); vi.unstubAllGlobals(); });
+
+it('returns Android subpages directly to the workspace and never replays tab history', async () => {
+  bridge.platform = 'android';
+  render(<MemoryRouter initialEntries={['/m/old-room', '/account', '/create']}><App /><Location /></MemoryRouter>);
+  const back = () => fireEvent(window, new Event('babagan:back', { cancelable: true }));
+  expect(back()).toBe(false);
+  expect(screen.getByTestId('location')).toHaveTextContent('/client');
+  expect(back()).toBe(true);
+  fireEvent.click(await screen.findByRole('link', { name: 'Sign in' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Register' }));
+  expect(back()).toBe(false);
+  expect(screen.getByRole('form', { name: 'Sign in' })).toBeInTheDocument();
+  expect(back()).toBe(true);
+  expect(screen.getByTestId('location')).toHaveTextContent('/account');
+});
+
+it('leaves ordinary browser navigation alone', async () => {
+  open('/create');
+  await screen.findByRole('link', { name: 'Sign in' });
+  expect(fireEvent(window, new Event('babagan:back', { cancelable: true }))).toBe(true);
+  expect(screen.getByTestId('location')).toHaveTextContent('/create');
+});
 
 it.each(['windows', 'android'] as const)('starts the %s app in its workspace before host info arrives', async platform => {
   bridge.platform = platform;

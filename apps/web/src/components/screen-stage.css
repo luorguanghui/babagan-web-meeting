@@ -12,7 +12,40 @@
 .screen-stage-media-home[hidden] { display: none; }
 .screen-stage-media { width: 100%; min-height: 0; min-width: 0; display: flex; align-items: center; justify-content: center; overflow: hidden; }
 .screen-stage .screen-stage-media video { width: 100%; height: 100%; min-height: 0; object-fit: contain; background: #222724; }
-.screen-stage-pip-placeholder { display: flex; flex: 1; flex-direction: column; align-items: center; justify-content: center; color: #d0d8ca; font-size: 14px; }
+.screen-stage-pip-placeholder {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-content: safe center;
+  justify-items: center;
+  gap: 12px;
+  padding: 10px;
+  overflow: auto;
+  border-radius: 16px;
+  background: #202124;
+  color: #fff;
+  text-align: center;
+  animation: studio-page-enter var(--motion-page) var(--ease-out);
+}
+.screen-stage-pip-placeholder > svg { color: #ffac72; }
+.screen-stage-pip-placeholder p { margin: 0; font-size: 1rem; font-weight: 600; }
+.screen-stage-pip-return {
+  display: inline-flex;
+  justify-content: center;
+  gap: 6px;
+  min-height: 44px;
+  margin-top: 4px;
+  font-size: .875rem;
+}
+@container (max-height: 184px) {
+  .screen-stage-pip-placeholder { gap: 6px; }
+  .screen-stage-pip-placeholder > svg { display: none; }
+}
+@container (max-height: 108px) {
+  .screen-stage-pip-placeholder { display: flex; align-items: safe center; flex-wrap: wrap; padding: 4px; gap: 6px 16px; }
+  .screen-stage-pip-placeholder p { font-size: .85rem; }
+  .screen-stage-pip-return { margin-top: 0; }
+}
 .screen-stage-route-status { position: absolute; inset-block-start: 6px; inset-inline-start: calc(22px + 6px); z-index: 2; pointer-events: none; max-width: calc(100% - 56px); padding: 3px 7px; border-radius: 6px; background: #222724ed; color: #f1f5e9; font-size: 12px; line-height: 1.35; }
 .screen-stage-display-message { position: absolute; bottom: 14px; left: 50%; transform: translateX(-50%); width: max-content; max-width: calc(100% - 32px); margin: 0; padding: 10px 14px; border-radius: 8px; background: #f1f5e9; color: #263321; font-size: 13px; z-index: 5; box-shadow: 0 3px 20px #0003; }
 .screen-stage.screen-stage-empty { justify-content: center; }

@@ -2,7 +2,7 @@ import { type RefObject, useEffect, useRef, useState } from 'react';
 import { P2P_ICE_NEGOTIATION_TIMEOUT_MS } from '@meeting/contracts';
 import { type NativeScreenPeer, type NativeSurfaceRect } from '../meeting/native-screen-peer.js';
 
-const overlaidControls = 'dialog[open], [role="dialog"], .screen-stage-fullscreen-exit, .screen-stage-route-status, .remote-control-bar, .remote-control-tool-panel';
+const overlaidControls = 'dialog[open], [role="dialog"], .meeting-quick-popover, .screen-stage-fullscreen-exit, .screen-stage-route-status, .remote-control-bar, .remote-control-tool-panel';
 
 function physicalRect(rect: DOMRect, scale: number): NativeSurfaceRect {
   const x = Math.round(rect.left * scale), y = Math.round(rect.top * scale);

@@ -170,11 +170,13 @@ describe('screen stage header and native display modes', () => {
     expect(requestWindow).not.toHaveBeenCalled();
     const restore = await screen.findByRole('button', { name: 'Return to meeting' });
     expect(restore).toHaveAttribute('aria-pressed', 'true');
+    expect(restore.closest('.screen-stage-pip-placeholder')).toContainElement(screen.getByText('Playing in picture in picture'));
     expect(container.querySelector('video')).toBe(video);
     expect(video.srcObject).toBe(media);
 
     fireEvent.click(restore);
     await waitFor(() => expect(screen.getByRole('button', { name: 'Picture in picture' })).toHaveAttribute('aria-pressed', 'false'));
+    expect(container.querySelector('.screen-stage-pip-placeholder')).toBeNull();
     expect(native.exit).toHaveBeenCalledOnce();
     expect(video.srcObject).toBe(media);
   });
