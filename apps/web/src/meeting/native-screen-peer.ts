@@ -1,4 +1,4 @@
-import { REMOTE_CONTROL_MESSAGE_LIMIT, REMOTE_MOTION_MESSAGE_LIMIT } from '@meeting/contracts';
+import { P2P_RTP_STALL_TIMEOUT_MS, REMOTE_CONTROL_MESSAGE_LIMIT, REMOTE_MOTION_MESSAGE_LIMIT } from '@meeting/contracts';
 
 import { getClientSnapshot } from '../client/client-host.js';
 import type { ClientHost } from '../client/host-bridge.js';
@@ -104,7 +104,10 @@ export class NativeScreenPeer extends EventTarget implements ViewerControlPeer {
   private channels = new Map<number, NativeControlChannel>();
   private replies = new Map<number, Reply>();
   private nextRequest = 0;
-  private surfaceRequest = 0;
+  private pendingSurface?: { selected: boolean; volume: number; rect: NativeSurfaceRect | null; holes: NativeSurfaceRect[] };
+  private sendingSurface = false;
+  private visible = false;
+  private presentation?: { id: string; rendered: number; decoded: number; at: number; since: number };
   private closed = false;
   private channelSetup: Promise<void> = Promise.resolve();
 
@@ -129,7 +132,7 @@ export class NativeScreenPeer extends EventTarget implements ViewerControlPeer {
   private sendingCursor = false;
 
   private receive(message: Record<string, unknown>): void {
-    if (this.closed) return;
+    if (this.closed || this.failed) return;
     switch (message.type) {
       case 'ready':
       case 'reply': {
@@ -191,6 +194,8 @@ export class NativeScreenPeer extends EventTarget implements ViewerControlPeer {
   private fail(): void {
     if (this.closed || this.failed) return;
     this.failed = true;
+    // A failed HWND can otherwise keep covering the replacement browser video.
+    this.releaseReceiver();
     this.connectionState = this.iceConnectionState = 'failed';
     this.rejectReplies();
     for (const channel of this.channels.values()) channel.update('closed', 0);
@@ -307,12 +312,46 @@ export class NativeScreenPeer extends EventTarget implements ViewerControlPeer {
 
   setSurface(selected: boolean, volume: number, rect: NativeSurfaceRect | null, holes: NativeSurfaceRect[] = []): void {
     if (this.closed || this.failed) return;
-    const request = ++this.surfaceRequest;
-    void this.started.then(() => this.host.request('nativeReceiver.surface', {
-      peerId: this.id, selected, volume, rect, holes
-    }, { timeoutMs: nativeTimeoutMs })).catch(() => {
-      if (selected && rect && request === this.surfaceRequest) this.fail();
-    });
+    this.visible = selected && rect !== null;
+    if (!this.visible) this.presentation = undefined;
+    // Never queue a whole animation behind a slow host. A selection change
+    // supersedes any intermediate positions just like a newer rectangle does.
+    this.pendingSurface = { selected, volume, rect, holes };
+    if (!this.sendingSurface) void this.sendSurface();
+  }
+
+  private async sendSurface(): Promise<void> {
+    this.sendingSurface = true;
+    try {
+      await this.started;
+      while (this.pendingSurface && !this.failed && !this.closed) {
+        const next = this.pendingSurface;
+        this.pendingSurface = undefined;
+        try {
+          await this.host.request('nativeReceiver.surface', { peerId: this.id, ...next }, { timeoutMs: nativeTimeoutMs });
+        } catch {
+          if (next.selected && next.rect && !this.pendingSurface) this.fail();
+        }
+      }
+    } catch { this.fail(); }
+    finally { this.sendingSurface = false; }
+  }
+
+  /** Use the existing media health sample. A hidden surface, an idle desktop
+   * or a gap in sampling is not evidence of a broken renderer. */
+  presentationStalled(report: RTCStatsReport, now: number): boolean {
+    const video = Array.from(report.values()).find(stat => stat.type === 'inbound-rtp' && stat.kind === 'video');
+    const rendered = video?.framesRendered, decoded = video?.framesDecoded;
+    const prior = this.presentation;
+    if (!this.visible || document.hidden || !Number.isFinite(rendered) || !Number.isFinite(decoded)) {
+      this.presentation = undefined;
+      return false;
+    }
+    const stalled = prior && prior.id === video.id && rendered === prior.rendered && decoded > prior.decoded
+      && now >= prior.at && now - prior.at < P2P_RTP_STALL_TIMEOUT_MS;
+    const since = stalled ? prior.since : now;
+    this.presentation = { id: video.id, rendered, decoded, at: now, since };
+    return now - since >= P2P_RTP_STALL_TIMEOUT_MS;
   }
 
   reportRenderFailure(): void { this.fail(); }
@@ -332,6 +371,12 @@ export class NativeScreenPeer extends EventTarget implements ViewerControlPeer {
     for (const channel of this.channels.values()) channel.update('closed', 0);
     this.channels.clear();
     this.dispatchEvent(new Event('connectionstatechange'));
+    if (!this.failed) this.releaseReceiver();
+  }
+
+  private releaseReceiver(): void {
+    this.pendingSurface = undefined;
+    this.visible = false;
     void this.host.request('nativeReceiver.close', { peerId: this.id }).catch(() => undefined);
   }
 }

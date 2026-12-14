@@ -96,6 +96,7 @@ import { useMeetingMediaSession } from '../meeting/use-meeting-media-session.js'
 import { hasScreenVideoStats, summarizeWebRtcStats, type WebRtcStatsSnapshot } from '../meeting/webrtc-stats.js';
 import type { ProjectStats } from '../meeting/software-media/encoder.js';
 import { readActualScreenVideo, ScreenShareQualityRecorder, type ScreenQualitySource } from '../meeting/screen-share-quality.js';
+import { nativeScreenFor } from '../meeting/native-screen-peer.js';
 import {
   readViewerTransportPreference,
   saveViewerTransportPreference,
@@ -1360,7 +1361,8 @@ export function MeetingRoomPage({
             recovering: qualitySender ? cf.publisherRecovering : cf.recovering,
             capture: track ? { track, options: screenPublishOptions.current, android: isAndroidClient,
               constraint: screenState.captureConstraint } : undefined,
-            playback: screenPlaybackRef.current
+            playback: screenPlaybackRef.current,
+            nativePlayback: nativeScreenFor(stageStream)
           });
         }
       } catch {
@@ -1376,7 +1378,7 @@ export function MeetingRoomPage({
       window.clearInterval(timer);
     };
   }, [controller, hasActiveScreenShare, qualityOwner, qualitySender, qualityMode, screenState.stream, screenState.captureConstraint,
-    viewerP2pState, viewerTransportPreference, stageTrack, cf.sourceIdentity, cf.publisherRecovering, cf.recovering, isAndroidClient, p2pStats]);
+    viewerP2pState, viewerTransportPreference, stageTrack, stageStream, cf.sourceIdentity, cf.publisherRecovering, cf.recovering, isAndroidClient, p2pStats]);
 
   useEffect(() => {
     setMoqStats(undefined);

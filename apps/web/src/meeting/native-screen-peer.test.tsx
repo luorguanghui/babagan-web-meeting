@@ -122,6 +122,88 @@ test('a selected surface that cannot be attached fails the native connection', a
   } finally { peer.close(); }
 });
 
+test('a slow host receives only the latest cutout and the final hide', async () => {
+  const { host } = fakeHost();
+  const peer = new NativeScreenPeer(host, [], 'all');
+  const rect = { x: 0, y: 0, width: 800, height: 450 };
+  const pending: Array<() => void> = [];
+  const request = vi.spyOn(host, 'request').mockImplementation(() =>
+    new Promise<never>(resolve => pending.push(() => resolve(undefined as never))));
+  try {
+    peer.setSurface(true, 1, rect);
+    await vi.waitFor(() => expect(pending).toHaveLength(1));
+    for (let y = 0; y < 20; y++) peer.setSurface(true, 1, rect, [{ ...rect, y }]);
+    expect(request).toHaveBeenCalledTimes(1);
+    pending.shift()!();
+    await vi.waitFor(() => expect(request).toHaveBeenCalledTimes(2));
+    expect(request.mock.calls[1][1]).toMatchObject({ holes: [{ y: 19 }] });
+    peer.setSurface(true, .5, rect);
+    peer.setSurface(false, 0, null);
+    pending.shift()!();
+    await vi.waitFor(() => expect(request).toHaveBeenCalledTimes(3));
+    expect(request.mock.calls[2][1]).toMatchObject({ selected: false, rect: null });
+    pending.shift()!();
+  } finally { request.mockRestore(); peer.close(); }
+});
+
+test('recovers from a frozen native display with advancing decode, without leaving the meeting', async () => {
+  vi.stubGlobal('MediaStream', class extends EventTarget {});
+  let now = 1000, framesRendered = 10, framesDecoded = 20;
+  const { host, emit } = fakeHost(false, () => [
+    { id: 'video', type: 'inbound-rtp', kind: 'video', framesDecoded, framesRendered, bytesReceived: framesDecoded * 1000 }
+  ]);
+  const request = vi.spyOn(host, 'request');
+  const signaling = { sendAnswer: vi.fn(), sendIce: vi.fn(), sendMediaReady: vi.fn(), sendRetry: vi.fn(), sendBye: vi.fn() };
+  const browser = { setRemoteDescription: vi.fn(), createAnswer: async () => ({ type: 'answer', sdp: hevcOffer.replace('sendonly', 'recvonly') }),
+    setLocalDescription: vi.fn(), close: vi.fn(),
+    getStats: async () => new Map([['v', { type: 'inbound-rtp', kind: 'video', framesDecoded: 3, bytesReceived: 2000 }]]) };
+  const createPeerConnection = vi.fn(() => browser as unknown as RTCPeerConnection);
+  let check!: () => Promise<void>;
+  const controller = new P2pViewerController(signaling, [], {
+    nativeReceiver: () => host, iceTransportPolicy: 'relay', now: () => now, createPeerConnection,
+    scheduleHealthChecks: callback => { check = callback; return () => undefined; }
+  });
+  const tick = async (count: number, advance = true) => {
+    for (let i = 0; i < count; i++) { now += 1000; if (advance) framesDecoded += 30; await check(); }
+  };
+  try {
+    await controller.acceptOffer('sharer', hevcOffer);
+    emit({ data: { type: 'state', connection: 'connected', ice: 'connected' } });
+    emit({ data: { type: 'video', width: 1920, height: 1080 } });
+    await vi.waitFor(() => expect(controller.getState()).toBe('turn'));
+    const peer = controller.getVideoStatsSource()!.key as NativeScreenPeer;
+    const rect = { x: 0, y: 0, width: 640, height: 360 };
+    peer.setSurface(true, 1, rect);
+    await tick(4);
+    peer.setSurface(true, 1, null);
+    await tick(8);
+    peer.setSurface(true, 1, rect);
+    await tick(4);
+    ++framesRendered;
+    await tick(1);
+    await tick(2, false);
+    await tick(4);
+    expect(peer.failed).toBe(false);
+    expect(signaling.sendRetry).not.toHaveBeenCalled();
+    await tick(1);
+    expect(peer.failed).toBe(true);
+    expect(request).toHaveBeenCalledWith('nativeReceiver.close', { peerId: peer.id });
+    expect(signaling.sendRetry).toHaveBeenCalledWith('sharer');
+    emit({ data: { type: 'state', connection: 'connected', ice: 'connected' } });
+    expect(peer.connectionState).toBe('failed');
+    await controller.acceptOffer('sharer', hevcOffer);
+    expect(createPeerConnection).toHaveBeenCalledTimes(1);
+    expect(browser.setLocalDescription).toHaveBeenCalledTimes(1);
+    const replacement = new MediaStream();
+    (browser as unknown as RTCPeerConnection).ontrack?.call(browser as unknown as RTCPeerConnection,
+      { streams: [replacement], track: { kind: 'video', muted: false } } as unknown as RTCTrackEvent);
+    await check();
+    expect(controller.getStream()).toBe(replacement);
+    expect(controller.getState()).toBe('turn');
+    expect(signaling.sendBye).not.toHaveBeenCalled();
+  } finally { controller.close(); }
+});
+
 test('bridges negotiated reliable control and unordered motion data channels', async () => {
   const { host, commands, emit } = fakeHost();
   const peer = new NativeScreenPeer(host, [], 'all');

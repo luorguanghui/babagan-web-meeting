@@ -944,7 +944,16 @@ export class P2pViewerController {
       session.interactivePlayout = new InteractiveVideoPlayout(pc);
       pc.onicecandidate = event => this.handleLocalCandidate(session, event);
       pc.oniceconnectionstatechange = () => {
-        if (pc.failed && this.ownsSession(session)) this.nativeReceiverFailed = true;
+        if (pc.failed && this.ownsSession(session)) {
+          this.nativeReceiverFailed = true;
+          if (session === this.session && session.mediaReadySent && !session.fallbackPending) {
+            // A dead renderer cannot be kept as the base of a route probe.
+            // Cancel the probe so a fresh offer can replace it immediately.
+            if (this.handover) this.cancelRouteRecovery();
+            this.recoverPeer(session, 'media-stalled');
+            return;
+          }
+        }
         this.handleIceConnectionState(session);
       };
       pc.addEventListener('video', () => {
@@ -1085,6 +1094,10 @@ export class P2pViewerController {
           if (handover?.quality) await this.compareDirectCandidate(handover, session, health, project);
           else this.selectBackground(session, health);
         }
+        return;
+      }
+      if (session.pc instanceof NativeScreenPeer && session.pc.presentationStalled(report, this.now())) {
+        session.pc.reportRenderFailure();
         return;
       }
       if (!project && hasDecodedVideo) session.androidPlayout?.observe(report);
@@ -1379,6 +1392,7 @@ export class P2pViewerController {
   }
 
   private canHandover(session: ViewerPcSession, manualTurn = false): boolean {
+    if (session.pc instanceof NativeScreenPeer && session.pc.failed) return false;
     return this.ownsSession(session) && (manualTurn || !session.routeRecoveryCancelled) && !this.explicitSfu
       && this.iceTransportPolicy === 'all' && (session.iceTransportPolicy === 'all' || session.route === 'turn')
       && !!session.generation

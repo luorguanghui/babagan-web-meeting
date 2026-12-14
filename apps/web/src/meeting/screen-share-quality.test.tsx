@@ -59,6 +59,24 @@ function nativeRtpTelemetryPeer(remoteControl = false) {
 }
 
 describe('screen sharing quality uploads', () => {
+  it('reports the selected native renderer instead of zero frames on its HTML placeholder', async () => {
+    const upload = vi.fn<(body: ScreenShareQualityReport) => Promise<void>>().mockResolvedValue(undefined);
+    const recorder = new ScreenShareQualityRecorder('room', 'viewer', Promise.resolve('a'.repeat(32)), upload);
+    const key = {}, playback = playbackVideo().element;
+    for (const [timestamp, framesRendered, framesDropped] of [[1000, 12, 1], [2000, 71, 2], [3000, 71, 2]]) {
+      const report = new Map([['in', { type: 'inbound-rtp', id: 'in', kind: 'video', timestamp,
+        ssrc: 7, framesRendered, framesDropped, framesDecoded: timestamp / 10, bytesReceived: timestamp * 100 }]]) as RTCStatsReport;
+      recorder.sample({ at: timestamp, mode: 'p2p', playback, nativePlayback: key, links: [{ key, report, transport: 'p2p' }] });
+    }
+    recorder.sample({ at: 4000, mode: 'negotiating', playback, nativePlayback: key, links: [] });
+    await recorder.finish();
+    const body = upload.mock.calls[0][0];
+    expect(Value.Check(ScreenShareQualityReportSchema, body)).toBe(true);
+    expect(body.samples[1].playback).toMatchObject({ renderedFps: 59, droppedFrames: 1, paused: false });
+    expect(body.samples[2].playback?.renderedFps).toBe(0);
+    expect(body.samples[3].playback).toBeUndefined();
+  });
+
   it('reports each native RTP loss window once and retries without the new field on legacy APIs', async () => {
     const upload = vi.fn<(body: ScreenShareQualityReport) => Promise<void>>()
       .mockRejectedValueOnce(new ApiRequestError('unsupported loss windows', 400)).mockResolvedValue(undefined);

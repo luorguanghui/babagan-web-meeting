@@ -130,14 +130,19 @@ export function ScreenStage({
   const localVideoRef = useRef<HTMLVideoElement>(null);
   const videoRef = playbackRef ?? localVideoRef;
   const native = track ? undefined : nativeScreenFor(stream);
+  // Keep the actual native surface (or its recovery state) through the
+  // browser probe. The placeholder video has no srcObject of its own.
+  const [committedNative, setCommittedNative] = useState<{ peer: NonNullable<typeof native>; owner?: string }>();
+  const surface = native ?? ((stream || track) && committedNative?.owner === shareIdentity ? committedNative?.peer : undefined);
   const nativePlayback = native !== undefined;
   const pipAllowed = allowPip && (!nativePlayback || getClientSnapshot().info?.nativeScreenPictureInPicture === 1);
   const confirmNativePlayback = useCallback(() => {
-    if (!stream) return;
+    if (!native || !stream) return;
     sourceReadyRef.current?.();
     playbackConfirmedRef.current?.(stream);
-  }, [stream]);
-  const nativeSize = useNativeScreenSurface(native, videoRef, muted ? 0 : sharedAudioVolume, confirmNativePlayback);
+  }, [native, stream]);
+  const { size: nativeSize, unavailable } = useNativeScreenSurface(surface, videoRef,
+    muted || !native ? 0 : sharedAudioVolume, confirmNativePlayback);
   const remoteStopRef = useRef<HTMLButtonElement>(null);
   const remoteToolsRef = useRef<HTMLButtonElement>(null);
   const keyboardControl = useRef<RemoteKeyboardControl>(null);
@@ -309,7 +314,7 @@ export function ScreenStage({
   // to remove a node from its old parent while that node is in another document.
   useLayoutEffect(() => {
     return () => { void closePip(true); };
-  }, [hasSource, nativePlayback, pipAllowed, shareIdentity, closePip]);
+  }, [hasSource, nativePlayback, unavailable, pipAllowed, shareIdentity, closePip]);
   useLayoutEffect(() => {
     mountedRef.current = true;
     return () => { mountedRef.current = false; };
@@ -441,6 +446,7 @@ export function ScreenStage({
     if (desired === null) {
       // The share ended: release immediately, no first-frame retention for "nothing".
       committedRef.current = null;
+      setCommittedNative(undefined);
       setSourceAspectRatio(16 / 9);
       setDimensions(null);
       setDisplayMessage(null);
@@ -454,6 +460,7 @@ export function ScreenStage({
       if (element === null) return;
       if (committed !== null) releaseSource(element, committed, !independentAudio);
       applySource(element, desired, !independentAudio);
+      setCommittedNative(native ? { peer: native, owner: shareIdentity } : undefined);
       committedRef.current = desired;
       syncPipVisibility();
       let notified = false;
@@ -497,6 +504,7 @@ export function ScreenStage({
       releaseProbe();
       pendingSourceRef.current = null;
       setDimensions(null);
+      setCommittedNative(undefined);
       applySource(element, desired, !independentAudio);
       const previous = committedRef.current;
       committedRef.current = desired;
@@ -540,7 +548,8 @@ export function ScreenStage({
     if (desired.kind === 'track') desired.track.attach(probe);
     else applySource(probe, desired);
     const firstFrame = () => commit();
-    const mediaEvent = waitForVideoFrame ? 'loadeddata' : 'loadedmetadata';
+    const mediaEvent = waitForVideoFrame || (committed.kind === 'stream' && nativeScreenFor(committed.stream))
+      ? 'loadeddata' : 'loadedmetadata';
     probe.addEventListener(mediaEvent, firstFrame, { once: true });
     probe.addEventListener('playing', firstFrame, { once: true });
     if (desired.kind === 'track') {
@@ -559,7 +568,7 @@ export function ScreenStage({
       pendingSourceRef.current = null;
       syncPipVisibility();
     };
-  }, [audioTrack, stream, track, syncPipVisibility, waitForVideoFrame, independentAudio]);
+  }, [audioTrack, stream, track, syncPipVisibility, waitForVideoFrame, independentAudio, native, shareIdentity]);
 
   useEffect(() => {
     // Unmount: release whatever the stage is showing. Empty deps mean this
@@ -616,6 +625,7 @@ export function ScreenStage({
     aria-label={t('screen.stage')}
     data-orientation={sourceAspectRatio >= 1 ? 'landscape' : 'portrait'}
     data-pip={pipKind ?? undefined}
+    data-native-playback={surface ? true : undefined}
     data-fullscreen={isFullscreen || undefined}
     data-mobile-remote-controls={mobileControls || undefined}
     data-viewport-fullscreen={viewportFullscreen || undefined}
@@ -660,7 +670,9 @@ export function ScreenStage({
           muted={muted ?? (Boolean(stream) || !audioTrack)} volume={sharedAudioVolume}
         />}
       </div>
-      {hasSource && improvingRoute && !pipKind &&
+      {hasSource && unavailable && !pipKind &&
+        <div className="screen-stage-recovery" role="status">{t('screen.recovering')}</div>}
+      {hasSource && !unavailable && improvingRoute && !pipKind &&
         <span className="screen-stage-route-status" role="status">{t('screen.improvingRoute')}</span>}
       {showPipStatus && <div className="screen-stage-pip-placeholder">
         <PictureInPicture2 size={38} strokeWidth={1.6} aria-hidden="true" />
@@ -672,7 +684,7 @@ export function ScreenStage({
       </div>}
     </div>
     {hasSource && !mobileControls && <div className="screen-stage-actions screen-stage-tools" hidden={isFullscreen}>
-      {pipAllowed && !showPipStatus && <button type="button" className="screen-stage-pip" aria-label={pipKind ? t('screen.pipReturn') : t('screen.pip')} title={pipKind ? t('screen.pipReturn') : t('screen.pip')} aria-pressed={Boolean(pipKind)} disabled={pipBusy || (!pipKind && (remoteRequested || remoteActive || sourcePending))} onClick={() => { void togglePip(); }}>
+      {pipAllowed && !showPipStatus && <button type="button" className="screen-stage-pip" aria-label={pipKind ? t('screen.pipReturn') : t('screen.pip')} title={pipKind ? t('screen.pipReturn') : t('screen.pip')} aria-pressed={Boolean(pipKind)} disabled={unavailable || pipBusy || (!pipKind && (remoteRequested || remoteActive || sourcePending))} onClick={() => { void togglePip(); }}>
         <PictureInPicture2 size={17} strokeWidth={2} aria-hidden="true" /><span>{pipKind ? t('screen.pipReturnAction') : t('screen.pipAction')}</span>
       </button>}
       <button ref={fullscreenButtonRef} type="button" className="screen-stage-fullscreen" disabled={pipBusy} aria-label={t('screen.fullscreen')} title={t('screen.fullscreen')} onClick={() => { void toggleFullscreen(); }}>

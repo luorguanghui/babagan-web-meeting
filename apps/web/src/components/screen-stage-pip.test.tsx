@@ -74,6 +74,63 @@ afterEach(() => {
 });
 
 describe('screen stage header and native display modes', () => {
+  it('tracks moving native cutouts per frame and clears them on removal without polling', async () => {
+    const { peer } = nativeReceiverFixture();
+    const setSurface = vi.spyOn(peer, 'setSurface');
+    const frames = new Map<number, FrameRequestCallback>();
+    let id = 0;
+    vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => { frames.set(++id, callback); return id; });
+    vi.stubGlobal('cancelAnimationFrame', (frame: number) => frames.delete(frame));
+    vi.stubGlobal('devicePixelRatio', 1.25);
+    vi.spyOn(HTMLVideoElement.prototype, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 640, 360));
+    const paint = async () => {
+      await Promise.resolve();
+      const queue = [...frames.values()];
+      frames.clear();
+      for (const callback of queue) callback(performance.now());
+    };
+    const panel = document.createElement('aside');
+    panel.setAttribute('role', 'dialog');
+    let y = 100;
+    panel.getBoundingClientRect = () => new DOMRect(40, y, 200, 80);
+    panel.getAnimations = () => [{ playState: 'running' } as Animation];
+    try {
+      const { unmount } = render(<ScreenStage stream={peer.stream} />);
+      expect(setSurface).toHaveBeenCalledWith(true, 1, { x: 0, y: 0, width: 800, height: 450 }, []);
+      document.body.append(panel);
+      await paint();
+      expect(setSurface).toHaveBeenLastCalledWith(true, 1, expect.anything(), [{ x: 50, y: 125, width: 250, height: 100 }]);
+      y = 92;
+      await paint();
+      expect(setSurface).toHaveBeenLastCalledWith(true, 1, expect.anything(), [expect.objectContaining({ y: 115 })]);
+      panel.getAnimations = () => [];
+      await paint();
+      expect(frames.size).toBe(0);
+      expect(setSurface).toHaveBeenCalledTimes(3);
+      panel.remove();
+      await paint();
+      expect(setSurface).toHaveBeenLastCalledWith(true, 1, expect.anything(), []);
+      unmount();
+      expect(setSurface).toHaveBeenLastCalledWith(false, 0, null);
+      expect(frames.size).toBe(0);
+    } finally { panel.remove(); peer.close(); }
+  });
+
+  it('keeps an unavailable native surface in recovery until the replacement has a frame', () => {
+    const { peer } = nativeReceiverFixture();
+    const { container, rerender } = render(<ScreenStage stream={peer.stream} shareIdentity="a" />);
+    act(() => peer.close());
+    expect(screen.getByRole('status')).toHaveTextContent('Restoring the shared screen');
+    const replacement = stream();
+    rerender(<ScreenStage stream={replacement} shareIdentity="a" />);
+    const probe = container.querySelector('video[data-stage-probe]')!;
+    fireEvent.loadedMetadata(probe);
+    expect(screen.getByRole('status')).toHaveTextContent('Restoring the shared screen');
+    fireEvent.loadedData(probe);
+    expect(screen.queryByRole('status')).not.toBeInTheDocument();
+    expect(container.querySelector('video')!.srcObject).toBe(replacement);
+  });
+
   it('shows the actual sharer and only measured video dimensions', () => {
     const { container } = render(<ScreenStage stream={stream()} sharerName="Lin Yue" />);
     expect(screen.getByText('Now sharing: Lin Yue')).toBeInTheDocument();

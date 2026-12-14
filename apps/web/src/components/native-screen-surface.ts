@@ -1,8 +1,13 @@
-import { type RefObject, useEffect, useRef, useState } from 'react';
+import { type RefObject, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { P2P_ICE_NEGOTIATION_TIMEOUT_MS } from '@meeting/contracts';
 import { type NativeScreenPeer, type NativeSurfaceRect } from '../meeting/native-screen-peer.js';
 
-const overlaidControls = 'dialog[open], [role="dialog"], .meeting-quick-popover, .screen-stage-fullscreen-exit, .screen-stage-route-status, .remote-control-bar, .remote-control-tool-panel';
+const overlaidControls = 'dialog[open], [role="dialog"], .meeting-quick-popover, .screen-stage-fullscreen-exit, .screen-stage-route-status, .screen-stage-display-message, .remote-control-bar, .remote-control-tool-panel';
+
+function isMoving(element: Element): boolean {
+  return element.getAnimations?.().some(animation => animation.playState === 'running'
+    && animation.effect?.getTiming().iterations !== Infinity) ?? false;
+}
 
 function physicalRect(rect: DOMRect, scale: number): NativeSurfaceRect {
   const x = Math.round(rect.left * scale), y = Math.round(rect.top * scale);
@@ -19,10 +24,22 @@ function visibleRect(rect: DOMRect | undefined): rect is DOMRect {
 export function useNativeScreenSurface(peer: NativeScreenPeer | undefined,
   elementRef: RefObject<HTMLVideoElement | null>, volume: number, confirm: () => void) {
   const [size, setSize] = useState(() => peer?.size);
+  const updateVolume = useRef<() => void>(undefined);
   const volumeRef = useRef(volume);
-  volumeRef.current = volume;
+  useLayoutEffect(() => {
+    volumeRef.current = volume;
+    updateVolume.current?.();
+  }, [volume]);
 
-  useEffect(() => {
+  const unavailable = useSyncExternalStore(
+    notify => {
+      peer?.addEventListener('connectionstatechange', notify);
+      return () => peer?.removeEventListener('connectionstatechange', notify);
+    },
+    () => Boolean(peer?.failed || peer?.connectionState === 'closed')
+  );
+
+  useLayoutEffect(() => {
     setSize(peer?.size);
     if (!peer) return;
     const resize = () => setSize(peer.size);
@@ -30,49 +47,83 @@ export function useNativeScreenSurface(peer: NativeScreenPeer | undefined,
     return () => peer.removeEventListener('video', resize);
   }, [peer]);
 
-  useEffect(() => {
-    if (!peer) return;
+  useLayoutEffect(() => {
+    if (!peer || unavailable) return;
     let last = '';
+    let frame: number | undefined;
+    const schedule = () => {
+      if (frame === undefined && !document.hidden) frame = requestAnimationFrame(layout);
+    };
+    const observed = new Set<Element>();
+    const resize = typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(schedule);
     const layout = () => {
+      frame = undefined;
       const element = elementRef.current;
       const box = element?.getBoundingClientRect();
       const scale = window.devicePixelRatio || 1;
       const visible = visibleRect(box);
       const rect = visible ? physicalRect(box, scale) : null;
       const holes: NativeSurfaceRect[] = [];
-      if (visible) for (const control of document.querySelectorAll(overlaidControls)) {
-        if (control.closest('[hidden]') || getComputedStyle(control).visibility === 'hidden') continue;
+      const controls = new Set(visible ? document.querySelectorAll(overlaidControls) : []);
+      for (const previous of observed) if (!controls.has(previous)) {
+        resize?.unobserve(previous);
+        observed.delete(previous);
+      }
+      if (visible && element && isMoving(element)) schedule();
+      if (visible) for (const control of controls) {
+        if (!observed.has(control)) {
+          resize?.observe(control);
+          observed.add(control);
+        }
+        if (isMoving(control)) schedule();
+        const style = getComputedStyle(control);
+        if (control.closest('[hidden]') || style.visibility === 'hidden' || style.opacity === '0') continue;
         const bounds = control.getBoundingClientRect();
         if (bounds.width > 0 && bounds.height > 0 && bounds.right > box.left
           && bounds.left < box.right && bounds.bottom > box.top && bounds.top < box.bottom) {
-          holes.push(physicalRect(bounds, scale));
+          const hole = physicalRect(bounds, scale);
+          if (hole.width > 0 && hole.height > 0 && holes.length < 32) holes.push(hole);
         }
       }
       const level = volumeRef.current;
       const key = JSON.stringify([rect, holes, level]);
       if (key === last) return;
       last = key;
-      peer.setSurface(true, level, rect, holes.slice(0, 32));
+      peer.setSurface(true, level, rect, holes);
     };
-    const observer = typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(layout);
-    if (elementRef.current) observer?.observe(elementRef.current);
+    // The video HWND covers the WebView. Track the moving cutouts on paint
+    // frames, and stop requesting frames as soon as transitions finish.
+    const mutations = new MutationObserver(schedule);
+    mutations.observe(document.body, { childList: true, subtree: true, attributes: true,
+      attributeFilter: ['open', 'hidden', 'class', 'style', 'role', 'data-state', 'data-fullscreen'] });
+    if (elementRef.current) resize?.observe(elementRef.current);
+    const refresh = () => {
+      if (frame !== undefined) cancelAnimationFrame(frame);
+      layout();
+    };
+    updateVolume.current = schedule;
     layout();
-    // The rectangle can move even when neither the element nor the viewport
-    // resizes, for example during a drawer or remote-toolbar animation.
-    const timer = setInterval(layout, 100);
-    window.addEventListener('resize', layout);
-    document.addEventListener('visibilitychange', layout);
+    window.addEventListener('resize', schedule);
+    document.addEventListener('scroll', schedule, true);
+    document.addEventListener('transitionrun', schedule);
+    document.addEventListener('animationstart', schedule);
+    document.addEventListener('visibilitychange', refresh);
     return () => {
-      clearInterval(timer);
-      observer?.disconnect();
-      window.removeEventListener('resize', layout);
-      document.removeEventListener('visibilitychange', layout);
+      if (frame !== undefined) cancelAnimationFrame(frame);
+      mutations.disconnect();
+      resize?.disconnect();
+      updateVolume.current = undefined;
+      window.removeEventListener('resize', schedule);
+      document.removeEventListener('scroll', schedule, true);
+      document.removeEventListener('transitionrun', schedule);
+      document.removeEventListener('animationstart', schedule);
+      document.removeEventListener('visibilitychange', refresh);
       peer.setSurface(false, 0, null);
     };
-  }, [peer, elementRef]);
+  }, [peer, elementRef, unavailable]);
 
   useEffect(() => {
-    if (!peer) return;
+    if (!peer || unavailable) return;
     let active = true, reading = false;
     let visibleSince: number | undefined;
     const timer = setInterval(() => {
@@ -96,7 +147,7 @@ export function useNativeScreenSurface(peer: NativeScreenPeer | undefined,
       }).catch(() => undefined).finally(() => { reading = false; });
     }, 180);
     return () => { active = false; clearInterval(timer); };
-  }, [peer, confirm, elementRef]);
+  }, [peer, confirm, elementRef, unavailable]);
 
-  return size;
+  return { size, unavailable };
 }

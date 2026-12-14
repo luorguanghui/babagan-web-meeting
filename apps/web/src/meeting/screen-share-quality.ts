@@ -86,6 +86,8 @@ type SampleInput = Pick<ScreenShareQualitySample, 'at' | 'mode' | 'recovering'> 
   capture?: { track: MediaStreamTrack; options?: ScreenSharePublishOptions; android: boolean;
     constraint?: ScreenCaptureConstraintResult };
   playback?: HTMLVideoElement | null;
+  /** Key of the native window currently displayed instead of the HTML video. */
+  nativePlayback?: object;
 };
 
 export class ScreenShareQualityRecorder {
@@ -137,7 +139,21 @@ export class ScreenShareQualityRecorder {
     const links = input.links.slice(0, SCREEN_SHARE_QUALITY_MAX_LINKS).map(source => this.readLink(source, at));
     const capture = input.capture && this.readCapture(input.capture, at);
     const cadence = this.readPlaybackCadence(input.playback);
-    const playback = input.playback ? this.readPlayback(input.playback, at, cadence) : undefined;
+    let playback: ScreenShareQualitySample['playback'];
+    if (input.nativePlayback) {
+      this.playback = undefined;
+      const index = input.links.findIndex(source => source.key === input.nativePlayback);
+      const snapshot = this.connections.get(input.nativePlayback)?.snapshot;
+      const rendered = snapshot?.counters.inboundFrames?.framesRendered;
+      if (links[index] && rendered !== undefined) {
+        playback = {
+          renderedFps: finite(snapshot?.receiver?.renderedFramesPerSecond),
+          droppedFrames: links[index].rtc?.droppedFrames,
+          paused: document.hidden || rendered === 0,
+          readyState: rendered > 0 ? HTMLMediaElement.HAVE_CURRENT_DATA : HTMLMediaElement.HAVE_NOTHING
+        };
+      }
+    } else if (input.playback) playback = this.readPlayback(input.playback, at, cadence);
     this.samples.push({ at, mode, recovering, hidden: document.hidden, links, capture, playback });
     if (this.samples.length > SCREEN_SHARE_QUALITY_BATCH_SIZE) this.samples.shift();
     if ((this.retry || this.samples.length === SCREEN_SHARE_QUALITY_BATCH_SIZE) && !this.sending && at >= this.retryAt) {

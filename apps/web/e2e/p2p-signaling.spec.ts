@@ -202,6 +202,40 @@ test.describe('P2P signaling flow (local mode)', () => {
           if (video.readyState < 2) return 'loading';
           return video.currentTime > 0 ? 'playing' : 'ready';
         })).toBe('playing');
+        // The native receiver uses the physical bounds of this exact element.
+        // Check both height-limited and width-limited framed layouts.
+        const original = page.viewportSize()!;
+        for (const size of [{ width: 1440, height: 760 }, { width: 1040, height: 960 }, { width: 760, height: 900 }]) {
+          await page.setViewportSize(size);
+          await expect.poll(() => stageVideo.evaluate((video: HTMLVideoElement) => {
+            const bounds = video.getBoundingClientRect();
+            return Math.abs(bounds.width - bounds.height * video.videoWidth / video.videoHeight);
+          })).toBeLessThan(1);
+        }
+        await page.setViewportSize(original);
+      });
+
+      await test.step('Windows cutouts never expose a faded panel while the video keeps playing', async () => {
+        const stage = page.locator('.screen-stage');
+        await stage.evaluate(element => element.setAttribute('data-native-playback', 'true'));
+        try {
+          const more = page.getByRole('button', { name: 'More', exact: true });
+          await more.click();
+          const panel = page.locator('.meeting-stage-panel');
+          await expect(panel).toBeVisible();
+          await expect(panel).toHaveCSS('transition-property', 'translate, scale');
+          const opacities = await panel.evaluate(async element => {
+            const values = [getComputedStyle(element).opacity];
+            (element.querySelector('.meeting-drawer-close') as HTMLElement).click();
+            while (element.isConnected && values.length < 100) {
+              await new Promise(requestAnimationFrame);
+              if (element.isConnected) values.push(getComputedStyle(element).opacity);
+            }
+            return [...new Set(values)];
+          });
+          expect(opacities).toEqual(['1']);
+          await expect(panel).toHaveCount(0);
+        } finally { await stage.evaluate(element => element.removeAttribute('data-native-playback')); }
       });
 
       await test.step('sharer stops; viewer cleans up', async () => {
