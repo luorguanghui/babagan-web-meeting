@@ -13,6 +13,29 @@ from receiver import DecoderCatalog, FrameTiming, PlaybackTiming, Receiver, RtpF
 
 
 class ReceiverTests(unittest.TestCase):
+    def test_pins_physical_addresses_before_configuring_relay(self):
+        active = Receiver.__new__(Receiver)
+        active.peer = Mock()
+        active.peer.get_property.return_value = None
+        with patch('sender._discover_windows_physical_ips', return_value=(['10.1.2.3'], ['10.1.2.3', '2400::7'], {4, 6})), \
+                patch('sender.configure_nice_local_addresses', return_value=2) as bind, \
+                patch('sender.resolve_ice_hostname') as resolve:
+            from sender import IceHostResolution
+            resolve.return_value = IceHostResolution(('47.110.43.33',), frozenset({4}))
+            active.configure_servers([{'urls': ['stun:turn.example.test:3478', 'turn:turn.example.test:3478?transport=udp'],
+                                       'username': 'demo', 'credential': 'temporary'}])
+        bind.assert_called_once_with(active.peer, ['10.1.2.3', '2400::7'])
+        active.peer.set_property.assert_called_with('stun-server', 'stun://47.110.43.33:3478')
+        active.peer.emit.assert_called_with('add-turn-server', 'turn://demo:temporary@47.110.43.33:3478?transport=udp')
+
+    def test_never_reverts_to_unrestricted_gathering_when_binding_fails(self):
+        active = Receiver.__new__(Receiver)
+        active.peer = Mock()
+        with patch('sender._discover_windows_physical_ips', return_value=(['10.1.2.3'], ['10.1.2.3'], {4})), \
+                patch('sender.configure_nice_local_addresses', return_value=0):
+            with self.assertRaises(RuntimeError):
+                active.configure_servers([])
+
     def screen_with_audio(self):
         from sender import load_gstreamer
         try:

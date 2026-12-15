@@ -12,6 +12,7 @@ import {
   type TrackPublishOptions
 } from 'livekit-client';
 
+import { getClientSnapshot } from '../client/client-host.js';
 import { AudioPlayback } from './audio-playback.js';
 
 export type MeetingConnectionState = 'disconnected' | 'connecting' | 'connected' | 'reconnecting';
@@ -174,7 +175,22 @@ class RoomController implements MeetingRoomController {
     };
     signal?.addEventListener('abort', cancel, { once: true });
     try {
-      await room.connect(join.livekitUrl, join.token, { autoSubscribe: false });
+      const options: RoomConnectOptions = { autoSubscribe: false };
+      const {host, info} = getClientSnapshot();
+      if (host?.platform === 'windows' && info?.physicalRtc === 1 && new URL(join.livekitUrl).origin === 'wss://rtc.babagan.cloud') {
+        // The meeting lease is acquired by the page in the same effect cycle.
+        await Promise.resolve();
+        if (!this.ownsRoom(room, generation)) return;
+        const route = await host.request<{port: number; username: string; credential: string}>('meeting.rtc', undefined,
+          {signal, timeoutMs: 15_000});
+        if (!this.ownsRoom(room, generation)) return;
+        if (!route || !Number.isInteger(route.port) || route.port < 1024 || route.port > 65535
+          || route.username !== 'meeting' || !/^[\w-]{43}$/.test(route.credential)) throw new Error('Invalid physical RTC route');
+        options.rtcConfig = { iceTransportPolicy: 'relay', iceServers: [{
+          urls: `turn:127.0.0.1:${route.port}?transport=tcp`, username: route.username, credential: route.credential
+        }] };
+      }
+      await room.connect(join.livekitUrl, join.token, options);
       if (!this.ownsRoom(room, generation)) return;
       this.reconcileRemoteSubscriptions(room);
       this.refreshParticipants();

@@ -24,6 +24,7 @@ export interface ClientHostInfo {
   deviceName?: string;
   /** Native per-session UDP adapter distributed with this client. */
   p2pTransport?: 1;
+  physicalRtc?: 1;
   personalP2pTransport?: 1;
   /** Supports selecting a specific native birthday-probe round on a fresh ICE generation. */
   p2pProbeRound?: 1;
@@ -54,7 +55,7 @@ export interface ClientAudioRoutes {
 }
 export interface ClientHostRequest {
   v: 1; id: string;
-  method: 'client.info' | 'meeting.state' | 'microphone.state' | 'update.check' | 'capture.start' | 'capture.signal' | 'capture.stop'
+  method: 'client.info' | 'meeting.rtc' | 'meeting.state' | 'microphone.state' | 'update.check' | 'capture.start' | 'capture.signal' | 'capture.stop'
     | 'pictureInPicture.enter' | 'pictureInPicture.exit' | 'pictureInPicture.update'
     | 'audio.routes' | 'audio.select' | 'audio.bluetoothPermission' | 'p2p.command'
     | 'nativeReceiver.start' | 'nativeReceiver.command' | 'nativeReceiver.surface' | 'nativeReceiver.close'

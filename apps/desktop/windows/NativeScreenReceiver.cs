@@ -5,6 +5,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.Globalization;
+using System.Linq;
 using System.IO;
 using System.Text;
 using System.Threading.Tasks;
@@ -230,7 +231,9 @@ namespace Babagan {
         try {
           peer.Send(new {
             type = "start", window = viewport.Handle.ToInt64().ToString(CultureInfo.InvariantCulture),
-            policy, iceServers = servers
+            policy, iceServers = servers,
+            physicalAddresses = PhysicalUpdateConnection.BoundAdapters()
+              .Where(a => a.IsCurrent()).SelectMany(a => a.TransportSources()).Select(a => a.ToString()).Distinct().ToArray()
           });
         } catch { Remove(peerId); throw; }
         return;

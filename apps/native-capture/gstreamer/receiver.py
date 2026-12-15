@@ -11,7 +11,7 @@ if __name__ == '__main__' and sys.flags.isolated:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from sender import (CONTROL_LABEL, MOTION_LABEL, MAX_COMMAND_BYTES, MAX_REMOTE_CONTROL_MESSAGE_LENGTH,
-                    MAX_REMOTE_MOTION_MESSAGE_LENGTH, TWCC_URI, ice_uris, load_gstreamer)
+                    MAX_REMOTE_MOTION_MESSAGE_LENGTH, TWCC_URI, configure_ice_servers, load_gstreamer, should_publish_local_candidate)
 from receiver_window import CURSORS, ReceiverWindow
 import rs_fec
 
@@ -303,7 +303,7 @@ class Receiver:
         self.peer.set_property('ice-transport-policy',
                                self.webrtc.WebRTCICETransportPolicy.RELAY if options['policy'] == 'relay'
                                else self.webrtc.WebRTCICETransportPolicy.ALL)
-        self.configure_servers(options.get('iceServers', []))
+        self.configure_servers(options.get('iceServers', []), options.get('physicalAddresses'))
         self.peer.connect('on-ice-candidate', self.on_candidate)
         for name in ('connection-state', 'ice-connection-state', 'ice-gathering-state'):
             self.peer.connect('notify::' + name, lambda *_: self.glib.idle_add(self.publish_state))
@@ -365,18 +365,11 @@ class Receiver:
         self.pipeline.add(element)
         return element
 
-    def configure_servers(self, servers):
-        stun = self.peer.get_property('stun-server')
-        for scheme, uri, _ in ice_uris(servers):
-            if scheme == 'stun':
-                if stun is None:
-                    self.peer.set_property('stun-server', uri)
-                    stun = uri
-            else:
-                self.peer.emit('add-turn-server', uri)
+    def configure_servers(self, servers, allowed_ips=None):
+        self.trusted_local_ips = configure_ice_servers(self.peer, servers, allowed_ips)
 
     def on_candidate(self, _peer, index, candidate):
-        if candidate:
+        if candidate and should_publish_local_candidate(candidate, self.trusted_local_ips):
             self.glib.idle_add(lambda: self.emit('candidate', candidate={'sdpMLineIndex': index, 'candidate': candidate}))
 
     def publish_state(self):

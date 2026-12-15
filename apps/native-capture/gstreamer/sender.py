@@ -1158,6 +1158,35 @@ def preferred_stun_uri(uris, local_families, uplink_families=()):
     return best_uri or unknown_uri
 
 
+def configure_ice_servers(peer, servers, allowed_ips=None):
+    """Use the same physical candidates and DNS policy for both native roles."""
+    uplink_ipv4s, nice_local_ips, uplink_families = _discover_windows_physical_ips()
+    if allowed_ips is not None:
+        # The signed desktop shell independently checks hardware flags and
+        # authenticated PPPoE membership. Never trust an address from the page.
+        allowed = frozenset(allowed_ips)
+        nice_local_ips = [ip for ip in nice_local_ips if ip in allowed]
+        uplink_ipv4s = [ip for ip in uplink_ipv4s if ip in allowed]
+        if not nice_local_ips:
+            raise RuntimeError('No physical media address')
+    if nice_local_ips and not configure_nice_local_addresses(peer, nice_local_ips):
+        raise RuntimeError('Unable to bind physical media addresses')
+    local_families = {_parse_ip(ip).version for ip in nice_local_ips}
+    uplink_families = set(uplink_families) & local_families
+
+    def resolve_host(host):
+        return resolve_ice_hostname(host, uplink_ipv4s=uplink_ipv4s, local_families=uplink_families or local_families)
+
+    uris = list(ice_uris(servers, resolve_host=resolve_host))
+    stun_uri = preferred_stun_uri(uris, local_families, uplink_families)
+    if stun_uri:
+        peer.set_property('stun-server', stun_uri)
+    for scheme, uri, _ in uris:
+        if scheme != 'stun' and not peer.emit('add-turn-server', uri):
+            raise ValueError('Unable to configure TURN server')
+    return frozenset(nice_local_ips)
+
+
 class Events:
     """Serialize output independently of GStreamer's worker callbacks."""
 
@@ -1681,19 +1710,7 @@ class Sender:
             self.requested_bitrate, RELAY_START_BITRATE if policy == 'relay' else start_bitrate)
         if policy == 'relay':
             self.peer.set_property('ice-transport-policy', self.webrtc.WebRTCICETransportPolicy.RELAY)
-        uplink_ipv4s, nice_local_ips, uplink_families = _discover_windows_physical_ips()
-        configure_nice_local_addresses(self.peer, nice_local_ips)
-        self.trusted_local_ips = frozenset(nice_local_ips)
-        local_families = {_parse_ip(ip).version for ip in nice_local_ips}
-        resolve_host = lambda host: resolve_ice_hostname(
-            host, uplink_ipv4s=uplink_ipv4s, local_families=uplink_families or local_families)
-        servers = list(ice_uris(options.get('iceServers', []), resolve_host=resolve_host))
-        stun_uri = preferred_stun_uri(servers, local_families, uplink_families)
-        if stun_uri:
-            self.peer.set_property('stun-server', stun_uri)
-        for scheme, uri, _ in servers:
-            if scheme != 'stun' and not self.peer.emit('add-turn-server', uri):
-                raise ValueError('Unable to configure TURN server')
+        self.trusted_local_ips = configure_ice_servers(self.peer, options.get('iceServers', []))
         self.peer.connect('on-ice-candidate', self.local_ice)
         self.peer.connect('on-negotiation-needed', lambda *_: self.glib.idle_add(self.create_offer))
         for name in ('connection-state', 'ice-connection-state', 'ice-gathering-state'):

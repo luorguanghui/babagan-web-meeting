@@ -1,6 +1,7 @@
 import { act, cleanup, renderHook } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
 import type { JoinMeetingResponse, RefreshParticipantTokenResponse } from '@meeting/contracts';
+import * as desktop from '../client/client-host.js';
 import { useMeetingRoom } from './use-meeting-room.js';
 import type { MeetingRoomController, MeetingRoomState } from './room-controller.js';
 import { useMeetingMediaSession } from './use-meeting-media-session.js';
@@ -62,6 +63,20 @@ it('does not disconnect on hiding and cancels recovery before an explicit leave'
   await act(async()=>window.dispatchEvent(new Event('online')));
   expect(refresh).not.toHaveBeenCalled();
   visibility.mockRestore();
+});
+
+it('keeps physical Windows media alive across transient VPN online signals during SDK recovery', async()=>{
+  const spy=vi.spyOn(desktop,'getClientSnapshot').mockReturnValue({host:{platform:'windows'},info:{physicalRtc:1}} as unknown as desktop.ClientSnapshot);
+  try {
+    const f=fixture(),refresh=vi.fn(async()=>refreshed);
+    renderHook(()=>useMeetingRoom(join,f.controller,refresh));
+    await act(async()=>{});
+    await act(async()=>f.emit('reconnecting'));
+    await act(async()=>{window.dispatchEvent(new Event('offline'));window.dispatchEvent(new Event('online'));});
+    await act(async()=>f.emit('connected'));
+    expect(refresh).not.toHaveBeenCalled();
+    expect(f.controller.connect).toHaveBeenCalledTimes(1);
+  } finally {spy.mockRestore();}
 });
 
 it('cancels fallback token refresh when the SDK recovers before it completes', async()=>{

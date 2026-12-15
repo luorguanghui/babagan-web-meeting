@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { JoinMeetingResponse } from '@meeting/contracts';
 
+import * as desktop from '../client/client-host.js';
 import { MeetingRoomPage } from '../pages/meeting-room-page.js';
 import { AudioPlayback } from './audio-playback.js';
 import {
@@ -66,6 +67,29 @@ function remotePublications(room: LiveKitRoomAdapter) {
 }
 
 describe('room controller', () => {
+  it('keeps LiveKit media on the Windows meeting transport and preserves manual subscriptions', async () => {
+    const route = { port: 56832, username: 'meeting', credential: 'A'.repeat(43) };
+    const host = {platform:'windows', request:vi.fn().mockResolvedValue(route)};
+    const spy = vi.spyOn(desktop,'getClientSnapshot').mockReturnValue({host,info:{physicalRtc:1}} as unknown as desktop.ClientSnapshot);
+    const room = roomAdapter(), controller = createRoomController(()=>room);
+    try {
+      await controller.connect({...join,livekitUrl:'wss://rtc.babagan.cloud'});
+      expect(room.connect).toHaveBeenCalledWith('wss://rtc.babagan.cloud',join.token,{
+        autoSubscribe:false,rtcConfig:{iceTransportPolicy:'relay',iceServers:[{
+          urls:'turn:127.0.0.1:56832?transport=tcp',username:'meeting',credential:route.credential
+        }]}
+      });
+    } finally {spy.mockRestore(); await controller.disconnect();}
+  });
+  it('rejects invalid local media ports without opening an unbound peer', async () => {
+    const host = {platform:'windows', request:vi.fn().mockResolvedValue({port:0,username:'meeting',credential:'A'.repeat(43)})};
+    const spy = vi.spyOn(desktop,'getClientSnapshot').mockReturnValue({host,info:{physicalRtc:1}} as unknown as desktop.ClientSnapshot);
+    const room = roomAdapter(), controller = createRoomController(()=>room);
+    try {
+      await expect(controller.connect({...join,livekitUrl:'wss://rtc.babagan.cloud'})).rejects.toThrow();
+      expect(room.connect).not.toHaveBeenCalled();
+    } finally {spy.mockRestore(); await controller.disconnect();}
+  });
   it('leaves remote screen publications unsubscribed while receiving voice and other tracks', async () => {
     const room = roomAdapter();
     const { screenVideo, screenAudio, microphone, camera } = remotePublications(room);

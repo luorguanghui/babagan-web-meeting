@@ -227,7 +227,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Desktop privileged service build failed.' }
 if ($LASTEXITCODE -ne 0) { throw 'Desktop privileged agent build failed.' }
 & $compiler @options "/out:$(Join-Path $payload 'Babagan.exe')" @minimal (Join-Path $source 'Bootstrap.cs')
 if ($LASTEXITCODE -ne 0) { throw 'Desktop bootstrap build failed.' }
-& $compiler @options @webViewReferences @automationReferences "/out:$(Join-Path $payload 'Babagan.Client.exe')" "/resource:$key,update-key.json" "/resource:$(Join-Path $source 'runtime-artifacts.json'),webview-runtime.json" $serviceRevisionResource $pickerResource @common @remoteControl $displayPicker $shellIdentity $desktopTray $desktopTaskbar $playerWindow $personalDevices $physicalWeb (Join-Path $source 'PersonalDeviceWindow.cs') (Join-Path $source 'Helper.cs') (Join-Path $source 'P2pTransport.cs') (Join-Path $source 'NativeScreenReceiver.cs') (Join-Path $source 'Client.cs')
+& $compiler @options @webViewReferences @automationReferences "/out:$(Join-Path $payload 'Babagan.Client.exe')" "/resource:$key,update-key.json" "/resource:$(Join-Path $source 'runtime-artifacts.json'),webview-runtime.json" $serviceRevisionResource $pickerResource @common @remoteControl $displayPicker $shellIdentity $desktopTray $desktopTaskbar $playerWindow $personalDevices $physicalWeb (Join-Path $source 'MeetingRtc.cs') (Join-Path $source 'PersonalDeviceWindow.cs') (Join-Path $source 'Helper.cs') (Join-Path $source 'P2pTransport.cs') (Join-Path $source 'NativeScreenReceiver.cs') (Join-Path $source 'Client.cs')
 if ($LASTEXITCODE -ne 0) { throw 'Desktop client build failed.' }
 if (-not $SkipTests) {
   $test = Join-Path $buildRoot 'WebRtcFirewallTests.exe'
@@ -240,6 +240,11 @@ if (-not $SkipTests) {
   if ($LASTEXITCODE -ne 0) { throw 'P2P transport bridge tests compilation failed.' }
   & $test $payload
   if ($LASTEXITCODE -ne 0) { throw 'P2P transport bridge tests failed.' }
+  $test = Join-Path $buildRoot 'MeetingRtcTests.exe'
+  & $compiler /nologo /target:exe /platform:x64 /utf8output /reference:System.Web.Extensions.dll /reference:System.IO.Compression.dll "/out:$test" (Join-Path $source 'Package.cs') (Join-Path $source 'PhysicalUpdateConnection.cs') (Join-Path $source 'MeetingRtc.cs') (Join-Path $source 'MeetingRtcTests.cs')
+  if ($LASTEXITCODE -ne 0) { throw 'Meeting RTC adapter tests compilation failed.' }
+  & $test
+  if ($LASTEXITCODE -ne 0) { throw 'Meeting RTC adapter tests failed.' }
   $test = Join-Path $buildRoot 'PhysicalWebConnectionTests.exe'
   & $compiler /nologo /target:exe /platform:x64 /utf8output /reference:System.Web.Extensions.dll /reference:System.IO.Compression.dll "/out:$test" (Join-Path $source 'Package.cs') (Join-Path $source 'PhysicalUpdateConnection.cs') $physicalWeb (Join-Path $source 'PhysicalWebConnectionTests.cs')
   if ($LASTEXITCODE -ne 0) { throw 'WebView physical connection tests compilation failed.' }

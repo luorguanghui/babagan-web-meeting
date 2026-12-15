@@ -65,6 +65,7 @@ namespace Babagan {
     readonly EventWaitHandle open; readonly System.Windows.Forms.Timer poll;
     readonly DisplayPicker displayPicker;
     readonly P2pTransport p2p;
+    readonly MeetingRtc meetingRtc = new MeetingRtc(AppDomain.CurrentDomain.BaseDirectory);
     readonly NativeScreenReceiver screenReceiver;
     readonly System.Windows.Forms.Timer captureStartup = new System.Windows.Forms.Timer { Interval = 18000 };
     readonly Dictionary<CoreWebView2PermissionKind, CoreWebView2PermissionState> permissions = new Dictionary<CoreWebView2PermissionKind, CoreWebView2PermissionState>();
@@ -323,6 +324,7 @@ namespace Babagan {
           if (trusted) {
             RestorePlayerWindow();
             p2p.Reset(null);
+            meetingRtc.Reset();
             joined = false;
             captureDocumentReady = false;
             navigationId = e.NavigationId;
@@ -351,6 +353,7 @@ namespace Babagan {
           RestorePlayerWindow();
           InvalidatePersonalDocument();
           p2p.Reset(null);
+          meetingRtc.Reset();
           captureDocumentReady = false;
           RefreshPickerEpoch();
           remoteControl.Stop();
@@ -476,6 +479,7 @@ namespace Babagan {
           };
           if (p2p.Available) {
             info.Add("p2pTransport", 1);
+            info.Add("physicalRtc", 1);
             info.Add("personalP2pTransport", 1);
             info.Add("p2pProbeRound", 1);
           }
@@ -491,6 +495,13 @@ namespace Babagan {
           screenReceiver.Request(method, request.ContainsKey("params") ? request["params"] as Dictionary<string, object> : null,
             captureDocumentReady && (joined || personalSessionActive));
           result = new { ok = true };
+        }
+        else if (method == "meeting.rtc") {
+          if (closing || !captureDocumentReady || !joined || request.ContainsKey("params") ||
+              !String.Equals(e.Source, web.CoreWebView2.Source, StringComparison.Ordinal)) throw new InvalidOperationException();
+          var epoch = navigationId;
+          result = await meetingRtc.Open(cancel.Token);
+          if (closing || navigationId != epoch || !joined) return;
         }
         else if (method == "p2p.command") {
           if (closing || !captureDocumentReady || !joined) throw new InvalidOperationException();
@@ -525,6 +536,7 @@ namespace Babagan {
             }
             RefreshPickerEpoch();
           }
+          if (!joined) meetingRtc.Reset();
           if (!joined && !personalTransport.InUse) p2p.Reset(null);
           if (!joined && !personalSessionActive) screenReceiver.Reset();
           if (!joined && personalCapture == null) remoteControl.Stop();
@@ -699,6 +711,7 @@ namespace Babagan {
         InvalidatePersonalDocument();
         closing = true;
         screenReceiver.Dispose();
+        meetingRtc.Dispose();
         p2p.Dispose();
         if (webRoute != null) webRoute.Dispose();
         SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged; SystemEvents.SessionSwitch -= OnSessionSwitch;

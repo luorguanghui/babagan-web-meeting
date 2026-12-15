@@ -1,6 +1,7 @@
 import type { JoinMeetingResponse, RefreshParticipantTokenResponse } from '@meeting/contracts';
 import { useCallback, useEffect, useRef, useState } from 'react';
 
+import { getClientSnapshot } from '../client/client-host.js';
 import { createReconnectController, type ReconnectState } from './reconnect-controller.js';
 import type { MeetingRoomController, MeetingRoomState } from './room-controller.js';
 
@@ -79,6 +80,10 @@ export function useMeetingRoom(
     const resume = () => {
       if (!active || !enabled) return;
       void controller.resumeAudioPlayback().catch(() => undefined);
+      // Virtual adapter changes can emit online while the same physical
+      // connection is still recovering. Keep the SDK's existing 30 s grace.
+      const {host, info} = getClientSnapshot();
+      if (connection === 'reconnecting' && host?.platform === 'windows' && info?.physicalRtc === 1) return;
       if (connection === 'disconnected' || connection === 'reconnecting') recover();
     };
     const visible = () => { if (document.visibilityState === 'visible') resume(); };
