@@ -40,8 +40,13 @@ export class InteractiveVideoPlayout {
     const active = this.native;
     if (this.active !== active) this.reset(active);
     const current = health.inboundVideo;
+    const skew = health.videoLeadMs;
+    // A positive value means picture leads sound. The last displayed video
+    // frame and last audio block are sampled at different instants.
+    const aligned = skew !== undefined && skew >= (this.applied ? -40 : -30)
+      && skew <= (this.applied ? 75 : 50);
     if (health.path !== 'direct' || !health.pairId || !current
-      || (this.withAudio && Math.abs(health.videoLeadMs ?? Infinity) > (this.applied ? 25 : 15))
+      || (this.withAudio && !aligned)
       || current.jitterMs === undefined || current.jitterMs > 10) {
       this.reset(active);
       return;

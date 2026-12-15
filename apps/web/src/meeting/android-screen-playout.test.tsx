@@ -1,7 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
+import type { P2pMediaHealth } from './p2p-media-health.js';
+import { ScreenPlayout } from './screen-playout.js';
 import { AndroidScreenPlayout } from './android-screen-playout.js';
 
-function fixture() {
+function fixture(policy?: ScreenPlayout) {
   let time = 0;
   let audioLag = 0;
   let videoLag = 0;
@@ -17,10 +19,10 @@ function fixture() {
   });
   const audio = receiver('audio', 48, 1);
   const video = receiver('video', 90, 2);
-  const playout = new AndroidScreenPlayout();
+  const playout = new AndroidScreenPlayout(policy);
   playout.attach(video as unknown as RTCRtpReceiver);
   playout.attach(audio as unknown as RTCRtpReceiver);
-  function tick(v = 80, a = 60, elapsed = 1000, valid = true) {
+  function tick(v = 80, a = 60, elapsed = 1000, valid = true, active = false, lost = 0) {
     time += elapsed;
     frames += 60; samples += 48000;
     audioDelay += a * 48; videoDelay += v * .06;
@@ -30,12 +32,48 @@ function fixture() {
       ['a', { type: 'inbound-rtp', kind: 'audio', id: 'a', ssrc: 1, timestamp: time,
         jitterBufferDelay: valid ? audioDelay : undefined, jitterBufferEmittedCount: samples }]
     ]) as unknown as RTCStatsReport;
-    playout.observe(report);
+    const health: P2pMediaHealth = {
+      path:'direct', pairId:'pair', packetsReceived:frames * 10, packetsLost:lost, framesDecoded:frames,
+      freezeCount:0, bytesReceived:frames * 1000, inboundVideo:{id:'v',ssrc:2,timestamp:time,jitterMs:3}
+    };
+    playout.observe(report, active, health, time);
   }
   return { tick, video, audio, playout, lag: (a: number, v: number) => { audioLag = a; videoLag = v; } };
 }
 
 describe('Android meeting playout', () => {
+  it('bounds drag compensation and clears it immediately on grant and release', () => {
+    const { tick, video, audio, playout, lag } = fixture(new ScreenPlayout());
+    expect([video.jitterBufferTarget, audio.jitterBufferTarget]).toEqual([100, 100]);
+    playout.setControl(true, 5000);
+    expect([video.jitterBufferTarget, audio.jitterBufferTarget]).toEqual([0, 0]);
+    for (let i = 0; i < 5; i++) tick(48, 60, 1000, true, true);
+    lag(200, 0);
+    const previous = video.jitterBufferTarget!;
+    tick(48, 60, 1000, true, true);
+    expect(video.jitterBufferTarget).toBe(previous + 32);
+    for (let i = 0; i < 19; i++) tick(48, 60, 1000, true, true);
+    expect(video.jitterBufferTarget).toBe(170);
+    playout.setControl(false, 31000);
+    expect([video.jitterBufferTarget, audio.jitterBufferTarget]).toEqual([100, 100]);
+    playout.reset();
+    expect([video.jitterBufferTarget, audio.jitterBufferTarget]).toEqual([null, null]);
+  });
+
+  it('uses the control repair budget during loss and restores the viewing budget on release', () => {
+    const { tick, audio, video, playout } = fixture(new ScreenPlayout());
+    tick(60, 60, 1000, true, true);
+    tick(60, 60, 1000, true, true, 60);
+    expect([video.jitterBufferTarget, audio.jitterBufferTarget]).toEqual([48, 48]);
+    // A frame that arrived late must not immediately undo the repair margin.
+    for (let n = 1; n <= 4; n++) tick(110, 60, 1000, true, true, 60);
+    expect(video.jitterBufferTarget).toBeGreaterThanOrEqual(48);
+    playout.setControl(false, 6001);
+    expect([video.jitterBufferTarget, audio.jitterBufferTarget]).toEqual([140, 140]);
+    tick(60, 60, 8000, true, false, 60);
+    expect([video.jitterBufferTarget, audio.jitterBufferTarget]).toEqual([100, 100]);
+  });
+
   it('reduces excess video wait in bounded steps, leaving Opus alone', () => {
     const { tick, video, audio, playout } = fixture();
     tick(); tick(); tick();

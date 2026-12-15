@@ -22,6 +22,10 @@ PLAYOUT_LATENCY_MS = 100
 CONTROL_AV_MS = 45
 CONTROL_VIDEO_LEAD_MS = 16
 CONTROL_REPAIR_MS = 80
+# Received frames share the audio clock. The RTP deadline is only for a
+# missing packet; a complete frame need not wait for that entire deadline.
+CONTROL_PRESENT_MS = 22
+CONTROL_REPAIR_PRESENT_MS = 48
 # Repair deadlines and presentation waits share the same timeline. Never
 # add the two budgets together. The queue holds the longest wait plus 30 ms.
 VIEW_REPAIR_MS = 208
@@ -308,6 +312,7 @@ def stats_fields(structure):
 
 class Receiver:
     viewing_repair = False
+    control_rtp_repair = False
     repair_until = 0
     retry_backoff_until = 0
     repair_counters = None
@@ -542,7 +547,6 @@ class Receiver:
         self.video.set_property('enable-navigation-events', False)
         self.video.set_property('force-aspect-ratio', True)
         self.video.set_property('enable-last-sample', True)
-        self.video.set_property('qos', True)
         self.video.set_property('max-lateness', 25 * self.gst.MSECOND)
         self.video_overlay.set_window_handle(self.video, self.window.hwnd)
         self.video_input_queue = self.make('queue')
@@ -636,7 +640,7 @@ class Receiver:
     def retry_keyframe(self):
         now = perf_counter_ns()
         last = self.last_keyframe_request_ns
-        interval = VIEW_KEYFRAME_RETRY_MS if self.viewing_repair else KEYFRAME_RETRY_MS
+        interval = VIEW_KEYFRAME_RETRY_MS if self.viewing_repair or self.control_rtp_repair else KEYFRAME_RETRY_MS
         if last is not None and now - last < interval * self.gst.MSECOND:
             return True
         self.last_keyframe_request_ns = now
@@ -724,7 +728,7 @@ class Receiver:
         # The viewer enables the lead only after sustained healthy, aligned
         # samples. Losing control or timing evidence removes it immediately.
         if self.remote_control_active:
-            limit = self.paired_latency()
+            limit = CONTROL_PRESENT_MS if self.interactive_playout else CONTROL_REPAIR_PRESENT_MS
         lead = CONTROL_VIDEO_LEAD_MS if self.interactive_playout and self.remote_control_active else 0
         self.video_clock.set_paired_mode(self.audio_output, limit, lead)
 
@@ -759,6 +763,18 @@ class Receiver:
         self.gst.util_set_object_arg(self.video_output_queue, 'leaky', 'downstream')
         if self.video_clock is None:
             self.video_clock = VideoPlayoutClock(self.gst, self.pipeline, self.video_output_queue, self.video)
+        # A repaired frame may arrive after its normal interactive deadline.
+        # Allow that existing repair margin when deciding whether to drop it.
+        late_ms = 25
+        if self.audio_output is not None and self.remote_control_active:
+            presentation = CONTROL_PRESENT_MS if self.interactive_playout else CONTROL_REPAIR_PRESENT_MS
+            repair_deadline = CONTROL_AV_MS if self.interactive_playout else VIEW_REPAIR_MS
+            late_ms += repair_deadline - presentation
+        # A near-immediate sink deadline is not a decoder throughput limit.
+        # Upstream QoS can discard otherwise complete 60 fps decoder input.
+        # The leaky decoded queue and the sink still discard stale output.
+        self.video.set_property('qos', not self.remote_control_active)
+        self.video.set_property('max-lateness', late_ms * self.gst.MSECOND)
         self.video.set_property('sync', not immediate)
         self.configure_audio_playout()
         self.glib.idle_add(self.recalculate_latency)
@@ -769,7 +785,7 @@ class Receiver:
         # before the sender can increase parity. Count actual repair requests
         # here and hold a single deadline across sparse/dense FEC transitions.
         entry = self.jitter.get(self.video_ssrc)
-        if self.remote_control_active or not self.video_nack or entry is None:
+        if not self.video_nack or entry is None:
             self.repair_counters = None
             self.repair_until = self.retry_backoff_until = 0
             return
@@ -806,13 +822,15 @@ class Receiver:
         if entry is None:
             return False
         dense = self.fec_decoder is not None and self.fec_decoder.get_property('prefer-fec-grace')
-        # Dense parity is signalled by the sender after packet loss. Reserve
-        # several round trips only while viewing, including silent shares.
-        self.viewing_repair = bool((dense or self.repair_until) and self.video_nack and not self.remote_control_active)
+        # Leave time for a retransmission on confirmed loss in both modes.
+        # Only passive viewing extends the presentation wait as well.
+        loss_repair = bool((dense or self.repair_until) and self.video_nack)
+        self.viewing_repair = loss_repair and not self.remote_control_active
+        self.control_rtp_repair = loss_repair and self.remote_control_active
         repair = self.interactive_playout or (self.video_nack and (self.remote_control_active or dense))
         jitter = entry[0]
         latency = INTERACTIVE_VIDEO_REPAIR_MS if repair else PLAYOUT_LATENCY_MS
-        if self.viewing_repair:
+        if loss_repair:
             latency = VIEW_REPAIR_MS
         elif self.audio_output is not None:
             latency = self.paired_latency()
@@ -836,14 +854,14 @@ class Receiver:
             jitter.set_property('rtx-delay-reorder', rs_fec.REPAIR_REORDER_PACKETS if dense else 3)
             # A second full RTT can miss the repair deadline if the first RTX
             # is also lost. Retry sooner only where another response can fit.
-            rtt = jitter.get_property('stats').get_value('rtx-rtt') if (dense or self.viewing_repair) and self.video_nack else None
+            rtt = jitter.get_property('stats').get_value('rtx-rtt') if loss_repair else None
             early = (isinstance(rtt, int) and 50 * self.gst.MSECOND <= rtt
                      < (latency - rs_fec.REPAIR_GRACE_MS - LOSS_RETRY_MS) * self.gst.MSECOND)
             # The first dense block often predates the first measured RTX RTT.
             # Don't wait until the next FEC transition to protect this burst.
-            if self.viewing_repair and self.retry_backoff_until:
+            if loss_repair and self.retry_backoff_until:
                 retry, attempts = -1, 1
-            elif self.viewing_repair and (not rtt or 45 * self.gst.MSECOND <= rtt < 165 * self.gst.MSECOND):
+            elif loss_repair and (not rtt or 45 * self.gst.MSECOND <= rtt < 165 * self.gst.MSECOND):
                 retry, attempts = VIEW_RETRY_MS, 5
             else:
                 retry, attempts = (LOSS_RETRY_MS, 3) if early else (-1, -1)

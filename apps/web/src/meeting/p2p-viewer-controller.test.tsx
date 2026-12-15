@@ -439,7 +439,9 @@ describe('p2p viewer controller', () => {
       addTrack(track: FakeTrack) { this.tracks.push(track); }
       getTracks() { return this.tracks; }
     });
-    const { controller } = makeHarness({ preserveScreenAudioSync: true, attachRemoteControl: () => vi.fn() });
+    let active = false;
+    const { controller } = makeHarness({ preserveScreenAudioSync: true, attachRemoteControl: () => vi.fn(),
+      isRemoteControlActive: () => active });
     const offer = advertiseRemoteControl(sharedScreenOffer
       .replace('a=ssrc:100', 'a=rtpmap:96 AV1/90000\r\na=ssrc:100')
       .replace('a=bundle-only', 'a=bundle-only\r\na=rtpmap:111 OPUS/48000/2'));
@@ -455,7 +457,14 @@ describe('p2p viewer controller', () => {
     expect((await controller.getQualitySource())?.matchedVideoTargetMs).toBe(video.jitterBufferTarget);
     expect(audio.jitterBufferTarget).toBe(100);
     expect(video.jitterBufferTarget).toBe(audio.jitterBufferTarget);
-    expect(pc.remoteDescription?.sdp).toBe(offer);
+    expect(pc.remoteDescription?.sdp).toContain('a=msid:babagan-screen-audio screen-audio');
+    expect(pc.remoteDescription?.sdp).toContain('a=ssrc:100 msid:babagan-screen screen-video');
+    active = true;
+    controller.controlPlayoutChanged();
+    expect([video.jitterBufferTarget, audio.jitterBufferTarget]).toEqual([0, 0]);
+    active = false;
+    controller.controlPlayoutChanged();
+    expect([video.jitterBufferTarget, audio.jitterBufferTarget]).toEqual([100, 100]);
     controller.close();
     expect(video.jitterBufferTarget).toBeNull();
     expect(audio.jitterBufferTarget).toBeNull();

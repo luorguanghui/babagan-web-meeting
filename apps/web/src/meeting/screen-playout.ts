@@ -47,6 +47,8 @@ export class ScreenPlayout {
   private lead = 0;
   private disabled = false;
 
+  get needsRepair() { return this.active && this.target === 80; }
+  get bufferTargetMs() { return this.target; }
   get requestedVideoMs() { return this.hints.has('video') ? this.target - this.lead : undefined; }
 
   attach(receiver: RTCRtpReceiver) {

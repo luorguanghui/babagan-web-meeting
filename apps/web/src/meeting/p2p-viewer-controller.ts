@@ -19,7 +19,7 @@ import { NativeScreenPeer, offersNativeRtpVideo, windowsScreenReceiver, type Vie
   type ViewerControlPeer } from './native-screen-peer.js';
 import { DirectMediaQualityComparison, repairPressure, type DirectMediaComparisonResult } from './p2p-direct-quality.js';
 import { advertiseHevcDataChannel, hasActiveMedia, readHevcLevel, readRtpVideoEncoder, supportsHevcDataChannel,
-  supportsNativeRtpRetry } from './native-screen-sdp.js';
+  supportsNativeRtpRetry, withIndependentNativeScreenAudio } from './native-screen-sdp.js';
 import { preferEfficientAv1Decoding, supportsHevcWebCodecs } from './screen-video-decoding.js';
 import { browserPunchPath, supportsNativeProbeRounds, type DirectQualityRecord, type PunchHooks,
   type PunchRetryRound, type PunchRoundWindow } from './p2p-punch.js';
@@ -150,6 +150,7 @@ interface ViewerPcSession {
   pc: RTCPeerConnection | NativeScreenPeer;
   rtpVideoEncoder?: ScreenQualitySource['rtpVideoEncoder'];
   assembleScreenTracks?: boolean;
+  splitNativeAudio?: boolean;
   screenPlayout?: ScreenPlayout;
   synchronizedScreenAudio?: boolean;
   nativeVideoRejected?: boolean;
@@ -480,21 +481,26 @@ export class P2pViewerController {
           }
         } catch { this.clearControlChannels(session); motionChannel = undefined; }
       }
-      // Keep the sender's A/V sync group across control, ICE restarts and
-      // route comparisons. Only compensate explicitly split legacy tracks.
+      // Android can pace the two native tracks from their RTP clocks. Keep
+      // their negotiated identities stable across grants and ICE restarts.
       const audio = hasActiveMedia(sdp, 'audio', true);
       const canMatch = this.preserveScreenAudioSync && audio && supportsAndroidScreenPlayout(sdp);
       session.assembleScreenTracks = !native && audio && session.rtpVideoEncoder === 'nvenc'
         && !!session.controlChannel && (!this.preserveScreenAudioSync || canMatch);
       session.synchronizedScreenAudio = audio;
       if (native) session.interactivePlayout = new InteractiveVideoPlayout(session.pc as NativeScreenPeer, audio);
+      let playbackSdp = sdp;
       if (!native && !session.hevcDataChannel) {
-        if (canMatch && /^a=(?:ssrc:\d+ )?msid:babagan-screen-audio(?:\s|$)/m.test(sdp)) {
-          session.androidPlayout = new AndroidScreenPlayout();
+        if (canMatch && session.rtpVideoEncoder === 'nvenc' && session.controlChannel) {
+          playbackSdp = withIndependentNativeScreenAudio(sdp);
+          session.splitNativeAudio = playbackSdp !== sdp;
+        }
+        if (canMatch && /^a=(?:ssrc:\d+ )?msid:babagan-screen-audio(?:\s|$)/m.test(playbackSdp)) {
+          session.androidPlayout = new AndroidScreenPlayout(session.splitNativeAudio ? new ScreenPlayout() : undefined);
           session.assembleScreenTracks = true;
         } else session.screenPlayout = new ScreenPlayout();
       }
-      await session.pc.setRemoteDescription({ type: 'offer', sdp });
+      await session.pc.setRemoteDescription({ type: 'offer', sdp: playbackSdp });
       if (!this.ownsSession(session)) return;
       if (native && session.controlChannel?.readyState === 'closed') {
         session.detachRemoteControl?.();
@@ -603,7 +609,7 @@ export class P2pViewerController {
     try {
       await pc.setRemoteDescription({
         type: 'offer',
-        sdp
+        sdp: session.splitNativeAudio ? withIndependentNativeScreenAudio(sdp) : sdp
       });
       if (!this.ownsSession(session)) return;
       const answer = await pc.createAnswer();
@@ -677,7 +683,12 @@ export class P2pViewerController {
     if (!session) return;
     const active = this.isRemoteControlActive?.(session.pc) === true;
     session.screenPlayout?.setControl(active, this.now());
+    session.androidPlayout?.setControl(active, this.now());
     if (!active) session.interactivePlayout?.reset();
+    else if (session.pc instanceof NativeScreenPeer && (!session.synchronizedScreenAudio || session.pc.supportsClockedControl)) {
+      // Switch out of the viewing buffer as soon as the grant takes effect.
+      session.interactivePlayout?.reset(true);
+    }
   }
 
   isImprovingRoute(): boolean {
@@ -1122,9 +1133,12 @@ export class P2pViewerController {
       }
       const active = !project && hasDecodedVideo && this.isRemoteControlActive?.(session.pc) === true;
       if (!project && hasDecodedVideo) {
-        session.androidPlayout?.observe(report);
         session.screenPlayout?.observe(active, health, this.now());
-      } else session.screenPlayout?.missingSample(this.now());
+        session.androidPlayout?.observe(report, active, health, this.now());
+      } else {
+        session.androidPlayout?.missingSample(this.now());
+        session.screenPlayout?.missingSample(this.now());
+      }
       // Older native hosts turn off the video clock on control. Leave the
       // synchronized mode in place on those hosts whenever sound is present.
       session.interactivePlayout?.observe(active && (!session.synchronizedScreenAudio
@@ -1247,6 +1261,7 @@ export class P2pViewerController {
     } catch {
       session.interactivePlayout?.reset();
       session.screenPlayout?.missingSample(this.now());
+      session.androidPlayout?.missingSample(this.now());
       // Once negotiation has completed there is no media timer left. Repeated
       // stats errors must still be covered by the last decoded-frame deadline.
       if (this.hasHealthyIdleNativeSource(session)) session.lastProgressAt = this.now();

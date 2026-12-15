@@ -54,7 +54,9 @@ it('keeps clocked control on a native receiver when audio drifts or telemetry di
   policy.observe(true, stats(3000, { videoLeadMs: 0 }));
   expect(setInteractivePlayout).toHaveBeenLastCalledWith(false, true);
   for (let at = 4000; at <= 8000; at += 1000) policy.observe(true, stats(at, { videoLeadMs: 0 }));
-  policy.observe(true, stats(9000, { videoLeadMs: 30 }));
+  policy.observe(true, stats(9000, { videoLeadMs: 32 }));
+  expect(setInteractivePlayout).toHaveBeenLastCalledWith(true, true);
+  policy.observe(true, stats(10000, { videoLeadMs: -45 }));
   expect(setInteractivePlayout).toHaveBeenLastCalledWith(false, true);
 });
 

@@ -1,3 +1,5 @@
+import { ScreenPlayout } from './screen-playout.js';
+import type { P2pMediaHealth } from './p2p-media-health.js';
 import { summarizeWebRtcStats, type WebRtcStatsSnapshot } from './webrtc-stats.js';
 
 /** Only the native sender's single screen + Opus pair has these two known clocks. */
@@ -18,6 +20,10 @@ type Anchor = { audio: Source; video: Source; differenceMs: number };
 const initialVideoMs = 60;
 const minimumVideoMs = 30;
 const maximumVideoMs = 300;
+const controlRepairMs = 48;
+const controlVideoLeadAllowanceMs = 40;
+const controlVideoLimitMs = 70;
+const controlSyncRecoveryLimitMs = 170;
 
 // The timestamp epochs are random and different for the two RTP streams. Compare
 // elapsed media time to elapsed local delivery time, including a 32-bit wrap.
@@ -42,23 +48,70 @@ export class AndroidScreenPlayout {
   private previous?: WebRtcStatsSnapshot;
   private anchor?: Anchor;
   private intervals = 0;
+  private budget?: number;
+  private active = false;
+
+  constructor(private readonly policy?: ScreenPlayout) {
+    this.budget = policy?.bufferTargetMs;
+  }
+
+  setControl(active: boolean, now: number) {
+    if (!this.policy) return;
+    this.policy.setControl(active, now);
+    this.updateBudget(active);
+  }
+
+  missingSample(now: number) {
+    if (!this.policy) return;
+    this.policy.missingSample(now);
+    this.updateBudget(this.active);
+  }
+
+  private updateBudget(active: boolean): void {
+    if (!this.policy) return;
+    // An independent video receiver can leave the normal WebRTC repair floor
+    // to the engine while dragging. Use the viewing budgets after release.
+    const ms = active ? (this.policy.needsRepair ? controlRepairMs : 0) : this.policy.bufferTargetMs;
+    if (this.budget === ms && this.active === active) return;
+    this.budget = ms;
+    this.active = active;
+    // Both RTP clocks belong to the same receivers throughout a grant.
+    // Keep the measured phase across budget changes, even if a backlog
+    // would prevent establishing a fresh anchor during the transition.
+    this.lateVideo = 0;
+    this.extraAudio = false;
+    this.setTarget(ms);
+    this.setAudioTarget(ms);
+  }
+
+  private setAudioTarget(ms: number | null) {
+    if (!this.audio) return;
+    try { this.audio.jitterBufferTarget = ms; } catch { /* Closed receiver. */ }
+  }
 
   get requestedVideoMs(): number | undefined { return this.video ? this.target : undefined; }
 
   attach(receiver: RTCRtpReceiver): void {
+    if (receiver === this.audio || receiver === this.video) return;
     this.clearTiming();
     if (receiver.track.kind === 'audio') {
+      this.setAudioTarget(this.originalAudio);
       this.audio = receiver;
       this.originalAudio = receiver.jitterBufferTarget;
+      if (this.budget !== undefined) this.setAudioTarget(this.budget);
       return;
     }
     this.restoreVideo();
     this.video = receiver;
     this.original = receiver.jitterBufferTarget;
-    this.setTarget(initialVideoMs);
+    this.setTarget(this.budget ?? initialVideoMs);
   }
 
-  observe(report: RTCStatsReport): void {
+  observe(report: RTCStatsReport, active = false, health?: P2pMediaHealth, now = 0): void {
+    if (this.policy && health) {
+      this.policy.observe(active, health, now);
+      this.updateBudget(active);
+    }
     if (!this.video || !this.audio) return;
     const current = summarizeWebRtcStats([report], this.previous);
     const at = current.counters.inboundFrames?.timestamp;
@@ -105,13 +158,27 @@ export class AndroidScreenPlayout {
     // A long video-only detour cannot be corrected by shortening video any
     // further. Wait for repeated evidence, then buffer only the shared Opus
     // track. Always release this preference before adding video delay again.
+    const minimum = this.active
+      ? (this.policy?.needsRepair ? controlRepairMs : 0)
+      : Math.max(minimumVideoMs, (this.budget ?? initialVideoMs) - 60);
+    // If sound falls far behind for multiple frames, permit a bounded
+    // correction beyond the drag budget. Trim that extra delay gradually
+    // when the clocks meet; clamping it away in one step drops a burst of frames.
+    let maximum = this.budget === undefined ? maximumVideoMs : 200;
+    if (this.active) {
+      maximum = difference < -75 ? controlSyncRecoveryLimitMs : Math.max(controlVideoLimitMs, this.target);
+      if (this.target > controlVideoLimitMs && difference >= -controlVideoLeadAllowanceMs && difference <= 8) {
+        this.setTarget(Math.max(controlVideoLimitMs, this.target - 6));
+        return;
+      }
+    }
     if (this.extraAudio && difference < -12) {
       this.restoreAudio();
       return;
     }
-    this.lateVideo = difference > 45 && this.target === minimumVideoMs ? this.lateVideo + 1 : 0;
+    this.lateVideo = difference > 45 && this.target === minimum ? this.lateVideo + 1 : 0;
     if (this.lateVideo >= 3) {
-      const target = Math.min(180, Math.round(audioMs + difference - 15));
+      const target = Math.min(this.active ? 65 : 180, Math.round(audioMs + difference - 15));
       if (target > audioMs && target > (this.audio.jitterBufferTarget ?? 0)) {
         try { this.audio.jitterBufferTarget = target; this.extraAudio = true; }
         catch { /* A read-only receiver still plays with the browser's own protections. */ }
@@ -119,23 +186,28 @@ export class AndroidScreenPlayout {
       this.lateVideo = 0;
     }
     if (this.extraAudio) return;
+    // During control allow a small video lead before adding delay. Positive
+    // difference means video is already behind the shared audio.
+    if (this.active && difference < 0) difference += Math.min(controlVideoLeadAllowanceMs, -difference);
     if (Math.abs(difference) < 8) return;
-    // Move by at most one 60 Hz frame per observation, without chasing
-    // sub-frame differences or accumulating debt beyond the requested range.
-    const step = Math.max(-16, Math.min(16, Math.round(difference * .45)));
-    const target = Math.max(minimumVideoMs, Math.min(maximumVideoMs, this.target - step));
+    // Correct by one frame per observation. With a continuous RTP clock
+    // and a large skew during control, allow two frames to catch up.
+    const stepLimit = this.active && continuous && Math.abs(difference) > 100 ? 32 : 16;
+    const step = Math.max(-stepLimit, Math.min(stepLimit, Math.round(difference * .45)));
+    const target = Math.max(minimum, Math.min(maximum, this.target - step));
     if (target !== this.target) this.setTarget(target);
   }
 
   reset(): void {
     this.restoreVideo();
     this.clearTiming();
+    this.setAudioTarget(this.originalAudio);
     this.audio = undefined;
   }
 
   private clearTiming(): void {
     this.restoreAudio();
-    if (this.video && this.target !== initialVideoMs) this.setTarget(initialVideoMs);
+    if (this.video && this.target !== (this.budget ?? initialVideoMs)) this.setTarget(this.budget ?? initialVideoMs);
     this.previous = undefined;
     this.anchor = undefined;
     this.intervals = 0;
@@ -144,7 +216,7 @@ export class AndroidScreenPlayout {
   private restoreAudio(): void {
     this.lateVideo = 0;
     if (!this.extraAudio || !this.audio) return;
-    try { this.audio.jitterBufferTarget = this.originalAudio; } catch { /* Receiver already closed. */ }
+    try { this.audio.jitterBufferTarget = this.budget ?? this.originalAudio; } catch { /* Receiver already closed. */ }
     this.extraAudio = false;
   }
 
