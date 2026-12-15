@@ -1133,7 +1133,7 @@ class P2pShareControllerImpl implements P2pShareController {
           let offer = advertiseRtpVideoEncoder(remoteControl && /^m=application /m.test(sdp) ? advertiseRemoteControl(sdp) : sdp, 'nvenc');
           if (canUseHevcDataChannel) offer = advertiseHevcDataChannel(offer);
           const annotated = this.annotateRecoveryOffer(session, advertiseNativeRtpRetry(offer));
-          if (this.deps.iceTransportPolicy !== 'relay' && route !== 'turn' && route !== 'ipv6-direct') {
+          if (this.deps.iceTransportPolicy !== 'relay' && route !== 'turn') {
             this.deps.signaling.registerPunch?.(identity,generation,'sharer',annotated,{
               add: candidate => { if (!peer.candidate(candidate, true)) throw new Error('Native ICE rejected the candidate'); },
               inspect: async () => {
@@ -1515,6 +1515,7 @@ class P2pShareControllerImpl implements P2pShareController {
     if (supportsHandover) sdp = advertiseRouteHandover(sdp, this.deps.signaling.supportsQualityHandover?.());
     if (session.handover) {
       sdp = markHandoverOffer(sdp, session.handover.generation, session.handover.attemptId, session.nativeOnly);
+      if (session.route === 'ipv6-direct') sdp = sdp.replace(/(\r?\n)(?=m=)/, '$1a=x-babagan-ipv6-punch:1$1');
     }
     return session.nativeOnly ? stripHandoverIceCandidates(sdp) : directRouteSdp(sdp, session.route);
   }
@@ -1918,7 +1919,7 @@ class P2pShareControllerImpl implements P2pShareController {
   }
 
   private bindBrowserPunch(session: ViewerSession, sdp: string): void {
-    if (session.route === 'turn' || session.route === 'ipv6-direct' || this.deps.iceTransportPolicy === 'relay') return;
+    if (session.route === 'turn' || this.deps.iceTransportPolicy === 'relay') return;
     this.deps.signaling.registerPunch?.(session.identity,session.generation,'sharer',sdp,
       browserPunchPath(session.pc,'sharer',() => !!session.remoteControl?.detach && session.remoteControl.channel.readyState === 'open'),session.route === 'ipv4-direct');
   }

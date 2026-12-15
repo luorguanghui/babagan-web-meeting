@@ -22,6 +22,9 @@ export interface DirectMediaInterval {
   bytesReceived: number;
   renderedFps?: number;
   lossRatio?: number;
+  nackRatio?: number;
+  nackPressure?: boolean;
+  bufferMs?: number;
   dropRatio?: number;
   freezeCount?: number;
   jitterMs?: number;
@@ -38,6 +41,17 @@ export interface DirectMediaComparisonResult {
   consecutiveWins: number;
   baseline?: DirectMediaInterval;
   candidate?: DirectMediaInterval;
+}
+
+// NACKs are feedback messages, not lost packets. A sustained, high request
+// rate can reveal a damaged path even when FEC/RTX hides the loss counter.
+export function repairPressure(was: P2pMediaHealth['inboundVideo'], now: P2pMediaHealth['inboundVideo'], ms: number) {
+  if (!now || !was || !sameCounter(now, was) || ms <= 0) return;
+  const nacks = delta(was.nackCount, now.nackCount);
+  const received = delta(was.packetsReceived, now.packetsReceived);
+  if (nacks === undefined || !received || received < MIN_RTP_PACKETS) return;
+  const nackRatio = nacks / received;
+  return { nackRatio, nackPressure: nacks * 1000 >= 5 * ms && nackRatio >= .03 };
 }
 
 /** Compares observations taken concurrently while the established receiver remains active. */
@@ -92,7 +106,16 @@ export class DirectMediaQualityComparison {
     if (before.decodedFps < MIN_FRAME_RATE || (before.renderedFps ?? Infinity) < MIN_FRAME_RATE) {
       return this.keep('insufficient-media', before, after);
     }
-    if (after.decodedFps < before.decodedFps * .9 || lower(after.renderedFps, before.renderedFps, 1, .9)
+    if ((before.nackPressure && after.nackRatio === undefined)
+      || (before.bufferMs !== undefined && after.bufferMs === undefined)
+      || (before.dropRatio !== undefined && after.dropRatio === undefined)) {
+      return this.keep('insufficient-media', before, after);
+    }
+    if (after.bytesReceived / candidateMs < before.bytesReceived / baselineMs * .75
+      || higher(after.bufferMs, before.bufferMs, 12)
+      || higher(after.nackRatio, before.nackRatio, .01)
+      || (after.nackPressure && !before.nackPressure)
+      || after.decodedFps < before.decodedFps * .9 || lower(after.renderedFps, before.renderedFps, 1, .9)
       || higher(after.lossRatio, before.lossRatio, .005) || higher(after.dropRatio, before.dropRatio, .005)
       || higher(after.jitterMs, before.jitterMs, 3) || higher(after.iceRoundTripTimeMs, before.iceRoundTripTimeMs, 10)
       || higher(after.remoteRoundTripTimeMs, before.remoteRoundTripTimeMs, 10)) return this.keep('worse', before, after);
@@ -102,6 +125,7 @@ export class DirectMediaQualityComparison {
     const freshRemoteRtt = progressed(previous.baseline.health.remoteRttMeasurements, baseline.health.remoteRttMeasurements)
       && progressed(previous.candidate.health.remoteRttMeasurements, candidate.health.remoteRttMeasurements);
     const improved = lower(after.lossRatio, before.lossRatio, .025, .75)
+      || (before.nackPressure && lower(after.nackRatio, before.nackRatio, .015, .5))
       || lower(after.dropRatio, before.dropRatio, .025, .75)
       || lower(after.jitterMs, before.jitterMs, 5, .8)
       || (freshIceRtt && lower(after.iceRoundTripTimeMs, before.iceRoundTripTimeMs, 20, .8))
@@ -189,11 +213,19 @@ function mediaInterval(previous: DirectMediaObservation, current: DirectMediaObs
   const lost = delta(was.packetsLost, now.packetsLost);
   const freezeCount = delta(was.freezeCount, now.freezeCount);
   const freezeMs = delta(was.totalFreezesMs, now.totalFreezesMs);
-  if (regressed(was.bytesReceived, now.bytesReceived) || regressed(was.framesDecoded, now.framesDecoded)
+  if (regressed(was.nackCount, now.nackCount) || regressed(was.framesDropped, now.framesDropped)
+    || regressed(was.jitterBufferDelay, now.jitterBufferDelay) || regressed(was.jitterBufferEmittedCount, now.jitterBufferEmittedCount)
+    || regressed(was.bytesReceived, now.bytesReceived) || regressed(was.framesDecoded, now.framesDecoded)
     || regressed(was.packetsReceived, now.packetsReceived) || regressed(was.packetsLost, now.packetsLost)
     || regressed(was.freezeCount, now.freezeCount) || regressed(was.totalFreezesMs, now.totalFreezesMs)) return 'reset';
   if (!bytes || !received || lost === undefined || decoded === undefined || received + lost < MIN_RTP_PACKETS) return 'insufficient-media';
-  return { ...intervalRtt, bytesReceived: bytes, decodedFps: fps(decoded), lossRatio: lost / (received + lost),
+  const dropped = delta(was.framesDropped, now.framesDropped);
+  const delay = delta(was.jitterBufferDelay, now.jitterBufferDelay);
+  const emitted = delta(was.jitterBufferEmittedCount, now.jitterBufferEmittedCount);
+  return { ...intervalRtt, ...repairPressure(was, now, elapsedMs),
+    bufferMs: emitted && delay !== undefined ? delay * 1000 / emitted : undefined,
+    dropRatio: dropped !== undefined && decoded + dropped > 0 ? dropped / (decoded + dropped) : undefined,
+    bytesReceived: bytes, decodedFps: fps(decoded), lossRatio: lost / (received + lost),
     freezeCount: freezeMs ? Math.max(freezeCount ?? 0, 1) : freezeCount, jitterMs: now.jitterMs };
 }
 

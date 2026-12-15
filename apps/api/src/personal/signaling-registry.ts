@@ -570,7 +570,7 @@ export class PersonalSignalingRegistry {
             session.enhancedOffer = enabled ? generation : undefined;
             session.supplementalEnhanced = undefined;
           }
-          if (!supplemental || enabled) this.punch?.offer(session.id, sharerId, viewerId, generation, enabled, supplemental);
+          if (!supplemental || enabled) this.punch?.offer(session.id, sharerId, viewerId, generation, enabled, supplemental, state?.isIPv6Punch(generation));
         } else this.punch?.answer(session.id, sharerId, viewerId, generation, enabled);
       }
       return;

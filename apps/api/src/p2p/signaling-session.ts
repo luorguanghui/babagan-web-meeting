@@ -256,7 +256,8 @@ export class P2pSignalingSession {
         if (parent !== undefined ? !state?.offer(message.generation, parent, message.sdp, !!message.punch)
           : handoverAttempt(message.sdp) !== undefined || state?.baseOffer(message.generation, message.sdp) === false) return;
         if (this.forward(message) && (parent === undefined || !turn)) {
-          this.registry.punch?.offer(this.slug, this.identity, message.to, message.generation, !!message.punch && !turn, parent !== undefined);
+          this.registry.punch?.offer(this.slug, this.identity, message.to, message.generation, !!message.punch && !turn,
+            parent !== undefined, state?.isIPv6Punch(message.generation));
         }
         return;
       }

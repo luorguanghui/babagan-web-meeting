@@ -458,7 +458,7 @@ describe('p2p share controller', () => {
     } finally { await controller.stop(); binding.mockRestore(); }
   });
 
-  it('opens an IPv6-only native quality sender over ordinary ICE', async () => {
+  it('opens an IPv6-only native quality sender with ICE and verified host punching', async () => {
     const { controller, signaling } = makeHarness();
     signaling.supportsHandover = () => true;
     signaling.supportsQualityHandover = () => true;
@@ -491,7 +491,8 @@ describe('p2p share controller', () => {
       expect(offer).toContain('a=x-babagan-ice-route:ipv6-direct');
       expect(offer).toContain(ipv6RtpCandidate.candidate);
       expect(offer).not.toContain(rtpCandidate.candidate);
-      expect(signaling.registerPunch).toHaveBeenCalledTimes(1);
+      expect(offer).toContain('a=x-babagan-ipv6-punch:1');
+      expect(signaling.registerPunch).toHaveBeenCalledTimes(2);
       await controller.handleIce(identity, JSON.stringify(rtpCandidate), generation);
       await controller.handleIce(identity, JSON.stringify(ipv6RtpCandidate), generation);
       await controller.handleAnswer(identity, candidateSdp, generation);

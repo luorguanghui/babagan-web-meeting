@@ -22,6 +22,10 @@ interface InboundVideoCounters {
   framesDecoded?: number;
   packetsReceived?: number;
   packetsLost?: number;
+  nackCount?: number;
+  framesDropped?: number;
+  jitterBufferDelay?: number;
+  jitterBufferEmittedCount?: number;
   freezeCount?: number;
   totalFreezesMs?: number;
   jitterMs?: number;
@@ -160,7 +164,10 @@ export function inspectP2pMediaHealth(report: RTCStatsReport): P2pMediaHealth {
   // restart can replace them even if the address path remains the same.
   if (directPath) result.pairCounterId = JSON.stringify([pair.id, local.id, local.port, remote.id, remote.port]);
 
-  const video = inboundVideo.length === 1 ? inboundVideo[0] : undefined;
+  // Some receivers also expose repair SSRCs. Only one decoded stream may
+  // supply quality deltas, never combine unrelated video counters.
+  const decoded = inboundVideo.filter(v => typeof v.framesDecoded === 'number' && v.framesDecoded > 0);
+  const video = inboundVideo.length === 1 ? inboundVideo[0] : decoded.length === 1 ? decoded[0] : undefined;
   const ssrc = nonnegative(video?.ssrc);
   const timestamp = nonnegative(video?.timestamp);
   if (video && ssrc !== undefined && timestamp !== undefined) {
@@ -168,6 +175,8 @@ export function inspectP2pMediaHealth(report: RTCStatsReport): P2pMediaHealth {
       trackIdentifier: typeof video.trackIdentifier === 'string' ? video.trackIdentifier : undefined,
       bytesReceived: nonnegative(video.bytesReceived), framesDecoded: nonnegative(video.framesDecoded),
       packetsReceived: nonnegative(video.packetsReceived), packetsLost: finite(video.packetsLost),
+      nackCount: nonnegative(video.nackCount), framesDropped: nonnegative(video.framesDropped),
+      jitterBufferDelay: nonnegative(video.jitterBufferDelay), jitterBufferEmittedCount: nonnegative(video.jitterBufferEmittedCount),
       freezeCount: nonnegative(video.freezeCount), totalFreezesMs: milliseconds(video.totalFreezesDuration),
       jitterMs: milliseconds(video.jitter) };
     const remoteVideo = typeof video.remoteId === 'string' ? report.get(video.remoteId) as StatsRecord | undefined

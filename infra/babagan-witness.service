@@ -1,0 +1,29 @@
+[Unit]
+Description=Babagan authenticated IPv6 UDP witness
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=4
+
+[Service]
+Type=simple
+DynamicUser=yes
+LoadCredential=witness.key:/etc/babagan-witness/key
+ExecStart=/usr/local/bin/babagan-witness -key-file ${CREDENTIALS_DIRECTORY}/witness.key
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+MemoryMax=32M
+TasksMax=24
+Environment=GOMEMLIMIT=16MiB GOMAXPROCS=1
+
+[Install]
+WantedBy=multi-user.target

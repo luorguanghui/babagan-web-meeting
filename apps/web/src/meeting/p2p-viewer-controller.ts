@@ -15,7 +15,7 @@ import { AndroidScreenPlayout, supportsAndroidScreenPlayout } from './android-sc
 import type { ClientHost } from '../client/host-bridge.js';
 import { NativeScreenPeer, offersNativeRtpVideo, windowsScreenReceiver, type ViewerControlChannel,
   type ViewerControlPeer } from './native-screen-peer.js';
-import { DirectMediaQualityComparison, type DirectMediaComparisonResult } from './p2p-direct-quality.js';
+import { DirectMediaQualityComparison, repairPressure, type DirectMediaComparisonResult } from './p2p-direct-quality.js';
 import { advertiseHevcDataChannel, hasActiveMedia, readHevcLevel, readRtpVideoEncoder, supportsHevcDataChannel,
   supportsNativeRtpRetry, withIndependentNativeScreenAudio } from './native-screen-sdp.js';
 import { preferEfficientAv1Decoding, supportsHevcWebCodecs } from './screen-video-decoding.js';
@@ -125,6 +125,7 @@ interface ViewerPcSession {
   qualityCandidate?: boolean;
   qualityFamily?: 'IPv4' | 'IPv6';
   qualityPair?: string;
+  qualityVideo?: P2pMediaHealth['inboundVideo'];
   qualityDegradedSamples?: number;
   qualityDegradedSince?: number;
   initialRelayTimer?: ReturnType<typeof setTimeout>;
@@ -1091,7 +1092,7 @@ export class P2pViewerController {
         if (hasDecodedVideo && progressed) session.lastProgressAt = this.now();
         if (hasDecodedVideo && (session.route !== 'auto' || progressed)) {
           const handover = this.handover;
-          if (handover?.quality) await this.compareDirectCandidate(handover, session, health, project);
+          if (handover?.quality) await this.compareDirectCandidate(handover, session, health, progressed, project);
           else this.selectBackground(session, health);
         }
         return;
@@ -1291,10 +1292,13 @@ export class P2pViewerController {
     const highLoss = valid && population >= P2P_QUALITY_MIN_INTERVAL_PACKETS && lost / population >= P2P_QUALITY_LOSS_THRESHOLD;
     session.qualityFamily = health.directPath?.addressFamily;
     const qualityPair = health.directPath && health.pairCounterId;
+    const repair = previousAt !== undefined && !session.project
+      ? repairPressure(session.qualityVideo, health.inboundVideo, now - previousAt) : undefined;
+    session.qualityVideo = health.inboundVideo;
     const degraded = valid && qualityPair && qualityPair === session.qualityPair && previousAt !== undefined
       && now > previousAt && now - previousAt <= 3 * this.healthSampleIntervalMs
       && ((population >= P2P_QUALITY_MIN_INTERVAL_PACKETS && lost / population >= 0.07)
-        || freezes > 0 || (health.iceRoundTripTimeMs ?? 0) >= 150);
+        || repair?.nackPressure || freezes > 0 || (health.iceRoundTripTimeMs ?? 0) >= 150);
     session.qualityPair = qualityPair;
     session.qualityDegradedSamples = degraded ? (session.qualityDegradedSamples ?? 0) + 1 : 0;
     session.qualityDegradedSince = degraded ? session.qualityDegradedSince ?? previousAt : undefined;
@@ -1309,6 +1313,13 @@ export class P2pViewerController {
       session.ipv6LossSince = undefined;
     }
     session.lastIpv6Pair = ipv6Pair;
+    // Negotiated comparison owns quality-only changes in BOTH directions.
+    // The legacy IPv6 retry would bypass cooldown and discard a playable
+    // direct connection for TURN even when a candidate lost the comparison.
+    if (health.path === 'direct' && this.canCompareDirectRoutes(session)) {
+      session.poorQualitySamples = 0;
+      return;
+    }
     if (session.ipv6LossSamples >= P2P_QUALITY_BAD_SAMPLE_LIMIT && session.ipv6LossSince !== undefined
       && now - session.ipv6LossSince >= P2P_QUALITY_BAD_SAMPLE_LIMIT * this.healthSampleIntervalMs) return 'ipv4-probe';
 
@@ -1457,11 +1468,13 @@ export class P2pViewerController {
   }
 
   private async compareDirectCandidate(handover: ViewerHandover, candidate: ViewerPcSession, health: P2pMediaHealth,
-    project?: ProjectStats): Promise<void> {
+    progressed: boolean, project?: ProjectStats): Promise<void> {
     const quality = handover.quality;
     if (!quality || !health.directPath || health.directPath.addressFamily !== directRouteFamily(handover.route)) return;
     const sampledAt = this.now(), base = handover.base;
-    quality.lastReady = { health, at: sampledAt };
+    // A nonzero lifetime decode counter can belong to a frozen background
+    // stream. Only a fresh frame qualifies for emergency takeover.
+    if (progressed) quality.lastReady = { health, at: sampledAt };
     this.sendMediaReady(candidate);
     if (quality.compareUntil === undefined) {
       quality.compareUntil = sampledAt + P2P_QUALITY_COMPARISON_MS;
@@ -1470,7 +1483,7 @@ export class P2pViewerController {
     const oldReport = await base.pc.getStats().catch(() => undefined);
     if (this.handover !== handover || this.session !== base || this.background !== candidate) return;
     if (base.pc.iceConnectionState === 'failed' || base.pc.iceConnectionState === 'closed') {
-      this.selectBackground(candidate, health);
+      if (progressed) this.selectBackground(candidate, health);
       return;
     }
     if (!oldReport) return;
@@ -1481,7 +1494,7 @@ export class P2pViewerController {
       { sampledAt: this.now(), health: oldHealth, project: oldProject, sourceId: base.videoTrack?.id },
       { sampledAt, health, project, sourceId: candidate.videoTrack?.id });
     if (result.reason !== 'stale' && result.reason !== 'collecting') quality.lastResult = result;
-    if (result.decision === 'switch' || this.now() - base.lastProgressAt >= P2P_RTP_STALL_TIMEOUT_MS) {
+    if (result.decision === 'switch' || (progressed && this.now() - base.lastProgressAt >= P2P_RTP_STALL_TIMEOUT_MS)) {
       this.selectBackground(candidate, health);
     } else if (result.reason === 'same-path' && !quality.recoverOnFailure) {
       this.finishQualityHandover(handover);
@@ -1509,7 +1522,10 @@ export class P2pViewerController {
     const result = handover.quality?.lastResult;
     const beforeLoss = result?.baseline?.lossRatio, afterLoss = result?.candidate?.lossRatio;
     const beforeRtt = result?.baseline?.iceRoundTripTimeMs, afterRtt = result?.candidate?.iceRoundTripTimeMs;
+    const beforeNack = result?.baseline?.nackRatio, afterNack = result?.candidate?.nackRatio;
     const detail = [directRouteFamily(handover.route), result?.reason,
+      beforeNack === undefined || afterNack === undefined ? undefined
+        : `NACK/1k ${Math.round(beforeNack * 1000)} → ${Math.round(afterNack * 1000)}`,
       beforeLoss === undefined || afterLoss === undefined ? undefined
         : `RTP ${(beforeLoss * 100).toFixed(1)}% → ${(afterLoss * 100).toFixed(1)}%`,
       beforeRtt === undefined || afterRtt === undefined ? undefined
@@ -1665,6 +1681,7 @@ export class P2pViewerController {
     const previous = this.session;
     const handover = this.handover;
     if (!previous || !handover || !session.stream) return false;
+    if (handover.quality && ['failed', 'closed', 'disconnected'].includes(session.pc.iceConnectionState)) return false;
     if (previous.controlChannel && this.isRemoteControlEngaged?.(previous.pc) && session.controlChannel?.readyState !== 'open') return false;
     if (session.route === 'turn' && health.path === 'direct') return false;
     if (session.route === 'auto' && health.path !== 'direct') return false;
@@ -1764,7 +1781,8 @@ export class P2pViewerController {
     if (this.sharerIdentity === undefined) return;
     const routeSdp = directRouteSdp(sdp, session.route);
     const answer = session.nativeOnly ? stripHandoverIceCandidates(routeSdp) : routeSdp;
-    if (session.generation && session.route !== 'ipv6-direct' && session.iceTransportPolicy !== 'relay'
+    if (session.generation && (session.route !== 'ipv6-direct' || /^a=x-babagan-ipv6-punch:1\r?$/m.test(offer))
+      && session.iceTransportPolicy !== 'relay'
       && !session.nativeVideoRejected && !this.explicitSfu) {
       this.signaling.registerPunch?.(this.sharerIdentity,session.generation,'viewer',answer,
         browserPunchPath(session.pc,'viewer',() => !!session.detachRemoteControl && session.controlChannel?.readyState === 'open',

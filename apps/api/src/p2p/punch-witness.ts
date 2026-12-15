@@ -1,4 +1,6 @@
-import { randomBytes } from 'node:crypto';
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { createSocket, type RemoteInfo, type Socket } from 'node:dgram';
 import { BlockList, isIP } from 'node:net';
 
@@ -43,21 +45,67 @@ const cookie = 0x2112a442;
 const proofAttribute = 0xc061;
 type Ticket = { expires: number; replies: number; proofs: Map<string, Map<number, string>> };
 
+interface IPv6Witness { host: string; key: Buffer; address?: string }
+
+// Opt-in alongside the persistent DB. No key material in the client configuration,
+// compose environment, process arguments or release metadata.
+export function readIPv6Witness(databasePath: string): IPv6Witness | undefined {
+  let text: string;
+  try { text = readFileSync(join(dirname(databasePath), 'punch-witness-v6.json'), 'utf8'); }
+  catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return;
+    throw new Error('Cannot read IPv6 witness configuration');
+  }
+  try {
+    const {host, key, address} = JSON.parse(text);
+    if (typeof host === 'string' && host.length <= 253 && /^(?:[a-z0-9][a-z0-9-]*\.)+[a-z0-9-]+$/i.test(host)
+      && typeof key === 'string' && /^[a-f0-9]{64}$/i.test(key)
+      && (address === undefined || (isIP(address) === 6 && publicIp(address) === address))) {
+      return {host, key: Buffer.from(key, 'hex'), address};
+    }
+  } catch { /* Do not log the JSON parser's input. */ }
+  throw new Error('Invalid IPv6 witness configuration');
+}
+
 /** Per participant AND ICE generation. A bearer ticket can obtain proof only by receiving a UDP reply. */
 export class PunchWitness {
   private readonly tickets = new Map<string, Ticket>();
   private sockets: Socket[] = [];
-  constructor(readonly url: string) {}
+  readonly url: string;
+  readonly ipv6Url: string;
+  constructor(readonly localUrl: string, private readonly edge?: IPv6Witness) {
+    const port = new URL(localUrl.replace(/^stun:/i, 'udp://')).port || '3478';
+    this.url = edge ? `stun:${edge.host}:${port}` : localUrl;
+    this.ipv6Url = edge?.address ? `stun:[${edge.address}]:${port}` : this.url;
+  }
 
   issue(): string {
-    const token = randomBytes(32).toString('hex');
-    this.tickets.set(token, { expires: Date.now() + 30_000, replies: 0, proofs: new Map() });
+    const expires = Date.now() + 30_000;
+    const raw = randomBytes(32);
+    if (this.edge) {
+      raw.writeUInt32BE(Math.floor(expires / 1000));
+      createHmac('sha256', this.edge.key).update('babagan/v6-ticket/1\0')
+        .update(raw.subarray(0, 16)).digest().copy(raw, 16, 0, 16);
+    }
+    const token = raw.toString('hex');
+    this.tickets.set(token, { expires, replies: 0, proofs: new Map() });
     return token;
   }
   revoke(token: string): void { this.tickets.delete(token); }
   verifies(token: string, ip: string, proof: string | undefined, hostPort?: number): boolean {
     const ticket = this.tickets.get(token);
     if (!proof || !ticket || ticket.expires <= Date.now()) return false;
+    // A remote receipt is valid only for the observed IPv6 socket. Never
+    // authorize guessed IPv6 ports or use the remote key for an IPv4 mapping.
+    if (this.edge && hostPort !== undefined && isIP(ip) === 6 && publicIp(ip) === ip
+      && Number.isInteger(hostPort) && hostPort >= 1024 && hostPort <= 65535 && /^[\w-]{43}$/.test(proof)) {
+      const endpoint = Buffer.alloc(18);
+      addressBytes(ip).copy(endpoint);
+      endpoint.writeUInt16BE(hostPort, 16);
+      const expected = createHmac('sha256', this.edge.key).update('babagan/v6-receipt/1\0')
+        .update(Buffer.from(token, 'hex')).update(endpoint).digest('base64url');
+      if (timingSafeEqual(Buffer.from(expected), Buffer.from(proof))) return true;
+    }
     const ports = ticket.proofs.get(ip);
     return !!ports && (hostPort === undefined ? [...ports.values()].includes(proof) : ports.get(hostPort) === proof);
   }

@@ -338,8 +338,10 @@ export class PersonalDeviceDirectory {
     if (notify && reason !== 'offline') this.send({ type: 'end', sessionId: session.id, reason });
     session.log.record('session-ended', { reason, detail });
     this.uploadDiagnostics(session, true);
-    session.close();
+    // Closing the peer can synchronously emit another control-state change.
+    // Keep the local summary aligned with the final diagnostics batch.
     const lastRemoteLog = session.log.toJson();
+    session.close();
     try { localStorage.setItem(this.remoteLogKey, lastRemoteLog); }
     catch { /* Keep the completed log on the device page even if storage is full. */ }
     this.setNativeSessionActive(false);

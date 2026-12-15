@@ -31,7 +31,7 @@ import type { MoqRelayJournal } from './repositories/sqlite-moq-relay-journal.js
 import { P2pRoomRegistry } from './p2p/room-registry.js';
 import { PersonalSignalingRegistry } from './personal/signaling-registry.js';
 import type { AccountService } from './services/account-service.js';
-import { PunchWitness } from './p2p/punch-witness.js';
+import { PunchWitness, readIPv6Witness } from './p2p/punch-witness.js';
 import type { HostApplicationService } from './services/host-application-service.js';
 import type { MeetingService } from './services/meeting-service.js';
 import type { ParticipantApplicationService } from './services/participant-application-service.js';
@@ -91,7 +91,9 @@ export async function buildApp(dependencies: AppDependencies): Promise<FastifyIn
   if (punchConfig) {
     let witness: PunchWitness | undefined;
     if (punchConfig.witnessUrl) {
-      const configured = new PunchWitness(punchConfig.witnessUrl);
+      const edge = dependencies.config.nodeEnv === 'production'
+        ? readIPv6Witness(dependencies.config.databasePath) : undefined;
+      const configured = new PunchWitness(punchConfig.witnessUrl, edge);
       try {
         await configured.listen();
         app.addHook('onClose', () => configured.close());
@@ -103,7 +105,8 @@ export async function buildApp(dependencies: AppDependencies): Promise<FastifyIn
     }
     if (punchConfig.directSocket || witness) {
       const urls = punchConfig.stunUrls ?? dependencies.config.p2pStunUrls;
-      p2p.configurePunch(urls, witness);
+      p2p.configurePunch(urls, witness, entry => app.log.info(
+        { event: 'screen_punch_samples', ...entry }, 'Screen share verified UDP address families'));
       signaling?.configurePunch(urls, witness);
     }
   }

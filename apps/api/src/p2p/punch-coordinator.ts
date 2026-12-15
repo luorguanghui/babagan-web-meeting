@@ -25,6 +25,7 @@ interface Pair {
   offered: boolean;
   active?: Session;
   supplemental?: Pair;
+  ipv6Only?: boolean;
 }
 type PunchRequest = Extract<P2pClientMessage, { type: 'punch-samples' | 'punch-cancel' }>;
 export function createPunchCoordinator(stunUrls: string[], witness: PunchWitness | undefined,
@@ -87,7 +88,7 @@ export class PunchCoordinator {
       : pair.generation === generation && pair.offered;
   }
 
-  offer(room: string, sharer: string, viewer: string, generation: string | undefined, enabled: boolean, supplemental = false): void {
+  offer(room: string, sharer: string, viewer: string, generation: string | undefined, enabled: boolean, supplemental = false, ipv6Only = false): void {
     if (sharer === viewer || !this.available(room, sharer) || !this.available(room, viewer)) return;
     let pairs = this.rooms.get(room);
     let pair = pairs?.get(viewer);
@@ -107,7 +108,7 @@ export class PunchCoordinator {
         this.end(room, pair.supplemental, 'generation-changed');
         if (pair.supplemental.generation) pair.retired.add(replayKey(pair.supplemental.generation));
       }
-      pair.supplemental = { sharer, generation, offered: true, retired: pair.retired };
+      pair.supplemental = { sharer, generation, offered: true, retired: pair.retired, ipv6Only };
       return;
     }
     if (pair.supplemental) {
@@ -122,6 +123,7 @@ export class PunchCoordinator {
     this.end(room, pair, 'generation-changed');
     if (pair.generation) pair.retired.add(replayKey(pair.generation));
     pair.generation = generation;
+    pair.ipv6Only = false;
     pair.offered = !!generation && enabled;
   }
 
@@ -139,7 +141,7 @@ export class PunchCoordinator {
     for (const id of [sharer, viewer]) {
       const token = this.witness?.issue();
       if (token) session.tokens.set(id, token);
-      const witness = this.witness && token ? { url: this.witness.url, token } : undefined;
+      const witness = this.witness && token ? { url: pair.ipv6Only ? this.witness.ipv6Url : this.witness.url, token } : undefined;
       if (!this.send(room, id, { type: 'punch-start', ...binding, stunUrls: this.stunUrls, secret, ...(witness && { witness }) })) {
         this.end(room, pair, 'peer-left'); break;
       }
@@ -157,7 +159,8 @@ export class PunchCoordinator {
     if (message.type === 'punch-cancel') { this.end(room, pair, 'peer-cancelled'); return; }
     if (!session.timer || session.samples.has(from)) return;
     const groups = verifiedGroups(message.groups, { participant: this.peer(room, from), token: session.tokens.get(from),
-      witness: this.witness, serverCount: this.stunUrls.length });
+      witness: this.witness, serverCount: this.stunUrls.length })
+      .filter(group => !pair.ipv6Only || (group.family === 6 && 'host' in group));
     this.sampleAudit?.(room, session.binding, from === sharer ? 'host' : 'viewer', message.groups, groups, this.stunUrls);
     if (!groups.length) { this.end(room, pair, 'no-verified-public-address'); return; }
     session.samples.set(from, groups);

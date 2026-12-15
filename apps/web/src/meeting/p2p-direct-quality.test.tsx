@@ -6,7 +6,7 @@ function observation(path: 'baseline' | 'candidate', step: number, options: {
   address?: string; remoteAddress?: string; port?: number; remotePort?: number; pair?: string;
   localType?: RTCIceCandidateType; relatedAddress?: string; ssrc?: number; packets?: number; lost?: number;
   frames?: number; freezes?: number; jitter?: number; rtt?: number; timestamp?: number; reportTimestamp?: number;
-  responses?: number;
+  responses?: number; nacks?: number; bytes?: number;
   relay?: boolean; project?: DirectMediaObservation['project'];
 } = {}): DirectMediaObservation {
   const at = options.timestamp ?? step * 1_000;
@@ -23,7 +23,7 @@ function observation(path: 'baseline' | 'candidate', step: number, options: {
     { id: 'remote', type: 'remote-candidate', candidateType: 'prflx', protocol: 'udp',
       address: options.remoteAddress ?? '2001:db8::30', port: options.remotePort ?? 23456 },
     ...(options.project ? [] : [{ id: 'video', type: 'inbound-rtp', kind: 'video', transportId: 'transport',
-      ssrc: options.ssrc ?? 314, trackIdentifier: 'screen', bytesReceived: 9_000 * step,
+      ssrc: options.ssrc ?? 314, trackIdentifier: 'screen', bytesReceived: (options.bytes ?? 9_000) * step, nackCount: options.nacks === undefined ? undefined : options.nacks * step,
       packetsReceived: (options.packets ?? (candidate ? 95 : 90)) * step,
       packetsLost: (options.lost ?? (candidate ? 5 : 10)) * step, framesDecoded: (options.frames ?? 25) * step,
       freezeCount: options.freezes ?? 0, jitter: options.jitter ?? .004 }])
@@ -33,6 +33,15 @@ function observation(path: 'baseline' | 'candidate', step: number, options: {
 }
 
 describe('DirectMediaQualityComparison', () => {
+  it.each([{bytes: 3_000}, {nacks: 15}, {nacks: undefined}])('vetoes a misleading loss win with worse or missing evidence %o', changes => {
+    const comparison = new DirectMediaQualityComparison();
+    for (let step = 0; step < 6; step++) {
+      const result = comparison.observe(observation('baseline',step,{nacks:8}),
+        observation('candidate',step,{nacks:0,...changes}));
+      expect(result.decision).not.toBe('switch');
+    }
+  });
+
   it('requires sustained fresh evidence for a 10% to 5% RTP loss improvement on another IPv6 interface', () => {
     const comparison = new DirectMediaQualityComparison(1_000);
     const compare = (step: number) => comparison.observe(observation('baseline', step), observation('candidate', step));

@@ -21,6 +21,7 @@ interface Route {
   answered: boolean;
   capable: boolean;
   qualityCapable: boolean;
+  ipv6Punch?: boolean;
   qualityRoute?: P2pHandoverRoute;
   nativeOnly?: true;
 }
@@ -59,9 +60,10 @@ export class RouteHandover {
       && sessionDescription(sdp).split(/\r?\n/).includes(routeName);
     const legacyIpv4 = !request.qualityProbe && request.route === 'ipv4-direct' && routes.length === 0;
     if ((!routeMatches && !legacyIpv4) || nativeOnlyDescription(sdp) !== !!request.nativeOnly) return false;
-    if (request.qualityProbe && !this.validProbeSdp(request.route, request.nativeOnly, sdp, punch)) return false;
+    const ipv6Punch = request.route === 'ipv6-direct' && punch && sessionAttribute(sdp, 'a=x-babagan-ipv6-punch:') === '1';
+    if (request.qualityProbe && !this.validProbeSdp(request.route, request.nativeOnly, sdp, punch, ipv6Punch)) return false;
     this.alternate = {
-      generation, answered: false, capable: true,
+      generation, answered: false, capable: true, ipv6Punch,
       qualityCapable: sessionDescription(sdp).split(/\r?\n/).includes(P2P_QUALITY_HANDOVER_ATTRIBUTE),
       qualityRoute: request.qualityProbe ? request.route : undefined, nativeOnly: request.nativeOnly
     };
@@ -77,7 +79,7 @@ export class RouteHandover {
   answer(generation: string | undefined, sdp: string, punch: boolean): boolean {
     const route = this.route(generation);
     if (route?.answered) return false;
-    if (route?.qualityRoute && (turnDescription(sdp) || !this.validProbeSdp(route.qualityRoute, route.nativeOnly, sdp, punch))) {
+    if (route?.qualityRoute && (turnDescription(sdp) || !this.validProbeSdp(route.qualityRoute, route.nativeOnly, sdp, punch, route.ipv6Punch))) {
       return false;
     }
     if (route) route.answered = true;
@@ -127,8 +129,13 @@ export class RouteHandover {
     return true;
   }
 
-  private validProbeSdp(route: P2pHandoverRoute, nativeOnly: boolean | undefined, sdp: string, punch: boolean): boolean {
-    if (route === 'ipv6-direct' && punch) return false;
+  isIPv6Punch(generation?: string): boolean {
+    return this.route(generation)?.ipv6Punch === true;
+  }
+
+  private validProbeSdp(route: P2pHandoverRoute, nativeOnly: boolean | undefined, sdp: string, punch: boolean,
+    ipv6Punch = false): boolean {
+    if (route === 'ipv6-direct' && punch && !ipv6Punch) return false;
     return nativeOnly ? punch && stripHandoverIceCandidates(sdp) === sdp : directRouteSdp(sdp, route) === sdp;
   }
 

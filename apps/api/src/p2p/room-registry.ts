@@ -1,4 +1,4 @@
-import { P2P_CLOSE_PARTICIPANT_SESSION, type CloudflareSfuPublication, type P2pServerMessage } from '@meeting/contracts';
+import { P2P_CLOSE_PARTICIPANT_SESSION, viewerLinkKey, type P2pPunchGroup, type CloudflareSfuPublication, type P2pServerMessage } from '@meeting/contracts';
 import { createPunchCoordinator, type PunchCoordinator, type PunchParticipant } from './punch-coordinator.js';
 import { RouteHandover } from './route-handover.js';
 import type { PunchWitness } from './punch-witness.js';
@@ -46,13 +46,22 @@ export class P2pRoomRegistry {
   private readonly handovers = new Map<string, Map<string, { sharer: string; state: RouteHandover }>>();
   private readonly rooms = new Map<string, Map<string, P2pRoomEntry>>();
 
-  configurePunch(stunUrls: string[], witness?: PunchWitness): void {
+  configurePunch(stunUrls: string[], witness?: PunchWitness, audit?: (entry: {
+    viewerLinkKey: string; role: 'host' | 'viewer';
+    submitted: { ipv4: number; ipv6: number }; verified: { ipv4: number; ipv6: number };
+  }) => void): void {
+    const count = (groups: P2pPunchGroup[]) => ({
+      ipv4: groups.filter(g => g.family === 4).length, ipv6: groups.filter(g => g.family === 6).length
+    });
     this.punch = createPunchCoordinator(stunUrls, witness, (room, id) => {
       const entry = this.rooms.get(room)?.get(id);
       return entry?.detached ? undefined : entry;
     },
       (room, id, message) => {
         try { return this.sendTo(room, id, message); } catch { return false; }
+      }, (_room, binding, role, submitted, verified) => {
+        const link = viewerLinkKey(binding.generation);
+        if (link) audit?.({ viewerLinkKey: link, role, submitted: count(submitted), verified: count(verified) });
       });
   }
 

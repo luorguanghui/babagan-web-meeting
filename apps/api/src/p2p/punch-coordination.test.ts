@@ -1,4 +1,5 @@
 import type { P2pClientMessage, P2pPunchGroup, P2pPunchServerMessage } from '@meeting/contracts';
+import { createHmac } from 'node:crypto';
 import { createSocket } from 'node:dgram';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { P2pRoomRegistry, type P2pSocket } from './room-registry.js';
@@ -21,9 +22,9 @@ function bindingRequest(token: string) {
   packet.writeUInt16BE(6, 20); packet.writeUInt16BE(64, 22); packet.write(token, 24);
   return packet;
 }
-function fixture(witness?: PunchWitness) {
+function fixture(witness?: PunchWitness, audit?: (entry: unknown) => void) {
   const registry = new P2pRoomRegistry();
-  registry.configurePunch(stunUrls, witness);
+  registry.configurePunch(stunUrls, witness, audit);
   const share = 'publisher';
   function join(id: string, observedIp?: string, slug = 'meeting', routeHandover = false, qualityHandover = false) {
     let valid = true;
@@ -53,6 +54,65 @@ function fixture(witness?: PunchWitness) {
 describe('authenticated punch signaling', () => {
   beforeEach(() => vi.useFakeTimers());
   afterEach(() => vi.useRealTimers());
+
+  it('exposes only per-family counts to meeting diagnostics, even when IPv6 is rejected', () => {
+    const audit = vi.fn();
+    const {pub,viewer,negotiate,samples} = fixture(undefined,audit);
+    const start = negotiate(viewer, 'share-abcdefabcdefabcdefabcdefabcdefab-42');
+    samples(pub,viewer,start,[group(firstIp),{id:'v6',family:6,host:true,samples:[{server:-1,ip:ipv6,port:45000}]}]);
+    expect(audit.mock.calls).toEqual([[{
+      viewerLinkKey:'abcdefabcdefabcdefabcdefabcdefab',role:'host',
+      submitted:{ipv4:1,ipv6:1},verified:{ipv4:1,ipv6:0}
+    }]]);
+  });
+
+  it('accepts a VPS receipt only for the exact active IPv6 host and retains IPv4 local validation', () => {
+    const key = Buffer.from(Array.from({length: 32}, (_, i) => i));
+    const witness = new PunchWitness('stun:local.test:3479', { host: 'dual.test', key });
+    expect(witness.url).toBe('stun:dual.test:3479');
+    const ticket = witness.issue();
+    const raw = Buffer.from(ticket, 'hex');
+    expect(raw.readUInt32BE()).toBe(Math.floor(Date.now() / 1000) + 30);
+    expect(raw.subarray(16)).toEqual(createHmac('sha256', key).update('babagan/v6-ticket/1\0')
+      .update(raw.subarray(0, 16)).digest().subarray(0, 16));
+    const proof = createHmac('sha256', key).update('babagan/v6-receipt/1\0').update(raw)
+      .update(Buffer.from('24000000000000000000000000000005afc8', 'hex')).digest('base64url');
+    expect(witness.verifies(ticket, '2400::5', proof, 45000)).toBe(true);
+    expect(witness.verifies(ticket, '2400::5', proof, 45001)).toBe(false);
+    expect(witness.verifies(ticket, '2400::6', proof, 45000)).toBe(false);
+    expect(witness.verifies(ticket, '2400::5', proof)).toBe(false);
+    expect(witness.verifies(witness.issue(), '2400::5', proof, 45000)).toBe(false);
+    const v4 = witness.response(bindingRequest(ticket), {address:firstIp,port:42000})!;
+    expect(witness.verifies(ticket, firstIp, v4.toString('ascii',36,79))).toBe(true);
+    witness.revoke(ticket);
+    expect(witness.verifies(ticket, '2400::5', proof, 45000)).toBe(false);
+  });
+
+  it('restricts an explicitly marked IPv6 comparison to verified IPv6 host ports on both peers', () => {
+    const witness = new PunchWitness('stun:local.test:3479');
+    const {pub: host,viewer: guest,join,samples} = fixture(witness);
+    const pub = join(host.id, firstIp, 'meeting', true, true);
+    const viewer = join(guest.id, secondIp, 'meeting', true, true);
+    const attempt = '99101010-a101-4101-8101-010101010102';
+    pub.send({type:'offer',to:viewer.id,generation:'base',sdp:'v=0\na=x-babagan-handover:1\na=x-babagan-handover-quality:1\nm=video'});
+    viewer.send({type:'answer',to:pub.id,generation:'base',sdp:'answer'});
+    viewer.send({type:'route-handover',to:pub.id,action:'prepare',generation:'base',route:'ipv6-direct',qualityProbe:true,attemptId:attempt});
+    const sdp='v=0\na=x-babagan-handover-from:base\na=x-babagan-handover-attempt:'+attempt+
+      '\na=x-babagan-ice-route:ipv6-direct\na=x-babagan-ipv6-punch:1\nm=video';
+    pub.send({type:'offer',to:viewer.id,generation:'alt',sdp,punch:true});
+    viewer.send({type:'answer',to:pub.id,generation:'alt',sdp:'answer',punch:true});
+    expect(viewer.starts()).toHaveLength(1);
+    for(const [who,to,v4,v6] of [[pub,viewer,firstIp,'2400::1'],[viewer,pub,secondIp,'2400::2']] as const) {
+      const start=who.starts()[0];
+      const reply=witness.response(bindingRequest(start.witness!.token),{address:v6,port:46000})!;
+      samples(who,to,start,[group(v4),{id:'v6',family:6,host:true,proof:reply.toString('ascii',48,91),
+        samples:[{server:-1,ip:v6,port:46000}]}]);
+    }
+    for(const who of [pub,viewer]){
+      expect(who.peers()[0].localIds).toEqual(['v6']);
+      expect(who.peers()[0].groups.map(g=>g.family)).toEqual([6]);
+    }
+  });
 
   it('keeps Auto punch alive during TURN negotiation and fences discarded generations after selection', () => {
     const { pub: legacyPub, viewer: legacyViewer, join, samples } = fixture();
