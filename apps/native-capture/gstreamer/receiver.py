@@ -17,19 +17,29 @@ import rs_fec
 
 
 TWCC_FEEDBACK_INTERVAL_MS = 250
-RTCP_REPORT_INTERVAL_MS = 100
-PLAYOUT_LATENCY_MS = 80
-SYNC_VIDEO_QUEUE_MS = 160
-SYNC_VIDEO_QUEUE_FRAMES = 12
-# Leave 30 ms of the decoded queue for scheduling jitter at 60 fps.
-MAX_VIDEO_CLOCK_WAIT_MS = SYNC_VIDEO_QUEUE_MS - 30
+RTCP_REPORT_INTERVAL_MS = 55
+PLAYOUT_LATENCY_MS = 100
+CONTROL_AV_MS = 45
+CONTROL_VIDEO_LEAD_MS = 16
+CONTROL_REPAIR_MS = 80
+# Repair deadlines and presentation waits share the same timeline. Never
+# add the two budgets together. The queue holds the longest wait plus 30 ms.
+VIEW_REPAIR_MS = 208
+VIEW_RETRY_MS = 24
+AUDIO_REORDER_MS = 80
+MAX_VIDEO_CLOCK_WAIT_MS = 150
+MAX_REPAIR_CLOCK_WAIT_MS = VIEW_REPAIR_MS + 6
+SYNC_VIDEO_QUEUE_MS = MAX_REPAIR_CLOCK_WAIT_MS + 30
+SYNC_VIDEO_QUEUE_FRAMES = 16
 VIDEO_CLOCK_RESTORE_STEP_MS = 2
 INTERACTIVE_VIDEO_REPAIR_MS = 160
 LOSS_RETRY_MS = 36
 INTERACTIVE_VIDEO_QUEUE_MS = 48
-# Advance screen audio within its 80 ms buffer when video no longer waits for it.
-INTERACTIVE_AUDIO_ADVANCE_MS = 30
 KEYFRAME_RETRY_MS = 500
+VIEW_KEYFRAME_RETRY_MS = 250
+REPAIR_SAMPLE_NS = 100_000_000
+REPAIR_HOLD_NS = 2_500_000_000
+RETRY_BACKOFF_NS = 1_000_000_000
 
 
 class DecoderCatalog:
@@ -157,6 +167,9 @@ class VideoPlayoutClock:
     def __init__(self, gst, pipeline, queue, sink):
         self.gst, self.pipeline, self.sink = gst, pipeline, sink
         self.applied_offset = 0
+        self.audio = None
+        self.video_lead = 0
+        self.paired_limit_ms = MAX_VIDEO_CLOCK_WAIT_MS
         self.wait_limit_ms = MAX_VIDEO_CLOCK_WAIT_MS
         self.decoded_lead = None
         queue.get_static_pad('sink').add_probe(gst.PadProbeType.BUFFER, self.observe_decoded_frame)
@@ -178,17 +191,34 @@ class VideoPlayoutClock:
         self.decoded_lead = self.frame_lead(pad, info)
         return self.gst.PadProbeReturn.OK
 
+    def set_paired_mode(self, audio, limit_ms, lead_ms):
+        self.paired_limit_ms = limit_ms
+        self.video_lead = lead_ms * self.gst.MSECOND
+        if self.audio is not audio:
+            audio.set_ts_offset(self.applied_offset)
+            self.audio = audio
+        self.sink.set_ts_offset(self.applied_offset - self.video_lead)
+
     def schedule_frame(self, pad, info):
         # Recompute from the original clock so scheduling corrections cannot accumulate.
         offset = 0
-        if not self.sink.get_sync():
+        if self.audio is not None:
+            # RTP sender reports can move PTS into the future even with a
+            # perfectly normal negotiated latency. Bound the actual wait of
+            # the newest decoded frame before the decoded queue can overflow.
+            latency = self.sink.get_latency()
+            if latency != self.gst.CLOCK_TIME_NONE:
+                self.wait_limit_ms = min(self.paired_limit_ms, self.wait_limit_ms + VIDEO_CLOCK_RESTORE_STEP_MS)
+                lead = max(0, self.frame_lead(pad, info) or 0, self.decoded_lead or 0)
+                offset = -max(0, lead + latency - self.wait_limit_ms * self.gst.MSECOND)
+        elif not self.sink.get_sync():
             self.wait_limit_ms = 0
         else:
             lead = self.frame_lead(pad, info)
             if lead is not None:
                 # Refill gradually after immediate presentation. Restoring the
                 # entire clock delay in one frame looks like a freeze on loss.
-                self.wait_limit_ms = min(MAX_VIDEO_CLOCK_WAIT_MS, self.wait_limit_ms + VIDEO_CLOCK_RESTORE_STEP_MS)
+                self.wait_limit_ms = min(self.paired_limit_ms, self.wait_limit_ms + VIDEO_CLOCK_RESTORE_STEP_MS)
                 decoded_lead = self.decoded_lead
                 # The dequeued frame can already be old. Use the decoder's current
                 # lead as well so the rest of the queue fits before the deadline.
@@ -197,7 +227,9 @@ class VideoPlayoutClock:
                 wait = lead + self.sink.get_latency() - self.sink.get_render_delay()
                 offset = -max(0, wait - self.wait_limit_ms * self.gst.MSECOND)
         if offset != self.applied_offset:
-            self.sink.set_ts_offset(offset)
+            self.sink.set_ts_offset(offset - self.video_lead)
+            if self.audio is not None:
+                self.audio.set_ts_offset(offset)
             self.applied_offset = offset
         return self.gst.PadProbeReturn.OK
 
@@ -275,6 +307,11 @@ def stats_fields(structure):
 
 
 class Receiver:
+    viewing_repair = False
+    repair_until = 0
+    retry_backoff_until = 0
+    repair_counters = None
+
     def __init__(self, options, emit, failure, *, audio_sink=None):
         self.glib, self.gst, self.rtp, self.sdp, self.webrtc = load_gstreamer()
         import gi
@@ -322,6 +359,7 @@ class Receiver:
         self.video_clock = None
         self.audio = None
         self.audio_output = None
+        self.audio_ssrc = None
         self.video_decoder = None
         self.keyframe_retry = None
         self.last_keyframe_request_ns = None
@@ -492,6 +530,7 @@ class Receiver:
             if media == 'video' and codec in self.codecs and self.video is None:
                 self.attach_video(pad, codec, caps)
             if media == 'audio' and codec == 'OPUS' and self.audio is None:
+                self.audio_ssrc = caps.get_value('ssrc')
                 self.attach_audio(pad)
         except (RuntimeError, self.glib.Error) as error:
             self.glib.idle_add(self.failure, str(error))
@@ -591,13 +630,14 @@ class Receiver:
         if self.keyframe_retry is None:
             if immediate and self.video_recovery.waiting_for_keyframe:
                 self.retry_keyframe()
-            self.keyframe_retry = self.glib.timeout_add(KEYFRAME_RETRY_MS, self.retry_keyframe)
+            self.keyframe_retry = self.glib.timeout_add(VIEW_KEYFRAME_RETRY_MS, self.retry_keyframe)
         return False
 
     def retry_keyframe(self):
         now = perf_counter_ns()
         last = self.last_keyframe_request_ns
-        if last is not None and now - last < KEYFRAME_RETRY_MS * self.gst.MSECOND:
+        interval = VIEW_KEYFRAME_RETRY_MS if self.viewing_repair else KEYFRAME_RETRY_MS
+        if last is not None and now - last < interval * self.gst.MSECOND:
             return True
         self.last_keyframe_request_ns = now
         event = self.video_force_key_unit(self.gst.CLOCK_TIME_NONE, True, 0)
@@ -616,8 +656,15 @@ class Receiver:
         sink_name = self.audio_sink or ('wasapi2sink' if self.gst.ElementFactory.find('wasapi2sink') else 'wasapisink')
         self.audio_output = self.make(sink_name)
         self.audio_output.set_property('enable-last-sample', True)
-        self.configure_audio_playout()
+        self.audio_output.set_property('sync', True)
         chain = [self.make(name) for name in ('queue', 'rtpopusdepay', 'opusdec', 'audioconvert', 'audioresample')]
+        # Don't let a delayed device build a second, one-second Opus queue.
+        chain[0].set_property('max-size-time', 160 * self.gst.MSECOND)
+        self.gst.util_set_object_arg(chain[0], 'leaky', 'downstream')
+        chain[2].set_property('plc', True)
+        chain[2].set_property('use-inband-fec', True)
+        # Audio may arrive after a video-only session entered immediate mode.
+        self.configure_video_playout()
         self.link_track(pad, [*chain, self.audio, self.audio_output])
 
     def link_pad(self, pad, sink):
@@ -657,28 +704,36 @@ class Receiver:
         for side, entering in (('sink', True), ('src', False)):
             jitterbuffer.get_static_pad(side).add_probe(self.gst.PadProbeType.BUFFER, self.measure_jitter,
                                                         timing, ssrc, entering)
-        if ssrc == self.video_ssrc:
+        if ssrc == self.video_ssrc or ssrc == getattr(self, 'audio_ssrc', None):
             self.glib.idle_add(self.configure_video_playout)
 
+    def paired_latency(self):
+        if self.interactive_playout:
+            return CONTROL_AV_MS
+        if self.remote_control_active:
+            return CONTROL_REPAIR_MS
+        return PLAYOUT_LATENCY_MS
+
     def configure_audio_playout(self):
-        if self.audio_output is None:
+        if self.video_clock is None:
             return
-        advance = INTERACTIVE_AUDIO_ADVANCE_MS if self.interactive_playout else 0
-        if self.remote_control_active and self.video_nack:
-            # A clocked video sink raises the *whole* pipeline's latency for RTX.
-            # Only compensate once that budget reaches the audio sink. On route
-            # changes the latency event can arrive after the playout command.
-            latency = self.audio_output.get_latency()
-            if INTERACTIVE_VIDEO_REPAIR_MS * self.gst.MSECOND <= latency < self.gst.CLOCK_TIME_NONE:
-                advance = INTERACTIVE_VIDEO_REPAIR_MS - PLAYOUT_LATENCY_MS
-        self.audio_output.set_ts_offset(-advance * self.gst.MSECOND)
+        limit = MAX_REPAIR_CLOCK_WAIT_MS if self.viewing_repair else MAX_VIDEO_CLOCK_WAIT_MS
+        if self.audio_output is None:
+            self.video_clock.paired_limit_ms = limit
+            return
+        # The viewer enables the lead only after sustained healthy, aligned
+        # samples. Losing control or timing evidence removes it immediately.
+        if self.remote_control_active:
+            limit = self.paired_latency()
+        lead = CONTROL_VIDEO_LEAD_MS if self.interactive_playout and self.remote_control_active else 0
+        self.video_clock.set_paired_mode(self.audio_output, limit, lead)
 
     def configure_video_playout(self):
         if self.video is None or self.video_input_queue is None or self.video_output_queue is None:
             return False
         # A synced video sink would turn the RTX repair budget into a delay
         # on every decoded frame, even on a healthy link with no missing RTP.
-        immediate = self.interactive_playout
+        immediate = self.interactive_playout and self.audio_output is None
         # Complete frames present on arrival in immediate mode. Reserve extra
         # time only for RTP gap repair and limit the queue ahead of the decoder.
         entry = self.jitter.get(self.video_ssrc)
@@ -694,9 +749,8 @@ class Receiver:
             # Bound stale RTP if the decoder itself cannot keep up.
             jitterbuffer.set_property('drop-on-latency', True)
             self.configure_fec_rtx(recalculate=False)
-        self.video_input_queue.set_property('max-size-time',
-                                            (INTERACTIVE_VIDEO_QUEUE_MS if immediate else PLAYOUT_LATENCY_MS)
-                                            * self.gst.MSECOND)
+        input_ms = INTERACTIVE_VIDEO_QUEUE_MS if immediate else self.paired_latency()
+        self.video_input_queue.set_property('max-size-time', input_ms * self.gst.MSECOND)
         # Clocked playback needs room for frames whose presentation time is
         # still ahead. On overload, discard old decoded frames so a blocked
         # display cannot back up the decoder and RTP receiver.
@@ -706,33 +760,95 @@ class Receiver:
         if self.video_clock is None:
             self.video_clock = VideoPlayoutClock(self.gst, self.pipeline, self.video_output_queue, self.video)
         self.video.set_property('sync', not immediate)
+        self.configure_audio_playout()
         self.glib.idle_add(self.recalculate_latency)
         return False
+
+    def sample_repair(self, now):
+        # A burst reaches the local jitter buffer several feedback windows
+        # before the sender can increase parity. Count actual repair requests
+        # here and hold a single deadline across sparse/dense FEC transitions.
+        entry = self.jitter.get(self.video_ssrc)
+        if self.remote_control_active or not self.video_nack or entry is None:
+            self.repair_counters = None
+            self.repair_until = self.retry_backoff_until = 0
+            return
+        previous = self.repair_counters
+        if previous and now - previous[0] < REPAIR_SAMPLE_NS:
+            return
+        stats = entry[0].get_property('stats')
+        pushed, lost, retries = (stats.get_value(key) or 0 for key in ('num-pushed', 'num-lost', 'rtx-count'))
+        self.repair_counters = (now, entry[0], pushed, lost, retries)
+        held = bool(self.repair_until)
+        backed_off = bool(self.retry_backoff_until)
+        if (previous and previous[1] is entry[0] and now - previous[0] <= 1_000_000_000
+                and pushed >= previous[2] and lost >= previous[3] and retries >= previous[4]):
+            packets = pushed - previous[2]
+            requests = retries - previous[4]
+            missing = lost - previous[3]
+            if missing or (requests >= 4 and requests * 20 >= packets):
+                self.repair_until = now + REPAIR_HOLD_NS
+            # A quarter of packets still missing *after* FEC/RTX and more
+            # requests than deliveries: retries compete with the next IDR.
+            if missing >= 20 and 3 * missing >= packets and requests > packets:
+                self.retry_backoff_until = now + RETRY_BACKOFF_NS
+        else:
+            self.repair_until = self.retry_backoff_until = 0
+        if now >= self.repair_until:
+            self.repair_until = 0
+        if now >= self.retry_backoff_until:
+            self.retry_backoff_until = 0
+        if held != bool(self.repair_until) or backed_off != bool(self.retry_backoff_until):
+            self.configure_fec_rtx()
 
     def configure_fec_rtx(self, recalculate=True):
         entry = self.jitter.get(self.video_ssrc)
         if entry is None:
             return False
         dense = self.fec_decoder is not None and self.fec_decoder.get_property('prefer-fec-grace')
-        # Keep the RTX deadline during control and while the sender is using
-        # dense parity on a lossy meeting. Sparse parity alone needs no extra wait.
+        # Dense parity is signalled by the sender after packet loss. Reserve
+        # several round trips only while viewing, including silent shares.
+        self.viewing_repair = bool((dense or self.repair_until) and self.video_nack and not self.remote_control_active)
         repair = self.interactive_playout or (self.video_nack and (self.remote_control_active or dense))
         jitter = entry[0]
         latency = INTERACTIVE_VIDEO_REPAIR_MS if repair else PLAYOUT_LATENCY_MS
+        if self.viewing_repair:
+            latency = VIEW_REPAIR_MS
+        elif self.audio_output is not None:
+            latency = self.paired_latency()
         changed = jitter.get_property('latency') != latency
         if changed:
             jitter.set_property('latency', latency)
-        if self.fec_decoder is not None:
-            # Keep the jitter buffer's own RTX timing when parity is sparse or suspended.
+        audio_entry = self.jitter.get(getattr(self, 'audio_ssrc', None))
+        if self.audio_output is not None and audio_entry is not None:
+            audio_jitter = audio_entry[0]
+            audio_jitter.set_property('do-lost', True)
+            # Opus concealment needs the next packet, not the full video RTX
+            # deadline. Both sinks still present against the same clock.
+            audio_jitter.set_property('drop-on-latency', True)
+            audio_latency = min(latency, AUDIO_REORDER_MS)
+            if audio_jitter.get_property('latency') != audio_latency:
+                audio_jitter.set_property('latency', audio_latency)
+                changed = True
+        if self.fec_decoder is not None or self.video_nack:
+            # Allow FEC time to arrive only when it is actually active.
             jitter.set_property('rtx-delay', rs_fec.REPAIR_GRACE_MS if dense else -1)
             jitter.set_property('rtx-delay-reorder', rs_fec.REPAIR_REORDER_PACKETS if dense else 3)
             # A second full RTT can miss the repair deadline if the first RTX
             # is also lost. Retry sooner only where another response can fit.
-            rtt = jitter.get_property('stats').get_value('rtx-rtt') if dense and self.video_nack else None
+            rtt = jitter.get_property('stats').get_value('rtx-rtt') if (dense or self.viewing_repair) and self.video_nack else None
             early = (isinstance(rtt, int) and 50 * self.gst.MSECOND <= rtt
                      < (latency - rs_fec.REPAIR_GRACE_MS - LOSS_RETRY_MS) * self.gst.MSECOND)
-            jitter.set_property('rtx-retry-timeout', LOSS_RETRY_MS if early else -1)
-            jitter.set_property('rtx-max-retries', 3 if early else -1)
+            # The first dense block often predates the first measured RTX RTT.
+            # Don't wait until the next FEC transition to protect this burst.
+            if self.viewing_repair and self.retry_backoff_until:
+                retry, attempts = -1, 1
+            elif self.viewing_repair and (not rtt or 45 * self.gst.MSECOND <= rtt < 165 * self.gst.MSECOND):
+                retry, attempts = VIEW_RETRY_MS, 5
+            else:
+                retry, attempts = (LOSS_RETRY_MS, 3) if early else (-1, -1)
+            jitter.set_property('rtx-retry-timeout', retry)
+            jitter.set_property('rtx-max-retries', attempts)
         if recalculate and changed:
             self.recalculate_latency()
         return False
@@ -763,6 +879,7 @@ class Receiver:
     def sample_playback(self):
         if not self.visible or self.video is None:
             return True
+        self.sample_repair(perf_counter_ns())
         rendered = self.video.get_property('stats').get_value('rendered')
         progress = rendered - self.sampled_rendered
         if progress > 0:
@@ -914,6 +1031,8 @@ class Receiver:
             if self.interactive_playout != enabled or self.remote_control_active != active:
                 self.interactive_playout = enabled
                 self.remote_control_active = active
+                self.repair_counters = None
+                self.repair_until = self.retry_backoff_until = 0
                 self.configure_audio_playout()
                 self.configure_video_playout()
         elif action == 'cursor-tracking':

@@ -362,6 +362,7 @@ export function MeetingRoomPage({
   }));
   const remoteHostStatus = useSyncExternalStore(remoteHost.subscribe, remoteHost.getSnapshot);
   const remoteViewerStatus = useSyncExternalStore(remoteViewer.subscribe, remoteViewer.getSnapshot);
+  useEffect(() => { viewerP2pRef.current?.controlPlayoutChanged(); }, [remoteViewerStatus?.phase]);
   useRemoteCursorResetAck(remoteViewer);
   const watchingRemoteControl = Boolean(remoteHostStatus || remoteViewerStatus?.phase === 'active' || remoteViewerStatus?.phase === 'requesting');
   useEffect(() => {
@@ -751,6 +752,7 @@ export function MeetingRoomPage({
           preferHevcDataChannel: platform === 'windows',
           attachRemoteControl: (channel, pc, getStream, options) => remoteViewer.attach(channel, pc, getStream, options),
           isRemoteControlEngaged: remoteViewer.isEngagedOn,
+          isRemoteControlActive: remoteViewer.isActiveOn,
           onProjectMediaError: setProjectMediaError,
           iceTransportPolicy: cfRef.current.sourceIdentityRef.current ? 'relay' : viewerTransportPreferenceToIcePolicy(viewerTransportPreferenceRef.current),
           icePolicyReason: cfRef.current.sourceIdentityRef.current ? 'cloudflare-recovery' : undefined,

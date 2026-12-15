@@ -1,3 +1,4 @@
+import { needsScreenRepair } from './screen-playout.js';
 import type { P2pMediaHealth } from './p2p-media-health.js';
 
 interface PlaybackHints {
@@ -19,7 +20,7 @@ export class InteractiveVideoPlayout {
   private active = false;
   private unsupported = false;
 
-  constructor(receiver: PlaybackHints | NativePlayback) {
+  constructor(receiver: PlaybackHints | NativePlayback, private readonly withAudio = false) {
     if ('setInteractivePlayout' in receiver) {
       this.native = true;
       this.configure = (enabled, active) => receiver.setInteractivePlayout(enabled, active);
@@ -40,6 +41,7 @@ export class InteractiveVideoPlayout {
     if (this.active !== active) this.reset(active);
     const current = health.inboundVideo;
     if (health.path !== 'direct' || !health.pairId || !current
+      || (this.withAudio && Math.abs(health.videoLeadMs ?? Infinity) > (this.applied ? 25 : 15))
       || current.jitterMs === undefined || current.jitterMs > 10) {
       this.reset(active);
       return;
@@ -54,6 +56,11 @@ export class InteractiveVideoPlayout {
       return;
     }
     const elapsed = current.timestamp - previousVideo.timestamp;
+    if (this.withAudio && (elapsed <= 0 || needsScreenRepair(previous, health, elapsed)
+      || health.packetsLost > previous.packetsLost)) {
+      this.reset(active);
+      return;
+    }
     if (elapsed >= 0 && elapsed < 500) return;
 
     const received = health.packetsReceived - previous.packetsReceived;

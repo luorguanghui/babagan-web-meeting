@@ -626,6 +626,7 @@ export class PersonalRemoteSession {
       allowProjectMedia: false,
       attachRemoteControl: (channel, pc, getStream, options) => remote.attach(channel, pc, getStream, options),
       isRemoteControlEngaged: remote.isEngagedOn,
+      isRemoteControlActive: remote.isActiveOn,
       onMediaRecovery: (reason, generation) => this.log.record('media-recovery', { reason, generation }),
       onPeerRecovery: details => {
         const revision = ++this.peerRecoveryRevision;

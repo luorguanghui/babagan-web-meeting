@@ -4,6 +4,7 @@ import { parseControl, type ControlMessage } from './control.js';
 import { emptyStats, type ProjectStats } from './encoder.js';
 import { NATIVE_DELIVERY_FALLBACK } from '../motion-delivery.js';
 import { PCM_PLAYBACK_WINDOW_MS, PlaybackClock } from './playback-clock.js';
+import { changeScreenTrack } from '../screen-stream.js';
 import { ProjectAudioPlayback } from './audio.js';
 import { StatsSampler } from './stats-sampler.js';
 import { decoderCodecName, nvencProtocols, protocolCodec, type ProjectVideoCodecName } from './video-codecs.js';
@@ -13,7 +14,6 @@ const nativeStatsFreshMs = 2500;
 const decodeQueueThreshold = 6;
 const stalledDecodeQueueMs = 500;
 const maxNativeVideoPlayoutMs = 150;
-const interactiveVideoLeadMs = 30;
 const maxDisplayFrames = 12;
 interface DisplayFrame {
   frame: VideoFrame;
@@ -169,7 +169,7 @@ export class ProjectPeerReceiver {
       await this.audioInitialization;
       if (this.closed || this.generation !== message.generation) return;
       if (this.stream && this.audio.track && !this.stream.getAudioTracks().includes(this.audio.track)) {
-        this.stream.addTrack(this.audio.track); this.deps.onStream(this.stream);
+        changeScreenTrack(this.stream, 'addTrack', this.audio.track); this.deps.onStream(this.stream);
       }
     }
     this.audio?.clear();
@@ -299,6 +299,7 @@ export class ProjectPeerReceiver {
     this.requestKey();
   }
   private tick(): void {
+    this.clock.setInteractive(this.deps.isRemoteControlEngaged?.() === true);
     if (this.closed) return;
     const now = performance.now();
     if (now >= this.firstKeyDue) {
@@ -353,8 +354,8 @@ export class ProjectPeerReceiver {
     // Beyond the worklet horizon the PCM phase is only a far-future projection.
     // Fall back to observed arrivals and keep the display queue within its lifetime.
     const due = this.clock.dueAt(frame.timestamp, decodedAt + PCM_PLAYBACK_WINDOW_MS);
-    const advance = this.deps.isRemoteControlEngaged?.() ? interactiveVideoLeadMs : 0;
-    return Math.min(due - advance, decodedAt + maxNativeVideoPlayoutMs);
+    // An active PCM anchor is the actual playback deadline, even in control.
+    return Math.min(due, decodedAt + (this.syncAudio ? PCM_PLAYBACK_WINDOW_MS : maxNativeVideoPlayoutMs));
   }
   private scheduleDisplay(): void {
     if (this.displayTimer !== undefined || !this.display.length) return;

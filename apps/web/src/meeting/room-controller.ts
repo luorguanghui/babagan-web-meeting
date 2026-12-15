@@ -7,12 +7,16 @@ import {
   VideoPreset,
   supportsAudioOutputSelection,
   type AudioCaptureOptions,
+  type LocalAudioTrack,
   type RoomConnectOptions,
   type RoomOptions,
   type TrackPublishOptions
 } from 'livekit-client';
 
 import { getClientSnapshot } from '../client/client-host.js';
+import { enhanceMicrophone } from './voice-processor.js';
+import { screenSharePlayoutMs, setSubscriptionDelay } from './screen-playout.js';
+import { watchVoicePlayout, type VoiceReceiver } from './voice-playout.js';
 import { AudioPlayback } from './audio-playback.js';
 
 export type MeetingConnectionState = 'disconnected' | 'connecting' | 'connected' | 'reconnecting';
@@ -67,7 +71,7 @@ export interface LiveKitParticipantAdapter {
   isMicrophoneEnabled: boolean;
   isScreenShareEnabled: boolean;
   permissions?: { canPublishSources?: number[] };
-  setMicrophoneEnabled?(enabled: boolean, options?: AudioCaptureOptions): Promise<unknown>;
+  setMicrophoneEnabled?(enabled: boolean, options?: AudioCaptureOptions, publishOptions?: TrackPublishOptions): Promise<unknown>;
   publishTrack?(track: MediaStreamTrack, options?: TrackPublishOptions): Promise<unknown>;
   unpublishTrack?(track: MediaStreamTrack, stopOnUnpublish?: boolean): Promise<unknown>;
   trackPublications?: Map<string, LiveKitTrackPublicationAdapter>;
@@ -76,6 +80,7 @@ export interface LiveKitParticipantAdapter {
 export interface LiveKitTrackAdapter {
   kind: string;
   mediaStreamTrack?: MediaStreamTrack;
+  receiver?: VoiceReceiver;
   attach(element?: HTMLMediaElement): HTMLMediaElement;
   detach(element?: HTMLMediaElement): HTMLMediaElement | HTMLMediaElement[];
   setPlayoutDelay?(delayInSeconds: number): void;
@@ -106,10 +111,16 @@ export type LiveKitRoomFactory = (options: RoomOptions) => LiveKitRoomAdapter;
 const voiceConstraints: AudioCaptureOptions = {
   echoCancellation: true,
   noiseSuppression: true,
-  autoGainControl: true
+  autoGainControl: false,
+  channelCount: 1,
+  sampleRate: 48_000
 };
 
-const screenSharePlayoutDelaySeconds = 0.5;
+const voicePublish: TrackPublishOptions = {
+  audioPreset: { maxBitrate: 32_000, priority: 'high' },
+  red: true, dtx: true, forceStereo: false
+};
+
 const screenShareFallback = new VideoPreset(1280, 720, 3_500_000, 30, 'medium');
 const e2eFakeLiveKitPublication = import.meta.env.VITE_E2E_FAKE_LIVEKIT === 'true';
 /**
@@ -140,6 +151,8 @@ class RoomController implements MeetingRoomController {
   private selectedMicrophoneId?: string;
   private publishedScreenTracks: MediaStreamTrack[] = [];
   private localScreenStatsSources: Array<{ getRTCStatsReport?(): Promise<RTCStatsReport | undefined> }> = [];
+  private readonly screenDelays = new Map<LiveKitTrackAdapter, () => void>();
+  private readonly voices = new Map<LiveKitTrackAdapter, { identity?: string; stop: () => void }>();
   private readonly remoteScreenAudioTracks = new Map<string, LiveKitTrackAdapter>();
   private remoteScreenShareSubscribed = false;
   private participantRefreshTimer?: ReturnType<typeof setInterval>;
@@ -209,10 +222,13 @@ class RoomController implements MeetingRoomController {
   async setMicrophoneEnabled(enabled: boolean, deviceId?: string): Promise<void> {
     if (!this.room?.localParticipant.setMicrophoneEnabled) throw new Error('The meeting room is not connected.');
     if (deviceId) this.selectedMicrophoneId = deviceId;
-    await this.room.localParticipant.setMicrophoneEnabled(enabled, {
+    const room = this.room;
+    const publication = await this.room.localParticipant.setMicrophoneEnabled(enabled, {
       ...voiceConstraints,
       ...(this.selectedMicrophoneId ? { deviceId: { exact: this.selectedMicrophoneId } } : {})
-    });
+    }, voicePublish) as {track?: LocalAudioTrack} | undefined;
+    if (room !== this.room) return;
+    if (enabled && publication?.track) void enhanceMicrophone(publication.track, () => room === this.room);
     this.refreshParticipants();
   }
 
@@ -307,6 +323,7 @@ class RoomController implements MeetingRoomController {
   async setRemoteScreenShareSubscribed(subscribed: boolean): Promise<void> {
     this.remoteScreenShareSubscribed = subscribed;
     if (!subscribed) {
+      this.resetScreenDelays();
       this.remoteScreenAudioTracks.clear();
       if (this.state.remoteScreenShare) this.update({ remoteScreenShare: undefined });
     }
@@ -388,7 +405,7 @@ class RoomController implements MeetingRoomController {
       }
       if (track.kind === Track.Kind.Video
         && publication.source === Track.Source.ScreenShare) {
-        track.setPlayoutDelay?.(screenSharePlayoutDelaySeconds);
+        this.bufferScreen(track);
         this.update({
           remoteScreenShare: {
             track,
@@ -401,7 +418,7 @@ class RoomController implements MeetingRoomController {
       }
       if (track.kind !== Track.Kind.Audio) return;
       if (publication?.source === Track.Source.ScreenShareAudio) {
-        track.setPlayoutDelay?.(screenSharePlayoutDelaySeconds);
+        this.bufferScreen(track);
         this.remoteScreenAudioTracks.set(participant.identity, track);
         if (this.state.remoteScreenShare?.sharerIdentity === participant.identity) {
           this.update({
@@ -410,7 +427,19 @@ class RoomController implements MeetingRoomController {
         }
         return;
       }
+      if (this.voices.has(track)) return;
+      const identity = participant?.identity;
+      for (const voice of this.voices.values()) {
+        if (identity && voice.identity === identity) voice.stop();
+      }
       const element = track.attach();
+      const release = watchVoicePlayout(track.receiver);
+      this.voices.set(track, { identity, stop: () => {
+        this.voices.delete(track);
+        release();
+        try { track.detach(element); } catch { /* A reconnect can close the previous receiver first. */ }
+        this.audioPlayback.remove(element);
+      } });
       element.autoplay = true;
       element.hidden = true;
       document.body.append(element);
@@ -420,6 +449,8 @@ class RoomController implements MeetingRoomController {
       const track = value as LiveKitTrackAdapter;
       const publication = publicationValue as LiveKitTrackPublicationAdapter;
       const participant = participantValue as LiveKitParticipantAdapter;
+      this.screenDelays.get(track)?.();
+      this.screenDelays.delete(track);
       if (track.kind === Track.Kind.Video && publication.source === Track.Source.ScreenShare) {
         if (this.state.remoteScreenShare?.sharerIdentity === participant.identity) {
           this.update({ remoteScreenShare: undefined });
@@ -437,9 +468,25 @@ class RoomController implements MeetingRoomController {
         }
         return;
       }
+      if (track.kind === Track.Kind.Audio) {
+        this.voices.get(track)?.stop();
+        return;
+      }
       const detached = track.detach();
       for (const element of Array.isArray(detached) ? detached : [detached]) this.audioPlayback.remove(element);
     });
+  }
+
+  private bufferScreen(track: LiveKitTrackAdapter) {
+    if (this.screenDelays.has(track)) return;
+    const restore = setSubscriptionDelay(track.receiver);
+    if (restore) this.screenDelays.set(track, restore);
+    else if (!track.receiver) track.setPlayoutDelay?.(screenSharePlayoutMs / 1000);
+  }
+
+  private resetScreenDelays() {
+    for (const restore of this.screenDelays.values()) restore();
+    this.screenDelays.clear();
   }
 
   private applyRemoteSubscription(publication: LiveKitTrackPublicationAdapter): void {
@@ -468,9 +515,11 @@ class RoomController implements MeetingRoomController {
     for (const [event, listener] of this.roomListeners) room.off(event, listener);
     this.roomListeners.clear();
     this.stopParticipantRefresh();
+    for (const voice of this.voices.values()) voice.stop();
     this.audioPlayback.clear();
     this.publishedScreenTracks = [];
     this.localScreenStatsSources = [];
+    this.resetScreenDelays();
     this.remoteScreenAudioTracks.clear();
     this.room = undefined;
     this.update({

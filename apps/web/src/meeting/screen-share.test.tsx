@@ -166,8 +166,8 @@ describe('controlled browser screen sharing', () => {
       sharerIdentity: 'participant-2'
     });
     expect(document.querySelectorAll('audio')).toHaveLength(0);
-    expect(videoTrack.setPlayoutDelay).toHaveBeenCalledWith(0.5);
-    expect(audioTrack.setPlayoutDelay).toHaveBeenCalledWith(0.5);
+    expect(videoTrack.setPlayoutDelay).toHaveBeenCalledWith(0.12);
+    expect(audioTrack.setPlayoutDelay).toHaveBeenCalledWith(0.12);
   });
 
   it('renders a subscribed remote share in the room stage for a non-sharer', async () => {
@@ -2212,7 +2212,7 @@ describe('P2P-first screen sharing in the room', () => {
 
   it.each([
     ['Android', 'babagan-screen'],
-    ['Windows NT', 'babagan-screen-audio']
+    ['Windows NT', 'babagan-screen']
   ])('selects the meeting audio sync group for %s with remote control advertised', async (agent, group) => {
     vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue(`Mozilla/5.0 (${agent})`);
     vi.stubGlobal('fetch', async (input: RequestInfo | URL) => String(input).includes('/ice-servers')

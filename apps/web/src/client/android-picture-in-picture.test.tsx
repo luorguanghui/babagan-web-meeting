@@ -167,6 +167,8 @@ it('keeps the original media/audio and a hidden handover probe while switching s
   expect(probe.hidden).toBe(true); expect(getComputedStyle(probe).display).toBe('none');
   expect(overlay.querySelector('video:not([data-stage-probe])')).toBe(video); expect(overlay.querySelector('audio')).toBe(audio);
   fireEvent.loadedMetadata(probe);
+  expect(video.srcObject).toBe(first);
+  fireEvent.loadedData(probe);
   expect(video.srcObject).toBe(next); expect(overlay.querySelector('audio')).toBe(audio);
   await act(async () => { h.emit(false); });
   expect(ui.container.querySelector('video')).toBe(video); expect(ui.container.querySelector('audio')).toBe(audio);

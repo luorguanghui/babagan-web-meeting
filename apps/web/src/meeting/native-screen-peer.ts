@@ -127,6 +127,7 @@ export class NativeScreenPeer extends EventTarget implements ViewerControlPeer {
     void this.started.then(() => clearTimeout(timeout), () => { clearTimeout(timeout); this.fail(); });
   }
 
+  readonly supportsClockedControl = getClientSnapshot().info?.nativeScreenClockedControl === 1;
   readonly supportsCursor = getClientSnapshot().info?.nativeScreenCursor === 1;
   private cursor: NativeCursor | null = null;
   private sendingCursor = false;

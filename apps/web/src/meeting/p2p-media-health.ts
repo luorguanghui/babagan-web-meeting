@@ -49,6 +49,9 @@ export interface P2pMediaHealth {
   iceResponsesReceived?: number;
   remoteRoundTripTimeMs?: number;
   remoteRttMeasurements?: number;
+  /** Positive when the displayed video is ahead of the same source's sound. */
+  videoLeadMs?: number;
+  inboundAudio?: { id: string; ssrc?: number; packetsLost?: number; jitterMs?: number; discarded?: number };
   inboundVideo?: InboundVideoCounters;
 }
 
@@ -81,6 +84,7 @@ export function inspectP2pMediaHealth(report: RTCStatsReport): P2pMediaHealth {
   let selectedTransportCount = 0;
   const nominatedPairs: StatsRecord[] = [];
   const inboundVideo: StatsRecord[] = [];
+  const inboundAudio: StatsRecord[] = [];
   let bytesReceived = 0;
   let framesDecoded = 0;
   let packetsReceived = 0;
@@ -97,6 +101,9 @@ export function inspectP2pMediaHealth(report: RTCStatsReport): P2pMediaHealth {
       && stat.state === 'succeeded'
       && (stat.nominated === true || stat.selected === true)) {
       nominatedPairs.push(stat);
+    }
+    if (stat.type === 'inbound-rtp' && stat.isRemote !== true && (stat.kind ?? stat.mediaType) === 'audio') {
+      inboundAudio.push(stat);
     }
     if (stat.type === 'inbound-rtp'
       && stat.isRemote !== true
@@ -171,6 +178,16 @@ export function inspectP2pMediaHealth(report: RTCStatsReport): P2pMediaHealth {
   const ssrc = nonnegative(video?.ssrc);
   const timestamp = nonnegative(video?.timestamp);
   if (video && ssrc !== undefined && timestamp !== undefined) {
+    const audio = inboundAudio.length === 1 ? inboundAudio[0] : undefined;
+    if (audio) result.inboundAudio = {
+      id: audio.id, ssrc: nonnegative(audio.ssrc), packetsLost: finite(audio.packetsLost),
+      jitterMs: milliseconds(audio.jitter), discarded: nonnegative(audio.packetsDiscarded)
+    };
+    const audioTime = finite(audio?.estimatedPlayoutTimestamp);
+    const videoTime = finite(video.estimatedPlayoutTimestamp);
+    const nativeOffset = finite(video.nativeAudioVideoOffsetMs);
+    result.videoLeadMs = nativeOffset !== undefined ? -nativeOffset
+      : videoTime && audioTime ? videoTime - audioTime : undefined;
     result.inboundVideo = { id: video.id, timestamp, ssrc,
       trackIdentifier: typeof video.trackIdentifier === 'string' ? video.trackIdentifier : undefined,
       bytesReceived: nonnegative(video.bytesReceived), framesDecoded: nonnegative(video.framesDecoded),

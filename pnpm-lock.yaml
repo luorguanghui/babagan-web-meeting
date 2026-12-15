@@ -124,6 +124,9 @@ importers:
       '@moq/watch':
         specifier: 0.6.6
         version: 0.6.6(@types/react@19.2.18)(@zod/mini@4.6.7(zod@4.6.7))(react@19.2.8)(zod@4.6.7)
+      '@shiguredo/rnnoise-wasm':
+        specifier: 2022.2.0
+        version: 2022.2.0
       '@sinclair/typebox':
         specifier: ^0.34.41
         version: 0.34.52
@@ -916,6 +919,9 @@ packages:
     resolution: {integrity: sha512-zD6NdeWEByGE9QF9vCrlJ5YQB4oq9q91kPZS37Jwj5hOkvR1lTBSpsKhKDw4IJtbQ35LsTS1HD9DZYGKIshU1Q==}
     cpu: [x64]
     os: [win32]
+
+  '@shiguredo/rnnoise-wasm@2022.2.0':
+    resolution: {integrity: sha512-WqkBxuqc0WhG1eQW+tKw9asclkysEb9hrbyUieBNiYQnNM9EzNXbNN5o++SwKWou/rsH4LW6LZMe+TpQQtDntg==}
 
   '@sinclair/typebox@0.34.52':
     resolution: {integrity: sha512-XiMQh7qqVlxZzcVD+kkGMNGMzcTrDMLWI7S4x7z1MkCkbDPrekpZXEUK0eZqZFMuHQg2a2DZOcDIh9o5v3Gonw==}
@@ -3028,6 +3034,8 @@ snapshots:
 
   '@rollup/rollup-win32-x64-msvc@4.62.4':
     optional: true
+
+  '@shiguredo/rnnoise-wasm@2022.2.0': {}
 
   '@sinclair/typebox@0.34.52': {}
 

@@ -485,6 +485,7 @@ namespace Babagan {
           }
           if (screenReceiver.Available) {
             info.Add("nativeScreenReceiver", 1);
+            info.Add("nativeScreenClockedControl", 1);
             info.Add("nativeScreenCursor", 1);
             info.Add("nativeScreenPictureInPicture", 1);
           }

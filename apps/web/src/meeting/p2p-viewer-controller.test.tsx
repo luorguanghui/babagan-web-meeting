@@ -170,6 +170,7 @@ function makeHarness(options: {
   preferHevcDataChannel?: boolean;
   attachRemoteControl?: P2pViewerControllerDependencies['attachRemoteControl'];
   isRemoteControlEngaged?: P2pViewerControllerDependencies['isRemoteControlEngaged'];
+  isRemoteControlActive?: P2pViewerControllerDependencies['isRemoteControlActive'];
   getPlaybackElement?: () => HTMLVideoElement | null;
 } = {}) {
   let healthCheck: (() => Promise<void>) | undefined;
@@ -180,6 +181,7 @@ function makeHarness(options: {
   const controller = new P2pViewerController(signaling, iceServers, {
     attachRemoteControl: options.attachRemoteControl,
     isRemoteControlEngaged: options.isRemoteControlEngaged,
+    isRemoteControlActive: options.isRemoteControlActive,
     getPlaybackElement: options.getPlaybackElement,
     preferEfficientAv1: options.preferEfficientAv1,
     preserveScreenAudioSync: options.preserveScreenAudioSync,
@@ -396,6 +398,35 @@ describe('p2p viewer controller', () => {
     + 'm=audio 0 UDP/TLS/RTP/SAVPF 111\r\na=bundle-only\r\na=msid:babagan-screen screen-audio\r\n'
     + 'a=ssrc:200 msid:babagan-screen screen-audio\r\nm=application 0 UDP/DTLS/SCTP webrtc-datachannel\r\n';
 
+  it('reduces both delays only during an active grant and restores both on release', async () => {
+    let active = false;
+    const {controller, runHealthCheck} = makeHarness({
+      preserveScreenAudioSync: true, attachRemoteControl: () => vi.fn(),
+      isRemoteControlEngaged: () => true, isRemoteControlActive: () => active
+    });
+    const offer = advertiseRemoteControl(sharedScreenOffer);
+    await controller.acceptOffer('sharer-1', offer, 'meeting');
+    const pc = FakeRTCPeerConnection.instances[0];
+    const stream = makeStream();
+    const video = {track:new FakeTrack('video'), jitterBufferTarget:null};
+    const audio = {track:new FakeTrack('audio'), jitterBufferTarget:null};
+    for (const receiver of [video,audio]) {
+      pc.ontrack?.({track:receiver.track,receiver,streams:[stream]} as unknown as RTCTrackEvent);
+      receiver.track.unmute();
+    }
+    await runHealthCheck();
+    expect([video.jitterBufferTarget,audio.jitterBufferTarget]).toEqual([100,100]);
+    active=true;
+    await runHealthCheck();
+    expect([video.jitterBufferTarget,audio.jitterBufferTarget]).toEqual([45,45]);
+    active=false;
+    await runHealthCheck();
+    expect([video.jitterBufferTarget,audio.jitterBufferTarget]).toEqual([100,100]);
+    expect(pc.remoteDescription?.sdp).toBe(offer);
+    controller.close();
+    expect([video.jitterBufferTarget,audio.jitterBufferTarget]).toEqual([null,null]);
+  });
+
   it('matches native AV1 video to the shared Opus timeline on capable Android receivers', async () => {
     class Receiver {
       get jitterBufferTarget(): number | null { return null; }
@@ -422,9 +453,12 @@ describe('p2p viewer controller', () => {
     expect(video.jitterBufferTarget).toBeGreaterThan(0);
     expect(controller.getStream()?.getTracks()).toEqual([audio.track, video.track]);
     expect((await controller.getQualitySource())?.matchedVideoTargetMs).toBe(video.jitterBufferTarget);
-    expect(audio.jitterBufferTarget).toBeNull();
+    expect(audio.jitterBufferTarget).toBe(100);
+    expect(video.jitterBufferTarget).toBe(audio.jitterBufferTarget);
+    expect(pc.remoteDescription?.sdp).toBe(offer);
     controller.close();
     expect(video.jitterBufferTarget).toBeNull();
+    expect(audio.jitterBufferTarget).toBeNull();
   });
 
   it.each(['video', 'audio'] as const)('keeps Android meeting A/V synchronized with idle control and %s first', async first => {
@@ -449,7 +483,7 @@ describe('p2p viewer controller', () => {
     controller.close();
   });
 
-  it.each(['video', 'audio'] as const)('plays native remote video independently with the %s track arriving first', async (first) => {
+  it.each(['video', 'audio'] as const)('keeps one sync group for native remote playback with the %s track arriving first', async (first) => {
     vi.stubGlobal('MediaStream', class {
       tracks: FakeTrack[] = [];
       addTrack(track: FakeTrack) { this.tracks.push(track); }
@@ -460,7 +494,7 @@ describe('p2p viewer controller', () => {
     const offer = advertiseRemoteControl(sharedScreenOffer);
     await controller.acceptOffer('sharer-1', offer, 'native-remote');
     const pc = FakeRTCPeerConnection.instances[0];
-    expect(pc.remoteDescriptions[0].sdp).toBe(offer.replaceAll('babagan-screen screen-audio', 'babagan-screen-audio screen-audio'));
+    expect(pc.remoteDescriptions[0].sdp).toBe(offer);
     expect(pc.createDataChannel).toHaveBeenCalledWith(REMOTE_CONTROL_CHANNEL, REMOTE_CONTROL_CHANNEL_OPTIONS);
 
     const second = first === 'video' ? 'audio' : 'video';

@@ -247,7 +247,7 @@ test('requests lower native playout delay for healthy remote control and restore
   const signaling = { sendAnswer: vi.fn(), sendIce: vi.fn(), sendMediaReady: vi.fn(), sendRetry: vi.fn(), sendBye: vi.fn() };
   let check: (() => Promise<void>) | undefined;
   const controller = new P2pViewerController(signaling, [], {
-    nativeReceiver: () => host, isRemoteControlEngaged: () => true,
+    nativeReceiver: () => host, isRemoteControlEngaged: () => true, isRemoteControlActive: () => true,
     scheduleHealthChecks: callback => { check = callback; return () => undefined; }
   });
   try {

@@ -252,7 +252,8 @@ describe('room controller', () => {
       audioCaptureDefaults: expect.objectContaining({
         echoCancellation: true,
         noiseSuppression: true,
-        autoGainControl: true
+        autoGainControl: false,
+        channelCount: 1
       })
     }));
     expect(room.connect).toHaveBeenCalledWith(join.livekitUrl, join.token, expect.objectContaining({ autoSubscribe: false }));
@@ -270,7 +271,12 @@ describe('room controller', () => {
       deviceId: { exact: 'microphone-2' },
       echoCancellation: true,
       noiseSuppression: true,
-      autoGainControl: true
+      autoGainControl: false,
+      channelCount: 1,
+      sampleRate: 48_000
+    }, {
+      audioPreset: { maxBitrate: 32_000, priority: 'high' },
+      red: true, dtx: true, forceStereo: false
     });
   });
 
@@ -284,7 +290,7 @@ describe('room controller', () => {
 
     expect(room.localParticipant.setMicrophoneEnabled).toHaveBeenLastCalledWith(true, expect.objectContaining({
       deviceId: { exact: 'microphone-2' }
-    }));
+    }), expect.objectContaining({red:true}));
   });
 
   it('publishes a local-first roster with independent remote microphone states', async () => {
@@ -473,6 +479,44 @@ describe('room controller', () => {
     subscribed?.({ kind: 'audio', attach: () => element, detach: () => element });
 
     await waitFor(() => expect(states.at(-1)?.audioPlaybackBlocked).toBe(true));
+  });
+
+  it('protects only voice playout and detaches the previous microphone on resubscribe and exit', async () => {
+    const room = roomAdapter();
+    const controller = createRoomController(() => room);
+    await controller.connect(join);
+    const subscribe = vi.mocked(room.on).mock.calls.find(([event]) => event === 'trackSubscribed')![1];
+    const unsubscribe = vi.mocked(room.on).mock.calls.find(([event]) => event === 'trackUnsubscribed')![1];
+    const remote = { identity: 'voice-1' };
+    const publication = { source:'microphone' };
+    const mic = () => {
+      const el = document.createElement('audio');
+      vi.spyOn(el, 'play').mockResolvedValue(undefined);
+      return { kind: 'audio', receiver: {jitterBufferTarget: null}, attach: vi.fn(() => el), detach: vi.fn(() => el) };
+    };
+    const first = mic(), second = mic(), screenAudio = mic();
+    const video = { ...mic(), kind: 'video' };
+    subscribe(first, publication, remote);
+    subscribe(first, publication, remote);
+    expect(first.attach).toHaveBeenCalledTimes(1);
+    expect(first.receiver.jitterBufferTarget).toBe(40);
+    first.detach.mockImplementationOnce(() => { throw new Error('old receiver closed'); });
+    subscribe(second, publication, remote);
+    unsubscribe(first, publication, remote);
+    expect(first.detach).toHaveBeenCalledTimes(1);
+    expect(first.receiver.jitterBufferTarget).toBeNull();
+    expect(second.receiver.jitterBufferTarget).toBe(40);
+    await controller.setRemoteScreenShareSubscribed(true);
+    subscribe(screenAudio,{source:'screen_share_audio'},remote);
+    subscribe(video,{source:'screen_share'},remote);
+    expect(screenAudio.receiver.jitterBufferTarget).toBe(120);
+    expect(video.receiver.jitterBufferTarget).toBe(120);
+    await controller.disconnect();
+    expect(screenAudio.receiver.jitterBufferTarget).toBeNull();
+    expect(video.receiver.jitterBufferTarget).toBeNull();
+    expect(second.detach).toHaveBeenCalledTimes(1);
+    expect(second.receiver.jitterBufferTarget).toBeNull();
+    expect(document.querySelector('audio')).toBeNull();
   });
 
   it('keeps the receiver call volume for microphone tracks after reconnecting', async () => {
@@ -782,7 +826,10 @@ describe('meeting room UI', () => {
 
   it('routes the remote shared-audio slider into the active stage element volume', async () => {
     window.localStorage.setItem('babagan.viewer-transport', 'sfu');
-    const attach = (element?: HTMLMediaElement) => element ?? document.createElement('video');
+    const attach = (element?: HTMLMediaElement) => {
+      if (element instanceof HTMLAudioElement) vi.spyOn(element, 'play').mockResolvedValue(undefined);
+      return element ?? document.createElement('video');
+    };
     const detach = (element?: HTMLMediaElement) => element ?? [];
     const controller = new FakeMeetingRoomController();
     controller.state = {

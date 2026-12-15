@@ -328,6 +328,27 @@ it('offers a floating request in fullscreen and restores the normal controls on 
 });
 
 describe('screen stage dual-source rendering', () => {
+  it('picks up late shared audio on a manually assembled stream without replacing the video', () => {
+    vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue();
+    class Assembled extends EventTarget {
+      constructor(readonly tracks: MediaStreamTrack[] = []) { super(); }
+      getAudioTracks() { return this.tracks.slice(); }
+    }
+    vi.stubGlobal('MediaStream', Assembled);
+    const stream = new Assembled();
+    const { container } = render(<ScreenStage stream={stream as unknown as MediaStream} independentAudio muted={false} />);
+    const video = getVisibleVideo(container);
+    const sound = container.querySelector('audio')!;
+    stream.tracks.push({ kind: 'audio' } as MediaStreamTrack);
+    stream.dispatchEvent(new Event('babagan-screen-tracks'));
+    expect((sound.srcObject as MediaStream)?.getAudioTracks()).toEqual(stream.tracks);
+    stream.tracks.length = 0;
+    stream.dispatchEvent(new Event('babagan-screen-tracks'));
+    expect(sound.srcObject).toBeNull();
+    expect(getVisibleVideo(container)).toBe(video);
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
   it('keeps receiver audio on its own player when background video is paused', async () => {
     const play = vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue();
     const track = makeTrack();
@@ -361,16 +382,33 @@ describe('screen stage dual-source rendering', () => {
     const view=render(<ScreenStage stream={first} muted={false} independentAudio />);
     const video=getVisibleVideo(view.container);
     view.rerender(<ScreenStage track={track} audioTrack={audio} muted={false} independentAudio />);
-    fireEvent(getProbe()!,new Event('loadedmetadata'));
+    fireEvent(getProbe()!,new Event('loadeddata'));
     expect(video.srcObject).toBe(track.stream);
     expect(video.muted).toBe(true);
     expect(audio.attach).not.toHaveBeenCalledWith(video);
     view.rerender(<ScreenStage stream={second} muted={false} independentAudio />);
-    fireEvent(getProbe()!,new Event('loadedmetadata'));
+    fireEvent(getProbe()!,new Event('loadeddata'));
     expect(video.muted).toBe(true);
     vi.restoreAllMocks();
   });
+  it('retains matching screen sound until the foreground replacement has decoded video', () => {
+    vi.spyOn(HTMLMediaElement.prototype,'play').mockResolvedValue();
+    const first=makeTrack(),second=makeTrack(),audio1=makeAudioTrack(),audio2=makeAudioTrack();
+    const view=render(<ScreenStage track={first} audioTrack={audio1} independentAudio muted={false} />);
+    const audio=view.container.querySelector('audio');
+    view.rerender(<ScreenStage track={second} audioTrack={audio2} independentAudio muted={false} />);
+    const probe=getProbe()!;
+    fireEvent(probe,new Event('loadedmetadata'));
+    expect(audio1.detach).not.toHaveBeenCalled();
+    expect(audio2.attach).not.toHaveBeenCalled();
+    fireEvent(probe,new Event('loadeddata'));
+    expect(audio1.detach).toHaveBeenCalledWith(audio);
+    expect(audio2.attach).toHaveBeenCalledWith(audio);
+    expect(getVisibleVideo(view.container).srcObject).toBe(second.stream);
+    vi.restoreAllMocks();
+  });
   it('switches audio to the new transport without waiting for suspended background video', () => {
+    vi.spyOn(document,'hidden','get').mockReturnValue(true);
     vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue();
     const first=makeTrack(),second=makeTrack(),audio1=makeAudioTrack(),audio2=makeAudioTrack();
     const view=render(<ScreenStage track={first} audioTrack={audio1} muted={false} independentAudio />);

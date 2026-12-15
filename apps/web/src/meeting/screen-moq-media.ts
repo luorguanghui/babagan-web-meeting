@@ -2,6 +2,7 @@ import { Connection, Origin, Path } from '@moq/net';
 import * as Publish from '@moq/publish';
 import * as Watch from '@moq/watch';
 import { Signal, type Getter } from '@moq/signals';
+import { changeScreenTrack } from './screen-stream.js';
 import { computeResolutionScale } from './screen-resolution.js';
 import type { MoqMediaSession } from './screen-moq.js';
 import type { MoqMediaReading } from './screen-moq-stats.js';
@@ -202,11 +203,11 @@ function attachSystemAudio(session: MediaSession, root: Getter<AudioNode | undef
       if (!track) return;
       release = () => {
         track.stop();
-        stream.removeTrack(track);
+        changeScreenTrack(stream, 'removeTrack', track);
         try { node.disconnect(destination); } catch { /* A detached worklet may already be gone. */ }
       };
       node.connect(destination);
-      stream.addTrack(track);
+      changeScreenTrack(stream, 'addTrack', track);
     } catch {
       release?.();
       release = undefined;

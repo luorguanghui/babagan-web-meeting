@@ -204,6 +204,7 @@ export class RemoteControlViewer {
     return this.gameCursorOnly ? 'hidden' : this.presentedCursorMode.shape;
   };
   subscribe = (listener: () => void) => { this.listeners.add(listener); return () => this.listeners.delete(listener); };
+  isActiveOn = (peer: ViewerControlPeer): boolean => this.link?.pc === peer && this.status?.phase === 'active';
   isEngagedOn = (peer: ViewerControlPeer): boolean => this.link?.pc === peer && this.id !== undefined;
   matchesStream(stream: MediaStream | undefined): boolean { return Boolean(stream && stream === this.link?.getStream()); }
 

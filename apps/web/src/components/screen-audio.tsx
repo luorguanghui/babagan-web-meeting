@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import type { LiveKitTrackAdapter } from '../meeting/room-controller.js';
+import { screenTracksChanged } from '../meeting/screen-stream.js';
 import { useI18n } from '../i18n/i18n.js';
 
 /** Native audio-only playback survives Android's background video suspension. */
@@ -35,6 +36,7 @@ export function ScreenAudio({ stream, track, muted, volume }: {
     };
     if (track) { track.attach(element); play(); }
     else sync();
+    stream?.addEventListener?.(screenTracksChanged, sync);
     stream?.addEventListener?.('addtrack', sync);
     stream?.addEventListener?.('removetrack', sync);
     const resume = () => { if (track || attached.length) play(); };
@@ -44,6 +46,7 @@ export function ScreenAudio({ stream, track, muted, volume }: {
     window.addEventListener('babagan-resume-media', resume);
     return () => {
       active = false;
+      stream?.removeEventListener?.(screenTracksChanged, sync);
       stream?.removeEventListener?.('addtrack', sync);
       stream?.removeEventListener?.('removetrack', sync);
       document.removeEventListener('visibilitychange', visible);

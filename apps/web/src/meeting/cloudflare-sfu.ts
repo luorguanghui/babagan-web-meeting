@@ -2,6 +2,8 @@ import { CloudflareSfuSessionResponseSchema, type CloudflareSfuPublication, type
 import { apiNoContent, apiRequest } from '../api/client.js';
 import type { ScreenSharePublishOptions } from './screen-share.js';
 import { applyBrowserVideoCodecPreference, setScreenVideoEncoding, type BrowserEncodingPreference } from './browser-video-encoding.js';
+import { changeScreenTrack } from './screen-stream.js';
+import { setSubscriptionDelay } from './screen-playout.js';
 import { withNativeScreenBitrateHints } from './native-screen-sdp.js';
 import { computeResolutionScale } from './screen-resolution.js';
 import { readScreenSenderEncoding, type ScreenQualitySource } from './screen-share-quality.js';
@@ -20,6 +22,7 @@ export class CloudflareScreenSession {
   private readonly abort = new AbortController();
   private readonly clones: MediaStreamTrack[] = [];
   private readonly remoteTracks = new Set<MediaStreamTrack>();
+  private readonly delays = new Map<RTCRtpReceiver, () => void>();
   private shown = false;
   private disconnectTimer?: ReturnType<typeof setTimeout>;
   private lossReported = false;
@@ -43,7 +46,7 @@ export class CloudflareScreenSession {
         const clone = track.clone();
         clone.contentHint = track.contentHint;
         this.clones.push(clone);
-        const transceiver = pc.addTransceiver(clone, { direction: 'sendonly', sendEncodings: [{ maxBitrate: track.kind === 'video' ? options.maxBitrate : 128000, ...(track.kind === 'video' ? { maxFramerate: options.frameRate } : {}) }] });
+        const transceiver = pc.addTransceiver(clone, { direction: 'sendonly', streams: [stream], sendEncodings: [{ maxBitrate: track.kind === 'video' ? options.maxBitrate : 128000, ...(track.kind === 'video' ? { maxFramerate: options.frameRate } : {}) }] });
         const codecSelection = track.kind === 'video'
           ? await applyBrowserVideoCodecPreference(transceiver, options, preference, track.getSettings?.() ?? {}) : undefined;
         return { track, transceiver, codecSelection };
@@ -99,8 +102,12 @@ export class CloudflareScreenSession {
         const expected = mapping.tracks?.find(t => t.mid === event.transceiver.mid);
         if (!expected || expected.kind !== event.track.kind)
           return;
+        if (event.receiver && !this.delays.has(event.receiver)) {
+          const restore = setSubscriptionDelay(event.receiver);
+          if (restore) this.delays.set(event.receiver, restore);
+        }
         if (!stream.getTracks().includes(event.track))
-          stream.addTrack(event.track);
+          changeScreenTrack(stream, 'addTrack', event.track);
         const show = () => { if (this.current(epoch) && !this.shown && event.track.kind === 'video' && !event.track.muted && event.track.readyState === 'live') {
           this.shown = true;
           this.deps.onStream?.(stream);
@@ -139,17 +146,21 @@ export class CloudflareScreenSession {
     const sender = pc.getSenders?.().find(value => value.track?.kind === 'video');
     return { key: pc, transport: 'cloudflare-sfu', report, encoding: readScreenSenderEncoding(sender) };
   }
+  private releasePeer() {
+    for (const restore of this.delays.values()) restore();
+    this.delays.clear();
+    this.pc?.close();
+    this.pc = undefined;
+    for (const track of this.clones) track.stop();
+    this.clones.length = 0;
+    for (const track of this.remoteTracks) track.stop();
+    this.remoteTracks.clear();
+  }
   async close(): Promise<void> {
     this.epoch++;
     clearTimeout(this.disconnectTimer);
     this.abort.abort();
-    this.pc?.close();
-    this.pc = undefined;
-    for (const track of this.clones)
-      track.stop();
-    this.clones.length = 0;
-    for (const track of this.remoteTracks) track.stop();
-    this.remoteTracks.clear();
+    this.releasePeer();
     await this.tail.catch(() => undefined);
     await this.cleanup();
   }
@@ -182,13 +193,7 @@ export class CloudflareScreenSession {
   private negotiate(operation: (epoch: number) => Promise<void>): Promise<void> {
     const epoch = this.epoch;
     const task = this.tail.then(() => operation(epoch)).catch(async (error) => {
-      this.pc?.close();
-      this.pc = undefined;
-      for (const track of this.clones)
-        track.stop();
-      this.clones.length = 0;
-      for (const track of this.remoteTracks) track.stop();
-      this.remoteTracks.clear();
+      this.releasePeer();
       await this.cleanup();
       if (this.current(epoch))
         throw error;

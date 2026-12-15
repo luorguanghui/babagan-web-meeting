@@ -155,6 +155,9 @@ export function ScreenStage({
   const releaseRemoteFocus = useCallback(() => (remoteToolsRef.current ?? remoteStopRef.current)?.focus({ preventScroll: true }), []);
   const videoElementRef = useRef<HTMLVideoElement | null>(null);
   const committedRef = useRef<StageSource>(null);
+  // Keep background audio alive without playing the next transport over an
+  // old picture. Foreground audio follows the same commit as the visible video.
+  const [sound, setSound] = useState<StageSource>(null);
   const pendingSourceRef = useRef<StageSource>(null);
   const mediaHomeRef = useRef<HTMLDivElement>(null);
   const mediaHostRef = useRef<HTMLDivElement>(null);
@@ -440,12 +443,14 @@ export function ScreenStage({
           committedRef.current = { ...committed, audioTrack };
         }
       }
+      if (independentAudio) setSound(committedRef.current);
       return;
     }
 
     if (desired === null) {
       // The share ended: release immediately, no first-frame retention for "nothing".
       committedRef.current = null;
+      setSound(null);
       setCommittedNative(undefined);
       setSourceAspectRatio(16 / 9);
       setDimensions(null);
@@ -462,6 +467,7 @@ export function ScreenStage({
       applySource(element, desired, !independentAudio);
       setCommittedNative(native ? { peer: native, owner: shareIdentity } : undefined);
       committedRef.current = desired;
+      if (independentAudio) setSound(desired);
       syncPipVisibility();
       let notified = false;
       const ready = () => {
@@ -508,6 +514,7 @@ export function ScreenStage({
       applySource(element, desired, !independentAudio);
       const previous = committedRef.current;
       committedRef.current = desired;
+      if (independentAudio) setSound(desired);
       if (previous !== null && !sameSource(previous, desired) && previous.kind === 'track') {
         releaseSource(element, previous, !independentAudio);
       }
@@ -548,7 +555,17 @@ export function ScreenStage({
     if (desired.kind === 'track') desired.track.attach(probe);
     else applySource(probe, desired);
     const firstFrame = () => commit();
-    const mediaEvent = waitForVideoFrame || (committed.kind === 'stream' && nativeScreenFor(committed.stream))
+    // A hidden Android video can suspend for the entire handover. Allow
+    // background sound to continue, but do not use metadata as a video frame.
+    const doc = element.ownerDocument;
+    const background = () => {
+      if (doc.hidden && !doc.pictureInPictureElement && !pipSessionRef.current && probe) setSound(desired);
+    };
+    if (independentAudio) {
+      background();
+      doc.addEventListener('visibilitychange', background);
+    }
+    const mediaEvent = independentAudio || waitForVideoFrame || (committed.kind === 'stream' && nativeScreenFor(committed.stream))
       ? 'loadeddata' : 'loadedmetadata';
     probe.addEventListener(mediaEvent, firstFrame, { once: true });
     probe.addEventListener('playing', firstFrame, { once: true });
@@ -562,6 +579,7 @@ export function ScreenStage({
 
     return () => {
       if (handoverTimer !== undefined) clearTimeout(handoverTimer);
+      doc.removeEventListener('visibilitychange', background);
       probe?.removeEventListener(mediaEvent, firstFrame);
       probe?.removeEventListener('playing', firstFrame);
       releaseProbe();
@@ -665,8 +683,8 @@ export function ScreenStage({
         />}
         {remoteInput.screen}
         {independentAudio && <ScreenAudio
-          stream={track ? undefined : stream}
-          track={track ? audioTrack : undefined}
+          stream={sound?.kind === 'stream' ? sound.stream : undefined}
+          track={sound?.kind === 'track' ? sound.audioTrack : undefined}
           muted={muted ?? (Boolean(stream) || !audioTrack)} volume={sharedAudioVolume}
         />}
       </div>

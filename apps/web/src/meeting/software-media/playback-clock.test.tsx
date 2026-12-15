@@ -1,5 +1,24 @@
 import { expect, it } from 'vitest';
 import { PlaybackClock } from './playback-clock.js';
+it('changes interactive delay on the shared timeline, never on the video track alone', () => {
+  const clock = new PlaybackClock();
+  clock.reset(true);
+  clock.anchor(0, 1000);
+  clock.anchorAudio(0,1100);
+  clock.setInteractive(true);
+  expect(clock.dueAt(0)).toBe(1100); // already queued audio cannot be moved
+  for (let n=1; n<=100; n++) {
+    clock.observeAudio(n*20000,1000+n*20,true);
+    const due=clock.audioDueAt(n*20000);
+    clock.anchorAudio(n*20000,due);
+    expect(clock.dueAt(n*20000)).toBe(due);
+  }
+  expect(clock.dueAt(2_000_000)-3000).toBeLessThan(55);
+  clock.setInteractive(false);
+  for (let n=101; n<=201; n++) clock.observeAudio(n*20000,1000+n*20,true);
+  expect(clock.audioDueAt(4_000_000)-5000).toBeGreaterThanOrEqual(60);
+});
+
 it('uses a common audio/video clock with 100ms initial buffer', () => {
   const clock = new PlaybackClock();
   clock.anchor(1000000, 2000);

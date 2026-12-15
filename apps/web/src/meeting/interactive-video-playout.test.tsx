@@ -46,6 +46,18 @@ it('leaves relay and stale observations on the browser default', () => {
   expect(receiver.jitterBufferTarget).toBeNull();
 });
 
+it('keeps clocked control on a native receiver when audio drifts or telemetry disappears', () => {
+  const setInteractivePlayout = vi.fn();
+  const policy = new InteractiveVideoPlayout({ setInteractivePlayout }, true);
+  for (let at = 0; at <= 3000; at += 1000) policy.observe(true, stats(at, { videoLeadMs: 0 }));
+  expect(setInteractivePlayout).toHaveBeenLastCalledWith(true, true);
+  policy.observe(true, stats(3000, { videoLeadMs: 0 }));
+  expect(setInteractivePlayout).toHaveBeenLastCalledWith(false, true);
+  for (let at = 4000; at <= 8000; at += 1000) policy.observe(true, stats(at, { videoLeadMs: 0 }));
+  policy.observe(true, stats(9000, { videoLeadMs: 30 }));
+  expect(setInteractivePlayout).toHaveBeenLastCalledWith(false, true);
+});
+
 it('keeps native repair active when loss puts remote playback back on the shared clock', () => {
   const setInteractivePlayout = vi.fn();
   const policy = new InteractiveVideoPlayout({ setInteractivePlayout });

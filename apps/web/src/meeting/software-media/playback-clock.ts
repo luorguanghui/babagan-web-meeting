@@ -7,6 +7,15 @@ export class PlaybackClock {
   private windowStartMs = 0;
   private readonly arrivals: number[] = [];
   private calibrated = false;
+  private interactive = false;
+
+  setInteractive(active: boolean): void {
+    if (active === this.interactive) return;
+    this.interactive = active;
+    // Keep already queued audio anchored. Calibrate future A/V together.
+    this.arrivals.length = 0;
+    this.calibrated = false;
+  }
   private preferAudio = false;
   private pcm?: { receiverMs: number; expiresAt: number };
   reset(preferAudio = false): void {
@@ -55,7 +64,8 @@ export class PlaybackClock {
     // Cover 95% of observed A/V decode arrivals plus one Opus block and one video timer tick.
     // A single stalled packet must not move the clock, including sparse windows with fewer than 20 arrivals.
     const p95 = this.arrivals[Math.min(this.arrivals.length - 2, Math.ceil(this.arrivals.length * 0.95) - 1)];
-    const target = Math.min(p95 + 30, this.arrivals[0] + 150);
+    const margin = this.interactive ? 30 : this.preferAudio ? 65 : 45;
+    const target = Math.min(p95 + margin, this.arrivals[0] + (this.interactive ? 100 : 150));
     const shift = target - this.receiverMs;
     if (!this.calibrated || Math.abs(shift) > 100) this.receiverMs = target;
     else if (Math.abs(shift) > 8) this.receiverMs += Math.max(-3, Math.min(10, shift));

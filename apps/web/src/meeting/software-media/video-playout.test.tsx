@@ -107,7 +107,7 @@ it('uses the arrival timeline when the estimated PCM deadline is beyond the work
   } finally { await receiver.close(); }
 });
 
-it('keeps remote-control video within 30ms of the PCM deadline and restores ordinary sync after control', async () => {
+it('never presents video before the queued PCM deadline across control start and release', async () => {
   let controlling = false;
   const { clock, draw, frames, tick, decode, receiver } = await nativeAudioPlayback('av1_nvenc', () => controlling);
   try {
@@ -121,8 +121,10 @@ it('keeps remote-control video within 30ms of the PCM deadline and restores ordi
     const third = decode(1_033_333, 33);
     tick(69);
     expect(draw).not.toHaveBeenCalled();
-    tick(70);
-    tick(87);
+    tick(99);
+    expect(draw).not.toHaveBeenCalled();
+    tick(100);
+    tick(117);
     expect(draw.mock.calls.map(([frame]) => frame)).toEqual([first, second]);
 
     controlling = false;

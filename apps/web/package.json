@@ -15,6 +15,7 @@
     "@moq/publish": "0.5.6",
     "@moq/signals": "0.2.6",
     "@moq/watch": "0.6.6",
+    "@shiguredo/rnnoise-wasm": "2022.2.0",
     "@sinclair/typebox": "^0.34.41",
     "livekit-client": "^2.21.0",
     "lucide-react": "^1.33.0",

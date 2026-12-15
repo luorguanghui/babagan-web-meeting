@@ -6,8 +6,8 @@ class Track extends EventTarget {
   constructor(readonly kind: string) { super(); }
   clone() { return new Track(this.kind); }
 }
-class Stream {
-  constructor(private tracks: Track[] = []) {}
+class Stream extends EventTarget {
+  constructor(private tracks: Track[] = []) { super(); }
   getTracks() { return this.tracks; }
   getVideoTracks() { return this.tracks.filter(t => t.kind === 'video'); }
   getAudioTracks() { return this.tracks.filter(t => t.kind === 'audio'); }
@@ -252,7 +252,11 @@ describe('Cloudflare native screen session', () => {
   });
   it('publishes one encoder for four independent subscribers and keeps original capture alive', async () => {
     const { pcs, api, create } = setup(); const raw = new Stream([new Track('video'), new Track('audio')]); const source = create();
+    const add = vi.spyOn(Pc.prototype, 'addTransceiver');
     await source.publish(raw as unknown as MediaStream, { codec: 'h264', maxBitrate: 8000000, frameRate: 60, degradationPreference: 'maintain-resolution' });
+    expect(add).toHaveBeenNthCalledWith(1, expect.anything(), expect.objectContaining({ streams: [raw] }));
+    expect(add).toHaveBeenNthCalledWith(2, expect.anything(), expect.objectContaining({ streams: [raw] }));
+    add.mockRestore();
     for (let i = 0; i < 4; i++) await create().subscribe(publication);
     expect(pcs).toHaveLength(5); expect(pcs[0].senders.map(t => t.kind)).toEqual(['video', 'audio']); expect(pcs.slice(1).flatMap(pc => pc.senders)).toHaveLength(0);
     expect(api.ready).toHaveBeenCalledOnce(); await source.close(); expect(raw.getTracks().every(t => t.stop.mock.calls.length === 0)).toBe(true); expect(pcs[0].senders.every(t => t.stop.mock.calls.length === 1)).toBe(true);
@@ -260,10 +264,16 @@ describe('Cloudflare native screen session', () => {
   it('maps remote mids and waits for video unmute before showing stream; late audio joins same stream', async () => {
     const { pcs, create, api } = setup(); const shown = vi.fn(); const viewer = create(shown); await viewer.subscribe(publication);
     expect(api.answer).toHaveBeenCalledWith('viewer', { type: 'answer', sdp: 'answer' });
-    const video = new Track('video'); video.muted = true; pcs[0].ontrack?.({ track: video, transceiver: { mid: '7' } }); expect(shown).not.toHaveBeenCalled();
+    const sound = { jitterBufferTarget: null }, picture = { jitterBufferTarget: null };
+    const video = new Track('video'); video.muted = true; pcs[0].ontrack?.({ track: video, receiver: picture, transceiver: { mid: '7' } }); expect(shown).not.toHaveBeenCalled();
     video.muted = false; video.dispatchEvent(new Event('unmute')); expect(shown).toHaveBeenCalledOnce();
-    const audio = new Track('audio'); pcs[0].ontrack?.({ track: audio, transceiver: { mid: '8' } }); expect(shown.mock.calls[0][0].getTracks()).toEqual([video, audio]);
+    const changed = vi.fn();
+    shown.mock.calls[0][0].addEventListener('babagan-screen-tracks', changed);
+    const audio = new Track('audio'); pcs[0].ontrack?.({ track: audio, receiver: sound, transceiver: { mid: '8' } }); expect(shown.mock.calls[0][0].getTracks()).toEqual([video, audio]);
+    expect(changed).toHaveBeenCalledOnce();
+    expect([sound.jitterBufferTarget, picture.jitterBufferTarget]).toEqual([120,120]);
     await viewer.close(); expect(video.stop).toHaveBeenCalledOnce(); expect(audio.stop).toHaveBeenCalledOnce();
+    expect([sound.jitterBufferTarget, picture.jitterBufferTarget]).toEqual([null,null]);
   });
   it('cleans a late allocation after stop without answering or advertising readiness', async () => {
     const { create, api } = setup(); let resolve!: (v: Awaited<ReturnType<CloudflareScreenApi['subscribe']>>) => void;
