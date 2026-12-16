@@ -172,6 +172,8 @@ class VideoPlayoutClock:
         self.gst, self.pipeline, self.sink = gst, pipeline, sink
         self.applied_offset = 0
         self.audio = None
+        self.audio_lead = 0
+        self.scheduled_lead = 0
         self.video_lead = 0
         self.paired_limit_ms = MAX_VIDEO_CLOCK_WAIT_MS
         self.wait_limit_ms = MAX_VIDEO_CLOCK_WAIT_MS
@@ -199,9 +201,37 @@ class VideoPlayoutClock:
         self.paired_limit_ms = limit_ms
         self.video_lead = lead_ms * self.gst.MSECOND
         if self.audio is not audio:
-            audio.set_ts_offset(self.applied_offset)
             self.audio = audio
+            audio.get_static_pad('sink').add_probe(self.gst.PadProbeType.BUFFER, self.schedule_audio)
         self.sink.set_ts_offset(self.applied_offset - self.video_lead)
+
+    def clocks_match(self):
+        # The PCM pad may be blocked for one presentation window. Larger
+        # differences mean only one track has jumped into the future.
+        return abs(self.scheduled_lead - self.audio_lead) <= SYNC_VIDEO_QUEUE_MS * self.gst.MSECOND
+
+    def schedule_audio(self, pad, info):
+        # A video-only jump must not move WASAPI's write position behind
+        # its read cursor even though RTP is still flowing.
+        gst, audio = self.gst, self.audio
+        lead = self.frame_lead(pad, info)
+        latency = audio.get_latency()
+        if lead is None or latency == gst.CLOCK_TIME_NONE:
+            return gst.PadProbeReturn.OK
+        self.audio_lead = max(0, lead)
+        previous = audio.get_ts_offset()
+        offset = self.applied_offset
+        if not self.clocks_match():
+            # Keep the same origin across buffers. Re-anchoring every buffer
+            # would add another full wait after each blocking audio write.
+            margin = AUDIO_REORDER_MS * gst.MSECOND
+            limit = self.wait_limit_ms * gst.MSECOND
+            if -margin <= lead + latency + previous <= limit + margin:
+                return gst.PadProbeReturn.OK
+            offset = min(0, limit - latency - self.audio_lead)
+        if offset != previous:
+            audio.set_ts_offset(offset)
+        return gst.PadProbeReturn.OK
 
     def schedule_frame(self, pad, info):
         # Recompute from the original clock so scheduling corrections cannot accumulate.
@@ -214,6 +244,7 @@ class VideoPlayoutClock:
             if latency != self.gst.CLOCK_TIME_NONE:
                 self.wait_limit_ms = min(self.paired_limit_ms, self.wait_limit_ms + VIDEO_CLOCK_RESTORE_STEP_MS)
                 lead = max(0, self.frame_lead(pad, info) or 0, self.decoded_lead or 0)
+                self.scheduled_lead = lead
                 offset = -max(0, lead + latency - self.wait_limit_ms * self.gst.MSECOND)
         elif not self.sink.get_sync():
             self.wait_limit_ms = 0
@@ -228,13 +259,14 @@ class VideoPlayoutClock:
                 # lead as well so the rest of the queue fits before the deadline.
                 if decoded_lead is not None:
                     lead = max(lead, decoded_lead)
+                self.scheduled_lead = max(0, lead)
                 wait = lead + self.sink.get_latency() - self.sink.get_render_delay()
                 offset = -max(0, wait - self.wait_limit_ms * self.gst.MSECOND)
         if offset != self.applied_offset:
             self.sink.set_ts_offset(offset - self.video_lead)
-            if self.audio is not None:
-                self.audio.set_ts_offset(offset)
             self.applied_offset = offset
+            if self.audio is not None and self.clocks_match():
+                self.audio.set_ts_offset(offset)
         return self.gst.PadProbeReturn.OK
 
 
@@ -351,7 +383,11 @@ class Receiver:
             self.peer.connect('notify::' + name, lambda *_: self.glib.idle_add(self.publish_state))
         self.peer.connect('pad-added', self.on_pad_added)
         self.peer.connect('on-data-channel', lambda _, channel: channel.close())
-        self.peer.get_by_name('rtpbin').connect('new-jitterbuffer', self.on_jitterbuffer)
+        rtpbin = self.peer.get_by_name('rtpbin')
+        # Reject implausible inter-stream corrections from sender reports
+        # before either jitter buffer retimes a live track (default up to 3 s).
+        rtpbin.set_property('max-ts-offset', AUDIO_REORDER_MS * self.gst.MSECOND)
+        rtpbin.connect('new-jitterbuffer', self.on_jitterbuffer)
         self.fec_offered = False
         self.fec_decoder = None
         if self.gst.ElementFactory.find(rs_fec.ELEMENT) is not None:

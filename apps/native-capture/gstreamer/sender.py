@@ -32,6 +32,7 @@ MAX_RECORD = 2 * 1024 * 1024 + 9
 MAX_COMMAND_BYTES = 256 * 1024
 MAX_EVENTS = 128
 MAX_AUDIO_INBOX = 12
+AUDIO_PACKET_NS = 20_000_000
 MAX_VIDEO_INBOX = 8
 VIDEO_TAGS = (b'K', b'V')
 VIDEO_LIMIT_BYTES = 4 * 1024 * 1024
@@ -1451,6 +1452,7 @@ class Sender:
         self.hevc_data_channel = None
         self.last_hevc_video_us = None
         self.clock_offset = None
+        self.audio_clock_correction = 0
         self.last_pts = {}
         self.waiting_for_key = True
         self.last_key_request = 0
@@ -2441,6 +2443,15 @@ class Sender:
             self.clock_offset = running_time - time.time_ns()
         pts = timestamp * 1000 + self.clock_offset
         media = b'V' if video else b'A'
+        if not video:
+            # WebView's AudioContext can predate this peer or resume on a
+            # different clock. Keep its sample spacing, but never tell RTP
+            # that live Opus was captured seconds before/after the picture.
+            pts += self.audio_clock_correction
+            if not -AUDIO_PACKET_NS <= running_time - pts <= MAX_AUDIO_INBOX * AUDIO_PACKET_NS:
+                live = max(0, running_time - AUDIO_PACKET_NS)
+                self.audio_clock_correction += live - pts
+                pts = live
         # An already captured static key can predate the new RTP session.
         if tag == b'K' and media not in self.last_pts and pts < 0:
             pts = 0
@@ -2457,7 +2468,7 @@ class Sender:
         if tag == b'K' and self.waiting_for_key:
             buffer.set_flags(gst.BufferFlags.DISCONT)
             self.waiting_for_key = False
-        buffer.duration = gst.SECOND // self.fps if video else 20 * gst.MSECOND
+        buffer.duration = gst.SECOND // self.fps if video else AUDIO_PACKET_NS
         result = source.emit('push-buffer', buffer)
         if result not in (gst.FlowReturn.OK, gst.FlowReturn.FLUSHING):
             raise ValueError('Unable to submit captured media')

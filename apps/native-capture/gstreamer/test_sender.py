@@ -70,6 +70,45 @@ class RtpLossWindowsTest(unittest.TestCase):
 
 
 class SenderProtocolTest(unittest.TestCase):
+    def test_live_opus_reanchors_only_bad_capture_clocks_and_keeps_sample_spacing(self):
+        gst = Mock(MSECOND=1_000_000)
+        active = sender.Sender((Mock(), gst, Mock(), Mock(), Mock()), Mock())
+        active.pipeline = Mock()
+        active.pipeline.get_base_time.return_value = 0
+        active.clock_offset = -10_000_000_000
+        active.audio_source = Mock()
+        active.audio_source.emit.return_value = gst.FlowReturn.OK
+        active.last_pts[b'V'] = 123
+
+        def push(now_ms, captured_ms):
+            active.pipeline.get_clock.return_value.get_time.return_value = now_ms * gst.MSECOND
+            active.push(b'A', struct.pack('>Q', (10_000 + captured_ms) * 1000) + b'opus')
+            return active.last_pts.get(b'A')
+
+        # WebView capture and the new native sender need not start together.
+        self.assertEqual(push(100, -2900), 80 * gst.MSECOND)
+        self.assertEqual(push(124, -2880), 100 * gst.MSECOND)
+        self.assertEqual(push(141, -2860), 120 * gst.MSECOND)
+        self.assertEqual(push(160, 3160), 140 * gst.MSECOND)
+        self.assertEqual(push(182, 3180), 160 * gst.MSECOND)
+        self.assertEqual(active.audio_source.emit.call_count, 5)
+        self.assertEqual(active.last_pts[b'V'], 123)
+        self.assertEqual(active.clock_offset, -10_000_000_000)
+
+    def test_normal_opus_capture_time_and_real_gaps_are_preserved(self):
+        gst = Mock(MSECOND=1_000_000)
+        active = sender.Sender((Mock(), gst, Mock(), Mock(), Mock()), Mock())
+        active.pipeline = Mock()
+        active.pipeline.get_base_time.return_value = 0
+        active.clock_offset = 0
+        active.audio_source = Mock()
+        active.audio_source.emit.return_value = gst.FlowReturn.OK
+        for now, capture in [(100, 65), (118, 85), (201, 165), (215, 165)]:
+            active.pipeline.get_clock.return_value.get_time.return_value = now * gst.MSECOND
+            active.push(b'A', struct.pack('>Q', capture * 1000) + b'opus')
+            self.assertEqual(active.last_pts[b'A'], capture * gst.MSECOND)
+        self.assertEqual(active.audio_source.emit.call_count, 3)
+
     def test_prioritizes_retransmissions_even_without_negotiated_fec(self):
         gst = Mock()
         active = sender.Sender((Mock(), gst, Mock(), Mock(), Mock()), Mock())

@@ -158,12 +158,40 @@ class ReceiverTests(unittest.TestCase):
                 finally:
                     pipeline.set_state(gst.State.NULL)
 
+    def test_one_track_clock_jump_cannot_starve_live_audio_or_schedule_it_in_the_past(self):
+        for track in ('picture', 'sound'):
+            with self.subTest(shifted=track):
+                receiver = self.screen_with_audio()
+                pipeline, gst = receiver.pipeline, receiver.gst
+                pipeline.set_latency(240 * gst.MSECOND)
+                pipeline.get_by_name(track).get_static_pad('src').set_offset(3000 * gst.MSECOND)
+                deadlines = []
+
+                def check_deadline(pad, info):
+                    lead = receiver.video_clock.frame_lead(pad, info)
+                    if lead is not None:
+                        deadlines.append((lead + receiver.audio_output.get_latency()
+                                          + receiver.audio_output.get_ts_offset()) / gst.MSECOND)
+                    return gst.PadProbeReturn.OK
+
+                receiver.audio_output.get_static_pad('sink').add_probe(gst.PadProbeType.BUFFER, check_deadline)
+                try:
+                    self.assertNotEqual(pipeline.set_state(gst.State.PLAYING), gst.StateChangeReturn.FAILURE)
+                    sleep(.7)
+                    deadlines.clear()
+                    sleep(.7)
+                    self.assertGreater(len(deadlines), 20)
+                    self.assertGreater(min(deadlines), -80)
+                    self.assertLess(max(deadlines), 230)
+                    self.assertGreater(receiver.video.get_property('stats').get_value('rendered'), 50)
+                finally:
+                    pipeline.set_state(gst.State.NULL)
+
     def test_future_pts_cannot_starve_the_paired_sink_or_stack_corrections(self):
         receiver = self.screen_with_audio()
         clock = receiver.video_clock
         gst = receiver.gst
         clock.sink = Mock()
-        clock.audio = Mock()
         clock.sink.get_latency.return_value = 110 * gst.MSECOND
         clock.sink.get_render_delay.return_value = 0
         clock.frame_lead = Mock(return_value=0)
@@ -172,7 +200,33 @@ class ReceiverTests(unittest.TestCase):
             clock.schedule_frame(None, None)
             self.assertLessEqual(lead + 110 + clock.applied_offset / gst.MSECOND, 150)
             self.assertEqual(clock.applied_offset, min(0, 150 - lead - 110) * gst.MSECOND)
-            clock.audio.set_ts_offset.assert_called_with(clock.applied_offset)
+            clock.frame_lead.return_value = lead * gst.MSECOND
+            clock.schedule_audio(None, None)
+            self.assertEqual(clock.audio.get_ts_offset(), clock.applied_offset)
+            clock.frame_lead.return_value = 0
+
+    def test_late_audio_joins_a_shifted_video_and_resumes_shared_timing(self):
+        receiver = self.screen_with_audio()
+        clock, gst = receiver.video_clock, receiver.gst
+        clock.sink = Mock()
+        clock.sink.get_latency.return_value = 150 * gst.MSECOND
+        clock.sink.get_render_delay.return_value = 0
+        clock.audio = None
+        clock.frame_lead = Mock(return_value=3000 * gst.MSECOND)
+        clock.schedule_frame(None, None)
+        self.assertEqual(clock.applied_offset, -3000 * gst.MSECOND)
+        audio = gst.ElementFactory.make('fakesink')
+        clock.set_paired_mode(audio, 150, 0)
+        clock.frame_lead.return_value = 0
+        clock.schedule_audio(None, None)
+        self.assertEqual(audio.get_ts_offset(), 0)
+        clock.frame_lead.return_value = 3000 * gst.MSECOND
+        clock.schedule_audio(None, None)
+        self.assertEqual(audio.get_ts_offset(), clock.applied_offset)
+        clock.frame_lead.return_value = 0
+        clock.schedule_frame(None, None)
+        clock.schedule_audio(None, None)
+        self.assertEqual(audio.get_ts_offset(), 0)
 
     def test_loss_window_is_bounded_and_leaves_control_and_clean_links_alone(self):
         receiver = self.screen_with_audio()
