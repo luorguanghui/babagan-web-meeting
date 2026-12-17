@@ -1436,6 +1436,8 @@ export function MeetingRoomPage({
     microphoneEnabled: state.microphoneEnabled,
     audioPlaybackBlocked: state.audioPlaybackBlocked,
     callAudioVolume,
+    voiceParticipants: state.participants.filter(participant => !participant.isLocal),
+    voiceBoostLimited: state.voiceBoostLimited,
     sharedAudioVolume,
     sharedAudioVolumeVisible: Boolean(!screenState.stream && hasActiveScreenShare),
     devices,
@@ -1480,6 +1482,7 @@ export function MeetingRoomPage({
       controller.setCallAudioVolume(volume / 100);
     },
     onSharedAudioVolumeChange: setSharedAudioVolume,
+    onParticipantAudioVolumeChange: (identity, volume) => controller.setParticipantAudioVolume(identity, volume / 100),
     onScreenCodecChange: codec => {
       setScreenCodec(codec);
       if (codec !== 'auto' && screenEncodingEngine === 'native-hevc-first') setScreenEncodingEngine('native-auto');

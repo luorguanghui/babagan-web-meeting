@@ -320,6 +320,9 @@ function createFixtureController(scene: Scene) {
     },
     async switchAudioOutput(deviceId) { diagnostics.actions.push(`fake-speaker:${deviceId}`); return 'changed'; },
     setCallAudioVolume(volume) { diagnostics.callAudioVolume = volume; },
+    setParticipantAudioVolume(identity, voiceVolume) {
+      update({ participants: state.participants.map(p => p.identity === identity ? { ...p, voiceVolume } : p) });
+    },
     async publishScreenShare() { block('screen publication'); },
     async releaseScreenShare() {},
     async setRemoteScreenShareSubscribed() {},

@@ -72,6 +72,19 @@ it('offers both 30 and 60 fps profiles only when Android advertises 60 fps, pres
 });
 
 describe('meeting dock audio controls', () => {
+  it('distinguishes identical names and explains unavailable amplification', () => {
+    const participant = { name: 'Alex', isLocal: false, isSharing: false, microphoneEnabled: true };
+    const adjust = vi.fn();
+    render(<MeetingSettings {...baseProps} section="audio" voiceBoostLimited onParticipantAudioVolumeChange={adjust}
+      voiceParticipants={[{ ...participant, identity: 'a' }, { ...participant, identity: 'b', voiceVolume: 2 }]} />);
+    expect(screen.getByRole('slider', { name: /Alex \(1\)/ })).toHaveValue('100');
+    const second = screen.getByRole('slider', { name: /Alex \(2\)/ });
+    expect(second).toHaveValue('200');
+    fireEvent.change(second, { target: { value: '70' } });
+    expect(adjust).toHaveBeenCalledWith('b', 70);
+    expect(screen.getByText(/could not be amplified/)).toBeVisible();
+  });
+
   it('opens call volume from one room-dock entry with the unchanged default', async () => {
     render(<MeetingControls {...baseProps} includeSettings={false} />);
 
@@ -214,8 +227,8 @@ describe('meeting dock audio controls', () => {
     expect(within(toolbar).getAllByRole('button', { name: '音频与设备' })).toHaveLength(1);
     await userEvent.click(within(toolbar).getByRole('button', { name: '音频与设备' }));
     const menu = screen.getByRole('group', { name: '快速音量控制' });
-    expect(within(menu).getByRole('slider', { name: '通话音频音量' })).toHaveValue('100');
-    expect(within(menu).queryByRole('slider', { name: '共享音频音量' })).not.toBeInTheDocument();
+    expect(within(menu).getByRole('slider', { name: '人声总音量' })).toHaveValue('100');
+    expect(within(menu).queryByRole('slider', { name: '屏幕共享音量' })).not.toBeInTheDocument();
   });
 });
 

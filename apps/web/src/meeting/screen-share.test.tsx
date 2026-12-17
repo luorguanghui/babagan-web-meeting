@@ -2935,6 +2935,7 @@ function meetingController(change: Partial<MeetingRoomState> = {}): MeetingRoomC
     setMicrophoneEnabled: vi.fn(async () => undefined),
     switchAudioOutput: vi.fn(async () => 'changed' as const),
     setCallAudioVolume: vi.fn(),
+    setParticipantAudioVolume: vi.fn(),
     publishScreenShare: vi.fn(async () => undefined),
     releaseScreenShare: vi.fn(async () => undefined),
     setRemoteScreenShareSubscribed: vi.fn(async () => undefined),

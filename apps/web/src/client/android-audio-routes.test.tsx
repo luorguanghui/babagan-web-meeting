@@ -139,7 +139,7 @@ it('wires real meeting controls to native routes without browser output or micro
   const controller: MeetingRoomController = {
     connect: async () => {}, disconnect: async () => {}, setMicrophoneEnabled: microphone, switchAudioOutput: output,
     publishScreenShare: async () => {}, releaseScreenShare: async () => {}, setRemoteScreenShareSubscribed: async () => {},
-    setCallAudioVolume: () => {}, resumeAudioPlayback: async () => {}, subscribe: listener => { listener(state); return () => {}; },
+    setCallAudioVolume: () => {}, setParticipantAudioVolume: () => {}, resumeAudioPlayback: async () => {}, subscribe: listener => { listener(state); return () => {}; },
   };
   const join: JoinMeetingResponse = { participantIdentity: 'local', participantName: 'Local', livekitUrl: 'wss://rtc.example', token: 'test-token', meetingExpiresAt: 1_800_000_000_000, permissions: { publishSources: ['microphone'] } };
   vi.stubGlobal('fetch', vi.fn(async () => new Response(null, { status: 503 })));

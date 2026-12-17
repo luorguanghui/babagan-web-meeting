@@ -526,6 +526,7 @@ describe('room controller', () => {
     const controller = createRoomController(() => rooms.shift()!);
     await controller.connect(join);
     controller.setCallAudioVolume(0.4);
+    controller.setParticipantAudioVolume('participant-3', 2);
     await controller.connect(join);
     const element = document.createElement('audio');
     vi.spyOn(element, 'play').mockResolvedValue(undefined);
@@ -539,6 +540,54 @@ describe('room controller', () => {
     );
 
     await waitFor(() => expect(element.volume).toBe(0.4));
+    const restored = document.createElement('audio');
+    vi.spyOn(restored, 'play').mockResolvedValue(undefined);
+    subscribed?.({ kind: 'audio', attach: () => restored, detach: () => restored },
+      { source: 'microphone' }, { identity: 'participant-3', name: 'Chen' });
+    expect(restored.volume).toBe(0.8);
+    await controller.disconnect();
+  });
+
+  it('mixes remote voices by identity, including later subscriptions, without touching screen audio', async () => {
+    const room = roomAdapter();
+    const quiet = { identity: 'a', name: 'Alex', isMicrophoneEnabled: false, isScreenShareEnabled: true };
+    const other = { ...quiet, identity: 'b', isScreenShareEnabled: false };
+    room.remoteParticipants.set(quiet.identity, quiet);
+    room.remoteParticipants.set(other.identity, other);
+    const controller = createRoomController(() => room);
+    const states: MeetingRoomState[] = [];
+    controller.subscribe(state => states.push(state));
+    await controller.connect(join);
+    await controller.setRemoteScreenShareSubscribed(true);
+    const subscribe = vi.mocked(room.on).mock.calls.find(([event]) => event === 'trackSubscribed')![1];
+    const microphone = { source: 'microphone' };
+    const audio = () => {
+      const element = document.createElement('audio');
+      vi.spyOn(element, 'play').mockResolvedValue(undefined);
+      return { kind: 'audio', element, attach: vi.fn(() => element), detach: vi.fn(() => element) };
+    };
+    const first = audio(), second = audio(), replacement = audio(), shared = audio();
+    controller.setParticipantAudioVolume(quiet.identity, 2);
+    controller.setCallAudioVolume(0.4);
+    subscribe(first, microphone, quiet);
+    subscribe(second, microphone, other);
+    subscribe(shared, { source: 'screen_share_audio' }, quiet);
+    expect(first.element.volume).toBe(0.8);
+    expect(second.element.volume).toBe(0.4);
+    controller.setParticipantAudioVolume(other.identity, 0);
+    controller.setCallAudioVolume(0.3);
+    subscribe(replacement, microphone, quiet);
+    expect(first.detach).toHaveBeenCalledOnce();
+    expect(replacement.element.volume).toBe(0.6);
+    expect(second.element.volume).toBe(0);
+    expect(shared.attach).not.toHaveBeenCalled();
+    expect(shared.element.volume).toBe(1);
+    controller.setParticipantAudioVolume(quiet.identity, 4);
+    expect(states.at(-1)?.participants.map(p => p.voiceVolume)).toEqual([undefined, 3, 0]);
+    expect(replacement.element.volume).toBeCloseTo(0.9);
+    controller.setCallAudioVolume(0);
+    expect(replacement.element.volume).toBe(0);
+    await controller.disconnect();
   });
 });
 
@@ -576,6 +625,10 @@ class FakeMeetingRoomController implements MeetingRoomController {
   }
   async switchAudioOutput(deviceId: string) { this.outputChanges.push(deviceId); return 'changed' as const; }
   setCallAudioVolume(volume: number) { this.callVolumes.push(volume); }
+  setParticipantAudioVolume(identity: string, voiceVolume: number) {
+    this.state = { ...this.state, participants: this.state.participants.map(p => p.identity === identity ? { ...p, voiceVolume } : p) };
+    this.emit();
+  }
   async publishScreenShare() {}
   async releaseScreenShare() {}
   async setRemoteScreenShareSubscribed() {}
@@ -824,6 +877,34 @@ describe('meeting room UI', () => {
     expect(controller.callVolumes).toEqual([0.35]);
   });
 
+  it('shows one personal slider per remote voice, keeps the master separate and resets just one person', async () => {
+    const { controller } = renderRoom();
+    const change = vi.spyOn(controller, 'setParticipantAudioVolume');
+    const toggle = screen.getByRole('button', { name: 'Audio and devices' });
+    await userEvent.click(toggle);
+    const group = screen.getByRole('group', { name: 'Individual voices' });
+    expect(within(group).getAllByRole('slider')).toHaveLength(participants.length - 1);
+    expect(within(group).queryByRole('slider', { name: /Ada/ })).toBeNull();
+    const ben = within(group).getByRole('slider', { name: /Ben/ });
+    const chen = within(group).getByRole('slider', { name: /Chen/ });
+    expect(ben).toHaveAttribute('max', '300');
+    expect(ben).toHaveValue('100');
+    fireEvent.change(ben, { target: { value: '300' } });
+    expect(change).toHaveBeenCalledWith('participant-2', 3);
+    expect(chen).toHaveValue('100');
+    expect(controller.callVolumes).toEqual([]);
+    fireEvent.change(chen, { target: { value: '0' } });
+    fireEvent.change(screen.getByRole('slider', { name: 'Call audio volume' }), { target: { value: '50' } });
+    await userEvent.click(toggle);
+    await userEvent.click(toggle);
+    expect(screen.getByRole('slider', { name: /Ben/ })).toHaveValue('300');
+    await userEvent.click(screen.getByRole('button', { name: /Reset Ben/ }));
+    expect(change).toHaveBeenLastCalledWith('participant-2', 1);
+    expect(screen.getByRole('slider', { name: /Ben/ })).toHaveValue('100');
+    expect(screen.getByRole('slider', { name: /Chen/ })).toHaveValue('0');
+    expect(screen.getByRole('slider', { name: 'Call audio volume' })).toHaveValue('50');
+  });
+
   it('routes the remote shared-audio slider into the active stage element volume', async () => {
     window.localStorage.setItem('babagan.viewer-transport', 'sfu');
     const attach = (element?: HTMLMediaElement) => {
@@ -845,7 +926,10 @@ describe('meeting room UI', () => {
 
     await userEvent.click(screen.getByRole('button', { name: 'Audio and devices' }));
     const slider = await screen.findByRole('slider', { name: 'Shared audio volume' });
+    expect(slider).toHaveAttribute('max', '100');
     fireEvent.change(slider, { target: { value: '40' } });
+    fireEvent.change(screen.getByRole('slider', { name: /Ben/ }), { target: { value: '300' } });
+    expect(slider).toHaveValue('40');
 
     const video = screen.getByLabelText("Ben's shared screen") as HTMLVideoElement;
     await waitFor(() => expect(video.volume).toBe(0.4));
@@ -894,6 +978,26 @@ describe('meeting room UI', () => {
 });
 
 describe('remote audio playback', () => {
+  it('keeps playing and reports the 100% cap if the device cannot create a gain graph', async () => {
+    vi.stubGlobal('AudioContext', class { constructor() { throw new Error('No audio context available'); } });
+    const element = document.createElement('audio');
+    const input = {} as MediaStream;
+    element.srcObject = input;
+    vi.spyOn(element, 'play').mockResolvedValue(undefined);
+    const playback = new AudioPlayback();
+    const status = vi.fn();
+    playback.subscribe(status);
+    await playback.add(element, 'quiet');
+    playback.setParticipantVolume('quiet', 3);
+    expect(status).toHaveBeenLastCalledWith(false, true);
+    expect(element.srcObject).toBe(input);
+    expect(element.volume).toBe(1);
+    playback.setVolume(0.2);
+    expect(status).toHaveBeenLastCalledWith(false, false);
+    expect(element.volume).toBeCloseTo(0.6);
+    playback.clear();
+  });
+
   it('clamps call volume to the safe media-element range', async () => {
     const element = {
       play: vi.fn().mockResolvedValue(undefined),

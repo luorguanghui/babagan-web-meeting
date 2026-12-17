@@ -25,6 +25,8 @@ export interface MeetingParticipant {
   identity: string;
   name: string;
   isLocal: boolean;
+  /** Local playback multiplier for this participant's microphone. */
+  voiceVolume?: number;
   microphoneEnabled: boolean;
   isSharing: boolean;
   canShareScreen?: boolean;
@@ -42,6 +44,7 @@ export interface MeetingRoomState {
   participants: MeetingParticipant[];
   microphoneEnabled: boolean;
   audioPlaybackBlocked: boolean;
+  voiceBoostLimited?: boolean;
   screenShareAuthorized: boolean;
   remoteScreenShare?: RemoteScreenShare;
 }
@@ -51,6 +54,7 @@ export interface MeetingRoomController {
   setMicrophoneEnabled(enabled: boolean, deviceId?: string): Promise<void>;
   switchAudioOutput(deviceId: string): Promise<'changed' | 'unsupported'>;
   setCallAudioVolume(volume: number): void;
+  setParticipantAudioVolume(identity: string, volume: number): void;
   publishScreenShare(stream: MediaStream, options: {
     maxBitrate: number;
     frameRate: number;
@@ -162,8 +166,8 @@ class RoomController implements MeetingRoomController {
     private readonly audioPlayback: AudioPlayback,
     private readonly supportsAudioOutput: () => boolean
   ) {
-    this.audioPlayback.subscribe((blocked) => {
-      this.state = { ...this.state, audioPlaybackBlocked: blocked };
+    this.audioPlayback.subscribe((blocked, voiceBoostLimited) => {
+      this.state = { ...this.state, audioPlaybackBlocked: blocked, voiceBoostLimited };
       this.emit();
     });
   }
@@ -241,6 +245,12 @@ class RoomController implements MeetingRoomController {
 
   setCallAudioVolume(volume: number): void {
     this.audioPlayback.setVolume(volume);
+  }
+
+  setParticipantAudioVolume(identity: string, volume: number): void {
+    if (!this.room || identity === this.room.localParticipant.identity) return;
+    this.audioPlayback.setParticipantVolume(identity, volume);
+    this.refreshParticipants();
   }
 
   async publishScreenShare(
@@ -437,13 +447,13 @@ class RoomController implements MeetingRoomController {
       this.voices.set(track, { identity, stop: () => {
         this.voices.delete(track);
         release();
-        try { track.detach(element); } catch { /* A reconnect can close the previous receiver first. */ }
         this.audioPlayback.remove(element);
+        try { track.detach(element); } catch { /* A reconnect can close the previous receiver first. */ }
       } });
       element.autoplay = true;
       element.hidden = true;
       document.body.append(element);
-      void this.audioPlayback.add(element).catch(() => undefined);
+      void this.audioPlayback.add(element, identity).catch(() => undefined);
     });
     this.listen(room, RoomEvent.TrackUnsubscribed, (value, publicationValue, participantValue) => {
       const track = value as LiveKitTrackAdapter;
@@ -566,6 +576,7 @@ class RoomController implements MeetingRoomController {
       identity: participant.identity,
       name: participant.name?.trim() || participant.identity,
       isLocal,
+      voiceVolume: isLocal ? undefined : this.audioPlayback.participantVolume(participant.identity),
       microphoneEnabled: participant.isMicrophoneEnabled,
       isSharing: participant.isScreenShareEnabled,
       canShareScreen: participant.permissions?.canPublishSources?.includes(3) ?? false

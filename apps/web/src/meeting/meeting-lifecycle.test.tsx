@@ -18,6 +18,7 @@ function fixture() {
     connect:vi.fn(async()=>emit('connected')),disconnect:vi.fn(async()=>emit('disconnected')),
     subscribe(l){listeners.add(l);l(state);return()=>{listeners.delete(l);};},
     setMicrophoneEnabled:vi.fn(),switchAudioOutput:vi.fn(),setCallAudioVolume:vi.fn(),
+    setParticipantAudioVolume:vi.fn(),
     publishScreenShare:vi.fn(),releaseScreenShare:vi.fn(),setRemoteScreenShareSubscribed:vi.fn(),resumeAudioPlayback:vi.fn(async()=>{})
   };
   return {controller,emit};

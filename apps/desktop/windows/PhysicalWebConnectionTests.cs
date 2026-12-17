@@ -38,7 +38,60 @@ namespace Babagan {
       }
     }
 
+    static void TestStartupRecovery() {
+      long now = 0;
+      var startup = new ClientStartup(Package.Origin + "/", () => now);
+      ulong count = 0;
+      Action<string> navigate = url => {
+        Check(url == Package.Origin + "/client?clientVersion=" + Package.Version, "Retry left the pinned client URL");
+        startup.Started(++count);
+      };
+      startup.Tick(navigate);
+      startup.Completed(1, false);
+      now = 1999;
+      startup.Tick(navigate);
+      Check(count == 1 && startup.Retrying, "Offline startup created a tight retry loop");
+      for (int i = 0; i < 6; i++) {
+        now += 15000;
+        startup.Tick(navigate);
+        Check(count == (ulong)i + 2, "Retries stopped while still offline");
+        startup.Completed(count, false);
+      }
+      startup.NetworkChanged();
+      now += 500;
+      startup.Tick(navigate);
+      Check(count == 8, "New network did not accelerate pending retry");
+      startup.Completed(7, true);
+      startup.ClientInfo(7);
+      startup.Completed(8, true); // HTTP success without working application scripts.
+      Check(!startup.Ready, "Accepted a stale completion or a portal page");
+      now += 10000;
+      startup.Tick(navigate);
+      Check(count == 9, "Did not retry after the app failed to start");
+      startup.ClientInfo(9);
+      startup.Completed(9, true);
+      Check(startup.Ready, "Early bridge handshake was lost");
+      startup.Started(10);
+      startup.Completed(10, false);
+      startup.NetworkChanged();
+      now += 60000;
+      startup.Tick(navigate);
+      Check(count == 9, "Network changes interrupted an active app");
+
+      startup = new ClientStartup(Package.Origin, () => now);
+      startup.Tick(url => { throw new InvalidOperationException(); });
+      now += 2000;
+      startup.Tick(navigate);
+      now += 30000;
+      startup.Tick(navigate);
+      Check(count == 11, "Navigation exception or hang blocked recovery");
+      startup.Completed(11, true);
+      startup.ClientInfo(11);
+      Check(startup.Ready, "Late bridge handshake was lost");
+    }
+
     static void Main() {
+      TestStartupRecovery();
       foreach (var ip in new[] { "127.0.0.1", "10.0.0.2", "100.64.0.2", "172.16.0.2", "192.168.0.2", "198.18.0.2", "fd00::1", "64:ff9b::a00:2" })
         Check(!PhysicalUpdateConnection.IsPublicWebAddress(IPAddress.Parse(ip)), "Proxy accepted a non-public DNS result: " + ip);
       var echo = new TcpListener(IPAddress.Loopback, 0);
@@ -79,7 +132,7 @@ namespace Babagan {
           Check(opened == 1, "Unexpected number of outgoing connections");
         }
       } finally { echo.Stop(); }
-      Console.WriteLine("WebView physical routing: PAC scope, TCP process ownership and duplex CONNECT passed.");
+      Console.WriteLine("WebView startup recovery, PAC scope, TCP process ownership and duplex CONNECT passed.");
     }
   }
 }

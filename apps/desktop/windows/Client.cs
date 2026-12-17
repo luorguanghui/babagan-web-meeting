@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Linq;
+using System.Net.NetworkInformation;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -62,6 +63,8 @@ namespace Babagan {
     readonly DesktopTray tray;
     readonly SharingTaskbar sharingTaskbar = new SharingTaskbar(DesktopTaskbar.RemoveButton);
     PhysicalWebConnection webRoute;
+    ClientStartup startup;
+    const string RetryingStatus = "暂时无法打开会议页，正在自动重试。请检查网络或完成 Wi-Fi 登录。";
     readonly EventWaitHandle open; readonly System.Windows.Forms.Timer poll;
     readonly DisplayPicker displayPicker;
     readonly P2pTransport p2p;
@@ -173,6 +176,7 @@ namespace Babagan {
         if (initialized && !helper.Available) RecoverCaptureHelper();
         if (open.WaitOne(0)) tray.ShowWindow();
         if (!initialized || closing) return;
+        if (!startup.Ready && !joined && !personalSessionActive && personalCapture == null) CheckStartup();
         if (await updater.TryActivate(cancel.Token) || closing) return;
         if (await TryUpgradeInstalledServiceAsync() || closing) return;
         if ((!UpdateBusy() && updateState == "available") || DateTime.UtcNow >= nextCheck) {
@@ -283,6 +287,13 @@ namespace Babagan {
       }
     }
 
+    void OnNetworkChanged(object sender, EventArgs e) {
+      Ui(() => startup.NetworkChanged());
+    }
+    void CheckStartup() {
+      startup.Tick(url => web.CoreWebView2.Navigate(url));
+      if (startup.Retrying && !startup.Ready && status.Text != RetryingStatus) status.Text = RetryingStatus;
+    }
     async Task Initialize() {
       if (closing) return;
       try {
@@ -318,6 +329,8 @@ namespace Babagan {
         web.CoreWebView2.Settings.AreDefaultContextMenusEnabled = false;
         web.CoreWebView2.Settings.IsPasswordAutosaveEnabled = false;
         web.CoreWebView2.Settings.IsGeneralAutofillEnabled = false;
+        var startupClock = Stopwatch.StartNew();
+        startup = new ClientStartup(launch, () => startupClock.ElapsedMilliseconds);
         web.CoreWebView2.NavigationStarting += (_, e) => {
           InvalidatePersonalDocument();
           var trusted = Package.TrustedUrl(e.Uri);
@@ -328,10 +341,11 @@ namespace Babagan {
             joined = false;
             captureDocumentReady = false;
             navigationId = e.NavigationId;
+            startup.Started(navigationId);
             RefreshPickerEpoch();
           } else e.Cancel = true;
           remoteControl.Stop();
-          if (!trusted) External(e.Uri);
+          if (!trusted && (startup.Ready || e.IsUserInitiated)) External(e.Uri);
         };
         web.CoreWebView2.FrameNavigationStarting += (_, e) => { if (!Package.TrustedUrl(e.Uri) && e.Uri != "about:blank") e.Cancel = true; };
         web.CoreWebView2.NewWindowRequested += (_, e) => { e.Handled = true; if (Package.TrustedUrl(e.Uri)) web.CoreWebView2.Navigate(e.Uri); else External(e.Uri); };
@@ -359,16 +373,19 @@ namespace Babagan {
           remoteControl.Stop();
         };
         web.CoreWebView2.NavigationCompleted += (_, e) => {
-          if (e.NavigationId == navigationId) {
-            captureDocumentReady = e.IsSuccess;
-            RefreshPickerEpoch();
-          }
-          if (!closing) status.Text = e.IsSuccess ? DefaultStatusText() : "Babagan 网页连接失败，请检查物理网络。";
+          if (closing || e.NavigationId != navigationId) return;
+          captureDocumentReady = e.IsSuccess && e.HttpStatusCode < 400 && Package.TrustedUrl(web.CoreWebView2.Source);
+          startup.Completed(e.NavigationId, captureDocumentReady);
+          RefreshPickerEpoch();
+          status.Text = !startup.Ready ? (startup.Retrying ? RetryingStatus : "正在准备会议…")
+            : captureDocumentReady ? DefaultStatusText() : "Babagan 网页连接失败，请检查物理网络。";
         };
         await displayPicker.Register(web.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync);
         if (closing) return;
         if (health != null) File.WriteAllText(health, "ready");
-        initialized = true; web.CoreWebView2.Navigate(Package.ClientStartUrl(launch));
+        NetworkChange.NetworkAddressChanged += OnNetworkChanged;
+        initialized = true;
+        CheckStartup();
         StartPrivilegedConnect();
         await updater.Check(cancel.Token);
       } catch { if (!closing) status.Text = "客户端启动失败。请检查网络，或重新运行安装器修复。"; }
@@ -470,6 +487,10 @@ namespace Babagan {
             ((method != "remoteControl.clipboardWrite" && method != "remoteControl.clipboardRenderData"
               && method != "remoteControl.fileChunk" && method != "remoteControl.fileOffer") || json.Length > 16384)) throw new InvalidDataException();
         if (method == "client.info") {
+          if (!startup.Ready && String.Equals(e.Source, web.CoreWebView2.Source, StringComparison.Ordinal)) {
+            startup.ClientInfo(navigationId);
+            if (startup.Ready) status.Text = DefaultStatusText();
+          }
           var machineName = Environment.MachineName;
           var deviceName = RemoteControl.SanitizeDisplayName(machineName.Length > 80 ? machineName.Substring(0, 80) : machineName);
           var info = new Dictionary<string, object> {
@@ -693,7 +714,8 @@ namespace Babagan {
       });
     }
     void UpdateChanged(string state, string text) {
-      updateState = state; if (closing || IsDisposed) return; status.Text = text;
+      updateState = state; if (closing || IsDisposed) return;
+      if (startup != null && startup.Ready) status.Text = text;
       var current = updater.State;
       Reply(new { v = 1, @event = "update.state", state = current.state, message = current.message, phase = current.phase,
         downloadedBytes = current.downloadedBytes, totalBytes = current.totalBytes, updateRevision = current.updateRevision });
@@ -715,6 +737,7 @@ namespace Babagan {
         meetingRtc.Dispose();
         p2p.Dispose();
         if (webRoute != null) webRoute.Dispose();
+        NetworkChange.NetworkAddressChanged -= OnNetworkChanged;
         SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged; SystemEvents.SessionSwitch -= OnSessionSwitch;
         displayPicker.Stop(null, false); captureStartup.Dispose(); remoteControl.Dispose(); cancel.Cancel();
         helper.Dispose(); privilegedHost.Dispose(); poll.Dispose(); open.Dispose(); tray.Dispose(); sharingTaskbar.Dispose(); web.Dispose(); cancel.Dispose();

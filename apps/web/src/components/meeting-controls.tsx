@@ -1,5 +1,5 @@
 import type { P2pTurnProvider, ScreenShareCodec, ScreenShareQuality } from '@meeting/contracts';
-import { Activity, ChevronDown, ChevronUp, Ellipsis, LogOut, Mic, MicOff, MonitorUp, Volume2 } from 'lucide-react';
+import { Activity, ChevronDown, ChevronUp, Ellipsis, LogOut, Mic, MicOff, MonitorUp, RotateCcw, Volume2 } from 'lucide-react';
 import { useCallback, useEffect, useId, useRef, useState, type RefObject } from 'react';
 
 import { useI18n } from '../i18n/i18n.js';
@@ -7,7 +7,8 @@ import { useExitPresence } from './use-exit-presence.js';
 import { useViewportPanel } from './use-viewport-panel.js';
 import { AndroidAudioSettings } from '../client/android-audio-settings.js';
 import type { AndroidAudioControls } from '../client/android-audio-routes.js';
-import type { MeetingConnectionState } from '../meeting/room-controller.js';
+import { maxVoiceGain } from '../meeting/audio-playback.js';
+import type { MeetingConnectionState, MeetingParticipant } from '../meeting/room-controller.js';
 import type { ScreenShareTurnProviderPreference } from '../meeting/screen-turn-provider-preference.js';
 import type { ScreenSourceTransport } from '../meeting/screen-transport-mode.js';
 import type { ViewerTransportPreference } from '../meeting/viewer-transport-preference.js';
@@ -31,6 +32,8 @@ export interface MeetingControlsProps {
   microphoneEnabled: boolean;
   audioPlaybackBlocked: boolean;
   callAudioVolume?: number;
+  voiceParticipants?: MeetingParticipant[];
+  voiceBoostLimited?: boolean;
   sharedAudioVolume?: number;
   sharedAudioVolumeVisible?: boolean;
   devices: MediaDeviceInfo[];
@@ -85,6 +88,7 @@ export interface MeetingControlsProps {
   onSpeakerDeviceChange: (deviceId: string) => void;
   onResumeAudio: () => void;
   onCallAudioVolumeChange?: (volume: number) => void;
+  onParticipantAudioVolumeChange?: (identity: string, volume: number) => void;
   onSharedAudioVolumeChange?: (volume: number) => void;
   onScreenCodecChange?: (codec: ScreenShareCodec) => void;
   onScreenBitrateChange?: (bitrate: ScreenShareBitrate) => void;
@@ -254,15 +258,43 @@ export function MeetingControls(props: MeetingControlsProps) {
   </footer>;
 }
 
-function VolumeSlider({ label, displayLabel, kind, value, onChange }: { label: string; displayLabel?: string; kind: 'call' | 'shared'; value: number; onChange?: (volume: number) => void }) {
-  const Icon = kind === 'shared' ? MonitorUp : Volume2;
-  return <label className="meeting-volume-control" data-volume={kind}>
-    <span className="meeting-volume-heading"><span>{displayLabel ?? label}</span><output>{value}%</output></span>
-    <span className="meeting-volume-track">
-      <Icon aria-hidden="true" size={19} />
-      <input type="range" min="0" max="100" step="5" value={value} aria-label={label} onChange={(event) => onChange?.(Number(event.target.value))} />
-    </span>
-  </label>;
+function VolumeSlider({ label, displayLabel, kind, value, onChange }: {
+  label: string; displayLabel: string; kind: 'call' | 'shared' | 'voice'; value: number; onChange?: (volume: number) => void;
+}) {
+  const { t } = useI18n();
+  const id = useId();
+  const reset = t('controls.resetVoiceVolume', { name: displayLabel });
+  return <div className="meeting-volume-control" data-volume={kind}>
+    <label htmlFor={id} title={displayLabel}>{displayLabel}</label>
+    <input id={id} type="range" min="0" max={kind === 'voice' ? maxVoiceGain * 100 : 100} step="5"
+      value={value} aria-label={label} aria-valuetext={`${value}%`} onChange={event => onChange?.(Number(event.target.value))} />
+    {kind === 'voice' && value !== 100
+      ? <button type="button" className="text-button" aria-label={reset} title={reset} onClick={() => onChange?.(100)}>
+          <RotateCcw aria-hidden="true" size={13} />{value}%
+        </button>
+      : <output htmlFor={id}>{value}%</output>}
+  </div>;
+}
+
+function VoiceVolumes({ voiceParticipants, voiceBoostLimited, onParticipantAudioVolumeChange }: MeetingControlsProps) {
+  const { t } = useI18n();
+  if (!voiceParticipants?.length) return null;
+  const counts = new Map<string, number>();
+  const seen = new Map<string, number>();
+  for (const { name } of voiceParticipants) counts.set(name, (counts.get(name) ?? 0) + 1);
+  return <div className="meeting-volume-group" role="group" aria-label={t('controls.voiceVolumes')}>
+    <div className="meeting-volume-heading">{t('controls.voiceVolumes')}<span>0–{maxVoiceGain * 100}%</span></div>
+    {voiceBoostLimited
+      ? <p role="status">{t('controls.voiceBoostLimited')}</p>
+      : <p>{t('controls.voiceVolumesHint')}</p>}
+    {voiceParticipants.map(({ identity, name, voiceVolume }) => {
+      const index = (seen.get(name) ?? 0) + 1;
+      seen.set(name, index);
+      const displayName = counts.get(name) === 1 ? name : `${name} (${index})`;
+      return <VolumeSlider key={identity} label={t('controls.voiceVolume', { name: displayName })} displayLabel={displayName} kind="voice"
+        value={Math.round((voiceVolume ?? 1) * 100)} onChange={value => onParticipantAudioVolumeChange?.(identity, value)} />;
+    })}
+  </div>;
 }
 
 export interface MeetingSettingsProps extends MeetingControlsProps {
@@ -306,9 +338,12 @@ export function MeetingSettings(props: MeetingSettingsProps) {
           <option value="" disabled>{t('controls.selectSpeaker')}</option>
           {speakerDevices.map((device) => <option key={device.deviceId} value={device.deviceId}>{device.label || t('controls.speaker')}</option>)}
         </select></label></>}
+      </div>
+      <div className="meeting-volume-group">
         <VolumeSlider label={t('controls.callAudioVolume')} displayLabel={t('controls.callAudioShort')} kind="call" value={props.callAudioVolume ?? 100} onChange={props.onCallAudioVolumeChange} />
         {props.sharedAudioVolumeVisible && <VolumeSlider label={t('controls.sharedAudioVolume')} displayLabel={t('controls.sharedAudioShort')} kind="shared" value={props.sharedAudioVolume ?? 100} onChange={props.onSharedAudioVolumeChange} />}
       </div>
+      <VoiceVolumes {...props} />
     </section>}
     {section === 'general' && receivingSettings}
     {section === 'general' && props.onOpenDiagnostics && <button className="meeting-settings-diagnostics secondary" type="button" onClick={props.onOpenDiagnostics}><Activity aria-hidden="true" size={17} />{props.diagnosticsLabel ?? t('controls.webrtcData')}</button>}

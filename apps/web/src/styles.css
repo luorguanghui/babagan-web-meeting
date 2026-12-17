@@ -190,12 +190,16 @@ meter { height: 1rem; width: 100%; }
 .meeting-primary-actions .meeting-action-share:disabled { background: #eaddcf; border-color: #eaddcf; color: #847263; opacity: 1; }
 .meeting-volume-actions { display: contents; }
 .meeting-volume-button-row { display: flex; gap: .5rem; }
-.meeting-volume-control { min-width: 0; }
-.meeting-volume-heading { align-items: center; display: flex; font-size: .78rem; gap: .5rem; justify-content: space-between; }
-.meeting-volume-heading output { background: transparent; color: var(--muted); font-variant-numeric: tabular-nums; font-size: .75rem; font-weight: 400; padding: 0; }
-.meeting-volume-track { align-items: center; display: flex; gap: .65rem; min-width: 0; }
-.meeting-volume-track svg { color: var(--text); flex: 0 0 auto; }
-.meeting-volume-control input[type='range'] { accent-color: var(--accent); background: transparent; border: 0; cursor: pointer; height: 30px; min-height: 30px; padding: 0; width: 100%; }
+.meeting-volume-group { border-top: 1px solid var(--border); margin-top: .8rem; padding-top: .65rem; }
+.meeting-volume-heading { align-items: center; display: flex; font-size: .85rem; font-weight: 600; gap: .5rem; justify-content: space-between; }
+.meeting-volume-heading span, .meeting-volume-group p { color: var(--muted); font-size: .75rem; font-weight: 400; }
+.meeting-volume-group p { line-height: 1.5; margin: .25rem 0 .4rem; }
+.meeting-volume-control { align-items: center; display: grid; grid-template-columns: min(31%, 6.5rem) minmax(0, 1fr) 3.5rem; gap: .5rem; min-height: 40px; }
+.meeting-volume-control label { display: block; font-size: .8rem; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.meeting-volume-control input[type='range'] { accent-color: var(--accent); background: transparent; border: 0; cursor: pointer; height: 36px; margin: 0; min-height: 36px; padding: 0; }
+.meeting-volume-control output, .meeting-volume-control button { font-size: .75rem; font-variant-numeric: tabular-nums; justify-self: end; padding: 0; }
+.meeting-volume-control output { background: transparent; color: var(--muted); font-weight: 400; }
+.meeting-volume-control button { border: 0; color: var(--accent-strong); display: inline-flex; gap: .25rem; justify-content: flex-end; width: 100%; }
 .meeting-volume-popover { background: #fff; border: 1px solid var(--border); border-radius: 14px; bottom: calc(100% + 12px); box-shadow: 0 10px 40px #26302818; display: grid; gap: 1rem; left: 50%; padding: 1.25rem; position: absolute; transform: translateX(-50%); width: min(24rem, calc(100vw - 2rem)); z-index: 30; }
 .meeting-control-dock { position: relative; }
 .meeting-volume-popover-heading { display: flex; font-size: .85rem; font-weight: 600; gap: .5rem; justify-content: space-between; }
@@ -233,7 +237,7 @@ meter { height: 1rem; width: 100%; }
 .meeting-settings-advanced-hint { color: var(--muted); font-size: .75rem; line-height: 1.5; margin: 0 0 .5rem; }
 .meeting-settings-section-grid label { font-size: .875rem; font-weight: 500; }
 .meeting-settings-section-grid select { font-size: .875rem; }
-.meeting-settings-section-grid label > span:not(.meeting-volume-heading):not(.meeting-volume-track) { color: var(--muted); font-size: .72rem; font-weight: 400; line-height: 1.5; }
+.meeting-settings-section-grid label > span { color: var(--muted); font-size: .72rem; font-weight: 400; line-height: 1.5; }
 .meeting-settings-field-wide { grid-column: 1 / -1; }
 .meeting-settings-share-hint { color: var(--muted); font-size: .72rem; line-height: 1.5; margin: .9rem 0 0; }
 .meeting-settings summary, .meeting-management > summary { cursor: pointer; font-size: .9rem; font-weight: 600; min-height: 44px; padding: .8rem 0; }
@@ -368,7 +372,6 @@ meter { height: 1rem; width: 100%; }
   .meeting-drawer-header h2 { font-size: 1.05rem; }
   .meeting-settings-grid, .participant-list, .host-menu, .webrtc-stats-panel { padding-inline: 20px; }
   .meeting-settings-section-grid { gap: 1rem; grid-template-columns: minmax(0,1fr); }
-  .meeting-settings-section[data-section='audio'] .meeting-volume-control { grid-column: 1; }
   .meeting-drawer-body { padding-bottom: 16px; }
   .meeting-end-section { margin-top: 1.5rem; }
 }
