@@ -8,6 +8,7 @@ import type { JoinMeetingResponse } from '@meeting/contracts';
 import * as desktop from '../client/client-host.js';
 import { MeetingRoomPage } from '../pages/meeting-room-page.js';
 import { AudioPlayback } from './audio-playback.js';
+import * as voice from './voice-processor.js';
 import {
   createRoomController,
   type LiveKitRoomAdapter,
@@ -278,6 +279,40 @@ describe('room controller', () => {
       audioPreset: { maxBitrate: 32_000, priority: 'high' },
       red: true, dtx: true, forceStereo: false
     });
+  });
+
+  it.each([
+    ['Android WebView with a desktop UA', 'android', 'Mozilla/5.0 (X11; Linux x86_64)', false],
+    ['Android browser', undefined, 'Mozilla/5.0 (Linux; Android 16) Chrome/143 Mobile', false],
+    ['iPhone browser', undefined, 'Mozilla/5.0 (iPhone) Mobile Safari', false],
+    ['desktop browser', undefined, 'Mozilla/5.0 (Windows NT 10.0) Chrome/159', true],
+    ['Windows client', 'windows', 'Mozilla/5.0 (Windows NT 10.0) Edg/159', true]
+  ] as const)('preserves the microphone path across mute and unmute on %s', async (_, platform, userAgent, enhanced) => {
+    const snapshot = vi.spyOn(desktop, 'getClientSnapshot').mockReturnValue({
+      joined: true, update: 'idle',
+      host: platform && { platform, request: vi.fn(), subscribe: vi.fn() }
+    });
+    const ua = vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue(userAgent);
+    const enhance = vi.spyOn(voice, 'enhanceMicrophone');
+    const room = roomAdapter(), controller = createRoomController(() => room);
+    const track = { kind: 'audio' };
+    vi.mocked(room.localParticipant.setMicrophoneEnabled!).mockResolvedValue({ track });
+    try {
+      await controller.connect(join);
+      await controller.setMicrophoneEnabled(true);
+      await controller.setMicrophoneEnabled(false);
+      await controller.setMicrophoneEnabled(true);
+
+      expect(room.localParticipant.setMicrophoneEnabled).toHaveBeenLastCalledWith(true,
+        expect.objectContaining({ echoCancellation: true, noiseSuppression: true, channelCount: 1 }),
+        expect.objectContaining({ red: true, dtx: true }));
+      expect(enhance.mock.calls.map(([input]) => input)).toEqual(enhanced ? [track, track] : []);
+    } finally {
+      enhance.mockRestore();
+      ua.mockRestore();
+      snapshot.mockRestore();
+      await controller.disconnect();
+    }
   });
 
   it('remembers a microphone selected while muted for the next unmute', async () => {

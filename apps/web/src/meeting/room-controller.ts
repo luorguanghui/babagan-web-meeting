@@ -125,6 +125,12 @@ const voicePublish: TrackPublishOptions = {
   red: true, dtx: true, forceStereo: false
 };
 
+function isMobileMicrophone(): boolean {
+  const platform = getClientSnapshot().host?.platform;
+  if (platform) return platform === 'android';
+  return /Android|iPhone|iPad|iPod|Mobi/i.test(navigator.userAgent);
+}
+
 const screenShareFallback = new VideoPreset(1280, 720, 3_500_000, 30, 'medium');
 const e2eFakeLiveKitPublication = import.meta.env.VITE_E2E_FAKE_LIVEKIT === 'true';
 /**
@@ -232,7 +238,11 @@ class RoomController implements MeetingRoomController {
       ...(this.selectedMicrophoneId ? { deviceId: { exact: this.selectedMicrophoneId } } : {})
     }, voicePublish) as {track?: LocalAudioTrack} | undefined;
     if (room !== this.room) return;
-    if (enabled && publication?.track) void enhanceMicrophone(publication.track, () => room === this.room);
+    // Mobile Web Audio can stall while the capture track keeps running. Keep
+    // WebRTC's echo-cancelled, noise-suppressed track on the sender there.
+    if (enabled && publication?.track && !isMobileMicrophone()) {
+      void enhanceMicrophone(publication.track, () => room === this.room);
+    }
     this.refreshParticipants();
   }
 
