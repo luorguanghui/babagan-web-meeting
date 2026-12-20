@@ -35,6 +35,7 @@ public final class ScreenCaptureService extends Service {
     private boolean resourcesActive;
     private volatile String sessionId;
     private PeerConnectionFactory factory;
+    private ScreenEncoderFactory encoders;
     private EglBase egl;
     private PeerConnection peer;
     private VideoSource source;
@@ -48,6 +49,8 @@ public final class ScreenCaptureService extends Service {
     private RtpSender screenSender;
     private ScreenCapturerAndroid capturer;
     private SurfaceTextureHelper texture;
+    private ScreenTexturePool texturePool;
+    private ScheduledFuture<?> displayCheck;
     private ScheduledFuture<?> synthetic;
     private int frameRate, captureWidth, captureHeight;
     private boolean descriptionSet, foreground;
@@ -118,9 +121,10 @@ public final class ScreenCaptureService extends Service {
                 }).createAudioDeviceModule();
             // Public API in pinned SDK 144.7559.15: callback-only input, no microphone opened.
             audioDevice.setAudioRecordEnabled(false);
+            encoders = new ScreenEncoderFactory(egl.getEglBaseContext());
             factory = PeerConnectionFactory.builder()
                 .setAudioDeviceModule(audioDevice)
-                .setVideoEncoderFactory(new DefaultVideoEncoderFactory(egl.getEglBaseContext(), true, true))
+                .setVideoEncoderFactory(encoders)
                 .setVideoDecoderFactory(new DefaultVideoDecoderFactory(egl.getEglBaseContext())).createPeerConnectionFactory();
             source = factory.createVideoSource(true);
             frames = new ScreenFrameRouter(source.getCapturerObserver());
@@ -142,7 +146,12 @@ public final class ScreenCaptureService extends Service {
             else {
                 if (permission == null) throw new SecurityException("Screen sharing permission is missing");
                 texture = SurfaceTextureHelper.create("BabaganScreen", egl.getEglBaseContext());
+                if (texture == null) throw new IllegalStateException("Could not create capture context");
+                ScreenTexturePool input = texturePool = new ScreenTexturePool(texture.getHandler(), frames);
                 capturer = new ScreenCapturerAndroid(permission, new MediaProjection.Callback() {
+                    @Override public void onCapturedContentVisibilityChanged(boolean visible) {
+                        input.progress.visible(visible);
+                    }
                     @Override public void onStop() { stop(id, "permission-revoked"); }
                     @Override public void onCapturedContentResize(int width, int height) {
                         try { rtc.execute(() -> {
@@ -153,9 +162,16 @@ public final class ScreenCaptureService extends Service {
                         }); } catch (RejectedExecutionException ignored) { /* Stopped projection. */ }
                     }
                 });
-                capturer.initialize(texture, ScreenCaptureService.this, frames);
+                capturer.initialize(texture, ScreenCaptureService.this, input);
                 if (!owns(id)) { cleanup(); return; }
                 capturer.startCapture(captureWidth, captureHeight, frameRate);
+                // SDK 144 reuses the approved VirtualDisplay on API 31+. Older SDK
+                // paths create a display, which is inappropriate for stall repair.
+                if (Build.VERSION.SDK_INT >= 31) displayCheck = rtc.scheduleWithFixedDelay(() -> {
+                    if (!owns(id) || capturer == null || !input.progress.shouldRebind(SystemClock.elapsedRealtime())) return;
+                    try { capturer.changeCaptureFormat(captureWidth, captureHeight, frameRate); }
+                    catch (RuntimeException ignored) { /* Do not consume a second consent token. */ }
+                }, 500, 500, TimeUnit.MILLISECONDS);
             }
             if (!owns(id)) { cleanup(); return; }
             playbackAudio = new PlaybackAudioSession(requestedAudio&&!test,Build.VERSION.SDK_INT,
@@ -316,7 +332,11 @@ public final class ScreenCaptureService extends Service {
                 } else if ("start".equals(type)) {
                     if (sender != null || senders.size() >= 4) throw new IllegalStateException("Sender limit");
                     sender = new ScreenRtpPeer(rtc, () -> owns(id),
-                        data -> senderEvent(id,key,data), () -> senderFailed(id,key));
+                        data -> senderEvent(id,key,data), () -> senderFailed(id,key),
+                        () -> {
+                            // A session-wide refresh must not make other viewers burst.
+                            if (owns(id) && senders.size() == 1 && senders.containsKey(key)) encoders.requestRefresh();
+                        });
                     senders.put(key,sender);
                     sender.start(command, factory, frames,
                         playbackAudio != null && playbackAudio.isActive() ? playbackTrack : null,
@@ -378,6 +398,7 @@ public final class ScreenCaptureService extends Service {
     private void emit(JSONObject message) { main.post(() -> { Listener sink=listeners.get();if(sink!=null)sink.event(message); }); }
 
     private void cleanup() {
+        if(displayCheck!=null){displayCheck.cancel(false);displayCheck=null;}
         if(synthetic!=null){synthetic.cancel(false);synthetic=null;}
         // Unblock the callback before peer/factory disposal waits for WebRTC's audio thread.
         if(playbackAudio!=null){playbackAudio.close();playbackAudio=null;}
@@ -392,8 +413,10 @@ public final class ScreenCaptureService extends Service {
         screenSender=null;
         if(track!=null){track.dispose();track=null;}
         if(source!=null){source.dispose();source=null;}
+        if(texturePool!=null){texturePool.dispose();texturePool=null;}
         if(texture!=null){texture.dispose();texture=null;}
         if(factory!=null){factory.dispose();factory=null;}
+        encoders=null;
         if(audioDevice!=null){audioDevice.release();audioDevice=null;}
         if(egl!=null){egl.release();egl=null;}
         descriptionSet=false;earlyIce.clear();

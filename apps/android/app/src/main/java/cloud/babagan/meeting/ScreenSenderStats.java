@@ -87,6 +87,15 @@ final class ScreenSenderStats {
         return value instanceof Number ? ((Number)value).doubleValue() : -1;
     }
 
+    boolean updateLink(ScreenLinkRate link, int allocation) {
+        if (outbound == null) return false;
+        double rtt = decimal(selectedPair, "currentRoundTripTime");
+        if (rtt <= 0) rtt = decimal(remoteVideo, "roundTripTime");
+        return link.observe(outbound.getId() + "/" + field(outbound,"ssrc") + "/" + field(selectedPair,"remoteCandidateId"),
+            (long)(outbound.getTimestampUs()/1000), number(outbound,"packetsSent"), number(remoteVideo,"packetsLost"),
+            number(outbound,"nackCount"), rtt, decimal(selectedPair,"availableOutgoingBitrate"), allocation);
+    }
+
     boolean adjust(ScreenRepairBudget budget) {
         return outbound != null && budget.observe(outbound.getId() + "/" + field(outbound,"ssrc"),
             (long)(outbound.getTimestampUs()/1000), number(outbound,"bytesSent"),
