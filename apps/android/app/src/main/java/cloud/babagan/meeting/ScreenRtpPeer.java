@@ -16,7 +16,8 @@ final class ScreenRtpPeer implements PeerConnection.Observer {
     private final Runnable failed;
     private final List<IceCandidate> pending = new ArrayList<>();
     private PeerConnection peer;
-    private RtpSender sender;
+    private RtpSender sender, audioSender;
+    private final ScreenAudioBudget audioBudget = new ScreenAudioBudget();
     private ScreenFrameRouter frames;
     private VideoSource videoSource;
     private VideoTrack videoTrack;
@@ -75,7 +76,11 @@ final class ScreenRtpPeer implements PeerConnection.Observer {
         }
         if (codecs.stream().noneMatch(c -> codecName.equalsIgnoreCase(c.name)) || !transceiver.setCodecPreferences(codecs).isSuccess())
             throw new IllegalStateException("Unsupported video sender");
-        if (withAudio && peer.addTransceiver(audio, init) == null) throw new IllegalStateException("No audio sender");
+        if (withAudio) {
+            RtpTransceiver sound = peer.addTransceiver(audio, init);
+            if (sound == null) throw new IllegalStateException("No audio sender");
+            audioSender = sound.getSender();
+        }
         peer.createOffer(new Sdp() {
             @Override public void onCreateSuccess(SessionDescription value) {
                 dispatch(() -> {
@@ -106,6 +111,7 @@ final class ScreenRtpPeer implements PeerConnection.Observer {
                         dispatch(() -> {
                             negotiated = true;
                             configureTransport();
+                            prioritizeAudio();
                             configure();
                             for (IceCandidate ice : pending) peer.addIceCandidate(ice);
                             pending.clear();
@@ -138,12 +144,29 @@ final class ScreenRtpPeer implements PeerConnection.Observer {
     // The connection's start and ceiling belong to the viewer allocation, independent
     // of the local preview. Never reset the congestion estimate on a budget change.
     private void configureTransport() {
-        Integer start = initialRate ? Integer.valueOf(transportCap) : null;
+        // Avoid saturating a mobile uplink with a full-rate keyframe burst on each reconnect.
+        boolean sharingAudio = audioSender != null || MicrophoneService.isRequestedActive();
+        Integer start = initialRate ? Integer.valueOf(sharingAudio ? Math.min(2_500_000,transportCap) : transportCap) : null;
         initialRate = false;
         // An older implementation may decline the optional connection hint. The RTP
         // sender still enforces the hard video cap in configure().
         peer.setBitrate(null, start, transportCap);
     }
+
+    private void prioritizeAudio() {
+        if (audioSender == null) return;
+        try {
+            RtpParameters parameters = audioSender.getParameters();
+            for (RtpParameters.Encoding encoding : parameters.encodings) {
+                encoding.bitratePriority = 4.0;
+                encoding.networkPriority = Priority.HIGH;
+            }
+            // Optional on older WebRTC builds. The video budget remains in force.
+            audioSender.setParameters(parameters);
+        } catch (RuntimeException ignored) { /* Keep the negotiated audio track. */ }
+    }
+
+    private int videoLimit() { return audioBudget.limit(budget.bitrate()); }
 
     private void configure() {
         RtpParameters parameters = sender.getParameters();
@@ -153,7 +176,7 @@ final class ScreenRtpPeer implements PeerConnection.Observer {
             ? RtpParameters.DegradationPreference.MAINTAIN_FRAMERATE
             : RtpParameters.DegradationPreference.MAINTAIN_RESOLUTION;
         for (RtpParameters.Encoding encoding : parameters.encodings) {
-            encoding.maxBitrateBps = budget.bitrate();
+            encoding.maxBitrateBps = videoLimit();
             encoding.maxFramerate = budget.frameRate();
             encoding.scaleResolutionDownBy = 1.0;
         }
@@ -164,11 +187,16 @@ final class ScreenRtpPeer implements PeerConnection.Observer {
         if (closed || !current.getAsBoolean()) return;
         peer.getStats(report -> dispatch(() -> {
             stats = new ScreenSenderStats(report);
-            if (stats.adjust(budget)) configure();
+            int before = videoLimit();
+            int fps = budget.frameRate();
+            stats.adjust(budget);
+            stats.updateAudioBudget(audioBudget, transportCap,
+                audioSender != null || MicrophoneService.isRequestedActive());
+            if (videoLimit() != before || budget.frameRate() != fps) configure();
             state();
             if (stats.outbound != null) {
                 emit.accept(Json.object("type","rtc-stats","entries",stats.entries,
-                    "maxBitrate",budget.bitrate(),"maxFramerate",budget.frameRate()));
+                    "maxBitrate",videoLimit(),"maxFramerate",budget.frameRate()));
             }
             poll = rtc.schedule(() -> dispatch(this::sample), 1, TimeUnit.SECONDS);
         }));

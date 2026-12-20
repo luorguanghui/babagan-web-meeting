@@ -18,6 +18,7 @@ final class ScreenSenderStats {
         "currentRoundTripTime","packetsDiscardedOnSend"));
     final JSONArray entries = new JSONArray();
     final RTCStats outbound;
+    private final RTCStats selectedPair, remoteVideo, remoteAudio;
     final String localType, remoteType, remoteIp, family;
     final int remotePort;
 
@@ -38,6 +39,16 @@ final class ScreenSenderStats {
             }
         }
         outbound = video;
+        selectedPair = pair;
+        remoteVideo = items.get(field(video,"remoteId"));
+        RTCStats audioFeedback = null;
+        for (RTCStats item : items.values()) {
+            if ("outbound-rtp".equals(item.getType()) && "audio".equals(field(item,"kind"))) {
+                audioFeedback = items.get(field(item,"remoteId"));
+                break;
+            }
+        }
+        remoteAudio = audioFeedback;
         RTCStats local = items.get(field(pair,"localCandidateId")), remote = items.get(field(pair,"remoteCandidateId"));
         add(pair); add(local); add(remote);
         localType = field(local,"candidateType");
@@ -60,6 +71,20 @@ final class ScreenSenderStats {
 
     boolean direct() {
         return !localType.isEmpty() && !remoteType.isEmpty() && !"relay".equals(localType) && !"relay".equals(remoteType);
+    }
+
+    void updateAudioBudget(ScreenAudioBudget budget, int cap, boolean audioActive) {
+        if (outbound == null) return;
+        double rtt = decimal(selectedPair, "currentRoundTripTime");
+        if (rtt <= 0) rtt = decimal(remoteVideo, "roundTripTime");
+        budget.observe(audioActive, outbound.getId() + "/" + field(outbound,"ssrc"), cap,
+            number(outbound,"packetsSent"), number(remoteVideo,"packetsLost"), rtt,
+            decimal(selectedPair,"availableOutgoingBitrate"), decimal(remoteAudio,"fractionLost"));
+    }
+
+    private static double decimal(RTCStats item, String key) {
+        Object value = item == null ? null : item.getMembers().get(key);
+        return value instanceof Number ? ((Number)value).doubleValue() : -1;
     }
 
     boolean adjust(ScreenRepairBudget budget) {

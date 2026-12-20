@@ -32,6 +32,23 @@ it('repairs an explicitly disabled setting on the current microphone and coalesc
   expect(h.unsubscribe).toHaveBeenCalledOnce();
 });
 
+it('does not keep reconfiguring a live microphone after an unsupported route change', async () => {
+  const h = setup();
+  h.track.getSettings.mockReturnValue({ echoCancellation: false });
+  h.track.applyConstraints.mockRejectedValue(new Error('unsupported'));
+  h.route('bluetooth');
+  await vi.advanceTimersByTimeAsync(450);
+  h.route('bluetooth');
+  document.dispatchEvent(new Event('visibilitychange'));
+  await vi.advanceTimersByTimeAsync(450);
+  expect(h.track.applyConstraints).toHaveBeenCalledOnce();
+  expect(h.limited).toHaveBeenLastCalledWith(true);
+  h.route('speaker');
+  await vi.advanceTimersByTimeAsync(450);
+  expect(h.track.applyConstraints).toHaveBeenCalledTimes(2);
+  h.stop();
+});
+
 it('keeps the mic live on rejection, warns only for explicit failure, cancels stale retries', async () => {
   const h = setup();
   h.track.getSettings.mockReturnValue({});

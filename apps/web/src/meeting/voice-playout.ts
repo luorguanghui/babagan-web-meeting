@@ -15,11 +15,12 @@ interface AudioCounters {
   totalSamplesReceived?: number;
   concealedSamples?: number;
   silentConcealedSamples?: number;
+  concealmentEvents?: number;
   jitter?: number;
 }
 
 const baseMs = 40;
-const maximumMs = 140;
+const maximumMs = 220;
 const noop = () => {};
 
 function delta(now?: number, before?: number): number {
@@ -66,6 +67,10 @@ export function watchVoicePlayout(receiver?: VoiceReceiver): () => void {
       const now = voiceCounters(stats), before = previous;
       previous = now;
       const elapsed = now && before ? now.timestamp - before.timestamp : 0;
+      if (now && before && before.id === now.id && before.ssrc === now.ssrc && elapsed === 0) {
+        previous = before; // A cached getStats snapshot is not a new measurement.
+        return;
+      }
       if (!now || !before || before.id !== now.id || before.ssrc !== now.ssrc || elapsed < 250 || elapsed > 3500
         || (now.packetsReceived ?? 0) < (before.packetsReceived ?? 0)
         || (now.totalSamplesReceived ?? 0) < (before.totalSamplesReceived ?? 0)) {
@@ -88,13 +93,18 @@ export function watchVoicePlayout(receiver?: VoiceReceiver): () => void {
       const concealment = samples ? audible / samples : 0;
       const loss = received + lost >= 10 ? (lost + discarded) / (received + lost) : 0;
       const jitterMs = (now.jitter ?? 0) * 1000;
-      const severe = concealment >= .04 || loss >= .08 || jitterMs >= 50;
+      const interruptions = delta(now.concealmentEvents, before.concealmentEvents);
+      const fragmented = audible > 0 && interruptions >= 3 && interruptions * 1000 >= elapsed * 3;
+      const severe = fragmented || concealment >= .04 || loss >= .08 || jitterMs >= 50;
       if (severe || concealment >= .01 || loss >= .02 || jitterMs >= 25) {
         stableMs = 0;
         damaged++;
         if (!severe && damaged < 2) return;
         // Target a bounded extra margin, not an unbounded ratchet on real loss.
-        const desired = Math.min(maximumMs, Math.max(severe ? 100 : 70, 40 + Math.ceil(jitterMs * 2 / 10) * 10));
+        // A burst of late frames needs more headroom than occasional packet loss.
+        // Keep a bounded target even on second-long outages, then drain slowly.
+        const desired = Math.min(maximumMs, Math.max(severe ? 140 : 80,
+          40 + Math.ceil(jitterMs * 2 / 10) * 10));
         if (desired > current) apply(desired);
       } else {
         damaged = 0;
@@ -110,7 +120,9 @@ export function watchVoicePlayout(receiver?: VoiceReceiver): () => void {
     } finally { busy = false; }
   }
 
-  const timer = receiver.getStats ? setInterval(() => { void sample(); }, 1000) : undefined;
+  // Seed the baseline immediately so the first damaged interval is observable.
+  if (receiver.getStats) void sample();
+  const timer = receiver.getStats ? setInterval(() => { void sample(); }, 500) : undefined;
   return () => {
     if (stopped) return;
     stopped = true;

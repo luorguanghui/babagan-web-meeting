@@ -127,6 +127,10 @@ const voicePublish: TrackPublishOptions = {
   red: true, dtx: true, forceStereo: false
 };
 
+// A quiet Android utterance must not be broken up by DTX on top of platform
+// noise suppression. Keep redundant Opus, mono and high transport priority.
+const androidVoicePublish: TrackPublishOptions = { ...voicePublish, dtx: false };
+
 function isMobileMicrophone(): boolean {
   const platform = getClientSnapshot().host?.platform;
   if (platform) return platform === 'android';
@@ -238,10 +242,11 @@ class RoomController implements MeetingRoomController {
     if (deviceId) this.selectedMicrophoneId = deviceId;
     const room = this.room;
     const revision = ++this.microphoneRevision;
+    const android = getClientSnapshot().host?.platform === 'android';
     const publication = await this.room.localParticipant.setMicrophoneEnabled(enabled, {
       ...voiceConstraints,
       ...(this.selectedMicrophoneId ? { deviceId: { exact: this.selectedMicrophoneId } } : {})
-    }, voicePublish) as {track?: LocalAudioTrack} | undefined;
+    }, android ? androidVoicePublish : voicePublish) as {track?: LocalAudioTrack} | undefined;
     if (room !== this.room || revision !== this.microphoneRevision) return;
     this.releaseMicrophoneWatch?.();
     this.releaseMicrophoneWatch = undefined;

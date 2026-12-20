@@ -7,6 +7,7 @@ export function watchAndroidMicrophone(host: ClientHost, local: LocalAudioTrack,
   let disposed = false, running = false, pending = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let route: unknown;
+  let attempted: { track: MediaStreamTrack; route: unknown } | undefined;
   const inspect = async () => {
     if (disposed) return;
     if (running) { pending = true; return; }
@@ -18,7 +19,11 @@ export function watchAndroidMicrophone(host: ClientHost, local: LocalAudioTrack,
         const settings = track.getSettings();
         return settings.echoCancellation === false || settings.noiseSuppression === false;
       };
-      if (disabled()) {
+      // A device that cannot apply AEC/NS may emit another route event as
+      // constraints are set. Do not repeatedly reconfigure the same live input.
+      if (!disabled()) attempted = undefined;
+      else if (attempted?.track !== track || attempted.route !== route) {
+        attempted = { track, route };
         try {
           await track.applyConstraints({ ...track.getConstraints(), echoCancellation: true, noiseSuppression: true, autoGainControl: false });
         } catch { /* A rejected optional constraint must never stop the microphone. */ }
@@ -38,8 +43,9 @@ export function watchAndroidMicrophone(host: ClientHost, local: LocalAudioTrack,
   const unsubscribe = host.subscribe(event => {
     if (event.event !== 'audio.routesChanged') return;
     const next = (event.state as { actualDeviceId?: unknown } | undefined)?.actualDeviceId;
-    if (next === undefined || next !== route) schedule();
+    if (next === route) return;
     route = next;
+    schedule();
   });
   const resume = () => { if (!document.hidden) schedule(); };
   document.addEventListener('visibilitychange', resume);

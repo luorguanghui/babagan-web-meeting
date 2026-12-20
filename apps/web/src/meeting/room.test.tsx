@@ -305,7 +305,8 @@ describe('room controller', () => {
 
       expect(room.localParticipant.setMicrophoneEnabled).toHaveBeenLastCalledWith(true,
         expect.objectContaining({ echoCancellation: true, noiseSuppression: true, channelCount: 1 }),
-        expect.objectContaining({ red: true, dtx: true }));
+        expect.objectContaining({ red: true, dtx: platform !== 'android', forceStereo: false,
+          audioPreset: { maxBitrate: 32_000, priority: 'high' } }));
       expect(enhance.mock.calls.map(([input]) => input)).toEqual(enhanced ? [track, track] : []);
     } finally {
       enhance.mockRestore();

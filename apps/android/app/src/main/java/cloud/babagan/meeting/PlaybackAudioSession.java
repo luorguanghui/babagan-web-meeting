@@ -9,6 +9,7 @@ final class PlaybackAudioSession implements AutoCloseable {
     interface RecorderFactory { Recorder open(); }
     interface Pacer { void awaitFrame(); }
     static final int SAMPLE_RATE=48000, CHANNELS=2, FRAME_BYTES=1920;
+    private static final byte[] SILENCE = new byte[FRAME_BYTES];
     private final Runnable failed;
     private final Pacer pacer;
     private Recorder recorder;
@@ -35,14 +36,15 @@ final class PlaybackAudioSession implements AutoCloseable {
         Recorder input;
         synchronized(this) { input=closed?null:recorder;if(input!=null)readers++; }
         try {
-            clear(buffer);
-            if(input==null)return 0;
+            buffer.clear();
+            if(input==null){clear(buffer);return 0;}
             if(format!=2||channels!=CHANNELS||sampleRate!=SAMPLE_RATE||buffer.capacity()!=FRAME_BYTES) {
-                fail();return 0;
+                clear(buffer);fail();return 0;
             }
             int offset=0;
             while(offset<buffer.capacity()&&isActive()) {
-                ByteBuffer part=buffer.duplicate();part.position(offset);part=part.slice();
+                ByteBuffer part=buffer;
+                if(offset!=0) { part=buffer.duplicate();part.position(offset);part=part.slice(); }
                 int count=input.read(part,part.capacity());
                 if(count<=0||count>part.capacity()||(count&3)!=0) { fail();clear(buffer);return 0; }
                 offset+=count;
@@ -56,7 +58,11 @@ final class PlaybackAudioSession implements AutoCloseable {
         }
         return 0; // AudioRecord timestamps are optional; never invent a capture timestamp.
     }
-    private static void clear(ByteBuffer buffer) { buffer.clear();for(int i=0;i<buffer.capacity();i++)buffer.put(i,(byte)0); }
+    private static void clear(ByteBuffer buffer) {
+        buffer.clear();
+        while(buffer.hasRemaining()) buffer.put(SILENCE,0,Math.min(SILENCE.length,buffer.remaining()));
+        buffer.rewind();
+    }
     private void fail() {
         synchronized(this) { if(closed||failureReported)return;failureReported=true;unavailableReason="unavailable"; }
         close();failed.run();
@@ -72,16 +78,27 @@ final class PlaybackAudioSession implements AutoCloseable {
         if(!closed||!stopComplete||readers!=0||released||recorder==null)return;
         released=true;recorder.release();
     }
-    static Pacer realtimePacer() {
-        return new Pacer() {
-            private long next;
-            public void awaitFrame() {
-                long now=System.nanoTime();
-                if(next==0||now-next>100_000_000L)next=now;
-                long remaining;
-                while((remaining=next-System.nanoTime())>0&&!Thread.currentThread().isInterrupted())LockSupport.parkNanos(remaining);
-                next=Math.max(next,System.nanoTime())+10_000_000L;
+    static Pacer realtimePacer() { return new AudioClock(System::nanoTime, LockSupport::parkNanos); }
+
+    static final class AudioClock implements Pacer {
+        private static final long PERIOD = 10_000_000L;
+        private final java.util.function.LongSupplier clock;
+        private final java.util.function.LongConsumer sleep;
+        private long next;
+        AudioClock(java.util.function.LongSupplier clock, java.util.function.LongConsumer sleep) {
+            this.clock = clock;
+            this.sleep = sleep;
+        }
+        public void awaitFrame() {
+            long now = clock.getAsLong();
+            if (next == 0 || now - next >= 2 * PERIOD) next = now;
+            while (next > now && !Thread.currentThread().isInterrupted()) {
+                sleep.accept(next - now);
+                now = clock.getAsLong();
             }
-        };
+            // Keep the sample clock anchored across small scheduling delays. After a
+            // long suspension restart once instead of bursting obsolete frames.
+            next = (now - next >= 2 * PERIOD ? now : next) + PERIOD;
+        }
     }
 }

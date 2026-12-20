@@ -163,7 +163,7 @@ public final class ScreenCaptureService extends Service {
                 // Reuse the ScreenCapturer's projection. Redeeming its consent Intent twice fails on Android 14+.
                 () -> {
                     if(Build.VERSION.SDK_INT<29)throw new UnsupportedOperationException("Playback audio requires Android 10");
-                    return new AndroidPlaybackRecorder(this,capturer.getMediaProjection());
+                    return new BufferedPlaybackRecorder(new AndroidPlaybackRecorder(this,capturer.getMediaProjection()));
                 },
                 () -> postAudioFailure(id),PlaybackAudioSession.realtimePacer());
             audioInput.set(playbackAudio);

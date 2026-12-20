@@ -7,7 +7,7 @@ function fixture(original: number | null = null) {
   vi.useFakeTimers();
   const record = {
     id: 'mic', type: 'inbound-rtp', kind: 'audio', ssrc: 101, timestamp: 0, packetsReceived: 0, packetsLost: 0,
-    totalSamplesReceived: 0, concealedSamples: 0, silentConcealedSamples: 0, packetsDiscarded: 0, jitter: 0.004
+    totalSamplesReceived: 0, concealedSamples: 0, silentConcealedSamples: 0, concealmentEvents: 0, packetsDiscarded: 0, jitter: 0.004
   };
   const report = () => new Map([['mic', {...record}], ['other', {...record, kind:'video', jitter:.6}]]) as unknown as RTCStatsReport;
   const receiver = {jitterBufferTarget:original, getStats:vi.fn(async()=>report())};
@@ -54,6 +54,21 @@ describe('remote speech', () => {
     expect(receiver.jitterBufferTarget).toBeGreaterThan(40);
     for (let n=0; n<20; n++) await tick(10,9600);
     expect(receiver.jitterBufferTarget).toBeLessThanOrEqual(140);
+    stop();
+  });
+
+  it('responds to frequent short gaps and raises the target for severe jitter only while needed', async () => {
+    const {receiver,record,tick,stop} = fixture();
+    await tick();
+    record.concealmentEvents += 5;
+    await tick(0,300);
+    expect(receiver.jitterBufferTarget).toBe(140);
+    record.jitter = .171;
+    await tick();
+    expect(receiver.jitterBufferTarget).toBe(220);
+    record.jitter = .005;
+    for (let i=0; i<36;i++) await tick();
+    expect(receiver.jitterBufferTarget).toBe(40);
     stop();
   });
 
