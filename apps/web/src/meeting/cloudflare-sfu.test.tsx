@@ -1,4 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { NATIVE_RTP_PROTOCOL } from '@meeting/contracts';
+import { registerNativeCaptureTrack } from './native-capture.js';
+import { ApiRequestError } from '../api/client.js';
 import { CloudflareScreenSession, createCloudflareScreenApi, type CloudflareScreenApi } from './cloudflare-sfu.js';
 
 class Track extends EventTarget {
@@ -37,6 +40,133 @@ function setup(configure: (pc: Pc) => void = () => {}) {
   return { pcs, api, create };
 }
 afterEach(() => vi.unstubAllGlobals());
+
+class NativeSocket extends EventTarget {
+  protocol = NATIVE_RTP_PROTOCOL;
+  readyState = 1; bufferedAmount = 0;
+  start?: Record<string, unknown>;
+  close = vi.fn(() => { this.readyState = 3; this.dispatchEvent(new Event('close')); });
+  emit(data: object) { this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(data) })); }
+  send(raw: string | ArrayBuffer) {
+    if (typeof raw !== 'string') return;
+    const message = JSON.parse(raw);
+    if (message.type === 'start') {
+      this.start = message;
+      this.emit({ type: 'offer', sdp: nativeSdp(message.codec) });
+      this.emit({ type: 'candidate', candidate: { candidate: 'candidate:1 1 UDP 123 192.0.2.1 3456 typ host', sdpMLineIndex: 0 } });
+      this.emit({ type: 'candidate', candidate: null });
+    }
+  }
+  connect() {
+    this.emit({ type: 'state', connectionState: 'connected', iceConnectionState: 'completed', iceGatheringState: 'complete' });
+    this.emit({ type: 'gpu-stats', capturedFrames: 72, encodedFrames: 66, encodedBytes: 8000 });
+    this.emit({ type: 'video-progress', runningTimeUs: 100 });
+  }
+}
+const nativeSdp = (codec: string) => `v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=mid:video0\r\na=rtpmap:96 ${codec.toUpperCase()}/90000\r\n`;
+function nativeSetup(platform?: 'android') {
+  const { api, pcs, create } = setup();
+  const sockets: NativeSocket[] = [], video = new Track('video');
+  registerNativeCaptureTrack(video as unknown as MediaStreamTrack, {
+    codecs: ['av1', 'h265', 'h264'], signal: new AbortController().signal, platform,
+    open() {
+      const socket = new NativeSocket(); sockets.push(socket);
+      queueMicrotask(() => socket.dispatchEvent(new Event('open')));
+      return socket;
+    }
+  });
+  const error = vi.fn(), session = create(vi.fn(), error);
+  const publish = (codec: 'auto' | 'h264' | 'vp8' = 'auto') => session.publish(new Stream([video]) as unknown as MediaStream,
+    { nativeCapture: true, codec, encodingEngine: 'native-hevc-first', maxBitrate: 20_000_000, frameRate: 60, degradationPreference: 'maintain-resolution' });
+  const allocation = (codec: string) => ({ sessionId: codec, shareId: 'share', sessionDescription: { type: 'answer' as const, sdp: nativeSdp(codec) },
+    tracks: [{ kind: 'video' as const, mid: 'video0', trackName: 'screen' }] });
+  vi.mocked(api.publish).mockResolvedValue(allocation('h265'));
+  return { api, session, publish, sockets, pcs, video, error, allocation };
+}
+describe('Windows Cloudflare RTP publication', () => {
+  it('gathers one HEVC offer and announces it only after connection and new RTP progress', async () => {
+    const { api, session, publish, sockets, pcs, video, error } = nativeSetup();
+    const started = publish();
+    await vi.waitFor(() => expect(api.publish).toHaveBeenCalledOnce());
+    expect(sockets[0].start).toMatchObject({ codec: 'h265', audio: false, maxBitrate: 20_000_000, remoteControl: false });
+    expect(api.publish).toHaveBeenCalledWith({ tracks: [{ kind: 'video', mid: 'video0' }],
+      sessionDescription: { type: 'offer', sdp: expect.stringContaining('a=candidate:1 1 UDP') } });
+    expect(api.ready).not.toHaveBeenCalled();
+    sockets[0].connect(); await started;
+    expect(api.ready).toHaveBeenCalledWith('h265'); expect(pcs).toHaveLength(0);
+    expect(await session.getQualitySource()).toMatchObject({ transport: 'cloudflare-sfu', nativeRtpStats: { capturedFrames: 72 },
+      actualVideo: { codec: 'H265', encoder: 'nvenc', mediaTransport: 'webrtc-rtp' } });
+    sockets[0].emit({ type: 'error', message: 'pipeline failure' });
+    expect(error).toHaveBeenCalledOnce();
+    await session.close();
+    expect(video.stop).not.toHaveBeenCalled(); expect(api.close).toHaveBeenCalledWith('h265');
+  });
+  it('retires a rejected HEVC allocation before trying H264, then falls back to browser', async () => {
+    const { api, session, publish, sockets, pcs, allocation } = nativeSetup();
+    vi.mocked(api.publish).mockResolvedValueOnce({ ...allocation('h265'), sessionDescription: { type: 'answer', sdp: 'v=0\r\nm=video 0 UDP/TLS/RTP/SAVPF 96\r\n' } })
+      .mockResolvedValueOnce(allocation('h264'));
+    const started = publish();
+    await vi.waitFor(() => expect(api.publish).toHaveBeenCalledTimes(2));
+    expect(api.close).toHaveBeenCalledWith('h265'); expect(sockets[0].close).toHaveBeenCalledOnce();
+    expect(sockets[1].start?.codec).toBe('h264');
+    sockets[1].emit({ type: 'error', message: 'no encoder' }); await started;
+    expect(api.close).toHaveBeenCalledWith('h264'); expect(pcs).toHaveLength(1);
+    expect(api.ready).toHaveBeenCalledOnce();
+    await session.close();
+  });
+  it('cleans up a late allocation on stop without opening fallback or stopping the source', async () => {
+    const { api, session, publish, sockets, pcs, video, allocation } = nativeSetup();
+    let finish!: () => void;
+    vi.mocked(api.publish).mockImplementation(() => new Promise(resolve => { finish = () => resolve(allocation('h264')); }));
+    const started = publish('h264');
+    await vi.waitFor(() => expect(api.publish).toHaveBeenCalledOnce());
+    expect(sockets[0].start?.codec).toBe('h264');
+    const closing = session.close(); finish(); await Promise.all([closing, started]);
+    expect(api.close).toHaveBeenCalledWith('h264'); expect(api.ready).not.toHaveBeenCalled();
+    expect(pcs).toHaveLength(0); expect(video.stop).not.toHaveBeenCalled();
+  });
+  it.each(['android', 'vp8'] as const)('keeps %s on the browser route', async mode => {
+    const { session, publish, sockets, pcs } = nativeSetup(mode === 'android' ? mode : undefined);
+    await publish(mode === 'vp8' ? mode : 'auto');
+    expect(sockets).toHaveLength(0); expect(pcs).toHaveLength(1);
+    await session.close();
+  });
+  it('does not retry an authorization failure with another codec or browser', async () => {
+    const { api, session, publish, sockets, pcs } = nativeSetup();
+    vi.mocked(api.publish).mockRejectedValueOnce(new ApiRequestError('revoked', 403));
+    await expect(publish()).rejects.toThrow('revoked');
+    expect(sockets).toHaveLength(1); expect(pcs).toHaveLength(0);
+    expect(sockets[0].close).toHaveBeenCalledOnce();
+    await session.close();
+  });
+  it('includes late ICE events queued behind gathering complete and ignores pre-connection progress', async () => {
+    const { api, session, publish, sockets } = nativeSetup();
+    const started = publish();
+    await vi.waitFor(() => expect(sockets).toHaveLength(1), { interval: 5 });
+    sockets[0].emit({ type: 'candidate', candidate: { candidate: 'candidate:2 1 UDP 456 192.0.2.2 3478 typ relay', sdpMLineIndex: 0 } });
+    sockets[0].emit({ type: 'video-progress', runningTimeUs: 10 });
+    await vi.waitFor(() => expect(api.publish).toHaveBeenCalledOnce());
+    expect(api.publish).toHaveBeenCalledWith(expect.objectContaining({
+      sessionDescription: { type: 'offer', sdp: expect.stringContaining('a=candidate:2 1 UDP') } }));
+    sockets[0].emit({ type: 'state', connectionState: 'connected', iceConnectionState: 'connected', iceGatheringState: 'complete' });
+    await Promise.resolve(); expect(api.ready).not.toHaveBeenCalled();
+    sockets[0].emit({ type: 'video-progress', runningTimeUs: 20 });
+    await started; await session.close();
+  });
+  it('prefers supported HEVC, then H264 before AV1 in desktop browser auto mode', async () => {
+    const h265 = { mimeType: 'video/H265', clockRate: 90000, sdpFmtpLine: 'profile-id=1;tier-flag=0' };
+    const h264 = { mimeType: 'video/H264', clockRate: 90000, sdpFmtpLine: 'packetization-mode=1' };
+    const av1 = { mimeType: 'video/AV1', clockRate: 90000 };
+    vi.stubGlobal('RTCRtpSender', { getCapabilities: () => ({ codecs: [av1, h264, h265] }) });
+    vi.stubGlobal('navigator', { mediaCapabilities: { encodingInfo: async () => ({ supported: true, powerEfficient: true, smooth: true }) } });
+    const { create, pcs } = setup();
+    const session = create();
+    await session.publish(new Stream([new Track('video')]) as unknown as MediaStream,
+      { codec: 'auto', preferCloudflareHevc: true, maxBitrate: 10000000, frameRate: 60, degradationPreference: 'maintain-resolution' });
+    expect(pcs[0].transceivers[0].setCodecPreferences).toHaveBeenCalledWith([h265, h264, av1]);
+    await session.close();
+  });
+});
 
 describe('Cloudflare native screen session', () => {
   it.each([false, true])('applies bounded native SDP hints to Cloudflare local and remote descriptions only for native capture (%s)', async nativeCapture => {

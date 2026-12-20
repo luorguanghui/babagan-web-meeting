@@ -423,6 +423,7 @@ export interface HybridScreenSharePublisherDependencies {
 
 export interface ScreenSharePublishOptions {
   nativeCapture?: boolean;
+  preferCloudflareHevc?: boolean;
   encodingPreference?: 'hardware' | 'compatible';
   encodingEngine?: ScreenEncodingEngine;
   maxBitrate: number;

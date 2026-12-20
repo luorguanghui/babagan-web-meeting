@@ -177,6 +177,7 @@ function StatsSection({ title, stats, actualVideo, sender = false }: {
     [t('stats.renderedFps'), sender ? undefined : format(stats.renderedFramesPerSecond)],
     [t(sender ? 'stats.actualOutgoing' : 'stats.actualIncoming'), unit(stats.bitrateMbps, 'Mbps')],
     [t('stats.encoderTarget'), sender ? unit(stats.encoderTargetBitrateMbps, 'Mbps') : undefined],
+    [t('stats.moq.encodedVideo'), sender ? unit(stats.encoderOutputMbps, 'Mbps') : undefined],
     [t('stats.packetLoss'), format(stats.packetsLost)],
     [t('stats.rtt'), unit(stats.roundTripTimeMs, 'ms')],
     [t('stats.droppedFrames'), format(stats.framesDropped)],

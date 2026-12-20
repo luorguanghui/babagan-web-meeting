@@ -7,6 +7,7 @@ import { P2pViewerController } from './p2p-viewer-controller.js';
 import { RemoteControlViewer } from './remote-control-viewer.js';
 import { advertiseRemoteControl, advertiseRemoteCursor, advertiseRemoteMotion, hasRemoteCursor } from './remote-control-protocol.js';
 import * as clientState from '../client/client-host.js';
+import { CloudflareScreenSession, type CloudflareScreenApi } from './cloudflare-sfu.js';
 
 afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
@@ -42,6 +43,44 @@ function fakeHost(rejectSurface = false, readStats?: () => Record<string, unknow
 }
 
 const hevcOffer = 'v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=rtpmap:96 H265/90000\r\na=sendonly\r\n';
+
+test('keeps a rejected browser HEVC subscription on the same Cloudflare session using Windows playback', async () => {
+  const { host, commands, emit, watchers } = fakeHost();
+  vi.spyOn(clientState, 'getClientSnapshot').mockReturnValue({
+    ...clientState.getClientSnapshot(), host,
+    info: { protocol: 1, platform: 'windows', appVersion: '0.1.93', screenCapture: true, systemAudio: false, nativeScreenReceiver: 1 }
+  });
+  vi.stubGlobal('MediaStream', class {});
+  vi.stubGlobal('RTCIceCandidate', class { constructor(init: RTCIceCandidateInit) { Object.assign(this, init); } });
+  const browser = Object.assign(new EventTarget(), {
+    getConfiguration: () => ({ iceServers: [] }), close: vi.fn(), setRemoteDescription: vi.fn(),
+    createAnswer: () => ({ type: 'answer', sdp: 'v=0\r\nm=video 0 UDP/TLS/RTP/SAVPF 0\r\n' })
+  });
+  const api: CloudflareScreenApi = {
+    subscribe: vi.fn(async () => ({ sessionId: 'rx', shareId: 'test', sessionDescription: { type: 'offer' as const, sdp: hevcOffer },
+      tracks: [{ kind: 'video' as const, mid: '0', trackName: 'screen' }] })),
+    publish: vi.fn(), ready: vi.fn(), answer: vi.fn(async () => {}), close: vi.fn(async () => {})
+  };
+  const onStream = vi.fn();
+  const session = new CloudflareScreenSession({ api, createPeerConnection: () => browser as unknown as RTCPeerConnection,
+    fetchIceServers: async () => [], onStream });
+  const pending = session.subscribe({ sessionId: 'pub', shareId: 'test', sharerName: 'Ada', sharerIdentity: 'Ada',
+    tracks: [{ kind: 'video', trackName: 'screen' }] });
+  await vi.waitFor(() => expect(commands.some(c => c.type === 'local')).toBe(true));
+  emit({ data: { type: 'state', gathering: 'complete', ice: 'connected', connection: 'connected' } });
+  emit({ data: { type: 'candidate', candidate: { candidate: 'candidate:1 1 UDP 123 192.0.2.1 3456 typ host', sdpMLineIndex: 0 } } });
+  await pending;
+  expect(api.subscribe).toHaveBeenCalledOnce();
+  expect(api.answer).toHaveBeenCalledWith('rx', { type: 'answer', sdp: expect.stringContaining('a=candidate:1 1 UDP') });
+  expect(browser.close).toHaveBeenCalledOnce();
+  expect(onStream).not.toHaveBeenCalled();
+  emit({ data: { type: 'video', width: 1920, height: 1080 } });
+  expect(onStream).toHaveBeenCalledOnce();
+  expect((await session.getQualitySource())?.report?.get('video')).toMatchObject({ framesDecoded: 37 });
+  expect(commands.map(c => c.type)).toEqual(['offer', 'answer', 'local', 'stats']);
+  await session.close();
+  expect(api.close).toHaveBeenCalledWith('rx'); expect(watchers.size).toBe(0);
+});
 
 test('forwards 60 distinct drag positions while native motion replies take 30 ms', async () => {
   vi.useFakeTimers();

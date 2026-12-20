@@ -79,6 +79,7 @@ export interface NativeRtpEvents {
   candidate(candidate: NativeRtpCandidate | null): void;
   state(state: NativeRtpState): void;
   error(message: string): void;
+  videoProgress?(): void;
   videoStats?(stats: NativeRtpVideoStats): void;
 }
 
@@ -337,6 +338,7 @@ export class NativeRtpPeer {
       }
       case 'video-progress':
         this.videoRunningTimeUs = counter(message.runningTimeUs);
+        if (this.videoRunningTimeUs !== undefined) this.events.videoProgress?.();
         break;
       case 'rtp-loss-window': {
         const window = message.window;

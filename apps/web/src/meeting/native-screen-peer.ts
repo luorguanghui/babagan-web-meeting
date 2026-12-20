@@ -149,7 +149,10 @@ export class NativeScreenPeer extends EventTarget implements ViewerControlPeer {
       case 'error': this.fail(); break;
       case 'state': {
         const previousIce = this.iceConnectionState;
-        if (typeof message.gathering === 'string') this.iceGatheringState = message.gathering as RTCIceGatheringState;
+        if (typeof message.gathering === 'string' && this.iceGatheringState !== message.gathering) {
+          this.iceGatheringState = message.gathering as RTCIceGatheringState;
+          this.dispatchEvent(new Event('icegatheringstatechange'));
+        }
         if (typeof message.ice === 'string') this.iceConnectionState = message.ice as RTCIceConnectionState;
         if (typeof message.connection === 'string' && message.connection !== this.connectionState) {
           this.connectionState = message.connection as RTCPeerConnectionState;

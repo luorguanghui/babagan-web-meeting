@@ -1996,6 +1996,38 @@ describe('P2P-first screen sharing in the room', () => {
     expect(screen.getByRole('combobox', { name: 'Screen capture' })).toHaveValue('browser');
   });
 
+  it('defaults Windows Cloudflare to HEVC and 20 Mbps at 60 fps, keeping P2P and manual choices separate', async () => {
+    sessionStorage.setItem('babagan.native-capture', JSON.stringify({ port: 25191, token: 'a'.repeat(43) }));
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).endsWith('/screen-sfu')) return Response.json({ available: true, publication: null });
+      if (String(input).includes('/ice-servers')) return Response.json({ iceServers: [], turnProvider: 'coturn' });
+      return new Response(null, { status: 204 });
+    }));
+    renderP2pRoom({ meetingApi: authorizedMeetingApi(), createSignalingClient: fakeSignalingClient().factory,
+      shareControllerFactory: fakeShareControllerFactory });
+    await userEvent.click(screen.getByRole('button', { name: 'Screen sharing settings' }));
+    await userEvent.click(screen.getByText('Advanced settings'));
+    const engine = screen.getByLabelText('Screen encoding engine');
+    const transport = screen.getByLabelText('Screen-share transport');
+    const bitrate = screen.getByLabelText('Maximum screen-share bitrate');
+    expect(engine).toHaveValue('native-auto');
+    await userEvent.selectOptions(transport, 'cloudflare-sfu');
+    expect(engine).toBeEnabled(); expect(engine).toHaveValue('native-hevc-first');
+    expect(bitrate).toHaveValue('20000000');
+    await userEvent.selectOptions(transport, 'p2p');
+    expect(engine).toHaveValue('native-auto'); expect(bitrate).toHaveValue('10000000');
+    await userEvent.selectOptions(bitrate, '8000000');
+    await userEvent.selectOptions(transport, 'cloudflare-sfu');
+    expect(bitrate).toHaveValue('8000000');
+    await userEvent.selectOptions(screen.getByLabelText('Screen-share codec'), 'h264');
+    expect(engine).toHaveValue('native-auto');
+    expect(screen.getByRole('option', { name: 'NVENC (H.264)' })).toBeVisible();
+    await userEvent.selectOptions(engine, 'browser');
+    expect(engine).toHaveValue('browser');
+    await userEvent.selectOptions(transport, 'p2p');
+    expect(engine).toHaveValue('native-auto');
+  });
+
   it('does not raise the cap when changing quality, transport or roster', async () => {
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
       if (String(input).endsWith('/screen-sfu')) return Response.json({ available: true, publication: null });

@@ -74,14 +74,14 @@ export async function setScreenVideoEncoding(sender: RTCRtpSender, limits: RTCRt
 
 export async function applyBrowserVideoCodecPreference(
   transceiver: RTCRtpTransceiver, options: ScreenSharePublishOptions,
-  preference: BrowserEncodingPreference, settings: MediaTrackSettings, transport?: 'p2p'
+  preference: BrowserEncodingPreference, settings: MediaTrackSettings, transport?: 'p2p' | 'cloudflare-hevc'
 ): Promise<NativeAutoCodecSelection | undefined> {
   const capabilities = typeof RTCRtpSender !== 'undefined' ? RTCRtpSender.getCapabilities?.('video')?.codecs : undefined;
-  const nativeAuto = options.nativeCapture === true && options.codec === 'auto';
+  const nativeAuto = (options.nativeCapture === true || transport === 'cloudflare-hevc') && options.codec === 'auto';
   if ((nativeAuto || (preference === 'hardware' && options.codec === 'h264')) && capabilities?.length
     && typeof transceiver.setCodecPreferences === 'function') {
-    const allowHevc = nativeAuto && transport === 'p2p';
-    const preferHevc = nativeAuto && options.encodingEngine === 'native-hevc-first';
+    const allowHevc = nativeAuto && (transport === 'p2p' || transport === 'cloudflare-hevc');
+    const preferHevc = nativeAuto && (options.encodingEngine === 'native-hevc-first' || transport === 'cloudflare-hevc');
     const candidates = capabilities.filter(c => {
       const type = c.mimeType.toLowerCase();
       if (type === 'video/av1' || type === 'video/vp8') return nativeAuto;

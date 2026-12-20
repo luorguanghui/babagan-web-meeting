@@ -479,7 +479,7 @@ function readNativePipeline(current: NativeStats['pipeline'], previous: NativeSt
   };
 }
 
-function readNativeRtpQuality(current: NativeRtpVideoStats, previous?: NativeRtpVideoStats): ScreenShareRtcQuality {
+export function readNativeRtpQuality(current: NativeRtpVideoStats, previous?: NativeRtpVideoStats): ScreenShareRtcQuality {
   // The sidecar publishes about once per second. A short delivery burst can
   // carry buffered samples and cannot establish a trustworthy frame interval.
   const elapsed = previous && current.at - previous.at;

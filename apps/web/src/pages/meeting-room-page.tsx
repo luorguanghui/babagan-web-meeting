@@ -12,7 +12,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { X } from 'lucide-react';
 import { useAndroidAudioRoutes } from '../client/android-audio-routes.js';
-import { readScreenBitrate, saveScreenBitrate } from '../meeting/screen-bitrate-preference.js';
+import { readSavedScreenBitrate, saveScreenBitrate } from '../meeting/screen-bitrate-preference.js';
 
 import { ApiRequestError, apiNoContent, apiRequest } from '../api/client.js';
 import { resolveActiveSharer } from '../meeting/active-share.js';
@@ -96,7 +96,7 @@ import { useMeetingExitGuard } from '../meeting/use-meeting-exit-guard.js';
 import { useMeetingMediaSession } from '../meeting/use-meeting-media-session.js';
 import { hasScreenVideoStats, summarizeWebRtcStats, type WebRtcStatsSnapshot } from '../meeting/webrtc-stats.js';
 import type { ProjectStats } from '../meeting/software-media/encoder.js';
-import { readActualScreenVideo, ScreenShareQualityRecorder, type ScreenQualitySource } from '../meeting/screen-share-quality.js';
+import { readActualScreenVideo, readNativeRtpQuality, ScreenShareQualityRecorder, type ScreenQualitySource } from '../meeting/screen-share-quality.js';
 import { nativeScreenFor } from '../meeting/native-screen-peer.js';
 import {
   readViewerTransportPreference,
@@ -319,13 +319,19 @@ export function MeetingRoomPage({
   const cfRelayRequestedRef = useRef(false);
   const androidSender = isAndroidClient && clientInfo?.androidScreenSender === 1;
   const [selectedEngine, setScreenEncodingEngine] = useState<ScreenEncodingEngine>();
-  const screenEncodingEngine = isAndroidClient && screenCodec === 'vp8' ? 'browser'
+  const [cfBrowserEncoding, setCfBrowserEncoding] = useState(false);
+  const windowsSfu = screenSourceTransport === 'cloudflare-sfu' && !isAndroidClient && Boolean(isWindowsClient || nativeCaptureConnection);
+  const screenEncodingEngine = windowsSfu
+    ? cfBrowserEncoding || screenCodec === 'vp8' || !nativeCaptureEnabled ? 'browser'
+      : screenCodec === 'auto' ? 'native-hevc-first' : 'native-auto'
+    : isAndroidClient && screenCodec === 'vp8' ? 'browser'
     : selectedEngine ?? (androidSender || isWindowsClient || nativeCaptureConnection ? 'native-auto' : 'browser');
   const [browserEncodingPreference, setBrowserEncodingPreference] = useState<'hardware' | 'compatible'>('hardware');
   const browserEncodingPreferenceRef = useRef<'hardware' | 'compatible'>('hardware');
   const [projectMediaError, setProjectMediaError] = useState<string>();
-  const [screenBitrate, setScreenBitrate] = useState<ScreenShareBitrate>(() => readScreenBitrate());
+  const [savedBitrate, setScreenBitrate] = useState<ScreenShareBitrate | undefined>(readSavedScreenBitrate);
   const [screenQuality, setScreenQuality] = useState<ScreenShareQuality>((nativeCaptureConnection || isWindowsClient) && !isAndroidClient ? 'motion' : screenShareDefaultQuality);
+  const screenBitrate = savedBitrate ?? (windowsSfu && (screenQuality === 'motion' || screenQuality === 'detail60') ? 20_000_000 : 10_000_000);
   const [screenState, setScreenState] = useState<ScreenShareState>({ status: 'idle' });
   const screenQualityRecorder = useRef<ScreenShareQualityRecorder | undefined>(undefined);
   const screenPlaybackRef = useRef<HTMLVideoElement>(null);
@@ -548,7 +554,7 @@ export function MeetingRoomPage({
             }
           });
           const session = cfRef.current.createSession(); cfPublisherRef.current = session;
-          await session.publish(stream, { ...options, encodingEngine: 'browser' }, browserEncodingPreferenceRef.current);
+          await session.publish(stream, { ...options, preferCloudflareHevc: !isAndroidClient }, browserEncodingPreferenceRef.current);
           return;
         }
         const hybrid = new HybridScreenSharePublisher({
@@ -602,7 +608,7 @@ export function MeetingRoomPage({
         if (hybrid) await hybrid.release(stream);
       }
     }
-  }), [chooseUnrestrictedSystemAudio, resolveSystemAudioDecision, controller, createShareController, getDisplayMedia, join.participantIdentity, meetingApi, slug, supportsOwnAudioRestriction, nativeCaptureConnection, nativeDisplayConsent, nativeDisplayPicker, clientHost, publishMoq, stopMoq, remoteHost]);
+  }), [chooseUnrestrictedSystemAudio, resolveSystemAudioDecision, controller, createShareController, getDisplayMedia, join.participantIdentity, meetingApi, slug, supportsOwnAudioRestriction, nativeCaptureConnection, nativeDisplayConsent, nativeDisplayPicker, clientHost, isAndroidClient, publishMoq, stopMoq, remoteHost]);
 
   useEffect(() => { screenShareRef.current = screenShare; }, [screenShare]);
   useEffect(() => {
@@ -1159,7 +1165,8 @@ export function MeetingRoomPage({
     setNativeBrowserFallback(false);
     try {
       if (screenState.status === 'sharing') await screenShare.stop();
-      else await screenShare.start(screenCodec, screenBitrate, screenQuality, screenSourceTransportRef.current === 'p2p' ? screenEncodingEngine : 'browser');
+      else await screenShare.start(screenCodec, screenBitrate, screenQuality,
+        screenSourceTransportRef.current === 'p2p' || windowsSfu ? screenEncodingEngine : 'browser');
     } catch (error) {
       if (error instanceof DOMException && error.name === 'AbortError') return;
       if (error instanceof ClientHostError) setNotice(t(error.code === 'unsupported' ? 'client.mobileShareUnsupported' : 'client.captureFailed'));
@@ -1313,6 +1320,7 @@ export function MeetingRoomPage({
     let cancelled = false;
     let pending = false;
     let previous: WebRtcStatsSnapshot | undefined;
+    let previousNative: ScreenQualitySource | undefined;
     const peerSources = async (): Promise<ScreenQualitySource[]> => {
       const share = p2pShareRef.current;
       if (!share) return [];
@@ -1357,10 +1365,19 @@ export function MeetingRoomPage({
       try {
         const links = await activeSources().catch(() => []);
         if (cancelled) return;
-        const reports = links.flatMap(source => source.report ? [source.report] : []);
+        const native = qualitySender && links[0]?.transport === 'cloudflare-sfu' && links[0].actualVideo?.encoder === 'nvenc'
+          ? links[0] : undefined;
+        const reports = native ? [] : links.flatMap(source => source.report ? [source.report] : []);
         previous = summarizeWebRtcStats(reports, previous, at);
+        if (native?.nativeRtpStats) {
+          const rtc = readNativeRtpQuality(native.nativeRtpStats, previousNative?.key === native.key ? previousNative.nativeRtpStats : undefined);
+          previous.sender = { sourceFramesPerSecond: rtc.sourceFps, encodedFramesPerSecond: rtc.encodedFps,
+            encoderOutputMbps: rtc.encoderOutputMbps, encoderTargetBitrateMbps: rtc.encoderTargetMbps,
+            availableOutgoingBitrateMbps: rtc.availableOutgoingMbps };
+        }
+        previousNative = native;
         setScreenStats(previous);
-        const primary = links.find(source => source.report
+        const primary = native ?? links.find(source => source.report
           && hasScreenVideoStats(source.report, qualitySender ? 'outbound-rtp' : 'inbound-rtp'))
           ?? links.find(source => source.actualVideo || source.project);
         setActualScreenVideo(primary && readActualScreenVideo(primary, qualitySender ? 'sender' : 'viewer', previous));
@@ -1481,7 +1498,7 @@ export function MeetingRoomPage({
     systemAudioEnabled: androidSystemAudioEnabled,
     onSystemAudioChange: isAndroidClient ? setAndroidSystemAudioEnabled : undefined,
     onNativeCaptureChange: (enabled) => { nativeCaptureEnabledRef.current = enabled; setNativeCaptureEnabled(enabled); },
-    onScreenEncodingEngineChange: setScreenEncodingEngine,
+    onScreenEncodingEngineChange: windowsSfu ? engine => setCfBrowserEncoding(engine === 'browser') : setScreenEncodingEngine,
     screenBitrate,
     screenQuality,
     screenShareTurnProvider,
@@ -1498,7 +1515,7 @@ export function MeetingRoomPage({
     onParticipantAudioVolumeChange: (identity, volume) => controller.setParticipantAudioVolume(identity, volume / 100),
     onScreenCodecChange: codec => {
       setScreenCodec(codec);
-      if (codec !== 'auto' && screenEncodingEngine === 'native-hevc-first') setScreenEncodingEngine('native-auto');
+      if (codec !== 'auto' && selectedEngine === 'native-hevc-first') setScreenEncodingEngine('native-auto');
     },
     onScreenBitrateChange: (bitrate) => {
       saveScreenBitrate(bitrate);

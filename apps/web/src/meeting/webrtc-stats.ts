@@ -66,6 +66,7 @@ export interface WebRtcMediaStats {
   availableOutgoingBitrateMbps?: number;
   /** Encoder-reported instantaneous target; distinct from the RTC estimate. */
   encoderTargetBitrateMbps?: number;
+  encoderOutputMbps?: number;
   packetsDiscardedOnSend?: number;
   selectedCandidateType?: string;
   selectedCandidateAddressFamily?: 'IPv4' | 'IPv6';

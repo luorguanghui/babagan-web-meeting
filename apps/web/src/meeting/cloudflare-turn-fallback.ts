@@ -16,7 +16,10 @@ export class CloudflareTurnFallback {
     const operation = this.tail.then(async () => {
       if (this.closed || !this.requested.has(identity)) return;
       const controller = this.controller ??= this.deps.createController();
-      await controller.start(this.deps.stream, { ...this.deps.options, encodingEngine: 'browser' }, [{ identity, nickname: identity }]);
+      const { options } = this.deps;
+      // A viewer may be here because its browser cannot decode the shared HEVC stream.
+      const codec = options.encodingEngine === 'native-hevc-first' && options.codec === 'auto' ? 'h264' : options.codec;
+      await controller.start(this.deps.stream, { ...options, codec, encodingEngine: 'browser' }, [{ identity, nickname: identity }]);
       if (this.closed || !this.requested.has(identity)) controller.handleViewerLeft(identity);
     }).catch(() => { this.requested.delete(identity); });
     this.tail = operation;
