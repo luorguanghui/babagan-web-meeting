@@ -73,6 +73,13 @@ final class ScreenSenderStats {
         return !localType.isEmpty() && !remoteType.isEmpty() && !"relay".equals(localType) && !"relay".equals(remoteType);
     }
 
+    ScreenOutputRecovery.Action checkOutput(ScreenOutputRecovery recovery, long now, long inputs, boolean connected) {
+        double rtt = decimal(selectedPair, "currentRoundTripTime");
+        if (rtt < 0) rtt = decimal(remoteVideo, "roundTripTime");
+        return recovery.observe(now, inputs, number(outbound,"framesSent"), number(outbound,"framesEncoded"),
+            number(outbound,"packetsSent"), connected, rtt, decimal(remoteAudio,"fractionLost"));
+    }
+
     void updateAudioBudget(ScreenAudioBudget budget, int cap, boolean audioActive) {
         if (outbound == null) return;
         double rtt = decimal(selectedPair, "currentRoundTripTime");

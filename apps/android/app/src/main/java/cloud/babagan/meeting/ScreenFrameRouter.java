@@ -14,6 +14,9 @@ final class ScreenFrameRouter implements CapturerObserver {
     private final CapturerObserver local;
     private final ArrayList<CapturerObserver> viewers = new ArrayList<>();
     private boolean started, previewOnly, visible = true;
+    private volatile long inputFrames;
+
+    long inputFrames() { return inputFrames; }
 
     ScreenFrameRouter(CapturerObserver local) { this.local = local; }
 
@@ -38,6 +41,7 @@ final class ScreenFrameRouter implements CapturerObserver {
 
     @Override public synchronized void onFrameCaptured(VideoFrame frame) {
         if (!started) return;
+        inputFrames++;
         for (int i = 0; i < viewers.size(); i++) viewers.get(i).onFrameCaptured(frame);
         // Keep full input for browser/SFU viewers even if the Activity is hidden.
         if (visible || !previewOnly || viewers.isEmpty()) local.onFrameCaptured(frame);

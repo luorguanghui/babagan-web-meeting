@@ -11,6 +11,15 @@ final class ScreenLinkRate {
 
     int limit(int allocation) { return Math.min(allocation, ceiling); }
 
+    // After input continues but no encoded frames are sent, relying on packet
+    // counts for every upshift makes the emergency cap self-perpetuating.
+    void probe(int allocation) {
+        ceiling = Math.min(allocation, Math.max(900_000, Math.min(ceiling, 1_500_000)));
+        damaged = false;
+        clean = 0;
+        repair = true;
+    }
+
     int frameRate(int configured) {
         if (!repair) return configured;
         return Math.min(configured, ceiling < 1_000_000 ? 24 : 30);
@@ -37,7 +46,18 @@ final class ScreenLinkRate {
             if (!same) { ceiling = INITIAL; repair = damaged = false; lastRefresh = -1; }
             return false;
         }
-        if (count < 8 && gaps < 3 && feedback < 3) return false;
+        if (count < 8 && gaps < 3 && feedback < 3) {
+            // A low-rate stream may produce fewer than eight packets per poll.
+            // Require repeated positive progress and fresh, healthy feedback.
+            if (repair && count > 0 && gaps == 0 && feedback == 0 && rtt > 0 && rtt < .2) {
+                if (++clean >= 4) {
+                    ceiling = Math.min(allocation, ceiling + Math.max(128_000, ceiling / 4));
+                    clean = 0;
+                    if (ceiling >= Math.min(4_000_000, allocation)) repair = false;
+                }
+            } else clean = 0;
+            return false;
+        }
         boolean heavy = gaps >= 5 && gaps >= count * .06 || feedback >= 10 && feedback >= count * .08;
         boolean loss = gaps >= 3 && gaps >= count * .012;
         boolean nackBurst = feedback >= 4 && feedback * 1000 >= 6 * dt && feedback >= count * .015;

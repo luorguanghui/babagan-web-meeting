@@ -15,6 +15,12 @@ final class ScreenRtpPeer implements PeerConnection.Observer {
     private final Consumer<JSONObject> emit;
     private final Runnable failed, refresh;
     private final ScreenLinkRate link = new ScreenLinkRate();
+    private final ScreenOutputRecovery recovery = new ScreenOutputRecovery();
+    private PeerConnectionFactory videoFactory;
+    private int captureWidth, captureHeight;
+    private int appliedPixels, appliedRate;
+    private double appliedScale = 1.0;
+    private boolean replacementProfile;
     private final List<IceCandidate> pending = new ArrayList<>();
     private PeerConnection peer;
     private RtpSender sender, audioSender;
@@ -65,6 +71,7 @@ final class ScreenRtpPeer implements PeerConnection.Observer {
             RtpTransceiver.RtpTransceiverDirection.SEND_ONLY, Collections.singletonList("babagan-screen"));
         // Creating a second track on the same source would still share the preview cap.
         captureRate = fps;
+        videoFactory = factory;
         videoSource = factory.createVideoSource(true);
         resize(width, height);
         videoTrack = factory.createVideoTrack("babagan-screen", videoSource);
@@ -75,6 +82,7 @@ final class ScreenRtpPeer implements PeerConnection.Observer {
         List<RtpCapabilities.CodecCapability> codecs = new ArrayList<>();
         for (RtpCapabilities.CodecCapability codec :
                 factory.getRtpSenderCapabilities(MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO).codecs) {
+            if ("h265".equals(codecName) && "H264".equalsIgnoreCase(codec.name)) recovery.enableCodecFallback();
             if (codecName.equalsIgnoreCase(codec.name) || "rtx".equalsIgnoreCase(codec.name)
                     || "red".equalsIgnoreCase(codec.name) || "ulpfec".equalsIgnoreCase(codec.name)) codecs.add(codec);
         }
@@ -101,7 +109,56 @@ final class ScreenRtpPeer implements PeerConnection.Observer {
     }
 
     void resize(int width, int height) {
-        if (!closed && videoSource != null) videoSource.adaptOutputFormat(width, height, captureRate);
+        captureWidth = width;
+        captureHeight = height;
+        if (!closed && videoSource != null) {
+            appliedPixels = 0;
+            adaptSource();
+        }
+    }
+
+    private void adaptSource() {
+        // Scale exactly once, before MediaCodec. Preserve the original aspect
+        // for either orientation and do not compound WebRTC's downscaling.
+        double scale = recovery.recovering() ? (replacementProfile ? 8.0 / 3 : 2.0) : link.scale();
+        int full = captureWidth * captureHeight;
+        int pixels = Math.max(Math.min(full, 320 * 180), (int)(full / (scale * scale)));
+        int rate = videoRate();
+        if (pixels == appliedPixels && rate == appliedRate) return;
+        int wide = Math.max(captureWidth, captureHeight), narrow = Math.min(captureWidth, captureHeight);
+        videoSource.adaptOutputFormat(new VideoSource.AspectRatio(wide,narrow), pixels,
+            new VideoSource.AspectRatio(narrow,wide), pixels, rate);
+        appliedPixels = pixels;
+        appliedRate = rate;
+        appliedScale = scale;
+    }
+
+    /** Replace only the video input of the existing transceiver. Peer, SSRC
+     * negotiation, audio, projection and the other viewers remain live. */
+    private void replaceVideoInput() {
+        VideoSource priorSource = videoSource;
+        VideoTrack priorTrack = videoTrack;
+        VideoSource replacement = videoFactory.createVideoSource(true);
+        VideoTrack track = null;
+        boolean installed = false;
+        try {
+            track = videoFactory.createVideoTrack("babagan-screen", replacement);
+            if (!sender.setTrack(track, false)) throw new IllegalStateException("Cannot replace video input");
+            installed = true;
+            frames.detach(priorSource.getCapturerObserver());
+            videoSource = replacement;
+            videoTrack = track;
+            replacementProfile = true;
+            appliedPixels = 0;
+            adaptSource();
+            frames.attach(replacement.getCapturerObserver());
+        } finally {
+            if (installed) { priorTrack.dispose(); priorSource.dispose(); }
+            else {
+                if (track != null) track.dispose();
+                replacement.dispose();
+            }
+        }
     }
 
     void command(JSONObject command) throws Exception {
@@ -153,10 +210,10 @@ final class ScreenRtpPeer implements PeerConnection.Observer {
         int video = videoLimit();
         Integer start = initialRate ? Integer.valueOf(sharingAudio ? Math.min(2_500_000, video) : video) : null;
         initialRate = false;
-        // An older implementation may decline the optional connection hint. The RTP
-        // sender still enforces the hard video cap in configure().
-        // Limit padding/probing as well as video. Allow space for audio and RTX.
-        int wire = Math.min(transportCap, video + Math.max(320_000, video / 5));
+        // Only a healthy-path recovery may expand probing headroom. Keep
+        // the audio guard and viewer allocation in force during congestion.
+        int headroom = recovery.recovering() ? 1_500_000 : 0;
+        int wire = Math.min(transportCap, Math.max(headroom, video + Math.max(320_000, video / 5)));
         peer.setBitrate(null, start, wire);
     }
 
@@ -174,19 +231,25 @@ final class ScreenRtpPeer implements PeerConnection.Observer {
     }
 
     private int videoLimit() { return link.limit(audioBudget.limit(budget.bitrate())); }
-    private int videoRate() { return link.frameRate(budget.frameRate()); }
+    private int videoRate() {
+        int rate = link.frameRate(budget.frameRate());
+        return recovery.recovering() ? Math.min(24,rate) : rate;
+    }
 
     private void configure() {
         RtpParameters parameters = sender.getParameters();
         if (parameters.encodings.isEmpty()) throw new IllegalStateException("Missing negotiated encoder");
-        // Motion profiles should shed pixels before pacing all the way down to single-digit fps.
-        parameters.degradationPreference = captureRate >= 60
-            ? RtpParameters.DegradationPreference.MAINTAIN_FRAMERATE
+        adaptSource();
+        // During manual repair, do not let a second adaptation loop repeatedly
+        // tear down and reconfigure the hardware encoder at smaller resolutions.
+        parameters.degradationPreference = appliedScale > 1.0
+            ? RtpParameters.DegradationPreference.MAINTAIN_FRAMERATE_AND_RESOLUTION
+            : captureRate >= 60 ? RtpParameters.DegradationPreference.MAINTAIN_FRAMERATE
             : RtpParameters.DegradationPreference.MAINTAIN_RESOLUTION;
         for (RtpParameters.Encoding encoding : parameters.encodings) {
             encoding.maxBitrateBps = videoLimit();
             encoding.maxFramerate = videoRate();
-            encoding.scaleResolutionDownBy = link.scale();
+            encoding.scaleResolutionDownBy = 1.0;
         }
         if (!sender.setParameters(parameters)) throw new IllegalStateException("Sender settings rejected");
     }
@@ -207,9 +270,24 @@ final class ScreenRtpPeer implements PeerConnection.Observer {
                     audioSender != null || MicrophoneService.isRequestedActive());
                 lastAudioCheck = now;
             }
-            if (videoLimit() != before) configureTransport();
-            if (videoLimit() != before || videoRate() != fps || link.scale() != scale) configure();
-            if (requestKey) refresh.run();
+            boolean wasRecovering = recovery.recovering();
+            ScreenOutputRecovery.Action repair = stats.checkOutput(recovery, now, frames.inputFrames(),
+                peer.connectionState() == PeerConnection.PeerConnectionState.CONNECTED);
+            if (repair == ScreenOutputRecovery.Action.FALLBACK) {
+                // The existing Android bridge retries native AVC after HEVC.
+                fail();
+                return;
+            }
+            boolean attempt = repair != ScreenOutputRecovery.Action.NONE;
+            if (attempt) {
+                link.probe(transportCap);
+                if (repair == ScreenOutputRecovery.Action.REPLACE_VIDEO) replaceVideoInput();
+                else replacementProfile = false;
+            }
+            if (videoLimit() != before || attempt || wasRecovering != recovery.recovering()) configureTransport();
+            if (attempt || wasRecovering != recovery.recovering() || videoLimit() != before
+                    || videoRate() != fps || link.scale() != scale) configure();
+            if (requestKey || attempt) refresh.run();
             state();
             if (stats.outbound != null) {
                 emit.accept(Json.object("type","rtc-stats","entries",stats.entries,
@@ -250,6 +328,7 @@ final class ScreenRtpPeer implements PeerConnection.Observer {
         if (peer != null) { peer.close(); peer.dispose(); peer = null; }
         if (videoTrack != null) { videoTrack.dispose(); videoTrack = null; }
         if (videoSource != null) { videoSource.dispose(); videoSource = null; }
+        videoFactory = null;
     }
 
     private class Sdp implements SdpObserver {
