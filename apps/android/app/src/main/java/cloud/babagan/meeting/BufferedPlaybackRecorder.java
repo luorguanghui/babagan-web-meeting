@@ -62,6 +62,8 @@ final class BufferedPlaybackRecorder implements PlaybackAudioSession.Recorder {
         return BYTES;
     }
 
+    @Override public int bufferedFrames() { return queue.size(); }
+
     @Override public void stop() {
         stopping = true;
         device.stop();
@@ -79,11 +81,16 @@ final class BufferedPlaybackRecorder implements PlaybackAudioSession.Recorder {
     }
 
     static final class Queue {
-        private static final int PREBUFFER = 3;
-        private final byte[][] blocks = new byte[8][BYTES];
+        // A device can deliver four 10 ms blocks together. Leave another
+        // four batches of space for a late read or a delayed SDK callback.
+        static final int PREBUFFER = 8;
+        static final int CAPACITY = 24;
+        private final byte[][] blocks = new byte[CAPACITY][BYTES];
         private final byte[] silence = new byte[BYTES];
-        private int first, count;
+        private int first, count, emptyReads;
         private boolean primed;
+
+        synchronized int size() { return count; }
 
         synchronized void offer(byte[] data) {
             if (count == blocks.length) {
@@ -96,12 +103,21 @@ final class BufferedPlaybackRecorder implements PlaybackAudioSession.Recorder {
         }
 
         synchronized void poll(ByteBuffer output) {
-            if (count == 0) primed = false;
-            if (count >= PREBUFFER) primed = true;
-            if (!primed) {
+            if (!primed && count >= PREBUFFER) {
+                // Capture starts before negotiation. Do not play back the
+                // time spent connecting, even when the queue is full.
+                first = (first + count - PREBUFFER) % blocks.length;
+                count = PREBUFFER;
+                primed = true;
+            }
+            if (!primed || count == 0) {
+                // A short underrun is already an increase in buffering.
+                // Re-priming for every late batch would insert a longer gap.
+                if (primed && ++emptyReads >= PREBUFFER) primed = false;
                 output.put(silence);
                 return;
             }
+            emptyReads = 0;
             output.put(blocks[first]);
             first = (first + 1) % blocks.length;
             count--;

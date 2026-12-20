@@ -30,7 +30,8 @@ final class AndroidPlaybackRecorder implements PlaybackAudioSession.Recorder {
         record=new AudioRecord.Builder().setAudioPlaybackCaptureConfig(capture)
             .setAudioFormat(new AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                 .setSampleRate(PlaybackAudioSession.SAMPLE_RATE).setChannelMask(AudioFormat.CHANNEL_IN_STEREO).build())
-            .setBufferSizeInBytes(Math.max(minimum*2,PlaybackAudioSession.FRAME_BYTES*4)).build();
+            .setBufferSizeInBytes(Math.max(minimum*2,
+                PlaybackAudioSession.FRAME_BYTES*BufferedPlaybackRecorder.Queue.CAPACITY)).build();
         if(record.getState()!=AudioRecord.STATE_INITIALIZED) { record.release();throw new IllegalStateException("Playback audio could not initialize"); }
     }
     public void start() { record.startRecording();if(record.getRecordingState()!=AudioRecord.RECORDSTATE_RECORDING)throw new IllegalStateException("Playback audio could not start"); }

@@ -5,9 +5,18 @@ import java.util.concurrent.locks.LockSupport;
 
 /** Session-owned PCM source, separate from Android and WebRTC for lifecycle tests. */
 final class PlaybackAudioSession implements AutoCloseable {
-    interface Recorder { void start(); int read(ByteBuffer buffer,int size); void stop(); void release(); }
+    interface Recorder {
+        void start();
+        int read(ByteBuffer buffer,int size);
+        default int bufferedFrames() { return 0; }
+        void stop();
+        void release();
+    }
     interface RecorderFactory { Recorder open(); }
-    interface Pacer { void awaitFrame(); }
+    interface Pacer {
+        void awaitFrame();
+        default void afterRead(int pending) {}
+    }
     static final int SAMPLE_RATE=48000, CHANNELS=2, FRAME_BYTES=1920;
     private static final byte[] SILENCE = new byte[FRAME_BYTES];
     private final Runnable failed;
@@ -51,6 +60,7 @@ final class PlaybackAudioSession implements AutoCloseable {
             }
             // A concurrent stop owns this session. Do not publish the read that it interrupted.
             if(!isActive())clear(buffer);
+            else pacer.afterRead(input.bufferedFrames());
         } catch(RuntimeException error) { fail();clear(buffer); }
         finally {
             if(input!=null) { synchronized(this) { readers--;releaseIfIdle(); } }
@@ -84,21 +94,42 @@ final class PlaybackAudioSession implements AutoCloseable {
         private static final long PERIOD = 10_000_000L;
         private final java.util.function.LongSupplier clock;
         private final java.util.function.LongConsumer sleep;
-        private long next;
+        private long next, last, earliest;
         AudioClock(java.util.function.LongSupplier clock, java.util.function.LongConsumer sleep) {
             this.clock = clock;
             this.sleep = sleep;
         }
         public void awaitFrame() {
             long now = clock.getAsLong();
-            if (next == 0 || now - next >= 2 * PERIOD) next = now;
-            while (next > now && !Thread.currentThread().isInterrupted()) {
-                sleep.accept(next - now);
+            if (next == 0) {
+                next = earliest = now;
+                last = now - PERIOD;
+            }
+            long due = Math.max(next, earliest);
+            while (due > now && !Thread.currentThread().isInterrupted()) {
+                sleep.accept(due - now);
                 now = clock.getAsLong();
             }
-            // Keep the sample clock anchored across small scheduling delays. After a
-            // long suspension restart once instead of bursting obsolete frames.
-            next = (now - next >= 2 * PERIOD ? now : next) + PERIOD;
+            // Bound catch-up over a pair of 10 ms blocks. A coarse scheduler
+            // may wake us 16 ms late. Sleeping again for the second block in
+            // that case would permanently drain slower than the device.
+            if (now - next >= (BufferedPlaybackRecorder.Queue.CAPACITY - BufferedPlaybackRecorder.Queue.PREBUFFER) * PERIOD)
+                next = now;
+            next += PERIOD;
+            earliest = last + PERIOD;
+            last = now;
+        }
+
+        public void afterRead(int pending) {
+            // A long callback pause can reset the clock with the queue full.
+            // Recover headroom without either dropping whole blocks or
+            // pushing the clock even earlier when already catching up.
+            // Preserve a four-block margin for batched hardware reads.
+            int extra = pending - (BufferedPlaybackRecorder.Queue.PREBUFFER + 4);
+            if (extra > 0) {
+                long advance = Math.min(PERIOD / 2, extra * (PERIOD / 20));
+                next = Math.min(next, last + PERIOD - advance);
+            }
         }
     }
 }

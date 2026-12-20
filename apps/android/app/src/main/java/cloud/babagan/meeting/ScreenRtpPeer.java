@@ -92,6 +92,7 @@ final class ScreenRtpPeer implements PeerConnection.Observer {
             RtpTransceiver sound = peer.addTransceiver(audio, init);
             if (sound == null) throw new IllegalStateException("No audio sender");
             audioSender = sound.getSender();
+            preferRedundantAudio(factory, sound);
         }
         peer.createOffer(new Sdp() {
             @Override public void onCreateSuccess(SessionDescription value) {
@@ -215,6 +216,24 @@ final class ScreenRtpPeer implements PeerConnection.Observer {
         int headroom = recovery.recovering() ? 1_500_000 : 0;
         int wire = Math.min(transportCap, Math.max(headroom, video + Math.max(320_000, video / 5)));
         peer.setBitrate(null, start, wire);
+    }
+
+    // Prefer a redundant copy of the previous Opus packet when the SDK
+    // and viewer both advertise it. Keep all original codecs as fallbacks.
+    private static void preferRedundantAudio(PeerConnectionFactory factory, RtpTransceiver sound) {
+        try {
+            List<RtpCapabilities.CodecCapability> audio = new ArrayList<>(factory
+                .getRtpSenderCapabilities(MediaStreamTrack.MediaType.MEDIA_TYPE_AUDIO).codecs);
+            int red = -1, opus = -1;
+            for (int i = 0; i < audio.size(); i++) {
+                if ("red".equalsIgnoreCase(audio.get(i).name)) red = i;
+                if ("opus".equalsIgnoreCase(audio.get(i).name)) opus = i;
+            }
+            if (opus >= 0 && red > opus) {
+                audio.add(opus, audio.remove(red));
+                sound.setCodecPreferences(audio);
+            }
+        } catch (RuntimeException ignored) { /* Optional on this device. */ }
     }
 
     private void prioritizeAudio() {
