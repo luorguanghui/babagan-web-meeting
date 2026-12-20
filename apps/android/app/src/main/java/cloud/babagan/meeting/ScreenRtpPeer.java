@@ -7,7 +7,8 @@ import java.util.concurrent.*;
 import java.util.function.*;
 
 /** One viewer. All mutations and disposal run on the projection's RTC executor.
- * The shared tracks, EGL context, ADM and factory belong to ScreenCaptureService. */
+ * Each peer owns its adapted video source. Projection, playback track, EGL, ADM and factory
+ * belong to ScreenCaptureService. */
 final class ScreenRtpPeer implements PeerConnection.Observer {
     private final ScheduledExecutorService rtc;
     private final BooleanSupplier current;
@@ -16,6 +17,10 @@ final class ScreenRtpPeer implements PeerConnection.Observer {
     private final List<IceCandidate> pending = new ArrayList<>();
     private PeerConnection peer;
     private RtpSender sender;
+    private ScreenFrameRouter frames;
+    private VideoSource videoSource;
+    private VideoTrack videoTrack;
+    private int captureRate;
     private ScreenRepairBudget budget;
     private String codecName;
     private int transportCap;
@@ -32,7 +37,8 @@ final class ScreenRtpPeer implements PeerConnection.Observer {
         this.failed = failed;
     }
 
-    void start(JSONObject command, PeerConnectionFactory factory, VideoTrack video, AudioTrack audio, int fps) throws Exception {
+    void start(JSONObject command, PeerConnectionFactory factory, ScreenFrameRouter router, AudioTrack audio,
+               int width, int height, int fps) throws Exception {
         codecName = command.getString("codec");
         if (peer != null || !("h264".equals(codecName) || "h265".equals(codecName)) || command.optBoolean("remoteControl")
                 || command.optBoolean("hevcDataChannel")) throw new IllegalArgumentException("Invalid screen sender");
@@ -52,7 +58,14 @@ final class ScreenRtpPeer implements PeerConnection.Observer {
         if (peer == null) throw new IllegalStateException("No peer connection");
         RtpTransceiver.RtpTransceiverInit init = new RtpTransceiver.RtpTransceiverInit(
             RtpTransceiver.RtpTransceiverDirection.SEND_ONLY, Collections.singletonList("babagan-screen"));
-        RtpTransceiver transceiver = peer.addTransceiver(video, init);
+        // Creating a second track on the same source would still share the preview cap.
+        captureRate = fps;
+        videoSource = factory.createVideoSource(true);
+        resize(width, height);
+        videoTrack = factory.createVideoTrack("babagan-screen", videoSource);
+        frames = router;
+        frames.attach(videoSource.getCapturerObserver());
+        RtpTransceiver transceiver = peer.addTransceiver(videoTrack, init);
         sender = transceiver.getSender();
         List<RtpCapabilities.CodecCapability> codecs = new ArrayList<>();
         for (RtpCapabilities.CodecCapability codec :
@@ -76,6 +89,10 @@ final class ScreenRtpPeer implements PeerConnection.Observer {
                 });
             }
         }, new MediaConstraints());
+    }
+
+    void resize(int width, int height) {
+        if (!closed && videoSource != null) videoSource.adaptOutputFormat(width, height, captureRate);
     }
 
     void command(JSONObject command) throws Exception {
@@ -131,7 +148,10 @@ final class ScreenRtpPeer implements PeerConnection.Observer {
     private void configure() {
         RtpParameters parameters = sender.getParameters();
         if (parameters.encodings.isEmpty()) throw new IllegalStateException("Missing negotiated encoder");
-        parameters.degradationPreference = RtpParameters.DegradationPreference.MAINTAIN_RESOLUTION;
+        // Motion profiles should shed pixels before pacing all the way down to single-digit fps.
+        parameters.degradationPreference = captureRate >= 60
+            ? RtpParameters.DegradationPreference.MAINTAIN_FRAMERATE
+            : RtpParameters.DegradationPreference.MAINTAIN_RESOLUTION;
         for (RtpParameters.Encoding encoding : parameters.encodings) {
             encoding.maxBitrateBps = budget.bitrate();
             encoding.maxFramerate = budget.frameRate();
@@ -181,7 +201,10 @@ final class ScreenRtpPeer implements PeerConnection.Observer {
         closed = true;
         if (poll != null) poll.cancel(false);
         pending.clear();
+        if (frames != null) { frames.detach(videoSource.getCapturerObserver()); frames = null; }
         if (peer != null) { peer.close(); peer.dispose(); peer = null; }
+        if (videoTrack != null) { videoTrack.dispose(); videoTrack = null; }
+        if (videoSource != null) { videoSource.dispose(); videoSource = null; }
     }
 
     private class Sdp implements SdpObserver {

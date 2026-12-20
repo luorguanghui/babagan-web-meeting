@@ -540,7 +540,15 @@ public final class MainActivity extends Activity implements ScreenCaptureService
     @Override public void onRequestPermissionsResult(int request,String[] permissions,int[] results){super.onRequestPermissionsResult(request,permissions,results);runtimePermissions.complete(request,permissions,results);}
     @Override protected void onResume(){super.onResume();visible=true;if(audioRoutes!=null)audioRoutes.foregroundChanged();if(pictureInPicture!=null)pictureInPicture.resumed();if(microphoneEnabled&&joined&&checkSelfPermission(Manifest.permission.RECORD_AUDIO)==PackageManager.PERMISSION_GRANTED)try{microphoneState(true);}catch(RuntimeException error){Toast.makeText(this,"The microphone could not stay active in the background",Toast.LENGTH_LONG).show();}updateBusyState();updateTimer.removeCallbacks(periodicUpdate);updateTimer.post(periodicUpdate);}
     @Override protected void onPause(){visible=false;if(audioRoutes!=null)audioRoutes.foregroundChanged();updateTimer.removeCallbacks(periodicUpdate);updateBusyState();super.onPause();}
-    @Override protected void onStop(){if(pictureInPicture!=null)pictureInPicture.stopped();super.onStop();}
+    @Override protected void onStart() {
+        super.onStart();
+        if (capture != null) capture.activityVisible(this, true);
+    }
+    @Override protected void onStop() {
+        if (capture != null) capture.activityVisible(this, false);
+        if (pictureInPicture != null) pictureInPicture.stopped();
+        super.onStop();
+    }
     @Override public void onConfigurationChanged(android.content.res.Configuration configuration){super.onConfigurationChanged(configuration);if(fullscreen!=null)fullscreen.reapply();}
     @Override public void onWindowFocusChanged(boolean focused){super.onWindowFocusChanged(focused);if(focused&&fullscreen!=null)fullscreen.reapply();}
     @Override public void onPictureInPictureModeChanged(boolean active,android.content.res.Configuration configuration){super.onPictureInPictureModeChanged(active,configuration);if(pictureInPicture!=null)pictureInPicture.modeChanged(active);updateBusyState();}

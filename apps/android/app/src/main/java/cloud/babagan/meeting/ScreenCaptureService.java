@@ -38,6 +38,8 @@ public final class ScreenCaptureService extends Service {
     private EglBase egl;
     private PeerConnection peer;
     private VideoSource source;
+    private ScreenFrameRouter frames;
+    private boolean activityVisible = true;
     private VideoTrack track;
     private JavaAudioDeviceModule audioDevice;
     private PlaybackAudioSession playbackAudio;
@@ -46,7 +48,7 @@ public final class ScreenCaptureService extends Service {
     private RtpSender screenSender;
     private ScreenCapturerAndroid capturer;
     private SurfaceTextureHelper texture;
-    private ScheduledExecutorService synthetic;
+    private ScheduledFuture<?> synthetic;
     private int frameRate, captureWidth, captureHeight;
     private boolean descriptionSet, foreground;
     private final ArrayList<IceCandidate> earlyIce = new ArrayList<>();
@@ -121,6 +123,8 @@ public final class ScreenCaptureService extends Service {
                 .setVideoEncoderFactory(new DefaultVideoEncoderFactory(egl.getEglBaseContext(), true, true))
                 .setVideoDecoderFactory(new DefaultVideoDecoderFactory(egl.getEglBaseContext())).createPeerConnectionFactory();
             source = factory.createVideoSource(true);
+            frames = new ScreenFrameRouter(source.getCapturerObserver());
+            frames.visible(activityVisible);
             frameRate = test ? 15 : ScreenCaptureProfile.frameRate(rate);
             widthLimit = maxWidth; heightLimit = maxHeight;
             int[] size = test ? new int[]{640,360} : displaySize(maxWidth, maxHeight);
@@ -149,7 +153,7 @@ public final class ScreenCaptureService extends Service {
                         }); } catch (RejectedExecutionException ignored) { /* Stopped projection. */ }
                     }
                 });
-                capturer.initialize(texture, ScreenCaptureService.this, source.getCapturerObserver());
+                capturer.initialize(texture, ScreenCaptureService.this, frames);
                 if (!owns(id)) { cleanup(); return; }
                 capturer.startCapture(captureWidth, captureHeight, frameRate);
             }
@@ -254,6 +258,10 @@ public final class ScreenCaptureService extends Service {
             capturer.changeCaptureFormat(captureWidth,captureHeight,frameRate);
             source.adaptOutputFormat(captureWidth,captureHeight,frameRate);
         } catch (RuntimeException error) { fail(id,"Could not resize the shared screen"); return; }
+        for (String key : new ArrayList<>(senders.keySet())) {
+            try { senders.get(key).resize(captureWidth,captureHeight); }
+            catch (RuntimeException error) { senderFailed(id,key); }
+        }
         emit(Json.object("v",1,"event","capture.resized","sessionId",id,"width",captureWidth,"height",captureHeight,"frameRate",frameRate));
     }
 
@@ -269,16 +277,30 @@ public final class ScreenCaptureService extends Service {
         return new int[]{Math.max(2,((int)(width*scale)/2)*2),Math.max(2,((int)(height*scale)/2)*2)};
     }
 
+    void activityVisible(Listener owner, boolean visible) {
+        if (!ownedBy(owner)) return;
+        try {
+            rtc.execute(() -> {
+                activityVisible = visible;
+                if (frames != null) frames.visible(visible);
+                if (visible && previewOnly && texture != null) texture.forceFrame();
+            });
+        } catch (RejectedExecutionException ignored) { /* Service destroyed. */ }
+    }
+
     private void preview(boolean reduce) {
         if (previewOnly == reduce) return;
         previewOnly = reduce;
+        frames.previewOnly(reduce);
         if (descriptionSet) {
             try { configureSender(true); }
             catch (RuntimeException unsupported) {
                 previewOnly = false;
+                frames.previewOnly(false);
                 configureSender(true);
             }
         }
+        if (!previewOnly && texture != null) texture.forceFrame();
     }
 
     void senderCommand(String id, String key, JSONObject command) {
@@ -296,7 +318,9 @@ public final class ScreenCaptureService extends Service {
                     sender = new ScreenRtpPeer(rtc, () -> owns(id),
                         data -> senderEvent(id,key,data), () -> senderFailed(id,key));
                     senders.put(key,sender);
-                    sender.start(command,factory,track,playbackAudio != null && playbackAudio.isActive() ? playbackTrack : null,frameRate);
+                    sender.start(command, factory, frames,
+                        playbackAudio != null && playbackAudio.isActive() ? playbackTrack : null,
+                        captureWidth, captureHeight, frameRate);
                 } else if (sender != null) sender.command(command);
             } catch (Exception invalid) { senderFailed(id,key); }
         });
@@ -354,13 +378,14 @@ public final class ScreenCaptureService extends Service {
     private void emit(JSONObject message) { main.post(() -> { Listener sink=listeners.get();if(sink!=null)sink.event(message); }); }
 
     private void cleanup() {
-        if(synthetic!=null){synthetic.shutdownNow();synthetic=null;}
+        if(synthetic!=null){synthetic.cancel(false);synthetic=null;}
         // Unblock the callback before peer/factory disposal waits for WebRTC's audio thread.
         if(playbackAudio!=null){playbackAudio.close();playbackAudio=null;}
         for (ScreenRtpPeer sender : senders.values()) sender.close();
         senders.clear();
         previewOnly = contentSized = false;
         if(capturer!=null){try{capturer.stopCapture();}catch(Exception ignored){}capturer.dispose();capturer=null;}
+        if(frames!=null){frames.onCapturerStopped();frames=null;}
         if(peer!=null){peer.close();peer.dispose();peer=null;}
         if(playbackTrack!=null){playbackTrack.dispose();playbackTrack=null;}
         if(playbackSource!=null){playbackSource.dispose();playbackSource=null;}
@@ -378,17 +403,22 @@ public final class ScreenCaptureService extends Service {
 
     private void startSynthetic(String id) {
         if(!BuildConfig.DEBUG)throw new SecurityException("Synthetic source is only available in debug builds");
-        source.getCapturerObserver().onCapturerStarted(true);
-        synthetic=Executors.newSingleThreadScheduledExecutor();
+        frames.onCapturerStarted(true);
+        byte[] yRamp = new byte[640+220];
+        for (int x=0;x<yRamp.length;x++) yRamp[x]=(byte)(16+x%220);
+        byte[] uPlane=new byte[320*180], vPlane=new byte[320*180];
+        Arrays.fill(uPlane,(byte)96); Arrays.fill(vPlane,(byte)160);
         final int[] count={0};
-        synthetic.scheduleWithFixedDelay(() -> rtc.execute(() -> {
+        synthetic=rtc.scheduleWithFixedDelay(() -> {
             if(!owns(id)||source==null)return;
             JavaI420Buffer buffer=JavaI420Buffer.allocate(640,360);
             int index=count[0]++;
-            for(int y=0;y<360;y++)for(int x=0;x<640;x++)buffer.getDataY().put(y*buffer.getStrideY()+x,(byte)(16+((x+y+index*5)%220)));
-            for(int y=0;y<180;y++)for(int x=0;x<320;x++){buffer.getDataU().put(y*buffer.getStrideU()+x,(byte)96);buffer.getDataV().put(y*buffer.getStrideV()+x,(byte)160);}
-            VideoFrame frame=new VideoFrame(buffer,0,System.nanoTime());source.getCapturerObserver().onFrameCaptured(frame);frame.release();
-        }),0,67,TimeUnit.MILLISECONDS);
+            java.nio.ByteBuffer yPlane=buffer.getDataY();
+            for (int y=0;y<360;y++) yPlane.put(yRamp,(y+index*5)%220,640);
+            buffer.getDataU().put(uPlane); buffer.getDataV().put(vPlane);
+            VideoFrame frame=new VideoFrame(buffer,0,System.nanoTime());
+            try { frames.onFrameCaptured(frame); } finally { frame.release(); }
+        },0,67,TimeUnit.MILLISECONDS);
     }
 
     @Override public void onConfigurationChanged(Configuration config) {
