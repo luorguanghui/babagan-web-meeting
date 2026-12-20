@@ -202,13 +202,14 @@ export class NativeRtpPeer {
   }
 
   getVideoStats(): NativeRtpVideoStats | undefined { return this.videoStats; }
-  getRtcReport() { return this.socket.report; }
-  getSenderLimits() { return this.socket.limits; }
+  getRtcReport() { return this.source.platform === 'android' ? this.socket.report : undefined; }
+  getSenderLimits() { return this.source.platform === 'android' ? this.socket.limits : undefined; }
   getRtpLossWindows(): readonly RtpLossWindow[] { return this.rtpLossWindows; }
   getVideoProgress(): number | undefined {
     if (this.videoRunningTimeUs !== undefined) return this.videoRunningTimeUs;
-    if (!this.socket.report) return;
-    for (const item of this.socket.report.values()) {
+    const report = this.getRtcReport();
+    if (!report) return;
+    for (const item of report.values()) {
       if (item.type === 'outbound-rtp' && item.kind === 'video') return counter(item.framesSent);
     }
   }

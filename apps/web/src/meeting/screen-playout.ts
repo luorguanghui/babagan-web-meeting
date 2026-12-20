@@ -143,7 +143,8 @@ export class ScreenPlayout {
     // Use absolute targets, never increase an existing receiver preference
     // by a delta. Let the browser drain both tracks before allowing repair.
     if (!repair) this.repairRttMs = 0;
-    const viewing = now < this.drainUntil ? 60 : repair ? Math.max(this.repairRttMs, now < this.extraUntil ? 180 : 140) : 100;
+    const normal = now < this.extraUntil ? 180 : repair ? 140 : 100;
+    const viewing = now < this.drainUntil ? 60 : this.android && repair ? Math.max(this.repairRttMs, normal) : normal;
     const target = active ? (repair ? 80 : 45) : viewing;
     const lead = active && !repair && this.stable >= 3 ? 16 : 0;
     if (this.target === target && this.lead === lead) return;

@@ -3,7 +3,7 @@ import { watchVoicePlayout } from './voice-playout.js';
 
 afterEach(() => vi.useRealTimers());
 
-function fixture(original: number | null = null) {
+function fixture(original: number | null = null, source: 'default' | 'android' = 'default') {
   vi.useFakeTimers();
   const record = {
     id: 'mic', type: 'inbound-rtp', kind: 'audio', ssrc: 101, timestamp: 0, packetsReceived: 0, packetsLost: 0,
@@ -11,7 +11,7 @@ function fixture(original: number | null = null) {
   };
   const report = () => new Map([['mic', {...record}], ['other', {...record, kind:'video', jitter:.6}]]) as unknown as RTCStatsReport;
   const receiver = {jitterBufferTarget:original, getStats:vi.fn(async()=>report())};
-  const stop = watchVoicePlayout(receiver);
+  const stop = watchVoicePlayout(receiver, source);
   const tick = async (lost = 0, concealed = 0, silent = 0, discarded = 0) => {
     record.timestamp += 1000;
     record.packetsReceived += 50 - lost;
@@ -57,8 +57,32 @@ describe('remote speech', () => {
     stop();
   });
 
-  it('responds to frequent short gaps and raises the target for severe jitter only while needed', async () => {
+  it('keeps desktop cadence, thresholds, cap and existing larger overrides unchanged', async () => {
     const {receiver,record,tick,stop} = fixture();
+    expect(receiver.getStats).not.toHaveBeenCalled();
+    await tick();
+    expect(receiver.getStats).toHaveBeenCalledOnce();
+    record.concealmentEvents += 5;
+    await tick(0,300);
+    expect(receiver.jitterBufferTarget).toBe(40);
+    await tick(1); await tick(1);
+    expect(receiver.jitterBufferTarget).toBe(70);
+    await tick(5);
+    expect(receiver.jitterBufferTarget).toBe(100);
+    record.jitter = .171;
+    await tick();
+    expect(receiver.jitterBufferTarget).toBe(140);
+    stop();
+    const preset = fixture(160);
+    await preset.tick();
+    expect(preset.receiver.getStats).not.toHaveBeenCalled();
+    expect(preset.receiver.jitterBufferTarget).toBe(160);
+    preset.stop();
+  });
+
+  it('responds to frequent short gaps and raises the Android microphone target for severe jitter only while needed', async () => {
+    const {receiver,record,tick,stop} = fixture(null, 'android');
+    expect(receiver.getStats).toHaveBeenCalledOnce();
     await tick();
     record.concealmentEvents += 5;
     await tick(0,300);

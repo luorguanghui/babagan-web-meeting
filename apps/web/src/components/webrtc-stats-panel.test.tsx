@@ -1,6 +1,7 @@
 import '@testing-library/jest-dom/vitest';
 import { cleanup, render, screen } from '@testing-library/react';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import * as client from '../client/client-host.js';
 import { LanguageProvider } from '../i18n/i18n.js';
 import { WebRtcStatsPanel } from './webrtc-stats-panel.js';
 import type { PunchRecord } from '../meeting/p2p-punch.js';
@@ -29,6 +30,19 @@ it('shows a failed probe with its generation and no media-switch label', () => {
   expect(screen.getByText('P2P 连接记录')).toBeInTheDocument();
   expect(screen.getByLabelText('P2P JSON')).toHaveValue(JSON.stringify(rows, null, 2));
   expect(screen.queryByText('打洞线路承载视频')).not.toBeInTheDocument();
+});
+
+it.each(['windows', undefined, 'android'] as const)('keeps mobile retransmission rows off the desktop (%s)', platform => {
+  const hook = vi.spyOn(client, 'useClientHost').mockReturnValue({
+    joined: true, update: 'idle', host: platform && { platform, request: vi.fn(), subscribe: vi.fn() }
+  });
+  try {
+    render(<LanguageProvider initialLocale="en"><WebRtcStatsPanel embedded requestedCodec="auto"
+      snapshot={{ sampledAt: 10, counters: {}, receiver: { retransmittedBytes: 512, nackCount: 2 } }}
+    /></LanguageProvider>);
+    expect(rowValue('NACK / PLI / FIR')).toHaveTextContent(platform === 'android' ? '2 / – / –' : '2 / 0 / 0');
+    expect(Boolean(screen.queryByText('Retransmitted data'))).toBe(platform === 'android');
+  } finally { hook.mockRestore(); }
 });
 
 it('shows the recent jitter buffer delay alongside the receive bitrate', () => {

@@ -1,5 +1,6 @@
 import type { P2pTurnProvider, ScreenShareActualVideo, ScreenShareCodec } from '@meeting/contracts';
 import { useSyncExternalStore } from 'react';
+import { useClientHost } from '../client/client-host.js';
 import type { PunchCoordinator, PunchRecord } from '../meeting/p2p-punch.js';
 import type { RemoteInputTimingSnapshot } from '../meeting/remote-input-timing.js';
 type ConnectionHistory = Pick<PunchCoordinator, 'history' | 'subscribe'>;
@@ -159,6 +160,8 @@ function StatsSection({ title, stats, actualVideo, sender = false }: {
   title: string; stats: WebRtcMediaStats; actualVideo?: ScreenShareActualVideo; sender?: boolean;
 }) {
   const { t } = useI18n();
+  const android = useClientHost().host?.platform === 'android';
+  const missing = android ? '–' : 0;
   const profile = stats.codecProfile ? describeH264Profile(stats.codecProfile) : undefined;
   const profileText = profile ? `${t(`stats.h264.${profile.profile}`)} · ${t('stats.h264.level', { level: profile.level })}`
     : stats.codecProfile ? t('stats.h264.other') : undefined;
@@ -199,8 +202,8 @@ function StatsSection({ title, stats, actualVideo, sender = false }: {
     [t('stats.selectedCandidateUrl'), stats.selectedCandidateUrl],
     [t('stats.relayProtocol'), stats.relayProtocol],
     [t('stats.limitation'), stats.qualityLimitationReason],
-    [t('stats.retransmitted'), unit(stats.retransmittedBytes, 'B')],
-    ['NACK / PLI / FIR', `${stats.nackCount ?? '–'} / ${stats.pliCount ?? '–'} / ${stats.firCount ?? '–'}`]
+    [t('stats.retransmitted'), android ? unit(stats.retransmittedBytes, 'B') : undefined],
+    ['NACK / PLI / FIR', `${stats.nackCount ?? missing} / ${stats.pliCount ?? missing} / ${stats.firCount ?? missing}`]
   ];
   const audioVideoOffset = unit(stats.nativeAudioVideoOffsetMs, 'ms');
   return <section>

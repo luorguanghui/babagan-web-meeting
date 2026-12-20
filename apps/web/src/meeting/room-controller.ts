@@ -99,6 +99,7 @@ interface LiveKitLocalPublicationAdapter {
 
 export interface LiveKitTrackPublicationAdapter {
   source?: string;
+  trackName?: string;
   setSubscribed?(subscribed: boolean): void;
 }
 
@@ -129,7 +130,10 @@ const voicePublish: TrackPublishOptions = {
 
 // A quiet Android utterance must not be broken up by DTX on top of platform
 // noise suppression. Keep redundant Opus, mono and high transport priority.
-const androidVoicePublish: TrackPublishOptions = { ...voicePublish, dtx: false };
+// A per-publication playout hint only. Never infer the sender from the local
+// platform, another participant in the room, or an earlier subscription.
+const androidMicrophoneName = 'babagan.android.microphone.v1';
+const androidVoicePublish: TrackPublishOptions = { ...voicePublish, dtx: false, name: androidMicrophoneName };
 
 function isMobileMicrophone(): boolean {
   const platform = getClientSnapshot().host?.platform;
@@ -241,21 +245,24 @@ class RoomController implements MeetingRoomController {
     if (!this.room?.localParticipant.setMicrophoneEnabled) throw new Error('The meeting room is not connected.');
     if (deviceId) this.selectedMicrophoneId = deviceId;
     const room = this.room;
-    const revision = ++this.microphoneRevision;
-    const android = getClientSnapshot().host?.platform === 'android';
+    const host = getClientSnapshot().host;
+    const android = host?.platform === 'android';
+    const revision = android ? ++this.microphoneRevision : undefined;
     const publication = await this.room.localParticipant.setMicrophoneEnabled(enabled, {
       ...voiceConstraints,
       ...(this.selectedMicrophoneId ? { deviceId: { exact: this.selectedMicrophoneId } } : {})
     }, android ? androidVoicePublish : voicePublish) as {track?: LocalAudioTrack} | undefined;
-    if (room !== this.room || revision !== this.microphoneRevision) return;
-    this.releaseMicrophoneWatch?.();
-    this.releaseMicrophoneWatch = undefined;
-    if (this.state.microphoneProcessingLimited) this.update({ microphoneProcessingLimited: false });
-    const host = getClientSnapshot().host;
-    if (enabled && publication?.track && host?.platform === 'android') {
-      this.releaseMicrophoneWatch = watchAndroidMicrophone(host, publication.track, limited => {
-        if (limited !== !!this.state.microphoneProcessingLimited) this.update({ microphoneProcessingLimited: limited });
-      });
+    if (room !== this.room) return;
+    if (android) {
+      if (revision !== this.microphoneRevision) return;
+      this.releaseMicrophoneWatch?.();
+      this.releaseMicrophoneWatch = undefined;
+      if (this.state.microphoneProcessingLimited) this.update({ microphoneProcessingLimited: false });
+      if (enabled && publication?.track) {
+        this.releaseMicrophoneWatch = watchAndroidMicrophone(host, publication.track, limited => {
+          if (limited !== !!this.state.microphoneProcessingLimited) this.update({ microphoneProcessingLimited: limited });
+        });
+      }
     }
     // Mobile Web Audio can stall while the capture track keeps running. Keep
     // WebRTC's echo-cancelled, noise-suppressed track on the sender there.
@@ -472,7 +479,8 @@ class RoomController implements MeetingRoomController {
         if (identity && voice.identity === identity) voice.stop();
       }
       const element = track.attach();
-      const release = watchVoicePlayout(track.receiver);
+      const androidMic = publication?.source === Track.Source.Microphone && publication.trackName === androidMicrophoneName;
+      const release = watchVoicePlayout(track.receiver, androidMic ? 'android' : 'default');
       this.voices.set(track, { identity, stop: () => {
         this.voices.delete(track);
         release();
@@ -567,7 +575,7 @@ class RoomController implements MeetingRoomController {
       connection: 'disconnected',
       participants: [],
       microphoneEnabled: false,
-      microphoneProcessingLimited: false,
+      ...(this.state.microphoneProcessingLimited !== undefined ? { microphoneProcessingLimited: false } : {}),
       screenShareAuthorized: false,
       remoteScreenShare: undefined
     });

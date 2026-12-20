@@ -20,7 +20,10 @@ interface AudioCounters {
 }
 
 const baseMs = 40;
-const maximumMs = 220;
+const profiles = {
+  default: { intervalMs: 1000, maximumMs: 140, moderateMs: 70, severeMs: 100 },
+  android: { intervalMs: 500, maximumMs: 220, moderateMs: 80, severeMs: 140 }
+} as const;
 const noop = () => {};
 
 function delta(now?: number, before?: number): number {
@@ -33,8 +36,9 @@ function voiceCounters(report: RTCStatsReport): AudioCounters | undefined {
   return audio.length === 1 ? audio[0] : undefined;
 }
 
-export function watchVoicePlayout(receiver?: VoiceReceiver): () => void {
+export function watchVoicePlayout(receiver?: VoiceReceiver, source: keyof typeof profiles = 'default'): () => void {
   if (!receiver) return noop;
+  const { intervalMs, maximumMs, moderateMs, severeMs } = profiles[source];
   const modern = 'jitterBufferTarget' in receiver;
   if (!modern && !('playoutDelayHint' in receiver)) return noop;
   const read = () => modern ? receiver.jitterBufferTarget : receiver.playoutDelayHint;
@@ -67,7 +71,7 @@ export function watchVoicePlayout(receiver?: VoiceReceiver): () => void {
       const now = voiceCounters(stats), before = previous;
       previous = now;
       const elapsed = now && before ? now.timestamp - before.timestamp : 0;
-      if (now && before && before.id === now.id && before.ssrc === now.ssrc && elapsed === 0) {
+      if (source === 'android' && now && before && before.id === now.id && before.ssrc === now.ssrc && elapsed === 0) {
         previous = before; // A cached getStats snapshot is not a new measurement.
         return;
       }
@@ -94,16 +98,13 @@ export function watchVoicePlayout(receiver?: VoiceReceiver): () => void {
       const loss = received + lost >= 10 ? (lost + discarded) / (received + lost) : 0;
       const jitterMs = (now.jitter ?? 0) * 1000;
       const interruptions = delta(now.concealmentEvents, before.concealmentEvents);
-      const fragmented = audible > 0 && interruptions >= 3 && interruptions * 1000 >= elapsed * 3;
+      const fragmented = source === 'android' && audible > 0 && interruptions >= 3 && interruptions * 1000 >= elapsed * 3;
       const severe = fragmented || concealment >= .04 || loss >= .08 || jitterMs >= 50;
       if (severe || concealment >= .01 || loss >= .02 || jitterMs >= 25) {
         stableMs = 0;
         damaged++;
         if (!severe && damaged < 2) return;
-        // Target a bounded extra margin, not an unbounded ratchet on real loss.
-        // A burst of late frames needs more headroom than occasional packet loss.
-        // Keep a bounded target even on second-long outages, then drain slowly.
-        const desired = Math.min(maximumMs, Math.max(severe ? 140 : 80,
+        const desired = Math.min(maximumMs, Math.max(severe ? severeMs : moderateMs,
           40 + Math.ceil(jitterMs * 2 / 10) * 10));
         if (desired > current) apply(desired);
       } else {
@@ -120,9 +121,8 @@ export function watchVoicePlayout(receiver?: VoiceReceiver): () => void {
     } finally { busy = false; }
   }
 
-  // Seed the baseline immediately so the first damaged interval is observable.
-  if (receiver.getStats) void sample();
-  const timer = receiver.getStats ? setInterval(() => { void sample(); }, 500) : undefined;
+  if (source === 'android' && receiver.getStats) void sample();
+  const timer = receiver.getStats ? setInterval(() => { void sample(); }, intervalMs) : undefined;
   return () => {
     if (stopped) return;
     stopped = true;

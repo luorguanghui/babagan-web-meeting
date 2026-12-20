@@ -307,6 +307,9 @@ describe('room controller', () => {
         expect.objectContaining({ echoCancellation: true, noiseSuppression: true, channelCount: 1 }),
         expect.objectContaining({ red: true, dtx: platform !== 'android', forceStereo: false,
           audioPreset: { maxBitrate: 32_000, priority: 'high' } }));
+      for (const [, , options] of vi.mocked(room.localParticipant.setMicrophoneEnabled!).mock.calls) {
+        expect(options?.name).toBe(platform === 'android' ? 'babagan.android.microphone.v1' : undefined);
+      }
       expect(enhance.mock.calls.map(([input]) => input)).toEqual(enhanced ? [track, track] : []);
     } finally {
       enhance.mockRestore();
@@ -515,6 +518,56 @@ describe('room controller', () => {
     subscribed?.({ kind: 'audio', attach: () => element, detach: () => element });
 
     await waitFor(() => expect(states.at(-1)?.audioPlaybackBlocked).toBe(true));
+  });
+
+  it.each(['windows', undefined] as const)('isolates each voice in a mixed meeting on %s', async platform => {
+    vi.useFakeTimers();
+    const snapshot = vi.spyOn(desktop, 'getClientSnapshot').mockReturnValue({
+      joined: true, update: 'idle', host: platform && { platform, request: vi.fn(), subscribe: vi.fn() }
+    });
+    const room = roomAdapter(), controller = createRoomController(() => room);
+    try {
+      await controller.connect(join);
+      await controller.setRemoteScreenShareSubscribed(true);
+      const subscribe = vi.mocked(room.on).mock.calls.find(([event]) => event === 'trackSubscribed')![1];
+      const audio = () => {
+        const el = document.createElement('audio');
+        vi.spyOn(el, 'play').mockResolvedValue(undefined);
+        let timestamp = 0;
+        const receiver = { jitterBufferTarget: null as number | null, getStats: vi.fn(async () => {
+          timestamp += 500;
+          return new Map([['audio', { id: 'audio', kind: 'audio', type: 'inbound-rtp',
+            timestamp, packetsReceived: timestamp / 20, jitter: .18 }]]);
+        }) };
+        return { kind: 'audio', receiver, attach: () => el, detach: () => el };
+      };
+      const mobile = audio(), pc = audio(), legacy = audio(), screenAudio = audio();
+      const label = 'babagan.android.microphone.v1';
+      subscribe(mobile, { source: 'microphone', trackName: label }, { identity: 'a' });
+      subscribe(pc, { source: 'microphone' }, { identity: 'b' });
+      subscribe(legacy, { source: 'microphone', trackName: label + '-other' }, { identity: 'c' });
+      subscribe(screenAudio, { source: 'screen_share_audio', trackName: label }, { identity: 'a' });
+      await vi.advanceTimersByTimeAsync(500);
+      expect(mobile.receiver.jitterBufferTarget).toBe(220);
+      expect(pc.receiver.getStats).not.toHaveBeenCalled();
+      expect(legacy.receiver.getStats).not.toHaveBeenCalled();
+      expect(screenAudio.receiver.getStats).not.toHaveBeenCalled();
+      expect(screenAudio.receiver.jitterBufferTarget).toBe(120);
+      await vi.advanceTimersByTimeAsync(1500);
+      expect(pc.receiver.jitterBufferTarget).toBe(140);
+      expect(legacy.receiver.jitterBufferTarget).toBe(140);
+      expect(mobile.receiver.jitterBufferTarget).toBe(220);
+      const replacement = audio();
+      subscribe(replacement, { source: 'microphone' }, { identity: 'a' });
+      expect(mobile.receiver.jitterBufferTarget).toBeNull();
+      await vi.advanceTimersByTimeAsync(500);
+      expect(replacement.receiver.getStats).not.toHaveBeenCalled();
+      expect(replacement.receiver.jitterBufferTarget).toBe(40);
+    } finally {
+      await controller.disconnect();
+      snapshot.mockRestore();
+      vi.useRealTimers();
+    }
   });
 
   it('protects only voice playout and detaches the previous microphone on resubscribe and exit', async () => {

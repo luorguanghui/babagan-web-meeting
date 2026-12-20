@@ -743,6 +743,29 @@ describe('p2p share controller', () => {
   });
 
 
+  it('does not consume Android sender limits or frame counters on a Windows native share', async () => {
+    const { binding, sockets } = mockNativeRtp();
+    const { controller, signaling } = makeHarness();
+    try {
+      await controller.start(makeStream(true, false), nativeShareOptions, viewers.slice(0, 1));
+      const [socket] = sockets;
+      Object.assign(socket, { limits: { maxBitrate: 300000, maxFramerate: 24 },
+        report: new Map([['v', { type: 'outbound-rtp', kind: 'video', framesSent: 300 }]]) });
+      socket.open();
+      socket.receive({ type: 'offer', sdp: mediaSdp });
+      const [identity, offer, generation] = vi.mocked(signaling.sendOffer).mock.calls[0];
+      await controller.handleAnswer(identity, mediaSdp, generation);
+      socket.receive(connectedState);
+      controller.handleMediaReady(identity, generation);
+      const [source] = await controller.getQualitySources!();
+      expect(offer).toContain('a=x-babagan-rtp-video-encoder:nvenc');
+      expect(source.actualVideo?.encoder).toBe('nvenc');
+      expect(source.encoding).toEqual({ maxBitrate: bitrate });
+      expect(source.report).toBeUndefined();
+      expect(await controller.getStatsReports()).toEqual([]);
+    } finally { await controller.stop(); binding.mockRestore(); }
+  });
+
   it('keeps raw preview leased only for native RTP and restores browser delivery before a fallback offer', async () => {
     let releaseFull!: () => void;
     const fullReady = new Promise<void>(resolve => { releaseFull = resolve; });

@@ -25,6 +25,23 @@ function setup(android = false) {
   return {playout, delays:()=>[video.jitterBufferTarget,audio.jitterBufferTarget]};
 }
 
+it('keeps the desktop delay policy independent of Android RTX accounting and high RTT', () => {
+  const { playout, delays } = setup();
+  for (let i = 1; i <= 5; i++) {
+    const health = sample(i);
+    health.iceRoundTripTimeMs = 500;
+    health.inboundVideo!.retransmittedPackets = i * 8;
+    playout.observe(false, health, 1000 * i);
+    expect(delays()).toEqual([100, 100]);
+  }
+  const damaged = sample(6, 0, 9);
+  damaged.iceRoundTripTimeMs = 500;
+  playout.observe(false, damaged, 6000);
+  expect(delays()).toEqual([140, 140]);
+  playout.setControl(true, 6100);
+  expect(delays()).toEqual([80, 80]);
+});
+
 it('allows one bounded Android RTX round trip even with zero residual loss and resets on route change', () => {
   const { playout, delays } = setup(true);
   for (let i = 1; i <= 3; i++) {
