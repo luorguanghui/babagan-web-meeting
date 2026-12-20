@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi, type Mock } from 'vitest';
 import * as clientHost from '../client/client-host.js';
 import { RemoteControlViewer } from '../meeting/remote-control-viewer.js';
 import { ScreenStage } from './screen-stage.js';
+import { AndroidScreenPreview } from '../client/android-screen-preview.js';
 
 type AttachDetach = (element: HTMLMediaElement) => HTMLMediaElement;
 
@@ -32,6 +33,32 @@ function makeTrack(): FakeTrackLike {
   });
   return { stream, attach, detach };
 }
+
+it('uses the Android texture overlay only for its own stream and clears it when sharing stops', () => {
+  const stream = makeStream();
+  const request = vi.fn().mockResolvedValue({});
+  const preview = new AndroidScreenPreview({ platform: 'android', request, subscribe: () => () => {} },
+    'session', new AbortController().signal, { width: 1920, height: 1080 });
+  preview.bind(stream);
+  const bounds = vi.spyOn(HTMLVideoElement.prototype, 'getBoundingClientRect').mockReturnValue(
+    new DOMRect(12, 30, 320, 180));
+  try {
+    const { container, rerender } = render(<ScreenStage stream={stream} muted />);
+    const video = getVisibleVideo(container);
+    expect(video.srcObject).toBeNull();
+    expect(request).toHaveBeenCalledWith('capture.sender', expect.objectContaining({
+      command: { type: 'surface', rect: { x: 12, y: 30, width: 320, height: 180 }, holes: [] }
+    }), expect.anything());
+    expect(screen.getByText('1920 × 1080')).toBeInTheDocument();
+    rerender(<ScreenStage />);
+    expect(request).toHaveBeenLastCalledWith('capture.sender', expect.objectContaining({
+      command: { type: 'surface', rect: null, holes: [] }
+    }), expect.anything());
+    const remote = makeStream();
+    rerender(<ScreenStage stream={remote} />);
+    expect(getVisibleVideo(container).srcObject).toBe(remote);
+  } finally { bounds.mockRestore(); }
+});
 
 it('keeps the same visible video when route improvement starts and ends', () => {
   const stream = makeStream();

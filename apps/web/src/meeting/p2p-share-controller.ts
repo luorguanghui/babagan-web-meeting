@@ -878,7 +878,10 @@ class P2pShareControllerImpl implements P2pShareController {
   }
 
   async stop(): Promise<void> {
-    const restoreRawRate = this.setExternalRawVideoDemand(true);
+    const track = this.activeStream?.getVideoTracks()[0];
+    const source = track && getNativeRtpSource(track);
+    const restoreRawRate = source?.texturePreview
+      ? source.setRawFrameRate?.(15) : this.setExternalRawVideoDemand(true);
     if (this.iceRefreshTimer !== undefined) clearTimeout(this.iceRefreshTimer);
     this.iceRefreshTimer = undefined;
     this.recoveryRoutes.clear();
@@ -1980,9 +1983,9 @@ class P2pShareControllerImpl implements P2pShareController {
     return sessions.length > 0 && sessions.every(session => session.state === 'closed');
   }
 
-  async setExternalRawVideoDemand(required: boolean): Promise<void> {
+  setExternalRawVideoDemand(required: boolean): Promise<void> {
     this.externalRawVideoDemand = required;
-    await this.updateNativePreviewRate();
+    return this.updateNativePreviewRate() ?? Promise.resolve();
   }
 
   private updateNativePreviewRate(): Promise<void> | undefined {
@@ -1992,7 +1995,8 @@ class P2pShareControllerImpl implements P2pShareController {
     const active = [...this.sessions.values(), ...this.handoverAlternates.values()].filter(session =>
       'pc' in session && !session.pcClosed && session.state !== 'closed' && session.state !== 'livekit-fallback');
     const previewOnly = !this.externalRawVideoDemand && active.length === 0
-      && [...this.nativeSessions.values()].some(session => session.ready && (session.state === 'p2p' || session.state === 'turn'));
+      && (('texturePreview' in source && source.texturePreview)
+        || [...this.nativeSessions.values()].some(session => session.ready && (session.state === 'p2p' || session.state === 'turn')));
     return source.setRawFrameRate(previewOnly ? 15 : 'full');
   }
 

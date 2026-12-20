@@ -24,6 +24,7 @@ export interface NativeRtpSocket extends EventTarget {
 export interface NativeRtpSource {
   readonly codecs: readonly NativeVideoCodec[];
   readonly platform?: 'android';
+  readonly texturePreview?: boolean;
   readonly signal: AbortSignal;
   readonly maxVideoHeight?: NativeCaptureVideoHeight;
   readonly hevcDataChannel?: true;

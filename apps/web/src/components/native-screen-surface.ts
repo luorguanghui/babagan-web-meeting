@@ -1,6 +1,7 @@
 import { type RefObject, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { P2P_ICE_NEGOTIATION_TIMEOUT_MS } from '@meeting/contracts';
 import { type NativeScreenPeer, type NativeSurfaceRect } from '../meeting/native-screen-peer.js';
+import type { AndroidScreenPreview } from '../client/android-screen-preview.js';
 
 const overlaidControls = 'dialog[open], [role="dialog"], .meeting-quick-popover, .screen-stage-fullscreen-exit, .screen-stage-route-status, .screen-stage-display-message, .remote-control-bar, .remote-control-tool-panel';
 
@@ -22,8 +23,9 @@ function visibleRect(rect: DOMRect | undefined): rect is DOMRect {
 }
 
 export function useNativeScreenSurface(peer: NativeScreenPeer | undefined,
-  elementRef: RefObject<HTMLVideoElement | null>, volume: number, confirm: () => void) {
-  const [size, setSize] = useState(() => peer?.size);
+  elementRef: RefObject<HTMLVideoElement | null>, volume: number, confirm: () => void, preview?: AndroidScreenPreview) {
+  const surface = preview ?? peer;
+  const [size, setSize] = useState(() => surface?.size);
   const updateVolume = useRef<() => void>(undefined);
   const volumeRef = useRef(volume);
   useLayoutEffect(() => {
@@ -40,15 +42,15 @@ export function useNativeScreenSurface(peer: NativeScreenPeer | undefined,
   );
 
   useLayoutEffect(() => {
-    setSize(peer?.size);
-    if (!peer) return;
-    const resize = () => setSize(peer.size);
-    peer.addEventListener('video', resize);
-    return () => peer.removeEventListener('video', resize);
-  }, [peer]);
+    setSize(surface?.size);
+    if (!surface) return;
+    const resize = () => setSize(surface.size);
+    surface.addEventListener('video', resize);
+    return () => surface.removeEventListener('video', resize);
+  }, [surface]);
 
   useLayoutEffect(() => {
-    if (!peer || unavailable) return;
+    if (!surface || unavailable) return;
     let last = '';
     let frame: number | undefined;
     const schedule = () => {
@@ -89,7 +91,7 @@ export function useNativeScreenSurface(peer: NativeScreenPeer | undefined,
       const key = JSON.stringify([rect, holes, level]);
       if (key === last) return;
       last = key;
-      peer.setSurface(true, level, rect, holes);
+      surface.setSurface(true, level, rect, holes);
     };
     // The video HWND covers the WebView. Track the moving cutouts on paint
     // frames, and stop requesting frames as soon as transitions finish.
@@ -118,9 +120,9 @@ export function useNativeScreenSurface(peer: NativeScreenPeer | undefined,
       document.removeEventListener('transitionrun', schedule);
       document.removeEventListener('animationstart', schedule);
       document.removeEventListener('visibilitychange', refresh);
-      peer.setSurface(false, 0, null);
+      surface.setSurface(false, 0, null);
     };
-  }, [peer, elementRef, unavailable]);
+  }, [surface, elementRef, unavailable]);
 
   useEffect(() => {
     if (!peer || unavailable) return;
