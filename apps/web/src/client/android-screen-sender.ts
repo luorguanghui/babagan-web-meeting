@@ -1,6 +1,7 @@
 import { NATIVE_RTP_PROTOCOL } from '@meeting/contracts';
 import type { NativeRtpSocket, NativeRtpSource } from '../meeting/native-rtp-peer.js';
 import type { ClientHost } from './host-bridge.js';
+import type { AndroidScreenPreview } from './android-screen-preview.js';
 
 /** Reuse the room's per-viewer negotiation, route selection and fallback. Media stays in the service. */
 class AndroidScreenSocket extends EventTarget implements NativeRtpSocket {
@@ -61,17 +62,17 @@ class AndroidScreenSocket extends EventTarget implements NativeRtpSocket {
 }
 
 export function androidScreenSender(host: ClientHost, sessionId: string, signal: AbortSignal,
-  codecs: readonly ('h264' | 'h265')[]): NativeRtpSource {
+  codecs: readonly ('h264' | 'h265')[], preview?: AndroidScreenPreview): NativeRtpSource {
   let reduced = false;
   return {
-    signal, codecs, platform: 'android',
+    signal, codecs, platform: 'android', texturePreview: Boolean(preview),
     open: () => new AndroidScreenSocket(host, sessionId),
-    async setRawFrameRate(rate) {
-      if (signal.aborted || reduced === (rate === 15)) return;
+    setRawFrameRate(rate) {
+      if (preview) return preview.requireRaw(rate === 'full');
+      if (signal.aborted || reduced === (rate === 15)) return Promise.resolve();
       reduced = rate === 15;
-      try {
-        await host.request('capture.sender', { sessionId, peerId: sessionId, command: { type: 'preview', reduce: reduced } });
-      } catch { reduced = false; }
+      return host.request<void>('capture.sender', { sessionId, peerId: sessionId, command: { type: 'preview', reduce: reduced } })
+        .catch(() => { reduced = false; });
     }
   };
 }

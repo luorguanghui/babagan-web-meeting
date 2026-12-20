@@ -4,6 +4,7 @@ import { captureAndroidScreen, isAndroidPlaybackAudioTrack } from './android-cap
 import { NativeClientBridge, type ClientHost } from './host-bridge.js';
 import { getNativeRtpSource, isNativeCaptureTrack } from '../meeting/native-capture.js';
 import { createScreenShareController } from '../meeting/screen-share.js';
+import { androidPreviewFor } from './android-screen-preview.js';
 
 function deferred<T>() { let resolve!: (value: T) => void; const promise = new Promise<T>(done => { resolve = done; }); return { promise, resolve }; }
 class Track extends EventTarget {
@@ -43,6 +44,32 @@ function harness(options: { maxFrameRate?: 30 | 60; requestedRate?: 30 | 60; ret
   return { peer, start, events, request, lifecycle, abort, track, originalStop, stream, promise, emit, offer, unavailable };
 }
 afterEach(() => { vi.useRealTimers(); });
+
+it('keeps the texture preview local, fits rotation and serializes raw demand', async () => {
+  const h = harness({ nativeSender: true });
+  h.start.resolve({ ...h.offer, texturePreview: true, nativeCodecs: ['h265'] });
+  await vi.waitFor(() => expect(h.peer.setLocalDescription).toHaveBeenCalled());
+  h.peer.ontrack!({ track: h.track as unknown as MediaStreamTrack });
+  const stream = await h.promise;
+  const preview = androidPreviewFor(stream)!;
+  const sender = getNativeRtpSource(stream.getVideoTracks()[0])!;
+  expect(sender.texturePreview).toBe(true);
+  const commands = () => h.request.mock.calls.flatMap(call => {
+    const [, params] = call as unknown as [string, { command?: unknown }];
+    return params?.command ? [params.command] : [];
+  });
+  await sender.setRawFrameRate!(15);
+  expect(commands()).toEqual([]);
+  const holes = [{ x: 90, y: 12, width: 10, height: 10 }];
+  preview.setSurface(true, 0, { x: 10, y: 20, width: 200, height: 200 }, holes);
+  expect(commands()[0]).toEqual({ type: 'surface', rect: { x: 65, y: 20, width: 90, height: 200 }, holes });
+  h.emit({ v: 1, event: 'capture.resized', sessionId: 'session-a', width: 1920, height: 864, frameRate: 30 });
+  expect(commands()[1]).toEqual({ type: 'surface', rect: { x: 10, y: 75, width: 200, height: 90 }, holes });
+  await Promise.all([sender.setRawFrameRate!('full'), sender.setRawFrameRate!('full'), sender.setRawFrameRate!(15)]);
+  expect(commands().slice(2)).toEqual([{ type: 'raw', enabled: true }, { type: 'raw', enabled: false }]);
+  stream.getVideoTracks()[0].stop();
+  expect(androidPreviewFor(stream)).toBeUndefined();
+});
 
 it.each([
   { nativeSender: false, codecs: ['h265', 'h264'], expected: undefined },

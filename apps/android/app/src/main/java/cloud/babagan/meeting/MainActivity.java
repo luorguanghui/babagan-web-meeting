@@ -17,6 +17,8 @@ import java.util.*;
 public final class MainActivity extends Activity implements ScreenCaptureService.Listener {
     static final String ORIGIN=UpdateVerifier.ORIGIN;
     private WebView web;
+    private android.widget.FrameLayout content;
+    private ScreenPreviewView preview;
     private AppNetwork appNetwork;
     private TextView networkStatus;
     private final Runnable networkListener=this::networkChanged;
@@ -90,7 +92,7 @@ public final class MainActivity extends Activity implements ScreenCaptureService
         appNetwork=AppNetwork.get(this);
         web=new WebView(this);
         web.setBackgroundColor(0xfffaf9f6);
-        android.widget.FrameLayout content=new android.widget.FrameLayout(this);
+        content=new android.widget.FrameLayout(this);
         android.widget.FrameLayout viewport=new android.widget.FrameLayout(this);
         content.setBackgroundColor(0xfffffcf8);
         viewport.addView(web,new android.widget.FrameLayout.LayoutParams(android.view.ViewGroup.LayoutParams.MATCH_PARENT,android.view.ViewGroup.LayoutParams.MATCH_PARENT));
@@ -372,7 +374,27 @@ public final class MainActivity extends Activity implements ScreenCaptureService
                         throw new IllegalStateException("No approved projection");
                     String peerId=params.getString("peerId");
                     if(!UUID.fromString(peerId).toString().equalsIgnoreCase(peerId))throw new IllegalArgumentException("Invalid peer");
-                    capture.senderCommand(session,peerId,params.getJSONObject("command"));
+                    JSONObject command = params.getJSONObject("command");
+                    switch (command.getString("type")) {
+                        case "surface":
+                            if (command.isNull("rect")) clearPreview(session);
+                            else {
+                                if (preview == null) preview = new ScreenPreviewView(content, capture, session);
+                                preview.place(command, web, fullscreen.active());
+                            }
+                            break;
+                        case "raw":
+                            long epoch = documentEpoch;
+                            String request = id;
+                            capture.rawDemand(session, command.getBoolean("enabled"), ok -> {
+                                if (documentEpoch != epoch) return;
+                                if (ok) success(request, Json.object());
+                                else error(request, "capture-ended", "Screen transport unavailable");
+                            });
+                            return;
+                        default:
+                            capture.senderCommand(session,peerId,command);
+                    }
                     success(id,Json.object());break;
                 }
                 case "capture.signal":{
@@ -441,7 +463,7 @@ public final class MainActivity extends Activity implements ScreenCaptureService
         if(params.has("audio")&&!(params.get("audio") instanceof Boolean))throw new IllegalArgumentException("Invalid device audio choice");
         gate.request(session);pendingId=requestId;pendingSession=session;pendingParams=params;
         updateBusyState();
-        if(test){gate.accept(session);capture.beginSynthetic(session);return;}
+        if(test){gate.accept(session);capture.beginSynthetic(session, params.optBoolean("texturePreview"));return;}
         if(params.optBoolean("audio",false)&&Build.VERSION.SDK_INT>=29&&checkSelfPermission(Manifest.permission.RECORD_AUDIO)!=PackageManager.PERMISSION_GRANTED){
             audioPermissionSession=session;
             Object owner=new Object();audioPermissionOwner=owner;
@@ -508,13 +530,21 @@ public final class MainActivity extends Activity implements ScreenCaptureService
         if(!gate.accept(session)||capture==null||!capture.ownedBy(this)){cancelCapture("service-unavailable");return;}
         capture.prepare(session);
         Intent service=new Intent(this,ScreenCaptureService.class).setAction("capture").putExtra("sessionId",session).putExtra("permission",data)
-            .putExtra("width",pendingParams.optInt("width",1920)).putExtra("height",pendingParams.optInt("height",1080)).putExtra("frameRate",pendingParams.optInt("frameRate",30)).putExtra("audio",pendingParams.optBoolean("audio",false));
+            .putExtra("width",pendingParams.optInt("width",1920)).putExtra("height",pendingParams.optInt("height",1080)).putExtra("frameRate",pendingParams.optInt("frameRate",30)).putExtra("audio",pendingParams.optBoolean("audio",false))
+            .putExtra("texturePreview",pendingParams.optBoolean("texturePreview",false));
         try{startForegroundService(service);}catch(Exception e){cancelCapture("service-start-failed");}
         }finally{runtimePermissions.pause(false);}
     }
 
+    private void clearPreview(String session) {
+        if (preview == null || !preview.session.equals(session)) return;
+        preview.remove();
+        preview = null;
+    }
+
     private void cancelCapture(String reason){
         String session=gate.current();if(session==null)return;
+        clearPreview(session);
         gate.stop(session);
         if(session.equals(audioPermissionSession)){Object owner=audioPermissionOwner;audioPermissionOwner=null;audioPermissionSession=null;runtimePermissions.cancel(owner);}
         if(session.equals(consentSession)&&!projectionPromptActive)consentSession=null;
@@ -530,6 +560,7 @@ public final class MainActivity extends Activity implements ScreenCaptureService
     @Override public void failed(String session,String message){if(gate.owns(session)){if(pendingId!=null)error(pendingId,"capture-failed",message);pendingId=null;pendingSession=null;pendingParams=null;gate.stop(session);}}
     @Override public void event(JSONObject message){
         String session=message.optString("sessionId");
+        if ("capture.ended".equals(message.optString("event"))) clearPreview(session);
         if("capture.ended".equals(message.optString("event"))){if(gate.owns(session)){gate.stop(session);if(pendingId!=null)error(pendingId,"capture-ended",message.optString("reason"));pendingId=null;pendingSession=null;pendingParams=null;}updateBusyState();}
         send(message);
     }

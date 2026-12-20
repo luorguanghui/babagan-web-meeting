@@ -13,7 +13,7 @@ import java.util.ArrayList;
 final class ScreenFrameRouter implements CapturerObserver {
     private final CapturerObserver local;
     private final ArrayList<CapturerObserver> viewers = new ArrayList<>();
-    private boolean started, previewOnly, visible = true;
+    private boolean started, previewOnly, visible = true, texturePreview;
     private volatile long inputFrames;
 
     long inputFrames() { return inputFrames; }
@@ -30,6 +30,15 @@ final class ScreenFrameRouter implements CapturerObserver {
         if (viewers.remove(receiver) && started) receiver.onCapturerStopped();
     }
 
+    synchronized void useTexturePreview() {
+        texturePreview = true;
+        previewOnly = true;
+    }
+
+    synchronized boolean needsVideoTrack() {
+        return !texturePreview || !previewOnly || !viewers.isEmpty();
+    }
+
     synchronized void previewOnly(boolean value) { previewOnly = value; }
     synchronized void visible(boolean value) { visible = value; }
 
@@ -44,7 +53,7 @@ final class ScreenFrameRouter implements CapturerObserver {
         inputFrames++;
         for (int i = 0; i < viewers.size(); i++) viewers.get(i).onFrameCaptured(frame);
         // Keep full input for browser/SFU viewers even if the Activity is hidden.
-        if (visible || !previewOnly || viewers.isEmpty()) local.onFrameCaptured(frame);
+        if (!previewOnly || (!texturePreview && (visible || viewers.isEmpty()))) local.onFrameCaptured(frame);
     }
 
     @Override public synchronized void onCapturerStopped() {

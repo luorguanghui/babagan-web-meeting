@@ -1,11 +1,12 @@
 import { captureAborted } from '../meeting/capture-abort.js';
 import { registerNativeCaptureTrack } from '../meeting/native-capture.js';
 import { androidScreenSender } from './android-screen-sender.js';
+import { AndroidScreenPreview } from './android-screen-preview.js';
 import { ClientHostError, type ClientHost } from './host-bridge.js';
 
 interface CaptureFormat { width: number; height: number; frameRate: number; }
 export type SystemAudioUnavailableReason = 'permission-denied' | 'unsupported' | 'unavailable';
-interface StartResult extends CaptureFormat { sessionId: string; offer: RTCSessionDescriptionInit; nativeCodecs?: unknown; systemAudio?: boolean; systemAudioExcludesOwnApp?: boolean; systemAudioReason?: SystemAudioUnavailableReason; }
+interface StartResult extends CaptureFormat { sessionId: string; offer: RTCSessionDescriptionInit; nativeCodecs?: unknown; texturePreview?: boolean; systemAudio?: boolean; systemAudioExcludesOwnApp?: boolean; systemAudioReason?: SystemAudioUnavailableReason; }
 const verifiedPlaybackAudio = new WeakSet<MediaStreamTrack>();
 /** Only this module can register a track, after its native session confirms own-UID exclusion. */
 export function isAndroidPlaybackAudioTrack(track: MediaStreamTrack): boolean {
@@ -59,6 +60,7 @@ export function captureAndroidScreen(host: ClientHost, constraints: DisplayMedia
     let audioTrack: MediaStreamTrack | undefined, stream: MediaStream | undefined;
     let expectedAudio = false, audioUnavailable = false;
     let activeFormat: CaptureFormat | undefined;
+    let preview: AndroidScreenPreview | undefined;
     let sender: ReturnType<typeof androidScreenSender> | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const queuedCandidates: Array<RTCIceCandidateInit | null> = [];
@@ -94,6 +96,7 @@ export function captureAndroidScreen(host: ClientHost, constraints: DisplayMedia
       if (capturedTrack.readyState === 'ended') { cleanup(new ClientHostError('capture-ended', 'Screen capture ended.')); return; }
       stream = (deps.createStream ?? (track => new MediaStream([track])))(capturedTrack);
       if (audioTrack) stream.addTrack(audioTrack);
+      preview?.bind(stream);
       clearTimeout(timer); resolved = true; resolve(stream);
     };
     const addCandidate = (value: RTCIceCandidateInit | null) => {
@@ -131,7 +134,10 @@ export function captureAndroidScreen(host: ClientHost, constraints: DisplayMedia
         else if (event.event === 'capture.audio-ended') loseAudio('unavailable');
         else if (event.event === 'capture.resized') {
           const resized = format({ width: event.width, height: event.height, frameRate: event.frameRate ?? frameRate });
-          if (resized && resized.frameRate === frameRate) activeFormat = resized;
+          if (resized && resized.frameRate === frameRate) {
+            activeFormat = resized;
+            preview?.resize(resized);
+          }
         } else if (event.event === 'capture.signal' && candidate(event.candidate)) {
           if (remoteReady) addCandidate(event.candidate);
           else if (queuedCandidates.length < 128) queuedCandidates.push(event.candidate);
@@ -141,7 +147,9 @@ export function captureAndroidScreen(host: ClientHost, constraints: DisplayMedia
       deps.signal?.addEventListener('abort', abort, { once: true }); lifecycle.addEventListener('pagehide', abort);
       if (deps.signal?.aborted) { abort(); return; }
       started = true;
-      void host.request<StartResult>('capture.start', { sessionId, width: 1920, height: 1080, frameRate, audio: requestedAudio }, { timeoutMs: 120_000, signal: requestAbort.signal })
+      void host.request<StartResult>('capture.start', { sessionId, width: 1920, height: 1080, frameRate,
+        audio: requestedAudio, ...(deps.nativeSender ? { texturePreview: true } : {})
+      }, { timeoutMs: 120_000, signal: requestAbort.signal })
         .then(async result => {
           if (closed) { stopHost(); return; }
           const receivedFormat = format(result);
@@ -149,10 +157,13 @@ export function captureAndroidScreen(host: ClientHost, constraints: DisplayMedia
           if (receivedFormat.frameRate !== frameRate) throw new ClientHostError('protocol', 'Native capture did not configure the selected frame rate.');
           // The system may deliver the selected app's bounds before the offer finishes.
           activeFormat ??= receivedFormat;
+          if (deps.nativeSender && result.texturePreview === true) {
+            preview = new AndroidScreenPreview(host, sessionId, requestAbort.signal, activeFormat);
+          }
           if (deps.nativeSender && Array.isArray(result.nativeCodecs)) {
             const offered = result.nativeCodecs;
             const codecs = (['h265', 'h264'] as const).filter(codec => offered.includes(codec));
-            if (codecs.length) sender = androidScreenSender(host, sessionId, requestAbort.signal, codecs);
+            if (codecs.length || preview) sender = androidScreenSender(host, sessionId, requestAbort.signal, codecs, preview);
           }
           expectedAudio = requestedAudio && result.systemAudio === true && result.systemAudioExcludesOwnApp === true && !audioUnavailable;
           if (requestedAudio && !expectedAudio) loseAudio(result.systemAudioReason === 'permission-denied' || result.systemAudioReason === 'unsupported' ? result.systemAudioReason : 'unavailable');

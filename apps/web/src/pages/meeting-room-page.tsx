@@ -73,6 +73,7 @@ import { RemoteControlHost } from '../meeting/remote-control-host.js';
 import { REMOTE_CONTROL_RETRY_DELAY_MS } from '../meeting/remote-control-protocol.js';
 import { RemoteControlViewer } from '../meeting/remote-control-viewer.js';
 import { captureAndroidScreen } from '../client/android-capture.js';
+import { androidPreviewFor } from '../client/android-screen-preview.js';
 import { ClientHostError } from '../client/host-bridge.js';
 import { ClientUpdateStatus } from '../client/client-update-status.js';
 import { useCloudflareScreen } from '../meeting/use-cloudflare-screen.js';
@@ -532,6 +533,8 @@ export function MeetingRoomPage({
       publish: async (stream, options) => {
         options = { ...options, encodingPreference: browserEncodingPreferenceRef.current };
         screenPublishOptions.current = options;
+        const preview = androidPreviewFor(stream);
+        if (preview && screenSourceTransportRef.current !== 'p2p') await preview.requireRaw(true);
         if (screenSourceTransportRef.current === 'cloudflare-moq') {
           await publishMoq(stream, options);
           return;

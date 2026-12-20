@@ -10,6 +10,7 @@ import { RemoteControlBar, useRemoteControlInput, type RemoteKeyboardControl, ty
 import { MobileImeTriggerController, normalizedToRemotePosition, type MobileControlMode } from './mobile-ime-controller.js';
 import { useRemoteImeViewport } from './remote-ime-viewport.js';
 import { nativeScreenFor } from '../meeting/native-screen-peer.js';
+import { androidPreviewFor } from '../client/android-screen-preview.js';
 import { useNativeScreenSurface } from './native-screen-surface.js';
 import { useAppBack } from './use-app-back.js';
 import { REMOTE_MAX_COORDINATE, type RemotePosition } from '../meeting/remote-control-protocol.js';
@@ -43,7 +44,7 @@ function applySource(element: HTMLMediaElement, source: StageSource, withAudio =
     return;
   }
   if (source.kind === 'stream') {
-    element.srcObject = nativeScreenFor(source.stream) ? null : source.stream;
+    element.srcObject = nativeScreenFor(source.stream) || androidPreviewFor(source.stream) ? null : source.stream;
     if (!withAudio) element.muted = true;
     return;
   }
@@ -130,6 +131,7 @@ export function ScreenStage({
   const localVideoRef = useRef<HTMLVideoElement>(null);
   const videoRef = playbackRef ?? localVideoRef;
   const native = track ? undefined : nativeScreenFor(stream);
+  const preview = track ? undefined : androidPreviewFor(stream);
   // Keep the actual native surface (or its recovery state) through the
   // browser probe. The placeholder video has no srcObject of its own.
   const [committedNative, setCommittedNative] = useState<{ peer: NonNullable<typeof native>; owner?: string }>();
@@ -142,7 +144,7 @@ export function ScreenStage({
     playbackConfirmedRef.current?.(stream);
   }, [native, stream]);
   const { size: nativeSize, unavailable } = useNativeScreenSurface(surface, videoRef,
-    muted || !native ? 0 : sharedAudioVolume, confirmNativePlayback);
+    muted || !native ? 0 : sharedAudioVolume, confirmNativePlayback, preview);
   const remoteStopRef = useRef<HTMLButtonElement>(null);
   const remoteToolsRef = useRef<HTMLButtonElement>(null);
   const keyboardControl = useRef<RemoteKeyboardControl>(null);
@@ -460,7 +462,7 @@ export function ScreenStage({
       return;
     }
 
-    if (committed === null || (desired.kind === 'stream' && nativeScreenFor(desired.stream))) {
+    if (committed === null || (desired.kind === 'stream' && (nativeScreenFor(desired.stream) || androidPreviewFor(desired.stream)))) {
       // First source: apply directly.
       if (element === null) return;
       if (committed !== null) releaseSource(element, committed, !independentAudio);
@@ -679,7 +681,7 @@ export function ScreenStage({
           autoPlay
           muted={independentAudio || (muted ?? (Boolean(stream) || !audioTrack))}
           playsInline
-          style={{ objectFit: 'contain' }}
+          style={{ objectFit: 'contain', ...(preview ? { opacity: 0 } : {}) }}
         />}
         {remoteInput.screen}
         {independentAudio && <ScreenAudio

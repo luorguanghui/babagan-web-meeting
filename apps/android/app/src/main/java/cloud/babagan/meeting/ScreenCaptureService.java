@@ -46,7 +46,8 @@ public final class ScreenCaptureService extends Service {
     private PlaybackAudioSession playbackAudio;
     private AudioSource playbackSource;
     private AudioTrack playbackTrack;
-    private RtpSender screenSender;
+    private RtpSender screenSender, localAudioSender;
+    private ScreenThumbnail thumbnail;
     private ScreenCapturerAndroid capturer;
     private SurfaceTextureHelper texture;
     private ScreenTexturePool texturePool;
@@ -73,12 +74,16 @@ public final class ScreenCaptureService extends Service {
         int width = intent.getIntExtra("width", 1920), height = intent.getIntExtra("height", 1080);
         int rate = intent.getIntExtra("frameRate", 30);
         boolean audio = intent.getBooleanExtra("audio", false);
-        rtc.execute(() -> begin(id, permission, width, height, rate, false, audio));
+        boolean gpu = intent.getBooleanExtra("texturePreview", false);
+        rtc.execute(() -> begin(id, permission, width, height, rate, false, audio, gpu));
         return START_NOT_STICKY;
     }
 
     synchronized void prepare(String id) { sessionId = id; if(!resourcesActive){resourcesActive=true;ACTIVE_CAPTURE_SERVICES.incrementAndGet();} }
-    void beginSynthetic(String id) { prepare(id); rtc.execute(() -> begin(id, null, 640, 360, 15, true, false)); }
+    void beginSynthetic(String id, boolean gpu) {
+        prepare(id);
+        rtc.execute(() -> begin(id, null, 640, 360, 15, true, false, gpu));
+    }
 
     private void createNotification() {
         NotificationManager manager = getSystemService(NotificationManager.class);
@@ -98,7 +103,8 @@ public final class ScreenCaptureService extends Service {
 
     private boolean owns(String id) { return id != null && id.equals(sessionId); }
 
-    private void begin(String id, Intent permission, int maxWidth, int maxHeight, int rate, boolean test, boolean requestedAudio) {
+    private void begin(String id, Intent permission, int maxWidth, int maxHeight, int rate, boolean test,
+                       boolean requestedAudio, boolean gpu) {
         if (!owns(id)) return;
         try {
             initializeWebRtc();
@@ -140,14 +146,24 @@ public final class ScreenCaptureService extends Service {
             config.continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_CONTINUALLY;
             peer = factory.createPeerConnection(config, new Observer(id));
             if (peer == null) throw new IllegalStateException("Could not create the local media connection");
-            screenSender = peer.addTrack(track, Collections.singletonList("babagan-screen"));
-            configureSender(false);
+            if (gpu) {
+                thumbnail = new ScreenThumbnail(egl.getEglBaseContext());
+                thumbnail.visible(activityVisible);
+                frames.useTexturePreview();
+                previewOnly = true;
+                // Negotiate a dormant fallback track. No video source is
+                // attached to the loopback encoder during native sharing.
+                screenSender = dormantSender(MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO);
+            } else {
+                screenSender = peer.addTrack(track, Collections.singletonList("babagan-screen"));
+                configureSender(false);
+            }
             if (test) startSynthetic(id);
             else {
                 if (permission == null) throw new SecurityException("Screen sharing permission is missing");
                 texture = SurfaceTextureHelper.create("BabaganScreen", egl.getEglBaseContext());
                 if (texture == null) throw new IllegalStateException("Could not create capture context");
-                ScreenTexturePool input = texturePool = new ScreenTexturePool(texture.getHandler(), frames);
+                ScreenTexturePool input = texturePool = new ScreenTexturePool(texture.getHandler(), frames, thumbnail);
                 capturer = new ScreenCapturerAndroid(permission, new MediaProjection.Callback() {
                     @Override public void onCapturedContentVisibilityChanged(boolean visible) {
                         input.progress.visible(visible);
@@ -188,7 +204,9 @@ public final class ScreenCaptureService extends Service {
                     playbackSource=factory.createAudioSource(new MediaConstraints());
                     playbackTrack=factory.createAudioTrack("babagan-screen-audio",playbackSource);
                     if(!playbackTrack.setAudioProcessingOptions(AudioProcessingOptions.raw()).isSuccess())throw new IllegalStateException("Raw playback audio is unavailable");
-                    if(peer.addTrack(playbackTrack,Collections.singletonList("babagan-screen"))==null)throw new IllegalStateException("Playback audio sender is unavailable");
+                    localAudioSender = gpu ? dormantSender(MediaStreamTrack.MediaType.MEDIA_TYPE_AUDIO)
+                        : peer.addTrack(playbackTrack, Collections.singletonList("babagan-screen"));
+                    if (localAudioSender == null) throw new IllegalStateException("Playback audio sender is unavailable");
                 } catch(RuntimeException error) {
                     playbackAudio.close();
                     if(playbackTrack!=null){playbackTrack.dispose();playbackTrack=null;}
@@ -212,6 +230,7 @@ public final class ScreenCaptureService extends Service {
                                 if (sink != null && owns(id)) sink.started(id, Json.object("sessionId",id,
                                     "offer",Json.object("type","offer","sdp",configuredOffer.description),
                                     "width",captureWidth,"height",captureHeight,"frameRate",frameRate,"nativeCodecs",nativeCodecs,
+                                    "texturePreview",gpu,
                                     "systemAudio",systemAudio,"systemAudioExcludesOwnApp",systemAudio,"systemAudioReason",systemAudioReason));
                             });
                         }
@@ -221,6 +240,68 @@ public final class ScreenCaptureService extends Service {
                 @Override public void onCreateFailure(String error) { fail(id,error); }
             }, new MediaConstraints());
         } catch (Exception error) { fail(id, error.getMessage() == null ? "Screen capture failed" : error.getMessage()); }
+    }
+
+    private RtpSender dormantSender(MediaStreamTrack.MediaType type) {
+        RtpTransceiver.RtpTransceiverInit init = new RtpTransceiver.RtpTransceiverInit(
+            RtpTransceiver.RtpTransceiverDirection.SEND_ONLY, Collections.singletonList("babagan-screen"),
+            Collections.singletonList(new RtpParameters.Encoding("", false, null)));
+        RtpTransceiver transceiver = peer.addTransceiver(type, init);
+        if (transceiver == null) throw new IllegalStateException("Cannot negotiate fallback");
+        return transceiver.getSender();
+    }
+
+    void previewSurface(String id, android.graphics.SurfaceTexture target, boolean attach) {
+        try {
+            rtc.execute(() -> {
+                if (!owns(id) || thumbnail == null) {
+                    if (!attach) target.release();
+                    return;
+                }
+                if (attach) {
+                    thumbnail.attach(target);
+                    if (texture != null) texture.forceFrame();
+                } else thumbnail.detach(target);
+            });
+        } catch (RejectedExecutionException ignored) {
+            if (!attach) target.release();
+        }
+    }
+
+    private void setLocalInputs(boolean enabled) {
+        if (!screenSender.setTrack(enabled ? track : null, false))
+            throw new IllegalStateException("Cannot switch local video input");
+        if (localAudioSender != null && !localAudioSender.setTrack(enabled ? playbackTrack : null, false))
+            throw new IllegalStateException("Cannot switch local audio input");
+        previewOnly = !enabled;
+        frames.previewOnly(previewOnly);
+        if (descriptionSet) configureLocalBridge();
+        if (enabled && texture != null) texture.forceFrame();
+    }
+
+    private void configureLocalBridge() {
+        configureSender(true);
+        if (thumbnail == null || localAudioSender == null) return;
+        RtpParameters parameters = localAudioSender.getParameters();
+        for (RtpParameters.Encoding encoding : parameters.encodings) encoding.active = !previewOnly;
+        if (!localAudioSender.setParameters(parameters)) throw new IllegalStateException("Cannot configure local audio");
+    }
+
+    void rawDemand(String id, boolean required, java.util.function.Consumer<Boolean> done) {
+        rtc.execute(() -> {
+            boolean accepted = false;
+            try {
+                if (!owns(id) || thumbnail == null || screenSender == null) return;
+                if (required == previewOnly) setLocalInputs(required);
+                accepted = true;
+            } catch (RuntimeException error) {
+                try { setLocalInputs(!required); }
+                catch (RuntimeException rollbackFailed) { fail(id, "Cannot restore local media"); }
+            } finally {
+                boolean result = accepted;
+                main.post(() -> done.accept(result && owns(id)));
+            }
+        });
     }
 
     private static boolean initialized;
@@ -249,11 +330,13 @@ public final class ScreenCaptureService extends Service {
         if (parameters.encodings.isEmpty()) throw new IllegalStateException("Native video sender has no negotiated encoding");
         parameters.degradationPreference = RtpParameters.DegradationPreference.MAINTAIN_RESOLUTION;
         // Keep fallback available. Lower only the on-device preview, never the shared source.
-        int localRate = previewOnly ? 15 : frameRate;
+        boolean legacyPreview = thumbnail == null && previewOnly;
+        int localRate = legacyPreview ? 15 : frameRate;
         for (RtpParameters.Encoding encoding : parameters.encodings) {
-            encoding.maxBitrateBps = previewOnly ? 1_000_000 : 12_000_000;
+            if (thumbnail != null) encoding.active = !previewOnly;
+            encoding.maxBitrateBps = legacyPreview ? 1_000_000 : 12_000_000;
             encoding.maxFramerate = localRate;
-            encoding.scaleResolutionDownBy = previewOnly ? 2.0 : 1.0;
+            encoding.scaleResolutionDownBy = legacyPreview ? 2.0 : 1.0;
         }
         if (!screenSender.setParameters(parameters)) throw new IllegalStateException("Native video sender rejected the selected frame rate");
         if (!negotiated) return;
@@ -299,13 +382,14 @@ public final class ScreenCaptureService extends Service {
             rtc.execute(() -> {
                 activityVisible = visible;
                 if (frames != null) frames.visible(visible);
+                if (thumbnail != null) thumbnail.visible(visible);
                 if (visible && previewOnly && texture != null) texture.forceFrame();
             });
         } catch (RejectedExecutionException ignored) { /* Service destroyed. */ }
     }
 
     private void preview(boolean reduce) {
-        if (previewOnly == reduce) return;
+        if (thumbnail != null || previewOnly == reduce) return;
         previewOnly = reduce;
         frames.previewOnly(reduce);
         if (descriptionSet) {
@@ -341,6 +425,7 @@ public final class ScreenCaptureService extends Service {
                     sender.start(command, factory, frames,
                         playbackAudio != null && playbackAudio.isActive() ? playbackTrack : null,
                         captureWidth, captureHeight, frameRate);
+                    if (thumbnail != null && texture != null) texture.forceFrame();
                 } else if (sender != null) sender.command(command);
             } catch (Exception invalid) { senderFailed(id,key); }
         });
@@ -349,7 +434,7 @@ public final class ScreenCaptureService extends Service {
     private void closeSender(String key) {
         ScreenRtpPeer sender = senders.remove(key);
         if (sender != null) sender.close();
-        if (senders.isEmpty() && previewOnly) {
+        if (thumbnail == null && senders.isEmpty() && previewOnly) {
             try { preview(false); } catch (RuntimeException error) { fail(sessionId,"Could not restore screen quality"); }
         }
     }
@@ -371,7 +456,17 @@ public final class ScreenCaptureService extends Service {
                     JSONObject description=params.getJSONObject("description");
                     if (!"answer".equals(description.getString("type"))) throw new IllegalArgumentException("Expected an answer");
                     peer.setRemoteDescription(new SimpleSdpObserver() {
-                        @Override public void onSetSuccess() { rtc.execute(() -> { if(!owns(id)||peer==null)return; try{configureSender(true);descriptionSet=true;for(IceCandidate ice:earlyIce)peer.addIceCandidate(ice);earlyIce.clear();}catch(Exception error){fail(id,error.getMessage());} }); }
+                        @Override public void onSetSuccess() {
+                            rtc.execute(() -> {
+                                if (!owns(id) || peer == null) return;
+                                try {
+                                    configureLocalBridge();
+                                    descriptionSet = true;
+                                    for (IceCandidate ice : earlyIce) peer.addIceCandidate(ice);
+                                    earlyIce.clear();
+                                } catch (Exception error) { fail(id,error.getMessage()); }
+                            });
+                        }
                         @Override public void onSetFailure(String error) { fail(id,error); }
                     },new SessionDescription(SessionDescription.Type.ANSWER,description.getString("sdp")));
                 } else if (!params.isNull("candidate")) {
@@ -411,8 +506,10 @@ public final class ScreenCaptureService extends Service {
         if(playbackTrack!=null){playbackTrack.dispose();playbackTrack=null;}
         if(playbackSource!=null){playbackSource.dispose();playbackSource=null;}
         screenSender=null;
+        localAudioSender=null;
         if(track!=null){track.dispose();track=null;}
         if(source!=null){source.dispose();source=null;}
+        if (thumbnail != null) { thumbnail.release(); thumbnail = null; }
         if(texturePool!=null){texturePool.dispose();texturePool=null;}
         if(texture!=null){texture.dispose();texture=null;}
         if(factory!=null){factory.dispose();factory=null;}
@@ -440,7 +537,10 @@ public final class ScreenCaptureService extends Service {
             for (int y=0;y<360;y++) yPlane.put(yRamp,(y+index*5)%220,640);
             buffer.getDataU().put(uPlane); buffer.getDataV().put(vPlane);
             VideoFrame frame=new VideoFrame(buffer,0,System.nanoTime());
-            try { frames.onFrameCaptured(frame); } finally { frame.release(); }
+            try {
+                frames.onFrameCaptured(frame);
+                if (thumbnail != null && thumbnail.due(SystemClock.elapsedRealtimeNanos())) thumbnail.draw(frame);
+            } finally { frame.release(); }
         },0,67,TimeUnit.MILLISECONDS);
     }
 

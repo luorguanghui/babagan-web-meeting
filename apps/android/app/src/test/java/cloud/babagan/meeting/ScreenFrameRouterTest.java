@@ -62,6 +62,36 @@ public class ScreenFrameRouterTest {
         assertEquals(3,viewer.delivered);
     }
 
+    @Test public void gpuPreviewAndFallbackDoNotChangeRemoteDelivery() {
+        Receiver local = new Receiver(), viewer = new Receiver();
+        ScreenFrameRouter router = new ScreenFrameRouter(local);
+        router.useTexturePreview();
+        router.onCapturerStarted(true);
+        assertFalse(router.needsVideoTrack());
+        router.attach(viewer);
+        assertTrue(router.needsVideoTrack());
+        for (int frame = 0; frame < 180; frame++) {
+            if (frame == 40) router.visible(false);
+            if (frame == 60) router.previewOnly(false);
+            if (frame == 120) router.previewOnly(true);
+            if (frame == 140) router.visible(true);
+            router.onFrameCaptured(null);
+        }
+        assertEquals(180, viewer.delivered);
+        assertEquals(60, local.delivered);
+        router.detach(viewer);
+        assertFalse(router.needsVideoTrack());
+        router.previewOnly(false);
+        assertTrue(router.needsVideoTrack());
+    }
+
+    @Test public void thumbnailRespectsRotationAndDoesNotUpscaleSmallSurfaces() {
+        assertEquals(480, ScreenThumbnail.dimension(1920, 1920));
+        assertEquals(270, ScreenThumbnail.dimension(1080, 1920));
+        assertEquals(339, ScreenThumbnail.dimension(1080, 1528));
+        assertEquals(180, ScreenThumbnail.dimension(180, 320));
+    }
+
     @Test public void failedStartAndDuplicateDetachCannotFeedStoppedSource() {
         Receiver local = new Receiver(), viewer = new Receiver();
         ScreenFrameRouter router = new ScreenFrameRouter(local);

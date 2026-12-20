@@ -10,6 +10,7 @@ import type { Peer } from './p2p-signaling.js';
 import { isNativeCaptureTrack } from './native-capture.js';
 import { abortableCapture, captureAborted, stopCaptureStream } from './capture-abort.js';
 import { isAndroidPlaybackAudioTrack } from '../client/android-capture.js';
+import { androidPreviewFor } from '../client/android-screen-preview.js';
 
 export type ScreenEncodingEngine = 'native-auto' | 'native-hevc-first' | 'browser';
 export const hevcFirstVideoCodecs = ['h265', 'h264', 'av1'] as const;
@@ -568,7 +569,8 @@ export class HybridScreenSharePublisher implements ScreenSharePublisher {
     return this.queueSfu(async () => {
       const stream = this.activeStream;
       if (stream && this.sfuViewers.size > 0 && !this.publishedSfuStream) {
-        await this.shareController?.setExternalRawVideoDemand?.(true);
+        if (this.shareController) await this.shareController.setExternalRawVideoDemand?.(true);
+        else await androidPreviewFor(stream)?.requireRaw(true);
         if (this.activeStream !== stream || this.sfuViewers.size === 0) return;
         await this.deps.sfuPublisher.publish(stream, this.sfuOptions());
         this.publishedSfuStream = stream;
@@ -579,7 +581,8 @@ export class HybridScreenSharePublisher implements ScreenSharePublisher {
         this.publishedSfuStream = undefined;
       }
       if (!this.publishedSfuStream && this.sfuViewers.size === 0) {
-        void this.shareController?.setExternalRawVideoDemand?.(false);
+        if (this.shareController) void this.shareController.setExternalRawVideoDemand?.(false);
+        else if (stream) await androidPreviewFor(stream)?.requireRaw(false);
       }
     });
   }

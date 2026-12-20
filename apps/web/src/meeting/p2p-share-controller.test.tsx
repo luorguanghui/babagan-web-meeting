@@ -766,6 +766,27 @@ describe('p2p share controller', () => {
     } finally { await controller.stop(); binding.mockRestore(); }
   });
 
+  it('keeps Android GPU preview free of loopback input during negotiation, retry and viewer departure', async () => {
+    const { controller } = makeHarness();
+    const rate = vi.fn<(rate: 15 | 'full') => Promise<void>>().mockResolvedValue(undefined);
+    const { binding } = mockNativeRtp(rate);
+    const stream = makeStream(true, false);
+    const source = nativeCapture.getNativeRtpSource(stream.getVideoTracks()[0])!;
+    binding.mockReturnValue({ ...source, platform: 'android', texturePreview: true });
+    try {
+      await controller.setExternalRawVideoDemand?.(false);
+      await controller.start(stream, nativeShareOptions, viewers.slice(0, 1));
+      await controller.retryAll(viewers.slice(0, 1));
+      controller.handleViewerLeft(viewers[0].identity);
+      expect(rate).toHaveBeenCalledWith(15);
+      expect(rate).not.toHaveBeenCalledWith('full');
+      await controller.setExternalRawVideoDemand?.(true);
+      expect(rate).toHaveBeenLastCalledWith('full');
+      await controller.setExternalRawVideoDemand?.(false);
+      expect(rate).toHaveBeenLastCalledWith(15);
+    } finally { await controller.stop(); binding.mockRestore(); }
+  });
+
   it('keeps raw preview leased only for native RTP and restores browser delivery before a fallback offer', async () => {
     let releaseFull!: () => void;
     const fullReady = new Promise<void>(resolve => { releaseFull = resolve; });
