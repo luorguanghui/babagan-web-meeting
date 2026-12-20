@@ -1172,7 +1172,8 @@ class P2pShareControllerImpl implements P2pShareController {
             case 'The native GStreamer RTP sender stopped.': reason = 'helper-exited'; break;
           }
           this.reportNativeEncoding(session, 'native-encoder-error', reason);
-          if (hevcDataChannel && !source.signal.aborted) {
+          if ((hevcDataChannel || (source.platform === 'android' && !handover && session.remainingCodecs.length))
+            && !source.signal.aborted) {
             void this.replaceNativeSession(session, session.remainingCodecs);
           } else if (this.deps.allowRelayedControl && this.activeSender(identity) === session
             && session.ready && !source.signal.aborted && this.canRetryNativeSession(session)) {

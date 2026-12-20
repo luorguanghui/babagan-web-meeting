@@ -60,10 +60,11 @@ class AndroidScreenSocket extends EventTarget implements NativeRtpSocket {
   }
 }
 
-export function androidScreenSender(host: ClientHost, sessionId: string, signal: AbortSignal): NativeRtpSource {
+export function androidScreenSender(host: ClientHost, sessionId: string, signal: AbortSignal,
+  codecs: readonly ('h264' | 'h265')[]): NativeRtpSource {
   let reduced = false;
   return {
-    signal, codecs: ['h264'], platform: 'android',
+    signal, codecs, platform: 'android',
     open: () => new AndroidScreenSocket(host, sessionId),
     async setRawFrameRate(rate) {
       if (signal.aborted || reduced === (rate === 15)) return;

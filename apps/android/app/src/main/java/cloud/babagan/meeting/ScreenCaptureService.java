@@ -178,6 +178,7 @@ public final class ScreenCaptureService extends Service {
             final boolean systemAudio=playbackAudio.isActive()&&playbackTrack!=null;
             final String systemAudioReason=requestedAudio&&!systemAudio?(playbackAudio.unavailableReason()==null?"unavailable":playbackAudio.unavailableReason()):null;
             if(!owns(id)) { cleanup();return; }
+            final org.json.JSONArray nativeCodecs = ScreenRtpConfig.advertisedCodecs(factory);
             PeerConnection current = peer;
             current.createOffer(new SimpleSdpObserver() {
                 @Override public void onCreateSuccess(SessionDescription offer) {
@@ -186,7 +187,13 @@ public final class ScreenCaptureService extends Service {
                     current.setLocalDescription(new SimpleSdpObserver() {
                         @Override public void onSetSuccess() {
                             if (!owns(id)) return;
-                            main.post(() -> { Listener sink = listeners.get(); if (sink != null && owns(id)) sink.started(id, Json.object("sessionId",id,"offer",Json.object("type","offer","sdp",configuredOffer.description),"width",captureWidth,"height",captureHeight,"frameRate",frameRate,"systemAudio",systemAudio,"systemAudioExcludesOwnApp",systemAudio,"systemAudioReason",systemAudioReason)); });
+                            main.post(() -> {
+                                Listener sink = listeners.get();
+                                if (sink != null && owns(id)) sink.started(id, Json.object("sessionId",id,
+                                    "offer",Json.object("type","offer","sdp",configuredOffer.description),
+                                    "width",captureWidth,"height",captureHeight,"frameRate",frameRate,"nativeCodecs",nativeCodecs,
+                                    "systemAudio",systemAudio,"systemAudioExcludesOwnApp",systemAudio,"systemAudioReason",systemAudioReason));
+                            });
                         }
                         @Override public void onSetFailure(String error) { fail(id, error); }
                     }, configuredOffer);

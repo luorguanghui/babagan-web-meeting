@@ -2,7 +2,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import type { ClientHostEvent } from '@meeting/contracts';
 import { captureAndroidScreen, isAndroidPlaybackAudioTrack } from './android-capture.js';
 import { NativeClientBridge, type ClientHost } from './host-bridge.js';
-import { isNativeCaptureTrack } from '../meeting/native-capture.js';
+import { getNativeRtpSource, isNativeCaptureTrack } from '../meeting/native-capture.js';
 import { createScreenShareController } from '../meeting/screen-share.js';
 
 function deferred<T>() { let resolve!: (value: T) => void; const promise = new Promise<T>(done => { resolve = done; }); return { promise, resolve }; }
@@ -23,7 +23,7 @@ class Peer {
   setLocalDescription = vi.fn(async (description: RTCSessionDescriptionInit) => { this.localDescription = description; });
   close = vi.fn(() => { this.connectionState = 'closed'; });
 }
-function harness(options: { maxFrameRate?: 30 | 60; requestedRate?: 30 | 60; returnedRate?: 30 | 60; audio?: boolean } = {}) {
+function harness(options: { maxFrameRate?: 30 | 60; requestedRate?: 30 | 60; returnedRate?: 30 | 60; audio?: boolean; nativeSender?: boolean } = {}) {
   const peer = new Peer(); const start = deferred<unknown>(); const events = new Set<(event: ClientHostEvent) => void>();
   const request = vi.fn(async (method: string) => method === 'capture.start' ? start.promise : {});
   const host = { platform: 'android', request, subscribe: (listener: (event: ClientHostEvent) => void) => { events.add(listener); return () => { events.delete(listener); }; } } as unknown as ClientHost;
@@ -35,7 +35,7 @@ function harness(options: { maxFrameRate?: 30 | 60; requestedRate?: 30 | 60; ret
   const promise = captureAndroidScreen(host, { video: { frameRate: { ideal: options.requestedRate ?? 60 } }, audio: options.audio ?? false }, {
     sessionId: 'session-a', signal: abort.signal, createPeer: () => peer as unknown as RTCPeerConnection,
     createStream: () => stream, lifecycle: lifecycle as unknown as Window, negotiationTimeoutMs: 1000,
-    maxFrameRate: options.maxFrameRate,
+    maxFrameRate: options.maxFrameRate, nativeSender: options.nativeSender,
     onSystemAudioUnavailable: unavailable,
   });
   const emit = (event: ClientHostEvent) => { for (const listener of events) listener(event); };
@@ -43,6 +43,23 @@ function harness(options: { maxFrameRate?: 30 | 60; requestedRate?: 30 | 60; ret
   return { peer, start, events, request, lifecycle, abort, track, originalStop, stream, promise, emit, offer, unavailable };
 }
 afterEach(() => { vi.useRealTimers(); });
+
+it.each([
+  { nativeSender: false, codecs: ['h265', 'h264'], expected: undefined },
+  { nativeSender: true, codecs: ['av1'], expected: undefined },
+  { nativeSender: true, codecs: ['h264', 'h265', 'h265', 'other'], expected: ['h265', 'h264'] },
+  { nativeSender: true, codecs: ['h264'], expected: ['h264'] }
+])('only registers advertised native codecs for a negotiated capture $codecs', async ({ nativeSender, codecs, expected }) => {
+  const h = harness({ nativeSender });
+  h.start.resolve({ ...h.offer, nativeCodecs: codecs });
+  await vi.waitFor(() => expect(h.peer.setLocalDescription).toHaveBeenCalled());
+  h.peer.ontrack!({ track: h.track as unknown as MediaStreamTrack });
+  const [video] = (await h.promise).getVideoTracks();
+  const sender = getNativeRtpSource(video);
+  expect(sender?.codecs).toEqual(expected);
+  video.stop();
+  if (expected) expect(sender?.signal.aborted).toBe(true);
+});
 
 it('retains app-window bounds delivered while the native encoder is preparing the offer', async () => {
   const h = harness();

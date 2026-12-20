@@ -379,6 +379,30 @@ afterEach(() => {
 });
 
 describe('p2p share controller', () => {
+  it('tries native Android HEVC then native AVC at the selected cap before browser fallback', async () => {
+    const { controller, signaling } = makeHarness();
+    const sockets: FakeNativeRtpSocket[] = [];
+    const stream = makeStream(true, false);
+    nativeCapture.registerNativeCaptureTrack(stream.getVideoTracks()[0], {
+      platform: 'android', signal: new AbortController().signal, codecs: ['h265', 'h264'],
+      open: () => { const socket = new FakeNativeRtpSocket(); sockets.push(socket); return socket; }
+    });
+    try {
+      await controller.start(stream, { ...nativeShareOptions, maxBitrate: 10_000_000 }, viewers.slice(0, 1));
+      sockets[0].open();
+      expect(sockets[0].commands[0]).toMatchObject({ type: 'start', codec: 'h265', maxBitrate: 10_000_000 });
+      sockets[0].receive({ type: 'offer', sdp: mediaSdp });
+      const [identity, , generation] = vi.mocked(signaling.sendOffer).mock.lastCall!;
+      await controller.handleAnswer(identity, mediaSdp, generation);
+      sockets[0].receive({ type: 'error' });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(sockets[0].readyState).toBe(3);
+      sockets[1].open();
+      expect(sockets[1].commands[0]).toMatchObject({ type: 'start', codec: 'h264', maxBitrate: 10_000_000 });
+      expect(FakeRTCPeerConnection.instances).toHaveLength(0);
+    } finally { await controller.stop(); }
+  });
+
   it('sends Android H.264 and device audio natively, isolates peer events and returns to the browser on failure', async () => {
     const { controller, signaling } = makeHarness();
     let receive!: (event: unknown) => void;
@@ -390,7 +414,7 @@ describe('p2p share controller', () => {
     });
     const stream = makeStream(true, true);
     const signal = new AbortController();
-    nativeCapture.registerNativeCaptureTrack(stream.getVideoTracks()[0], androidScreenSender(host, 'screen', signal.signal));
+    nativeCapture.registerNativeCaptureTrack(stream.getVideoTracks()[0], androidScreenSender(host, 'screen', signal.signal, ['h264']));
     const audio = vi.spyOn(ProjectAudioCapture.prototype, 'start');
     const sdp = mediaSdp + 'm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=sendonly\r\n';
     const event = (data: object, sessionId = 'screen') => receive({ v: 1, event: 'capture.sender',

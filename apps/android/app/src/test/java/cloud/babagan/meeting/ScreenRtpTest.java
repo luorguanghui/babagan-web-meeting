@@ -13,15 +13,23 @@ public class ScreenRtpTest {
         + "a=rtpmap:116 red/90000\r\na=rtpmap:117 ulpfec/90000\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n";
 
     @Test public void requiresRealRtxAndNackForNegotiatedVideo() {
-        assertTrue(ScreenRtpConfig.supportsRepair(OFFER));
-        assertTrue(ScreenRtpConfig.supportsRepair(OFFER.replace("102 nack","* nack").replace("\r","")));
-        assertFalse(ScreenRtpConfig.supportsRepair(OFFER.replace("apt=102","apt=116")));
-        assertFalse(ScreenRtpConfig.supportsRepair(OFFER.replace("102 nack\r\n","102 pli\r\n")));
-        assertFalse(ScreenRtpConfig.supportsRepair(OFFER.replace("103 116","116")));
-        assertFalse(ScreenRtpConfig.supportsRepair(OFFER.replace("video 9","video 0")));
-        assertFalse(ScreenRtpConfig.supportsRepair(OFFER.replace("H264","VP8")));
-        assertFalse(ScreenRtpConfig.supportsRepair(OFFER.replace("a=rtpmap:103","m=audio 9 RTP/AVP 103\r\na=rtpmap:103")));
-        assertFalse(ScreenRtpConfig.supportsRepair(OFFER.replace("a=rtpmap:102","a=inactive\r\na=rtpmap:102")));
+        assertTrue(ScreenRtpConfig.supportsRepair(OFFER,"h264"));
+        assertTrue(ScreenRtpConfig.supportsRepair(OFFER.replace("102 nack","* nack").replace("\r",""),"h264"));
+        assertFalse(ScreenRtpConfig.supportsRepair(OFFER.replace("apt=102","apt=116"),"h264"));
+        assertFalse(ScreenRtpConfig.supportsRepair(OFFER.replace("102 nack\r\n","102 pli\r\n"),"h264"));
+        assertFalse(ScreenRtpConfig.supportsRepair(OFFER.replace("103 116","116"),"h264"));
+        assertFalse(ScreenRtpConfig.supportsRepair(OFFER.replace("video 9","video 0"),"h264"));
+        assertFalse(ScreenRtpConfig.supportsRepair(OFFER.replace("H264","VP8"),"h264"));
+        assertFalse(ScreenRtpConfig.supportsRepair(OFFER.replace("a=rtpmap:103","m=audio 9 RTP/AVP 103\r\na=rtpmap:103"),"h264"));
+        assertFalse(ScreenRtpConfig.supportsRepair(OFFER.replace("a=rtpmap:102","a=inactive\r\na=rtpmap:102"),"h264"));
+    }
+
+    @Test public void hevcRequiresItsOwnRtxMappingAndCorrectCodec() {
+        String hevc = OFFER.replace("H264","H265");
+        assertTrue(ScreenRtpConfig.supportsRepair(hevc,"h265"));
+        assertFalse(ScreenRtpConfig.supportsRepair(hevc,"h264"));
+        assertFalse(ScreenRtpConfig.supportsRepair(hevc.replace("apt=102","apt=116"),"h265"));
+        assertFalse(ScreenRtpConfig.supportsRepair(OFFER,"h265"));
     }
 
     @Test public void iceSupportsStunIpv6AndCredentialedTurn() throws Exception {

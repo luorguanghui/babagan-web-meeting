@@ -17,6 +17,9 @@ final class ScreenRtpPeer implements PeerConnection.Observer {
     private PeerConnection peer;
     private RtpSender sender;
     private ScreenRepairBudget budget;
+    private String codecName;
+    private int transportCap;
+    private boolean initialRate = true;
     private boolean answering, negotiated, closed;
     private ScheduledFuture<?> poll;
     private ScreenSenderStats stats;
@@ -30,11 +33,13 @@ final class ScreenRtpPeer implements PeerConnection.Observer {
     }
 
     void start(JSONObject command, PeerConnectionFactory factory, VideoTrack video, AudioTrack audio, int fps) throws Exception {
-        if (peer != null || !"h264".equals(command.getString("codec")) || command.optBoolean("remoteControl")
+        codecName = command.getString("codec");
+        if (peer != null || !("h264".equals(codecName) || "h265".equals(codecName)) || command.optBoolean("remoteControl")
                 || command.optBoolean("hevcDataChannel")) throw new IllegalArgumentException("Invalid screen sender");
         boolean withAudio = command.getBoolean("audio");
         if (withAudio && audio == null) throw new IllegalStateException("Playback audio unavailable");
-        budget = new ScreenRepairBudget(command.getInt("maxBitrate"), fps);
+        transportCap = command.getInt("maxBitrate");
+        budget = new ScreenRepairBudget(transportCap, fps);
         PeerConnection.RTCConfiguration config = new PeerConnection.RTCConfiguration(
             ScreenRtpConfig.servers(command.getJSONArray("iceServers")));
         String policy = command.getString("iceTransportPolicy");
@@ -52,16 +57,16 @@ final class ScreenRtpPeer implements PeerConnection.Observer {
         List<RtpCapabilities.CodecCapability> codecs = new ArrayList<>();
         for (RtpCapabilities.CodecCapability codec :
                 factory.getRtpSenderCapabilities(MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO).codecs) {
-            if ("H264".equalsIgnoreCase(codec.name) || "rtx".equalsIgnoreCase(codec.name)
+            if (codecName.equalsIgnoreCase(codec.name) || "rtx".equalsIgnoreCase(codec.name)
                     || "red".equalsIgnoreCase(codec.name) || "ulpfec".equalsIgnoreCase(codec.name)) codecs.add(codec);
         }
-        if (codecs.stream().noneMatch(c -> "H264".equalsIgnoreCase(c.name)) || !transceiver.setCodecPreferences(codecs).isSuccess())
-            throw new IllegalStateException("Unsupported H.264 sender");
+        if (codecs.stream().noneMatch(c -> codecName.equalsIgnoreCase(c.name)) || !transceiver.setCodecPreferences(codecs).isSuccess())
+            throw new IllegalStateException("Unsupported video sender");
         if (withAudio && peer.addTransceiver(audio, init) == null) throw new IllegalStateException("No audio sender");
         peer.createOffer(new Sdp() {
             @Override public void onCreateSuccess(SessionDescription value) {
                 dispatch(() -> {
-                    if (!ScreenRtpConfig.supportsRepair(value.description)) { fail(); return; }
+                    if (!ScreenRtpConfig.supportsRepair(value.description, codecName)) { fail(); return; }
                     String sdp = ScreenCaptureProfile.withFrameRate(value.description, fps);
                     peer.setLocalDescription(new Sdp() {
                         @Override public void onSetSuccess() {
@@ -77,12 +82,13 @@ final class ScreenRtpPeer implements PeerConnection.Observer {
         switch (command.getString("type")) {
             case "answer": {
                 String sdp = command.getString("sdp");
-                if (answering || !ScreenRtpConfig.supportsRepair(sdp)) { fail(); return; }
+                if (answering || !ScreenRtpConfig.supportsRepair(sdp, codecName)) { fail(); return; }
                 answering = true;
                 peer.setRemoteDescription(new Sdp() {
                     @Override public void onSetSuccess() {
                         dispatch(() -> {
                             negotiated = true;
+                            configureTransport();
                             configure();
                             for (IceCandidate ice : pending) peer.addIceCandidate(ice);
                             pending.clear();
@@ -104,11 +110,22 @@ final class ScreenRtpPeer implements PeerConnection.Observer {
                 break;
             }
             case "bitrate":
-                budget.setCap(command.getInt("maxBitrate"));
-                if (negotiated) configure();
+                transportCap = command.getInt("maxBitrate");
+                budget.setCap(transportCap);
+                if (negotiated) { configureTransport(); configure(); }
                 break;
             default: throw new IllegalArgumentException("Invalid sender command");
         }
+    }
+
+    // The connection's start and ceiling belong to the viewer allocation, independent
+    // of the local preview. Never reset the congestion estimate on a budget change.
+    private void configureTransport() {
+        Integer start = initialRate ? Integer.valueOf(transportCap) : null;
+        initialRate = false;
+        // An older implementation may decline the optional connection hint. The RTP
+        // sender still enforces the hard video cap in configure().
+        peer.setBitrate(null, start, transportCap);
     }
 
     private void configure() {
