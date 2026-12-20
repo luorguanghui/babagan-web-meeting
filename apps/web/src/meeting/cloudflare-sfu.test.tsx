@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { NATIVE_RTP_PROTOCOL } from '@meeting/contracts';
 import { registerNativeCaptureTrack } from './native-capture.js';
 import { ApiRequestError } from '../api/client.js';
+import { withSfuKeyframeRefresh } from './cloudflare-native-publisher.js';
 import { CloudflareScreenSession, createCloudflareScreenApi, type CloudflareScreenApi } from './cloudflare-sfu.js';
 
 class Track extends EventTarget {
@@ -84,6 +85,11 @@ function nativeSetup(platform?: 'android') {
   return { api, session, publish, sockets, pcs, video, error, allocation };
 }
 describe('Windows Cloudflare RTP publication', () => {
+  it('enables periodic refresh in the native sender without dropping RTX, NACK, TWCC or changing audio', () => {
+    const video = nativeSdp('h265') + 'a=rtcp-fb:96 nack\r\na=rtcp-fb:96 transport-cc\r\na=rtpmap:97 rtx/90000\r\n';
+    const audio = 'm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtcp-fb:111 transport-cc\r\n';
+    expect(withSfuKeyframeRefresh(video + 'a=rtcp-fb:* nack pli\r\na=rtcp-fb:96 ccm fir\r\n' + audio)).toBe(video + audio);
+  });
   it('gathers one HEVC offer and announces it only after connection and new RTP progress', async () => {
     const { api, session, publish, sockets, pcs, video, error } = nativeSetup();
     const started = publish();
@@ -169,6 +175,29 @@ describe('Windows Cloudflare RTP publication', () => {
 });
 
 describe('Cloudflare native screen session', () => {
+  it.each([true, false])('requires decoded video before replacing the relay when the browser omits HEVC (decoded=%s)', async decoded => {
+    vi.useFakeTimers();
+    try {
+      const shown = vi.fn();
+      const { api, create } = setup(pc => {
+        pc.setRemoteDescription = async () => {
+          pc.ontrack?.({ track: new Track('video'), transceiver: { mid: '7' } });
+        };
+        pc.createAnswer = async () => ({ type: 'answer', sdp: nativeSdp('h264') });
+        pc.getStats = async () => new Map([['video', { type: 'inbound-rtp', kind: 'video', framesSent: 0,
+          bytesReceived: 1024, framesDecoded: decoded ? 1 : 0 }]]);
+      });
+      vi.mocked(api.subscribe).mockResolvedValue({ sessionId: 'test', shareId: publication.shareId,
+        sessionDescription: { type: 'offer', sdp: nativeSdp('h264').replace('SAVPF 96', 'SAVPF 96 116') + 'a=rtpmap:116 H265/90000\r\n' },
+        tracks: [{ kind: 'video', mid: '7', trackName: 'screen' }] });
+      const session = create(shown);
+      const result = session.subscribe(publication).catch(e => e.message);
+      await vi.advanceTimersByTimeAsync(5500);
+      if (decoded) { expect(await result).toBeUndefined(); expect(shown).toHaveBeenCalledOnce(); }
+      else { expect(await result).toMatch(/decode video/); expect(shown).not.toHaveBeenCalled(); }
+      await session.close();
+    } finally { vi.useRealTimers(); }
+  });
   it.each([false, true])('applies bounded native SDP hints to Cloudflare local and remote descriptions only for native capture (%s)', async nativeCapture => {
     const sdp = 'v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=rtpmap:96 AV1/90000\r\n';
     const { create, pcs, api } = setup(pc => { pc.createOffer = async () => ({ type: 'offer', sdp }); });

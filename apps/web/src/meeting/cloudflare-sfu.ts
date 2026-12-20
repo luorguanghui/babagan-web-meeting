@@ -8,7 +8,7 @@ import type { ScreenSharePublishOptions } from './screen-share.js';
 import { applyBrowserVideoCodecPreference, setScreenVideoEncoding, type BrowserEncodingPreference } from './browser-video-encoding.js';
 import { changeScreenTrack } from './screen-stream.js';
 import { setSubscriptionDelay } from './screen-playout.js';
-import { hasActiveMedia, withNativeScreenBitrateHints } from './native-screen-sdp.js';
+import { hasActiveMedia, readHevcLevel, withNativeScreenBitrateHints } from './native-screen-sdp.js';
 import { computeResolutionScale } from './screen-resolution.js';
 import { readScreenSenderEncoding, type ScreenQualitySource } from './screen-share-quality.js';
 export interface CloudflareScreenApi {
@@ -52,7 +52,8 @@ export class CloudflareScreenSession {
         && (options.encodingEngine === 'native-hevc-first' || options.encodingEngine === 'native-auto')) {
         const ice = await this.deps.fetchIceServers();
         for (const codec of ['h265', 'h264'] as const) {
-          if (!this.current(epoch) || source.signal.aborted) return;
+          if (!this.current(epoch)) return;
+          if (source.signal.aborted) throw new Error('Screen capture ended.');
           if (!source.codecs.includes(codec) || (options.codec !== 'auto' && options.codec !== codec)) continue;
           try {
             const publisher = this.native = new CloudflareNativePublisher(source, codec, options, ice, !!audio,
@@ -125,7 +126,7 @@ export class CloudflareScreenSession {
         }, codecSelection);
       }
       await waitForPc(pc, 'connectionstatechange', () => pc.connectionState === 'connected', this.abort.signal, 20000);
-      await waitForVideoSent(pc, this.abort.signal);
+      await waitForVideo(pc, this.abort.signal, 'send');
       if (this.current(epoch))
         await this.deps.api.ready(allocation.sessionId);
     });
@@ -143,7 +144,6 @@ export class CloudflareScreenSession {
       const accept = (event: RTCTrackEvent) => {
         if (!this.current(epoch) || this.pc !== pc)
           return;
-        this.remoteTracks.add(event.track);
         const expected = mapping.tracks?.find(t => t.mid === event.transceiver.mid);
         if (!expected || expected.kind !== event.track.kind)
           return;
@@ -160,25 +160,28 @@ export class CloudflareScreenSession {
         event.track.addEventListener('unmute', show, { once: true });
         show();
       };
-      pc.ontrack = event => { if (mapping.tracks)
-        accept(event);
-      else
-        pending.push(event); };
+      pc.ontrack = event => {
+        if (this.pc !== pc || !this.current(epoch)) return;
+        this.remoteTracks.add(event.track);
+        if (mapping.tracks) accept(event);
+        else pending.push(event);
+      };
       const allocation = await this.deps.api.subscribe(publication.shareId);
       this.sessionId = allocation.sessionId;
       if (!this.current(epoch))
         return;
       if (allocation.shareId !== publication.shareId || allocation.sessionDescription.type !== 'offer')
         throw new Error('Cloudflare SFU returned a stale subscription.');
-      mapping.tracks = allocation.tracks;
-      for (const event of pending)
-        accept(event);
       await pc.setRemoteDescription(allocation.sessionDescription);
       const answer = await pc.createAnswer();
       if (!this.current(epoch)) return;
-      if (answer.sdp && /^m=video /m.test(answer.sdp) && !hasActiveMedia(answer.sdp, 'video')) {
-        const host = /^a=rtpmap:\d+ H265\/90000\r?$/im.test(allocation.sessionDescription.sdp) && windowsScreenReceiver();
-        if (!host) throw new Error('Cloudflare SFU video codec unavailable.');
+      // Cloudflare advertises multiple codecs even for a single HEVC publisher.
+      // A WebView answer accepting only H264 can still have an active video MID.
+      const rejected = !!answer.sdp && /^m=video /m.test(answer.sdp) && !hasActiveMedia(answer.sdp, 'video');
+      const missingHevc = readHevcLevel(allocation.sessionDescription.sdp) !== undefined
+        && (rejected || readHevcLevel(answer.sdp ?? '') === undefined);
+      const host = missingHevc && windowsScreenReceiver();
+      if (host) {
         // WebView may lack HEVC even when the Windows player can decode it.
         // Reuse this subscription, never add a P2P control or data channel.
         const ice = pc.getConfiguration().iceServers ?? [];
@@ -197,7 +200,7 @@ export class CloudflareScreenSession {
         };
         await receiver.setRemoteDescription(allocation.sessionDescription);
         const local = await receiver.createAnswer();
-        if (!local.sdp || !hasActiveMedia(local.sdp, 'video')
+        if (!local.sdp || !hasActiveMedia(local.sdp, 'video') || readHevcLevel(local.sdp) === undefined
           || (allocation.tracks.some(t => t.kind === 'audio') && !hasActiveMedia(local.sdp, 'audio'))) {
           throw new Error('Native player rejected Cloudflare media.');
         }
@@ -211,12 +214,24 @@ export class CloudflareScreenSession {
         await waitForPc(receiver, 'connectionstatechange', () => receiver.connectionState === 'connected', this.abort.signal, 20000);
         return;
       }
+      if (rejected) throw new Error('Cloudflare SFU video codec unavailable.');
+      const acceptTracks = () => {
+        mapping.tracks = allocation.tracks;
+        for (const event of pending.splice(0)) accept(event);
+      };
+      if (!missingHevc) acceptTracks();
       await pc.setLocalDescription(answer);
       await waitForGatheredIce(pc, this.abort.signal);
       if (!this.current(epoch))
         return;
       await this.deps.api.answer(allocation.sessionId, description(pc, 'answer'));
       await waitForPc(pc, 'connectionstatechange', () => pc.connectionState === 'connected', this.abort.signal, 20000);
+      if (missingHevc) {
+        // An unmute event alone does not establish that this browser can
+        // decode the forwarded payload. Keep the relay until the first frame.
+        await waitForVideo(pc, this.abort.signal, 'decode');
+        acceptTracks();
+      }
     });
   }
   async getStatsReport(): Promise<RTCStatsReport | undefined> { return (this.pc ?? this.receiver)?.getStats(); }
@@ -361,14 +376,17 @@ export function createCloudflareScreenApi(slug: string): CloudflareScreenApi {
     close: id => apiNoContent(`${base}/sessions/${encodeURIComponent(id)}`, request('DELETE'))
   };
 }
-async function waitForVideoSent(pc: RTCPeerConnection, signal: AbortSignal): Promise<void> {
+async function waitForVideo(pc: RTCPeerConnection, signal: AbortSignal, direction: 'send' | 'decode'): Promise<void> {
   const deadline = Date.now() + 5000;
   while (!signal.aborted && pc.connectionState === 'connected') {
     const report = await pc.getStats();
-    let sent = false;
-    report.forEach(stat => { if (stat.type === 'outbound-rtp' && (stat.kind === 'video' || stat.mediaType === 'video') && ((stat.framesSent ?? 0) > 0 || stat.bytesSent > 0))
-      sent = true; });
-    if (sent)
+    let ready = false;
+    report.forEach(stat => {
+      if (stat.kind !== 'video' && stat.mediaType !== 'video') return;
+      if (direction === 'send' ? stat.type === 'outbound-rtp' && (stat.framesSent > 0 || stat.bytesSent > 0)
+        : stat.type === 'inbound-rtp' && stat.framesDecoded > 0) ready = true;
+    });
+    if (ready)
       return;
     if (Date.now() >= deadline)
       break;
@@ -380,5 +398,6 @@ async function waitForVideoSent(pc: RTCPeerConnection, signal: AbortSignal): Pro
         abort();
     });
   }
-  throw new Error('Cloudflare SFU publisher did not send video before the media deadline.');
+  throw new Error(direction === 'send' ? 'Cloudflare SFU publisher did not send video before the media deadline.'
+    : 'Cloudflare SFU viewer could not decode video.');
 }

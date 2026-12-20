@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ApiRequestError } from '../api/client.js';
 import { CloudflareScreenRecovery } from './cloudflare-recovery.js';
+import { NativeScreenPeer } from './native-screen-peer.js';
 
 const publication = { shareId: 'share', sessionId: 'pub', sharerIdentity: 'Ada', sharerName: 'Ada', tracks: [{ kind: 'video' as const, trackName: 'screen' }] };
 function setup(failure?: Error) {
@@ -18,6 +19,29 @@ function setup(failure?: Error) {
 }
 afterEach(() => vi.useRealTimers());
 describe('Cloudflare automatic recovery', () => {
+  it('keeps the native SFU subscription during persistent decode loss and releases the relay only after recovery', async () => {
+    vi.useFakeTimers();
+    const f = setup(); await f.recovery.subscribe(publication);
+    const [session] = f.sessions;
+    session.onStream({} as MediaStream);
+    const key = Object.create(NativeScreenPeer.prototype);
+    const sample = async (framesDecoded: number, packetsReceived: number, nackCount: number) => {
+      const report = new Map([['v', { id: 'v', type: 'inbound-rtp', kind: 'video', framesDecoded, packetsReceived, nackCount }]]);
+      Object.assign(session, { getQualitySource: async () => ({ key, transport: 'cloudflare-sfu', report }) });
+      await f.recovery.getQualitySource();
+      await vi.advanceTimersByTimeAsync(6000);
+    };
+    await sample(30, 200, 0); await sample(33, 260, 0);
+    expect(f.recovering).toHaveBeenCalledTimes(1);
+    await sample(62, 3500, 140);
+    expect(f.recovering).toHaveBeenLastCalledWith(true);
+    await sample(150, 4700, 165);
+    expect(f.recovering).toHaveBeenLastCalledWith(true);
+    await sample(497, 7000, 166);
+    expect(f.recovering).toHaveBeenLastCalledWith(false);
+    expect(f.sessions).toHaveLength(1); expect(session.close).not.toHaveBeenCalled();
+    await f.recovery.close();
+  });
   it('backs off repeated transient publish failures to a ten-second ceiling', async () => {
     vi.useFakeTimers(); const f = setup(new ApiRequestError('unavailable', 503));
     await f.recovery.publish({} as MediaStream, { codec: 'h264', maxBitrate: 8000000, frameRate: 60, degradationPreference: 'maintain-resolution' }, 'compatible');

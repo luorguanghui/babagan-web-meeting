@@ -44,7 +44,7 @@ function fakeHost(rejectSurface = false, readStats?: () => Record<string, unknow
 
 const hevcOffer = 'v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=rtpmap:96 H265/90000\r\na=sendonly\r\n';
 
-test('keeps a rejected browser HEVC subscription on the same Cloudflare session using Windows playback', async () => {
+test.each([true, false])('keeps HEVC on the same Cloudflare session using Windows playback, H264 accepted=%s', async h264 => {
   const { host, commands, emit, watchers } = fakeHost();
   vi.spyOn(clientState, 'getClientSnapshot').mockReturnValue({
     ...clientState.getClientSnapshot(), host,
@@ -54,10 +54,12 @@ test('keeps a rejected browser HEVC subscription on the same Cloudflare session 
   vi.stubGlobal('RTCIceCandidate', class { constructor(init: RTCIceCandidateInit) { Object.assign(this, init); } });
   const browser = Object.assign(new EventTarget(), {
     getConfiguration: () => ({ iceServers: [] }), close: vi.fn(), setRemoteDescription: vi.fn(),
-    createAnswer: () => ({ type: 'answer', sdp: 'v=0\r\nm=video 0 UDP/TLS/RTP/SAVPF 0\r\n' })
+    createAnswer: () => ({ type: 'answer', sdp: h264 ? 'v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 125\r\na=rtpmap:125 H264/90000\r\n'
+      : 'v=0\r\nm=video 0 UDP/TLS/RTP/SAVPF 0\r\n' })
   });
   const api: CloudflareScreenApi = {
-    subscribe: vi.fn(async () => ({ sessionId: 'rx', shareId: 'test', sessionDescription: { type: 'offer' as const, sdp: hevcOffer },
+    subscribe: vi.fn(async () => ({ sessionId: 'rx', shareId: 'test', sessionDescription: { type: 'offer' as const,
+      sdp: h264 ? hevcOffer.replace('SAVPF 96', 'SAVPF 125 96') + 'a=rtpmap:125 H264/90000\r\n' : hevcOffer },
       tracks: [{ kind: 'video' as const, mid: '0', trackName: 'screen' }] })),
     publish: vi.fn(), ready: vi.fn(), answer: vi.fn(async () => {}), close: vi.fn(async () => {})
   };

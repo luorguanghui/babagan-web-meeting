@@ -3,6 +3,7 @@ import { ApiRequestError } from '../api/client.js';
 import type { CloudflareScreenSession } from './cloudflare-sfu.js';
 import type { ScreenSharePublishOptions } from './screen-share.js';
 import type { BrowserEncodingPreference } from './browser-video-encoding.js';
+import { NativeScreenPeer } from './native-screen-peer.js';
 
 type Session = Pick<CloudflareScreenSession, 'publish' | 'subscribe' | 'close' | 'getStatsReport'>
   & Partial<Pick<CloudflareScreenSession, 'getQualitySource'>>;
@@ -22,6 +23,8 @@ export class CloudflareScreenRecovery {
   private videoTimer?: ReturnType<typeof setTimeout>;
   private tail: Promise<void> = Promise.resolve();
   private closePromise?: Promise<void>;
+  private playback?: { at: number; frames: number; packets: number; nacks: number; id: string };
+  private relayingSlowPlayback = false;
 
   constructor(private readonly deps: {
     createSession(onStream: (stream: MediaStream) => void, onError: (error: unknown) => void): Session;
@@ -54,10 +57,43 @@ export class CloudflareScreenRecovery {
   async getQualitySource() {
     const session = this.session;
     if (!session) return undefined;
+    const generation = this.generation;
     const source = session.getQualitySource
       ? await session.getQualitySource()
       : { key: session, transport: 'cloudflare-sfu' as const, report: await session.getStatsReport() };
-    return session === this.session ? source : undefined;
+    if (session !== this.session || generation !== this.generation) return;
+    if (!this.publisher && !this.retryTimer && source?.key instanceof NativeScreenPeer && source.report) {
+      this.observeNativePlayback(source.report);
+    }
+    return source;
+  }
+  // A long-RTT path can keep delivering packets but lose most complete
+  // pictures. Leave the subscription running to detect recovery. A static
+  // desktop or a single lost keyframe must not create a second upload.
+  private observeNativePlayback(report: RTCStatsReport) {
+    const video = [...report.values()].find(s => s.type === 'inbound-rtp' && s.kind === 'video');
+    if (!video || ![video.framesDecoded, video.packetsReceived, video.nackCount].every(Number.isFinite)) return;
+    const current = { at: performance.now(), frames: video.framesDecoded, packets: video.packetsReceived,
+      nacks: video.nackCount, id: video.id };
+    const previous = this.playback;
+    if (!previous || current.id !== previous.id || current.frames < previous.frames
+      || current.packets < previous.packets || current.nacks < previous.nacks) {
+      this.playback = current;
+      return;
+    }
+    const seconds = (current.at - previous.at) / 1000;
+    if (seconds < 6) return;
+    this.playback = current;
+    if (seconds > 10) return;
+    const fps = (current.frames - previous.frames) / seconds;
+    if (!this.relayingSlowPlayback && fps < 10 && current.packets - previous.packets >= 150 * seconds
+      && current.nacks - previous.nacks >= 5 * seconds) {
+      this.relayingSlowPlayback = true;
+      this.deps.onRecovering?.(true);
+    } else if (this.relayingSlowPlayback && fps >= 22) {
+      this.relayingSlowPlayback = false;
+      this.deps.onRecovering?.(false);
+    }
   }
   close(): Promise<void> {
     if (this.closePromise) return this.closePromise;
@@ -70,6 +106,8 @@ export class CloudflareScreenRecovery {
   }
   private async attempt(initial = false): Promise<void> {
     if (this.stopped) return;
+    this.playback = undefined;
+    this.relayingSlowPlayback = false;
     const generation = ++this.generation;
     let videoReceived = false;
     const session = this.deps.createSession(stream => {

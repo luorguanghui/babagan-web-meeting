@@ -52,6 +52,16 @@ function acceptsCodec(sdp: string, codec: NativeVideoCodec): boolean {
     .some(([, pt, name]) => payloads.includes(pt) && name.toLowerCase() === codec);
 }
 
+// The installed D3D11 sender otherwise uses an unlimited GOP once the SFU
+// advertises PLI/FIR. That feedback does not guarantee a keyframe reaches
+// each late subscriber. Opt into the sender's two-second refresh locally.
+// Keep ordinary NACK, RTX, congestion feedback and the SFU offer intact.
+export function withSfuKeyframeRefresh(answer: string): string {
+  return answer.split(/(?=^m=)/m).map(section => !section.startsWith('m=video ') ? section
+    : section.replace(/^a=rtcp-fb:(?:\d+|\*)[ \t]+(?:nack[ \t]+pli|ccm[ \t]+fir)[ \t]*(?:\r?\n|$)/gim, '')
+  ).join('');
+}
+
 /** A single view-only native WebRTC connection. The screen lease belongs to the room. */
 export class CloudflareNativePublisher {
   private readonly peer: NativeRtpPeer;
@@ -105,7 +115,7 @@ export class CloudflareNativePublisher {
     if (this.stopped || this.failure || answer.type !== 'answer' || !answer.sdp || !acceptsCodec(answer.sdp, this.codec)
       || (this.audio && !hasActiveMedia(answer.sdp, 'audio'))) throw new Error('SFU rejected native media.');
     this.answered = true;
-    if (!this.peer.answer(answer.sdp)) throw new Error('Native SFU answer failed.');
+    if (!this.peer.answer(withSfuKeyframeRefresh(answer.sdp))) throw new Error('Native SFU answer failed.');
     await this.wait(15000, () => this.connected && this.flowing);
     this.active = true;
   }
