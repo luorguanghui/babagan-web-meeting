@@ -15,12 +15,15 @@ export interface NativeRtpSocket extends EventTarget {
   readonly readyState: number;
   readonly protocol: string;
   readonly bufferedAmount: number;
+  readonly report?: RTCStatsReport;
+  readonly limits?: { maxBitrate: number; maxFramerate: number };
   send(message: string | ArrayBuffer): void;
   close(): void;
 }
 
 export interface NativeRtpSource {
   readonly codecs: readonly NativeVideoCodec[];
+  readonly platform?: 'android';
   readonly signal: AbortSignal;
   readonly maxVideoHeight?: NativeCaptureVideoHeight;
   readonly hevcDataChannel?: true;
@@ -199,8 +202,16 @@ export class NativeRtpPeer {
   }
 
   getVideoStats(): NativeRtpVideoStats | undefined { return this.videoStats; }
+  getRtcReport() { return this.socket.report; }
+  getSenderLimits() { return this.socket.limits; }
   getRtpLossWindows(): readonly RtpLossWindow[] { return this.rtpLossWindows; }
-  getVideoRunningTimeUs(): number | undefined { return this.videoRunningTimeUs; }
+  getVideoProgress(): number | undefined {
+    if (this.videoRunningTimeUs !== undefined) return this.videoRunningTimeUs;
+    if (!this.socket.report) return;
+    for (const item of this.socket.report.values()) {
+      if (item.type === 'outbound-rtp' && item.kind === 'video') return counter(item.framesSent);
+    }
+  }
 
   candidate(candidate: RTCIceCandidateInit | null, punchAdapter = false): boolean {
     // The browser sends the final null after any per-media empty candidate

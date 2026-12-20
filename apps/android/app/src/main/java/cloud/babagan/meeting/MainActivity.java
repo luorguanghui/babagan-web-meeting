@@ -35,6 +35,12 @@ public final class MainActivity extends Activity implements ScreenCaptureService
     private volatile boolean joined,visible;
     private boolean personalSessionActive;
     private boolean microphoneEnabled;
+    private boolean notificationMute;
+    static void muteFromNotification() {
+        MainActivity activity = active.get();
+        if (activity != null && activity.joined && activity.microphoneEnabled && activity.notificationMute)
+            activity.send(Json.object("v",1,"event","microphone.mute"));
+    }
     private int lastImeCssHeight = -1;
     private ValueCallback<Uri[]> fileChooserCallback;
     private static final int FILE_CHOOSER_REQUEST = 41;
@@ -220,7 +226,8 @@ public final class MainActivity extends Activity implements ScreenCaptureService
         updater=new UpdateManager(this,appNetwork,()->!visible||meetingBusy(),this::send);
         appNetwork.addListener(networkListener);
         String target=getIntent().getDataString();
-        if(BuildConfig.DEBUG&&getIntent().getBooleanExtra("bridge-test",false))target=ORIGIN+"/__android_bridge_test__?mode="+(getIntent().getBooleanExtra("projection-test",false)?"projection":"synthetic");
+        if(BuildConfig.DEBUG&&getIntent().getBooleanExtra("bridge-test",false))target=ORIGIN+"/__android_bridge_test__?mode="+(getIntent().getBooleanExtra("projection-test",false)?"projection":"synthetic")
+            +(getIntent().getBooleanExtra("sender-test",false)?"&sender=1":"");
         navigateWhenConnected(entryUrl(target));
         if(Build.VERSION.SDK_INT>=33&&checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)!=PackageManager.PERMISSION_GRANTED)runtimePermissions.request(Manifest.permission.POST_NOTIFICATIONS,notificationPermissionOwner,result->{});
     }
@@ -268,7 +275,7 @@ public final class MainActivity extends Activity implements ScreenCaptureService
         if(!enabled){MicrophoneService.disable(this);updateBusyState();return;}
         boolean permission=checkSelfPermission(Manifest.permission.RECORD_AUDIO)==PackageManager.PERMISSION_GRANTED;
         if(!ClientActivityPolicy.canStartMicrophone(true,joined,permission,visible,MicrophoneService.isRequestedActive()))throw new IllegalStateException("Enable the microphone from the foreground meeting after granting audio permission");
-        if(!MicrophoneService.isRequestedActive())MicrophoneService.enable(this);
+        if(!MicrophoneService.isRequestedActive())MicrophoneService.enable(this,notificationMute);
         updateBusyState();
     }
 
@@ -282,6 +289,8 @@ public final class MainActivity extends Activity implements ScreenCaptureService
             switch(message.getString("method")){
                 case "client.info":{
                     JSONObject info=Json.object("platform","android","appVersion",BuildConfig.VERSION_NAME,"protocol",1,"screenCapture",true,"systemAudio",Build.VERSION.SDK_INT>=29,"maxScreenFrameRate",60,"pictureInPicture",pictureInPicture!=null&&pictureInPicture.supported(),"audioRouting",audioRoutes!=null&&audioRoutes.supported(),"nativeClipboard",true,"nativeImeInsets",true,"updateState",updater==null?Json.object("state","idle"):updater.currentState());
+                    info.put("androidScreenSender",1);
+                    info.put("notificationMute",true);
                     if(p2p.available()){info.put("p2pTransport",1);info.put("personalP2pTransport",1);info.put("p2pProbeRound",1);}
                     success(id,info);break;
                 }
@@ -350,10 +359,22 @@ public final class MainActivity extends Activity implements ScreenCaptureService
                 }
                 case "pictureInPicture.update":success(id,pictureInPicture.update(params.getString("sessionId"),pipDimension(params,"width"),pipDimension(params,"height")));break;
                 case "pictureInPicture.exit":success(id,pictureInPicture.exit(params.getString("sessionId"),params.optBoolean("returnToMeeting",false)));break;
-                case "microphone.state":boolean enabled=params.getBoolean("enabled");microphoneState(enabled);success(id,Json.object("enabled",enabled));break;
+                case "microphone.state":
+                    boolean enabled=params.getBoolean("enabled");
+                    notificationMute=enabled && params.optBoolean("notificationMute");
+                    microphoneState(enabled);success(id,Json.object("enabled",enabled));break;
                 case "update.check":final String requestId=id;updater.check(result->success(requestId,result));break;
                 case "capture.start":startCapture(id,params,false);break;
                 case "capture.test":if(!BuildConfig.DEBUG)throw new IllegalArgumentException("Unknown method");startCapture(id,params,true);break;
+                case "capture.sender":{
+                    String session=params.getString("sessionId");
+                    if(!joined||!gate.owns(session)||pendingId!=null||capture==null||!capture.ownedBy(this))
+                        throw new IllegalStateException("No approved projection");
+                    String peerId=params.getString("peerId");
+                    if(!UUID.fromString(peerId).toString().equalsIgnoreCase(peerId))throw new IllegalArgumentException("Invalid peer");
+                    capture.senderCommand(session,peerId,params.getJSONObject("command"));
+                    success(id,Json.object());break;
+                }
                 case "capture.signal":{
                     String session=params.getString("sessionId");if(!gate.owns(session)||capture==null)throw new IllegalStateException("Stale capture session");
                     capture.signal(session,params);success(id,Json.object());break;

@@ -72,7 +72,7 @@ export class NativeClientBridge implements ClientHost {
       return;
     }
     if (typeof value.event !== 'string' || ![
-      'capture.signal', 'capture.ended', 'capture.audio-ended', 'capture.resized', 'update.state',
+      'capture.signal', 'capture.ended', 'capture.audio-ended', 'capture.resized', 'capture.sender', 'microphone.mute', 'update.state',
       'pictureInPicture.state', 'audio.routesChanged', 'remoteControl.stopped',
       'remoteControl.cursor', 'remoteControl.clipboardChanged', 'remoteControl.clipboardRenderRequest',
       'viewport.ime', 'p2p.event', 'p2p.reset', 'nativeReceiver.event', 'nativeReceiver.pip.state'
@@ -120,6 +120,8 @@ export function validClientInfo(value: unknown, platform: ClientHostInfo['platfo
     && (value.physicalRtc === undefined || value.physicalRtc === 1)
     && (value.personalP2pTransport === undefined || value.personalP2pTransport === 1)
     && (value.p2pProbeRound === undefined || value.p2pProbeRound === 1)
+    && (value.androidScreenSender === undefined || platform === 'android' && value.androidScreenSender === 1)
+    && (value.notificationMute === undefined || platform === 'android' && typeof value.notificationMute === 'boolean')
     && (value.nativeScreenReceiver === undefined || value.nativeScreenReceiver === 1)
     && (value.nativeScreenClockedControl === undefined || value.nativeScreenClockedControl === 1)
     && (value.nativeScreenCursor === undefined || value.nativeScreenCursor === 1)

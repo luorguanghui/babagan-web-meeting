@@ -933,12 +933,14 @@ class P2pShareControllerImpl implements P2pShareController {
     for (const [identity, session] of this.nativeSessions) {
       if (session.state === 'closed') continue;
       const stats = session.peer.getVideoStats();
+      const report = session.peer.getRtcReport();
+      const rtc = report && inspectSenderVideoStats(report);
       snapshot.set(identity, {
         actualVideo: this.activeNativeVideo(session),
         profileTargetBitrateBps: this.activeOptions?.maxBitrate ?? session.maxBitrate,
-        transportBitrateCapBps: session.maxBitrate,
-        encoderTargetBitrateBps: stats?.encoderBitrateBps,
-        rtcEstimateBps: stats?.congestionEstimateBps,
+        transportBitrateCapBps: session.peer.getSenderLimits()?.maxBitrate ?? session.maxBitrate,
+        encoderTargetBitrateBps: stats?.encoderBitrateBps ?? rtc?.encoderTargetBitrateBps,
+        rtcEstimateBps: stats?.congestionEstimateBps ?? rtc?.availableOutgoingBitrateBps,
         selectedAddressFamily: session.connected?.selectedAddressFamily,
         scaleResolutionDownBy: 1,
         ...(session.state === 'turn' ? { provider: session.configuration.turnProvider } : {})
@@ -980,7 +982,8 @@ class P2pShareControllerImpl implements P2pShareController {
 
   async getStatsReports(): Promise<RTCStatsReport[]> {
     const active = [...this.sessions.values()].filter((session) => !session.pcClosed);
-    return Promise.all(active.map((session) => session.pc.getStats()));
+    const native = this.allNativeSenders().flatMap(session => session.peer.getRtcReport() ?? []);
+    return [...native, ...await Promise.all(active.map((session) => session.pc.getStats()))];
   }
 
   getRtpLossWindows(): readonly RtpLossWindow[] {
@@ -998,9 +1001,9 @@ class P2pShareControllerImpl implements P2pShareController {
         requestedEngine: this.activeOptions?.encodingEngine, requestedCodec: this.activeOptions?.codec,
         userCapBps: this.activeOptions?.maxBitrate, key: session.peer, transport: session.state,
         actualVideo: this.activeNativeVideo(session),
-        nativeRtpStats: session.peer.getVideoStats(),
+        nativeRtpStats: session.peer.getVideoStats(), report: session.peer.getRtcReport(),
         rtpLossWindows: session.peer.getRtpLossWindows(),
-        encoding: { maxBitrate: session.maxBitrate },
+        encoding: session.peer.getSenderLimits() ?? { maxBitrate: session.maxBitrate },
         turnProvider: session.state === 'turn' ? session.configuration.turnProvider : undefined,
         ice: { requestedPolicy, appliedPolicy: requestedPolicy, policyReason: session.route ? 'ipv6-loss' : policyReason,
           state: session.connected?.iceConnectionState ?? 'new', gatheringState: session.connected?.iceGatheringState ?? 'new',
@@ -1130,7 +1133,8 @@ class P2pShareControllerImpl implements P2pShareController {
           }
           session.offerSent = true;
           if (codec === 'h265') session.hevcLevel = readHevcLevel(sdp);
-          let offer = advertiseRtpVideoEncoder(remoteControl && /^m=application /m.test(sdp) ? advertiseRemoteControl(sdp) : sdp, 'nvenc');
+          let offer = advertiseRtpVideoEncoder(remoteControl && /^m=application /m.test(sdp) ? advertiseRemoteControl(sdp) : sdp,
+            source.platform === 'android' ? 'android' : 'nvenc');
           if (canUseHevcDataChannel) offer = advertiseHevcDataChannel(offer);
           const annotated = this.annotateRecoveryOffer(session, advertiseNativeRtpRetry(offer));
           if (this.deps.iceTransportPolicy !== 'relay' && route !== 'turn') {
@@ -1139,7 +1143,7 @@ class P2pShareControllerImpl implements P2pShareController {
               inspect: async () => {
                 const state = session.connected;
                 return { path: state?.direct ? 'direct' : state?.localCandidateType === 'relay' || state?.remoteCandidateType === 'relay' ? 'relay' : 'unknown',
-                  ip:state?.selectedRemoteIp,port:state?.selectedRemotePort,video:peer.getVideoRunningTimeUs(),
+                  ip:state?.selectedRemoteIp,port:state?.selectedRemotePort,video:peer.getVideoProgress(),
                   control:!!session.detachControl && peer.control.available() };
               }
             },route === 'ipv4-direct');
@@ -1197,7 +1201,8 @@ class P2pShareControllerImpl implements P2pShareController {
       };
       session.timeout = setTimeout(checkTimeout,
         directRouteFamily(route) ? P2P_ICE_NEGOTIATION_TIMEOUT_MS : P2P_ICE_NEGOTIATION_MAX_MS);
-      if (audioTrack) this.startNativeAudio(audioTrack);
+      // Android attaches the approved playback-capture track directly. Never re-record it in Web Audio.
+      if (audioTrack && source.platform !== 'android') this.startNativeAudio(audioTrack);
       return true;
     } catch {
       return false;
@@ -1255,7 +1260,8 @@ class P2pShareControllerImpl implements P2pShareController {
   private activeNativeVideo(session: NativeRtpSession): ScreenShareActualVideo | undefined {
     if (!session.ready || session.connected?.connectionState !== 'connected') return;
     const codec = session.codec === 'h265' ? 'H265' : session.codec === 'h264' ? 'H264' : 'AV1';
-    return { codec, encoder: 'nvenc', mediaTransport: session.hevcDataChannel ? 'webrtc-datachannel' : 'webrtc-rtp' };
+    return { codec, encoder: session.source.platform === 'android' ? 'android' : 'nvenc',
+      mediaTransport: session.hevcDataChannel ? 'webrtc-datachannel' : 'webrtc-rtp' };
   }
 
   private closeNativeSession(session: NativeRtpSession): void {

@@ -199,7 +199,8 @@ function StatsSection({ title, stats, actualVideo, sender = false }: {
     [t('stats.selectedCandidateUrl'), stats.selectedCandidateUrl],
     [t('stats.relayProtocol'), stats.relayProtocol],
     [t('stats.limitation'), stats.qualityLimitationReason],
-    ['NACK / PLI / FIR', `${stats.nackCount ?? 0} / ${stats.pliCount ?? 0} / ${stats.firCount ?? 0}`]
+    [t('stats.retransmitted'), unit(stats.retransmittedBytes, 'B')],
+    ['NACK / PLI / FIR', `${stats.nackCount ?? '–'} / ${stats.pliCount ?? '–'} / ${stats.firCount ?? '–'}`]
   ];
   const audioVideoOffset = unit(stats.nativeAudioVideoOffsetMs, 'ms');
   return <section>
@@ -218,6 +219,7 @@ function ActualVideoRows({ video }: { video: ScreenShareActualVideo }) {
   const { t } = useI18n();
   const codec = video.codec === 'H264' ? 'H.264' : video.codec === 'H265' ? 'H.265' : video.codec;
   const encoder = video.encoder === 'nvenc' ? 'NVENC'
+    : video.encoder === 'android' ? 'Android WebRTC'
     : video.encoder === 'browser' ? t('controls.browserEncoding')
     : video.encoder === 'legacy-project' ? t('stats.legacySoftwareEncoder') : undefined;
   return <>

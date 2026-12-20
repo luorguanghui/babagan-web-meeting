@@ -24,7 +24,10 @@ public final class ScreenCaptureService extends Service {
         void event(JSONObject event);
     }
     final class LocalBinder extends Binder { ScreenCaptureService service() { return ScreenCaptureService.this; } }
-    private final ExecutorService rtc = Executors.newSingleThreadExecutor();
+    private final ScheduledExecutorService rtc = Executors.newSingleThreadScheduledExecutor();
+    private final Map<String, ScreenRtpPeer> senders = new HashMap<>();
+    private boolean previewOnly, contentSized;
+    private int widthLimit, heightLimit;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final LocalBinder binder = new LocalBinder();
     private final OwnerLease<Listener> listeners = new OwnerLease<>();
@@ -55,11 +58,12 @@ public final class ScreenCaptureService extends Service {
     static boolean hasActiveCapture() { return ACTIVE_CAPTURE_SERVICES.get() > 0; }
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
-        if (intent != null && "stop".equals(intent.getAction())) { stop(sessionId, "notification"); return START_NOT_STICKY; }
+        if (intent != null && "stop".equals(intent.getAction())) { stop(intent.getStringExtra("sessionId"), "notification"); return START_NOT_STICKY; }
         if (intent == null || !"capture".equals(intent.getAction())) { stopSelf(); return START_NOT_STICKY; }
         String id = intent.getStringExtra("sessionId");
         if (id == null || !id.equals(sessionId)) { stopSelf(); return START_NOT_STICKY; }
-        createNotification();
+        try { createNotification(); }
+        catch (RuntimeException denied) { fail(id,"Screen sharing could not start in the background"); return START_NOT_STICKY; }
         Intent permission = Build.VERSION.SDK_INT >= 33 ? intent.getParcelableExtra("permission", Intent.class) : intent.getParcelableExtra("permission");
         int width = intent.getIntExtra("width", 1920), height = intent.getIntExtra("height", 1080);
         int rate = intent.getIntExtra("frameRate", 30);
@@ -73,12 +77,15 @@ public final class ScreenCaptureService extends Service {
 
     private void createNotification() {
         NotificationManager manager = getSystemService(NotificationManager.class);
-        manager.createNotificationChannel(new NotificationChannel("sharing", "Screen sharing", NotificationManager.IMPORTANCE_LOW));
-        PendingIntent stop = PendingIntent.getService(this, 1, new Intent(this, ScreenCaptureService.class).setAction("stop"), PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        manager.createNotificationChannel(new NotificationChannel("sharing", getString(R.string.share_channel), NotificationManager.IMPORTANCE_LOW));
+        Intent stopIntent = new Intent(this, ScreenCaptureService.class).setAction("stop")
+            .setData(android.net.Uri.parse("babagan:share/" + sessionId)).putExtra("sessionId",sessionId);
+        PendingIntent stop = PendingIntent.getService(this, 1, stopIntent, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
         PendingIntent open = PendingIntent.getActivity(this, 0, new Intent(this, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP), PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
         Notification notification = new Notification.Builder(this, "sharing").setSmallIcon(R.drawable.ic_babagan)
-            .setContentTitle("Babagan is sharing your screen").setContentText("Tap Stop to end screen sharing")
-            .setContentIntent(open).setOngoing(true).addAction(new Notification.Action.Builder(null, "Stop", stop).build()).build();
+            .setContentTitle(getString(R.string.share_title)).setContentText(getString(R.string.share_details))
+            .setUsesChronometer(true).setOnlyAlertOnce(true)
+            .setContentIntent(open).setOngoing(true).addAction(new Notification.Action.Builder(null, getString(R.string.stop_share), stop).build()).build();
         if (Build.VERSION.SDK_INT >= 29) startForeground(10, notification, android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION);
         else startForeground(10, notification);
         foreground = true;
@@ -89,7 +96,7 @@ public final class ScreenCaptureService extends Service {
     private void begin(String id, Intent permission, int maxWidth, int maxHeight, int rate, boolean test, boolean requestedAudio) {
         if (!owns(id)) return;
         try {
-            PeerConnectionFactory.initialize(PeerConnectionFactory.InitializationOptions.builder(this).createInitializationOptions());
+            initializeWebRtc();
             egl = EglBase.create();
             // Bind the callback to this session, never to a successor's mutable service fields.
             java.util.concurrent.atomic.AtomicReference<PlaybackAudioSession> audioInput = new java.util.concurrent.atomic.AtomicReference<>();
@@ -115,6 +122,7 @@ public final class ScreenCaptureService extends Service {
                 .setVideoDecoderFactory(new DefaultVideoDecoderFactory(egl.getEglBaseContext())).createPeerConnectionFactory();
             source = factory.createVideoSource(true);
             frameRate = test ? 15 : ScreenCaptureProfile.frameRate(rate);
+            widthLimit = maxWidth; heightLimit = maxHeight;
             int[] size = test ? new int[]{640,360} : displaySize(maxWidth, maxHeight);
             captureWidth = size[0]; captureHeight = size[1];
             source.adaptOutputFormat(captureWidth, captureHeight, frameRate);
@@ -132,7 +140,14 @@ public final class ScreenCaptureService extends Service {
                 texture = SurfaceTextureHelper.create("BabaganScreen", egl.getEglBaseContext());
                 capturer = new ScreenCapturerAndroid(permission, new MediaProjection.Callback() {
                     @Override public void onStop() { stop(id, "permission-revoked"); }
-                    @Override public void onCapturedContentResize(int width, int height) { rtc.execute(() -> resize(id,width,height)); }
+                    @Override public void onCapturedContentResize(int width, int height) {
+                        try { rtc.execute(() -> {
+                            if (owns(id) && width >= 2 && height >= 2) {
+                                contentSized = true;
+                                resize(id,width,height);
+                            }
+                        }); } catch (RejectedExecutionException ignored) { /* Stopped projection. */ }
+                    }
                 });
                 capturer.initialize(texture, ScreenCaptureService.this, source.getCapturerObserver());
                 if (!owns(id)) { cleanup(); return; }
@@ -181,6 +196,15 @@ public final class ScreenCaptureService extends Service {
         } catch (Exception error) { fail(id, error.getMessage() == null ? "Screen capture failed" : error.getMessage()); }
     }
 
+    private static boolean initialized;
+    private void initializeWebRtc() {
+        synchronized (ScreenCaptureService.class) {
+            if (initialized) return;
+            PeerConnectionFactory.initialize(PeerConnectionFactory.InitializationOptions.builder(getApplicationContext()).createInitializationOptions());
+            initialized = true;
+        }
+    }
+
     private void postAudioFailure(String id) {
         try { rtc.execute(() -> audioFailed(id)); } catch(RejectedExecutionException ignored) { /* Service already destroyed. */ }
     }
@@ -197,25 +221,32 @@ public final class ScreenCaptureService extends Service {
         RtpParameters parameters = screenSender.getParameters();
         if (parameters.encodings.isEmpty()) throw new IllegalStateException("Native video sender has no negotiated encoding");
         parameters.degradationPreference = RtpParameters.DegradationPreference.MAINTAIN_RESOLUTION;
-        // Existing local-only bridge budget; the web publisher separately retains the user's cap.
-        for (RtpParameters.Encoding encoding : parameters.encodings) { encoding.maxBitrateBps = 12_000_000; encoding.maxFramerate = frameRate; encoding.scaleResolutionDownBy = 1.0; }
+        // Keep fallback available. Lower only the on-device preview, never the shared source.
+        int localRate = previewOnly ? 15 : frameRate;
+        for (RtpParameters.Encoding encoding : parameters.encodings) {
+            encoding.maxBitrateBps = previewOnly ? 1_000_000 : 12_000_000;
+            encoding.maxFramerate = localRate;
+            encoding.scaleResolutionDownBy = previewOnly ? 2.0 : 1.0;
+        }
         if (!screenSender.setParameters(parameters)) throw new IllegalStateException("Native video sender rejected the selected frame rate");
         if (!negotiated) return;
         RtpParameters applied = screenSender.getParameters();
         if (applied.encodings.isEmpty()) throw new IllegalStateException("Native video sender lost its negotiated encoding");
         for (RtpParameters.Encoding encoding : applied.encodings) {
-            if (!Integer.valueOf(frameRate).equals(encoding.maxFramerate)) throw new IllegalStateException("Native video sender did not retain the selected frame rate");
+            if (!Integer.valueOf(localRate).equals(encoding.maxFramerate)) throw new IllegalStateException("Native video sender did not retain the selected frame rate");
         }
         });
     }
 
     private void resize(String id, int width, int height) {
         if (!owns(id) || capturer == null || width < 2 || height < 2) return;
-        int[] size = boundSize(width,height,1920,1080);
+        int[] size = boundSize(width,height,widthLimit,heightLimit);
         if (captureWidth == size[0] && captureHeight == size[1]) return;
         captureWidth=size[0]; captureHeight=size[1];
-        capturer.changeCaptureFormat(captureWidth,captureHeight,frameRate);
-        source.adaptOutputFormat(captureWidth,captureHeight,frameRate);
+        try {
+            capturer.changeCaptureFormat(captureWidth,captureHeight,frameRate);
+            source.adaptOutputFormat(captureWidth,captureHeight,frameRate);
+        } catch (RuntimeException error) { fail(id,"Could not resize the shared screen"); return; }
         emit(Json.object("v",1,"event","capture.resized","sessionId",id,"width",captureWidth,"height",captureHeight,"frameRate",frameRate));
     }
 
@@ -229,6 +260,56 @@ public final class ScreenCaptureService extends Service {
         int shortLimit=Math.min(Math.min(maxWidth,maxHeight),1080), longLimit=Math.min(Math.max(maxWidth,maxHeight),1920);
         double scale=Math.min(1.0,Math.min((double)shortLimit/Math.min(width,height),(double)longLimit/Math.max(width,height)));
         return new int[]{Math.max(2,((int)(width*scale)/2)*2),Math.max(2,((int)(height*scale)/2)*2)};
+    }
+
+    private void preview(boolean reduce) {
+        if (previewOnly == reduce) return;
+        previewOnly = reduce;
+        if (descriptionSet) {
+            try { configureSender(true); }
+            catch (RuntimeException unsupported) {
+                previewOnly = false;
+                configureSender(true);
+            }
+        }
+    }
+
+    void senderCommand(String id, String key, JSONObject command) {
+        rtc.execute(() -> {
+            if (!owns(id) || factory == null || track == null) return;
+            String type = command.optString("type");
+            ScreenRtpPeer sender = senders.get(key);
+            try {
+                if ("preview".equals(type)) {
+                    preview(!senders.isEmpty() && command.getBoolean("reduce"));
+                } else if ("close".equals(type)) {
+                    closeSender(key);
+                } else if ("start".equals(type)) {
+                    if (sender != null || senders.size() >= 4) throw new IllegalStateException("Sender limit");
+                    sender = new ScreenRtpPeer(rtc, () -> owns(id),
+                        data -> senderEvent(id,key,data), () -> senderFailed(id,key));
+                    senders.put(key,sender);
+                    sender.start(command,factory,track,playbackAudio != null && playbackAudio.isActive() ? playbackTrack : null,frameRate);
+                } else if (sender != null) sender.command(command);
+            } catch (Exception invalid) { senderFailed(id,key); }
+        });
+    }
+
+    private void closeSender(String key) {
+        ScreenRtpPeer sender = senders.remove(key);
+        if (sender != null) sender.close();
+        if (senders.isEmpty() && previewOnly) {
+            try { preview(false); } catch (RuntimeException error) { fail(sessionId,"Could not restore screen quality"); }
+        }
+    }
+
+    private void senderFailed(String id, String key) {
+        closeSender(key);
+        senderEvent(id,key,Json.object("type","error","message","Android screen sender unavailable"));
+    }
+
+    private void senderEvent(String id, String key, JSONObject data) {
+        if (owns(id)) emit(Json.object("v",1,"event","capture.sender","sessionId",id,"peerId",key,"data",data));
     }
 
     void signal(String id, JSONObject params) {
@@ -251,7 +332,7 @@ public final class ScreenCaptureService extends Service {
         });
     }
 
-    void stop(String id,String reason) {
+    synchronized void stop(String id,String reason) {
         if(!owns(id))return;
         sessionId=null;
         rtc.execute(this::cleanup);
@@ -269,6 +350,9 @@ public final class ScreenCaptureService extends Service {
         if(synthetic!=null){synthetic.shutdownNow();synthetic=null;}
         // Unblock the callback before peer/factory disposal waits for WebRTC's audio thread.
         if(playbackAudio!=null){playbackAudio.close();playbackAudio=null;}
+        for (ScreenRtpPeer sender : senders.values()) sender.close();
+        senders.clear();
+        previewOnly = contentSized = false;
         if(capturer!=null){try{capturer.stopCapture();}catch(Exception ignored){}capturer.dispose();capturer=null;}
         if(peer!=null){peer.close();peer.dispose();peer=null;}
         if(playbackTrack!=null){playbackTrack.dispose();playbackTrack=null;}
@@ -300,7 +384,16 @@ public final class ScreenCaptureService extends Service {
         }),0,67,TimeUnit.MILLISECONDS);
     }
 
-    @Override public void onConfigurationChanged(Configuration config) { super.onConfigurationChanged(config); String id=sessionId;if(id!=null)rtc.execute(() -> { int[] size=displaySize(1920,1080);resize(id,size[0],size[1]); }); }
+    @Override public void onConfigurationChanged(Configuration config) {
+        super.onConfigurationChanged(config);
+        String id = sessionId;
+        if (id != null) rtc.execute(() -> {
+            // On Android 14+ an individual app's content bounds can differ from the device.
+            if (!owns(id) || contentSized || capturer == null) return;
+            int[] size = displaySize(widthLimit,heightLimit);
+            resize(id,size[0],size[1]);
+        });
+    }
     @Override public void onDestroy() { String id=sessionId;if(id!=null)stop(id,"service-destroyed");rtc.shutdown();super.onDestroy(); }
 
     private final class Observer implements PeerConnection.Observer {

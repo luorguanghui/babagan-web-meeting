@@ -36,7 +36,10 @@ export function getNativeNvencSource(track: MediaStreamTrack): NativeNvencSource
 }
 export function canUseNativeNvenc(track: MediaStreamTrack): boolean { return !!getNativeNvencSource(track); }
 export function isNativeCaptureTrack(track: MediaStreamTrack): boolean { return nativeTracks.has(track); }
-export function registerNativeCaptureTrack(track: MediaStreamTrack): void { nativeTracks.add(track); }
+export function registerNativeCaptureTrack(track: MediaStreamTrack, sender?: NativeRtpSource): void {
+  nativeTracks.add(track);
+  if (sender) nativeRtpSources.set(track, sender);
+}
 export function getNativePacingStats(track: MediaStreamTrack) {
   const state = nativePacing.get(track);
   if (!state) return undefined;

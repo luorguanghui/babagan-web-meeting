@@ -44,6 +44,17 @@ function harness(options: { maxFrameRate?: 30 | 60; requestedRate?: 30 | 60; ret
 }
 afterEach(() => { vi.useRealTimers(); });
 
+it('retains app-window bounds delivered while the native encoder is preparing the offer', async () => {
+  const h = harness();
+  h.emit({ v: 1, event: 'capture.resized', sessionId: 'session-a', width: 1000, height: 654, frameRate: 30 });
+  h.start.resolve(h.offer);
+  await vi.waitFor(() => expect(h.peer.setLocalDescription).toHaveBeenCalled());
+  h.peer.ontrack!({ track: h.track as unknown as MediaStreamTrack });
+  const [video] = (await h.promise).getVideoTracks();
+  expect(video.getSettings()).toMatchObject({ width: 1000, height: 654, frameRate: 30 });
+  video.stop();
+});
+
 it('forwards native playback failure through the real bridge and removes only the matching audio track', async () => {
   let receive!: (event: unknown) => void;
   const peer = new Peer(); const video = new Track(); const audio = new Track(); audio.kind = 'audio';

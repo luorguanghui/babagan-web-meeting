@@ -47,7 +47,11 @@ export class ScreenPlayout {
   private lead = 0;
   private disabled = false;
 
+  private repairRttMs = 0;
+  constructor(private readonly android = false) {}
+
   get needsRepair() { return this.active && this.target === 80; }
+  get interactiveRepairMs() { return Math.min(100, Math.max(48, this.repairRttMs)); }
   get bufferTargetMs() { return this.target; }
   get requestedVideoMs() { return this.hints.has('video') ? this.target - this.lead : undefined; }
 
@@ -77,7 +81,16 @@ export class ScreenPlayout {
       const lost = health.packetsLost - prev.packetsLost;
       const loss = received >= 20 && lost > 0 ? lost / (received + lost) : 0;
       const frozen = health.freezeCount > prev.freezeCount;
-      const impaired = needsScreenRepair(prev, health, elapsed) || frozen || (video.jitterMs ?? 0) > 22 || loss >= .03;
+      const recovered = (video.retransmittedPackets ?? NaN) - (before.retransmittedPackets ?? NaN);
+      // Successful RTX can mask loss in the cumulative loss counter. Give a round trip
+      // time to complete, only for the affected route and a bounded recovery window.
+      const rtxBusy = this.android && received >= 20 && recovered >= 3 && recovered / received >= .04;
+      const impaired = rtxBusy || needsScreenRepair(prev, health, elapsed) || frozen || (video.jitterMs ?? 0) > 22 || loss >= .03;
+      if (this.android && impaired && elapsed >= 400 && elapsed <= 2500) {
+        const rtt = health.iceRoundTripTimeMs ?? health.remoteRoundTripTimeMs;
+        this.repairRttMs = rtt !== undefined && Number.isFinite(rtt) && rtt > 0
+          ? Math.min(220, Math.ceil(rtt + Math.min(40, video.jitterMs ?? 0) + 12)) : 0;
+      }
       if (impaired) this.raisedUntil = now + 6000;
       if (!active && elapsed >= 400 && elapsed <= 2500) {
         // Delays are cumulative seconds. A few frames at a very long delay
@@ -113,7 +126,7 @@ export class ScreenPlayout {
   }
 
   private clearRepair() {
-    this.raisedUntil = this.extraUntil = this.drainUntil = this.lossSamples = 0;
+    this.raisedUntil = this.extraUntil = this.drainUntil = this.lossSamples = this.repairRttMs = 0;
   }
 
   missingSample(now: number) {
@@ -129,7 +142,8 @@ export class ScreenPlayout {
     const repair = now < this.raisedUntil;
     // Use absolute targets, never increase an existing receiver preference
     // by a delta. Let the browser drain both tracks before allowing repair.
-    const viewing = now < this.drainUntil ? 60 : now < this.extraUntil ? 180 : repair ? 140 : 100;
+    if (!repair) this.repairRttMs = 0;
+    const viewing = now < this.drainUntil ? 60 : repair ? Math.max(this.repairRttMs, now < this.extraUntil ? 180 : 140) : 100;
     const target = active ? (repair ? 80 : 45) : viewing;
     const lead = active && !repair && this.stable >= 3 ? 16 : 0;
     if (this.target === target && this.lead === lead) return;

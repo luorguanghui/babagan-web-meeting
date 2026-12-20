@@ -381,8 +381,8 @@ export function MeetingSettings(props: MeetingSettingsProps) {
           <option value="h264">{t('controls.codecH264')}</option><option value="auto">{t('controls.codecAuto')}</option><option value="vp8">{t('controls.codecVp8')}</option>
         </select></label>
         <label>{t('controls.encodingEngine')}<select aria-label={t('controls.encodingEngine')} value={encodingEngine} disabled={singleUpload || props.screenShareActive || props.screenShareBusy} onChange={event => props.onScreenEncodingEngineChange?.(normalizeScreenEncodingEngine(event.target.value))}>
-          {props.nativeEncodingAvailable && <option value="native-auto">{t('controls.nativeAutoEncoding')}</option>}
-          {props.nativeEncodingAvailable && props.screenCodec === 'auto' && <option value="native-hevc-first">{t('controls.nativeHevcEncoding')}</option>}
+          {props.nativeEncodingAvailable && <option value="native-auto">{t(props.nativeCapturePlatform === 'android' ? 'controls.androidEncoding' : 'controls.nativeAutoEncoding')}</option>}
+          {props.nativeEncodingAvailable && props.nativeCapturePlatform !== 'android' && props.screenCodec === 'auto' && <option value="native-hevc-first">{t('controls.nativeHevcEncoding')}</option>}
           <option value="browser">{t('controls.browserEncoding')}</option>
         </select></label>
         {props.screenSourceTransport !== 'cloudflare-moq' && encodingEngine === 'browser' && (props.screenCodec ?? 'h264') === 'h264' && <label>{t('controls.browserEncodingPreference')}<select aria-label={t('controls.browserEncodingPreference')} value={props.browserEncodingPreference ?? 'hardware'} disabled={props.screenShareActive || props.screenShareBusy} onChange={event => props.onBrowserEncodingPreferenceChange?.(event.target.value as 'hardware' | 'compatible')}>

@@ -14,7 +14,7 @@ export function viewerLinkKey(generation?: string): string | undefined {
 const VideoCodecSchema = textEnum('H264', 'H265', 'AV1', 'VP8', 'VP9');
 const ActualVideoSchema = Type.Object({
   codec: VideoCodecSchema,
-  encoder: Type.Optional(textEnum('nvenc', 'browser', 'legacy-project')),
+  encoder: Type.Optional(textEnum('nvenc', 'browser', 'android', 'legacy-project')),
   mediaTransport: textEnum('webrtc-rtp', 'webrtc-datachannel')
 }, { additionalProperties: false });
 

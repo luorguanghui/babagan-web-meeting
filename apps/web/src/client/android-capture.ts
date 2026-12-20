@@ -1,5 +1,6 @@
 import { captureAborted } from '../meeting/capture-abort.js';
 import { registerNativeCaptureTrack } from '../meeting/native-capture.js';
+import { androidScreenSender } from './android-screen-sender.js';
 import { ClientHostError, type ClientHost } from './host-bridge.js';
 
 interface CaptureFormat { width: number; height: number; frameRate: number; }
@@ -19,6 +20,7 @@ interface AndroidCaptureDependencies {
   negotiationTimeoutMs?: number;
   /** Use 30 for a client that did not advertise the v0.1.2 capture capability. */
   maxFrameRate?: 30 | 60;
+  nativeSender?: boolean;
   onSystemAudioUnavailable?: (reason: SystemAudioUnavailableReason) => void;
 }
 function format(value: unknown): CaptureFormat | undefined {
@@ -114,7 +116,7 @@ export function captureAndroidScreen(host: ClientHost, constraints: DisplayMedia
         capturedTrack = event.track; originalStop = capturedTrack.stop.bind(capturedTrack);
         const getSettings = capturedTrack.getSettings.bind(capturedTrack);
         capturedTrack.getSettings = () => ({ ...getSettings(), ...activeFormat, aspectRatio: activeFormat ? activeFormat.width / activeFormat.height : undefined, displaySurface: 'monitor' });
-        registerNativeCaptureTrack(capturedTrack);
+        registerNativeCaptureTrack(capturedTrack, deps.nativeSender ? androidScreenSender(host, sessionId, requestAbort.signal) : undefined);
         capturedTrack.stop = () => cleanup(captureAborted(), false);
         capturedTrack.addEventListener('ended', onTrackEnded, { once: true });
         deliver();
@@ -126,8 +128,8 @@ export function captureAndroidScreen(host: ClientHost, constraints: DisplayMedia
         if (closed || event.sessionId !== sessionId) return;
         if (event.event === 'capture.ended') cleanup(new ClientHostError('capture-ended', typeof event.reason === 'string' ? event.reason : 'Screen capture ended.'));
         else if (event.event === 'capture.audio-ended') loseAudio('unavailable');
-        else if (event.event === 'capture.resized' && activeFormat) {
-          const resized = format({ width: event.width, height: event.height, frameRate: event.frameRate ?? activeFormat.frameRate });
+        else if (event.event === 'capture.resized') {
+          const resized = format({ width: event.width, height: event.height, frameRate: event.frameRate ?? frameRate });
           if (resized && resized.frameRate === frameRate) activeFormat = resized;
         } else if (event.event === 'capture.signal' && candidate(event.candidate)) {
           if (remoteReady) addCandidate(event.candidate);
@@ -144,7 +146,8 @@ export function captureAndroidScreen(host: ClientHost, constraints: DisplayMedia
           const receivedFormat = format(result);
           if (!receivedFormat || result.sessionId !== sessionId || result.offer?.type !== 'offer' || typeof result.offer.sdp !== 'string' || result.offer.sdp.length > 200_000) throw new ClientHostError('protocol', 'Invalid screen capture offer.');
           if (receivedFormat.frameRate !== frameRate) throw new ClientHostError('protocol', 'Native capture did not configure the selected frame rate.');
-          activeFormat = receivedFormat;
+          // The system may deliver the selected app's bounds before the offer finishes.
+          activeFormat ??= receivedFormat;
           expectedAudio = requestedAudio && result.systemAudio === true && result.systemAudioExcludesOwnApp === true && !audioUnavailable;
           if (requestedAudio && !expectedAudio) loseAudio(result.systemAudioReason === 'permission-denied' || result.systemAudioReason === 'unsupported' ? result.systemAudioReason : 'unavailable');
           timer = setTimeout(() => {

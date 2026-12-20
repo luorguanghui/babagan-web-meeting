@@ -32,7 +32,7 @@ export { viewerLinkKey } from '@meeting/contracts';
 export interface ScreenQualitySource {
   matchedVideoTargetMs?: number;
   actualVideo?: ScreenShareActualVideo;
-  rtpVideoEncoder?: 'nvenc' | 'browser';
+  rtpVideoEncoder?: import('./native-screen-sdp.js').RtpVideoEncoder;
   viewerLinkKey?: string;
   requestedEngine?: ScreenShareQualityLink['requestedEngine'];
   requestedCodec?: ScreenShareQualityLink['requestedCodec'];
@@ -67,6 +67,12 @@ export function readActualScreenVideo(source: ScreenQualitySource, role: Role,
     return { codec: projectCodec, encoder: source.project?.implementation ? 'nvenc' : 'legacy-project',
       mediaTransport: 'webrtc-datachannel' };
   }
+}
+
+// The deployed v1 collector only accepts desktop/browser encoder labels.
+// Retain codec, transport and repair counters without mislabelling Android.
+function reportedVideo(video?: ScreenShareActualVideo): ScreenShareActualVideo | undefined {
+  return video?.encoder === 'android' ? { codec: video.codec, mediaTransport: video.mediaTransport } : video;
 }
 
 export function readScreenSenderEncoding(sender?: RTCRtpSender): ScreenShareEncoding | undefined {
@@ -338,7 +344,7 @@ export class ScreenShareQualityRecorder {
     if (loss?.length) entry.lastRtpLossAt = loss[loss.length - 1].startedAt;
     return { link: entry.link, transport, turnProvider, encoding, viewerLinkKey: source.viewerLinkKey,
       rtpLossWindows: loss?.length ? loss : undefined,
-      actualVideo: readActualScreenVideo(source, this.role, snapshot),
+      actualVideo: reportedVideo(readActualScreenVideo(source, this.role, snapshot)),
       nativeFallback: source.nativeFallback, nativeFailure: source.nativeFailure,
       previousNativeCodec: source.previousNativeCodec, rejectedNativeCodecs: source.rejectedNativeCodecs,
       requestedEngine: source.requestedEngine, requestedCodec: source.requestedCodec,

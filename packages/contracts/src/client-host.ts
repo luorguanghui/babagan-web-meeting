@@ -13,6 +13,9 @@ export interface ClientHostInfo {
   nativeDisplayPicker?: boolean;
   /** Absent on older Android clients, whose native capture is limited to 30 fps. */
   maxScreenFrameRate?: 30 | 60;
+  /** Send the approved screen directly to a viewer using Android libwebrtc. */
+  androidScreenSender?: 1;
+  notificationMute?: boolean;
   /** Explicit native Activity PiP support; absent on Android clients before 0.1.4. */
   pictureInPicture?: boolean;
   /** Native Android communication route selection; microphone follows the selected route. */
@@ -58,7 +61,7 @@ export interface ClientAudioRoutes {
 export interface ClientHostRequest {
   v: 1; id: string;
   method: 'client.info' | 'meeting.rtc' | 'meeting.state' | 'microphone.state' | 'update.check' | 'capture.start' | 'capture.signal' | 'capture.stop'
-    | 'pictureInPicture.enter' | 'pictureInPicture.exit' | 'pictureInPicture.update'
+    | 'capture.sender' | 'pictureInPicture.enter' | 'pictureInPicture.exit' | 'pictureInPicture.update'
     | 'audio.routes' | 'audio.select' | 'audio.bluetoothPermission' | 'p2p.command'
     | 'nativeReceiver.start' | 'nativeReceiver.command' | 'nativeReceiver.surface' | 'nativeReceiver.close'
     | 'nativeReceiver.pip.open' | 'nativeReceiver.pip.close' | 'nativeReceiver.pip.labels'

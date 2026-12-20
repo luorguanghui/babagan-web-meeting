@@ -462,7 +462,8 @@ export class P2pViewerController {
     session.rtpVideoEncoder = readRtpVideoEncoder(sdp);
     const supportsHevcData = this.allowProjectMedia && this.preferHevcDataChannel && supportsHevcDataChannel(sdp);
     session.hevcDataChannel = supportsHevcData && !hasActiveMedia(sdp, 'video', true) && hasActiveMedia(sdp, 'application', true);
-    session.supportsNativeRtpRetry = (session.rtpVideoEncoder === 'nvenc' || session.hevcDataChannel) && supportsNativeRtpRetry(sdp);
+    const nativeSender = session.rtpVideoEncoder === 'nvenc' || session.rtpVideoEncoder === 'android';
+    session.supportsNativeRtpRetry = (nativeSender || session.hevcDataChannel) && supportsNativeRtpRetry(sdp);
     session.supportsIceRestart = !native && hasIceRestartSdp(sdp, '1');
     const supportsLocalCursor = hasRemoteCursor(sdp) && (native ? pc.supportsCursor
       : typeof HTMLVideoElement !== 'undefined' && typeof HTMLVideoElement.prototype.requestVideoFrameCallback === 'function');
@@ -496,9 +497,9 @@ export class P2pViewerController {
           session.splitNativeAudio = playbackSdp !== sdp;
         }
         if (canMatch && /^a=(?:ssrc:\d+ )?msid:babagan-screen-audio(?:\s|$)/m.test(playbackSdp)) {
-          session.androidPlayout = new AndroidScreenPlayout(session.splitNativeAudio ? new ScreenPlayout() : undefined);
+          session.androidPlayout = new AndroidScreenPlayout(session.splitNativeAudio ? new ScreenPlayout(true) : undefined);
           session.assembleScreenTracks = true;
-        } else session.screenPlayout = new ScreenPlayout();
+        } else session.screenPlayout = new ScreenPlayout(this.preserveScreenAudioSync);
       }
       await session.pc.setRemoteDescription({ type: 'offer', sdp: playbackSdp });
       if (!this.ownsSession(session)) return;
@@ -520,7 +521,7 @@ export class P2pViewerController {
       }
       if (!this.ownsSession(session)) return;
       const answerSdp = answer.sdp !== undefined && !native ? configureOpusSdp(answer.sdp) : answer.sdp;
-      session.nativeVideoRejected = session.rtpVideoEncoder === 'nvenc' && answerSdp !== undefined
+      session.nativeVideoRejected = nativeSender && answerSdp !== undefined
         && /^v=0\r?\n/.test(answerSdp) && !hasActiveMedia(answerSdp, 'video');
       const requestHevc = session.nativeVideoRejected && session.supportsNativeRtpRetry
         && supportsHevcData && this.session === session && await supportsHevcWebCodecs(readHevcLevel(sdp));

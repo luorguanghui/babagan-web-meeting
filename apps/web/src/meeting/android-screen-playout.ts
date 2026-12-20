@@ -20,7 +20,6 @@ type Anchor = { audio: Source; video: Source; differenceMs: number };
 const initialVideoMs = 60;
 const minimumVideoMs = 30;
 const maximumVideoMs = 300;
-const controlRepairMs = 48;
 const controlVideoLeadAllowanceMs = 40;
 const controlVideoLimitMs = 70;
 const controlSyncRecoveryLimitMs = 170;
@@ -71,7 +70,7 @@ export class AndroidScreenPlayout {
     if (!this.policy) return;
     // An independent video receiver can leave the normal WebRTC repair floor
     // to the engine while dragging. Use the viewing budgets after release.
-    const ms = active ? (this.policy.needsRepair ? controlRepairMs : 0) : this.policy.bufferTargetMs;
+    const ms = active ? (this.policy.needsRepair ? this.policy.interactiveRepairMs : 0) : this.policy.bufferTargetMs;
     if (this.budget === ms && this.active === active) return;
     this.budget = ms;
     this.active = active;
@@ -159,12 +158,12 @@ export class AndroidScreenPlayout {
     // further. Wait for repeated evidence, then buffer only the shared Opus
     // track. Always release this preference before adding video delay again.
     const minimum = this.active
-      ? (this.policy?.needsRepair ? controlRepairMs : 0)
+      ? (this.policy?.needsRepair ? this.policy.interactiveRepairMs : 0)
       : Math.max(minimumVideoMs, (this.budget ?? initialVideoMs) - 60);
     // If sound falls far behind for multiple frames, permit a bounded
     // correction beyond the drag budget. Trim that extra delay gradually
     // when the clocks meet; clamping it away in one step drops a burst of frames.
-    let maximum = this.budget === undefined ? maximumVideoMs : 200;
+    let maximum = this.budget === undefined ? maximumVideoMs : Math.max(200, this.budget);
     if (this.active) {
       maximum = difference < -75 ? controlSyncRecoveryLimitMs : Math.max(controlVideoLimitMs, this.target);
       if (this.target > controlVideoLimitMs && difference >= -controlVideoLeadAllowanceMs && difference <= 8) {

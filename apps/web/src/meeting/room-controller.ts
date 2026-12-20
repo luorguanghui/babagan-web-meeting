@@ -14,6 +14,7 @@ import {
 } from 'livekit-client';
 
 import { getClientSnapshot } from '../client/client-host.js';
+import { watchAndroidMicrophone } from '../client/android-microphone.js';
 import { enhanceMicrophone } from './voice-processor.js';
 import { screenSharePlayoutMs, setSubscriptionDelay } from './screen-playout.js';
 import { watchVoicePlayout, type VoiceReceiver } from './voice-playout.js';
@@ -45,6 +46,7 @@ export interface MeetingRoomState {
   microphoneEnabled: boolean;
   audioPlaybackBlocked: boolean;
   voiceBoostLimited?: boolean;
+  microphoneProcessingLimited?: boolean;
   screenShareAuthorized: boolean;
   remoteScreenShare?: RemoteScreenShare;
 }
@@ -159,6 +161,8 @@ class RoomController implements MeetingRoomController {
   private readonly roomListeners = new Map<string, (...args: unknown[]) => void>();
   private roomGeneration = 0;
   private selectedMicrophoneId?: string;
+  private releaseMicrophoneWatch?: () => void;
+  private microphoneRevision = 0;
   private publishedScreenTracks: MediaStreamTrack[] = [];
   private localScreenStatsSources: Array<{ getRTCStatsReport?(): Promise<RTCStatsReport | undefined> }> = [];
   private readonly screenDelays = new Map<LiveKitTrackAdapter, () => void>();
@@ -233,11 +237,21 @@ class RoomController implements MeetingRoomController {
     if (!this.room?.localParticipant.setMicrophoneEnabled) throw new Error('The meeting room is not connected.');
     if (deviceId) this.selectedMicrophoneId = deviceId;
     const room = this.room;
+    const revision = ++this.microphoneRevision;
     const publication = await this.room.localParticipant.setMicrophoneEnabled(enabled, {
       ...voiceConstraints,
       ...(this.selectedMicrophoneId ? { deviceId: { exact: this.selectedMicrophoneId } } : {})
     }, voicePublish) as {track?: LocalAudioTrack} | undefined;
-    if (room !== this.room) return;
+    if (room !== this.room || revision !== this.microphoneRevision) return;
+    this.releaseMicrophoneWatch?.();
+    this.releaseMicrophoneWatch = undefined;
+    if (this.state.microphoneProcessingLimited) this.update({ microphoneProcessingLimited: false });
+    const host = getClientSnapshot().host;
+    if (enabled && publication?.track && host?.platform === 'android') {
+      this.releaseMicrophoneWatch = watchAndroidMicrophone(host, publication.track, limited => {
+        if (limited !== !!this.state.microphoneProcessingLimited) this.update({ microphoneProcessingLimited: limited });
+      });
+    }
     // Mobile Web Audio can stall while the capture track keeps running. Keep
     // WebRTC's echo-cancelled, noise-suppressed track on the sender there.
     if (enabled && publication?.track && !isMobileMicrophone()) {
@@ -532,6 +546,8 @@ class RoomController implements MeetingRoomController {
   private releaseRoom(room: LiveKitRoomAdapter): void {
     if (this.room !== room) return;
     this.roomGeneration++;
+    this.releaseMicrophoneWatch?.();
+    this.releaseMicrophoneWatch = undefined;
     for (const [event, listener] of this.roomListeners) room.off(event, listener);
     this.roomListeners.clear();
     this.stopParticipantRefresh();
@@ -546,6 +562,7 @@ class RoomController implements MeetingRoomController {
       connection: 'disconnected',
       participants: [],
       microphoneEnabled: false,
+      microphoneProcessingLimited: false,
       screenShareAuthorized: false,
       remoteScreenShare: undefined
     });

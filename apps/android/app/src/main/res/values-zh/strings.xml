@@ -1,0 +1,10 @@
+<resources>
+    <string name="share_channel">屏幕共享</string>
+    <string name="share_title">Babagan 正在共享屏幕</string>
+    <string name="share_details">点按返回会议</string>
+    <string name="stop_share">停止共享</string>
+    <string name="mic_channel">会议麦克风</string>
+    <string name="mic_title">Babagan 麦克风已开启</string>
+    <string name="mic_details">点按返回会议</string>
+    <string name="mute">麦克风静音</string>
+</resources>

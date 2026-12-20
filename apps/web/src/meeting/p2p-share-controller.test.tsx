@@ -11,6 +11,9 @@ import {
 import type { Peer } from './p2p-signaling.js';
 import { deserializeIceCandidate, serializeIceCandidate } from './p2p-ice.js';
 import * as nativeCapture from './native-capture.js';
+import { androidScreenSender } from '../client/android-screen-sender.js';
+import { NativeClientBridge } from '../client/host-bridge.js';
+import type { ClientHostRequest } from '@meeting/contracts';
 import { NativeRtpPeer } from './native-rtp-peer.js';
 import { ProjectAudioCapture } from './software-media/audio.js';
 import { advertiseRemoteControl } from './remote-control-protocol.js';
@@ -376,6 +379,62 @@ afterEach(() => {
 });
 
 describe('p2p share controller', () => {
+  it('sends Android H.264 and device audio natively, isolates peer events and returns to the browser on failure', async () => {
+    const { controller, signaling } = makeHarness();
+    let receive!: (event: unknown) => void;
+    const sent: ClientHostRequest[] = [];
+    const host = new NativeClientBridge({
+      platform: 'android',
+      listen(fn) { receive = fn; return () => {}; },
+      send(request) { sent.push(request); queueMicrotask(() => receive({ v: 1, id: request.id, ok: true, result: {} })); }
+    });
+    const stream = makeStream(true, true);
+    const signal = new AbortController();
+    nativeCapture.registerNativeCaptureTrack(stream.getVideoTracks()[0], androidScreenSender(host, 'screen', signal.signal));
+    const audio = vi.spyOn(ProjectAudioCapture.prototype, 'start');
+    const sdp = mediaSdp + 'm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=sendonly\r\n';
+    const event = (data: object, sessionId = 'screen') => receive({ v: 1, event: 'capture.sender',
+      sessionId, peerId: sent[0].params!.peerId, data });
+    const commands = () => sent.map(item => item.params?.command);
+    try {
+      await controller.setExternalRawVideoDemand?.(false);
+      await controller.start(stream, nativeShareOptions, viewers.slice(0, 1));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(sent[0]).toMatchObject({ method: 'capture.sender', params: { sessionId: 'screen',
+        command: { type: 'start', audio: true, codec: 'h264', remoteControl: false, iceServers, maxBitrate: bitrate } } });
+      expect(audio).not.toHaveBeenCalled();
+      event({ type: 'offer', sdp }, 'previous');
+      expect(signaling.sendOffer).not.toHaveBeenCalled();
+      event({ type: 'offer', sdp });
+      const [identity, offer, generation] = vi.mocked(signaling.sendOffer).mock.lastCall!;
+      expect(offer).toContain('a=x-babagan-rtp-video-encoder:android');
+      expect(offer).not.toContain('nvenc');
+      await controller.handleAnswer(identity, sdp, generation);
+      await controller.handleIce(identity, JSON.stringify(rtpCandidate), generation);
+      expect(commands()).toContainEqual({ type: 'candidate', candidate: rtpCandidate });
+      event(connectedState);
+      controller.handleMediaReady(identity, generation);
+      expect(commands()).toContainEqual({ type: 'preview', reduce: true });
+      event({ type: 'rtc-stats', entries: [{ type: 'outbound-rtp', id: 'v', timestamp: 1200, kind: 'video',
+        retransmittedBytesSent: 7600, nackCount: 8 }], maxBitrate: 6400000, maxFramerate: 30 });
+      const [source] = await controller.getQualitySources!();
+      expect(source.actualVideo).toMatchObject({ codec: 'H264', encoder: 'android' });
+      expect(source.report?.get('v')).toMatchObject({ retransmittedBytesSent: 7600, nackCount: 8 });
+      expect(source.encoding).toEqual({ maxBitrate: 6400000, maxFramerate: 30 });
+      await controller.setExternalRawVideoDemand?.(true);
+      expect(commands()).toContainEqual({ type: 'preview', reduce: false });
+      event({ type: 'error' });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(FakeRTCPeerConnection.instances).toHaveLength(1);
+      expect(commands()).toContainEqual({ type: 'close' });
+      expect(stream.getVideoTracks()[0].readyState).not.toBe('ended');
+      event({ type: 'offer', sdp });
+      expect(signaling.sendOffer).toHaveBeenCalledTimes(2);
+    } finally {
+      await controller.stop(); signal.abort(); audio.mockRestore(); host.dispose();
+    }
+  });
+
   it('keeps Auto and temporary TURN running until a media-verified selection settles the handover', async () => {
     const { controller, signaling, onViewerFallback } = makeHarness({ onPcCreated: pc => {
       pc.createOffer.mockResolvedValue({ type: 'offer', sdp: mediaSdp });

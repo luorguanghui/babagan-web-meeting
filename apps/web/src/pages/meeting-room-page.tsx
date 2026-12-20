@@ -259,6 +259,12 @@ export function MeetingRoomPage({
     if (clientHost?.platform !== 'android') return;
     setClientMicrophoneEnabled(sessionActive && reconnectState.kind !== 'terminal' && reconnectState.kind !== 'rejoin-required' && state.microphoneEnabled);
   }, [clientHost, sessionActive, reconnectState.kind, state.microphoneEnabled]);
+  useEffect(() => {
+    if (!isAndroidClient || !sessionActive || !state.microphoneEnabled) return;
+    return clientHost?.subscribe(event => {
+      if (event.event === 'microphone.mute') void controller.setMicrophoneEnabled(false).catch(() => undefined);
+    });
+  }, [clientHost, isAndroidClient, sessionActive, controller, state.microphoneEnabled]);
   const nativeAudio = useAndroidAudioRoutes(clientHost, clientInfo?.audioRouting,
     sessionActive && reconnectState.kind !== 'terminal' && reconnectState.kind !== 'rejoin-required' && state.connection === 'connected');
   useMeetingExitGuard(sessionActive && reconnectState.kind !== 'terminal' && reconnectState.kind !== 'rejoin-required');
@@ -310,7 +316,10 @@ export function MeetingRoomPage({
   const cfPublisherRef = useRef<CloudflareScreenRecovery | undefined>(undefined);
   const cfRelayRef = useRef<CloudflareTurnFallback | undefined>(undefined);
   const cfRelayRequestedRef = useRef(false);
-  const [screenEncodingEngine, setScreenEncodingEngine] = useState<ScreenEncodingEngine>(isWindowsClient || nativeCaptureConnection ? 'native-auto' : 'browser');
+  const androidSender = isAndroidClient && clientInfo?.androidScreenSender === 1;
+  const [selectedEngine, setScreenEncodingEngine] = useState<ScreenEncodingEngine>();
+  const screenEncodingEngine = isAndroidClient && screenCodec === 'vp8' ? 'browser'
+    : selectedEngine ?? (androidSender || isWindowsClient || nativeCaptureConnection ? 'native-auto' : 'browser');
   const [browserEncodingPreference, setBrowserEncodingPreference] = useState<'hardware' | 'compatible'>('hardware');
   const browserEncodingPreferenceRef = useRef<'hardware' | 'compatible'>('hardware');
   const [projectMediaError, setProjectMediaError] = useState<string>();
@@ -494,7 +503,8 @@ export function MeetingRoomPage({
       if (clientHost?.platform === 'android') {
         setAndroidAudioUnavailable(undefined);
         return captureAndroidScreen(clientHost, { ...constraints, audio: androidSystemAudioRef.current }, {
-          signal, maxFrameRate: androidMaxFrameRateRef.current, onSystemAudioUnavailable: setAndroidAudioUnavailable
+          signal, maxFrameRate: androidMaxFrameRateRef.current, onSystemAudioUnavailable: setAndroidAudioUnavailable,
+          nativeSender: getClientSnapshot().info?.androidScreenSender === 1
         });
       }
       if (nativeDisplayPicker && clientHost) return captureWindowsPickerScreen(clientHost, constraints, { signal });
@@ -1456,7 +1466,7 @@ export function MeetingRoomPage({
     onBrowserEncodingPreferenceChange: (value: 'hardware' | 'compatible') => {
       browserEncodingPreferenceRef.current = value; setBrowserEncodingPreference(value);
     },
-    nativeEncodingAvailable: Boolean(isWindowsClient || nativeCaptureConnection),
+    nativeEncodingAvailable: Boolean(androidSender && screenCodec !== 'vp8' || isWindowsClient || nativeCaptureConnection),
     screenEncodingEngine,
     nativeCaptureAvailable: Boolean(nativeCaptureConnection) || isAndroidClient || nativeDisplayConsent || nativeDisplayPicker,
     nativeCapturePlatform: clientHost?.platform,
@@ -1576,6 +1586,7 @@ export function MeetingRoomPage({
       {projectMediaError && <p role="alert">{projectMediaError} — {t('controls.browserEncoding')} / SFU</p>}
       {(connectionError || notice) && <p role={connectionError ? 'alert' : 'status'}>{connectionError ?? notice}</p>}
       {nativeBrowserFallback && !notice && <p role="status">{t(nativeDisplayConsent ? 'native.desktopBrowserFallback' : 'native.browserFallback')}</p>}
+      {isAndroidClient && state.microphoneEnabled && state.microphoneProcessingLimited && <p role="status">{t('audio.androidProcessingLimited')}</p>}
       {androidAudioUnavailable && <p role="status">{t(`client.androidAudio.${androidAudioUnavailable}`)}</p>}
       {screenState.audioGuidance && !(isAndroidClient && !androidSystemAudioEnabled) && <p role="status">{isAndroidClient ? t(clientInfo?.systemAudio ? 'client.androidDeviceAudioHint' : 'client.androidAudioHint') : localizedScreenGuidance(screenState.audioGuidance, t)}</p>}
       {browserCaptureUnsupported && <p role="status">{t('client.mobileShareUnsupported')} <a href="/#downloads" target="_blank" rel="noopener noreferrer">{t('client.getAndroid')}</a></p>}

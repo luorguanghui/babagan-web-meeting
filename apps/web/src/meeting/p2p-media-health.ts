@@ -23,6 +23,7 @@ interface InboundVideoCounters {
   packetsReceived?: number;
   packetsLost?: number;
   nackCount?: number;
+  retransmittedPackets?: number;
   framesDropped?: number;
   jitterBufferDelay?: number;
   jitterBufferEmittedCount?: number;
@@ -193,6 +194,7 @@ export function inspectP2pMediaHealth(report: RTCStatsReport): P2pMediaHealth {
       bytesReceived: nonnegative(video.bytesReceived), framesDecoded: nonnegative(video.framesDecoded),
       packetsReceived: nonnegative(video.packetsReceived), packetsLost: finite(video.packetsLost),
       nackCount: nonnegative(video.nackCount), framesDropped: nonnegative(video.framesDropped),
+      retransmittedPackets: nonnegative(video.retransmittedPacketsReceived),
       jitterBufferDelay: nonnegative(video.jitterBufferDelay), jitterBufferEmittedCount: nonnegative(video.jitterBufferEmittedCount),
       freezeCount: nonnegative(video.freezeCount), totalFreezesMs: milliseconds(video.totalFreezesDuration),
       jitterMs: milliseconds(video.jitter) };

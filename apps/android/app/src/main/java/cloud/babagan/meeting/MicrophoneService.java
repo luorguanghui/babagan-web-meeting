@@ -12,13 +12,17 @@ public final class MicrophoneService extends Service {
     private static volatile boolean requested, active;
     static boolean isActive() { return active; }
     static boolean isRequestedActive() { return requested && active; }
-    static void enable(Context context) {
+    private static String requestId;
+    static void enable(Context context, boolean notificationMute) {
         requested = true;
-        try { context.startForegroundService(new Intent(context, MicrophoneService.class)); }
+        requestId = java.util.UUID.randomUUID().toString();
+        try { context.startForegroundService(new Intent(context, MicrophoneService.class)
+            .putExtra("requestId", requestId).putExtra("notificationMute", notificationMute)); }
         catch (RuntimeException error) { requested = false; throw error; }
     }
     static void disable(Context context) {
         requested = false;
+        requestId = null;
         context.stopService(new Intent(context, MicrophoneService.class));
     }
     @Override public IBinder onBind(Intent intent) { return null; }
@@ -27,12 +31,24 @@ public final class MicrophoneService extends Service {
             stopSelf();
             return START_NOT_STICKY;
         }
+        if (intent == null || requestId == null || !requestId.equals(intent.getStringExtra("requestId"))) return START_NOT_STICKY;
+        if ("mute".equals(intent.getAction())) {
+            MainActivity.muteFromNotification();
+            return START_NOT_STICKY;
+        }
         NotificationManager manager = getSystemService(NotificationManager.class);
-        manager.createNotificationChannel(new NotificationChannel("microphone", "Meeting microphone", NotificationManager.IMPORTANCE_LOW));
+        manager.createNotificationChannel(new NotificationChannel("microphone", getString(R.string.mic_channel), NotificationManager.IMPORTANCE_LOW));
         PendingIntent open = PendingIntent.getActivity(this, 2, new Intent(this, MainActivity.class), PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
-        Notification notification = new Notification.Builder(this, "microphone").setSmallIcon(R.drawable.ic_babagan)
-            .setContentTitle("Babagan microphone is active").setContentText("Open the meeting to mute your microphone")
-            .setContentIntent(open).setOngoing(true).build();
+        Notification.Builder builder = new Notification.Builder(this, "microphone").setSmallIcon(R.drawable.ic_babagan)
+            .setContentTitle(getString(R.string.mic_title)).setContentText(getString(R.string.mic_details))
+            .setContentIntent(open).setOngoing(true).setOnlyAlertOnce(true);
+        if (intent.getBooleanExtra("notificationMute", false)) {
+            Intent mute = new Intent(this, MicrophoneService.class).setAction("mute")
+                .setData(android.net.Uri.parse("babagan:mute/" + requestId)).putExtra("requestId", requestId);
+            PendingIntent action = PendingIntent.getService(this, 3, mute, PendingIntent.FLAG_IMMUTABLE);
+            builder.addAction(new Notification.Action.Builder(null,getString(R.string.mute),action).build());
+        }
+        Notification notification = builder.build();
         try {
             if (Build.VERSION.SDK_INT >= 30) startForeground(11, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE);
             else startForeground(11, notification);

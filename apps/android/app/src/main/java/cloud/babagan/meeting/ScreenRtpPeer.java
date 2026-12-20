@@ -1,0 +1,196 @@
+package cloud.babagan.meeting;
+
+import org.json.JSONObject;
+import org.webrtc.*;
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.function.*;
+
+/** One viewer. All mutations and disposal run on the projection's RTC executor.
+ * The shared tracks, EGL context, ADM and factory belong to ScreenCaptureService. */
+final class ScreenRtpPeer implements PeerConnection.Observer {
+    private final ScheduledExecutorService rtc;
+    private final BooleanSupplier current;
+    private final Consumer<JSONObject> emit;
+    private final Runnable failed;
+    private final List<IceCandidate> pending = new ArrayList<>();
+    private PeerConnection peer;
+    private RtpSender sender;
+    private ScreenRepairBudget budget;
+    private boolean answering, negotiated, closed;
+    private ScheduledFuture<?> poll;
+    private ScreenSenderStats stats;
+    private String previousState;
+
+    ScreenRtpPeer(ScheduledExecutorService rtc, BooleanSupplier current, Consumer<JSONObject> emit, Runnable failed) {
+        this.rtc = rtc;
+        this.current = current;
+        this.emit = emit;
+        this.failed = failed;
+    }
+
+    void start(JSONObject command, PeerConnectionFactory factory, VideoTrack video, AudioTrack audio, int fps) throws Exception {
+        if (peer != null || !"h264".equals(command.getString("codec")) || command.optBoolean("remoteControl")
+                || command.optBoolean("hevcDataChannel")) throw new IllegalArgumentException("Invalid screen sender");
+        boolean withAudio = command.getBoolean("audio");
+        if (withAudio && audio == null) throw new IllegalStateException("Playback audio unavailable");
+        budget = new ScreenRepairBudget(command.getInt("maxBitrate"), fps);
+        PeerConnection.RTCConfiguration config = new PeerConnection.RTCConfiguration(
+            ScreenRtpConfig.servers(command.getJSONArray("iceServers")));
+        String policy = command.getString("iceTransportPolicy");
+        if ("relay".equals(policy)) config.iceTransportsType = PeerConnection.IceTransportsType.RELAY;
+        else if (!"all".equals(policy)) throw new IllegalArgumentException("Invalid ICE policy");
+        config.sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN;
+        config.continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_CONTINUALLY;
+        config.disableIPv6OnWifi = false;
+        peer = factory.createPeerConnection(config,this);
+        if (peer == null) throw new IllegalStateException("No peer connection");
+        RtpTransceiver.RtpTransceiverInit init = new RtpTransceiver.RtpTransceiverInit(
+            RtpTransceiver.RtpTransceiverDirection.SEND_ONLY, Collections.singletonList("babagan-screen"));
+        RtpTransceiver transceiver = peer.addTransceiver(video, init);
+        sender = transceiver.getSender();
+        List<RtpCapabilities.CodecCapability> codecs = new ArrayList<>();
+        for (RtpCapabilities.CodecCapability codec :
+                factory.getRtpSenderCapabilities(MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO).codecs) {
+            if ("H264".equalsIgnoreCase(codec.name) || "rtx".equalsIgnoreCase(codec.name)
+                    || "red".equalsIgnoreCase(codec.name) || "ulpfec".equalsIgnoreCase(codec.name)) codecs.add(codec);
+        }
+        if (codecs.stream().noneMatch(c -> "H264".equalsIgnoreCase(c.name)) || !transceiver.setCodecPreferences(codecs).isSuccess())
+            throw new IllegalStateException("Unsupported H.264 sender");
+        if (withAudio && peer.addTransceiver(audio, init) == null) throw new IllegalStateException("No audio sender");
+        peer.createOffer(new Sdp() {
+            @Override public void onCreateSuccess(SessionDescription value) {
+                dispatch(() -> {
+                    if (!ScreenRtpConfig.supportsRepair(value.description)) { fail(); return; }
+                    String sdp = ScreenCaptureProfile.withFrameRate(value.description, fps);
+                    peer.setLocalDescription(new Sdp() {
+                        @Override public void onSetSuccess() {
+                            dispatch(() -> emit.accept(Json.object("type","offer","sdp",sdp)));
+                        }
+                    }, new SessionDescription(value.type, sdp));
+                });
+            }
+        }, new MediaConstraints());
+    }
+
+    void command(JSONObject command) throws Exception {
+        switch (command.getString("type")) {
+            case "answer": {
+                String sdp = command.getString("sdp");
+                if (answering || !ScreenRtpConfig.supportsRepair(sdp)) { fail(); return; }
+                answering = true;
+                peer.setRemoteDescription(new Sdp() {
+                    @Override public void onSetSuccess() {
+                        dispatch(() -> {
+                            negotiated = true;
+                            configure();
+                            for (IceCandidate ice : pending) peer.addIceCandidate(ice);
+                            pending.clear();
+                            sample();
+                        });
+                    }
+                }, new SessionDescription(SessionDescription.Type.ANSWER, sdp));
+                break;
+            }
+            case "candidate": {
+                if (command.isNull("candidate")) break;
+                JSONObject data = command.getJSONObject("candidate");
+                String line = data.getString("candidate");
+                int index = data.getInt("sdpMLineIndex");
+                if (line.length() > 8192 || index < 0 || index > 1 || !line.startsWith("candidate:")) return;
+                IceCandidate ice = new IceCandidate(data.optString("sdpMid", ""), index, line);
+                if (negotiated) peer.addIceCandidate(ice);
+                else if (pending.size() < 128) pending.add(ice);
+                break;
+            }
+            case "bitrate":
+                budget.setCap(command.getInt("maxBitrate"));
+                if (negotiated) configure();
+                break;
+            default: throw new IllegalArgumentException("Invalid sender command");
+        }
+    }
+
+    private void configure() {
+        RtpParameters parameters = sender.getParameters();
+        if (parameters.encodings.isEmpty()) throw new IllegalStateException("Missing negotiated encoder");
+        parameters.degradationPreference = RtpParameters.DegradationPreference.MAINTAIN_RESOLUTION;
+        for (RtpParameters.Encoding encoding : parameters.encodings) {
+            encoding.maxBitrateBps = budget.bitrate();
+            encoding.maxFramerate = budget.frameRate();
+            encoding.scaleResolutionDownBy = 1.0;
+        }
+        if (!sender.setParameters(parameters)) throw new IllegalStateException("Sender settings rejected");
+    }
+
+    private void sample() {
+        if (closed || !current.getAsBoolean()) return;
+        peer.getStats(report -> dispatch(() -> {
+            stats = new ScreenSenderStats(report);
+            if (stats.adjust(budget)) configure();
+            state();
+            if (stats.outbound != null) {
+                emit.accept(Json.object("type","rtc-stats","entries",stats.entries,
+                    "maxBitrate",budget.bitrate(),"maxFramerate",budget.frameRate()));
+            }
+            poll = rtc.schedule(() -> dispatch(this::sample), 1, TimeUnit.SECONDS);
+        }));
+    }
+
+    private void state() {
+        JSONObject event = Json.object("type","state","connectionState", lower(peer.connectionState()),
+            "iceConnectionState",lower(peer.iceConnectionState()), "iceGatheringState",lower(peer.iceGatheringState()),
+            "direct",stats != null && stats.direct(), "localCandidateType",stats == null ? null : stats.localType,
+            "remoteCandidateType", stats == null ? null : stats.remoteType, "selectedAddressFamily",stats == null ? null : stats.family,
+            "selectedRemoteIp",stats == null ? null : stats.remoteIp, "selectedRemotePort",stats == null ? null : stats.remotePort);
+        String snapshot = event.toString();
+        if (!snapshot.equals(previousState)) { previousState = snapshot; emit.accept(event); }
+    }
+
+    private static String lower(Enum<?> value) { return value.name().toLowerCase(Locale.ROOT); }
+
+    private void dispatch(Runnable task) {
+        try {
+            rtc.execute(() -> {
+                if (closed || !current.getAsBoolean()) return;
+                try { task.run(); } catch (RuntimeException error) { fail(); }
+            });
+        } catch (RejectedExecutionException ignored) { /* Projection has stopped. */ }
+    }
+    private void fail() { if (!closed) failed.run(); }
+
+    void close() {
+        if (closed) return;
+        closed = true;
+        if (poll != null) poll.cancel(false);
+        pending.clear();
+        if (peer != null) { peer.close(); peer.dispose(); peer = null; }
+    }
+
+    private class Sdp implements SdpObserver {
+        public void onCreateSuccess(SessionDescription value) {}
+        public void onSetSuccess() {}
+        public void onCreateFailure(String reason) { dispatch(ScreenRtpPeer.this::fail); }
+        public void onSetFailure(String reason) { dispatch(ScreenRtpPeer.this::fail); }
+    }
+    public void onConnectionChange(PeerConnection.PeerConnectionState next) { dispatch(this::state); }
+    public void onIceConnectionChange(PeerConnection.IceConnectionState next) { dispatch(this::state); }
+    public void onIceGatheringChange(PeerConnection.IceGatheringState next) {
+        dispatch(() -> {
+            state();
+            if (next == PeerConnection.IceGatheringState.COMPLETE)
+                emit.accept(Json.object("type","candidate","candidate",null));
+        });
+    }
+    public void onIceCandidate(IceCandidate ice) {
+        dispatch(() -> emit.accept(Json.object("type","candidate","candidate",Json.object(
+            "candidate",ice.sdp,"sdpMid",ice.sdpMid,"sdpMLineIndex",ice.sdpMLineIndex))));
+    }
+    public void onSignalingChange(PeerConnection.SignalingState state) {}
+    public void onIceConnectionReceivingChange(boolean receiving) {}
+    public void onIceCandidatesRemoved(IceCandidate[] candidates) {}
+    public void onAddStream(MediaStream stream) {}
+    public void onRemoveStream(MediaStream stream) {}
+    public void onDataChannel(DataChannel channel) { dispatch(channel::close); }
+    public void onRenegotiationNeeded() {}
+}

@@ -25,10 +25,46 @@ pc.ontrack=event=>{video.srcObject=event.streams[0]??new MediaStream([event.trac
 const mode=new URL(location.href).searchParams.get('mode');const start=await request(mode==='projection'?'capture.start':'capture.test',{sessionId:session,width:1920,height:1080,frameRate:30,audio:false});
 await pc.setRemoteDescription(start.offer);ready=true;for(const candidate of ice)await pc.addIceCandidate(candidate);
 const answer=await pc.createAnswer();await pc.setLocalDescription(answer);await request('capture.signal',{sessionId:session,description:{type:'answer',sdp:answer.sdp}});
+let remote, nativeStats;
+if (new URL(location.href).searchParams.get('sender')==='1') {
+  const peerId=crypto.randomUUID();
+  const send=command=>request('capture.sender',{sessionId:session,peerId,command});
+  remote=new RTCPeerConnection({iceServers:[]});
+  remote.onicecandidate=e=>send({type:'candidate',candidate:e.candidate?.toJSON()??null}).catch(()=>{});
+  remote.ontrack=e=>{const target=document.createElement('video');target.muted=true;target.autoplay=true;target.playsInline=true;target.srcObject=new MediaStream([e.track]);document.body.appendChild(target)};
+  await send({type:'start',codec:'h264',audio:false,remoteControl:false,maxBitrate:2000000,iceTransportPolicy:'all',iceServers:[]});
+  const early=[];
+  for(let i=0;i<150&&!nativeStats;i++){
+    await new Promise(resolve=>setTimeout(resolve,100));
+    for(const event of events.splice(0)){
+      if(event.event!=='capture.sender'||event.sessionId!==session||event.peerId!==peerId)continue;
+      const data=event.data;
+      if(data.type==='error')throw Error('Android H.264 with RTX unavailable');
+      if(data.type==='offer'){
+        await remote.setRemoteDescription({type:'offer',sdp:data.sdp});
+        for(const candidate of early)await remote.addIceCandidate(candidate);
+        await remote.setLocalDescription(await remote.createAnswer());
+        await send({type:'answer',sdp:remote.localDescription.sdp});
+      }else if(data.type==='candidate'){
+        if(remote.remoteDescription)await remote.addIceCandidate(data.candidate);else early.push(data.candidate);
+      }else if(data.type==='rtc-stats'){
+        const sent=data.entries.find(row=>row.type==='outbound-rtp');
+        if(sent?.framesSent>0)nativeStats={framesSent:sent.framesSent,nackCount:sent.nackCount,retransmittedBytes:sent.retransmittedBytesSent};
+      }
+    }
+  }
+  if(!nativeStats)throw Error('No native output');
+}
 document.querySelector('#status').textContent='Receiving generated content';
 await new Promise(resolve=>setTimeout(resolve,15000));const reports=await pc.getStats();const inbound=[...reports.values()].filter(item=>item.type==='inbound-rtp'&&item.kind==='video').map(item=>({framesReceived:item.framesReceived,framesDecoded:item.framesDecoded,frameWidth:item.frameWidth,frameHeight:item.frameHeight,framesPerSecond:item.framesPerSecond,bytesReceived:item.bytesReceived}));
 stopped=true;const result={mode,info,workerIpc:true,start:{width:start.width,height:start.height,frameRate:start.frameRate},connection:pc.connectionState,displayedFrames:frames,inbound};await request('capture.stop',{sessionId:session});pc.close();await request('meeting.state',{joined:false});result.ended=events.some(item=>item.event==='capture.ended');result.passed=frames>30&&inbound.some(item=>item.framesDecoded>30);
+if(remote){
+  const received=[...(await remote.getStats()).values()].find(row=>row.type==='inbound-rtp'&&row.kind==='video');
+  result.native={...nativeStats,framesDecoded:received?.framesDecoded};
+  result.passed=result.passed&&received?.framesDecoded>30;
+  remote.close();
+}
 document.querySelector('#output').textContent=JSON.stringify(result,null,2);document.querySelector('#status').textContent=result.passed?'PASS':'FAIL';console.log('BABAGAN_TEST '+JSON.stringify(result));
-}catch(error){console.log('BABAGAN_TEST '+JSON.stringify({passed:false,error:String(error)}));document.querySelector('#output').textContent=String(error)}}
+}catch(error){pc?.close();if(session)await request('capture.stop',{sessionId:session}).catch(()=>{});await request('meeting.state',{joined:false}).catch(()=>{});console.log('BABAGAN_TEST '+JSON.stringify({passed:false,error:String(error)}));document.querySelector('#output').textContent=String(error)}}
 document.querySelector('#start').onclick=run;if(new URL(location.href).searchParams.get('mode')==='synthetic')setTimeout(run,1500);
 </script></html>

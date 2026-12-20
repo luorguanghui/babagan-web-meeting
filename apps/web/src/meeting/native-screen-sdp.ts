@@ -41,7 +41,7 @@ export function withNativeScreenBitrateHints(sdp: string, maxBitrate: number): s
 const videoEncoderAttribute = 'a=x-babagan-rtp-video-encoder:';
 const nativeRtpRetryAttribute = 'a=x-babagan-native-rtp-retry:1';
 const hevcDataChannelAttribute = 'a=x-babagan-hevc-datachannel:1';
-type RtpVideoEncoder = 'nvenc' | 'browser';
+export type RtpVideoEncoder = 'nvenc' | 'browser' | 'android';
 
 export function advertiseRtpVideoEncoder(sdp: string, encoder: RtpVideoEncoder): string {
   if (!/^m=video /m.test(sdp)) return sdp;
@@ -69,7 +69,7 @@ export function readRtpVideoEncoder(sdp: string): RtpVideoEncoder | undefined {
   const values = session.filter(line => line.startsWith(videoEncoderAttribute));
   if (values.length !== 1) return;
   const encoder = values[0].slice(videoEncoderAttribute.length);
-  return encoder === 'nvenc' || encoder === 'browser' ? encoder : undefined;
+  return encoder === 'nvenc' || encoder === 'browser' || encoder === 'android' ? encoder : undefined;
 }
 
 export function withIndependentNativeScreenAudio(sdp: string): string {

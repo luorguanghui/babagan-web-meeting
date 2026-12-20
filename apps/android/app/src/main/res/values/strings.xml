@@ -1,0 +1,10 @@
+<resources>
+    <string name="share_channel">Screen sharing</string>
+    <string name="share_title">Babagan is sharing your screen</string>
+    <string name="share_details">Tap to return to the meeting</string>
+    <string name="stop_share">Stop sharing</string>
+    <string name="mic_channel">Meeting microphone</string>
+    <string name="mic_title">Babagan microphone is on</string>
+    <string name="mic_details">Tap to return to the meeting</string>
+    <string name="mute">Mute microphone</string>
+</resources>

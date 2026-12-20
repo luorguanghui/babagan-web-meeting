@@ -90,7 +90,8 @@ function sendMicrophoneState(enabled: boolean): void {
   const host = getClientHost();
   if (host?.platform !== 'android' || sentMicrophoneEnabled === enabled) return;
   sentMicrophoneEnabled = enabled;
-  void host.request('microphone.state', { enabled }).catch(() => { if (sentMicrophoneEnabled === enabled) sentMicrophoneEnabled = undefined; });
+  void host.request('microphone.state', { enabled, ...(enabled && snapshot.info?.notificationMute ? { notificationMute: true } : {}) })
+    .catch(() => { if (sentMicrophoneEnabled === enabled) sentMicrophoneEnabled = undefined; });
 }
 /** Reflects the microphone that the room controller actually enabled, never a permission request. */
 export function setClientMicrophoneEnabled(enabled: boolean): void {

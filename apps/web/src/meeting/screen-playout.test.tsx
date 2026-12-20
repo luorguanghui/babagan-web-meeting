@@ -16,14 +16,32 @@ function sample(step: number, skew = 0, lost = 0, audioLoss = 0) {
   return inspectP2pMediaHealth(new Map(stats.map(s=>[s.id,{...s,timestamp:now}])) as unknown as RTCStatsReport);
 }
 
-function setup() {
-  const playout = new ScreenPlayout();
+function setup(android = false) {
+  const playout = new ScreenPlayout(android);
   const video = {track:{kind:'video'},jitterBufferTarget:null as number|null};
   const audio = {track:{kind:'audio'},jitterBufferTarget:null as number|null};
   playout.attach(video as RTCRtpReceiver);
   playout.attach(audio as RTCRtpReceiver);
   return {playout, delays:()=>[video.jitterBufferTarget,audio.jitterBufferTarget]};
 }
+
+it('allows one bounded Android RTX round trip even with zero residual loss and resets on route change', () => {
+  const { playout, delays } = setup(true);
+  for (let i = 1; i <= 3; i++) {
+    const health = sample(i);
+    health.iceRoundTripTimeMs = i === 2 ? 165 : 500;
+    health.inboundVideo!.retransmittedPackets = i * 8;
+    playout.observe(false, health, 1000 * i);
+    expect(delays()).toEqual(i === 1 ? [100, 100] : i === 2 ? [180, 180] : [220, 220]);
+  }
+  playout.setControl(true, 3100);
+  expect(playout.interactiveRepairMs).toBe(100);
+  expect(delays()).toEqual([80, 80]);
+  const switched = sample(4);
+  switched.pairCounterId = 'other';
+  playout.observe(false, switched, 4000);
+  expect(delays()).toEqual([100, 100]);
+});
 
 it('permits only one bounded video lead during healthy, granted control and cancels it on drift',()=>{
   const {playout,delays}=setup();
