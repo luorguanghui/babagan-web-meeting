@@ -4,6 +4,7 @@ package cloud.babagan.meeting;
 final class SfuPlayout {
     private long lastAt = -1, received, lost, nacks, freezes, holdUntil;
     private double delayTotal;
+    private long drainUntil;
     private long emitted;
     private String stream;
     private int target;
@@ -47,7 +48,7 @@ final class SfuPlayout {
             || requests < nacks || frozen < freezes || output < emitted || bufferSeconds < delayTotal;
         if (reset) {
             target = 0;
-            holdUntil = 0;
+            holdUntil = drainUntil = 0;
             jitter = rtt = 0;
         }
         if (Double.isFinite(roundTripMs) && roundTripMs > 0 && roundTripMs < 5000)
@@ -59,6 +60,10 @@ final class SfuPlayout {
             long repair = requests - nacks;
             boolean pressure = frozen > freezes || dropped > 0 || (repair >= 2 && repair * 100 >= packets - received);
             double existing = output > emitted ? (bufferSeconds - delayTotal) * 1000 / (output - emitted) : 0;
+            // Repaired packets may already have spent a round trip waiting
+            // in WebRTC. Let that queue drain before adding presentation delay.
+            // Ignore sparse startup samples and isolated keyframes.
+            if (output - emitted >= 8 && existing >= 140) drainUntil = now + 2250;
             double desired = Math.max(0, jitter * 2 - 6);
             if (pressure) {
                 double fraction = (double) dropped / (packets - received + dropped);
@@ -67,7 +72,8 @@ final class SfuPlayout {
                 holdUntil = now + 3000;
             }
             int next = Math.min(limit, (int) Math.ceil(desired / 5) * 5);
-            if (next > target) target = next;
+            if (now < drainUntil) target = 0;
+            else if (next > target) target = next;
             else if (now >= holdUntil) target = Math.max(next, target - 5);
         }
         stream = id; lastAt = now; received = packets; lost = missing; nacks = requests;

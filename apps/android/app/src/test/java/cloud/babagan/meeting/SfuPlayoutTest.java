@@ -44,6 +44,16 @@ public final class SfuPlayoutTest {
         assertEquals(80,tick(40,100,1700,70,0,false));
     }
 
+    @Test public void longRepairQueueSuppressesExtraDelayUntilItDrains() {
+        tick(0,0,207,2,0,true);
+        assertEquals(45,tick(20,80,207,4,75,true));
+        assertEquals(0,tick(76,90,207,2,200,true));
+        assertEquals(0,tick(15,40,207,4,177,true));
+        assertEquals(0,tick(10,40,207,4,65,true));
+        assertEquals(0,tick(10,40,207,4,65,true));
+        assertEquals(45,tick(10,40,207,4,65,true));
+    }
+
     @Test public void resetsOnStreamReplacementOrRegressionAndIgnoresRepeatedPolls() {
         tick(0,0,160,1,0,false);
         int raised = tick(1,6,180,9,0,false);

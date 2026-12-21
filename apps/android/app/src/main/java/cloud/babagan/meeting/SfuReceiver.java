@@ -55,10 +55,8 @@ final class SfuReceiver implements PeerConnection.Observer, SfuVideoView.Rendere
             renderer = new SfuVideoView.Renderer(egl.getEglBaseContext(), this);
             audioDevice = JavaAudioDeviceModule.builder(context).setUseStereoOutput(true).createAudioDeviceModule();
             audioDevice.setSpeakerMute(true);
-            // DefaultVideoDecoderFactory selects MediaCodec first on supported
-            // hardware and keeps libwebrtc's codec-specific software fallback.
             factory = PeerConnectionFactory.builder()
-                .setVideoDecoderFactory(new DefaultVideoDecoderFactory(egl.getEglBaseContext()))
+                .setVideoDecoderFactory(new SfuDecoderFactory(egl.getEglBaseContext()))
                 .setAudioDeviceModule(audioDevice).createPeerConnectionFactory();
             PeerConnection.RTCConfiguration config = new PeerConnection.RTCConfiguration(ScreenRtpConfig.servers(servers));
             config.sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN;
