@@ -2,6 +2,7 @@ import type { PictureInPictureLabels, ScreenPictureInPictureSession } from '../c
 import { ClientHostError, type ClientHost } from './host-bridge.js';
 
 interface AndroidPipOptions {
+  nativeReceiver?: import('../meeting/native-screen-peer.js').NativeScreenPeer;
   mediaHost: HTMLElement;
   home: HTMLElement;
   video: HTMLVideoElement;
@@ -31,6 +32,7 @@ function reply(value: unknown, sessionId: string): value is { sessionId: string;
 /** The Activity is the system PiP window; only the same existing media host fills its WebView. */
 export async function openAndroidPictureInPicture(host: ClientHost, options: AndroidPipOptions): Promise<ScreenPictureInPictureSession> {
   const { mediaHost, home, video, onClose, signal } = options;
+  const dimensions = () => options.nativeReceiver?.size ?? size(video);
   if (host.platform !== 'android') throw new ClientHostError('unsupported', 'Android picture in picture requires its native host.');
   if (signal?.aborted) throw new DOMException('Picture in picture cancelled.', 'AbortError');
   const doc = home.ownerDocument;
@@ -65,6 +67,7 @@ export async function openAndroidPictureInPicture(host: ClientHost, options: And
     home.append(mediaHost);
     video.removeEventListener('resize', resized);
     video.removeEventListener('loadedmetadata', resized);
+    options.nativeReceiver?.removeEventListener('video', resized);
   };
   const cleanup = () => {
     if (cleaned) return;
@@ -90,6 +93,7 @@ export async function openAndroidPictureInPicture(host: ClientHost, options: And
     if (cleaned || terminal) return;
     released = false; mediaRestored = false; overlay.replaceChildren(mediaHost);
     video.addEventListener('resize', resized); video.addEventListener('loadedmetadata', resized);
+    options.nativeReceiver?.addEventListener('video', resized);
   };
   const releaseNative = async (returnToMeeting: boolean) => {
     nativeExitSent = true;
@@ -109,7 +113,7 @@ export async function openAndroidPictureInPicture(host: ClientHost, options: And
     }
   });
   function resized() {
-    if (!terminal && !released) void host.request('pictureInPicture.update', { sessionId, ...size(video) }).catch(() => undefined);
+    if (!terminal && !released) void host.request('pictureInPicture.update', { sessionId, ...dimensions() }).catch(() => undefined);
   }
   function aborted() {
     if (cleaned) return;
@@ -119,10 +123,11 @@ export async function openAndroidPictureInPicture(host: ClientHost, options: And
     void releaseNative(false).catch(() => undefined);
   }
   video.addEventListener('resize', resized); video.addEventListener('loadedmetadata', resized);
+  options.nativeReceiver?.addEventListener('video', resized);
   signal?.addEventListener('abort', aborted, { once: true });
 
   try {
-    const result = await host.request('pictureInPicture.enter', { sessionId, ...size(video) }, { signal, timeoutMs: 15_000 });
+    const result = await host.request('pictureInPicture.enter', { sessionId, ...dimensions() }, { signal, timeoutMs: 15_000 });
     if (!reply(result, sessionId) || !result.active) throw new ClientHostError('failed', 'The Android host did not enter picture in picture.');
     if (signal?.aborted || terminal || released) {
       if (!nativeExitSent) void releaseNative(false).catch(() => undefined);

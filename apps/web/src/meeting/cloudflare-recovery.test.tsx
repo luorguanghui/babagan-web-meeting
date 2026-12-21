@@ -19,6 +19,18 @@ function setup(failure?: Error) {
 }
 afterEach(() => vi.useRealTimers());
 describe('Cloudflare automatic recovery', () => {
+  it('uses browser playback on the next Android attempt if the native decoder never shows a frame', async () => {
+    vi.useFakeTimers();
+    const f = setup();
+    await f.recovery.subscribe(publication);
+    Object.assign(f.sessions[0], { usedAndroidReceiver: true });
+    await vi.advanceTimersByTimeAsync(12500);
+    expect(f.sessions[0].close).toHaveBeenCalledOnce();
+    expect(f.sessions[1].subscribe).toHaveBeenCalledWith(publication, true);
+    f.sessions[0].onStream({} as MediaStream);
+    expect(f.stream).not.toHaveBeenCalled();
+    await f.recovery.close();
+  });
   it('keeps the native SFU subscription during persistent decode loss and releases the relay only after recovery', async () => {
     vi.useFakeTimers();
     const f = setup(); await f.recovery.subscribe(publication);

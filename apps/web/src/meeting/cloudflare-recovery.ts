@@ -6,7 +6,7 @@ import type { BrowserEncodingPreference } from './browser-video-encoding.js';
 import { NativeScreenPeer } from './native-screen-peer.js';
 
 type Session = Pick<CloudflareScreenSession, 'publish' | 'subscribe' | 'close' | 'getStatsReport'>
-  & Partial<Pick<CloudflareScreenSession, 'getQualitySource'>>;
+  & Partial<Pick<CloudflareScreenSession, 'getQualitySource' | 'usedAndroidReceiver'>>;
 export function isTerminalCloudflareError(error: unknown): boolean {
   return error instanceof ApiRequestError && [401, 403, 404, 410].includes(error.status);
 }
@@ -25,6 +25,7 @@ export class CloudflareScreenRecovery {
   private closePromise?: Promise<void>;
   private playback?: { at: number; frames: number; packets: number; nacks: number; id: string };
   private relayingSlowPlayback = false;
+  private androidFallback = false;
 
   constructor(private readonly deps: {
     createSession(onStream: (stream: MediaStream) => void, onError: (error: unknown) => void): Session;
@@ -38,7 +39,7 @@ export class CloudflareScreenRecovery {
     return this.start(s => s.publish(stream, options, preference));
   }
   subscribe(publication: CloudflareSfuPublication): Promise<void> {
-    return this.start(s => s.subscribe(publication));
+    return this.start(s => this.androidFallback ? s.subscribe(publication, true) : s.subscribe(publication));
   }
   private start(operation: (session: Session) => Promise<void>): Promise<void> {
     if (this.operation || this.stopped) return Promise.reject(new Error('Screen recovery already started or stopped.'));
@@ -136,6 +137,7 @@ export class CloudflareScreenRecovery {
   private current(generation: number): boolean { return !this.stopped && this.generation === generation; }
   private fail(generation: number, error: unknown): void {
     if (!this.current(generation)) return;
+    if (!this.publisher && this.session?.usedAndroidReceiver) this.androidFallback = true;
     this.generation++; // Invalidate duplicate errors and late stream callbacks immediately.
     clearTimeout(this.videoTimer);
     // Authentication/authorization errors require a fresh join or share grant.

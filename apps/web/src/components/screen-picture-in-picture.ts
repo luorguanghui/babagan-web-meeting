@@ -95,7 +95,7 @@ export async function openScreenPictureInPicture(options: {
   const ownerDocument = home.ownerDocument;
   const ownerWindow = ownerDocument.defaultView ?? window;
   const client = getClientSnapshot();
-  if (options.nativeReceiver) {
+  if (options.nativeReceiver && client.host?.platform !== 'android') {
     if (client.host?.platform !== 'windows' || client.info?.nativeScreenPictureInPicture !== 1) {
       throw new ScreenPictureInPictureError('unsupported');
     }

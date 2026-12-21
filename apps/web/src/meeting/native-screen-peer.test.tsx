@@ -2,7 +2,7 @@
 import { afterEach, expect, test, vi } from 'vitest';
 import type { ClientHost } from '../client/host-bridge.js';
 import type { ClientHostEvent } from '@meeting/contracts';
-import { NativeScreenPeer, offersNativeRtpVideo } from './native-screen-peer.js';
+import { androidSfuReceiver, NativeScreenPeer, offersNativeRtpVideo, windowsScreenReceiver } from './native-screen-peer.js';
 import { P2pViewerController } from './p2p-viewer-controller.js';
 import { RemoteControlViewer } from './remote-control-viewer.js';
 import { advertiseRemoteControl, advertiseRemoteCursor, advertiseRemoteMotion, hasRemoteCursor } from './remote-control-protocol.js';
@@ -44,13 +44,25 @@ function fakeHost(rejectSurface = false, readStats?: () => Record<string, unknow
 
 const hevcOffer = 'v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=rtpmap:96 H265/90000\r\na=sendonly\r\n';
 
-test.each(['h264', 'rejected', 'adaptive'])('keeps HEVC on the same Cloudflare session using Windows playback, browser=%s', async mode => {
+test('an Android sender alone does not opt into native reception or the desktop P2P path', () => {
+  const host = { ...fakeHost().host, platform: 'android' as const };
+  vi.spyOn(clientState, 'getClientSnapshot').mockReturnValue({
+    ...clientState.getClientSnapshot(), host,
+    info: { protocol: 1, platform: 'android', appVersion: '0.1.21', screenCapture: true, androidScreenSender: 1 }
+  });
+  expect(androidSfuReceiver()).toBeUndefined();
+  expect(windowsScreenReceiver()).toBeUndefined();
+});
+
+test.each(['h264', 'rejected', 'adaptive', 'android'])('keeps HEVC on the same Cloudflare session using native playback, mode=%s', async mode => {
   const h264 = mode === 'h264';
   const { host, commands, emit, watchers } = fakeHost();
+  if (mode === 'android') Object.assign(host, { platform: 'android' });
   const request = vi.spyOn(host, 'request');
   vi.spyOn(clientState, 'getClientSnapshot').mockReturnValue({
     ...clientState.getClientSnapshot(), host,
-    info: { protocol: 1, platform: 'windows', appVersion: '0.1.93', screenCapture: true, systemAudio: false, nativeScreenReceiver: 1,
+    info: mode === 'android' ? { protocol: 1, platform: 'android', appVersion: '0.1.22', screenCapture: true, androidSfuReceiver: 1 }
+    : { protocol: 1, platform: 'windows', appVersion: '0.1.93', screenCapture: true, systemAudio: false, nativeScreenReceiver: 1,
       ...(mode === 'adaptive' ? { nativeScreenSfuBuffer: 1 as const } : {}) }
   });
   vi.stubGlobal('MediaStream', class {});
@@ -80,6 +92,8 @@ test.each(['h264', 'rejected', 'adaptive'])('keeps HEVC on the same Cloudflare s
   emit({ data: { type: 'state', gathering: 'complete', ice: 'connected', connection: 'connected' } });
   emit({ data: { type: 'candidate', candidate: { candidate: 'candidate:1 1 UDP 123 192.0.2.1 3456 typ host', sdpMLineIndex: 0 } } });
   await pending;
+  expect(session.usedAndroidReceiver).toBe(mode === 'android');
+  if (mode === 'android') expect(windowsScreenReceiver()).toBeUndefined();
   expect(request).toHaveBeenCalledWith('nativeReceiver.start', expect.objectContaining({ cloudflareSfu: true }), expect.anything());
   expect(api.subscribe).toHaveBeenCalledOnce();
   expect(api.answer).toHaveBeenCalledWith('rx', { type: 'answer', sdp: expect.stringContaining('a=candidate:1 1 UDP') });

@@ -44,6 +44,11 @@ export function windowsSfuReceiver(): ClientHost | undefined {
   return getClientSnapshot().info?.nativeScreenSfuBuffer === 1 ? windowsScreenReceiver() : undefined;
 }
 
+export function androidSfuReceiver(): ClientHost | undefined {
+  const { host, info } = getClientSnapshot();
+  return host?.platform === 'android' && info?.androidSfuReceiver === 1 ? host : undefined;
+}
+
 type Reply = { resolve: (result: unknown) => void; reject: (error: Error) => void };
 
 /** Only the two existing peer-negotiated screen-control channels are exposed to the page. */

@@ -107,7 +107,7 @@ public final class ScreenCaptureService extends Service {
                        boolean requestedAudio, boolean gpu) {
         if (!owns(id)) return;
         try {
-            initializeWebRtc();
+            initializeWebRtc(getApplicationContext());
             egl = EglBase.create();
             // Bind the callback to this session, never to a successor's mutable service fields.
             java.util.concurrent.atomic.AtomicReference<PlaybackAudioSession> audioInput = new java.util.concurrent.atomic.AtomicReference<>();
@@ -305,10 +305,10 @@ public final class ScreenCaptureService extends Service {
     }
 
     private static boolean initialized;
-    private void initializeWebRtc() {
+    static void initializeWebRtc(Context context) {
         synchronized (ScreenCaptureService.class) {
             if (initialized) return;
-            PeerConnectionFactory.initialize(PeerConnectionFactory.InitializationOptions.builder(getApplicationContext()).createInitializationOptions());
+            PeerConnectionFactory.initialize(PeerConnectionFactory.InitializationOptions.builder(context).createInitializationOptions());
             initialized = true;
         }
     }

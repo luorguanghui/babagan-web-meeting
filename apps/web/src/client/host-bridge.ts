@@ -121,6 +121,7 @@ export function validClientInfo(value: unknown, platform: ClientHostInfo['platfo
     && (value.personalP2pTransport === undefined || value.personalP2pTransport === 1)
     && (value.p2pProbeRound === undefined || value.p2pProbeRound === 1)
     && (value.androidScreenSender === undefined || platform === 'android' && value.androidScreenSender === 1)
+    && (value.androidSfuReceiver === undefined || platform === 'android' && value.androidSfuReceiver === 1)
     && (value.notificationMute === undefined || platform === 'android' && typeof value.notificationMute === 'boolean')
     && (value.nativeScreenReceiver === undefined || value.nativeScreenReceiver === 1)
     && (value.nativeScreenSfuBuffer === undefined || value.nativeScreenSfuBuffer === 1)

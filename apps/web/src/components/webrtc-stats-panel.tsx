@@ -195,6 +195,7 @@ function StatsSection({ title, stats, actualVideo, sender = false }: {
     [t('stats.jitter'), unit(stats.jitterMs, 'ms')],
     [t('stats.jitterBuffer'), unit(stats.averageIntervalJitterBufferDelayMs, 'ms')],
     [t('stats.sfuBufferTarget'), unit(stats.sfuBufferTargetMs, 'ms')],
+    [t('stats.sfuRenderDelay'), unit(stats.sfuRenderDelayMs, 'ms')],
     [t('stats.sfuRetransmissionRtt'), unit(stats.sfuRetransmissionRttMs, 'ms')],
     [t('stats.videoBufferMinimum'), unit(stats.playout?.videoMinimumMs, 'ms')],
     [t('stats.videoBufferTarget'), unit(stats.playout?.videoTargetMs, 'ms')],

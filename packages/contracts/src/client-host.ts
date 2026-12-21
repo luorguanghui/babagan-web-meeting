@@ -15,6 +15,8 @@ export interface ClientHostInfo {
   maxScreenFrameRate?: 30 | 60;
   /** Send the approved screen directly to a viewer using Android libwebrtc. */
   androidScreenSender?: 1;
+  /** Receive-only Android WebRTC peer for Cloudflare screen subscriptions. */
+  androidSfuReceiver?: 1;
   notificationMute?: boolean;
   /** Explicit native Activity PiP support; absent on Android clients before 0.1.4. */
   pictureInPicture?: boolean;

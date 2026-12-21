@@ -55,6 +55,22 @@ afterEach(async () => {
   vi.useRealTimers(); vi.restoreAllMocks();
 });
 
+it('uses native Android screen dimensions and follows changes without starting another receiver', async () => {
+  const h = installHost(), m = media();
+  const peer = Object.assign(new EventTarget(), { size: { width: 1920, height: 1080 } });
+  const session = await openScreenPictureInPicture({ ...m, labels, onClose: vi.fn(),
+    nativeReceiver: peer as unknown as import('../meeting/native-screen-peer.js').NativeScreenPeer });
+  expect(session.kind).toBe('android');
+  expect(h.calls.mock.calls[0][1]).toMatchObject({ width: 1920, height: 1080 });
+  peer.size = { width: 1080, height: 1920 };
+  peer.dispatchEvent(new Event('video'));
+  expect(h.calls).toHaveBeenLastCalledWith('pictureInPicture.update', { sessionId: h.session(), ...peer.size }, undefined);
+  h.emit(false);
+  const count = h.calls.mock.calls.length;
+  peer.dispatchEvent(new Event('video'));
+  expect(h.calls.mock.calls).toHaveLength(count);
+});
+
 it('moves the same video and audio into an isolated media-only surface and restores DOM/focus on system expansion', async () => {
   const h = installHost(), m = media(), closed = vi.fn();
   document.body.style.setProperty('overflow', 'clip', 'important');

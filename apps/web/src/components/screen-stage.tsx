@@ -137,7 +137,8 @@ export function ScreenStage({
   const [committedNative, setCommittedNative] = useState<{ peer: NonNullable<typeof native>; owner?: string }>();
   const surface = native ?? ((stream || track) && committedNative?.owner === shareIdentity ? committedNative?.peer : undefined);
   const nativePlayback = native !== undefined;
-  const pipAllowed = allowPip && (!nativePlayback || getClientSnapshot().info?.nativeScreenPictureInPicture === 1);
+  const pipAllowed = allowPip && (!nativePlayback || getClientSnapshot().info?.nativeScreenPictureInPicture === 1
+    || (getClientSnapshot().host?.platform === 'android' && getClientSnapshot().info?.pictureInPicture === true));
   const confirmNativePlayback = useCallback(() => {
     if (!native || !stream) return;
     sourceReadyRef.current?.();

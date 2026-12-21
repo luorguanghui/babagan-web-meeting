@@ -19,6 +19,7 @@ public final class MainActivity extends Activity implements ScreenCaptureService
     private WebView web;
     private android.widget.FrameLayout content;
     private ScreenPreviewView preview;
+    private SfuReceiver sfuReceiver;
     private AppNetwork appNetwork;
     private TextView networkStatus;
     private final Runnable networkListener=this::networkChanged;
@@ -182,7 +183,7 @@ public final class MainActivity extends Activity implements ScreenCaptureService
                 failedNetworkPage=target;
                 if(!appNetwork.available()||loadingNetworkRevision!=appNetwork.revision())view.post(MainActivity.this::advanceNetworkNavigation);
             }
-            @Override public boolean onRenderProcessGone(WebView view,RenderProcessGoneDetail detail){joined=false;reply=null;p2p.reset(null);finish();return true;}
+            @Override public boolean onRenderProcessGone(WebView view,RenderProcessGoneDetail detail){closeSfuReceiver();joined=false;reply=null;p2p.reset(null);finish();return true;}
             @Override public void onReceivedSslError(WebView view,SslErrorHandler handler,android.net.http.SslError error){handler.cancel();}
         });
         web.setWebChromeClient(new WebChromeClient(){
@@ -292,6 +293,7 @@ public final class MainActivity extends Activity implements ScreenCaptureService
                 case "client.info":{
                     JSONObject info=Json.object("platform","android","appVersion",BuildConfig.VERSION_NAME,"protocol",1,"screenCapture",true,"systemAudio",Build.VERSION.SDK_INT>=29,"maxScreenFrameRate",60,"pictureInPicture",pictureInPicture!=null&&pictureInPicture.supported(),"audioRouting",audioRoutes!=null&&audioRoutes.supported(),"nativeClipboard",true,"nativeImeInsets",true,"updateState",updater==null?Json.object("state","idle"):updater.currentState());
                     info.put("androidScreenSender",1);
+                    info.put("androidSfuReceiver",1);
                     info.put("notificationMute",true);
                     if(p2p.available()){info.put("p2pTransport",1);info.put("personalP2pTransport",1);info.put("p2pProbeRound",1);}
                     success(id,info);break;
@@ -321,6 +323,12 @@ public final class MainActivity extends Activity implements ScreenCaptureService
                     cm.setPrimaryClip(ClipData.newPlainText("Babagan",value));
                     success(id,Json.object("ok",true));break;
                 }
+                case "nativeReceiver.start":
+                case "nativeReceiver.command":
+                case "nativeReceiver.surface":
+                case "nativeReceiver.close":
+                    handleSfuReceiver(message.getString("method"),params);
+                    success(id,Json.object("ok",true));break;
                 case "meeting.state":
                     joined=params.getBoolean("joined");
                     if(joined && personalTransport.inUse())p2p.reset("personal-session-ended");
@@ -411,6 +419,30 @@ public final class MainActivity extends Activity implements ScreenCaptureService
         }catch(Exception e){if(id!=null)error(id,e instanceof WebViewPictureInPicture.Failure?((WebViewPictureInPicture.Failure)e).code:e instanceof CommunicationAudioRouter.Failure?((CommunicationAudioRouter.Failure)e).code:"invalid-request",e.getMessage()==null?"Invalid request":e.getMessage());if(e instanceof CommunicationAudioRouter.Failure&&audioRoutes!=null)audioRoutes.foregroundChanged();}
     }
 
+    private void handleSfuReceiver(String method, JSONObject params) throws org.json.JSONException {
+        String peer = params.getString("peerId");
+        if (!UUID.fromString(peer).toString().equals(peer)) throw new IllegalArgumentException("Invalid receiver id");
+        if ("nativeReceiver.close".equals(method)) {
+            if (sfuReceiver != null && sfuReceiver.id.equals(peer)) closeSfuReceiver();
+            return;
+        }
+        if (!joined || isFinishing() || isDestroyed()) throw new IllegalStateException("Meeting is inactive");
+        if ("nativeReceiver.start".equals(method)) {
+            if (sfuReceiver != null) throw new IllegalStateException("A screen receiver is already active");
+            SfuReceiver next = new SfuReceiver(this, peer, this::send);
+            try { next.start(params); sfuReceiver = next; }
+            catch (RuntimeException | org.json.JSONException ex) { next.close(); throw ex; }
+            return;
+        }
+        if (sfuReceiver == null || !sfuReceiver.id.equals(peer)) throw new IllegalStateException("Unknown receiver");
+        if ("nativeReceiver.surface".equals(method)) sfuReceiver.surface(params, content, web, fullscreen.active());
+        else sfuReceiver.command(params.getJSONObject("command"));
+    }
+
+    private void closeSfuReceiver() {
+        if (sfuReceiver != null) { sfuReceiver.close(); sfuReceiver = null; }
+    }
+
     private void requestBluetoothPermission(String id){
         if(!joined||!visible)throw new CommunicationAudioRouter.Failure("denied","Request Bluetooth access from the foreground meeting");
         if(audioRoutes.bluetoothGranted()){success(id,audioRoutes.snapshot());return;}
@@ -445,6 +477,7 @@ public final class MainActivity extends Activity implements ScreenCaptureService
         try{request.deny();}catch(IllegalStateException ignored){/* Already cancelled by WebView. */}
     }
     private void cancelMeetingPermissions(String reason){
+        closeSfuReceiver();
         // Drop all meeting owners atomically before allowing the next queued dialog.
         runtimePermissions.pause(true);
         try{cancelWebMicrophonePermission();cancelCapture(reason);releaseAudioRouting();}
@@ -610,5 +643,5 @@ public final class MainActivity extends Activity implements ScreenCaptureService
     }
     // API 33+ uses the registered predictive-back callback above; retain this only for API 26–32.
     @android.annotation.SuppressLint("GestureBackNavigation") @Override public void onBackPressed(){handleBack();}
-    @Override protected void onDestroy(){updateTimer.removeCallbacks(periodicUpdate);runtimePermissions.close();cancelFileChooser();if(!ownsActivity){super.onDestroy();return;}if(appNetwork!=null)appNetwork.removeListener(networkListener);if(p2p!=null)p2p.close();if(transportVerifier!=null)transportVerifier.close();cancelWebMicrophonePermission();releaseAudioRouting();if(audioRoutes!=null)audioRoutes.close();if(pictureInPicture!=null)pictureInPicture.destroy();if(fullscreen!=null)fullscreen.destroy();if(Build.VERSION.SDK_INT>=33&&backCallback!=null)getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(backCallback);if(active.get()==this)active.clear();MicrophoneService.disable(this);cancelCapture("app-closed");if(capture!=null)capture.detachListener(this);if(bound)unbindService(connection);if(updater!=null)updater.close();if(web!=null){web.stopLoading();web.destroy();web=null;}super.onDestroy();}
+    @Override protected void onDestroy(){closeSfuReceiver();updateTimer.removeCallbacks(periodicUpdate);runtimePermissions.close();cancelFileChooser();if(!ownsActivity){super.onDestroy();return;}if(appNetwork!=null)appNetwork.removeListener(networkListener);if(p2p!=null)p2p.close();if(transportVerifier!=null)transportVerifier.close();cancelWebMicrophonePermission();releaseAudioRouting();if(audioRoutes!=null)audioRoutes.close();if(pictureInPicture!=null)pictureInPicture.destroy();if(fullscreen!=null)fullscreen.destroy();if(Build.VERSION.SDK_INT>=33&&backCallback!=null)getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(backCallback);if(active.get()==this)active.clear();MicrophoneService.disable(this);cancelCapture("app-closed");if(capture!=null)capture.detachListener(this);if(bound)unbindService(connection);if(updater!=null)updater.close();if(web!=null){web.stopLoading();web.destroy();web=null;}super.onDestroy();}
 }

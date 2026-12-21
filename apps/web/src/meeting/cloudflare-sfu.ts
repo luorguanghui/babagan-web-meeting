@@ -2,7 +2,7 @@ import { CloudflareSfuSessionResponseSchema, type CloudflareSfuPublication, type
 import { apiNoContent, apiRequest, ApiRequestError } from '../api/client.js';
 import { getNativeRtpSource } from './native-capture.js';
 import { CloudflareNativePublisher, withGatheredNativeIce } from './cloudflare-native-publisher.js';
-import { NativeScreenPeer, offersNativeRtpVideo, windowsScreenReceiver, windowsSfuReceiver } from './native-screen-peer.js';
+import { androidSfuReceiver, NativeScreenPeer, offersNativeRtpVideo, windowsScreenReceiver, windowsSfuReceiver } from './native-screen-peer.js';
 import { isTerminalCloudflareError } from './cloudflare-recovery.js';
 import type { ScreenSharePublishOptions } from './screen-share.js';
 import { applyBrowserVideoCodecPreference, setScreenVideoEncoding, type BrowserEncodingPreference } from './browser-video-encoding.js';
@@ -38,6 +38,8 @@ function nativeSubscriptionOffer(sdp: string) {
 export class CloudflareScreenSession {
   private native?: CloudflareNativePublisher;
   private receiver?: NativeScreenPeer;
+  private attemptedAndroid = false;
+  get usedAndroidReceiver() { return this.attemptedAndroid; }
   private readonly rejected: Array<'h265' | 'h264'> = [];
   private pc?: RTCPeerConnection;
   private sessionId?: string;
@@ -148,7 +150,7 @@ export class CloudflareScreenSession {
         await this.deps.api.ready(allocation.sessionId);
     });
   }
-  subscribe(publication: CloudflareSfuPublication): Promise<void> {
+  subscribe(publication: CloudflareSfuPublication, browserOnlyOnAndroid = false): Promise<void> {
     return this.negotiate(async (epoch) => {
       const pc = await this.create(epoch);
       if (!pc)
@@ -197,9 +199,11 @@ export class CloudflareScreenSession {
       const rejected = !!answer.sdp && /^m=video /m.test(answer.sdp) && !hasActiveMedia(answer.sdp, 'video');
       const missingHevc = readHevcLevel(allocation.sessionDescription.sdp) !== undefined
         && (rejected || readHevcLevel(answer.sdp ?? '') === undefined);
-      const adaptive = offersNativeRtpVideo(allocation.sessionDescription.sdp) && windowsSfuReceiver();
+      const adaptive = offersNativeRtpVideo(allocation.sessionDescription.sdp)
+        && (windowsSfuReceiver() ?? (browserOnlyOnAndroid ? undefined : androidSfuReceiver()));
       const host = adaptive || (missingHevc && windowsScreenReceiver());
       if (host) {
+        this.attemptedAndroid = host.platform === 'android';
         // WebView may lack HEVC even when the Windows player can decode it.
         // Reuse this subscription, never add a P2P control or data channel.
         const ice = pc.getConfiguration().iceServers ?? [];
@@ -219,7 +223,9 @@ export class CloudflareScreenSession {
         const remote = nativeSubscriptionOffer(allocation.sessionDescription.sdp);
         await receiver.setRemoteDescription({ type: 'offer', sdp: remote.sdp });
         const local = await receiver.createAnswer();
-        if (!local.sdp || !hasActiveMedia(local.sdp, 'video') || (missingHevc && readHevcLevel(local.sdp) === undefined)
+        // The SFU offer lists H.265 even for an H.264 publication. Let a
+        // phone without HEVC accept the other payloads and verify a real frame.
+        if (!local.sdp || !hasActiveMedia(local.sdp, 'video') || (!this.attemptedAndroid && missingHevc && readHevcLevel(local.sdp) === undefined)
           || (allocation.tracks.some(t => t.kind === 'audio') && !hasActiveMedia(local.sdp, 'audio'))) {
           throw new Error('Native player rejected Cloudflare media.');
         }
@@ -263,6 +269,10 @@ export class CloudflareScreenSession {
     if (this.receiver) {
       const key = this.receiver;
       const report = await key.getStats().catch(() => undefined);
+      if (this.attemptedAndroid && this.receiver === key && report && key.presentationStalled(report, performance.now())) {
+        key.reportRenderFailure();
+        return undefined;
+      }
       return this.receiver === key ? { key, transport: 'cloudflare-sfu', report } : undefined;
     }
     const pc = this.pc;
