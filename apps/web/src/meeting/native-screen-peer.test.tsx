@@ -63,9 +63,13 @@ test.each(['h264', 'rejected', 'adaptive'])('keeps HEVC on the same Cloudflare s
   });
   const api: CloudflareScreenApi = {
     subscribe: vi.fn(async () => ({ sessionId: 'rx', shareId: 'test', sessionDescription: { type: 'offer' as const,
-      sdp: h264 ? hevcOffer.replace('SAVPF 96', 'SAVPF 125 96') + 'a=rtpmap:125 H264/90000\r\n' : hevcOffer },
+      sdp: h264 ? hevcOffer.replace('SAVPF 96', 'SAVPF 125 96') + 'a=rtpmap:125 H264/90000\r\n'
+        : mode === 'adaptive' ? hevcOffer + 'a=candidate:7 1 UDP 123 192.0.2.9 5000 typ host\r\na=end-of-candidates\r\n' : hevcOffer },
       tracks: [{ kind: 'video' as const, mid: '0', trackName: 'screen' }] })),
-    publish: vi.fn(), ready: vi.fn(), answer: vi.fn(async () => {}), close: vi.fn(async () => {})
+    publish: vi.fn(), ready: vi.fn(), answer: vi.fn(async () => {
+      expect(commands[0].sdp).not.toContain('a=candidate:');
+      expect(commands.some(c => c.type === 'candidate')).toBe(false);
+    }), close: vi.fn(async () => {})
   };
   const onStream = vi.fn();
   const session = new CloudflareScreenSession({ api, createPeerConnection: () => browser as unknown as RTCPeerConnection,
@@ -84,7 +88,11 @@ test.each(['h264', 'rejected', 'adaptive'])('keeps HEVC on the same Cloudflare s
   emit({ data: { type: 'video', width: 1920, height: 1080 } });
   expect(onStream).toHaveBeenCalledOnce();
   expect((await session.getQualitySource())?.report?.get('video')).toMatchObject({ framesDecoded: 37 });
-  expect(commands.map(c => c.type)).toEqual(['offer', 'answer', 'local', 'stats']);
+  if (mode === 'adaptive') {
+    expect(commands.map(c => c.type)).toEqual(['offer', 'answer', 'local', 'candidate', 'candidate', 'stats']);
+    expect(commands[3].candidate).toEqual({ candidate: 'candidate:7 1 UDP 123 192.0.2.9 5000 typ host', sdpMLineIndex: 0 });
+    expect(commands[4].candidate).toBeNull();
+  } else expect(commands.map(c => c.type)).toEqual(['offer', 'answer', 'local', 'stats']);
   await session.close();
   expect(api.close).toHaveBeenCalledWith('rx'); expect(watchers.size).toBe(0);
 });

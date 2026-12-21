@@ -18,6 +18,23 @@ export interface CloudflareScreenApi {
   answer(sessionId: string, answer: RTCSessionDescriptionInit): Promise<void>;
   close(sessionId: string): Promise<void>;
 }
+
+// An ICE-lite SFU may not accept connectivity checks until the answer has
+// reached it. Keep the full libnice check window even on a slow API hop.
+function nativeSubscriptionOffer(sdp: string) {
+  const candidates: RTCIceCandidateInit[] = [];
+  let index = -1;
+  let complete = false;
+  const lines = sdp.split(/\r?\n/).filter(line => {
+    if (line.startsWith('m=')) index++;
+    if (index < 0) return true;
+    if (line === 'a=end-of-candidates') { complete = true; return false; }
+    if (!line.startsWith('a=candidate:')) return true;
+    candidates.push({ candidate: line.slice(2), sdpMLineIndex: index });
+    return false;
+  });
+  return { sdp: candidates.length ? lines.join('\r\n') : sdp, candidates, complete };
+}
 export class CloudflareScreenSession {
   private native?: CloudflareNativePublisher;
   private receiver?: NativeScreenPeer;
@@ -199,7 +216,8 @@ export class CloudflareScreenSession {
         receiver.onicecandidate = ({ candidate }) => {
           if (candidate && candidates.length < 128) candidates.push(candidate);
         };
-        await receiver.setRemoteDescription(allocation.sessionDescription);
+        const remote = nativeSubscriptionOffer(allocation.sessionDescription.sdp);
+        await receiver.setRemoteDescription({ type: 'offer', sdp: remote.sdp });
         const local = await receiver.createAnswer();
         if (!local.sdp || !hasActiveMedia(local.sdp, 'video') || (missingHevc && readHevcLevel(local.sdp) === undefined)
           || (allocation.tracks.some(t => t.kind === 'audio') && !hasActiveMedia(local.sdp, 'audio'))) {
@@ -212,6 +230,9 @@ export class CloudflareScreenSession {
         await new Promise(resolve => setTimeout(resolve, 100));
         if (!this.current(epoch)) return;
         await this.deps.api.answer(allocation.sessionId, { type: 'answer', sdp: withGatheredNativeIce(local.sdp, candidates) });
+        if (!this.current(epoch)) return;
+        for (const candidate of remote.candidates) await receiver.addIceCandidate(candidate);
+        if (remote.candidates.length && remote.complete) await receiver.addIceCandidate(null);
         await waitForPc(receiver, 'connectionstatechange', () => receiver.connectionState === 'connected', this.abort.signal, 20000);
         return;
       }
