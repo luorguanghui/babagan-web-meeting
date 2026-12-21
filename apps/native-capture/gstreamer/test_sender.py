@@ -1041,6 +1041,61 @@ class SenderCongestionTest(unittest.TestCase):
         self.sample_recovery([(10, 0), (12, 0)], delivered=45_000)
         self.sender.congestion.set_property.assert_not_called()
 
+    def test_sfu_short_dip_rebounds_without_reprogramming_the_encoder(self):
+        s = self.sender
+        s.sfu_rate = sender.SfuVideoRate()
+        s.congestion.get_property.return_value = 2_200_000
+        with patch('sender.time.monotonic', return_value=1):
+            s.publish_estimate()
+        self.assertEqual(s.glib.timeout_add.call_args.args[0], 280)
+        s.congestion.get_property.return_value = 2_400_000
+        with patch('sender.time.monotonic', return_value=1.2):
+            s.publish_estimate()
+        s.glib.source_remove.assert_called_once()
+        s.gpu_video.set_bitrate.assert_not_called()
+        s.congestion.set_property.assert_not_called()
+
+    def test_sfu_settles_even_if_no_more_gcc_notifications_arrive(self):
+        s = self.sender
+        s.sfu_rate = sender.SfuVideoRate()
+        s.congestion.get_property.return_value = 2_200_000
+        with patch('sender.time.monotonic', return_value=1):
+            s.publish_estimate()
+        with patch('sender.time.monotonic', return_value=1.3):
+            s.glib.timeout_add.call_args.args[1]()
+        self.assertLessEqual(s.video_bitrate, s.video_budget(2_200_000))
+        self.assertIsNone(s.sfu_recheck)
+        s.congestion.get_property.return_value = 3_000_000
+        s.publish_estimate()
+        self.assertEqual(s.glib.timeout_add.call_args.args[0], 150)
+
+    def test_sfu_caps_excess_and_respects_congestion_and_manual_caps(self):
+        rate = sender.SfuVideoRate()
+        self.assertEqual(rate.choose(1, 8_000_000, 5_000_000), (6_250_000, 280))
+        self.assertEqual(rate.choose(1.1, 6_250_000, 800_000), (800_000, 0))
+        self.assertEqual(rate.choose(1.2, 800_000, 780_000), (780_000, 0))
+        s = self.sender
+        s.sfu_rate = sender.SfuVideoRate()
+        s.congestion.get_property.return_value = 2_200_000
+        s.publish_estimate(immediate=True)
+        self.assertEqual(s.video_bitrate, s.video_budget(2_200_000))
+        s.glib.timeout_add.assert_not_called()
+
+    def test_sfu_recovery_requires_two_busy_clean_windows_and_respects_cap(self):
+        s = self.sender
+        s.sfu_rate = sender.SfuVideoRate()
+        s.gst = Mock()
+        s.gst.SystemClock.obtain.return_value.get_time.side_effect = [i * 1_500_000_000 for i in range(1, 7)]
+        s.congestion.get_property.return_value = 9_000_000
+        s.gpu_delivery_windows = windows = Mock()
+        clean = sender.DeliveryWindow(8_600_000, 8_600_000, 500, 0, 500, 0)
+        for window in (clean, clean._replace(lost=30), clean, clean._replace(queue_growth=15_000_000), clean):
+            windows.record.return_value = window
+            s.observe_gpu_delivery(windows, [])
+        s.congestion.set_property.assert_not_called()
+        s.observe_gpu_delivery(windows, [])
+        s.congestion.set_property.assert_called_once_with('estimated-bitrate', 10_000_000)
+
     def test_applies_each_tighter_wire_budget_before_a_rebound(self):
         self.sender.congestion.get_property.return_value = 1_500_000
         self.sender.publish_estimate()

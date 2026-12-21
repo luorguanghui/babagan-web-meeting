@@ -2,6 +2,8 @@ import type { ScreenShareRtcQuality } from '@meeting/contracts';
 
 type StatsRecord = Record<string, unknown> & { id?: string; type?: string };
 
+const playoutStrategies = ['view', 'view-repair', 'control', 'control-repair', 'sfu', 'sfu-repair'] as const;
+
 interface VideoFrameCounters {
   id?: string;
   ssrc?: number;
@@ -13,6 +15,8 @@ interface VideoFrameCounters {
   framesDecoded?: number;
   framesRendered?: number;
   decodeTimeSamples?: number;
+  presentationSamples?: number;
+  totalPresentationWait?: number;
   totalDecodeTime?: number;
   totalAssemblyTime?: number;
   framesAssembledFromMultiplePackets?: number;
@@ -41,6 +45,9 @@ export interface WebRtcMediaStats {
   decodedFramesPerSecond?: number;
   renderedFramesPerSecond?: number;
   nativeAudioVideoOffsetMs?: number;
+  presentationWaitMs?: number;
+  playoutTargetMs?: number;
+  playoutStrategy?: typeof playoutStrategies[number];
   sfuBufferTargetMs?: number;
   sfuRenderDelayMs?: number;
   sfuRetransmissionRttMs?: number;
@@ -229,6 +236,10 @@ export function summarizeWebRtcStats(
       decodedFramesPerSecond: frameRate(frames, previous?.counters.inboundFrames, 'framesDecoded'),
       renderedFramesPerSecond: frameRate(frames, previous?.counters.inboundFrames, 'framesRendered'),
       nativeAudioVideoOffsetMs: numberValue(inbound.nativeAudioVideoOffsetMs),
+      presentationWaitMs: intervalMilliseconds(frames, previous?.counters.inboundFrames,
+        'totalPresentationWait', 'presentationSamples'),
+      playoutTargetMs: numberValue(inbound.playoutTargetMs),
+      playoutStrategy: playoutStrategies.find(mode => mode === inbound.playoutStrategy),
       sfuBufferTargetMs: numberValue(inbound.sfuBufferTargetMs),
       sfuRenderDelayMs: numberValue(inbound.sfuRenderDelayMs),
       sfuRetransmissionRttMs: numberValue(inbound.sfuRetransmissionRttMs),
@@ -282,6 +293,8 @@ function frameCounters(value: StatsRecord, timestamp: number): VideoFrameCounter
     framesDecoded: numberValue(value.framesDecoded),
     framesRendered: numberValue(value.framesRendered),
     decodeTimeSamples: numberValue(value.decodeTimeSamples),
+    presentationSamples: numberValue(value.presentationSamples),
+    totalPresentationWait: numberValue(value.totalPresentationWait),
     totalDecodeTime: numberValue(value.totalDecodeTime),
     totalAssemblyTime: numberValue(value.totalAssemblyTime),
     framesAssembledFromMultiplePackets: numberValue(value.framesAssembledFromMultiplePackets),
@@ -319,8 +332,8 @@ function frameRate(current: VideoFrameCounters, previous: VideoFrameCounters | u
 }
 
 function intervalMilliseconds(current: VideoFrameCounters, previous: VideoFrameCounters | undefined,
-  total: 'totalEncodeTime' | 'totalDecodeTime' | 'totalAssemblyTime' | 'jitterBufferDelay' | 'jitterBufferMinimumDelay' | 'jitterBufferTargetDelay',
-  count: 'framesEncoded' | 'framesDecoded' | 'decodeTimeSamples' | 'framesAssembledFromMultiplePackets' | 'jitterBufferEmittedCount'): number | undefined {
+  total: 'totalEncodeTime' | 'totalDecodeTime' | 'totalPresentationWait' | 'totalAssemblyTime' | 'jitterBufferDelay' | 'jitterBufferMinimumDelay' | 'jitterBufferTargetDelay',
+  count: 'framesEncoded' | 'framesDecoded' | 'decodeTimeSamples' | 'presentationSamples' | 'framesAssembledFromMultiplePackets' | 'jitterBufferEmittedCount'): number | undefined {
   return averageMilliseconds(frameDelta(current, previous, total), frameDelta(current, previous, count));
 }
 

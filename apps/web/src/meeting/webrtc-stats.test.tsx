@@ -12,6 +12,19 @@ function report(values: Record<string, Record<string, unknown>>): RTCStatsReport
 }
 
 describe('WebRTC screen-share statistics', () => {
+  it('matches native presentation times to presented samples independently of RTP assembly', () => {
+    const sample = (t: number, count: number, seconds: number, strategy = 'view') => report({
+      video: { id: 'v', type: 'inbound-rtp', kind: 'video', ssrc: 9, timestamp: t, framesDecoded: t,
+        presentationSamples: count, totalPresentationWait: seconds, playoutStrategy: strategy, playoutTargetMs: 100 }
+    });
+    const first = summarizeWebRtcStats([sample(1000, 100, 8)]);
+    expect(first.receiver?.presentationWaitMs).toBeUndefined();
+    const next = summarizeWebRtcStats([sample(2000, 140, 11.8)], first);
+    expect(next.receiver).toMatchObject({ presentationWaitMs: 95, playoutTargetMs: 100, playoutStrategy: 'view' });
+    const stale = summarizeWebRtcStats([sample(3000, 140, 11.8, 'invalid')], next);
+    expect(stale.receiver?.presentationWaitMs).toBeUndefined();
+    expect(stale.receiver?.playoutStrategy).toBeUndefined();
+  });
   it('uses independent audio sample and video frame deltas for the current peer only', () => {
     const sample = (timestamp: number, audioId = 'audio') => report({
       video: { id: 'v', type: 'inbound-rtp', kind: 'video', ssrc: 8, timestamp,

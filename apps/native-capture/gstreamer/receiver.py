@@ -36,6 +36,9 @@ MAX_REPAIR_CLOCK_WAIT_MS = VIEW_REPAIR_MS + 6
 SYNC_VIDEO_QUEUE_MS = MAX_REPAIR_CLOCK_WAIT_MS + 30
 SYNC_VIDEO_QUEUE_FRAMES = 16
 VIDEO_CLOCK_RESTORE_STEP_MS = 2
+# A busy compositor can hold the sink for several refresh periods. Keep the
+# queue bounded but let a short stall drain without discarding complete frames.
+VIEW_LATE_MS = 65
 INTERACTIVE_VIDEO_REPAIR_MS = 160
 LOSS_RETRY_MS = 36
 INTERACTIVE_VIDEO_QUEUE_MS = 48
@@ -178,6 +181,9 @@ class VideoPlayoutClock:
         self.paired_limit_ms = MAX_VIDEO_CLOCK_WAIT_MS
         self.wait_limit_ms = MAX_VIDEO_CLOCK_WAIT_MS
         self.decoded_lead = None
+        self.presentation = FrameTiming()
+        self.last_audio_latency = None
+        self.refill_target = None
         queue.get_static_pad('sink').add_probe(gst.PadProbeType.BUFFER, self.observe_decoded_frame)
         queue.get_static_pad('src').add_probe(gst.PadProbeType.BUFFER, self.schedule_frame)
 
@@ -194,14 +200,26 @@ class VideoPlayoutClock:
         return running_time - now
 
     def observe_decoded_frame(self, pad, info):
+        pts = info.get_buffer().pts
+        if pts != self.gst.CLOCK_TIME_NONE:
+            self.presentation.start(pts, perf_counter_ns())
         self.decoded_lead = self.frame_lead(pad, info)
         return self.gst.PadProbeReturn.OK
 
     def set_paired_mode(self, audio, limit_ms, lead_ms):
+        if (self.audio is audio and self.paired_limit_ms <= CONTROL_REPAIR_PRESENT_MS < limit_ms
+                and self.clocks_match()):
+            # Resume viewing from the live PCM position, including a control
+            # timing update still in flight on the video streaming thread.
+            self.applied_offset = audio.get_ts_offset()
+            self.refill_target = self.applied_offset
+        elif self.audio is not audio or limit_ms <= CONTROL_REPAIR_PRESENT_MS:
+            self.refill_target = None
         self.paired_limit_ms = limit_ms
         self.video_lead = lead_ms * self.gst.MSECOND
         if self.audio is not audio:
             self.audio = audio
+            self.last_audio_latency = None
             audio.get_static_pad('sink').add_probe(self.gst.PadProbeType.BUFFER, self.schedule_audio)
         self.sink.set_ts_offset(self.applied_offset - self.video_lead)
 
@@ -220,7 +238,13 @@ class VideoPlayoutClock:
             return gst.PadProbeReturn.OK
         self.audio_lead = max(0, lead)
         previous = audio.get_ts_offset()
-        offset = self.applied_offset
+        offset = self.applied_offset if self.refill_target is None else self.refill_target
+        # During ordinary viewing only the PCM thread retimes the device. A short
+        # video PTS excursion must not move the live WASAPI write position.
+        # Keep remote control's coordinated low-latency mode unchanged.
+        passive = self.paired_limit_ms > CONTROL_REPAIR_PRESENT_MS and not self.shared_discontinuity()
+        if passive and abs(self.scheduled_lead - self.audio_lead) > 20 * gst.MSECOND:
+            offset = min(0, self.wait_limit_ms * gst.MSECOND - latency - self.audio_lead)
         if not self.clocks_match():
             # Keep the same origin across buffers. Re-anchoring every buffer
             # would add another full wait after each blocking audio write.
@@ -229,9 +253,25 @@ class VideoPlayoutClock:
             if -margin <= lead + latency + previous <= limit + margin:
                 return gst.PadProbeReturn.OK
             offset = min(0, limit - latency - self.audio_lead)
+        if passive and self.last_audio_latency is not None:
+            # Pipeline latency can change when the *video* repair budget
+            # changes. Keep the effective PCM deadline continuous, then
+            # slew by at most 1 ms per block. Real discontinuities re-anchor.
+            effective = previous + self.last_audio_latency
+            change = offset + latency - effective
+            if abs(change) <= SYNC_VIDEO_QUEUE_MS * gst.MSECOND:
+                step = gst.MSECOND
+                offset = effective + max(-step, min(step, change)) - latency
+        self.last_audio_latency = latency
         if offset != previous:
             audio.set_ts_offset(offset)
         return gst.PadProbeReturn.OK
+
+    def shared_discontinuity(self):
+        # If both tracks have crossed the entire queue horizon, restore their
+        # shared origin immediately instead of spending seconds correcting it.
+        return (max(self.audio_lead, self.scheduled_lead) > SYNC_VIDEO_QUEUE_MS * self.gst.MSECOND
+                and self.clocks_match())
 
     def schedule_frame(self, pad, info):
         # Recompute from the original clock so scheduling corrections cannot accumulate.
@@ -246,6 +286,16 @@ class VideoPlayoutClock:
                 lead = max(0, self.frame_lead(pad, info) or 0, self.decoded_lead or 0)
                 self.scheduled_lead = lead
                 offset = -max(0, lead + latency - self.wait_limit_ms * self.gst.MSECOND)
+                if self.refill_target is not None:
+                    # While the queue refills, let audio pace the transition.
+                    # Video can still advance to avoid overflowing the queue.
+                    audio_offset = self.audio.get_ts_offset()
+                    if self.shared_discontinuity() or (self.wait_limit_ms == self.paired_limit_ms
+                            and abs(offset - audio_offset) <= self.gst.MSECOND):
+                        self.refill_target = None
+                    else:
+                        self.refill_target = offset
+                        offset = min(offset, audio_offset)
         elif not self.sink.get_sync():
             self.wait_limit_ms = 0
         else:
@@ -265,7 +315,9 @@ class VideoPlayoutClock:
         if offset != self.applied_offset:
             self.sink.set_ts_offset(offset - self.video_lead)
             self.applied_offset = offset
-            if self.audio is not None and self.clocks_match():
+            if (self.audio is not None and (self.paired_limit_ms <= CONTROL_REPAIR_PRESENT_MS
+                    or self.shared_discontinuity())
+                    and self.clocks_match()):
                 self.audio.set_ts_offset(offset)
         return self.gst.PadProbeReturn.OK
 
@@ -906,7 +958,7 @@ class Receiver:
             self.video_clock = VideoPlayoutClock(self.gst, self.pipeline, self.video_output_queue, self.video)
         # A repaired frame may arrive after its normal interactive deadline.
         # Allow that existing repair margin when deciding whether to drop it.
-        late_ms = 25
+        late_ms = 25 if self.remote_control_active else VIEW_LATE_MS
         if self.audio_output is not None and self.remote_control_active:
             presentation = CONTROL_PRESENT_MS if self.interactive_playout else CONTROL_REPAIR_PRESENT_MS
             repair_deadline = CONTROL_AV_MS if self.interactive_playout else VIEW_REPAIR_MS
@@ -1064,8 +1116,15 @@ class Receiver:
         if progress > 0:
             self.sampled_rendered = rendered
             self.playback_timing.rendered(perf_counter_ns(), progress)
-        if self.cursor_tracking and rendered > self.rendered_before_visible and (progress > 0 or self.last_cursor_timestamp is None):
+        if rendered > self.rendered_before_visible and (progress > 0 or
+                (self.cursor_tracking and self.last_cursor_timestamp is None)):
             sample = self.video.get_property('last-sample')
+            # Match a genuinely presented sample to the decoded queue input.
+            # A dropped picture has no endpoint. Polling resolution is 16 ms.
+            if sample is not None and progress > 0 and self.video_clock is not None:
+                self.video_clock.presentation.finish(sample.get_buffer().pts, perf_counter_ns())
+            if not self.cursor_tracking:
+                return True
             timestamp = self.video_frames.timestamp(sample.get_buffer().pts) if sample is not None else None
             if timestamp is not None and timestamp != self.last_cursor_timestamp:
                 self.last_cursor_timestamp = timestamp
@@ -1097,12 +1156,23 @@ class Receiver:
                      framesRendered=self.rendered_while_visible +
                      (max(0, rendered.get_value('rendered') - self.rendered_before_visible) if self.visible else 0))
         video.update(self.video_frames.stats())
+        if self.video_clock is not None:
+            timing = self.video_clock.presentation
+            video.update(totalPresentationWait=timing.seconds, presentationSamples=timing.count)
+        if self.remote_control_active:
+            strategy = 'control' if self.interactive_playout else 'control-repair'
+        elif self.sfu_playout:
+            strategy = 'sfu-repair' if self.viewing_repair else 'sfu'
+        else:
+            strategy = 'view-repair' if self.viewing_repair else 'view'
+        video['playoutStrategy'] = strategy
         if self.sfu_playout:
             video['sfuBufferTargetMs'] = self.sfu_playout.target_ms
             if self.sfu_playout.rtt_ms is not None:
                 video['sfuRetransmissionRttMs'] = round(self.sfu_playout.rtt_ms, 1)
         if jitter is not None:
-            _, timing = jitter
+            buffer, timing = jitter
+            video['playoutTargetMs'] = buffer.get_property('latency')
             video.update(jitterBufferDelay=timing.seconds, jitterBufferEmittedCount=timing.count)
         if self.frame_size:
             video.update(frameWidth=self.frame_size[0], frameHeight=self.frame_size[1])

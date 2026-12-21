@@ -292,6 +292,49 @@ class ReceiverTests(unittest.TestCase):
                 finally:
                     pipeline.set_state(gst.State.NULL)
 
+    def test_passive_viewing_survives_a_brief_compositor_stall_without_retiming_pcm(self):
+        receiver = self.screen_with_audio()
+        pipeline, gst = receiver.pipeline, receiver.gst
+        offsets, frames = [], []
+        receiver.audio_output.set_property('signal-handoffs', True)
+        receiver.audio_output.connect('handoff', lambda sink, *_: offsets.append(sink.get_ts_offset()))
+
+        def present(_sink, buffer, _pad):
+            frames.append(buffer.pts)
+            if len(frames) in (25, 52):
+                sleep(.075)
+
+        receiver.video.connect('handoff', present)
+        try:
+            pipeline.set_latency(100 * gst.MSECOND)
+            self.assertNotEqual(pipeline.set_state(gst.State.PLAYING), gst.StateChangeReturn.FAILURE)
+            sleep(1.6)
+            self.assertGreater(len(frames), 65)
+            self.assertGreater(len(offsets), 45)
+            self.assertEqual(receiver.video.get_property('max-lateness'), 65 * gst.MSECOND)
+            self.assertLessEqual(max(abs(a - b) for a, b in zip(offsets, offsets[1:])), gst.MSECOND)
+        finally:
+            pipeline.set_state(gst.State.NULL)
+
+    def test_video_only_jitter_cannot_move_audio_write_position(self):
+        receiver = self.screen_with_audio()
+        clock, gst = receiver.video_clock, receiver.gst
+        clock.sink = Mock()
+        clock.sink.get_latency.return_value = 130 * gst.MSECOND
+        clock.audio = Mock()
+        clock.audio.get_latency.return_value = 130 * gst.MSECOND
+        clock.audio.get_ts_offset.return_value = 0
+        clock.frame_lead = Mock(return_value=0)
+        for video_ms in (0, 32, 80, 120, 30, 0):
+            clock.decoded_lead = video_ms * gst.MSECOND
+            clock.schedule_frame(None, None)
+            clock.schedule_audio(None, None)
+        clock.audio.set_ts_offset.assert_not_called()
+        clock.audio.get_latency.return_value = 208 * gst.MSECOND
+        clock.schedule_audio(None, None)
+        offset = clock.audio.set_ts_offset.call_args.args[0]
+        self.assertLessEqual(abs(offset + 78 * gst.MSECOND), gst.MSECOND)
+
     def test_future_pts_cannot_starve_the_paired_sink_or_stack_corrections(self):
         receiver = self.screen_with_audio()
         clock = receiver.video_clock

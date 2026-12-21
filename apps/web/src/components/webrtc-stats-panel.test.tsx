@@ -73,6 +73,7 @@ it('shows the native rendered rate alongside receive and decode rates', () => {
     actualVideo={{ codec: 'H265', encoder: 'nvenc', mediaTransport: 'webrtc-rtp' }}
     snapshot={{ sampledAt: 1, counters: {}, receiver: { decodedFramesPerSecond: 59.8, receivedFramesPerSecond: 60,
       renderedFramesPerSecond: 3.5,
+      presentationWaitMs: 94.2, playoutTargetMs: 100, playoutStrategy: 'view',
       bitrateMbps: 4.62, averageAssemblyTimeMs: 0.72, averageIntervalJitterBufferDelayMs: 2.6, freezeCount: 0 } }}
   /></LanguageProvider>);
 
@@ -80,6 +81,9 @@ it('shows the native rendered rate alongside receive and decode rates', () => {
   expect(rowValue('完整帧接收速率（最近采样）')).toHaveTextContent(/^60$/);
   expect(rowValue('原生渲染帧率')).toBeVisible();
   expect(rowValue('原生渲染帧率')).toHaveTextContent(/^3\.5$/);
+  expect(rowValue('实际播放等待时间（解码后，最近平均）')).toHaveTextContent(/^94\.2 ms$/);
+  expect(rowValue('视频缓冲目标')).toHaveTextContent(/^100 ms$/);
+  expect(rowValue('当前播放策略')).toHaveTextContent('会议 · 流畅优先');
   expect(rowValue('实际接收视频码率')).toHaveTextContent(/^4\.62 Mbps$/);
   expect(rowValue('卡顿次数')).toHaveTextContent(/^0$/);
   expect(rowValue('平均帧组装耗时（最近采样）')).toHaveTextContent(/^0\.72 ms$/);

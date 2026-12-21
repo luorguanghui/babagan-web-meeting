@@ -40,6 +40,7 @@ export interface NativeRtpSettings {
   maxVideoHeight?: NativeCaptureVideoHeight;
   audio: boolean;
   remoteControl: boolean;
+  cloudflareSfu?: boolean;
   /** Only account-owned sessions may use a selected relay for remote input. */
   allowRelayedControl?: boolean;
   hevcDataChannel?: true;
@@ -277,6 +278,7 @@ export class NativeRtpPeer {
     const { codec, maxBitrate, audio, remoteControl, iceServers, iceTransportPolicy, maxVideoHeight, hevcDataChannel } = this.settings;
     if (this.socket.protocol !== NATIVE_RTP_PROTOCOL
       || !this.send({ type: 'start', codec, maxBitrate, audio, remoteControl, iceServers, iceTransportPolicy,
+        ...(this.settings.cloudflareSfu ? { cloudflareSfu: true } : {}),
         ...(maxVideoHeight ? { maxVideoHeight } : {}), ...(hevcDataChannel ? { hevcDataChannel } : {}) })) {
       this.interrupted();
       return;

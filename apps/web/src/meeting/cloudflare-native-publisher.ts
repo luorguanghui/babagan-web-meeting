@@ -1,5 +1,6 @@
 import type { CloudflareSfuPublishRequest, NativeVideoCodec } from '@meeting/contracts';
 import { hasActiveMedia } from './native-screen-sdp.js';
+import { getClientSnapshot } from '../client/client-host.js';
 import { NativeRtpPeer, type NativeRtpSource, type NativeRtpState } from './native-rtp-peer.js';
 import type { ScreenSharePublishOptions } from './screen-share.js';
 import type { ScreenQualitySource } from './screen-share-quality.js';
@@ -83,7 +84,8 @@ export class CloudflareNativePublisher {
     private readonly options: ScreenSharePublishOptions, iceServers: RTCIceServer[],
     audio: boolean, private readonly onLoss: (error: Error) => void) {
     this.peer = new NativeRtpPeer(source, {
-      codec, maxBitrate: options.maxBitrate, audio, remoteControl: false, iceServers, iceTransportPolicy: 'all'
+      codec, maxBitrate: options.maxBitrate, audio, remoteControl: false, iceServers, iceTransportPolicy: 'all',
+      ...(getClientSnapshot().info?.nativeScreenSfuRate === 1 ? { cloudflareSfu: true } : {})
     }, {
       offer: sdp => { this.offer = sdp; this.check?.(); },
       candidate: c => {

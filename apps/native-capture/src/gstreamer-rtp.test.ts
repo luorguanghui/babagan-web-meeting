@@ -44,7 +44,7 @@ it('forwards GStreamer ICE completion, cursor and motion events without stopping
   }
 });
 
-it('leaves GPU congestion updates in the sender process and forwards explicit caps', async () => {
+it.each([false, true])('leaves GPU congestion in the sender and forwards caps (SFU=%s)', async cloudflareSfu => {
   vi.useFakeTimers();
   try {
     const control = vi.fn();
@@ -52,6 +52,7 @@ it('leaves GPU congestion updates in the sender process and forwards explicit ca
     const runtime: NativeRtpRuntime = {
       probe: async () => ({ codecs: ['h265'], gpuCodecs: ['h265'] }),
       start: (_format, _command, onEvent) => {
+        expect(_command.cloudflareSfu).toBe(cloudflareSfu || undefined);
         emitEvent = onEvent;
         const { promise: done, resolve } = Promise.withResolvers<void>();
         return { done, stop: () => resolve(), control, video: vi.fn(), audio: vi.fn() };
@@ -73,6 +74,7 @@ it('leaves GPU congestion updates in the sender process and forwards explicit ca
     sessions.accept(socket);
     socket.emit('message', Buffer.from(JSON.stringify({
       type: 'start', codec: 'h265', maxBitrate: 15_000_000, audio: false, remoteControl: false,
+      ...(cloudflareSfu ? { cloudflareSfu: true } : {}),
       iceServers: [], iceTransportPolicy: 'all'
     })), false);
     emitEvent({ type: 'offer', sdp: 'v=0\r\n' });

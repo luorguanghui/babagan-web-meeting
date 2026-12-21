@@ -1369,6 +1369,37 @@ class RtxRateProbe:
             self._packets.clear()
 
 
+class SfuVideoRate:
+    """Absorb short GCC dips at the encoder without overriding RTP pacing."""
+    HOLD_MS = 280
+    RECOVER_MS = 150
+
+    def __init__(self):
+        self.deadline = 0
+        self.blocked_until = 0
+
+    def choose(self, now, current, budget):
+        # All units here are encoder bps, after RTP, audio and FEC reservations.
+        # Bound excess to 25% for at most 280 ms (70 ms of paced data).
+        # A second dip during the drain period cannot start a fresh hold.
+        if self.deadline and now >= self.deadline:
+            self.deadline = 0
+            self.blocked_until = now + .8
+        if budget >= current:
+            if self.deadline:
+                self.deadline = 0
+                self.blocked_until = now + .8
+            return current, 0
+        if budget * 2 < current or now < self.blocked_until:
+            self.deadline = 0
+            self.blocked_until = now + .8
+            return budget, 0
+        if not self.deadline:
+            self.deadline = now + self.HOLD_MS / 1000
+        remaining = max(1, int((self.deadline - now) * 1000 + .999))
+        return min(current, budget * 5 // 4), remaining
+
+
 class Sender:
     def __init__(self, runtime, events):
         self.glib, self.gst, self.rtp, self.sdp, self.webrtc = runtime
@@ -1461,6 +1492,8 @@ class Sender:
         self.audio_enabled = False
         self.video_bitrate = 0
         self.video_increase_timer = None
+        self.sfu_rate = None
+        self.sfu_recheck = None
         self.initial_wire_bitrate = INITIAL_PROBE_BITRATE
         self.failed = False
 
@@ -1508,6 +1541,7 @@ class Sender:
         return False
 
     def stop(self):
+        self.cancel_sfu_recheck()
         if self.rtx_rate_probe is not None:
             self.rtx_rate_probe.cancel()
         self.loop.quit()
@@ -1532,6 +1566,9 @@ class Sender:
                 self.add_ice(candidate, punch_adapter)
         elif kind == 'bitrate':
             self.requested_bitrate = self.valid_bitrate(command['maxBitrate'])
+            if self.sfu_rate:
+                self.cancel_sfu_recheck()
+                self.sfu_rate = SfuVideoRate()
             if self.congestion is not None:
                 if self.fixed_rtp_rate:
                     self.reset_gpu_delivery()
@@ -1699,6 +1736,8 @@ class Sender:
         self.audio_enabled = options.get('audio') is True
         gpu = options.get('gpu')
         remote_control = options.get('remoteControl') is True
+        if options.get('cloudflareSfu') is True and gpu is not None and not remote_control and not hevc_data_channel:
+            self.sfu_rate = SfuVideoRate()
         self.fixed_rtp_rate = gpu is not None and remote_control and not hevc_data_channel
         self.pipeline = gst.Pipeline.new('babagan-native-rtp')
         self.peer = self.make('webrtcbin')
@@ -2008,6 +2047,9 @@ class Sender:
         if path == self.packetization_path:
             return
         self.cancel_video_increase()
+        if self.sfu_rate:
+            self.cancel_sfu_recheck()
+            self.sfu_rate = SfuVideoRate()
         self.loss_recovery_counts['pathChanges'] += 1
         self.packetization_path = path
         self.packetization_epoch += 1
@@ -2253,7 +2295,7 @@ class Sender:
     def apply_video_increase(self):
         self.video_increase_timer = None
         target = self.video_budget(self.wire_budget())
-        if not self.failed and 10 * target >= 11 * self.video_bitrate:
+        if not self.failed and self.can_raise_video(target):
             self.set_video_bitrate(target, reset_rate_control=self.video_recovery_reset and target >= 450_000)
         self.video_recovery_reset = False
         return False
@@ -2262,6 +2304,18 @@ class Sender:
         if self.video_increase_timer is not None:
             self.glib.source_remove(self.video_increase_timer)
             self.video_increase_timer = None
+
+    def can_raise_video(self, target):
+        return target * 100 >= (105 if self.sfu_rate else 110) * self.video_bitrate
+
+    def cancel_sfu_recheck(self):
+        if self.sfu_recheck is not None:
+            self.glib.source_remove(self.sfu_recheck)
+            self.sfu_recheck = None
+
+    def recheck_sfu_budget(self):
+        self.sfu_recheck = None
+        return self.publish_estimate()
 
     def publish_estimate(self, *, immediate=False):
         if self.failed:
@@ -2275,12 +2329,28 @@ class Sender:
                 self.clean_video_budget = False
         if self.gpu_video is not None:
             video = self.video_budget(target)
+            if self.sfu_rate:
+                # A cap change or explicit congestion response always wins.
+                # Re-read the live estimate even if GCC sends no more events.
+                if immediate:
+                    self.cancel_sfu_recheck()
+                else:
+                    limited, delay = self.sfu_rate.choose(time.monotonic(), self.video_bitrate, video)
+                    if delay:
+                        self.cancel_video_increase()
+                        if self.sfu_recheck is None:
+                            self.sfu_recheck = self.glib.timeout_add(delay, self.recheck_sfu_budget)
+                        if limited < self.video_bitrate:
+                            self.set_video_bitrate(limited)
+                        return False
+                    self.cancel_sfu_recheck()
             if self.fixed_rtp_rate:
                 if video != self.video_bitrate:
                     self.set_video_bitrate(video)
-            elif 10 * video >= 11 * self.video_bitrate:
+            elif self.can_raise_video(video):
                 if self.video_increase_timer is None:
-                    self.video_increase_timer = self.glib.timeout_add(300, self.apply_video_increase)
+                    delay = SfuVideoRate.RECOVER_MS if self.sfu_rate else 300
+                    self.video_increase_timer = self.glib.timeout_add(delay, self.apply_video_increase)
             else:
                 self.cancel_video_increase()
                 if video < self.video_bitrate:
@@ -2300,6 +2370,14 @@ class Sender:
         self.clean_video_budget = False
 
     def monitor_gpu_delivery(self):
+        if self.sfu_rate:
+            # The remote ICE endpoint is Cloudflare. TWCC measures only the
+            # publishing leg. It does not require a peer-to-peer path label.
+            if 'relay' in self.ice_types or self.wire_budget() >= self.requested_bitrate:
+                self.reset_gpu_delivery()
+            elif self.gpu_delivery_windows is None:
+                self.gpu_delivery_windows = DeliveryWindows(self.gst.SystemClock.obtain().get_time())
+            return
         if not self.direct or (not self.fixed_rtp_rate
                                and self.wire_budget() >= min(self.initial_wire_bitrate, self.requested_bitrate)):
             self.reset_gpu_delivery()
@@ -2307,7 +2385,7 @@ class Sender:
             self.gpu_delivery_windows = DeliveryWindows(self.gst.SystemClock.obtain().get_time())
 
     def observe_gpu_delivery(self, windows, packets):
-        if (self.failed or not self.direct or windows is not self.gpu_delivery_windows
+        if (self.failed or (not self.direct and not self.sfu_rate) or windows is not self.gpu_delivery_windows
                 or self.loss_probe.minimum != GCC_MIN_BITRATE or self.loss_probe.trial is not None):
             return False
         now = self.gst.SystemClock.obtain().get_time()
@@ -2350,6 +2428,25 @@ class Sender:
                 elif self.clean_video_budget and (queued or window.loss >= .005):
                     self.clean_video_budget = False
                     self.publish_estimate()
+            return False
+        if self.sfu_rate:
+            # Never use delivery before a downshift to undo that downshift.
+            # Two consecutive fresh, busy, clean windows can probe one step
+            # beyond the startup rate. Empty desktops cannot earn a probe.
+            previous = self.gpu_delivery_previous
+            if ('relay' in self.ice_types or window.loss >= .01 or window.queue_growth > 6_000_000
+                    or not current * .80 <= window.received <= current * 1.10):
+                self.gpu_delivery_previous = None
+                return False
+            self.gpu_delivery_previous = now, window
+            if (previous and 0 < now - previous[0] <= 3_000_000_000
+                    and abs(window.delay - previous[1].delay) <= 6_000_000
+                    and current * .80 <= previous[1].received <= current * 1.10
+                    and self.wire_budget() == current and current < self.requested_bitrate):
+                target = min(self.requested_bitrate, current * 6 // 5)
+                self.congestion.set_property('estimated-bitrate', target)
+                self.reset_gpu_delivery()
+                self.publish_estimate()
             return False
         limit = min(self.initial_wire_bitrate, self.requested_bitrate)
         if current >= limit or window.loss >= .05 or window.queue_growth > 12_000_000:

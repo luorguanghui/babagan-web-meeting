@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { NATIVE_RTP_PROTOCOL } from '@meeting/contracts';
+import * as clientState from '../client/client-host.js';
 import { registerNativeCaptureTrack } from './native-capture.js';
 import { ApiRequestError } from '../api/client.js';
 import { withSfuKeyframeRefresh } from './cloudflare-native-publisher.js';
@@ -85,6 +86,22 @@ function nativeSetup(platform?: 'android') {
   return { api, session, publish, sockets, pcs, video, error, allocation };
 }
 describe('Windows Cloudflare RTP publication', () => {
+  it('opts into the SFU rate controller only on a capable Windows host', async () => {
+    const info = { protocol: 1, platform: 'windows', appVersion: '0.1.96', screenCapture: true,
+      systemAudio: true, nativeScreenSfuRate: 1 } as const;
+    const state = vi.spyOn(clientState, 'getClientSnapshot').mockReturnValue({ ...clientState.getClientSnapshot(), info });
+    const { api, session, publish, sockets } = nativeSetup();
+    try {
+      const started = publish();
+      await vi.waitFor(() => expect(api.publish).toHaveBeenCalledOnce());
+      expect(sockets[0].start).toMatchObject({ cloudflareSfu: true, remoteControl: false });
+      sockets[0].connect();
+      await started;
+    } finally {
+      state.mockRestore();
+      await session.close();
+    }
+  });
   it('enables periodic refresh in the native sender without dropping RTX, NACK, TWCC or changing audio', () => {
     const video = nativeSdp('h265') + 'a=rtcp-fb:96 nack\r\na=rtcp-fb:96 transport-cc\r\na=rtpmap:97 rtx/90000\r\n';
     const audio = 'm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtcp-fb:111 transport-cc\r\n';
@@ -95,6 +112,7 @@ describe('Windows Cloudflare RTP publication', () => {
     const started = publish();
     await vi.waitFor(() => expect(api.publish).toHaveBeenCalledOnce());
     expect(sockets[0].start).toMatchObject({ codec: 'h265', audio: false, maxBitrate: 20_000_000, remoteControl: false });
+    expect(sockets[0].start).not.toHaveProperty('cloudflareSfu');
     expect(api.publish).toHaveBeenCalledWith({ tracks: [{ kind: 'video', mid: 'video0' }],
       sessionDescription: { type: 'offer', sdp: expect.stringContaining('a=candidate:1 1 UDP') } });
     expect(api.ready).not.toHaveBeenCalled();

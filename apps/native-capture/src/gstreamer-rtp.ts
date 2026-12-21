@@ -30,6 +30,7 @@ export interface NativeRtpStart {
   maxBitrate: number;
   audio: boolean;
   remoteControl: boolean;
+  cloudflareSfu?: true;
   iceServers: NativeIceServer[];
   iceTransportPolicy: 'all' | 'relay';
   maxVideoHeight?: NativeCaptureVideoHeight;
@@ -96,13 +97,17 @@ function command(value: unknown): NativeRtpCommand | undefined {
       const hevcDataChannel = value.hevcDataChannel;
       if (maxVideoHeight !== undefined && maxVideoHeight !== 1080 && maxVideoHeight !== 2160) break;
       if (hevcDataChannel !== undefined && (hevcDataChannel !== true || value.codec !== 'h265')) break;
-      if (fields === 7 + Number(maxVideoHeight !== undefined) + Number(hevcDataChannel !== undefined)
+      const cloudflareSfu = value.cloudflareSfu;
+      if (cloudflareSfu !== undefined && (cloudflareSfu !== true || value.remoteControl || hevcDataChannel
+        || value.iceTransportPolicy !== 'all')) break;
+      if (fields === 7 + Number(maxVideoHeight !== undefined) + Number(hevcDataChannel !== undefined) + Number(!!cloudflareSfu)
         && NATIVE_VIDEO_CODECS.some(codec => codec === value.codec) && bitrate(value.maxBitrate)
         && typeof value.audio === 'boolean' && typeof value.remoteControl === 'boolean'
         && (value.iceTransportPolicy === 'all' || value.iceTransportPolicy === 'relay')
         && Array.isArray(value.iceServers) && value.iceServers.length <= 8 && value.iceServers.every(iceServer)) {
         return { type: 'start', codec: value.codec as NativeVideoCodec, maxBitrate: value.maxBitrate, audio: value.audio,
           remoteControl: value.remoteControl, iceServers: value.iceServers, iceTransportPolicy: value.iceTransportPolicy,
+          ...(cloudflareSfu ? { cloudflareSfu: true } : {}),
           ...(maxVideoHeight === undefined ? {} : { maxVideoHeight }), ...(hevcDataChannel ? { hevcDataChannel } : {}) };
       }
       break;
