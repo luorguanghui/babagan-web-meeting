@@ -41,6 +41,8 @@ export interface WebRtcMediaStats {
   decodedFramesPerSecond?: number;
   renderedFramesPerSecond?: number;
   nativeAudioVideoOffsetMs?: number;
+  sfuBufferTargetMs?: number;
+  sfuRetransmissionRttMs?: number;
   averageIntervalQp?: number;
   totalFreezesMs?: number;
   /** Averages over the latest stats interval, not the entire session. */
@@ -226,6 +228,8 @@ export function summarizeWebRtcStats(
       decodedFramesPerSecond: frameRate(frames, previous?.counters.inboundFrames, 'framesDecoded'),
       renderedFramesPerSecond: frameRate(frames, previous?.counters.inboundFrames, 'framesRendered'),
       nativeAudioVideoOffsetMs: numberValue(inbound.nativeAudioVideoOffsetMs),
+      sfuBufferTargetMs: numberValue(inbound.sfuBufferTargetMs),
+      sfuRetransmissionRttMs: numberValue(inbound.sfuRetransmissionRttMs),
       totalFreezesMs: secondsToMilliseconds(inbound.totalFreezesDuration),
       averageDecodeTimeMs: intervalMilliseconds(frames, previous?.counters.inboundFrames,
         'totalDecodeTime', frames?.decodeTimeSamples === undefined ? 'framesDecoded' : 'decodeTimeSamples'),

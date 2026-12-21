@@ -194,6 +194,8 @@ function StatsSection({ title, stats, actualVideo, sender = false }: {
       : t(stats.powerEfficientDecoder ? 'stats.yes' : 'stats.no')],
     [t('stats.jitter'), unit(stats.jitterMs, 'ms')],
     [t('stats.jitterBuffer'), unit(stats.averageIntervalJitterBufferDelayMs, 'ms')],
+    [t('stats.sfuBufferTarget'), unit(stats.sfuBufferTargetMs, 'ms')],
+    [t('stats.sfuRetransmissionRtt'), unit(stats.sfuRetransmissionRttMs, 'ms')],
     [t('stats.videoBufferMinimum'), unit(stats.playout?.videoMinimumMs, 'ms')],
     [t('stats.videoBufferTarget'), unit(stats.playout?.videoTargetMs, 'ms')],
     [t('stats.audioBuffer'), unit(stats.playout?.audioMs, 'ms')],

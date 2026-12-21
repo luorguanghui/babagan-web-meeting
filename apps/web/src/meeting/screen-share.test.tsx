@@ -88,7 +88,7 @@ describe('controlled browser screen sharing', () => {
     render(<LanguageProvider><MeetingSettings connection="connected" microphoneEnabled={false} audioPlaybackBlocked={false} devices={[]} leaving={false}
       screenSourceTransport="cloudflare-sfu" onScreenSourceTransportChange={vi.fn()} onMicrophoneToggle={vi.fn()} onMicrophoneDeviceChange={vi.fn()} onSpeakerDeviceChange={vi.fn()} onResumeAudio={vi.fn()} onLeave={vi.fn()} /></LanguageProvider>);
     fireEvent.click(screen.getByText('Advanced settings'));
-    expect(screen.getByRole('option', { name: 'Cloudflare SFU (browser encoding)' })).toBeVisible();
+    expect(screen.getByRole('option', { name: 'Cloudflare SFU' })).toBeVisible();
     expect(screen.getByRole('option', { name: 'Detail · 1080p60' })).toBeVisible();
     expect(screen.getByLabelText('Screen encoding engine')).toBeDisabled();
   });
@@ -1996,7 +1996,7 @@ describe('P2P-first screen sharing in the room', () => {
     expect(screen.getByRole('combobox', { name: 'Screen capture' })).toHaveValue('browser');
   });
 
-  it('defaults Windows Cloudflare to HEVC and 20 Mbps at 60 fps, keeping P2P and manual choices separate', async () => {
+  it('defaults Windows Cloudflare to HEVC and 10 Mbps at 60 fps, keeping P2P and manual choices separate', async () => {
     sessionStorage.setItem('babagan.native-capture', JSON.stringify({ port: 25191, token: 'a'.repeat(43) }));
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
       if (String(input).endsWith('/screen-sfu')) return Response.json({ available: true, publication: null });
@@ -2011,9 +2011,13 @@ describe('P2P-first screen sharing in the room', () => {
     const transport = screen.getByLabelText('Screen-share transport');
     const bitrate = screen.getByLabelText('Maximum screen-share bitrate');
     expect(engine).toHaveValue('native-auto');
+    expect(screen.getByRole('option', { name: 'Cloudflare SFU' })).toHaveValue('cloudflare-sfu');
     await userEvent.selectOptions(transport, 'cloudflare-sfu');
+    expect(screen.getByRole('option', { name: 'Cloudflare SFU' })).toHaveValue('cloudflare-sfu');
     expect(engine).toBeEnabled(); expect(engine).toHaveValue('native-hevc-first');
-    expect(bitrate).toHaveValue('20000000');
+    expect(bitrate).toHaveValue('10000000');
+    expect(Array.from((bitrate as HTMLSelectElement).options, o => o.value))
+      .toEqual(['5000000', '8000000', '10000000', '15000000', '20000000']);
     await userEvent.selectOptions(transport, 'p2p');
     expect(engine).toHaveValue('native-auto'); expect(bitrate).toHaveValue('10000000');
     await userEvent.selectOptions(bitrate, '8000000');
@@ -2040,7 +2044,7 @@ describe('P2P-first screen sharing in the room', () => {
     await userEvent.click(screen.getByRole('button', { name: 'Screen sharing settings' }));
     await userEvent.selectOptions(screen.getByRole('combobox', { name: 'Screen quality' }), 'motion');
     await userEvent.click(screen.getByText('Advanced settings'));
-    const option = screen.getByRole('option', { name: 'Cloudflare SFU (browser encoding)' });
+    const option = screen.getByRole('option', { name: 'Cloudflare SFU' });
     await waitFor(() => expect(option).toBeEnabled());
     fireEvent.change(option.closest('select')!, { target: { value: 'cloudflare-sfu' } });
     act(() => signaling.welcome(fourViewers));

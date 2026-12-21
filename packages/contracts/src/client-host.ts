@@ -33,6 +33,8 @@ export interface ClientHostInfo {
   p2pProbeRound?: 1;
   /** Windows native receive, decode and presentation for screen-share RTP. */
   nativeScreenReceiver?: 1;
+  /** Adaptive playout is opt-in per Cloudflare subscription. */
+  nativeScreenSfuBuffer?: 1;
   /** Maintains a paired audio/video clock even during low-latency control. */
   nativeScreenClockedControl?: 1;
   /** Can track native frame presentation and composite a separate remote cursor. */

@@ -2,7 +2,7 @@ import { CloudflareSfuSessionResponseSchema, type CloudflareSfuPublication, type
 import { apiNoContent, apiRequest, ApiRequestError } from '../api/client.js';
 import { getNativeRtpSource } from './native-capture.js';
 import { CloudflareNativePublisher, withGatheredNativeIce } from './cloudflare-native-publisher.js';
-import { NativeScreenPeer, windowsScreenReceiver } from './native-screen-peer.js';
+import { NativeScreenPeer, offersNativeRtpVideo, windowsScreenReceiver, windowsSfuReceiver } from './native-screen-peer.js';
 import { isTerminalCloudflareError } from './cloudflare-recovery.js';
 import type { ScreenSharePublishOptions } from './screen-share.js';
 import { applyBrowserVideoCodecPreference, setScreenVideoEncoding, type BrowserEncodingPreference } from './browser-video-encoding.js';
@@ -180,13 +180,14 @@ export class CloudflareScreenSession {
       const rejected = !!answer.sdp && /^m=video /m.test(answer.sdp) && !hasActiveMedia(answer.sdp, 'video');
       const missingHevc = readHevcLevel(allocation.sessionDescription.sdp) !== undefined
         && (rejected || readHevcLevel(answer.sdp ?? '') === undefined);
-      const host = missingHevc && windowsScreenReceiver();
+      const adaptive = offersNativeRtpVideo(allocation.sessionDescription.sdp) && windowsSfuReceiver();
+      const host = adaptive || (missingHevc && windowsScreenReceiver());
       if (host) {
         // WebView may lack HEVC even when the Windows player can decode it.
         // Reuse this subscription, never add a P2P control or data channel.
         const ice = pc.getConfiguration().iceServers ?? [];
         this.releasePeer();
-        const receiver = this.receiver = new NativeScreenPeer(host, ice, 'all');
+        const receiver = this.receiver = new NativeScreenPeer(host, ice, 'all', 'cloudflare-sfu');
         this.observeConnection(receiver, epoch);
         receiver.addEventListener('video', () => {
           if (this.current(epoch) && this.receiver === receiver && receiver.stream && !this.shown) {
@@ -200,7 +201,7 @@ export class CloudflareScreenSession {
         };
         await receiver.setRemoteDescription(allocation.sessionDescription);
         const local = await receiver.createAnswer();
-        if (!local.sdp || !hasActiveMedia(local.sdp, 'video') || readHevcLevel(local.sdp) === undefined
+        if (!local.sdp || !hasActiveMedia(local.sdp, 'video') || (missingHevc && readHevcLevel(local.sdp) === undefined)
           || (allocation.tracks.some(t => t.kind === 'audio') && !hasActiveMedia(local.sdp, 'audio'))) {
           throw new Error('Native player rejected Cloudflare media.');
         }

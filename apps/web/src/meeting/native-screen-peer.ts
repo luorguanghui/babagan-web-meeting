@@ -40,6 +40,10 @@ export function windowsScreenReceiver(): ClientHost | undefined {
   return host?.platform === 'windows' && info?.nativeScreenReceiver === 1 ? host : undefined;
 }
 
+export function windowsSfuReceiver(): ClientHost | undefined {
+  return getClientSnapshot().info?.nativeScreenSfuBuffer === 1 ? windowsScreenReceiver() : undefined;
+}
+
 type Reply = { resolve: (result: unknown) => void; reject: (error: Error) => void };
 
 /** Only the two existing peer-negotiated screen-control channels are exposed to the page. */
@@ -112,7 +116,7 @@ export class NativeScreenPeer extends EventTarget implements ViewerControlPeer {
   private channelSetup: Promise<void> = Promise.resolve();
 
   constructor(private readonly host: ClientHost, private iceServers: RTCIceServer[],
-    private readonly policy: RTCIceTransportPolicy) {
+    private readonly policy: RTCIceTransportPolicy, source?: 'cloudflare-sfu') {
     super();
     this.unsubscribe = host.subscribe(event => {
       if (event.event === 'nativeReceiver.event' && event.sessionId === this.id && event.data && typeof event.data === 'object') {
@@ -121,7 +125,7 @@ export class NativeScreenPeer extends EventTarget implements ViewerControlPeer {
     });
     const ready = new Promise<void>((resolve, reject) => this.replies.set(0, { resolve: () => resolve(), reject }));
     this.started = Promise.all([ready, host.request('nativeReceiver.start', {
-      peerId: this.id, policy, iceServers
+      peerId: this.id, policy, iceServers, ...(source === 'cloudflare-sfu' ? { cloudflareSfu: true } : {})
     }, { timeoutMs: nativeTimeoutMs })]).then(() => undefined);
     const timeout = setTimeout(() => this.fail(), nativeTimeoutMs);
     void this.started.then(() => clearTimeout(timeout), () => { clearTimeout(timeout); this.fail(); });

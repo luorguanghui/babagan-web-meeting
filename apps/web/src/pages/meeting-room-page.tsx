@@ -12,7 +12,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { X } from 'lucide-react';
 import { useAndroidAudioRoutes } from '../client/android-audio-routes.js';
-import { readSavedScreenBitrate, saveScreenBitrate } from '../meeting/screen-bitrate-preference.js';
+import { readScreenBitrate, saveScreenBitrate } from '../meeting/screen-bitrate-preference.js';
 
 import { ApiRequestError, apiNoContent, apiRequest } from '../api/client.js';
 import { resolveActiveSharer } from '../meeting/active-share.js';
@@ -329,9 +329,8 @@ export function MeetingRoomPage({
   const [browserEncodingPreference, setBrowserEncodingPreference] = useState<'hardware' | 'compatible'>('hardware');
   const browserEncodingPreferenceRef = useRef<'hardware' | 'compatible'>('hardware');
   const [projectMediaError, setProjectMediaError] = useState<string>();
-  const [savedBitrate, setScreenBitrate] = useState<ScreenShareBitrate | undefined>(readSavedScreenBitrate);
+  const [screenBitrate, setScreenBitrate] = useState<ScreenShareBitrate>(readScreenBitrate);
   const [screenQuality, setScreenQuality] = useState<ScreenShareQuality>((nativeCaptureConnection || isWindowsClient) && !isAndroidClient ? 'motion' : screenShareDefaultQuality);
-  const screenBitrate = savedBitrate ?? (windowsSfu && (screenQuality === 'motion' || screenQuality === 'detail60') ? 20_000_000 : 10_000_000);
   const [screenState, setScreenState] = useState<ScreenShareState>({ status: 'idle' });
   const screenQualityRecorder = useRef<ScreenShareQualityRecorder | undefined>(undefined);
   const screenPlaybackRef = useRef<HTMLVideoElement>(null);

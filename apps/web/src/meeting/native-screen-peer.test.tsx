@@ -44,17 +44,21 @@ function fakeHost(rejectSurface = false, readStats?: () => Record<string, unknow
 
 const hevcOffer = 'v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=rtpmap:96 H265/90000\r\na=sendonly\r\n';
 
-test.each([true, false])('keeps HEVC on the same Cloudflare session using Windows playback, H264 accepted=%s', async h264 => {
+test.each(['h264', 'rejected', 'adaptive'])('keeps HEVC on the same Cloudflare session using Windows playback, browser=%s', async mode => {
+  const h264 = mode === 'h264';
   const { host, commands, emit, watchers } = fakeHost();
+  const request = vi.spyOn(host, 'request');
   vi.spyOn(clientState, 'getClientSnapshot').mockReturnValue({
     ...clientState.getClientSnapshot(), host,
-    info: { protocol: 1, platform: 'windows', appVersion: '0.1.93', screenCapture: true, systemAudio: false, nativeScreenReceiver: 1 }
+    info: { protocol: 1, platform: 'windows', appVersion: '0.1.93', screenCapture: true, systemAudio: false, nativeScreenReceiver: 1,
+      ...(mode === 'adaptive' ? { nativeScreenSfuBuffer: 1 as const } : {}) }
   });
   vi.stubGlobal('MediaStream', class {});
   vi.stubGlobal('RTCIceCandidate', class { constructor(init: RTCIceCandidateInit) { Object.assign(this, init); } });
   const browser = Object.assign(new EventTarget(), {
     getConfiguration: () => ({ iceServers: [] }), close: vi.fn(), setRemoteDescription: vi.fn(),
-    createAnswer: () => ({ type: 'answer', sdp: h264 ? 'v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 125\r\na=rtpmap:125 H264/90000\r\n'
+    createAnswer: () => ({ type: 'answer', sdp: mode === 'adaptive' ? hevcOffer.replace('sendonly', 'recvonly')
+      : h264 ? 'v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 125\r\na=rtpmap:125 H264/90000\r\n'
       : 'v=0\r\nm=video 0 UDP/TLS/RTP/SAVPF 0\r\n' })
   });
   const api: CloudflareScreenApi = {
@@ -72,6 +76,7 @@ test.each([true, false])('keeps HEVC on the same Cloudflare session using Window
   emit({ data: { type: 'state', gathering: 'complete', ice: 'connected', connection: 'connected' } });
   emit({ data: { type: 'candidate', candidate: { candidate: 'candidate:1 1 UDP 123 192.0.2.1 3456 typ host', sdpMLineIndex: 0 } } });
   await pending;
+  expect(request).toHaveBeenCalledWith('nativeReceiver.start', expect.objectContaining({ cloudflareSfu: true }), expect.anything());
   expect(api.subscribe).toHaveBeenCalledOnce();
   expect(api.answer).toHaveBeenCalledWith('rx', { type: 'answer', sdp: expect.stringContaining('a=candidate:1 1 UDP') });
   expect(browser.close).toHaveBeenCalledOnce();
@@ -131,7 +136,9 @@ test('selects native reception only for active supported RTP video', () => {
 
 test('exchanges H265 SDP and native stats under the selected ICE policy', async () => {
   const { host, commands, watchers } = fakeHost();
+  const request = vi.spyOn(host, 'request');
   const peer = new NativeScreenPeer(host, [], 'relay');
+  expect(request.mock.calls[0][1]).not.toHaveProperty('cloudflareSfu');
   await peer.setRemoteDescription({ type: 'offer', sdp: hevcOffer });
   const answer = await peer.createAnswer();
   await peer.setLocalDescription(answer);

@@ -123,6 +123,7 @@ export function validClientInfo(value: unknown, platform: ClientHostInfo['platfo
     && (value.androidScreenSender === undefined || platform === 'android' && value.androidScreenSender === 1)
     && (value.notificationMute === undefined || platform === 'android' && typeof value.notificationMute === 'boolean')
     && (value.nativeScreenReceiver === undefined || value.nativeScreenReceiver === 1)
+    && (value.nativeScreenSfuBuffer === undefined || value.nativeScreenSfuBuffer === 1)
     && (value.nativeScreenClockedControl === undefined || value.nativeScreenClockedControl === 1)
     && (value.nativeScreenCursor === undefined || value.nativeScreenCursor === 1)
     && (value.nativeScreenPictureInPicture === undefined || value.nativeScreenPictureInPicture === 1)

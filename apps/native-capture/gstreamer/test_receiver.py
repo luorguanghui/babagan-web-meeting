@@ -9,10 +9,115 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from receiver import DecoderCatalog, FrameTiming, PlaybackTiming, Receiver, RtpFrameRecovery, VideoFrameTiming, plain_stats
+from receiver import DecoderCatalog, FrameTiming, PlaybackTiming, Receiver, RtpFrameRecovery, SfuPlayout, VideoFrameTiming, plain_stats
+
+
+class SfuPlayoutTests(unittest.TestCase):
+    def setUp(self):
+        self.policy = SfuPlayout()
+        self.jitter = Mock()
+        self.counters = dict.fromkeys(SfuPlayout.COUNTERS, 0)
+        self.jitter.get_property.return_value.get_value.side_effect = self.counters.get
+        self.time = 0
+        self.tick()
+
+    def tick(self, lost=0, late=0, repaired=0, requests=0, rtt=0, variation=0, packets=250):
+        for key, value in zip(SfuPlayout.COUNTERS, (packets, lost, late, requests, repaired)):
+            self.counters[key] += value
+        self.counters['rtx-rtt'] = int(rtt * 1_000_000)
+        self.counters['avg-jitter'] = int(variation * 1_000_000)
+        self.time += 250_000_000
+        self.policy.sample(self.time, self.jitter)
+        return self.policy.target_ms
+
+    def test_low_jitter_and_no_loss_does_not_pay_a_whole_round_trip(self):
+        for _ in range(30):
+            self.tick(rtt=420)
+        self.assertEqual(self.policy.target_ms, 70)
+        self.assertIsNone(self.policy.rtt_ms)
+        self.assertGreaterEqual(self.tick(variation=25), 140)
+
+    def test_long_rtt_loss_grows_quickly_then_drains_without_oscillation(self):
+        targets = [self.tick(lost=1, late=1, requests=6, rtt=414) for _ in range(6)]
+        self.assertGreaterEqual(targets[2], 550)
+        self.assertLessEqual(targets[-1], 1000)
+        self.assertTrue(all(self.tick(rtt=414) == targets[-1] for _ in range(8)))
+        last = targets[-1]
+        for _ in range(150):
+            target = self.tick(rtt=414)
+            self.assertLessEqual(0, last - target)
+            self.assertLessEqual(last - target, 20)
+            last = target
+        self.assertEqual(last, 70)
+        self.assertIsNone(self.policy.rtt_ms)
+
+    def test_sparse_loss_retains_one_repair_window_even_when_rtt_arrives_later(self):
+        self.tick(lost=1, requests=2)
+        for _ in range(30):
+            self.tick()
+        self.tick(rtt=208)
+        for _ in range(48):
+            self.tick(rtt=208)
+        self.assertGreaterEqual(self.policy.target_ms, 260)
+        for _ in range(60):
+            self.tick(rtt=208)
+        self.assertEqual(self.policy.target_ms, 70)
+
+    def test_loss_without_rtt_is_bounded_and_replaced_by_measured_recovery(self):
+        for _ in range(15):
+            self.tick(lost=1, requests=2)
+        self.assertEqual(self.policy.target_ms, 500)
+        for _ in range(60):
+            self.tick(repaired=1, rtt=60)
+        self.assertLessEqual(self.policy.target_ms, 160)
+
+    def test_long_round_trip_successful_repairs_keep_the_needed_deadline(self):
+        for _ in range(20):
+            self.tick(requests=4, repaired=2, rtt=420)
+        self.assertGreaterEqual(self.policy.target_ms, 560)
+        for _ in range(20):
+            self.tick(lost=6, requests=6, rtt=2500)
+        self.assertEqual(self.policy.target_ms, 1000)
+        self.assertEqual(self.tick(packets=0), 1000)
+        self.counters['num-pushed'] = 0
+        self.assertEqual(self.tick(), 100)
+        self.assertIsNone(self.policy.rtt_ms)
+
+    def test_hidden_receiver_can_protect_first_frame_but_never_changes_p2p(self):
+        rx = Receiver.__new__(Receiver)
+        rx.visible = False
+        rx.video, rx.video_ssrc = Mock(), 42
+        rx.jitter = {42: (self.jitter, None)}
+        rx.configure_video_playout = Mock()
+        self.assertTrue(rx.sample_playback())
+        rx.configure_video_playout.assert_not_called()
+        rx.sfu_playout = self.policy
+        self.counters['num-lost'] += 1
+        with patch('receiver.perf_counter_ns', return_value=self.time + 300_000_000):
+            self.assertTrue(rx.sample_playback())
+        rx.configure_video_playout.assert_called_once()
+        self.assertGreater(rx.sfu_playout.target_ms, 100)
 
 
 class ReceiverTests(unittest.TestCase):
+    def test_sfu_clock_and_queue_follow_video_deadline_without_extending_audio_reorder(self):
+        rx = self.screen_with_audio()
+        rx.sfu_playout = SfuPlayout()
+        rx.sfu_playout.target_ms = 610
+        rx.fec_decoder = None
+        rx.audio_ssrc = 43
+        video, audio = (rx.gst.ElementFactory.make('rtpjitterbuffer') for _ in range(2))
+        rx.jitter = {42: (video, None), 43: (audio, None)}
+        rx.configure_video_playout()
+        self.assertEqual(video.get_property('latency'), 610)
+        self.assertEqual(audio.get_property('latency'), 80)
+        self.assertGreaterEqual(rx.video_output_queue.get_property('max-size-buffers'), 40)
+        self.assertEqual(rx.video_clock.paired_limit_ms, 625)
+        rx.sfu_playout.target_ms = 70
+        rx.configure_video_playout()
+        self.assertEqual(video.get_property('latency'), 70)
+        self.assertEqual(rx.video_clock.paired_limit_ms, 85)
+        self.assertFalse(rx.viewing_repair)
     def test_pins_physical_addresses_before_configuring_relay(self):
         active = Receiver.__new__(Receiver)
         active.peer = Mock()

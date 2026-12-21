@@ -342,7 +342,103 @@ def stats_fields(structure):
     return fields
 
 
+class SfuPlayout:
+    """One Cloudflare subscription. All counters are local to its video jitter buffer."""
+    MIN_MS = 70
+    MAX_MS = 1000
+    SAMPLE_NS = 250_000_000
+    COUNTERS = ('num-pushed', 'num-lost', 'num-late', 'rtx-count', 'rtx-success-count')
+
+    def __init__(self):
+        self.target_ms = PLAYOUT_LATENCY_MS
+        self.rtt_ms = None
+        self.previous = None
+        self.next_sample = 0
+        self.hold_until = 0
+        self.last_decrease = 0
+        self.last_feedback = 0
+        self.last_loss = None
+        self.last_rtt = 0
+        self.reserve_ms = 0
+        self.reserve_decay = 0
+
+    def sample(self, now, jitter):
+        if now < self.next_sample:
+            return False
+        self.next_sample = now + self.SAMPLE_NS
+        stats = jitter.get_property('stats')
+        counts = tuple(stats.get_value(key) or 0 for key in self.COUNTERS)
+        previous = self.previous
+        self.previous = (now, jitter, counts)
+        before = self.target_ms
+        if (not previous or previous[1] is not jitter or now - previous[0] > 2_000_000_000
+                or any(a < b for a, b in zip(counts, previous[2]))):
+            self.target_ms = PLAYOUT_LATENCY_MS
+            self.rtt_ms = None
+            self.last_loss = None
+            self.last_rtt = stats.get_value('rtx-rtt') or 0
+            self.hold_until = self.last_decrease = now
+            self.reserve_ms = 0
+            return before != self.target_ms
+
+        packets, lost, late, requests, repaired = (a - b for a, b in zip(counts, previous[2]))
+        # rtx-rtt is in GstClockTime units. A cached measurement on a clean
+        # path must not hold the buffer open indefinitely.
+        measured = stats.get_value('rtx-rtt') or 0
+        rtt = measured / 1_000_000
+        if (repaired or late or (counts[3] > 0 and measured != self.last_rtt)) and 0 < rtt <= 3000:
+            self.last_feedback = now
+            self.rtt_ms = rtt if self.rtt_ms is None else max(rtt, .75 * self.rtt_ms + .25 * rtt)
+        elif now - self.last_feedback > 25_000_000_000:
+            self.rtt_ms = None
+        self.last_rtt = measured
+        if not (packets or lost or late or repaired):
+            return False
+
+        jitter_ms = min(60, max(0, (stats.get_value('avg-jitter') or 0) / 1_000_000))
+        floor = self.MIN_MS + 3 * jitter_ms
+        if lost or late or repaired:
+            self.last_loss = now
+        # A single late H.265 reference packet can cost an entire GOP. After
+        # actual loss, keep one repair opportunity for sparse recurring loss.
+        # Duplicate-only NACKs never start or renew this window.
+        if self.rtt_ms and self.last_loss is not None and now - self.last_loss < 25_000_000_000:
+            floor = max(floor, self.rtt_ms + 55 + 2 * jitter_ms)
+        pressure = lost or late or repaired or (requests >= 3 and requests * 50 >= packets)
+        if lost or late:
+            self.reserve_decay = now + 6_000_000_000
+        elif self.reserve_ms and now >= self.reserve_decay:
+            # Even a path which still repairs packets may have recovered
+            # enough to give back the extra margin for missed deadlines.
+            self.reserve_ms = max(0, self.reserve_ms - 20)
+            self.reserve_decay = now + 3_000_000_000
+        if pressure:
+            # Budget one measured round trip plus time for detection and
+            # feedback. Grow a second margin only if packets still miss it.
+            if self.rtt_ms is None:
+                repair = min(500, before + 100) if lost or late else 150
+            else:
+                repair = self.rtt_ms * 1.18 + 70 + 2 * jitter_ms
+                if (lost or late) and before >= repair - 15:
+                    self.reserve_ms = min(320, self.reserve_ms + 60)
+                repair += self.reserve_ms
+            desired = max(floor, repair)
+            if lost or late or repair > before - 10:
+                self.hold_until = now + 2_500_000_000
+        else:
+            desired = floor
+        desired = min(self.MAX_MS, 10 * math.ceil(desired / 10))
+        if desired > before:
+            self.target_ms = min(desired, before + 180)
+        elif now >= self.hold_until and now - self.last_decrease >= 500_000_000:
+            self.last_decrease = now
+            self.reserve_ms = max(0, self.reserve_ms - 20)
+            self.target_ms = max(desired, before - 20)
+        return self.target_ms != before
+
+
 class Receiver:
+    sfu_playout = None
     viewing_repair = False
     control_rtp_repair = False
     repair_until = 0
@@ -373,6 +469,8 @@ class Receiver:
         self.pipeline = self.gst.Pipeline.new('babagan-screen-receiver')
         self.peer = self.make('webrtcbin')
         self.peer.set_property('bundle-policy', self.webrtc.WebRTCBundlePolicy.MAX_BUNDLE)
+        if options.get('cloudflareSfu') is True:
+            self.sfu_playout = SfuPlayout()
         self.peer.set_property('latency', PLAYOUT_LATENCY_MS)
         self.peer.set_property('ice-transport-policy',
                                self.webrtc.WebRTCICETransportPolicy.RELAY if options['policy'] == 'relay'
@@ -758,6 +856,8 @@ class Receiver:
         if self.video_clock is None:
             return
         limit = MAX_REPAIR_CLOCK_WAIT_MS if self.viewing_repair else MAX_VIDEO_CLOCK_WAIT_MS
+        if self.sfu_playout:
+            limit = self.sfu_playout.target_ms + 15
         if self.audio_output is None:
             self.video_clock.paired_limit_ms = limit
             return
@@ -794,8 +894,13 @@ class Receiver:
         # Clocked playback needs room for frames whose presentation time is
         # still ahead. On overload, discard old decoded frames so a blocked
         # display cannot back up the decoder and RTP receiver.
-        self.video_output_queue.set_property('max-size-buffers', 1 if immediate else SYNC_VIDEO_QUEUE_FRAMES)
-        self.video_output_queue.set_property('max-size-time', 0 if immediate else SYNC_VIDEO_QUEUE_MS * self.gst.MSECOND)
+        queue_ms = SYNC_VIDEO_QUEUE_MS
+        frames = SYNC_VIDEO_QUEUE_FRAMES
+        if self.sfu_playout:
+            queue_ms = max(queue_ms, self.sfu_playout.target_ms + 60)
+            frames = max(frames, math.ceil(queue_ms * 60 / 1000) + 1)
+        self.video_output_queue.set_property('max-size-buffers', 1 if immediate else frames)
+        self.video_output_queue.set_property('max-size-time', 0 if immediate else queue_ms * self.gst.MSECOND)
         self.gst.util_set_object_arg(self.video_output_queue, 'leaky', 'downstream')
         if self.video_clock is None:
             self.video_clock = VideoPlayoutClock(self.gst, self.pipeline, self.video_output_queue, self.video)
@@ -809,7 +914,9 @@ class Receiver:
         # A near-immediate sink deadline is not a decoder throughput limit.
         # Upstream QoS can discard otherwise complete 60 fps decoder input.
         # The leaky decoded queue and the sink still discard stale output.
-        self.video.set_property('qos', not self.remote_control_active)
+        if self.sfu_playout:
+            late_ms = 60
+        self.video.set_property('qos', not self.remote_control_active and not self.sfu_playout)
         self.video.set_property('max-lateness', late_ms * self.gst.MSECOND)
         self.video.set_property('sync', not immediate)
         self.configure_audio_playout()
@@ -870,6 +977,9 @@ class Receiver:
             latency = VIEW_REPAIR_MS
         elif self.audio_output is not None:
             latency = self.paired_latency()
+        if self.sfu_playout:
+            latency = self.sfu_playout.target_ms
+            self.viewing_repair = latency > PLAYOUT_LATENCY_MS
         changed = jitter.get_property('latency') != latency
         if changed:
             jitter.set_property('latency', latency)
@@ -884,7 +994,14 @@ class Receiver:
             if audio_jitter.get_property('latency') != audio_latency:
                 audio_jitter.set_property('latency', audio_latency)
                 changed = True
-        if self.fec_decoder is not None or self.video_nack:
+        if self.sfu_playout and self.video_nack:
+            # Allow reordering within a frame. A lost request gets another
+            # chance without waiting a second full RTT on high-delay paths.
+            jitter.set_property('rtx-delay', min(22, max(6, latency // 16)))
+            jitter.set_property('rtx-delay-reorder', 16)
+            jitter.set_property('rtx-retry-timeout', min(160, max(30, latency // 3)))
+            jitter.set_property('rtx-max-retries', 3)
+        elif self.fec_decoder is not None or self.video_nack:
             # Allow FEC time to arrive only when it is actually active.
             jitter.set_property('rtx-delay', rs_fec.REPAIR_GRACE_MS if dense else -1)
             jitter.set_property('rtx-delay-reorder', rs_fec.REPAIR_REORDER_PACKETS if dense else 3)
@@ -931,9 +1048,17 @@ class Receiver:
         return self.gst.PadProbeReturn.OK
 
     def sample_playback(self):
+        # A viewer cannot select a surface until the first frame is decoded.
+        # Start protection during that first keyframe and keep it on while
+        # temporary TURN playback hides the SFU surface.
+        if self.sfu_playout and self.video is not None:
+            entry = self.jitter.get(self.video_ssrc)
+            if entry and self.sfu_playout.sample(perf_counter_ns(), entry[0]):
+                self.configure_video_playout()
         if not self.visible or self.video is None:
             return True
-        self.sample_repair(perf_counter_ns())
+        if not self.sfu_playout:
+            self.sample_repair(perf_counter_ns())
         rendered = self.video.get_property('stats').get_value('rendered')
         progress = rendered - self.sampled_rendered
         if progress > 0:
@@ -972,6 +1097,10 @@ class Receiver:
                      framesRendered=self.rendered_while_visible +
                      (max(0, rendered.get_value('rendered') - self.rendered_before_visible) if self.visible else 0))
         video.update(self.video_frames.stats())
+        if self.sfu_playout:
+            video['sfuBufferTargetMs'] = self.sfu_playout.target_ms
+            if self.sfu_playout.rtt_ms is not None:
+                video['sfuRetransmissionRttMs'] = round(self.sfu_playout.rtt_ms, 1)
         if jitter is not None:
             _, timing = jitter
             video.update(jitterBufferDelay=timing.seconds, jitterBufferEmittedCount=timing.count)

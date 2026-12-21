@@ -231,7 +231,7 @@ namespace Babagan {
         try {
           peer.Send(new {
             type = "start", window = viewport.Handle.ToInt64().ToString(CultureInfo.InvariantCulture),
-            policy, iceServers = servers,
+            policy, iceServers = servers, cloudflareSfu = true.Equals(Get(values, "cloudflareSfu")),
             physicalAddresses = PhysicalUpdateConnection.BoundAdapters()
               .Where(a => a.IsCurrent()).SelectMany(a => a.TransportSources()).Select(a => a.ToString()).Distinct().ToArray()
           });
