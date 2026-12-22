@@ -19,6 +19,7 @@ Windows 的 `serviceRevision` 标识服务组件。已安装服务的修订值�
 
 | 版本 | 主要改动 |
 | --- | --- |
+| Windows 0.1.98 和配套 Web | 会议远控优先显示最新画面，独立调度共享音频。Android WebView 在支持分轨的远控中保留音频缓冲。[复测与发布记录](../acceptance/meeting-control-audio-2026-12-22.md) |
 | Windows 0.1.97 | 缓解视频修复和音频包集中到达时的共享声音截断，增加原生播放统计。[复测与发布记录](../acceptance/meeting-audio-2026-12-22.md) |
 | Windows 0.1.93 | 校准共享 Opus 采集时间，限制单轨异常校时。[复现与验证](../acceptance/meeting-audio-2026-12-16.md) |
 | Windows 0.1.91–0.1.92 及配套 Web | 麦克风增强、共享音画播放保护、会议远控拖动延迟 |

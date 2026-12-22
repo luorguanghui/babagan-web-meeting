@@ -6,12 +6,12 @@
 
 | 运行项 | 已核验版本或入口 | 构建提交 |
 | --- | --- | --- |
-| Web | `/assets/index-zy9QioAC.js` | `259cc78da81d6f207e0d086d34d84982599cb973` |
+| Web | `/assets/index-DpI7eptp.js` | `f9c9a66b05ad3ba043f821e2c8c570d25cc402b3` |
 | API | 会议、聊天、个人设备信令和 IPv4 地址见证 | `9a91b63e14cd8cfe169a9ddf0b241ec2c72e260b` |
-| Windows 稳定渠道 | [0.1.97](https://meet.babagan.cloud/downloads/clients/windows/0.1.97/BabaganClientSetup-0.1.97.exe)，发布序号 98 | `259cc78da81d6f207e0d086d34d84982599cb973` |
+| Windows 稳定渠道 | [0.1.98](https://meet.babagan.cloud/downloads/clients/windows/0.1.98/BabaganClientSetup-0.1.98.exe)，发布序号 99 | `f9c9a66b05ad3ba043f821e2c8c570d25cc402b3` |
 | Android 稳定渠道 | [0.1.23](https://meet.babagan.cloud/downloads/clients/android/0.1.23/Babagan.apk)，版本码和发布序号均为 24 | `915beb26a41bc27271c938516bfc17d6c2f6af0b` |
 
-杭州主机的安装目录为 `/opt/babagan-web-meeting`。本轮 Web 发布记录位于 `var/releases/update-20261222T094556Z-2707336/release.json`。运行容器的镜像 ID 和 Compose 文件链、`var/releases/current-update.json` 中的 `serviceCommits`、公开站点实际加载的脚本需要相互匹配。仅配置变更可复用镜像，应再查生效环境和单独的配置变更记录。
+杭州主机的安装目录为 `/opt/babagan-web-meeting`。本轮 Web 发布记录位于 `var/releases/update-20261222T110317Z-2728935/release.json`。运行容器的镜像 ID 和 Compose 文件链、`var/releases/current-update.json` 中的 `serviceCommits`、公开站点实际加载的脚本需要相互匹配。仅配置变更可复用镜像，应再查生效环境和单独的配置变更记录。
 
 - [生产健康检查](https://meet.babagan.cloud/health/ready)覆盖数据库和 LiveKit API。媒体端口、远控和共享声音单独验收。
 - [Windows 发布证明](https://meet.babagan.cloud/downloads/clients/windows-current/release-proof.json)和[Android 发布证明](https://meet.babagan.cloud/downloads/clients/android-current/release-proof.json)用于定位构建。对两个渠道分别用仓库固定的公钥验证 `stable.json` 和 `release-manifest.json`，再对比安装包摘要。更新时同步本表，其他手册引用本表。
@@ -21,6 +21,7 @@
 
 | 症状或任务 | 核对方法 |
 | --- | --- |
+| 带共享声音的会议远控拖动慢或断音 | 确认 Windows 接收端已到 0.1.98，重新加载会议页。区分输入确认时间、解码后画面等待和音频迟到。[远控复测与发布](../acceptance/meeting-control-audio-2026-12-22.md) |
 | 视频丢包为零但共享声音短暂中断 | 查看接收端是否已更新至 Windows 0.1.97。记录发生前后的音频丢包、迟到、补偿时长和队列溢出增量。[共享声音连续性复测](../acceptance/meeting-audio-2026-12-22.md) |
 | 先入会后开始共享，画面正常却没有电脑声音 | 两台 Windows 都核对实际运行版本，优先确认接收端已到 0.1.93。检查选源音轨、共享音量和原生输出时间戳。[声音回归记录](../acceptance/meeting-audio-2026-12-16.md) |
 | 手机观看正常，授权后拖动延迟大 | 0.1.92 调整会内远控播放。记录远控状态、输入确认、实际呈现和音频修复窗口。[远控测量](../p2p-interactive-latency.md) |
