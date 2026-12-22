@@ -5,6 +5,7 @@ import {
   createMeeting,
   e2eOrigin,
   installFakeMedia,
+  localE2eMode,
   requireE2EConfiguration
 } from './helpers.js';
 
@@ -84,19 +85,6 @@ async function joinWithSignalingCapture(browser: Browser, meetingUrl: string, ni
 
 const apiHeaders = { origin: e2eOrigin };
 
-/** Ends any leftover meeting from an aborted run (only one meeting can be active). */
-async function recoverStaleMeeting(page: Page): Promise<void> {
-  const response = await page.request.get('/api/v1/meetings/current');
-  if (!response.ok()) return;
-  const body = (await response.json()) as { meeting: { slug: string } | null };
-  if (body.meeting) {
-    await page.request.post(`/api/v1/meetings/${body.meeting.slug}/admin-end`, {
-      headers: apiHeaders,
-      data: { adminPassword: requireE2EConfiguration() }
-    }).catch(() => undefined);
-  }
-}
-
 /** Ends the meeting via the admin password (no host session needed). */
 async function adminEnd(page: Page, slug: string): Promise<void> {
   await page.request.post(`/api/v1/meetings/${slug}/admin-end`, {
@@ -133,15 +121,18 @@ async function connectRawP2p(slug: string, cookie?: string): Promise<{ socket: W
 }
 
 test.describe('P2P signaling flow (local mode)', () => {
+  test.skip(!localE2eMode, 'Requires the isolated local media and database fixture.');
+
   test('host grant → sharer UI share → real offer/answer/ICE → viewer media → stop cleanup', async ({ browser, page }) => {
     requireE2EConfiguration();
-    await recoverStaleMeeting(page);
     await installFakeMedia(page.context());
     const hostFrames = captureSignaling(page);
     const meetingUrl = await createMeeting(page);
     const slug = new URL(meetingUrl).pathname.split('/').pop() ?? '';
-    const guest = await joinWithSignalingCapture(browser, meetingUrl, 'Guest');
+    let guestContext: import('@playwright/test').BrowserContext | undefined;
     try {
+      const guest = await joinWithSignalingCapture(browser, meetingUrl, 'Guest');
+      guestContext = guest.context;
       await test.step('host joins and signaling establishes', async () => {
         await joinLocalRoom(page, meetingUrl, 'Host');
         await waitForFrame(page, hostFrames, (frame) => frame.type === 'welcome');
@@ -254,13 +245,12 @@ test.describe('P2P signaling flow (local mode)', () => {
       // adminEnd (not the UI End meeting button, which lives inside the
       // collapsed management details) so cleanup cannot hang a failed run.
       await adminEnd(page, slug);
-      await guest.context.close();
+      await guestContext?.close();
     }
   });
 
   test('rejects a P2P signaling upgrade without a participant cookie (401)', async ({ page }) => {
     requireE2EConfiguration();
-    await recoverStaleMeeting(page);
     const created = await page.request.post('/api/v1/meetings', {
       headers: { origin: e2eOrigin },
       data: { adminPassword: requireE2EConfiguration(), name: 'P2P 401 check' }
@@ -285,7 +275,6 @@ test.describe('P2P signaling flow (local mode)', () => {
 
   test('rejects a cross-site P2P signaling Origin even with a participant cookie (403)', async ({ page }) => {
     requireE2EConfiguration();
-    await recoverStaleMeeting(page);
     const meetingUrl = await createMeeting(page);
     const slug = new URL(meetingUrl).pathname.split('/').pop() ?? '';
     try {
@@ -320,7 +309,6 @@ test.describe('P2P signaling flow (local mode)', () => {
 
   test('rejects offers from a non-sharer with P2P_FORBIDDEN and never forwards them', async ({ page }) => {
     requireE2EConfiguration();
-    await recoverStaleMeeting(page);
     await installFakeMedia(page.context());
     const hostFrames = captureSignaling(page);
     const meetingUrl = await createMeeting(page);
