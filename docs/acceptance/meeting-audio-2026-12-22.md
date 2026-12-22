@@ -20,3 +20,20 @@
 另用修改后的接收器运行 25 秒，叠加上述缺包、周期性的发送停顿和 45、65、110 ms 三档延迟。记录到 18 个迟到包，解码器累计补偿 540 ms。首帧前队列溢出 1 次，首帧后未见队列溢出或超过 5 ms 的 PCM 时间戳缺口。补偿可能改变局部音色。测试没有测量扬声器输出或真实公网会议的听感。
 
 [原生回归测试](../../apps/native-capture/gstreamer/test_receiver.py)覆盖连续两包丢失、五个音频包集中到达、启动校时和 SFU 缓冲调整。[播放参数](../runbooks/gstreamer-native-rtp.md#原生播放与时间戳)与[现场排查方法](../runbooks/native-capture-user-guide.md#有画面但没有共享声音)供更新后复测使用。
+
+## Windows 稳定版
+
+2026-12-22 发布 [Windows 0.1.97 安装器](https://meet.babagan.cloud/downloads/clients/windows/0.1.97/BabaganClientSetup-0.1.97.exe)和更新 ZIP，序号 98。构建来自干净检出 `259cc78da81d6f207e0d086d34d84982599cb973`。高权限服务修订值与 0.1.96 相同。解压后启动自检返回 ready，未启动采集，使用包内运行时和接收器通过 36 项接收测试。
+
+服务器预检和正式发布均已通过。服务端文件摘要与本地一致，公网签名清单使用固定公钥验签通过，下载目录及两份文件的 HTTP 响应长度已核对。
+
+| 文件 | 字节数 | SHA-256 |
+| --- | ---: | --- |
+| BabaganClientSetup-0.1.97.exe | 132359680 | `d8142e74a18ae1b3cbab91e3db9d0bd5a58eba10a1038edbda25d72b5e1cf84e` |
+| client.zip | 131980433 | `b6469a2e6fb7bb21ad4897a7f251aeefb2587c715af83978c8891c5bf6e7ac6e` |
+
+## 配套网页
+
+17:40（香港时间）已在杭州生产机校验同一提交的全部 45 个网页文件。新入口为 `/assets/index-zy9QioAC.js`，SHA-256 为 `c9c8c5d0502065bcd831478471fa75aa2fa2c181c29cd0b863052671bac8d0da`。当时有一场会议正在进行，服务器一次性任务 `babagan-web-audio-259cc78-idle.service` 每 15 秒检查会议状态，最多等待 24 小时，无开放会议后执行 `--web-only` 更新。保留 API 提交 `9a91b63e14cd8cfe169a9ddf0b241ec2c72e260b`。
+
+运行日志位于服务器 `/root/babagan-release-097.vfjPxn/web.log`。核验时对照 `var/releases/current-update.json` 中的服务提交、公网入口和容器摘要。网页上线以正式发布器完成验收后写入的记录为准。

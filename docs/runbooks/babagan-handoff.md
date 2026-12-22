@@ -2,16 +2,16 @@
 
 ## 接手基线
 
-以下版本于 2026-12-16 核验，2026-12-17 的 STUN 配置发布沿用相同的 Web 和 API 镜像。以下时间均为香港时间。Web、API 和两个客户端独立发布。先核对运行环境，再决定从哪个提交继续工作。部分正式发布来自本机已提交的构建，可能领先于远端 `main`。
+以下版本于 2026-12-22 核验。以下时间均为香港时间。Web、API 和两个客户端独立发布。先核对运行环境，再决定从哪个提交继续工作。部分正式发布来自本机已提交的构建，可能领先于远端 `main`。
 
 | 运行项 | 已核验版本或入口 | 构建提交 |
 | --- | --- | --- |
-| Web | `/assets/index-CNXUlYvd.js` | `9efeccefe38937df74097c6f308ce2e009ff86d7` |
-| API | 会议、个人设备信令和 IPv4 地址见证 | `f298b033c43b640d301ad00375116bc4f76a1d2b` |
-| Windows 稳定渠道 | [0.1.93](https://meet.babagan.cloud/downloads/clients/windows/0.1.93/BabaganClientSetup-0.1.93.exe)，发布序号 94 | `2e08b816898369602d56b076de7c89c56a39f95c` |
-| Android 稳定渠道 | [0.1.14](https://meet.babagan.cloud/downloads/clients/android/0.1.14/Babagan.apk)，版本码和发布序号均为 15 | `d23b577fa7a408e0a2c54a3d5af1c118008ea92b` |
+| Web | `/assets/index-CluYzqcF.js` | `9a91b63e14cd8cfe169a9ddf0b241ec2c72e260b` |
+| API | 会议、聊天、个人设备信令和 IPv4 地址见证 | `9a91b63e14cd8cfe169a9ddf0b241ec2c72e260b` |
+| Windows 稳定渠道 | [0.1.97](https://meet.babagan.cloud/downloads/clients/windows/0.1.97/BabaganClientSetup-0.1.97.exe)，发布序号 98 | `259cc78da81d6f207e0d086d34d84982599cb973` |
+| Android 稳定渠道 | [0.1.23](https://meet.babagan.cloud/downloads/clients/android/0.1.23/Babagan.apk)，版本码和发布序号均为 24 | `915beb26a41bc27271c938516bfc17d6c2f6af0b` |
 
-杭州主机的安装目录为 `/opt/babagan-web-meeting`。本轮 Web 发布记录位于 `var/releases/update-20261215T181900Z-122745/release.json`。运行容器的镜像 ID 和 Compose 文件链、`var/releases/current-update.json` 中的 `serviceCommits`、公开站点实际加载的脚本需要相互匹配。仅配置变更可复用镜像，应再查生效环境和单独的配置变更记录。
+杭州主机的安装目录为 `/opt/babagan-web-meeting`。本轮 Web 发布记录位于 `var/releases/update-20261222T065517Z-2658584/release.json`。运行容器的镜像 ID 和 Compose 文件链、`var/releases/current-update.json` 中的 `serviceCommits`、公开站点实际加载的脚本需要相互匹配。仅配置变更可复用镜像，应再查生效环境和单独的配置变更记录。
 
 - [生产健康检查](https://meet.babagan.cloud/health/ready)覆盖数据库和 LiveKit API。媒体端口、远控和共享声音单独验收。
 - [Windows 发布证明](https://meet.babagan.cloud/downloads/clients/windows-current/release-proof.json)和[Android 发布证明](https://meet.babagan.cloud/downloads/clients/android-current/release-proof.json)用于定位构建。对两个渠道分别用仓库固定的公钥验证 `stable.json` 和 `release-manifest.json`，再对比安装包摘要。更新时同步本表，其他手册引用本表。
@@ -21,6 +21,7 @@
 
 | 症状或任务 | 核对方法 |
 | --- | --- |
+| 视频丢包为零但共享声音短暂中断 | 查看接收端是否已更新至 Windows 0.1.97。记录发生前后的音频丢包、迟到、补偿时长和队列溢出增量。[共享声音连续性复测](../acceptance/meeting-audio-2026-12-22.md) |
 | 先入会后开始共享，画面正常却没有电脑声音 | 两台 Windows 都核对实际运行版本，优先确认接收端已到 0.1.93。检查选源音轨、共享音量和原生输出时间戳。[声音回归记录](../acceptance/meeting-audio-2026-12-16.md) |
 | 手机观看正常，授权后拖动延迟大 | 0.1.92 调整会内远控播放。记录远控状态、输入确认、实际呈现和音频修复窗口。[远控测量](../p2p-interactive-latency.md) |
 | 网卡变化、丢包或有 IPv6 却没直连 | 区分物理网卡、普通 ICE、双方见证通过的地址族和最终候选。Windows 0.1.90 收紧物理接口选择，API 与 Web 另控制质量换路。[增强协商](../p2p-punch-signaling.md) |
