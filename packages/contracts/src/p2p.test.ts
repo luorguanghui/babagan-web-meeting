@@ -60,6 +60,7 @@ describe('P2P signaling contract types', () => {
       | { type: 'welcome'; peerResumed?: true; iceRestart?: true; routeRetry?: true; routeHandover?: true; qualityHandover?: true; punch?: true; peers: Array<{ identity: string; nickname: string }>; screenSfu?: import('./cloudflare-sfu.js').CloudflareSfuPublication | null }
       | P2pPunchServerMessage
       | { type: 'screen-sfu'; publication: import('./cloudflare-sfu.js').CloudflareSfuPublication | null }
+      | { type: 'chat-changed' }
       | { type: 'peer-joined'; peer: { identity: string; nickname: string } }
       | { type: 'peer-network'; peer: { identity: string }; state: 'reconnecting' | 'resumed' }
       | { type: 'peer-left'; peer: { identity: string } }

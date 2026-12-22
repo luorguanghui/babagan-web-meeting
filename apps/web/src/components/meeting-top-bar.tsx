@@ -1,4 +1,4 @@
-import { ChartNoAxesColumnIncreasing, Settings, Users } from 'lucide-react';
+import { ChartNoAxesColumnIncreasing, MessageCircle, Settings, Users } from 'lucide-react';
 import { useEffect, useState, type ReactNode, type RefObject } from 'react';
 
 export function MeetingTopBar({
@@ -10,6 +10,7 @@ export function MeetingTopBar({
   participantLabel,
   settingsLabel,
   onParticipants,
+  chat,
   onSettings,
   participantButtonRef,
   settingsButtonRef,
@@ -28,6 +29,7 @@ export function MeetingTopBar({
   participantLabel: string;
   settingsLabel: string;
   onParticipants: () => void;
+  chat?: { label: string; open: boolean; unread: number; toggle: () => void; ref: RefObject<HTMLButtonElement | null> };
   onSettings: () => void;
   participantButtonRef: RefObject<HTMLButtonElement | null>;
   settingsButtonRef: RefObject<HTMLButtonElement | null>;
@@ -59,6 +61,12 @@ export function MeetingTopBar({
       <ChartNoAxesColumnIncreasing size={16} /><span>{transportLabel}</span>
     </div>}
     <nav className="meeting-topbar-actions" aria-label={navigationLabel}>
+      {chat && <button ref={chat.ref} type="button" className="meeting-topbar-action meeting-chat-toggle"
+        aria-expanded={chat.open} aria-pressed={chat.open} aria-label={chat.label} title={chat.label}
+        aria-controls={chat.open ? 'meeting-chat' : undefined} onClick={chat.toggle}>
+        <MessageCircle aria-hidden="true" size={19} /><span>{chat.label}</span>
+        {chat.unread > 0 && <b className="chat-unread">{chat.unread > 99 ? '99+' : chat.unread}</b>}
+      </button>}
       <button ref={participantButtonRef} type="button" className="meeting-topbar-action meeting-members-toggle" aria-label={participantLabel} aria-pressed={activePanel === 'participants'} onClick={onParticipants}>
         <Users aria-hidden="true" size={19} strokeWidth={2} /><span>{participantLabel}</span><span className="meeting-participant-count" aria-hidden="true">{participantCount}</span>
       </button>

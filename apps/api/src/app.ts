@@ -9,6 +9,8 @@ import Fastify, { type FastifyInstance } from 'fastify';
 import { CloudflareMoqClient } from './services/cloudflare-moq-client.js';
 import { CloudflareMoqService } from './services/cloudflare-moq.js';
 import { registerScreenMoqRoutes } from './http/routes/screen-moq.js';
+import { registerChatRoutes } from './http/routes/chat.js';
+import { MeetingChat } from './services/meeting-chat.js';
 import { CloudflareSfuClient } from './services/cloudflare-sfu-client.js';
 import { CloudflareSfuService } from './services/cloudflare-sfu.js';
 import { registerScreenSfuRoutes } from './http/routes/screen-sfu.js';
@@ -85,8 +87,15 @@ export async function buildApp(dependencies: AppDependencies): Promise<FastifyIn
     registerPersonalDeviceRoutes(app, dependencies.accounts, signaling, dependencies.config);
   }
   const p2p = dependencies.p2p ?? new P2pRoomRegistry();
-  const detachTerminal = dependencies.meetings.onTerminal(slug => p2p.closeRoom(slug, 'meeting ended'));
-  app.addHook('onClose', async () => { detachTerminal(); });
+  const chat = new MeetingChat();
+  const sweepChat = setInterval(() => chat.sweep(), 30_000);
+  sweepChat.unref();
+  const onTerminal = (slug: string) => {
+    chat.clear(slug);
+    p2p.closeRoom(slug, 'meeting ended');
+  };
+  const detachTerminal = dependencies.meetings.onTerminal(onTerminal);
+  app.addHook('onClose', async () => { clearInterval(sweepChat); detachTerminal(); });
   const punchConfig = dependencies.config.p2pPunch;
   if (punchConfig) {
     let witness: PunchWitness | undefined;
@@ -127,10 +136,11 @@ export async function buildApp(dependencies: AppDependencies): Promise<FastifyIn
   registerScreenSfuRoutes(app, appDependencies);
   registerMeetingRoutes(app, appDependencies);
   registerParticipantRoutes(app, appDependencies);
+  registerChatRoutes(app, { ...appDependencies, chat });
   registerP2pStatsRoutes(app, appDependencies);
   registerScreenShareQualityRoutes(app, appDependencies);
   registerIceServersRoutes(app, dependencies);
-  registerLiveKitWebhookRoute(app, dependencies.webhooks, p2p, screenSfu, screenMoq);
+  registerLiveKitWebhookRoute(app, dependencies.webhooks, p2p, screenSfu, screenMoq, onTerminal);
   registerP2pSignalingRoute(app, appDependencies);
   registerHealthRoutes(app, dependencies);
   await app.ready();

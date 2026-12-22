@@ -17,6 +17,7 @@ export interface WebhookShareGoneNotice {
 }
 
 export interface WebhookHandleResult {
+  roomFinished?: string;
   shareGone?: WebhookShareGoneNotice;
   participantLeft?: { slug: string; identity: string };
 }
@@ -25,10 +26,8 @@ export interface WebhookHandler {
   handle(rawBody: Uint8Array, authorization?: string): Promise<WebhookHandleResult>;
 }
 
-interface WebhookApplyResult {
+interface WebhookApplyResult extends WebhookHandleResult {
   mediaAction?: PostCommitMediaAction;
-  shareGone?: WebhookShareGoneNotice;
-  participantLeft?: { slug: string; identity: string };
 }
 
 export class InvalidLiveKitWebhookError extends Error {
@@ -86,6 +85,7 @@ export class LiveKitWebhookHandler implements WebhookHandler {
     }
 
     return {
+      ...(applied.roomFinished ? { roomFinished: applied.roomFinished } : {}),
       ...(applied.shareGone ? { shareGone: applied.shareGone } : {}),
       ...(applied.participantLeft ? { participantLeft: applied.participantLeft } : {})
     };
@@ -120,9 +120,11 @@ export class LiveKitWebhookHandler implements WebhookHandler {
         return this.participantLeft(event);
       case 'track_unpublished':
         return this.trackUnpublished(event);
-      case 'room_finished':
+      case 'room_finished': {
         this.roomFinished(event);
-        return {};
+        const room = this.dependencies.database.prepare('SELECT slug FROM meetings WHERE id = ?').get(requireRoomName(event)) as { slug: string } | undefined;
+        return room ? { roomFinished: room.slug } : {};
+      }
       default: return {};
     }
   }

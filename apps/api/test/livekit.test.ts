@@ -396,7 +396,7 @@ describe('LiveKit webhook handler', () => {
       room: { name: 'meeting-1' }
     });
 
-    await handler.handle(delivery.rawBody, delivery.authorization);
+    await expect(handler.handle(delivery.rawBody, delivery.authorization)).resolves.toEqual({ roomFinished: 'meeting-one' });
 
     expect(repo.findBySlug('meeting-one')).toMatchObject({
       status: 'ended',

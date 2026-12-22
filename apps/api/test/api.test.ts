@@ -25,6 +25,7 @@ import { KeyedMutex } from '../src/services/keyed-mutex.js';
 import { ParticipantApplicationService } from '../src/services/participant-application-service.js';
 import { startManagedServer } from '../src/server.js';
 import { FakeClock } from './fakes/fake-clock.js';
+import { jpeg } from './fakes/chat-jpeg.js';
 import { CloudflareSfuService } from '../src/services/cloudflare-sfu.js';
 import type { CloudflareSfuApi, SfuTrack } from '../src/services/cloudflare-sfu-client.js';
 import { meetingSessionCookieName, hostCookie, participantCookie } from '../src/security/session-token.js';
@@ -222,6 +223,39 @@ describe('meeting HTTP API', () => {
       }
     } finally { sockets.forEach(socket => socket.close()); }
   }, 15_000);
+
+  it('shares chat and private images only with live members of the sending room', async () => {
+    const room = await fixture.createMeeting(), other = await fixture.createMeeting();
+    const join = async (slug: string, name: string) => cookiePair((await fixture.join(slug, name)).headers['set-cookie']);
+    const ada = await join(room.slug, 'Ada'), ben = await join(room.slug, 'Ben'), outsider = await join(other.slug, 'Jo');
+    const path = room.slug + '/chat';
+    const read = (suffix: string, cookie: string) => fixture.app.inject({
+      url: '/api/v1/meetings/' + suffix, headers: { cookie }
+    });
+    const notice = vi.spyOn(fixture.p2p, 'broadcast');
+    const body = { participantIdentity: 'participant-1', text: ' See https://example.com ', jpeg };
+    const sent = await fixture.modify('POST', path, ada, body);
+    expect(sent.statusCode, sent.body).toBe(201);
+    expect(sent.json()).toMatchObject({ sender: 'participant-1', name: 'Ada', text: body.text.trim(), image: { width: 2, height: 1 } });
+    expect(notice).toHaveBeenCalledExactlyOnceWith(room.slug, { type: 'chat-changed' }, 'participant-1');
+    const history = await read(path, ben);
+    expect(history.json().messages).toEqual([sent.json()]);
+    expect(history.body).not.toContain(jpeg);
+    const image = path + '/images/' + sent.json().id;
+    const photo = await read(image, ben);
+    expect(photo.headers['cache-control']).toContain('no-store');
+    expect(photo.rawPayload.toString('base64')).toBe(jpeg);
+    expect((await read(image, outsider)).statusCode).toBe(401);
+    expect((await read(other.slug + '/chat/images/' + sent.json().id, outsider)).statusCode).toBe(404);
+    expect((await fixture.modify('POST', path, ben, body)).statusCode).toBe(401);
+    expect((await fixture.modify('POST', path, ada, { ...body, name: 'Ben' })).statusCode).toBe(400);
+    expect((await fixture.modify('POST', path, ada, { participantIdentity: 'participant-1', text: '  ' })).statusCode).toBe(400);
+    expect((await fixture.modify('POST', path, ada, { ...body, text: 'a'.repeat(2001) })).statusCode).toBe(400);
+    await fixture.modify('POST', room.slug + '/leave', ben);
+    expect((await read(path, ben)).statusCode).toBe(401);
+    expect((await read(image, ben)).statusCode).toBe(401);
+    expect((await read(path, ada)).json().messages).toHaveLength(1);
+  });
 
   it('refreshes, lists and leaves only through the scoped participant cookie', async () => {
     const created = await fixture.createMeeting();

@@ -10,7 +10,8 @@ export function registerLiveKitWebhookRoute(
   webhooks: WebhookHandler,
   p2p: P2pRoomRegistry,
   screenSfu?: CloudflareSfuService,
-  screenMoq?: CloudflareMoqService
+  screenMoq?: CloudflareMoqService,
+  onTerminal?: (slug: string) => void
 ): void {
   app.addContentTypeParser('application/webhook+json', { parseAs: 'buffer' }, (_request, body, done) => {
     done(null, body);
@@ -19,6 +20,7 @@ export function registerLiveKitWebhookRoute(
     const body = request.body;
     if (!(body instanceof Uint8Array)) throw new Error('Expected raw webhook body');
     const result = await webhooks.handle(body, request.headers.authorization);
+    if (result.roomFinished) onTerminal?.(result.roomFinished);
     if (result.participantLeft) {
       const { slug, identity } = result.participantLeft;
       await Promise.all([screenMoq?.reconcile(slug), screenSfu?.closeParticipant(slug, identity)]);

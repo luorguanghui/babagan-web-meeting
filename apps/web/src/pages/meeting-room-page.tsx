@@ -20,6 +20,7 @@ import { LanguageSelector } from '../components/language-selector.js';
 import './meeting-room-layout.css';
 import './meeting-sunny-theme.css';
 import './meeting-sunny-dock.css';
+import { MeetingChat } from '../components/meeting-chat.js';
 import { AdminEndMeetingForm } from '../components/admin-end-meeting-form.js';
 import { HostMenu } from '../components/host-menu.js';
 import { ConnectionBanner } from '../components/connection-banner.js';
@@ -276,6 +277,13 @@ export function MeetingRoomPage({
   const [sharedAudioVolume, setSharedAudioVolume] = useState(100);
   const [meetingPanel, setMeetingPanel] = useState<MeetingPanel>(null);
   const [membersExpanded, setMembersExpanded] = useState(false);
+  const [chatOpen, setChatOpen] = useState(false);
+  const [chatSignaling, setChatSignaling] = useState(false);
+  const [chatRevision, setChatRevision] = useState(0);
+  const [unread, setUnread] = useState(0);
+  const chatButton = useRef<HTMLButtonElement>(null);
+  const chatVisible = useRef(false);
+  chatVisible.current = chatOpen;
   const [quickPanel, setQuickPanel] = useState<'audio' | 'share' | null>(null);
   const [meetingPanelParent, setMeetingPanelParent] = useState<'more' | null>(null);
   const panelPresence = useExitPresence(useMemo(() => meetingPanel === null ? null : {
@@ -1008,7 +1016,13 @@ export function MeetingRoomPage({
           void screenShareRef.current?.stop();
         }
       },
+      onChatChanged: () => {
+        if (chatVisible.current) setChatRevision(n => n + 1);
+        else setUnread(n => Math.min(100, n + 1));
+      },
       onWelcome: (peers) => {
+        setChatSignaling(true);
+        if (chatVisible.current) setChatRevision(n => n + 1);
         if (peers.some(peer => peer.identity === missingSharerIdentity)) cancelMissingSharer();
         if (cfRelayRequestedRef.current) signaling.sendScreenTransport('peer');
         else if (!cfRef.current.sourceIdentityRef.current && viewerTransportPreferenceRef.current === 'sfu') signaling.sendScreenTransport('sfu');
@@ -1035,6 +1049,7 @@ export function MeetingRoomPage({
         hybridShareRef.current?.viewerRosterChanged(true);
       },
       onDisconnected: () => {
+        setChatSignaling(false);
         signalingAvailable = false;
         cancelRemoteControlRetry();
         remoteHost.setSignalingAvailable(false);
@@ -1570,6 +1585,7 @@ export function MeetingRoomPage({
 
   const handleMeetingMenuAction = (action: MeetingMenuAction) => {
     if (action === 'participants') {
+      setChatOpen(false);
       if (membersExpanded) membersSidebarRef.current?.focus();
       else focusMembersOnOpen.current = true;
       setMeetingPanel(null); setMeetingPanelParent(null); setMembersExpanded(true);
@@ -1585,6 +1601,11 @@ export function MeetingRoomPage({
   const closeMeetingPanel = () => { setMeetingPanel(null); setMeetingPanelParent(null); };
   const openMeetingPanel = (panel: MeetingPanel) => { setQuickPanel(null); setMeetingPanelParent(null); setMeetingPanel(panel); };
   const backToMore = () => { setMeetingPanelParent(null); setMeetingPanel('more'); };
+  const closeChat = () => {
+    setChatOpen(false);
+    chatButton.current?.focus({ preventScroll: true });
+  };
+  useAppBack('roster', chatOpen, closeChat);
   useAppBack('dialog', !!systemAudioDecision, () => resolveSystemAudioDecision('cancel'));
   useAppBack('panel', !!quickPanel, () => {
     setQuickPanel(null);
@@ -1597,7 +1618,7 @@ export function MeetingRoomPage({
     participantButtonRef.current?.focus({ preventScroll: true });
   });
 
-  return <main className={`meeting-room${hasActiveScreenShare ? ' meeting-room-sharing' : ''}`} data-panel={meetingPanel ?? undefined} data-displayed-panel={displayedPanel} data-members-expanded={membersExpanded || undefined}>
+  return <main className={`meeting-room${hasActiveScreenShare ? ' meeting-room-sharing' : ''}`} data-panel={meetingPanel ?? undefined} data-displayed-panel={displayedPanel} data-members-expanded={membersExpanded || chatOpen || undefined} data-chat-open={chatOpen || undefined}>
     <MeetingTopBar
       title={meetingName || t('room.heading', { name: join.participantName })}
       connection={<ConnectionBanner state={reconnectState} connection={state.connection} online={online} rateLimited={reconnectRateLimited} />}
@@ -1606,7 +1627,11 @@ export function MeetingRoomPage({
       navigationLabel={t('controls.navigation')}
       participantLabel={t('participants.label')}
       settingsLabel={t('controls.settingsShort')}
-      onParticipants={() => setMembersExpanded(current => !current)}
+      chat={{ label: t('chat.toggle'), ref: chatButton, open: chatOpen, unread, toggle: () => {
+        if (chatOpen) { closeChat(); return; }
+        setQuickPanel(null); closeMeetingPanel(); setMembersExpanded(false); setUnread(0); setChatOpen(true);
+      } }}
+      onParticipants={() => { setChatOpen(false); setMembersExpanded(current => !current); }}
       onSettings={() => openMeetingPanel('settings')}
       participantButtonRef={participantButtonRef}
       settingsButtonRef={settingsButtonRef}
@@ -1730,7 +1755,9 @@ export function MeetingRoomPage({
     /></MeetingDrawer>}
         </section>
       </div>
-      <aside ref={membersSidebarRef} tabIndex={-1} className="meeting-members-sidebar" aria-label={t('participants.label')}>
+      {sessionActive && <MeetingChat key={join.participantIdentity} slug={slug} identity={join.participantIdentity}
+        open={chatOpen} signaling={chatSignaling} revision={chatRevision} onClose={closeChat} />}
+      <aside hidden={chatOpen} ref={membersSidebarRef} tabIndex={-1} className="meeting-members-sidebar" aria-label={t('participants.label')}>
         <button type="button" className="meeting-members-close" aria-label={t('controls.closePanel')} onClick={() => { setMembersExpanded(false); participantButtonRef.current?.focus(); }}><X size={20} aria-hidden="true" /></button>
         <ParticipantList participants={displayParticipants} localHostIdentity={hostAuthorized ? join.participantIdentity : undefined} />
         <details className="meeting-management">

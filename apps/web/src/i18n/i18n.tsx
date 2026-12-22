@@ -5,6 +5,17 @@ type Params = Record<string, string | number>;
 type Message = string | ((params: Params) => string);
 
 const en = {
+  'chat.toggle': 'Chat', 'chat.title': 'Meeting chat', 'chat.close': 'Close chat',
+  'chat.retention': 'Up to 30 min · Cleared when the meeting ends',
+  'chat.empty': 'Start the conversation', 'chat.loading': 'Loading messages…',
+  'chat.hint': 'Share a message, a link or an image with everyone in this meeting.',
+  'chat.message': 'Message everyone…', 'chat.everyone': 'Everyone', 'chat.send': 'Send',
+  'chat.add': 'Attach an image', 'chat.remove': 'Remove image', 'chat.image': 'Shared image',
+  'chat.enlarge': 'View full image', 'chat.imageExpired': 'Image unavailable',
+  'chat.sending': 'Sending…', 'chat.preparing': 'Processing…', 'chat.latest': 'New messages',
+  'chat.imageFailed': 'Choose a supported image up to 12 MB. Try a smaller JPG or PNG.',
+  'chat.sendFailed': 'Could not send. Your draft is saved here.', 'chat.slow': 'Sending too fast. Try again shortly.',
+  'chat.loadFailed': 'Could not refresh chat.', 'chat.retry': 'Retry',
   'client.update.idle': 'Client updates',
   'client.update.check': 'Check for client updates',
   'client.update.checking': 'Checking for updates…',
@@ -669,6 +680,17 @@ export type MessageKey = keyof typeof en;
 
 const zhCN: Record<MessageKey, Message> = {
   ...en,
+  'chat.toggle': '聊天', 'chat.title': '会议聊天', 'chat.close': '关闭聊天',
+  'chat.retention': '最多保留 30 分钟，会议结束即清空',
+  'chat.empty': '还没有消息', 'chat.loading': '正在加载消息…',
+  'chat.hint': '给大家发条消息，也可以分享图片或链接。',
+  'chat.message': '发送给所有人…', 'chat.everyone': '所有人可见', 'chat.send': '发送',
+  'chat.add': '添加图片', 'chat.remove': '移除图片', 'chat.image': '聊天图片',
+  'chat.enlarge': '查看大图', 'chat.imageExpired': '图片已失效',
+  'chat.sending': '发送中…', 'chat.preparing': '处理图片中…', 'chat.latest': '查看新消息',
+  'chat.imageFailed': '无法处理此图片，请选择 12 MB 以内的 JPG、PNG 等常用格式。',
+  'chat.sendFailed': '发送失败，已保留草稿，请重试。', 'chat.slow': '发送太快了，请稍后再试。',
+  'chat.loadFailed': '消息刷新失败。', 'chat.retry': '重试',
   'client.update.idle': '客户端更新',
   'client.update.check': '检查客户端更新',
   'client.update.checking': '正在检查更新…',

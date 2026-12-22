@@ -100,6 +100,15 @@ afterEach(() => {
 });
 
 describe('p2p signaling client', () => {
+  it('dispatches chat invalidations without accepting embedded content', async () => {
+    const onChatChanged = vi.fn();
+    const socket = await connectClient(createClient({ ...eventHandlers(), onChatChanged }));
+    socket.message({ type: 'chat-changed', text: 'untrusted' });
+    expect(onChatChanged).not.toHaveBeenCalled();
+    socket.message({ type: 'chat-changed' });
+    expect(onChatChanged).toHaveBeenCalledOnce();
+  });
+
   it('replays standard SDP when a failed enhanced offer reconnects to an older signaling service', async () => {
     const client = createClient();
     const socket = await connectClient(client);
