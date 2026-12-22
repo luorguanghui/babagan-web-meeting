@@ -215,7 +215,7 @@ export class RemoteControlViewer {
 
   setSignalingAvailable(available: boolean): void {
     this.signalingAvailable = available;
-    if (!available) this.finish('unavailable');
+    if (!available) this.interrupt();
     else if (!this.id) this.updateIdle(this.status?.reason);
   }
 

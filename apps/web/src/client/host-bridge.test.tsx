@@ -44,6 +44,22 @@ it('forwards only known v1 events and releases listeners on disposal', async () 
   h.bridge.dispose(); await closed; expect(h.unlisten).toHaveBeenCalledOnce();
 });
 
+it('forwards Windows desktop lock and unlock only with a session and boolean state', () => {
+  const webview = { postMessage: vi.fn(), addEventListener: vi.fn(), removeEventListener: vi.fn() };
+  const transport = detectClientTransport({ chrome: { webview } } as unknown as ClientHostWindow)!;
+  const bridge = new NativeClientBridge(transport);
+  bridges.push(bridge);
+  const listener = vi.fn();
+  bridge.subscribe(listener);
+  const send = (data: unknown) => webview.addEventListener.mock.calls[0][1]({ data });
+  const event = { v: 1, event: 'personal.desktop', sessionId: 'active', locked: true };
+  send({ ...event, sessionId: '' });
+  send({ ...event, locked: 'false' });
+  send(event);
+  send(JSON.stringify({ ...event, locked: false }));
+  expect(listener.mock.calls).toEqual([[event], [{ ...event, locked: false }]]);
+});
+
 it('uses the actual injected host API, not a user-agent hint', () => {
   expect(detectClientTransport({} as ClientHostWindow)).toBeUndefined();
   const android = { postMessage: vi.fn(), onmessage: null as ((event: { data: string }) => void) | null };

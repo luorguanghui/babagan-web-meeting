@@ -403,8 +403,8 @@ describe('remote-control viewer lease', () => {
   beforeEach(() => vi.useFakeTimers());
   afterEach(() => vi.useRealTimers());
 
-  function activeViewer(motion?: Channel) {
-    const channel = new Channel(), { pc } = connection(), viewer = new RemoteControlViewer();
+  function activeViewer(motion?: Channel, preserveSessionOnTransportLoss = false) {
+    const channel = new Channel(), { pc } = connection(), viewer = new RemoteControlViewer({ preserveSessionOnTransportLoss });
     const dispose = viewer.attach(channel as unknown as RTCDataChannel, pc, () => ({} as MediaStream),
       { motionChannel: motion as unknown as RTCDataChannel | undefined });
     viewer.setSignalingAvailable(true);
@@ -418,6 +418,22 @@ describe('remote-control viewer lease', () => {
       (message as { type: string }).type === 'input').map(message => message.event);
     return { channel, viewer, dispose, inputs, id };
   }
+
+  it('drops local input without sending a permanent cancel on personal signaling loss', () => {
+    const paused = activeViewer(undefined, true);
+    paused.viewer.setSignalingAvailable(false);
+    expect(paused.viewer.sendInput({ kind: 'release' })).toBe(false);
+    expect(paused.channel.sent).toEqual([]);
+    paused.dispose();
+    const stopped = activeViewer(undefined, true);
+    stopped.viewer.stop();
+    expect(stopped.channel.sent).toEqual([{ type: 'cancel', id: stopped.id }]);
+    stopped.dispose();
+    const meeting = activeViewer();
+    meeting.viewer.setSignalingAvailable(false);
+    expect(meeting.channel.sent).toEqual([{ type: 'cancel', id: meeting.id }]);
+    meeting.dispose();
+  });
 
   it('signals failure of the current peer and requires a fresh grant on its replacement', async () => {
     const lost = vi.fn();

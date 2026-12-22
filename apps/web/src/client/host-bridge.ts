@@ -73,10 +73,12 @@ export class NativeClientBridge implements ClientHost {
     }
     if (typeof value.event !== 'string' || ![
       'capture.signal', 'capture.ended', 'capture.audio-ended', 'capture.resized', 'capture.sender', 'microphone.mute', 'update.state',
-      'pictureInPicture.state', 'audio.routesChanged', 'remoteControl.stopped',
+      'pictureInPicture.state', 'audio.routesChanged', 'remoteControl.stopped', 'personal.desktop',
       'remoteControl.cursor', 'remoteControl.clipboardChanged', 'remoteControl.clipboardRenderRequest',
       'viewport.ime', 'p2p.event', 'p2p.reset', 'nativeReceiver.event', 'nativeReceiver.pip.state'
     ].includes(value.event)) return;
+    if (value.event === 'personal.desktop' && (this.platform !== 'windows'
+      || typeof value.sessionId !== 'string' || !value.sessionId || typeof value.locked !== 'boolean')) return;
     for (const listener of this.listeners) { try { listener(value as ClientHostEvent); } catch { /* One consumer cannot prevent another from receiving an event. */ } }
   }
 }
