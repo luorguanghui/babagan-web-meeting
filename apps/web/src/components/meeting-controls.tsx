@@ -204,7 +204,7 @@ export function MeetingControls(props: MeetingControlsProps) {
     <div className="meeting-primary-toolbar" role="toolbar" aria-label={t('controls.primaryToolbar')}>
       <div className="meeting-primary-actions" role="group" aria-label={t('controls.primaryActions')}>
         <div ref={audioActionsRef} className="meeting-split-control meeting-split-microphone" data-muted={props.microphoneEnabled ? 'false' : 'true'}>
-          <button type="button" className="meeting-action meeting-action-microphone" data-muted={props.microphoneEnabled ? 'false' : 'true'} aria-label={props.microphoneEnabled ? t('controls.mute') : t('controls.unmute')} onClick={props.onMicrophoneToggle} disabled={props.connection !== 'connected'}>
+          <button type="button" className="meeting-action meeting-action-microphone" data-muted={props.microphoneEnabled ? 'false' : 'true'} aria-label={props.microphoneEnabled ? t('controls.mute') : t('controls.unmute')} onClick={props.onMicrophoneToggle} disabled={!props.microphoneEnabled && props.connection !== 'connected'}>
             <span className="meeting-action-icon"><MicrophoneIcon aria-hidden="true" size={20} strokeWidth={2} /></span>
             <span className="meeting-label-full">{props.microphoneEnabled ? t('controls.mute') : t('controls.unmute')}</span>
             <span className="meeting-label-compact" aria-hidden="true">{props.microphoneEnabled ? t('controls.muteCompact') : t('controls.unmuteCompact')}</span>
@@ -227,8 +227,8 @@ export function MeetingControls(props: MeetingControlsProps) {
             className="meeting-action meeting-action-share"
             data-active={props.screenShareActive ? 'true' : 'false'}
             aria-label={props.screenShareStopping ? t('controls.stoppingShare') : props.screenShareActive ? t('controls.stopShare') : t('controls.share')}
-            title={props.screenShareAuthorized ? undefined : t('controls.shareGrantRequired')}
-            disabled={!props.screenShareAuthorized || props.screenShareBusy || props.connection !== 'connected'}
+            title={props.screenShareActive || props.screenShareAuthorized ? undefined : t('controls.shareGrantRequired')}
+            disabled={props.screenShareBusy || (!props.screenShareActive && (!props.screenShareAuthorized || props.connection !== 'connected'))}
             onClick={() => { setQuickPanel(null); props.onScreenShareToggle?.(); }}
           ><span className="meeting-action-icon"><MonitorUp aria-hidden="true" size={20} strokeWidth={2} /></span><span className="meeting-label-full">{props.screenShareStopping ? t('controls.stoppingShare') : props.screenShareActive ? t('controls.stopShareShort') : t('controls.shareShort')}</span><span className="meeting-label-compact" aria-hidden="true">{props.screenShareStopping ? t('controls.stoppingShareCompact') : props.screenShareActive ? t('controls.stopShareCompact') : t('controls.shareCompact')}</span>{!props.screenShareAuthorized && !props.screenShareActive && <span className="meeting-action-caption" aria-hidden="true">{t(props.screenShareOccupied ? 'controls.shareOccupied' : 'controls.shareAwaitingGrant')}</span>}</button>
           <button

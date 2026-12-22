@@ -319,6 +319,25 @@ describe('room controller', () => {
     }
   });
 
+  it('reasserts mute if an earlier microphone enable finishes late during recovery', async () => {
+    const room = roomAdapter(), controller = createRoomController(() => room);
+    await controller.connect(join);
+    let complete!: () => void;
+    const pending = new Promise<void>(resolve => { complete = resolve; });
+    vi.mocked(room.localParticipant.setMicrophoneEnabled!).mockImplementation(async enabled => {
+      if (enabled) await pending;
+      room.localParticipant.isMicrophoneEnabled = enabled;
+    });
+    const enable = controller.setMicrophoneEnabled(true);
+    const reconnect = vi.mocked(room.on).mock.calls.find(([event]) => event === 'reconnecting')!;
+    reconnect[1]();
+    await controller.setMicrophoneEnabled(false);
+    complete();
+    await enable;
+    expect(room.localParticipant.isMicrophoneEnabled).toBe(false);
+    await controller.disconnect();
+  });
+
   it('remembers a microphone selected while muted for the next unmute', async () => {
     const room = roomAdapter();
     const controller = createRoomController(() => room);

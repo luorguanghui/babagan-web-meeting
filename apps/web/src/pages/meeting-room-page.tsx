@@ -73,6 +73,7 @@ import { RemoteControlHost } from '../meeting/remote-control-host.js';
 import { REMOTE_CONTROL_RETRY_DELAY_MS } from '../meeting/remote-control-protocol.js';
 import { RemoteControlViewer } from '../meeting/remote-control-viewer.js';
 import { captureAndroidScreen } from '../client/android-capture.js';
+import { abortableCapture } from '../meeting/capture-abort.js';
 import { androidPreviewFor } from '../client/android-screen-preview.js';
 import { ClientHostError } from '../client/host-bridge.js';
 import { ClientUpdateStatus } from '../client/client-update-status.js';
@@ -161,7 +162,7 @@ async function defaultListDevices(): Promise<MediaDeviceInfo[]> {
 }
 
 const defaultMeetingApi: MeetingRoomApi = {
-  authorizeHost: (slug) => noContent(`/meetings/${encodeURIComponent(slug)}/host-session`, 'GET'),
+  authorizeHost: (slug) => noContent(`/meetings/${encodeURIComponent(slug)}/host-session`, 'GET', undefined, requestTimeoutSignal()),
   async verifyParticipantShare(slug) {
     const response = await apiRequest<RefreshParticipantTokenResponse>(
       `/meetings/${encodeURIComponent(slug)}/token`,
@@ -300,8 +301,9 @@ export function MeetingRoomPage({
   const [notice, setNotice] = useState<string>();
   const [online, setOnline] = useState(() => navigator.onLine);
   const [leaving, setLeaving] = useState(false);
-  const [hostAuthorized, setHostAuthorized] = useState(false);
+  const leaveStarted = useRef(false);
   const [hostAuthorization, setHostAuthorization] = useState<HostAuthorizationState>('unknown');
+  const hostAuthorized = hostAuthorization === 'authorized';
   const hostAuthorizedRef = useRef(false);
   const [nativeCaptureConnection] = useState(() => readNativeCaptureConnection());
   const [screenCodec, setScreenCodec] = useState<ScreenShareCodec>(nativeCaptureConnection || isAndroidClient || isWindowsClient ? 'auto' : 'h264');
@@ -404,6 +406,7 @@ export function MeetingRoomPage({
   const [shareViewerStates, setShareViewerStates] = useState<ReadonlyMap<string, ViewerSessionState>>(() => new Map());
   const [shareViewerTurnProviders, setShareViewerTurnProviders] = useState<ReadonlyMap<string, P2pTurnProvider>>(() => new Map());
   const hybridShareRef = useRef<HybridScreenSharePublisher | undefined>(undefined);
+  const publishAbortRef = useRef<AbortController | undefined>(undefined);
   const sfuStreamRef = useRef<MediaStream | undefined>(undefined);
   const [screenStats, setScreenStats] = useState<WebRtcStatsSnapshot>();
   const [actualScreenVideo, setActualScreenVideo] = useState<ScreenShareActualVideo>();
@@ -437,20 +440,30 @@ export function MeetingRoomPage({
   const { publish: publishMoq, stop: stopMoq, getStatsSession: getMoqStatsSession } = moq;
   const [cfReadyStream, setCfReadyStream] = useState<MediaStream>();
   const cfRef = useRef(cf); cfRef.current = cf;
-  const authorizationChanged = useCallback((authorized: boolean) => {
-    hostAuthorizedRef.current = authorized;
-    setHostAuthorized(authorized);
-    setHostAuthorization(authorized ? 'authorized' : 'unauthorized');
-  }, []);
   useEffect(() => {
     let active = true;
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    const delays = [500, 2000];
+    hostAuthorizedRef.current = false;
     setHostAuthorization('unknown');
-    void authorizeHost().then(
-      () => { if (active) authorizationChanged(true); },
-      () => { if (active) authorizationChanged(false); }
-    );
-    return () => { active = false; };
-  }, [authorizationChanged, authorizeHost]);
+    const check = async () => {
+      try {
+        await authorizeHost();
+        if (!active) return;
+        hostAuthorizedRef.current = true;
+        setHostAuthorization('authorized');
+      } catch (error) {
+        if (!active) return;
+        const transient = error instanceof ApiRequestError
+          ? error.status >= 500 || error.status === 408
+          : error instanceof TypeError || (error instanceof DOMException && error.name === 'TimeoutError');
+        if (transient && delays.length) retry = setTimeout(check, delays.shift());
+        else setHostAuthorization('unauthorized');
+      }
+    };
+    void check();
+    return () => { active = false; clearTimeout(retry); };
+  }, [authorizeHost]);
   const chooseUnrestrictedSystemAudio = useCallback((context: { displaySurface: string }) => new Promise<UnrestrictedSystemAudioChoice>((resolve) => {
     systemAudioDecisionResolver.current = resolve;
     setSystemAudioDecision(context);
@@ -536,10 +549,15 @@ export function MeetingRoomPage({
     cancelPendingCapture: () => resolveSystemAudioDecision('cancel'),
     publisher: {
       publish: async (stream, options) => {
+        const startup = new AbortController();
+        publishAbortRef.current = startup;
         options = { ...options, encodingPreference: browserEncodingPreferenceRef.current };
         screenPublishOptions.current = options;
         const preview = androidPreviewFor(stream);
-        if (preview && screenSourceTransportRef.current !== 'p2p') await preview.requireRaw(true);
+        if (preview && screenSourceTransportRef.current !== 'p2p') {
+          await abortableCapture(() => preview.requireRaw(true), startup.signal);
+          startup.signal.throwIfAborted();
+        }
         if (screenSourceTransportRef.current === 'cloudflare-moq') {
           await publishMoq(stream, options);
           return;
@@ -586,10 +604,17 @@ export function MeetingRoomPage({
           onViewerStatesChanged: setShareViewerStates
         });
         hybridShareRef.current = hybrid;
-        await hybrid.publish(stream, options);
+        await abortableCapture(() => hybrid.publish(stream, options), startup.signal);
       },
-      cancelPendingPublish: () => { void stopMoq(); },
+      cancelPendingPublish: () => {
+        publishAbortRef.current?.abort();
+        // close() stops cloned tracks and the peer synchronously. release()
+        // joins the same cleanup even if the allocation arrives after stop.
+        void cfPublisherRef.current?.close().catch(() => undefined);
+        void stopMoq();
+      },
       release: async (stream) => {
+        publishAbortRef.current = undefined;
         remoteHost.stop();
         screenPublishOptions.current = undefined;
         const cfSession = cfPublisherRef.current; cfPublisherRef.current = undefined;
@@ -1129,6 +1154,8 @@ export function MeetingRoomPage({
   }, [cancelRemoteControlRetry, onTerminal, reconnectState, remoteHost, remoteViewer]);
 
   async function leave() {
+    if (leaveStarted.current) return;
+    leaveStarted.current = true;
     cancelRemoteControlRetry();
     remoteHost.setSignalingAvailable(false);
     remoteViewer.setSignalingAvailable(false);
@@ -1136,21 +1163,22 @@ export function MeetingRoomPage({
     setSessionActive(false);
     stopRecovery();
     setLeaving(true);
-    const screenShareStopped = screenShare.stop();
-    try {
-      if (finalQualityUpload) {
-        await Promise.race([finalQualityUpload, new Promise<void>(resolve => window.setTimeout(resolve, 250))]);
-      }
-      await leaveMeeting(slug);
-    } catch {
-      setNotice(t('room.leaveUnconfirmed'));
-    } finally {
-      await Promise.all([cf.close(), stopMoq()]);
-      await screenShareStopped;
-      await controller.disconnect();
-      setLeaving(false);
-      onLeft?.();
+    void Promise.allSettled([screenShare.stop(), cf.close(), stopMoq()]);
+    const notify = async () => {
+      try { await leaveMeeting(slug); }
+      catch { setNotice(t('room.leaveUnconfirmed')); }
+    };
+    // Dispatch before returning to the lobby, while this participant still
+    // owns the cookie. Neither remote teardown nor upload gates local audio.
+    if (!finalQualityUpload) void notify();
+    const disconnected = controller.disconnect().catch(() => setNotice(t('room.leaveUnconfirmed')));
+    if (finalQualityUpload) {
+      await Promise.race([finalQualityUpload.catch(() => undefined), new Promise<void>(resolve => window.setTimeout(resolve, 250))]);
+      void notify();
     }
+    await disconnected;
+    setLeaving(false);
+    onLeft?.();
   }
 
   async function changeSpeaker(deviceId: string) {
@@ -1502,7 +1530,7 @@ export function MeetingRoomPage({
     screenQuality,
     screenShareTurnProvider,
     availableTurnProviders: availableScreenTurnProviders,
-    onMicrophoneToggle: () => void controller.setMicrophoneEnabled(!state.microphoneEnabled),
+    onMicrophoneToggle: () => void controller.setMicrophoneEnabled(!state.microphoneEnabled).catch(() => undefined),
     onMicrophoneDeviceChange: (deviceId) => { if (!isAndroidClient) void controller.setMicrophoneEnabled(state.microphoneEnabled, deviceId); },
     onSpeakerDeviceChange: (deviceId) => { if (!isAndroidClient) void changeSpeaker(deviceId); },
     onResumeAudio: () => { window.dispatchEvent(new Event('babagan-resume-media')); void viewerP2pRef.current?.resumeProjectAudio(); },

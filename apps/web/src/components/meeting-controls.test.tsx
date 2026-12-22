@@ -318,6 +318,21 @@ describe('grouped meeting settings', () => {
 
 
 describe('split microphone and share quick controls', () => {
+  it.each(['reconnecting', 'disconnected'] as const)('allows stopping but not starting capture while %s', connection => {
+    const onMicrophoneToggle = vi.fn(), onScreenShareToggle = vi.fn();
+    const props = { ...baseProps, connection, onMicrophoneToggle, onScreenShareToggle };
+    const view = render(<MeetingControls {...props} microphoneEnabled screenShareActive />);
+    fireEvent.click(screen.getByRole('button', { name: 'Mute microphone' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Stop sharing screen' }));
+    expect(onMicrophoneToggle).toHaveBeenCalledOnce();
+    expect(onScreenShareToggle).toHaveBeenCalledOnce();
+    view.rerender(<MeetingControls {...props} screenShareBusy screenShareStopping />);
+    expect(screen.getByRole('button', { name: /Stopping/i })).toBeDisabled();
+    view.rerender(<MeetingControls {...props} screenShareAuthorized />);
+    expect(screen.getByRole('button', { name: 'Unmute microphone' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Share screen' })).toBeDisabled();
+  });
+
   it('keeps microphone and direct share actions separate from their adjacent settings triggers', async () => {
     const onMicrophoneToggle = vi.fn();
     const onScreenShareToggle = vi.fn();

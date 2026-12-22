@@ -274,6 +274,21 @@ describe('controlled browser screen sharing', () => {
     expect(adminEnd).toHaveBeenCalledWith('meeting-slug', 'admin-secret');
   });
 
+  it.each([503, 403])('retries transient host discovery but respects a definitive denial (%i)', async status => {
+    vi.useFakeTimers();
+    try {
+      const authorizeHost = vi.fn().mockRejectedValueOnce(new ApiRequestError('host check failed', status)).mockResolvedValue(undefined);
+      renderP2pRoom({ meetingApi: { ...authorizedMeetingApi(), authorizeHost }, createSignalingClient: fakeSignalingClient().factory });
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+      expect(screen.getByRole('button', { name: 'Share screen' })).toBeDisabled();
+      await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+      expect(authorizeHost).toHaveBeenCalledTimes(status === 503 ? 2 : 1);
+      const share = screen.getByRole('button', { name: 'Share screen' });
+      if (status === 503) expect(share).toBeEnabled();
+      else expect(share).toBeDisabled();
+    } finally { vi.useRealTimers(); }
+  });
+
   it('does not show participant admin termination to an authenticated host', async () => {
     render(<MeetingRoomPage
       slug="meeting-slug"
@@ -1815,6 +1830,46 @@ describe('P2P-first screen sharing in the room', () => {
       await userEvent.click(screen.getByRole('button', { name: 'Stop sharing screen' }));
     }
   });
+  it.each(['leave', 'revocation'])('closes pending Cloudflare video immediately on %s and deletes a late allocation once', async reason => {
+    CfPagePc.instances = [];
+    vi.stubGlobal('RTCPeerConnection', CfPagePc);
+    const allocation = deferred<Response>(), requests: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const path = String(input);
+      requests.push(path);
+      if (path.endsWith('/screen-sfu')) return Response.json({ available: true, publication: null });
+      if (path.includes('/ice-servers')) return Response.json({ iceServers: [], turnProvider: 'coturn' });
+      if (path.endsWith('/publish')) return allocation.promise;
+      return new Response(null, { status: 204 });
+    }));
+    const signaling = fakeSignalingClient(), { stream, video } = displayStream({ audio: false });
+    const controller = meetingController(), onLeft = vi.fn();
+    renderP2pRoom({ controller, onLeft, leaveMeeting: () => new Promise<void>(() => {}),
+      getDisplayMedia: async () => stream, createSignalingClient: signaling.factory });
+    await userEvent.click(screen.getByRole('button', { name: 'Screen sharing settings' }));
+    await userEvent.click(screen.getByText('Advanced settings'));
+    await userEvent.selectOptions(screen.getByLabelText('Screen-share transport'), 'cloudflare-sfu');
+    await userEvent.keyboard('{Escape}');
+    await userEvent.click(screen.getByRole('button', { name: 'Share screen' }));
+    await waitFor(() => expect(requests.some(path => path.endsWith('/publish'))).toBe(true));
+    const peer = CfPagePc.instances[0];
+    expect(peer.senders[0]).not.toBe(video);
+    if (reason === 'leave') fireEvent.click(screen.getByRole('button', { name: 'Leave meeting' }));
+    else act(() => signaling.shareGone());
+    expect(video.stop).toHaveBeenCalledOnce();
+    expect(peer.senders[0].stop).toHaveBeenCalledOnce();
+    expect(peer.close).toHaveBeenCalledOnce();
+    if (reason === 'leave') {
+      await waitFor(() => expect(onLeft).toHaveBeenCalledOnce());
+      expect(controller.disconnect).toHaveBeenCalledOnce();
+    }
+    await act(async () => allocation.resolve(Response.json({ sessionId: 'late', shareId: 'share',
+      sessionDescription: { type: 'answer', sdp: 'answer' }, tracks: [{ kind: 'video', mid: '0', trackName: 'screen' }] })));
+    await waitFor(() => expect(requests.filter(path => path.endsWith('/sessions/late'))).toHaveLength(1));
+    expect(requests.some(path => path.endsWith('/publish/ready'))).toBe(false);
+    expect(CfPagePc.instances).toHaveLength(1);
+  });
+
   it('publishes Cloudflare once, automatically recovers and relays only requesting viewers', async () => {
     CfPagePc.instances = []; vi.stubGlobal('RTCPeerConnection', CfPagePc);
     const requests: Array<{ path: string; body?: string }> = [];
@@ -2168,7 +2223,29 @@ describe('P2P-first screen sharing in the room', () => {
     expect(selected.video.stop).toHaveBeenCalledOnce(); expect(selected.audio?.stop).toHaveBeenCalledOnce();
   });
 
-  it('aborts pending capture immediately when Leave waits on the meeting API', async () => {
+  it('releases a revoked P2P share before its first ICE response and ignores the late roster', async () => {
+    const gate = deferred<Response>(), fetchIce = vi.fn(() => gate.promise);
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => String(input).includes('/ice-servers')
+      ? fetchIce() : Response.json({ available: false, publication: null })));
+    vi.stubGlobal('RTCPeerConnection', PageFakePc);
+    const signaling = fakeSignalingClient(), { stream, video } = displayStream({ audio: false });
+    const releaseOwnShare = vi.fn(async () => undefined);
+    renderP2pRoom({ getDisplayMedia: async () => stream, createSignalingClient: signaling.factory,
+      meetingApi: { ...authorizedMeetingApi(), releaseOwnShare } });
+    act(() => signaling.welcome(p2pViewers));
+    await userEvent.click(await screen.findByRole('button', { name: 'Share screen' }));
+    await waitFor(() => expect(video.contentHint).toBeTruthy());
+    expect(fetchIce).toHaveBeenCalled();
+    act(() => signaling.shareGone());
+    expect(video.stop).toHaveBeenCalledOnce();
+    await waitFor(() => expect(releaseOwnShare).toHaveBeenCalledOnce());
+    await act(async () => gate.resolve(Response.json({ iceServers: [], turnProvider: 'coturn' })));
+    expect(PageFakePc.instances).toHaveLength(0);
+    expect(signaling.client.sendOffer).not.toHaveBeenCalled();
+    expect(releaseOwnShare).toHaveBeenCalledOnce();
+  });
+
+  it('aborts pending capture and disconnects while the leave API is pending', async () => {
     const selected = displayStream({ audio: true }), picker = deferred<MediaStream>(), left = deferred<void>();
     const capture = vi.fn<(constraints: DisplayMediaStreamOptions, signal?: AbortSignal) => Promise<MediaStream>>(() => picker.promise);
     const leaveMeeting = vi.fn(() => left.promise), releaseOwnShare = vi.fn(async () => undefined), controller = meetingController();
@@ -2179,7 +2256,7 @@ describe('P2P-first screen sharing in the room', () => {
     await waitFor(() => expect(capture).toHaveBeenCalledOnce());
     fireEvent.click(screen.getByRole('button', { name: 'Leave meeting' }));
     expect(leaveMeeting).toHaveBeenCalledOnce(); expect(capture.mock.calls[0][1]?.aborted).toBe(true);
-    expect(controller.disconnect).not.toHaveBeenCalled();
+    expect(controller.disconnect).toHaveBeenCalledOnce();
     await waitFor(() => expect(releaseOwnShare).toHaveBeenCalledOnce());
     await act(async () => { left.resolve(); picker.resolve(selected.stream); });
     await waitFor(() => expect(controller.disconnect).toHaveBeenCalledOnce());
@@ -3299,6 +3376,7 @@ function renderP2pRoom(props: {
   }) => P2pShareController;
   createStatsCollector?: () => P2pStatsCollector;
   leaveMeeting?: (slug: string) => Promise<void>;
+  onLeft?: () => void;
 }) {
   const P2pRoomPage = MeetingRoomPage as ComponentType<MeetingRoomPageProps>;
   return render(<P2pRoomPage
@@ -3316,5 +3394,6 @@ function renderP2pRoom(props: {
     listDevices={async () => []}
     {...(props.createStatsCollector ? { createStatsCollector: props.createStatsCollector } : {})}
     {...(props.leaveMeeting ? { leaveMeeting: props.leaveMeeting } : {})}
+    onLeft={props.onLeft}
   />);
 }

@@ -171,6 +171,7 @@ class RoomController implements MeetingRoomController {
   private selectedMicrophoneId?: string;
   private releaseMicrophoneWatch?: () => void;
   private microphoneRevision = 0;
+  private microphoneRequested = false;
   private publishedScreenTracks: MediaStreamTrack[] = [];
   private localScreenStatsSources: Array<{ getRTCStatsReport?(): Promise<RTCStatsReport | undefined> }> = [];
   private readonly screenDelays = new Map<LiveKitTrackAdapter, () => void>();
@@ -247,14 +248,21 @@ class RoomController implements MeetingRoomController {
     const room = this.room;
     const host = getClientSnapshot().host;
     const android = host?.platform === 'android';
-    const revision = android ? ++this.microphoneRevision : undefined;
+    const revision = ++this.microphoneRevision;
+    this.microphoneRequested = enabled;
     const publication = await this.room.localParticipant.setMicrophoneEnabled(enabled, {
       ...voiceConstraints,
       ...(this.selectedMicrophoneId ? { deviceId: { exact: this.selectedMicrophoneId } } : {})
     }, android ? androidVoicePublish : voicePublish) as {track?: LocalAudioTrack} | undefined;
     if (room !== this.room) return;
+    if (revision !== this.microphoneRevision) {
+      // An old device switch or permission prompt can complete after mute.
+      if (enabled && !this.microphoneRequested && room.localParticipant.isMicrophoneEnabled) {
+        await this.setMicrophoneEnabled(false);
+      }
+      return;
+    }
     if (android) {
-      if (revision !== this.microphoneRevision) return;
       this.releaseMicrophoneWatch?.();
       this.releaseMicrophoneWatch = undefined;
       if (this.state.microphoneProcessingLimited) this.update({ microphoneProcessingLimited: false });
