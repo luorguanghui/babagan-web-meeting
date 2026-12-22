@@ -125,14 +125,13 @@ export class MeetingService {
   async getMeetingSummary(slug: string): Promise<MeetingSummary> {
     const meeting = this.requireMeeting(slug);
     return this.mutex.runExclusive(meeting.id, async () => {
-      const synchronized = await this.synchronize(this.requireMeeting(slug));
-      const occupied = await this.occupiedIdentities(synchronized);
+      const { meeting: current, participantCount } = await this.synchronize(this.requireMeeting(slug));
 
       return {
-        name: synchronized.name,
-        status: synchronized.status,
-        requiresPassword: synchronized.passwordHash !== null,
-        isFull: !isTerminal(synchronized) && occupied.size >= this.dependencies.config.maxParticipants
+        name: current.name,
+        status: current.status,
+        requiresPassword: current.passwordHash !== null,
+        isFull: !isTerminal(current) && participantCount >= this.dependencies.config.maxParticipants
       };
     });
   }
@@ -169,7 +168,7 @@ export class MeetingService {
     await this.verifyPassword(meeting, input.meetingPassword);
 
     return this.mutex.runExclusive(meeting.id, async () => {
-      const synchronized = await this.synchronize(this.requireMeeting(slug));
+      const { meeting: synchronized } = await this.synchronize(this.requireMeeting(slug));
       if (isTerminal(synchronized)) throw domainError('MEETING_EXPIRED');
 
       const occupied = await this.occupiedIdentities(synchronized);
@@ -188,6 +187,8 @@ export class MeetingService {
       });
 
       this.dependencies.repository.transaction(() => {
+        const current = this.requireMeeting(slug);
+        if (isTerminal(current) || this.dependencies.clock.now() >= current.expiresAt) throw domainError('MEETING_EXPIRED');
         this.dependencies.repository.insertReservation({
           identity,
           meetingId: finalized.id,
@@ -231,7 +232,7 @@ export class MeetingService {
       onRevoked?.();
       await this.dependencies.media.removeParticipant(current.id, identity);
       this.dependencies.repository.clearShareIdentityIfMatches(current.id, identity);
-      await this.synchronize(current);
+      await this.synchronize(this.requireMeeting(slug));
     });
   }
 
@@ -259,7 +260,7 @@ export class MeetingService {
         await this.mutex.runExclusive(meeting.id, async () => {
           const current = this.dependencies.repository.findBySlug(meeting.slug);
           if (!current || isTerminal(current)) return;
-          const synchronized = await this.synchronize(current);
+          const { meeting: synchronized } = await this.synchronize(current);
           if (isTerminal(synchronized)) cleaned.push(synchronized.slug);
         });
       } catch { reportFailure(); }
@@ -292,13 +293,12 @@ export class MeetingService {
     await authenticateMeetingPassword(this.dependencies.passwords, meeting.passwordHash, password);
   }
 
-  private async synchronize(meeting: MeetingRecord): Promise<MeetingRecord> {
-    if (isTerminal(meeting)) return meeting;
+  private async synchronize(meeting: MeetingRecord) {
+    if (isTerminal(meeting)) return { meeting, participantCount: 0 };
     // The hard lifetime does not depend on an available media control service.
-    if (this.dependencies.clock.now() >= meeting.expiresAt) return this.applyLifecycle(meeting, 0);
-
-    const occupied = await this.occupiedIdentities(meeting);
-    return this.applyLifecycle(meeting, occupied.size);
+    const participantCount = this.dependencies.clock.now() >= meeting.expiresAt
+      ? 0 : (await this.occupiedIdentities(meeting)).size;
+    return { meeting: await this.applyLifecycle(meeting, participantCount), participantCount };
   }
 
   private async applyLifecycle(meeting: MeetingRecord, participantCount: number): Promise<MeetingRecord> {
@@ -310,35 +310,46 @@ export class MeetingService {
       expiresAt: meeting.expiresAt,
       emptySince: meeting.emptySince
     });
-    if (transition.status === meeting.status && transition.emptySince === meeting.emptySince) return meeting;
+    if (transition.status === meeting.status && transition.emptySince === meeting.emptySince) return this.requireMeeting(meeting.slug);
 
     if (transition.status === 'ended' || transition.status === 'expired') {
-      this.end(meeting, transition.status, transition.emptySince);
+      if (!this.end(meeting, transition.status, transition.emptySince, meeting.version)) return this.requireMeeting(meeting.slug);
       // Best-effort like `endMeeting`: the lifecycle transition is already
       // committed, and the cleanup loop retries the media close later.
       await this.closeTerminalMedia(this.requireMeeting(meeting.slug));
       return this.requireMeeting(meeting.slug);
     }
 
-    return this.dependencies.repository.updateMeetingLifecycle(meeting.id, {
-      status: transition.status,
-      emptySince: transition.emptySince,
-      endedAt: null
+    // Webhooks commit independently of the service mutex. Compare the snapshot
+    // inside the same immediate transaction as the write, after media I/O.
+    return this.dependencies.repository.transaction(() => {
+      const current = this.requireMeeting(meeting.slug);
+      if (current.version !== meeting.version) return current;
+      return this.dependencies.repository.updateMeetingLifecycle(meeting.id, {
+        status: transition.status,
+        emptySince: transition.emptySince,
+        endedAt: null
+      });
     });
   }
 
-  private end(meeting: MeetingRecord, status: 'ended' | 'expired', emptySince = meeting.emptySince): void {
+  private end(meeting: MeetingRecord, status: 'ended' | 'expired', emptySince = meeting.emptySince, expectedVersion?: number): boolean {
     const now = this.dependencies.clock.now();
-    this.dependencies.repository.transaction(() => {
+    const committed = this.dependencies.repository.transaction(() => {
+      const current = this.requireMeeting(meeting.slug);
+      if (isTerminal(current) || (expectedVersion !== undefined && current.version !== expectedVersion)) return false;
       this.dependencies.repository.updateMeetingLifecycle(meeting.id, { status, emptySince, endedAt: now });
       this.dependencies.repository.revokeParticipantSessionsForMeeting(meeting.id, now);
       this.dependencies.repository.revokeHostSessionsForMeeting(meeting.id, now);
+      return true;
     });
+    if (!committed) return false;
     // A public summary can expire a room before the scheduled sweep runs.
     // Preserve its signaling notification even if media deletion already succeeded.
     this.pendingTerminalNotifications.add(meeting.slug);
     // Revoke direct peer sessions at commit, before any external media cleanup.
     for (const listener of this.terminalListeners) listener(meeting.slug);
+    return true;
   }
 
   /**

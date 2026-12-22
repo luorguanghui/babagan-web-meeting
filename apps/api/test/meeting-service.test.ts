@@ -179,6 +179,56 @@ describe('MeetingService', () => {
       .rejects.toThrow('Meeting password must not be empty');
   });
 
+  it('uses one occupancy snapshot for an open summary and none after the meeting ends', async () => {
+    const room = await service.createMeeting({ name: 'Daily' });
+    const queries: number[] = [];
+    media.onListParticipants = call => queries.push(call);
+    await expect(service.getMeetingSummary(room.slug)).resolves.toMatchObject({ status: 'created', isFull: false });
+    await service.endMeeting(room.slug);
+    media.unavailableMeetings.add(room.id);
+    await expect(service.getMeetingSummary(room.slug)).resolves.toMatchObject({ status: 'ended', isFull: false });
+    expect(queries).toEqual([1]);
+  });
+
+  it('keeps room_finished terminal when a delayed empty occupancy result arrives', async () => {
+    const room = await service.createMeeting({ name: 'Daily' });
+    repo.updateMeetingLifecycle(room.id, { status: 'active', emptySince: null, endedAt: null });
+    media.onListParticipants = call => {
+      if (call !== 1) return;
+      repo.updateMeetingLifecycle(room.id, { status: 'ended', emptySince: null, endedAt: clock.now() });
+      repo.markMeetingMediaClosed(room.id, clock.now());
+    };
+
+    await expect(service.getMeetingSummary(room.slug)).resolves.toMatchObject({ status: 'ended', isFull: false });
+    expect(repo.findBySlug(room.slug)).toMatchObject({ status: 'ended', endedAt: clock.now(), mediaClosedAt: clock.now() });
+    expect(repo.countNonTerminal()).toBe(0);
+  });
+
+  it('discards an expired grace snapshot if a participant joined during cleanup', async () => {
+    const room = await service.createMeeting({ name: 'Daily' });
+    repo.updateMeetingLifecycle(room.id, { status: 'grace', emptySince: clock.now(), endedAt: null });
+    clock.set(clock.now() + EMPTY_GRACE_MS);
+    media.onListParticipants = () => {
+      repo.updateMeetingLifecycle(room.id, { status: 'active', emptySince: null, endedAt: null });
+    };
+
+    expect(await service.runCleanup()).toEqual([]);
+    expect(repo.findBySlug(room.slug)?.status).toBe('active');
+    expect(media.closeAttempts).toBe(0);
+  });
+
+  it('does not commit a reservation or session if the room finishes during token issuance', async () => {
+    const room = await service.createMeeting({ name: 'Daily' });
+    media.issueParticipantToken = async () => {
+      repo.updateMeetingLifecycle(room.id, { status: 'ended', emptySince: null, endedAt: clock.now() });
+      return 'stale-token';
+    };
+    await expect(service.joinMeeting(room.slug, { nickname: 'Ada' })).rejects.toMatchObject({ code: 'MEETING_EXPIRED' });
+    expect(repo.countNonTerminal()).toBe(0);
+    expect(db.prepare('SELECT identity FROM join_reservations').all()).toEqual([]);
+    expect(db.prepare('SELECT identity FROM participant_sessions').all()).toEqual([]);
+  });
+
   it('rejects joining at the exact 24 hour expiry boundary', async () => {
     const meeting = await service.createMeeting({ name: 'Daily' });
     clock.set(meeting.createdAt + MEETING_TTL_MS);
