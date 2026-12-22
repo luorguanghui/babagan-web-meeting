@@ -19,6 +19,13 @@ spec.loader.exec_module(updater)
 
 
 class UpdateTests(unittest.TestCase):
+    def setUp(self):
+        if os.name == 'nt':
+            # These fixtures exercise orchestration on Windows. The CLI still
+            # requires Linux, where mode bits and flock are tested directly.
+            self.enterContext(patch.object(updater, 'private_file', side_effect=lambda p: p.is_file() and not p.is_symlink()))
+            self.enterContext(patch.object(updater.os, 'geteuid', return_value=0, create=True))
+
     def test_prebuilt_payload_verifies_exact_commit_and_content(self):
         with tempfile.TemporaryDirectory() as directory:
             payload = Path(directory)
@@ -113,11 +120,15 @@ class UpdateTests(unittest.TestCase):
             release = Path(directory)
             before = [{'Name': '/babagan-meeting-web-1', 'Image': 'sha256:old',
                        'Config': {'Image': 'mutable-tag:latest'}}]
-            rollback = updater.write_rollback(release, ['docker', 'compose', '-f', 'base.yml'], before, ['web'])
+            rollback = updater.write_rollback(release, before, ['web'])
             text = rollback.read_text()
             self.assertIn('sha256:old', (release / 'previous-images.yml').read_text())
             self.assertNotIn('mutable-tag:latest', text)
-            self.assertIn('--no-deps --no-build --pull never web', text)
+            self.assertIn('--rollback-release', text)
+            self.assertNotIn('docker compose', text)
+            self.assertEqual((release / 'rollback-helper.py').read_bytes(), Path(updater.__file__).read_bytes())
+            args = updater.rollback_command(['docker', 'compose', '-f', 'base.yml'], release, ['web'])
+            self.assertEqual(args[-5:], ['--no-deps', '--no-build', '--pull', 'never', 'web'])
 
     def test_health_verification_rejects_any_unexpected_service_replacement(self):
         def container(service, identity):
@@ -152,7 +163,7 @@ class UpdateTests(unittest.TestCase):
                 return ''
             with patch.object(updater, 'command', side_effect=run):
                 with self.assertRaisesRegex(RuntimeError, 'smoke failed'):
-                    updater.activate(['docker', 'compose'], ['web'], rollback, lambda: None)
+                    updater.activate(['docker', 'compose'], ['web'], ['bash', str(rollback)], lambda: None)
             self.assertEqual(calls[-1], ['bash', str(rollback)])
             self.assertTrue(pending.exists())
 
@@ -166,7 +177,7 @@ class UpdateTests(unittest.TestCase):
                 raise RuntimeError('rollback failed' if args[0] == 'bash' else 'activation failed')
             with patch.object(updater, 'command', side_effect=fail):
                 with self.assertRaisesRegex(RuntimeError, 'both failed') as raised:
-                    updater.activate(['docker', 'compose'], ['web'], rollback, lambda: None, release)
+                    updater.activate(['docker', 'compose'], ['web'], ['bash', str(rollback)], lambda: None, release)
             self.assertEqual(str(raised.exception.__cause__), 'activation failed')
             evidence = json.loads((release / 'failure.json').read_text())
             self.assertEqual(evidence['activationOrVerificationError'], 'activation failed')
@@ -182,6 +193,12 @@ class UpdateTests(unittest.TestCase):
 
     def test_web_only_rollback_preserves_open_rooms_and_database(self):
         self.run_active_room_rollback(web_only=True, statuses=('active', 'created', 'grace'))
+
+    def test_manual_api_rollback_guards_current_installation_and_restores_previous_images(self):
+        self.run_complete_update(web_only=False, scenario='manual-rollback')
+
+    def test_manual_web_only_rollback_keeps_open_rooms(self):
+        self.run_complete_update(web_only=True, scenario='manual-rollback')
 
     def test_api_rollback_guard_allows_empty_or_terminal_only_database(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -228,7 +245,7 @@ class UpdateTests(unittest.TestCase):
                     patch.object(updater, 'configuration_snapshot', return_value={}) as configuration, \
                     patch.object(updater, 'verify_containers') as restored:
                 with self.assertRaises(RuntimeError) as raised:
-                    updater.activate(['docker', 'compose'], selected, release / 'rollback.sh', verify, release,
+                    updater.activate(['docker', 'compose'], selected, ['bash', str(release / 'rollback.sh')], verify, release,
                                      verify_rollback=lambda: restored(),
                                      rollback_guard=lambda: updater.require_safe_rollback(
                                          selected, database, lambda: configuration()))
@@ -250,11 +267,9 @@ class UpdateTests(unittest.TestCase):
                 self.assertIn('open meeting exists', failure['rollbackError'])
                 self.assertIsNotNone(raised.exception.__cause__)
 
-    @unittest.skipUnless(os.name == 'posix', 'full updater fixture requires POSIX mode-600 files')
     def test_complete_api_update_preserves_candidate_when_room_opens_during_verification(self):
         self.run_complete_update(web_only=False, scenario='meeting-during-verification')
 
-    @unittest.skipUnless(os.name == 'posix', 'full updater fixture requires POSIX mode-600 files')
     def test_complete_web_update_rolls_back_when_room_opens_during_verification(self):
         self.run_complete_update(web_only=True, scenario='meeting-during-verification')
 
@@ -264,28 +279,27 @@ class UpdateTests(unittest.TestCase):
     def test_complete_api_update_migrates_and_keeps_media_containers(self):
         self.run_complete_update(web_only=False)
 
-    @unittest.skipUnless(os.name == 'posix', 'full updater fixture requires POSIX mode-600 files')
     def test_api_environment_drift_refuses_before_build_backup_or_migration(self):
         self.run_complete_update(web_only=False, scenario='environment-drift')
 
-    @unittest.skipUnless(os.name == 'posix', 'full updater fixture requires POSIX mode-600 files')
     def test_web_update_ignores_api_environment_drift(self):
         self.run_complete_update(web_only=True, scenario='environment-drift')
 
     @unittest.skipUnless(sys.platform == 'linux', 'real flock exclusion requires Linux')
-    def test_full_deploy_refuses_the_lock_held_by_updater(self):
+    def test_deploy_and_rollback_refuse_the_lock_held_by_updater(self):
         import fcntl
         with tempfile.TemporaryDirectory() as directory:
             lock_path = Path(directory) / 'update.lock'
             with lock_path.open('a') as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                result = subprocess.run(['bash', str(Path(__file__).with_name('deploy.sh')),
-                                         '--confirm-deploy', 'a' * 40, '--target-ip', '203.0.113.10',
-                                         '--smoke-token-file', '/not-read', '--network-evidence', '/not-read',
-                                         '--cloudflare-evidence', '/not-read'], capture_output=True, text=True,
-                                        env=dict(os.environ, BABAGAN_UPDATE_LOCK_FILE=str(lock_path)))
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn('another deployment/update is running', result.stderr)
+                for name, args in [('deploy.sh', ['--confirm-deploy', 'a' * 40, '--target-ip', '203.0.113.10',
+                                                  '--network-evidence', '/not-read', '--cloudflare-evidence', '/not-read']),
+                                   ('rollback.sh', ['--target-release-sha', 'a' * 40, '--confirm-rollback', 'a' * 40])]:
+                    result = subprocess.run(['bash', str(Path(__file__).with_name(name)), *args,
+                                             '--smoke-token-file', '/not-read'], capture_output=True, text=True,
+                                            env=dict(os.environ, BABAGAN_UPDATE_LOCK_FILE=str(lock_path)))
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn('another deployment/update is running', result.stderr)
 
     def test_public_hash_mismatch_rolls_back_and_never_marks_release_successful(self):
         self.run_complete_update(web_only=True, mismatch=True)
@@ -307,7 +321,7 @@ class UpdateTests(unittest.TestCase):
             release = Path(directory)
             with patch.object(updater, 'command', return_value=''):
                 with self.assertRaisesRegex(RuntimeError, 'both failed'):
-                    updater.activate(['docker', 'compose'], ['web'], release / 'rollback.sh',
+                    updater.activate(['docker', 'compose'], ['web'], ['bash', str(release / 'rollback.sh')],
                                      lambda: (_ for _ in ()).throw(RuntimeError('public check failed')),
                                      release, verify_rollback=lambda: (_ for _ in ()).throw(RuntimeError('old web unhealthy')))
             self.assertFalse(json.loads((release / 'failure.json').read_text())['applicationImagesRestored'])
@@ -320,14 +334,15 @@ class UpdateTests(unittest.TestCase):
                 with self.assertRaises(OSError):
                     updater.save(target, {'new': True})
             self.assertEqual(json.loads(target.read_text()), {'old': True})
-            self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+            if os.name == 'posix':
+                self.assertEqual(target.stat().st_mode & 0o777, 0o600)
 
     def test_failure_evidence_error_does_not_mask_primary_error(self):
         with tempfile.TemporaryDirectory() as directory:
             release = Path(directory)
             with patch.object(updater, 'command', return_value=''), patch.object(updater, 'save', side_effect=OSError('disk failure')):
                 with self.assertRaisesRegex(RuntimeError, 'public check failed'):
-                    updater.activate(['docker', 'compose'], ['web'], release / 'rollback.sh',
+                    updater.activate(['docker', 'compose'], ['web'], ['bash', str(release / 'rollback.sh')],
                                      lambda: (_ for _ in ()).throw(RuntimeError('public check failed')), release)
 
     def test_preflight_fails_early_for_missing_dependencies(self):
@@ -523,8 +538,6 @@ class UpdateTests(unittest.TestCase):
                     return 'a' * 40 if scenario == 'downgrade' else old_commit
                 if args[:2] == ['docker', 'build'] and scenario == 'config-change':
                     overlay.write_text('services: {api: {image: changed}}')
-                if args[:1] == ['bash'] and args[1].endswith('rollback.sh'):
-                    activated = False
                 if scenario == 'witness-bind-failure' and args[:4] == ['docker', 'exec', 'babagan-meeting-api-1', 'node']:
                     raise RuntimeError('witness not listening')
                 if args[:1] == ['bash'] and args[1].endswith('backup.sh'):
@@ -551,7 +564,7 @@ class UpdateTests(unittest.TestCase):
                 if args[:2] == ['docker', 'exec']:
                     return digest + '  /srv/assets/index-new.js'
                 if args[:2] == ['docker', 'compose'] and 'up' in args:
-                    activated = True
+                    activated = not any(arg.endswith('previous-images.yml') for arg in args)
                     if scenario == 'post-activation-change':
                         overlay.write_text('services: {api: {image: changed}}')
                 return ''
@@ -565,8 +578,8 @@ class UpdateTests(unittest.TestCase):
                     self.assertFalse(activated)
                     pending = json.loads((state / 'update-pending.json').read_text())
                     self.assertEqual(pending['apiUdpWitness']['previous']['bindings'], [])
-                    self.assertIn(str(overlay), Path(pending['rollbackScript']).read_text())
-                    self.assertNotIn(str(Path(pending['releaseDirectory']) / 'override.yml'), Path(pending['rollbackScript']).read_text())
+                    self.assertIn(str(overlay), pending['composeFiles'])
+                    self.assertNotIn(str(Path(pending['releaseDirectory']) / 'override.yml'), pending['composeFiles'])
                     return
                 if scenario == 'environment-drift' and not web_only:
                     with self.assertRaisesRegex(RuntimeError, 'CLOUDFLARE_SFU_GATEWAY_TOKEN') as raised:
@@ -581,7 +594,7 @@ class UpdateTests(unittest.TestCase):
                     with self.assertRaisesRegex(RuntimeError, '^authenticated verification failed$'):
                         updater.perform_update(options, app, env, state)
                     self.assertEqual(activated, not web_only)
-                    rollback_calls = [args for args in calls if args[:1] == ['bash'] and args[1].endswith('rollback.sh')]
+                    rollback_calls = [args for args in calls if any(arg.endswith('previous-images.yml') for arg in args)]
                     self.assertEqual(len(rollback_calls), int(web_only))
                     pending = json.loads((state / 'update-pending.json').read_text())
                     release = Path(pending['releaseDirectory'])
@@ -600,6 +613,17 @@ class UpdateTests(unittest.TestCase):
                         self.assertEqual(db.execute('select count(*) from meetings').fetchone()[0], 0)
                     self.assertEqual(json.loads((state / 'current-update.json').read_text())['commit'], old_commit)
                     self.assertTrue((release / 'override.yml').is_file())
+                    if not web_only:
+                        with self.assertRaisesRegex(RuntimeError, 'open meeting'):
+                            updater.manual_rollback(release)
+                        self.assertTrue(activated)
+                        with closing(sqlite3.connect(database)) as db:
+                            db.execute("update meetings set status='ended'")
+                            db.commit()
+                        updater.manual_rollback(release)
+                        self.assertFalse(activated)
+                        self.assertTrue((state / 'update-pending.json').exists())
+                        self.assertTrue((release / 'manual-rollback.json').is_file())
                     return
                 if scenario == 'smoke-change':
                     with self.assertRaisesRegex(RuntimeError, 'both failed'):
@@ -611,7 +635,7 @@ class UpdateTests(unittest.TestCase):
                     with self.assertRaisesRegex(RuntimeError, 'configuration changed'):
                         updater.perform_update(options, app, env, state)
                     self.assertTrue(activated)
-                    self.assertFalse(any(args[:1] == ['bash'] and args[1].endswith('rollback.sh') for args in calls))
+                    self.assertFalse(any(arg.endswith('previous-images.yml') for args in calls for arg in args))
                     return
                 if scenario in ('migration-failure', 'migration-change'):
                     with self.assertRaisesRegex(RuntimeError, 'migration failed|configuration'):
@@ -644,6 +668,45 @@ class UpdateTests(unittest.TestCase):
                     self.assertEqual(json.loads((state / 'current-update.json').read_text())['commit'], old_commit)
                     return
                 updater.perform_update(options, app, env, state)
+                if scenario == 'manual-rollback':
+                    current = state / 'current-update.json'
+                    owner = json.loads(current.read_text())
+                    release = Path(owner['rollbackScript']).parent
+                    with closing(sqlite3.connect(database)) as db:
+                        db.execute("insert into meetings values ('active')")
+                        db.commit()
+                    if not web_only:
+                        with self.assertRaisesRegex(RuntimeError, 'open meeting'):
+                            updater.manual_rollback(release)
+                        with closing(sqlite3.connect(database)) as db:
+                            db.execute("update meetings set status='ended'")
+                            db.commit()
+                    overlay.write_text('services: {web: {image: changed}}')
+                    with self.assertRaisesRegex(RuntimeError, 'configuration changed'):
+                        updater.manual_rollback(release)
+                    overlay.write_text('services: {}')
+                    updater.save(current, {**owner, 'rollbackScript': 'newer-release/rollback.sh'})
+                    with self.assertRaisesRegex(RuntimeError, 'latest update'):
+                        updater.manual_rollback(release)
+                    updater.save(current, owner)
+                    smoke_changed = True
+                    with self.assertRaisesRegex(RuntimeError, 'installation no longer matches'):
+                        updater.manual_rollback(release)
+                    smoke_changed = False
+                    self.assertTrue(activated)
+                    self.assertFalse(any(arg.endswith('previous-images.yml') for args in calls for arg in args))
+                    snapshot = database.read_bytes()
+                    updater.manual_rollback(release)
+                    self.assertFalse(activated)
+                    self.assertEqual(database.read_bytes(), snapshot)
+                    recovered = json.loads(current.read_text())
+                    self.assertEqual(recovered['status'], 'application-rolled-back')
+                    self.assertEqual(recovered['containers'], updater.container_metadata(before))
+                    self.assertEqual(recovered['serviceCommits']['web'], old_commit)
+                    self.assertEqual(updater.running_commits(state, before, ['web'])['web'], old_commit)
+                    with self.assertRaisesRegex(RuntimeError, 'latest update'):
+                        updater.manual_rollback(release)
+                    return
             if scenario == 'backup-order':
                 backup_index = next(i for i, args in enumerate(calls) if args[:1] == ['bash'] and args[1].endswith('backup.sh'))
                 last_build = max(i for i, args in enumerate(calls) if args[:2] == ['docker', 'build'])

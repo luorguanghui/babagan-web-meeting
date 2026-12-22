@@ -210,7 +210,9 @@ node scripts/prepare-client-release.mjs --android-only --sequence $releaseSequen
 
 将完整目录上传到公开下载目录之外的暂存区，选择本次发布对应的绝对暂存目录。服务器需要 Python 3.10+ 和 `openssl`。上传使用归档时，先与本地 SHA-256 比对，再解包到暂存区。
 
-首次部署后若只有 `current-release.env`，使用该记录确认的本机检出及其配套公钥，直到首次增量更新写入 `current-update.json`。已有增量发布时按下面的命令定位可信源码。
+首次部署后若只有 `current-release.env`，使用该记录确认的本机检出及其配套公钥，直到首次增量更新写入 `current-update.json`。已有增量发布且状态为 `deployed-and-verified` 时按下面的命令定位可信源码。
+
+若状态为 `application-rolled-back`，先按 `serviceCommits.web` 和恢复后的 Web 镜像 ID 核对历史 `update-*/release.json`，使用相符记录目录下的 `source`。恢复至首次完整部署时核对 `current-release.env` 和对应检出。跳过下面从 `rollbackScript` 取路径的赋值，避免误用已回退的候选源码。
 
 生产主检出不一定等于当前网页发布版本。应使用部署记录指向的受信任源码目录中的发布器与公钥；下面从现有发布记录定位它，不使用待发布包中的代码或公钥。首次下载卷迁移已经完成，后续客户端发布无需重启网页容器。
 

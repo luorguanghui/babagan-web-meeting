@@ -23,8 +23,15 @@ done
 # Failed candidate deployments retain this protected record before any pull/build
 # or migration, and only archive it after smoke success.
 need "$deploy" 'pending-release.env'
-need "$deploy" '/run/lock/babagan-meeting-update.lock'
-need "$deploy" 'flock -n "$update_lock_fd"'
+need "$deploy" 'acquire_release_lock'
+need "$rollback" 'acquire_release_lock'
+need "$root/scripts/release-provenance.sh" '/run/lock/babagan-meeting-update.lock'
+need "$root/scripts/release-provenance.sh" 'flock -n "$update_lock_fd"'
+mapfile -t idle_checks < <(grep -nF 'require_idle_database "$volume/meetings.sqlite"' "$deploy" | cut -d: -f1)
+(( idle_checks[0] < $(grep -nF 'backup_output=' "$deploy" | cut -d: -f1) ))
+(( idle_checks[1] > $(grep -nF 'compose build --pull' "$deploy" | cut -d: -f1) ))
+(( idle_checks[1] < $(grep -nF 'compose run --rm --no-deps api' "$deploy" | cut -d: -f1) ))
+(( idle_checks[2] < $(grep -nF 'compose -f "$override" up' "$deploy" | cut -d: -f1) ))
 need "$deploy" 'compose pull --policy missing caddy livekit coturn'
 need "$deploy" 'coturn_image='
 need "$deploy" 'for service in caddy api livekit web coturn'
@@ -153,6 +160,35 @@ EOF
 sed -i 's/\r$//' "$temp_dir/current-release.env"
 chmod 600 "$temp_dir/current-release.env"
 load_verified_baseline_release "$temp_dir/current-release.env"
+fail() { echo "$*" >&2; exit 1; }
+occupancy="$temp_dir/meetings.sqlite"
+sqlite3 "$occupancy" "CREATE TABLE meetings(status TEXT);"
+require_idle_database "$occupancy"
+for status in created active grace ended expired; do
+  sqlite3 "$occupancy" "DELETE FROM meetings; INSERT INTO meetings VALUES ('$status');"
+  if (require_idle_database "$occupancy"); then
+    [[ "$status" == ended || "$status" == expired ]] || exit 1
+  else
+    [[ "$status" == created || "$status" == active || "$status" == grace ]] || exit 1
+  fi
+done
+if (require_idle_database "$temp_dir/absent.sqlite"); then echo 'unreadable database accepted' >&2; exit 1; fi
+[[ ! -e "$temp_dir/absent.sqlite" ]]
+
+# Reconfirming B must retain its direct predecessor, even if the host could
+# rebuild B into different images. No backup, build, or migration is needed.
+same="$temp_dir/no-baseline"
+mkdir -p "$same/var/releases" "$same/bin"
+cp "$temp_dir/current-release.env" "$same/var/releases/current-release.env"
+echo 'PREVIOUS_RELEASE_SHA=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' >>"$same/var/releases/current-release.env"
+cp "$same/var/releases/current-release.env" "$same/expected.env"
+printf '#!/bin/bash\necho aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n' >"$same/bin/git"
+printf '#!/bin/bash\n[[ "$1" == inspect || "$1 $2" == "image inspect" ]] || exit 1\necho sha256:immutable\n' >"$same/bin/docker"
+chmod 700 "$same/bin/"*
+PATH="$same/bin:$PATH" bash "$same/scripts/deploy.sh" --confirm-deploy aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
+  --target-ip 203.0.113.10 --smoke-token-file /not-read --network-evidence /not-read --cloudflare-evidence /not-read
+cmp "$same/expected.env" "$same/var/releases/current-release.env"
+[[ ! -e "$same/var/backups" && ! -e "$same/var/releases/pending-release.env" ]]
 cat >"$temp_dir/pending-release.env" <<'EOF'
 RECORD_STATE=pending
 CANDIDATE_SHA=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
@@ -221,7 +257,12 @@ EOF
 cat >"$recovery_app/bin/docker" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"$MOCK_DOCKER_LOG"
-if [[ "$1" == compose ]]; then exit 0; fi
+if [[ "$1" == image && "$2" == inspect ]]; then echo sha256:immutable; exit 0; fi
+if [[ "$1" == compose ]]; then
+  [[ "$*" != *" ps -q "* ]] || echo test-container
+  exit 0
+fi
+if [[ "$1" == inspect ]]; then echo healthy; exit 0; fi
 if [[ "$1" == volume && "$2" == inspect ]]; then
   if [[ "$MOCK_VOLUME_MODE" == foreign ]]; then
     [[ "$4" == *Labels* ]] && { printf 'foreign-project\n'; exit 0; }; printf '%s\n' /foreign/replaced; exit 0
@@ -249,6 +290,20 @@ EOF
   sed -i 's/\r$//' "$recovery_app/var/releases/pending-release.env"
 }
 write_bootstrap_pending /candidate/recorded
+refuse_rollback() {
+  local output
+  if output="$(PATH="$recovery_app/bin:$PATH" MOCK_DOCKER_LOG="$recovery_app/refused.log" \
+    bash "$recovery_app/scripts/rollback.sh" --target-release-sha "$candidate_sha" --confirm-rollback "$candidate_sha" \
+      --smoke-token-file "$recovery_app/token" 2>&1)"; then echo 'unsafe rollback accepted' >&2; exit 1; fi
+  [[ "$output" == *"$1"* && ! -e "$recovery_app/refused.log" ]] || { echo "$output" >&2; exit 1; }
+}
+printf '#!/bin/bash\nexit 1\n' >"$recovery_app/bin/flock"; chmod 700 "$recovery_app/bin/flock"
+refuse_rollback 'another deployment/update is running'
+rm "$recovery_app/bin/flock"
+refuse_rollback 'a deployment is pending'
+touch "$recovery_app/var/releases/update-pending.json"
+refuse_rollback 'an application update is pending'
+rm "$recovery_app/var/releases/update-pending.json"
 foreign_log="$recovery_app/foreign.log"
 if PATH="$recovery_app/bin:$PATH" MOCK_DOCKER_LOG="$foreign_log" MOCK_VOLUME_MODE=foreign MOCK_CANDIDATE_MOUNT=/candidate/recorded \
   bash "$recovery_app/scripts/rollback.sh" --recover-pending-deploy --target-release-sha "$candidate_sha" --confirm-rollback "$candidate_sha" --smoke-token-file "$recovery_app/token"; then
@@ -260,9 +315,11 @@ marker_id=cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
 printf 'CANDIDATE_SHA=%s\nMARKER_ID=%s\n' "$candidate_sha" "$marker_id" >"$candidate_mount/.babagan-bootstrap-$marker_id"
 write_bootstrap_pending "$candidate_mount"
 success_log="$recovery_app/success.log"
+sed "s/^RELEASE_SHA=.*/RELEASE_SHA=$candidate_sha/" "$temp_dir/current-release.env" >"$recovery_app/var/releases/current-release.env"
 PATH="$recovery_app/bin:$PATH" MOCK_DOCKER_LOG="$success_log" MOCK_VOLUME_MODE=candidate MOCK_CANDIDATE_MOUNT="$candidate_mount" \
   bash "$recovery_app/scripts/rollback.sh" --recover-pending-deploy --target-release-sha "$candidate_sha" --confirm-rollback "$candidate_sha" --smoke-token-file "$recovery_app/token"
 grep -Eq 'compose .* down' "$success_log" && grep -Fq 'volume rm babagan-meeting_api-data' "$success_log" || { echo 'recorded bootstrap volume was not cleaned up' >&2; exit 1; }
+[[ ! -e "$recovery_app/var/releases/current-release.env" && ! -e "$recovery_app/var/releases/pending-release.env" ]]
 # Marker must exist and bind both candidate SHA and marker ID before down.
 rm -f "$candidate_mount/.babagan-bootstrap-$marker_id"; write_bootstrap_pending "$candidate_mount"
 unmarked_log="$recovery_app/unmarked.log"
@@ -279,4 +336,29 @@ replaced_log="$recovery_app/replaced-after-down.log"
 if PATH="$recovery_app/bin:$PATH" MOCK_DOCKER_LOG="$replaced_log" MOCK_VOLUME_MODE=replaced-after-down MOCK_CANDIDATE_MOUNT="$candidate_mount" \
   bash "$recovery_app/scripts/rollback.sh" --recover-pending-deploy --target-release-sha "$candidate_sha" --confirm-rollback "$candidate_sha" --smoke-token-file "$recovery_app/token"; then echo 'post-down replaced volume was incorrectly recovered' >&2; exit 1; fi
 grep -Eq 'compose .* down' "$replaced_log" && ! grep -Fq 'volume rm babagan-meeting_api-data' "$replaced_log" || { echo 'post-down replacement did not stop before volume removal' >&2; exit 1; }
+# Interrupt after installing B's current record. Recovery must atomically
+# restore A's verified record before archiving the pending transaction.
+state="$recovery_app/var/releases"
+target_sha=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+mkdir -p "$state/releases"
+cp "$temp_dir/current-release.env" "$state/releases/$target_sha.env"
+sed "s/^RELEASE_SHA=.*/RELEASE_SHA=$candidate_sha/" "$temp_dir/current-release.env" >"$state/current-release.env"
+echo old >"$recovery_app/old.sqlite"
+echo new >"$candidate_mount/meetings.sqlite"
+sha256sum "$recovery_app/old.sqlite" >"$recovery_app/old.sqlite.sha256"
+{
+  printf 'RECORD_STATE=pending\nCANDIDATE_SHA=%s\n' "$candidate_sha"
+  printf 'DATABASE_BACKUP=%s\nDATABASE_BACKUP_SHA256=%s\n' "$recovery_app/old.sqlite" "$(awk '{print $1}' "$recovery_app/old.sqlite.sha256")"
+  sed 's/^/PREVIOUS_/' "$temp_dir/current-release.env"
+} >"$state/pending-release.env"
+printf '#!/bin/bash\necho "Backup created: $1"\n' >"$recovery_app/scripts/backup.sh"
+printf '#!/bin/bash\necho "Verified restore created: $1"\n' >"$recovery_app/scripts/restore.sh"
+printf '#!/bin/bash\nexit 0\n' >"$recovery_app/scripts/smoke-test.sh"
+printf '#!/bin/bash\nexit 0\n' >"$recovery_app/bin/chown"
+chmod 700 "$recovery_app/scripts/"*.sh "$recovery_app/bin/chown"
+PATH="$recovery_app/bin:$PATH" MOCK_DOCKER_LOG="$success_log" MOCK_VOLUME_MODE=candidate MOCK_CANDIDATE_MOUNT="$candidate_mount" \
+  bash "$recovery_app/scripts/rollback.sh" --recover-pending-deploy --target-release-sha "$target_sha" --confirm-rollback "$target_sha" --smoke-token-file "$recovery_app/token"
+cmp "$state/releases/$target_sha.env" "$state/current-release.env"
+cmp "$recovery_app/old.sqlite" "$candidate_mount/meetings.sqlite"
+[[ ! -e "$state/pending-release.env" ]]
 echo 'deployment transaction/provenance regression checks passed'

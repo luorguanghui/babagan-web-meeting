@@ -665,7 +665,9 @@ sudo cat '/opt/babagan-web-meeting/var/releases/update-<UTC>-<PID>/failure.json'
 
 日志和记录留在服务器受保护目录，不要把生产 env、Token 或原始日志上传到公开位置。
 
-该流程的回滚使用记录目录里的 `rollback.sh`，它引用部署前真实镜像的不可变 ID。自动回退由更新器持锁并负责核验；单独执行该脚本只是镜像恢复命令，不包含数据库恢复或完整健康验收。人工执行前必须先确认无其他部署、配置未变、未发生更晚发布，执行后重新核对旧镜像及健康，不能把历史脚本作为任意降级入口。`scripts/rollback.sh` 使用首次或完整部署生成的 `current-release.env` 或 `pending-release.env`。一键更新使用对应记录目录中的发布专用回滚脚本。
+一键更新的手动回退使用本次发布目录里的 `rollback.sh`。新版入口调用同目录的 `rollback-helper.py`，与部署和更新共用宿主锁。它会核对本次发布记录、运行容器、环境文件、Compose 配置和旧镜像清单。回退 API 前还会检查数据库卷和未结束的会议。仅更新 Web 时只回退 Web。恢复后核对健康、镜像 ID 和未替换的服务，成功后写入 `manual-rollback.json` 和 `current-update.json`，状态为 `application-rolled-back`。数据库和待处理记录原样保留，按上文核验后再归档。历史发布目录中未生成辅助程序的旧脚本没有这些保护。
+
+完整部署使用仓库中的 `scripts/rollback.sh` 和 `current-release.env` 或 `pending-release.env`，会涉及数据库恢复。
 
 ## 4A. 已有服务器完整部署流程
 
@@ -721,6 +723,8 @@ df -Pk "$APP_DIR"
 
 若 pending-release.env 或 update-pending.json 存在，停止并诊断，不重复运行 deploy.sh。完整部署还要求实际运行镜像与受保护基线记录一致；旧记录与热修复现状不一致时使用 §4 的增量更新入口。保留 pending、容器日志、当前服务状态和备份，再决定归档后向前修复还是 guarded rollback。
 
+完整部署前安排维护窗口，暂停新建会议并结束所有处于 `created`、`active`、`grace` 的会议。脚本在备份前、构建后迁移前、切换容器前三次只读核对数据库。宿主锁仅协调发布操作，不能阻止用户新建会议。同一 SHA 已在运行且基线核验通过时，脚本直接返回，保留原镜像和前序记录。需要重新构建时使用新的提交。
+
 ### 4.3 执行更新
 
 ~~~bash
@@ -754,7 +758,7 @@ sudo test ! -e var/releases/pending-release.env
 
 ## 5. 失败处理：先诊断，不自动回滚
 
-pending 写入后失败时，current-release.env 仍是已验证基线，pending-release.env 才是事务恢复来源：
+部署可能在更新 `current-release.env` 之后、归档之前中断。此时以 `pending-release.env` 为恢复依据，核对实际运行镜像和数据库。恢复成功后脚本先将当前记录指向前序版本，再归档待处理记录。首次空环境恢复成功时会归档候选的当前记录，恢复到无已发布版本的状态。
 
 ~~~bash
 cd "$APP_DIR"

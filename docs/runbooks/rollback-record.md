@@ -6,6 +6,8 @@ This file describes guarded recovery. It is not evidence that a rollback was exe
 
 For releases made by `scripts/update.sh`, use the release directory and `rollback.sh` referenced by `var/releases/current-update.json` or `var/releases/update-pending.json`. This restores the actual previous image IDs for the updated API and/or Web services with the recorded Compose chain. It does not replace the SQLite database. Retain the protected database backup and inspect migration compatibility before deciding on any database restoration. A failed update keeps its pending record until the operator has verified recovery and archived it.
 
+New release directories include `rollback-helper.py`. Keep it alongside `pending.json`, `previous-images.yml` and the launch script. The helper takes the deployment lock, checks ownership and configuration, and refuses an API rollback while a meeting is open. After successful health and image checks it records `application-rolled-back` in `manual-rollback.json` and `current-update.json`. Earlier generated scripts lack these checks.
+
 Do not use an older `current-release.env` to recover an installation changed by one-click updates or release overlays. The rest of this runbook applies to the guarded full-deployment `.env` records.
 
 ## Before any rollback

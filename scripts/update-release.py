@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """Existing-server application update; first installations use deploy.sh."""
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, closing, contextmanager
 import datetime
-from contextlib import closing
 import hashlib
 import ipaddress
 import json
@@ -189,8 +188,12 @@ def require_no_meeting(database):
         raise RuntimeError('An open meeting exists; finish it before updating')
 
 
+def private_file(path):
+    return not path.is_symlink() and path.is_file() and path.stat().st_mode & 0o777 == 0o600
+
+
 def protected_record(path):
-    if path.is_symlink() or not path.is_file() or path.stat().st_mode & 0o777 != 0o600:
+    if not private_file(path):
         raise RuntimeError(f'Release provenance must be a regular mode-600 file: {path}')
     return path.read_text()
 
@@ -204,7 +207,7 @@ def running_commits(state, containers, selected):
         if not path.exists():
             continue
         record = json.loads(protected_record(path))
-        if record.get('status') != 'deployed-and-verified':
+        if record.get('status') not in ('deployed-and-verified', 'application-rolled-back'):
             continue
         versions = record.get('serviceCommits', {})
         for service in ('api', 'web'):
@@ -252,7 +255,7 @@ def require_forward_update(source, current, candidate, selected):
 
 
 def configuration_snapshot(env_file, files):
-    if env_file.is_symlink() or env_file.stat().st_mode & 0o777 != 0o600:
+    if not private_file(env_file):
         raise RuntimeError('Production environment must remain a regular mode-600 file')
     return {str(path): hashlib.sha256(path.read_bytes()).hexdigest() for path in [env_file, *map(Path, files)]}
 
@@ -375,7 +378,11 @@ def require_unchanged(env_file, files, snapshot, before, inspect):
             raise RuntimeError('The installation changed; stop and inspect before continuing')
 
 
-def write_rollback(release, compose, before, selected):
+def rollback_command(compose, release, selected):
+    return compose + ['-f', str(release / 'previous-images.yml'), 'up', '-d', '--no-deps', '--no-build', '--pull', 'never', *selected]
+
+
+def write_rollback(release, before, selected):
     # Immutable IDs remain valid even if a mutable image tag is reused later.
     previous = release / 'previous-images.yml'
     previous.write_text('services:\n' + ''.join(
@@ -383,8 +390,12 @@ def write_rollback(release, compose, before, selected):
         for service in selected))
     previous.chmod(0o600)
     rollback = release / 'rollback.sh'
-    rollback.write_text('#!/bin/bash\nset -Eeuo pipefail\n' + shlex.join(
-        compose + ['-f', str(previous), 'up', '-d', '--no-deps', '--no-build', '--pull', 'never', *selected]) + '\n')
+    # Keep the recovery logic from this update, even after a later checkout.
+    helper = release / 'rollback-helper.py'
+    shutil.copyfile(__file__, helper)
+    helper.chmod(0o600)
+    rollback.write_text('#!/bin/bash\nset -Eeuo pipefail\nexec ' + shlex.join(
+        ['python3', '-I', str(helper), '--rollback-release', str(release)]) + '\n')
     rollback.chmod(0o700)
     return rollback
 
@@ -468,6 +479,16 @@ def require_safe_rollback(selected, database, unchanged_configuration):
         require_no_meeting(database)
 
 
+def verify_restored_services(inspect, before, selected, witness):
+    after = wait_healthy(inspect)
+    old_images = {service: next(c['Image'] for c in before if c['Name'] == '/babagan-meeting-' + service + '-1')
+                  for service in selected}
+    verify_containers(before, after, old_images)
+    if witness:
+        verify_witness(after, witness['previous'])
+    return after
+
+
 def activate(compose, selected, rollback, verify, log_directory=None, verify_rollback=None, rollback_guard=None):
     with ExitStack() as stack:
         activation_log = stack.enter_context((log_directory / 'activation.log').open('w')) if log_directory else None
@@ -490,7 +511,7 @@ def activate(compose, selected, rollback, verify, log_directory=None, verify_rol
                 raise original from blocked
             try:
                 failure['rollbackAttempted'] = True
-                command(['bash', str(rollback)], output=rollback_log)
+                command(rollback, output=rollback_log)
                 if verify_rollback is not None:
                     verify_rollback()
                 failure['applicationImagesRestored'] = verify_rollback is not None
@@ -504,18 +525,8 @@ def activate(compose, selected, rollback, verify, log_directory=None, verify_rol
             raise
 
 
-def update(options):
-    app = options.app_dir.resolve()
-    preflight(app, bool(getattr(options, 'prebuilt_dir', None)))
-    env_file = app / 'infra/.env.production'
-    if not env_file.is_file() or env_file.stat().st_mode & 0o777 != 0o600:
-        raise RuntimeError('Existing production env must exist with mode 600')
-    state = app / 'var/releases'
-    state.mkdir(parents=True, exist_ok=True, mode=0o700)
-    if state.is_symlink() or state.stat().st_mode & 0o777 != 0o700:
-        raise RuntimeError('Release directory must be a regular mode-700 directory')
-    if (state / 'pending-release.env').exists() or (state / 'update-pending.json').exists():
-        raise RuntimeError('An unresolved deployment exists; recover it before updating')
+@contextmanager
+def release_lock():
     import fcntl
     lock_path = Path(os.environ.get('BABAGAN_UPDATE_LOCK_FILE', '/run/lock/babagan-meeting-update.lock'))
     with lock_path.open('a') as lock:
@@ -523,6 +534,79 @@ def update(options):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as error:
             raise RuntimeError('Another deployment/update is running; wait for it to finish. Do not remove the lock file') from error
+        yield
+
+
+def manual_rollback(release):
+    state = release.parent
+    pending = state / 'update-pending.json'
+    current = state / 'current-update.json'
+    if (state / 'pending-release.env').exists():
+        raise RuntimeError('A full deployment is pending recovery')
+    recovering = pending.exists()
+    owner = json.loads(protected_record(pending if recovering else current))
+    if owner.get('rollbackScript') != str(release / 'rollback.sh'):
+        raise RuntimeError('This is not the latest update or its pending recovery')
+    plan = json.loads(protected_record(release / 'pending.json'))
+    if plan['releaseDirectory'] != str(release) or plan['commit'] != owner['commit']:
+        raise RuntimeError('Recovery plan does not match the selected update')
+    selected = plan['services']
+    env_file = Path(plan['envFile'])
+    files = plan['composeFiles']
+    previous = release / 'previous-images.yml'
+    database = Path(plan['database'])
+    before = [{'Name': c['name'], 'Id': c['containerId'], 'Image': c['imageId']} for c in plan['previous']]
+    names = ['babagan-meeting-' + s + '-1' for s in SERVICES]
+    inspect = lambda: json.loads(command(['docker', 'inspect', *names]))
+    running = inspect()
+    if recovering:
+        # A partially activated stack can contain both generations.
+        for c in before:
+            service = c['Name'].removeprefix('/babagan-meeting-').removesuffix('-1')
+            actual = next(item for item in running if item['Name'] == c['Name'])
+            if (actual['Image'] not in (c['Image'], plan['candidateImages'].get(service))
+                    or (service not in selected and actual['Id'] != c['Id'])):
+                raise RuntimeError('The running installation no longer matches this pending update')
+    else:
+        expected = {c['name']: (c['containerId'], c['imageId']) for c in owner['containers']}
+        if {c['Name']: (c['Id'], c['Image']) for c in running} != expected:
+            raise RuntimeError('The running installation no longer matches this update')
+    compose = ['docker', 'compose', '--env-file', str(env_file)]
+    for filename in files:
+        compose += ['-f', filename]
+
+    def unchanged_configuration():
+        if configuration_snapshot(env_file, [*files, previous, release / 'override.yml']) != plan['rollbackConfiguration']:
+            raise RuntimeError('Production configuration changed; cannot safely roll back')
+        if 'api' in selected:
+            mount = command(['docker', 'volume', 'inspect', '--format', '{{.Mountpoint}}', 'babagan-meeting_api-data'])
+            if Path(mount) / 'meetings.sqlite' != database:
+                raise RuntimeError('The database volume changed')
+
+    require_safe_rollback(selected, database, unchanged_configuration)
+    command(rollback_command(compose, release, selected))
+    after = verify_restored_services(inspect, before, selected, plan.get('apiUdpWitness'))
+    restored = {'status': 'application-rolled-back', 'serviceCommits': plan['previousCommits'],
+                'containers': container_metadata(after), 'services': selected,
+                'composeFiles': [*files, str(previous)], 'rolledBackRelease': str(release)}
+    save(release / 'manual-rollback.json', restored)
+    save(current, restored)
+    print('Application rollback verified. Database and any pending recovery evidence retained.', flush=True)
+
+
+def update(options):
+    app = options.app_dir.resolve()
+    preflight(app, bool(getattr(options, 'prebuilt_dir', None)))
+    env_file = app / 'infra/.env.production'
+    if not private_file(env_file):
+        raise RuntimeError('Existing production env must exist with mode 600')
+    state = app / 'var/releases'
+    state.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if state.is_symlink() or state.stat().st_mode & 0o777 != 0o700:
+        raise RuntimeError('Release directory must be a regular mode-700 directory')
+    if (state / 'pending-release.env').exists() or (state / 'update-pending.json').exists():
+        raise RuntimeError('An unresolved deployment exists; recover it before updating')
+    with release_lock():
         if (state / 'pending-release.env').exists() or (state / 'update-pending.json').exists():
             raise RuntimeError('An unresolved deployment exists; recover it before updating')
         perform_update(options, app, env_file, state)
@@ -650,7 +734,7 @@ def _perform_update(options, app, env_file, state, progress):
     backup_record = {'databaseBackup': str(backup), 'databaseBackupSha256': backup_sha}
     save(release / 'backup.json', backup_record)
     progress['stage'] = 'transaction-preflight'
-    rollback = write_rollback(release, compose, before, selected)
+    rollback = write_rollback(release, before, selected)
     override = release / 'override.yml'
     override.write_text(candidate_override(images, witness_settings))
     override.chmod(0o600)
@@ -661,7 +745,12 @@ def _perform_update(options, app, env_file, state, progress):
         require_witness_model(json.loads(command(candidate + ['config', '--format', 'json']))['services']['api'], witness_settings)
         witness_record['apiUdpWitness'] = witness
     pending = state / 'update-pending.json'
+    rollback_files = [release / 'previous-images.yml', override]
+    rollback_snapshot = {**snapshot, **{str(path): hashlib.sha256(path.read_bytes()).hexdigest() for path in rollback_files}}
     save(pending, {'commit': sha, 'releaseDirectory': str(release), 'rollbackScript': str(rollback),
+                   'services': selected, 'previousCommits': baseline_commits, 'candidateImages': image_ids,
+                   'database': str(database), 'envFile': str(env_file), 'composeFiles': files,
+                   'rollbackConfiguration': rollback_snapshot,
                    'previous': container_metadata(before), 'status': 'prepared', **backup_record, **witness_record})
     save(release / 'pending.json', json.loads(pending.read_text()))
     # Migrations run only for API updates. Any failure leaves backup and pending
@@ -681,7 +770,7 @@ def _perform_update(options, app, env_file, state, progress):
                                         '--proto', '=https', url])
     proof = {}
     def unchanged_configuration():
-        if configuration_snapshot(env_file, files) != snapshot:
+        if configuration_snapshot(env_file, [*files, *rollback_files]) != rollback_snapshot:
             raise RuntimeError('Production configuration changed; automatic recovery cannot safely use these Compose files')
     def verify():
         unchanged_configuration()
@@ -728,17 +817,13 @@ def _perform_update(options, app, env_file, state, progress):
             verify_witness(final_containers, witness['candidate'])
         proof['containers'] = container_metadata(final_containers)
     def verify_rollback():
-        after = wait_healthy(inspect)
-        previous_images = {service: next(c['Image'] for c in before if c['Name'] == '/babagan-meeting-' + service + '-1')
-                           for service in selected}
-        verify_containers(before, after, previous_images)
-        if witness:
-            verify_witness(after, witness['previous'])
+        verify_restored_services(inspect, before, selected, witness)
+
     progress['stage'] = 'activation-preflight'
     require_unchanged(env_file, files, snapshot, before, inspect)
     require_no_meeting(database)
     progress['stage'] = 'activation-or-verification'
-    activate(candidate, selected, rollback, verify, release, verify_rollback=verify_rollback,
+    activate(candidate, selected, rollback_command(compose, release, selected), verify, release, verify_rollback=verify_rollback,
              rollback_guard=lambda: require_safe_rollback(selected, database, unchanged_configuration))
     progress['stage'] = 'release-record'
 
@@ -782,6 +867,7 @@ def main():
     parser.add_argument('--commit', help='optional exact reviewed 40-character commit')
     parser.add_argument('--web-only', action='store_true', help='only update the static web service')
     parser.add_argument('--prebuilt-dir', type=Path, help='verified local build payload with manifest.json')
+    parser.add_argument('--rollback-release', type=Path, help=argparse.SUPPRESS)
     options = parser.parse_args()
     if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._/-]*', options.ref) or '..' in options.ref:
         parser.error('invalid branch name')
@@ -793,7 +879,11 @@ def main():
         parser.error('run this updater on the existing Linux server')
     os.umask(0o077)
     try:
-        update(options)
+        if options.rollback_release:
+            with release_lock():
+                manual_rollback(options.rollback_release.resolve())
+        else:
+            update(options)
     except Exception as error:
         print(f'UPDATE FAILED: {error}', file=sys.stderr)
         return 1

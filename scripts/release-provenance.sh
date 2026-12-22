@@ -5,6 +5,30 @@
 
 record_error() { printf 'release record rejected: %s\n' "$*" >&2; return 1; }
 
+# Keep the descriptor open in the calling shell until all records are committed.
+acquire_release_lock() {
+  local lock_file=${BABAGAN_UPDATE_LOCK_FILE:-/run/lock/babagan-meeting-update.lock}
+  need flock
+  (umask 077; : >>"$lock_file")
+  exec {update_lock_fd}<>"$lock_file"
+  flock -n "$update_lock_fd" || fail 'another deployment/update is running'
+}
+
+write_current_release() {
+  local source=$1 current=$2 tmp
+  tmp="$(mktemp "$current.XXXXXXXX")"
+  cp "$source" "$tmp"
+  chmod 600 "$tmp"
+  mv -f "$tmp" "$current"
+}
+
+require_idle_database() {
+  local count
+  count="$(sqlite3 -readonly -batch -bail "$1" "SELECT count(*) FROM meetings WHERE status IN ('created','active','grace');")" \
+    || fail 'could not verify meeting occupancy'
+  [[ "$count" == 0 ]] || fail 'an open meeting exists; finish it before deployment'
+}
+
 clear_record_variables() {
   unset RECORD_STATE BOOTSTRAP_EMPTY CANDIDATE_SHA STARTED_AT_UTC RELEASE_SHA DEPLOYED_AT_UTC DATABASE_BACKUP DATABASE_BACKUP_SHA256 OVERRIDE_FILE SSH_POLICY IS_BOOTSTRAP_PENDING BOOTSTRAP_VOLUME_NAME BOOTSTRAP_VOLUME_MOUNTPOINT BOOTSTRAP_VOLUME_PROJECT BOOTSTRAP_VOLUME_MARKER_ID
   unset API_IMAGE_TAG API_IMAGE_ID WEB_IMAGE_TAG WEB_IMAGE_ID CADDY_IMAGE_TAG CADDY_IMAGE_ID LIVEKIT_IMAGE_TAG LIVEKIT_IMAGE_ID

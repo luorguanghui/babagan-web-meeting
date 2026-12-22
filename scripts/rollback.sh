@@ -17,6 +17,11 @@ while (($#)); do case "$1" in
 [[ "$target" == "$confirm" && "$target" =~ ^[0-9a-f]{40}$ ]] || fail 'confirmation must exactly repeat a full target release SHA'
 env_file="${env_file:-$app_dir/infra/.env.production}"; compose_file="$app_dir/infra/docker-compose.yml"; state_dir="$app_dir/var/releases"; current="$state_dir/current-release.env"
 compose() { docker compose --env-file "$env_file" -f "$compose_file" "$@"; }
+acquire_release_lock
+[[ ! -e "$state_dir/update-pending.json" ]] || fail 'an application update is pending recovery'
+if (( ! recover_pending )) && [[ -e "$state_dir/pending-release.env" ]]; then
+  fail 'a deployment is pending; use --recover-pending-deploy'
+fi
 need docker; need sqlite3; need sha256sum; need curl
 need_file "$env_file"; [[ "$(stat -c '%a' "$env_file")" == 600 ]] || fail 'production environment file must have mode 600'
 need_file "$token_file"; [[ "$(stat -c '%a' "$token_file")" == 600 ]] || fail 'smoke token file must have mode 600'
@@ -27,6 +32,13 @@ if (( recover_pending )); then
   source_record="$state_dir/pending-release.env"
   load_verified_pending_deployment "$source_record" || fail 'pending recovery record is invalid'
   bootstrap_recovery="$IS_BOOTSTRAP_PENDING"
+  # An interruption may have happened on either side of the current-record rename.
+  if [[ -e "$current" || -L "$current" ]]; then
+    candidate="$CANDIDATE_SHA"; predecessor="${PREVIOUS_RELEASE_SHA:-}"
+    ( load_verified_baseline_release "$current" && \
+      [[ "$RELEASE_SHA" == "$candidate" || "$RELEASE_SHA" == "$predecessor" ]] ) \
+      || fail 'current release does not belong to the pending deployment'
+  fi
 else
   load_verified_baseline_release "$current" || fail 'current release record is invalid'
 fi
@@ -52,11 +64,20 @@ if (( bootstrap_recovery )); then
   # recovery removes only the candidate-managed stack and its newly-created DB volume.
   compose down --remove-orphans
   if [[ -n "${BOOTSTRAP_VOLUME_NAME:-}" ]]; then verify_bootstrap_candidate_volume; docker volume rm "$BOOTSTRAP_VOLUME_NAME" >/dev/null; fi
+  if [[ -f "$current" ]]; then mv "$current" "$state_dir/rollback/bootstrap-current-$stamp.env"; fi
   mv "$source_record" "$state_dir/rollback/pending-bootstrap.recovered-$stamp.env"
   printf 'RESULT=bootstrap-recovered-no-release\nCANDIDATE_SHA=%s\nCOMPLETED_AT_UTC=%s\n' "$target" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >"$log"
   chmod 600 "$log"; echo "BOOTSTRAP RECOVERY SUCCEEDED: no release remains"; exit 0
 fi
 [[ "${PREVIOUS_RELEASE_SHA:-}" == "$target" ]] || fail 'target is not the recorded predecessor of selected release record'
+target_record="$state_dir/releases/$target.env"
+if (( recover_pending )) && [[ ! -e "$target_record" ]]; then target_record="$current"; fi
+# Verify the record that will become current before touching the running stack.
+# Parse in a subshell so the transaction's backup and image references survive.
+expected_ids="${PREVIOUS_API_IMAGE_ID:-} ${PREVIOUS_WEB_IMAGE_ID:-} ${PREVIOUS_CADDY_IMAGE_ID:-} ${PREVIOUS_LIVEKIT_IMAGE_ID:-}"
+( load_verified_baseline_release "$target_record" && [[ "$RELEASE_SHA" == "$target" \
+  && "$API_IMAGE_ID $WEB_IMAGE_ID $CADDY_IMAGE_ID $LIVEKIT_IMAGE_ID" == "$expected_ids" ]] ) \
+  || fail 'target release record does not match the recorded predecessor'
 for key in DATABASE_BACKUP DATABASE_BACKUP_SHA256 PREVIOUS_API_IMAGE_TAG PREVIOUS_API_IMAGE_ID PREVIOUS_WEB_IMAGE_TAG PREVIOUS_WEB_IMAGE_ID PREVIOUS_CADDY_IMAGE_TAG PREVIOUS_CADDY_IMAGE_ID PREVIOUS_LIVEKIT_IMAGE_TAG PREVIOUS_LIVEKIT_IMAGE_ID; do [[ -n "${!key:-}" ]] || fail "record lacks $key"; done
 need_file "$DATABASE_BACKUP"; need_file "$DATABASE_BACKUP.sha256"
 [[ "$(sha256sum "$DATABASE_BACKUP" | awk '{print $1}')" == "$DATABASE_BACKUP_SHA256" ]] || fail 'database backup checksum does not match the recorded transaction checksum'
@@ -100,10 +121,9 @@ token="$(<"$token_file")"; [[ -n "$token" ]] || fail 'smoke token is empty'
 SMOKE_CORE_ONLY=1 SMOKE_NODE_IMAGE="$PREVIOUS_API_IMAGE_TAG" SMOKE_LIVEKIT_TOKEN="$token" \
   "$script_dir/smoke-test.sh" https://meet.babagan.cloud wss://meet.babagan.cloud/rtc
 unset token
+write_current_release "$target_record" "$current"
 if (( recover_pending )); then
   mv "$source_record" "$state_dir/rollback/pending-release.recovered-$stamp.env"
-else
-  target_record="$state_dir/releases/$target.env"; need_file "$target_record"; cp "$target_record" "$current"; chmod 600 "$current"
 fi
 printf 'RESULT=success\nTARGET_RELEASE_SHA=%s\nRECOVERY_SOURCE=%s\nRESTORED_BACKUP=%s\nPRE_ROLLBACK_BACKUP=%s\nCOMPLETED_AT_UTC=%s\n' "$target" "$source_record" "$DATABASE_BACKUP" "$current_backup" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >>"$log"
 chmod 600 "$log"; echo "ROLLBACK SUCCEEDED: $target"; echo "Record: $log"

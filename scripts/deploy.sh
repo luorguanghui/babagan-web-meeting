@@ -24,13 +24,9 @@ while (($#)); do case "$1" in
 [[ "$target_ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || fail 'target IP must be IPv4'
 env_file="${env_file:-$app_dir/infra/.env.production}"; compose_file="$app_dir/infra/docker-compose.yml"; state_dir="$app_dir/var/releases"; backup_dir="$app_dir/var/backups"
 compose() { docker compose --env-file "$env_file" -f "$compose_file" "$@"; }
-# Share a nonblocking transaction lock with scripts/update.sh. This is only
-# a coordination file; baseline checks still precede application mutations.
-need flock
-update_lock_file=${BABAGAN_UPDATE_LOCK_FILE:-/run/lock/babagan-meeting-update.lock}
-(umask 077; : >>"$update_lock_file")
-exec {update_lock_fd}<>"$update_lock_file"
-flock -n "$update_lock_fd" || fail 'another deployment/update is running'
+acquire_release_lock
+[[ ! -e "$state_dir/pending-release.env" ]] || fail 'a previous deployment is pending recovery; run guarded rollback or archive its evidence before another deploy'
+[[ ! -e "$state_dir/update-pending.json" ]] || fail 'an application update is pending recovery; inspect its protected record before full deployment'
 previous="$state_dir/current-release.env"
 previous_sha='' previous_api='' previous_web='' previous_caddy='' previous_livekit=''; previous_api_id='' previous_web_id='' previous_caddy_id='' previous_livekit_id=''
 if (( bootstrap_empty )); then
@@ -44,6 +40,11 @@ else
     running_id="$(docker inspect "babagan-meeting-$service-1" --format '{{.Image}}' 2>/dev/null || true)"
     [[ "$running_id" == "${!image_var}" ]] || fail 'running images differ from the baseline record; use the existing-installation update.sh workflow'
   done
+  if [[ "$sha" == "$previous_sha" ]]; then
+    [[ "$(git -C "$app_dir" rev-parse HEAD)" == "$sha" ]] || fail 'confirmation SHA does not equal checked-out release'
+    echo "Already running $sha; no rebuild or release record change."
+    exit 0
+  fi
 fi
 need docker; need sqlite3; need sha256sum; need getent; need ss; need git; need curl
 . /etc/os-release; [[ "${ID:-}" == debian && ( "${VERSION_ID:-}" == 12* || "${VERSION_ID:-}" == 13* ) ]] || fail 'target must run Debian 12 or Debian 13'
@@ -127,9 +128,8 @@ if (( bootstrap_empty )); then
   [[ -z "$(compose ps -q)" ]] || fail '--bootstrap-empty requires no running managed Compose stack'
 else
   [[ -n "$volume" && -f "$volume/meetings.sqlite" ]] || fail 'a verified baseline API database is required before deployment'
+  require_idle_database "$volume/meetings.sqlite"
 fi
-[[ ! -e "$state_dir/pending-release.env" ]] || fail 'a previous deployment is pending recovery; run guarded rollback or archive its evidence before another deploy'
-[[ ! -e "$state_dir/update-pending.json" ]] || fail 'an application update is pending recovery; inspect its protected record before full deployment'
 # All preflights above are read-only. The first mutation is a checksummed backup.
 umask 077; mkdir -p "$state_dir/releases" "$backup_dir"; chmod 700 "$state_dir" "$state_dir/releases" "$backup_dir"
 backup=''; backup_checksum=''
@@ -154,6 +154,7 @@ pending_tmp="$pending.$$.tmp"
 } >"$pending_tmp"
 chmod 600 "$pending_tmp"; mv "$pending_tmp" "$pending"
 compose pull --policy missing caddy livekit coturn; compose build --pull api web
+if (( ! bootstrap_empty )); then require_idle_database "$volume/meetings.sqlite"; fi
 # One-shot migration: no listening service is started by this command.
 compose run --rm --no-deps api node --input-type=module -e 'import {createDatabase} from "./dist/db/database.js"; import {migrate} from "./dist/db/migrate.js"; const db=createDatabase(process.env.DATABASE_PATH); try { migrate(db); } finally { db.close(); }'
 if (( bootstrap_empty )); then
@@ -201,7 +202,9 @@ services:
   caddy: { image: babagan-meeting-caddy:release-$sha }
   livekit: { image: babagan-meeting-livekit:release-$sha }
 EOF
-chmod 600 "$override"; compose -f "$override" up -d --no-build
+chmod 600 "$override"
+if (( ! bootstrap_empty )); then require_idle_database "$volume/meetings.sqlite"; fi
+compose -f "$override" up -d --no-build
 deadline=$((SECONDS+180)); healthy=0
 while ((SECONDS<deadline)); do
   healthy=1
@@ -221,5 +224,8 @@ record="$state_dir/releases/$sha.env"
  for service in api web caddy livekit; do upper="$(tr '[:lower:]' '[:upper:]' <<<"$service")"; printf '%s_IMAGE_TAG=%s\n' "$upper" "babagan-meeting-$service:release-$sha"; printf '%s_IMAGE_ID=%s\n' "$upper" "$(image_id "$service")"; done
  if (( ! bootstrap_empty )); then printf 'PREVIOUS_RELEASE_SHA=%s\n' "$previous_sha"; printf 'PREVIOUS_API_IMAGE_TAG=%s\n' "$previous_api"; printf 'PREVIOUS_API_IMAGE_ID=%s\n' "$previous_api_id"; printf 'PREVIOUS_WEB_IMAGE_TAG=%s\n' "$previous_web"; printf 'PREVIOUS_WEB_IMAGE_ID=%s\n' "$previous_web_id"; printf 'PREVIOUS_CADDY_IMAGE_TAG=%s\n' "$previous_caddy"; printf 'PREVIOUS_CADDY_IMAGE_ID=%s\n' "$previous_caddy_id"; printf 'PREVIOUS_LIVEKIT_IMAGE_TAG=%s\n' "$previous_livekit"; printf 'PREVIOUS_LIVEKIT_IMAGE_ID=%s\n' "$previous_livekit_id"; fi
 } >"$record"
-chmod 600 "$record"; cp "$record" "$previous"; chmod 600 "$previous"; mv "$pending" "$state_dir/releases/$sha.pending-completed.env"; chmod 600 "$state_dir/releases/$sha.pending-completed.env"
+chmod 600 "$record"
+write_current_release "$record" "$previous"
+mv "$pending" "$state_dir/releases/$sha.pending-completed.env"
+chmod 600 "$state_dir/releases/$sha.pending-completed.env"
 echo "DEPLOY SUCCEEDED: $sha"; echo "Release record: $record"; echo "Backup: $backup"
