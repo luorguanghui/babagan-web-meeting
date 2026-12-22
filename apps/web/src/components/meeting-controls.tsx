@@ -218,7 +218,7 @@ export function MeetingControls(props: MeetingControlsProps) {
             aria-controls={quickPanelId}
             aria-expanded={quickPanel === 'audio'}
             onClick={() => setQuickPanel(quickPanel === 'audio' ? null : 'audio')}
-          >{quickPanel === 'audio' ? <ChevronDown aria-hidden="true" size={16} strokeWidth={2} /> : <ChevronUp aria-hidden="true" size={16} strokeWidth={2} />}</button>
+          ><ChevronUp aria-hidden="true" size={16} strokeWidth={2} /></button>
           {renderQuickPanel('audio')}
         </div>
         <div ref={shareActionsRef} className="meeting-split-control meeting-split-share" data-active={props.screenShareActive ? 'true' : 'false'}>
@@ -241,7 +241,7 @@ export function MeetingControls(props: MeetingControlsProps) {
             aria-controls={quickPanelId}
             aria-expanded={quickPanel === 'share'}
             onClick={() => setQuickPanel(quickPanel === 'share' ? null : 'share')}
-          >{quickPanel === 'share' ? <ChevronDown aria-hidden="true" size={16} strokeWidth={2} /> : <ChevronUp aria-hidden="true" size={16} strokeWidth={2} />}</button>
+          ><ChevronUp aria-hidden="true" size={16} strokeWidth={2} /></button>
           {renderQuickPanel('share')}
         </div>
         {props.onMore && <button ref={props.moreButtonRef} type="button" className="meeting-action meeting-action-more" aria-label={t('controls.more')} onClick={() => { setQuickPanel(null); props.onMore?.(); }}><span className="meeting-action-icon"><Ellipsis aria-hidden="true" size={20} strokeWidth={2} /></span><span className="meeting-action-label">{t('controls.more')}</span></button>}

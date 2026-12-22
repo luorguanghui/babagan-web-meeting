@@ -1,4 +1,5 @@
 import '@testing-library/jest-dom/vitest';
+import { useRef } from 'react';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi, type Mock } from 'vitest';
 
@@ -7,7 +8,62 @@ import { RemoteControlViewer } from '../meeting/remote-control-viewer.js';
 import { ScreenStage } from './screen-stage.js';
 import { AndroidScreenPreview } from '../client/android-screen-preview.js';
 import { NativeScreenPeer } from '../meeting/native-screen-peer.js';
-import { panelCutouts } from './native-screen-surface.js';
+import { panelCutouts, useNativeScreenSurface } from './native-screen-surface.js';
+
+it.each(['fullscreen', 'viewport'])('excludes background chat and controls only during %s playback', async mode => {
+  const setSurface = vi.fn();
+  const peer = Object.assign(new EventTarget(), { setSurface, getStats: async () => new Map() }) as unknown as NativeScreenPeer;
+  function Stage() {
+    const video = useRef<HTMLVideoElement>(null);
+    useNativeScreenSurface(peer, video, 1, () => {});
+    return <main className="meeting-room" data-members-expanded>
+      <section className="screen-stage">
+        <video ref={video} />
+        <button className="screen-stage-fullscreen-exit" />
+      </section>
+      <aside className="meeting-members-sidebar meeting-chat"><textarea defaultValue="draft" /></aside>
+      <div className="meeting-quick-popover" />
+    </main>;
+  }
+  const side = new DOMRect(2170, 103, 390, 1255);
+  const bounds = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+    if (this.matches('video')) return new DOMRect(0, 0, 2560, 1440);
+    if (this.matches('button')) return new DOMRect(2506, 10, 44, 44);
+    if (this.matches('aside')) return side;
+    return new DOMRect(400, 600, 350, 300);
+  });
+  const view = render(<Stage />);
+  const stage = view.container.querySelector('section')!;
+  const last = () => setSurface.mock.calls.at(-1)?.[3];
+  try {
+    expect(last()).toHaveLength(3);
+    const popover = view.container.querySelector<HTMLElement>('.meeting-quick-popover')!;
+    const toggle = (active: boolean) => {
+      if (mode === 'fullscreen') {
+        Object.defineProperty(document, 'fullscreenElement', { configurable: true, value: active ? stage : null });
+        document.dispatchEvent(new Event('fullscreenchange'));
+      } else stage.toggleAttribute('data-fullscreen', active);
+    };
+    toggle(true);
+    await waitFor(() => expect(last()).toEqual([{ x: 2506, y: 10, width: 44, height: 44 }]));
+    toggle(false);
+    await waitFor(() => expect(last()).toContainEqual({ x: 2170, y: 103, width: 390, height: 1255 }));
+    expect(view.container.querySelector('textarea')).toHaveValue('draft');
+    popover.style.setProperty('--meeting-panel-open', '.25');
+    await waitFor(() => expect(last()).toContainEqual({ x: 400, y: 825, width: 350, height: 75 }));
+    popover.style.setProperty('--meeting-panel-open', '0');
+    await waitFor(() => expect(last()).toHaveLength(2));
+    // The strip at the bottom of the popup has not reached the video yet.
+    view.container.querySelector('video')!.getBoundingClientRect = () => new DOMRect(0, 0, 2560, 720);
+    popover.style.setProperty('--meeting-panel-open', '.25');
+    await waitFor(() => expect(setSurface.mock.calls.at(-1)?.[2].height).toBe(720));
+    expect(last()).toHaveLength(2);
+  } finally {
+    Reflect.deleteProperty(document, 'fullscreenElement');
+    view.unmount();
+    bounds.mockRestore();
+  }
+});
 
 it.each(['windows', 'android'] as const)('hides the empty Cloudflare video behind the %s native surface, then restores browser video', platform => {
   vi.stubGlobal('MediaStream', class {});
@@ -87,6 +143,7 @@ it('uses the Android texture overlay only for its own stream and clears it when 
     const { container, rerender } = render(<ScreenStage stream={stream} muted />);
     const video = getVisibleVideo(container);
     expect(video.srcObject).toBeNull();
+    expect(video.closest('.screen-stage')).toHaveAttribute('data-native-playback');
     expect(request).toHaveBeenCalledWith('capture.sender', expect.objectContaining({
       command: { type: 'surface', rect: { x: 12, y: 30, width: 320, height: 180 }, holes: [] }
     }), expect.anything());
@@ -98,6 +155,7 @@ it('uses the Android texture overlay only for its own stream and clears it when 
     const remote = makeStream();
     rerender(<ScreenStage stream={remote} />);
     expect(getVisibleVideo(container).srcObject).toBe(remote);
+    expect(getVisibleVideo(container).closest('.screen-stage')).not.toHaveAttribute('data-native-playback');
   } finally { bounds.mockRestore(); }
 });
 

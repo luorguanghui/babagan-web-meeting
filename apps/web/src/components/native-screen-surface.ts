@@ -42,6 +42,35 @@ function physicalRect(rect: DOMRect, scale: number): NativeSurfaceRect {
   return { x, y, width: Math.round(rect.right * scale) - x, height: Math.round(rect.bottom * scale) - y };
 }
 
+function appendControlCutouts(holes: NativeSurfaceRect[], control: Element, video: NativeSurfaceRect, scale: number, remaining: number) {
+  if (holes.length >= 32 || control.closest('[hidden]')) return;
+  const style = getComputedStyle(control);
+  if (style.visibility === 'hidden' || style.opacity === '0') return;
+  const hole = physicalRect(control.getBoundingClientRect(), scale);
+  if (control.classList.contains('meeting-quick-popover')) {
+    // Match the CSS reveal, keeping the lower edge anchored to the toolbar.
+    const progress = parseFloat(style.getPropertyValue('--meeting-panel-open'));
+    if (Number.isFinite(progress)) {
+      const height = Math.round(hole.height * Math.max(0, Math.min(1, progress)));
+      hole.y += hole.height - height;
+      hole.height = height;
+    }
+  }
+  if (hole.width <= 0 || hole.height <= 0 || hole.x >= video.x + video.width || hole.y >= video.y + video.height
+    || hole.x + hole.width <= video.x || hole.y + hole.height <= video.y) return;
+  const rounded = control.matches('.meeting-quick-popover, .meeting-stage-panel, .chat-lightbox');
+  const bands = rounded
+    ? panelCutouts(hole, parseFloat(style.borderTopLeftRadius) * scale, 32 - holes.length - remaining)
+    : [hole];
+  // Only changes inside the video should cause a native window update.
+  for (const band of bands) {
+    const x = Math.max(video.x, band.x), y = Math.max(video.y, band.y);
+    const width = Math.min(video.x + video.width, band.x + band.width) - x;
+    const height = Math.min(video.y + video.height, band.y + band.height) - y;
+    if (width > 0 && height > 0) holes.push({ x, y, width, height });
+  }
+}
+
 function visibleRect(rect: DOMRect | undefined): rect is DOMRect {
   const scale = window.devicePixelRatio || 1;
   return Boolean(rect && rect.width * scale >= 1 && rect.height * scale >= 1 &&
@@ -90,34 +119,27 @@ export function useNativeScreenSurface(peer: NativeScreenPeer | undefined,
       const element = elementRef.current;
       const box = element?.getBoundingClientRect();
       const scale = window.devicePixelRatio || 1;
-      const visible = visibleRect(box);
+      // Fullscreen leaves the chat, roster and dock laid out underneath the
+      // stage. Their rectangles still intersect the video but are not on top.
+      const layer = element?.closest('.screen-stage[data-fullscreen]') ?? document.fullscreenElement ?? document;
+      const visible = visibleRect(box) && !!element && layer.contains(element);
       const rect = visible ? physicalRect(box, scale) : null;
       const holes: NativeSurfaceRect[] = [];
-      const controls = new Set(visible ? document.querySelectorAll(overlaidControls) : []);
+      const controls = new Set(visible ? layer.querySelectorAll(overlaidControls) : []);
       for (const previous of observed) if (!controls.has(previous)) {
         resize?.unobserve(previous);
         observed.delete(previous);
       }
       if (visible && element && isMoving(element)) schedule();
       let remaining = controls.size;
-      if (visible) for (const control of controls) {
+      if (rect) for (const control of controls) {
         remaining--;
         if (!observed.has(control)) {
           resize?.observe(control);
           observed.add(control);
         }
         if (isMoving(control)) schedule();
-        const style = getComputedStyle(control);
-        if (control.closest('[hidden]') || style.visibility === 'hidden' || style.opacity === '0') continue;
-        const bounds = control.getBoundingClientRect();
-        if (bounds.width > 0 && bounds.height > 0 && bounds.right > box.left
-          && bounds.left < box.right && bounds.bottom > box.top && bounds.top < box.bottom) {
-          const hole = physicalRect(bounds, scale);
-          if (hole.width <= 0 || hole.height <= 0 || holes.length >= 32) continue;
-          const rounded = control.matches('.meeting-quick-popover, .meeting-stage-panel, .chat-lightbox');
-          if (rounded) holes.push(...panelCutouts(hole, parseFloat(style.borderTopLeftRadius) * scale, 32 - holes.length - remaining));
-          else holes.push(hole);
-        }
+        appendControlCutouts(holes, control, rect, scale, remaining);
       }
       const level = volumeRef.current;
       const key = JSON.stringify([rect, holes, level]);
@@ -138,6 +160,7 @@ export function useNativeScreenSurface(peer: NativeScreenPeer | undefined,
     updateVolume.current = schedule;
     layout();
     window.addEventListener('resize', schedule);
+    document.addEventListener('fullscreenchange', schedule);
     document.addEventListener('scroll', schedule, true);
     document.addEventListener('transitionrun', schedule);
     document.addEventListener('animationstart', schedule);
@@ -148,6 +171,7 @@ export function useNativeScreenSurface(peer: NativeScreenPeer | undefined,
       resize?.disconnect();
       updateVolume.current = undefined;
       window.removeEventListener('resize', schedule);
+      document.removeEventListener('fullscreenchange', schedule);
       document.removeEventListener('scroll', schedule, true);
       document.removeEventListener('transitionrun', schedule);
       document.removeEventListener('animationstart', schedule);

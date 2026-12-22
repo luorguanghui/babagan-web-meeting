@@ -318,6 +318,17 @@ describe('grouped meeting settings', () => {
 
 
 describe('split microphone and share quick controls', () => {
+  it.each(['Audio and devices', 'Screen sharing settings'])('keeps one chevron during open, close and reversal of %s', name => {
+    render(<MeetingControls {...baseProps} includeSettings={false} />);
+    const trigger = screen.getByRole('button', { name });
+    const icon = trigger.querySelector('svg');
+    expect(icon).not.toBeNull();
+    for (const expanded of [true, false, true]) {
+      fireEvent.click(trigger);
+      expect(trigger).toHaveAttribute('aria-expanded', String(expanded));
+      expect(trigger.querySelector('svg')).toBe(icon);
+    }
+  });
   it.each(['reconnecting', 'disconnected'] as const)('allows stopping but not starting capture while %s', connection => {
     const onMicrophoneToggle = vi.fn(), onScreenShareToggle = vi.fn();
     const props = { ...baseProps, connection, onMicrophoneToggle, onScreenShareToggle };

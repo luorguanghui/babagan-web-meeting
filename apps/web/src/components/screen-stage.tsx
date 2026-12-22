@@ -646,7 +646,7 @@ export function ScreenStage({
     aria-label={t('screen.stage')}
     data-orientation={sourceAspectRatio >= 1 ? 'landscape' : 'portrait'}
     data-pip={pipKind ?? undefined}
-    data-native-playback={surface ? true : undefined}
+    data-native-playback={surface || preview ? true : undefined}
     data-fullscreen={isFullscreen || undefined}
     data-mobile-remote-controls={mobileControls || undefined}
     data-viewport-fullscreen={viewportFullscreen || undefined}

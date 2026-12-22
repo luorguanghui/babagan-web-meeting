@@ -163,6 +163,12 @@
 }
 
 /* Neutral Hover & Expanded Chevron */
+.meeting-room .meeting-action-chevron > svg {
+  transform: rotate(0deg);
+  transition: transform 180ms cubic-bezier(.22,.7,.25,1);
+}
+.meeting-room .meeting-action-chevron[aria-expanded='true'] > svg { transform: rotate(180deg); }
+
 .meeting-room.meeting-room .meeting-controls .meeting-split-share[data-active='false'] > button:hover:not(:disabled),
 .meeting-room.meeting-room .meeting-controls .meeting-primary-actions > .meeting-action-more:hover:not(:disabled),
 .meeting-room.meeting-room .meeting-controls .meeting-action-chevron[aria-expanded='true']:not([data-active='true']) {
@@ -205,38 +211,44 @@
   background-clip: padding-box;
   isolation: isolate;
   scale: 1;
-  transition: opacity 145ms ease-out, translate 175ms cubic-bezier(.2,.75,.25,1);
+  transition: opacity 165ms ease-out, translate 220ms cubic-bezier(.2,.75,.25,1), scale 220ms cubic-bezier(.2,.75,.25,1);
 }
 
 .meeting-room.meeting-room .meeting-controls .meeting-quick-popover[data-state='exiting'] {
-  translate: 0 5px;
-  transition-duration: 125ms;
+  translate: 0 9px;
+  scale: .98;
+  transition-duration: 155ms;
 }
 @starting-style {
   .meeting-room.meeting-room .meeting-controls .meeting-quick-popover[data-state='open'] {
     opacity: 0;
-    translate: 0 7px;
+    translate: 0 12px;
+    scale: .975;
   }
 }
 
-/* Native playback sits above the page. Keep the opaque rounded edge and the
-   native clip stationary while the contents move on the compositor. */
+/* A native surface covers the WebView. Reveal the opaque panel and its
+   matching cutout together, without resizing or reflowing the settings. */
+@property --meeting-panel-open {
+  syntax: '<number>';
+  inherits: false;
+  initial-value: 1;
+}
 .meeting-room.meeting-room:has(.screen-stage[data-native-playback]) .meeting-controls .meeting-quick-popover[data-state] {
   opacity: 1;
   translate: none;
-  transition: none;
+  scale: none;
+  --meeting-panel-open: 1;
+  clip-path: inset(calc(100% - var(--meeting-panel-open) * 100%) 0 0 round 18px);
+  transition: --meeting-panel-open 230ms cubic-bezier(.2,.72,.22,1);
 }
-@media (prefers-reduced-motion: no-preference) {
-  .meeting-room:has(.screen-stage[data-native-playback]) .meeting-quick-popover > .meeting-settings-grid {
-    transition: opacity 130ms ease-out, translate 160ms cubic-bezier(.2,.75,.25,1);
-  }
-  .meeting-room:has(.screen-stage[data-native-playback]) .meeting-quick-popover[data-state='exiting'] > .meeting-settings-grid {
-    opacity: .35; translate: 0 4px; transition-duration: 110ms;
-  }
-  @starting-style {
-    .meeting-room:has(.screen-stage[data-native-playback]) .meeting-quick-popover > .meeting-settings-grid {
-      opacity: .35; translate: 0 6px;
-    }
+.meeting-room.meeting-room:has(.screen-stage[data-native-playback]) .meeting-controls .meeting-quick-popover[data-state='exiting'] {
+  --meeting-panel-open: 0;
+  transition: --meeting-panel-open 165ms cubic-bezier(.4,0,.7,.4);
+}
+@starting-style {
+  .meeting-room.meeting-room:has(.screen-stage[data-native-playback]) .meeting-controls .meeting-quick-popover[data-state='open'] {
+    --meeting-panel-open: 0;
   }
 }
 @media (prefers-reduced-motion: reduce) {
