@@ -6,12 +6,12 @@
 
 | 运行项 | 已核验版本或入口 | 构建提交 |
 | --- | --- | --- |
-| Web | `/assets/index-CluYzqcF.js` | `9a91b63e14cd8cfe169a9ddf0b241ec2c72e260b` |
+| Web | `/assets/index-zy9QioAC.js` | `259cc78da81d6f207e0d086d34d84982599cb973` |
 | API | 会议、聊天、个人设备信令和 IPv4 地址见证 | `9a91b63e14cd8cfe169a9ddf0b241ec2c72e260b` |
 | Windows 稳定渠道 | [0.1.97](https://meet.babagan.cloud/downloads/clients/windows/0.1.97/BabaganClientSetup-0.1.97.exe)，发布序号 98 | `259cc78da81d6f207e0d086d34d84982599cb973` |
 | Android 稳定渠道 | [0.1.23](https://meet.babagan.cloud/downloads/clients/android/0.1.23/Babagan.apk)，版本码和发布序号均为 24 | `915beb26a41bc27271c938516bfc17d6c2f6af0b` |
 
-杭州主机的安装目录为 `/opt/babagan-web-meeting`。本轮 Web 发布记录位于 `var/releases/update-20261222T065517Z-2658584/release.json`。运行容器的镜像 ID 和 Compose 文件链、`var/releases/current-update.json` 中的 `serviceCommits`、公开站点实际加载的脚本需要相互匹配。仅配置变更可复用镜像，应再查生效环境和单独的配置变更记录。
+杭州主机的安装目录为 `/opt/babagan-web-meeting`。本轮 Web 发布记录位于 `var/releases/update-20261222T094556Z-2707336/release.json`。运行容器的镜像 ID 和 Compose 文件链、`var/releases/current-update.json` 中的 `serviceCommits`、公开站点实际加载的脚本需要相互匹配。仅配置变更可复用镜像，应再查生效环境和单独的配置变更记录。
 
 - [生产健康检查](https://meet.babagan.cloud/health/ready)覆盖数据库和 LiveKit API。媒体端口、远控和共享声音单独验收。
 - [Windows 发布证明](https://meet.babagan.cloud/downloads/clients/windows-current/release-proof.json)和[Android 发布证明](https://meet.babagan.cloud/downloads/clients/android-current/release-proof.json)用于定位构建。对两个渠道分别用仓库固定的公钥验证 `stable.json` 和 `release-manifest.json`，再对比安装包摘要。更新时同步本表，其他手册引用本表。

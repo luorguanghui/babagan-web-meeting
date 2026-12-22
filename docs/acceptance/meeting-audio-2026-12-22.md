@@ -34,6 +34,6 @@
 
 ## 配套网页
 
-17:40（香港时间）已在杭州生产机校验同一提交的全部 45 个网页文件。新入口为 `/assets/index-zy9QioAC.js`，SHA-256 为 `c9c8c5d0502065bcd831478471fa75aa2fa2c181c29cd0b863052671bac8d0da`。当时有一场会议正在进行，服务器一次性任务 `babagan-web-audio-259cc78-idle.service` 每 15 秒检查会议状态，最多等待 24 小时，无开放会议后执行 `--web-only` 更新。保留 API 提交 `9a91b63e14cd8cfe169a9ddf0b241ec2c72e260b`。
+杭州生产机校验了同一提交的全部 45 个网页文件。2026-12-22 17:45:54（香港时间），服务器确认会议结束，启动 `--web-only` 更新。17:46:41 发布器完成验收，状态为 `deployed-and-verified`。API 保留提交 `9a91b63e14cd8cfe169a9ddf0b241ec2c72e260b`，五项服务健康，Cloudflare SFU API 检查通过。
 
-运行日志位于服务器 `/root/babagan-release-097.vfjPxn/web.log`。核验时对照 `var/releases/current-update.json` 中的服务提交、公网入口和容器摘要。网页上线以正式发布器完成验收后写入的记录为准。
+公网入口 `/assets/index-zy9QioAC.js` 的 SHA-256 为 `c9c8c5d0502065bcd831478471fa75aa2fa2c181c29cd0b863052671bac8d0da`，与容器及本机构建一致。公网样式 `/assets/index-DaVSvZqc.css` 与本地一致。服务器记录位于 `/opt/babagan-web-meeting/var/releases/update-20261222T094556Z-2707336/release.json`，同目录保留 `rollback.sh`。
