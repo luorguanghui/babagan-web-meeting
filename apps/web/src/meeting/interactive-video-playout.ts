@@ -41,10 +41,11 @@ export class InteractiveVideoPlayout {
     if (this.active !== active) this.reset(active);
     const current = health.inboundVideo;
     const skew = health.videoLeadMs;
-    // A positive value means picture leads sound. The last displayed video
-    // frame and last audio block are sampled at different instants.
+    // Native control keeps a short Opus reserve across repair transitions.
+    // Allow a one-frame change when switching to immediate video, but still
+    // back off on larger drift, missing samples or sound leading the picture.
     const aligned = skew !== undefined && skew >= (this.applied ? -40 : -30)
-      && skew <= (this.applied ? 75 : 50);
+      && skew <= (this.applied ? 90 : 70);
     if (health.path !== 'direct' || !health.pairId || !current
       || (this.withAudio && !aligned)
       || current.jitterMs === undefined || current.jitterMs > 10) {

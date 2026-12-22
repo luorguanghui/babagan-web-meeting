@@ -461,7 +461,7 @@ describe('p2p viewer controller', () => {
     expect(pc.remoteDescription?.sdp).toContain('a=ssrc:100 msid:babagan-screen screen-video');
     active = true;
     controller.controlPlayoutChanged();
-    expect([video.jitterBufferTarget, audio.jitterBufferTarget]).toEqual([0, 0]);
+    expect([video.jitterBufferTarget, audio.jitterBufferTarget]).toEqual([0, 60]);
     active = false;
     controller.controlPlayoutChanged();
     expect([video.jitterBufferTarget, audio.jitterBufferTarget]).toEqual([100, 100]);

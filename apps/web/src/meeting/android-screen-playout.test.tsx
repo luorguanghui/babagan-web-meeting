@@ -42,11 +42,17 @@ function fixture(policy?: ScreenPlayout) {
 }
 
 describe('Android meeting playout', () => {
+  it('does not delay dragging to match the entire audio reserve', () => {
+    const { tick, video, audio } = fixture(new ScreenPlayout(true));
+    for (let i = 0; i < 9; i++) tick(3, 65, 1000, true, true);
+    expect([video.jitterBufferTarget, audio.jitterBufferTarget]).toEqual([0, 60]);
+  });
+
   it('bounds drag compensation and clears it immediately on grant and release', () => {
     const { tick, video, audio, playout, lag } = fixture(new ScreenPlayout());
     expect([video.jitterBufferTarget, audio.jitterBufferTarget]).toEqual([100, 100]);
     playout.setControl(true, 5000);
-    expect([video.jitterBufferTarget, audio.jitterBufferTarget]).toEqual([0, 0]);
+    expect([video.jitterBufferTarget, audio.jitterBufferTarget]).toEqual([0, 60]);
     for (let i = 0; i < 5; i++) tick(48, 60, 1000, true, true);
     lag(200, 0);
     const previous = video.jitterBufferTarget!;
@@ -64,7 +70,7 @@ describe('Android meeting playout', () => {
     const { tick, audio, video, playout } = fixture(new ScreenPlayout());
     tick(60, 60, 1000, true, true);
     tick(60, 60, 1000, true, true, 60);
-    expect([video.jitterBufferTarget, audio.jitterBufferTarget]).toEqual([48, 48]);
+    expect([video.jitterBufferTarget, audio.jitterBufferTarget]).toEqual([48, 60]);
     // A frame that arrived late must not immediately undo the repair margin.
     for (let n = 1; n <= 4; n++) tick(110, 60, 1000, true, true, 60);
     expect(video.jitterBufferTarget).toBeGreaterThanOrEqual(48);
@@ -72,6 +78,18 @@ describe('Android meeting playout', () => {
     expect([video.jitterBufferTarget, audio.jitterBufferTarget]).toEqual([140, 140]);
     tick(60, 60, 8000, true, false, 60);
     expect([video.jitterBufferTarget, audio.jitterBufferTarget]).toEqual([100, 100]);
+  });
+
+  it('keeps an Opus reserve when the audio track joins after control has started', () => {
+    const { playout, video } = fixture(new ScreenPlayout(true));
+    playout.setControl(true, 1000);
+    const audio = { track: { kind: 'audio' }, jitterBufferTarget: 23 };
+    playout.attach(audio as RTCRtpReceiver);
+    expect([video.jitterBufferTarget, audio.jitterBufferTarget]).toEqual([0, 60]);
+    playout.missingSample(1500);
+    expect(audio.jitterBufferTarget).toBe(60);
+    playout.reset();
+    expect(audio.jitterBufferTarget).toBe(23);
   });
 
   it('reduces excess video wait in bounded steps, leaving Opus alone', () => {

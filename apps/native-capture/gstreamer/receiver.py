@@ -19,13 +19,12 @@ import rs_fec
 TWCC_FEEDBACK_INTERVAL_MS = 250
 RTCP_REPORT_INTERVAL_MS = 55
 PLAYOUT_LATENCY_MS = 100
-CONTROL_AV_MS = 45
-CONTROL_VIDEO_LEAD_MS = 16
+CONTROL_REORDER_MS = 45
 CONTROL_REPAIR_MS = 80
-# Received frames share the audio clock. The RTP deadline is only for a
-# missing packet; a complete frame need not wait for that entire deadline.
-CONTROL_PRESENT_MS = 22
-CONTROL_REPAIR_PRESENT_MS = 48
+# One refresh of video slack during repair. Opus needs room for the RTP
+# deadline, a 20 ms lookahead packet and device scheduling even during input.
+CONTROL_REPAIR_PRESENT_MS = 16
+CONTROL_AUDIO_PRESENT_MS = 80
 # Repair deadlines and presentation waits share the same timeline. Never
 # add the two budgets together. The queue holds the longest wait plus 30 ms.
 VIEW_REPAIR_MS = 208
@@ -177,12 +176,13 @@ class VideoPlayoutClock:
         self.audio = None
         self.audio_lead = 0
         self.scheduled_lead = 0
-        self.video_lead = 0
+        self.controlling = False
         self.paired_limit_ms = MAX_VIDEO_CLOCK_WAIT_MS
         self.wait_limit_ms = MAX_VIDEO_CLOCK_WAIT_MS
         self.decoded_lead = None
         self.presentation = FrameTiming()
         self.last_audio_latency = None
+        self.next_pcm_pts = None
         self.refill_target = None
         queue.get_static_pad('sink').add_probe(gst.PadProbeType.BUFFER, self.observe_decoded_frame)
         queue.get_static_pad('src').add_probe(gst.PadProbeType.BUFFER, self.schedule_frame)
@@ -206,22 +206,48 @@ class VideoPlayoutClock:
         self.decoded_lead = self.frame_lead(pad, info)
         return self.gst.PadProbeReturn.OK
 
-    def set_paired_mode(self, audio, limit_ms, lead_ms):
-        if (self.audio is audio and self.paired_limit_ms <= CONTROL_REPAIR_PRESENT_MS < limit_ms
-                and self.clocks_match()):
-            # Resume viewing from the live PCM position, including a control
-            # timing update still in flight on the video streaming thread.
-            self.applied_offset = audio.get_ts_offset()
-            self.refill_target = self.applied_offset
-        elif self.audio is not audio or limit_ms <= CONTROL_REPAIR_PRESENT_MS:
+    def set_paired_mode(self, audio, limit_ms, controlling):
+        if self.audio is audio and self.controlling and not controlling and self.clocks_match():
+            # Refill from the current video position, not the later PCM
+            # position. Once video catches up, refill at the pace of audio.
+            self.refill_target = audio.get_ts_offset()
+        elif self.audio is not audio or controlling:
             self.refill_target = None
         self.paired_limit_ms = limit_ms
-        self.video_lead = lead_ms * self.gst.MSECOND
+        self.controlling = controlling
         if self.audio is not audio:
             self.audio = audio
             self.last_audio_latency = None
-            audio.get_static_pad('sink').add_probe(self.gst.PadProbeType.BUFFER, self.schedule_audio)
-        self.sink.set_ts_offset(self.applied_offset - self.video_lead)
+            self.next_pcm_pts = None
+            pad = audio.get_static_pad('sink')
+            pad.add_probe(self.gst.PadProbeType.BUFFER, self.align_control_pcm)
+            pad.add_probe(self.gst.PadProbeType.BUFFER, self.schedule_audio)
+        self.sink.set_ts_offset(self.applied_offset)
+
+    def align_control_pcm(self, _pad, info):
+        # A burst can reset the short RTP jitter clock even when every Opus
+        # sample is present. Follow the decoded sample count through a short
+        # correction, including one still settling when control is released.
+        gst = self.gst
+        expected = self.next_pcm_pts
+        if not self.controlling and expected is None:
+            return gst.PadProbeReturn.OK
+        buf = info.get_buffer()
+        pts, duration = buf.pts, buf.duration
+        self.next_pcm_pts = None
+        if pts == gst.CLOCK_TIME_NONE or duration in (0, gst.CLOCK_TIME_NONE):
+            return gst.PadProbeReturn.OK
+        if expected is not None and not buf.has_flags(gst.BufferFlags.DISCONT):
+            delta = pts - expected
+            step = min(duration // 20, gst.MSECOND // 2)
+            if step < abs(delta) <= PLAYOUT_LATENCY_MS * gst.MSECOND:
+                pts = expected + (step if delta > 0 else -step)
+                adjusted = buf.copy_deep()
+                adjusted.pts = pts
+                info.set_buffer(adjusted)
+        if self.controlling or pts != buf.pts:
+            self.next_pcm_pts = pts + duration
+        return gst.PadProbeReturn.OK
 
     def clocks_match(self):
         # The PCM pad may be blocked for one presentation window. Larger
@@ -239,28 +265,29 @@ class VideoPlayoutClock:
         self.audio_lead = max(0, lead)
         previous = audio.get_ts_offset()
         offset = self.applied_offset if self.refill_target is None else self.refill_target
-        # During ordinary viewing only the PCM thread retimes the device. A short
-        # video PTS excursion must not move the live WASAPI write position.
-        # Keep remote control's coordinated low-latency mode unchanged.
-        passive = self.paired_limit_ms > CONTROL_REPAIR_PRESENT_MS and not self.shared_discontinuity()
-        if passive and abs(self.scheduled_lead - self.audio_lead) > 20 * gst.MSECOND:
-            offset = min(0, self.wait_limit_ms * gst.MSECOND - latency - self.audio_lead)
-        if not self.clocks_match():
+        # A video backlog or a switch between immediate display and repair
+        # must not advance the audio device's write position.
+        limit = (CONTROL_AUDIO_PRESENT_MS if self.controlling else self.wait_limit_ms) * gst.MSECOND
+        if self.controlling or (not self.shared_discontinuity()
+                                and abs(self.scheduled_lead - self.audio_lead) > 20 * gst.MSECOND):
+            offset = min(0, limit - latency - self.audio_lead)
+        # A video-only jump during input must still allow compensation for
+        # a change in pipeline latency on the unshifted audio track.
+        if not self.clocks_match() and (not self.controlling or self.audio_lead > SYNC_VIDEO_QUEUE_MS * gst.MSECOND):
             # Keep the same origin across buffers. Re-anchoring every buffer
             # would add another full wait after each blocking audio write.
             margin = AUDIO_REORDER_MS * gst.MSECOND
-            limit = self.wait_limit_ms * gst.MSECOND
             if -margin <= lead + latency + previous <= limit + margin:
                 return gst.PadProbeReturn.OK
             offset = min(0, limit - latency - self.audio_lead)
-        if passive and self.last_audio_latency is not None:
+        if self.last_audio_latency is not None and not self.shared_discontinuity():
             # Pipeline latency can change when the *video* repair budget
             # changes. Keep the effective PCM deadline continuous, then
-            # slew by at most 1 ms per block. Real discontinuities re-anchor.
+            # slew by at most 1 ms per block (2 ms when draining on grant).
             effective = previous + self.last_audio_latency
             change = offset + latency - effective
             if abs(change) <= SYNC_VIDEO_QUEUE_MS * gst.MSECOND:
-                step = gst.MSECOND
+                step = (2 if self.controlling and change < 0 else 1) * gst.MSECOND
                 offset = effective + max(-step, min(step, change)) - latency
         # The first preroll buffer may precede latency negotiation. Slewing
         # from zero would leave only 1 ms for the first live block.
@@ -284,9 +311,15 @@ class VideoPlayoutClock:
             # the newest decoded frame before the decoded queue can overflow.
             latency = self.sink.get_latency()
             if latency != self.gst.CLOCK_TIME_NONE:
-                self.wait_limit_ms = min(self.paired_limit_ms, self.wait_limit_ms + VIDEO_CLOCK_RESTORE_STEP_MS)
                 lead = max(0, self.frame_lead(pad, info) or 0, self.decoded_lead or 0)
                 self.scheduled_lead = lead
+                limit = self.paired_limit_ms
+                if self.controlling and limit:
+                    # Only in clocked repair, absorb up to one extra frame
+                    # when picture timestamps lead PCM by over two frames.
+                    excess = (lead - self.audio_lead) // self.gst.MSECOND - 2 * CONTROL_REPAIR_PRESENT_MS
+                    limit += max(0, min(CONTROL_REPAIR_PRESENT_MS, excess))
+                self.wait_limit_ms = min(limit, self.wait_limit_ms + VIDEO_CLOCK_RESTORE_STEP_MS)
                 offset = -max(0, lead + latency - self.wait_limit_ms * self.gst.MSECOND)
                 if self.refill_target is not None:
                     # While the queue refills, let audio pace the transition.
@@ -296,7 +329,7 @@ class VideoPlayoutClock:
                             and abs(offset - audio_offset) <= self.gst.MSECOND):
                         self.refill_target = None
                     else:
-                        self.refill_target = offset
+                        self.refill_target = max(offset, audio_offset)
                         offset = min(offset, audio_offset)
         elif not self.sink.get_sync():
             self.wait_limit_ms = 0
@@ -315,11 +348,9 @@ class VideoPlayoutClock:
                 wait = lead + self.sink.get_latency() - self.sink.get_render_delay()
                 offset = -max(0, wait - self.wait_limit_ms * self.gst.MSECOND)
         if offset != self.applied_offset:
-            self.sink.set_ts_offset(offset - self.video_lead)
+            self.sink.set_ts_offset(offset)
             self.applied_offset = offset
-            if (self.audio is not None and (self.paired_limit_ms <= CONTROL_REPAIR_PRESENT_MS
-                    or self.shared_discontinuity())
-                    and self.clocks_match()):
+            if self.audio is not None and not self.controlling and self.shared_discontinuity():
                 self.audio.set_ts_offset(offset)
         return self.gst.PadProbeReturn.OK
 
@@ -908,7 +939,7 @@ class Receiver:
 
     def paired_latency(self):
         if self.interactive_playout:
-            return CONTROL_AV_MS
+            return CONTROL_REORDER_MS
         if self.remote_control_active:
             return CONTROL_REPAIR_MS
         return PLAYOUT_LATENCY_MS
@@ -928,12 +959,9 @@ class Receiver:
         if self.audio_output is None:
             self.video_clock.paired_limit_ms = limit
             return
-        # The viewer enables the lead only after sustained healthy, aligned
-        # samples. Losing control or timing evidence removes it immediately.
         if self.remote_control_active:
-            limit = CONTROL_PRESENT_MS if self.interactive_playout else CONTROL_REPAIR_PRESENT_MS
-        lead = CONTROL_VIDEO_LEAD_MS if self.interactive_playout and self.remote_control_active else 0
-        self.video_clock.set_paired_mode(self.audio_output, limit, lead)
+            limit = 0 if self.interactive_playout else CONTROL_REPAIR_PRESENT_MS
+        self.video_clock.set_paired_mode(self.audio_output, limit, self.remote_control_active)
 
     def configure_video_playout(self):
         if self.video is None or self.video_input_queue is None or self.video_output_queue is None:
@@ -941,7 +969,7 @@ class Receiver:
             return False
         # A synced video sink would turn the RTX repair budget into a delay
         # on every decoded frame, even on a healthy link with no missing RTP.
-        immediate = self.interactive_playout and self.audio_output is None
+        immediate = self.interactive_playout
         # Complete frames present on arrival in immediate mode. Reserve extra
         # time only for RTP gap repair and limit the queue ahead of the decoder.
         entry = self.jitter.get(self.video_ssrc)
@@ -975,10 +1003,8 @@ class Receiver:
         # A repaired frame may arrive after its normal interactive deadline.
         # Allow that existing repair margin when deciding whether to drop it.
         late_ms = 25 if self.remote_control_active else VIEW_LATE_MS
-        if self.audio_output is not None and self.remote_control_active:
-            presentation = CONTROL_PRESENT_MS if self.interactive_playout else CONTROL_REPAIR_PRESENT_MS
-            repair_deadline = CONTROL_AV_MS if self.interactive_playout else VIEW_REPAIR_MS
-            late_ms += repair_deadline - presentation
+        if self.audio_output is not None and self.remote_control_active and not immediate:
+            late_ms += VIEW_REPAIR_MS - CONTROL_REPAIR_PRESENT_MS
         # A near-immediate sink deadline is not a decoder throughput limit.
         # Upstream QoS can discard otherwise complete 60 fps decoder input.
         # The leaky decoded queue and the sink still discard stale output.
@@ -1058,8 +1084,13 @@ class Receiver:
             # A burst beyond the jitter deadline can reset the Opus PTS even
             # with no sequence gap. Use the normal viewing budget, never the
             # extended video RTX wait. Keep control and adaptive SFU deadlines.
-            audio_jitter.set_property('drop-on-latency', True)
-            audio_limit = AUDIO_REORDER_MS if self.remote_control_active or self.sfu_playout else PLAYOUT_LATENCY_MS
+            # During control, leave burst eviction to the bounded downstream
+            # queue. A hard 45 ms cap here can discard valid reordered packets
+            # without ever sending a gap event to the Opus decoder.
+            audio_jitter.set_property('drop-on-latency', not self.remote_control_active)
+            audio_limit = AUDIO_REORDER_MS if self.sfu_playout else PLAYOUT_LATENCY_MS
+            if self.remote_control_active:
+                audio_limit = CONTROL_REORDER_MS
             audio_latency = min(latency, audio_limit)
             if audio_jitter.get_property('latency') != audio_latency:
                 audio_jitter.set_property('latency', audio_latency)

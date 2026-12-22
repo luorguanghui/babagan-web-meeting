@@ -20,7 +20,8 @@ type Anchor = { audio: Source; video: Source; differenceMs: number };
 const initialVideoMs = 60;
 const minimumVideoMs = 30;
 const maximumVideoMs = 300;
-const controlVideoLeadAllowanceMs = 40;
+const controlAudioMs = 60;
+const controlVideoLeadAllowanceMs = 55;
 const controlVideoLimitMs = 70;
 const controlSyncRecoveryLimitMs = 170;
 
@@ -80,7 +81,13 @@ export class AndroidScreenPlayout {
     this.lateVideo = 0;
     this.extraAudio = false;
     this.setTarget(ms);
-    this.setAudioTarget(ms);
+    this.setAudioTarget(this.audioBudget);
+  }
+
+  // With separate RTP clocks the picture can go straight to the screen.
+  // Keep three Opus packets of slack across video repair transitions.
+  private get audioBudget() {
+    return this.active ? controlAudioMs : this.budget ?? this.originalAudio;
   }
 
   private setAudioTarget(ms: number | null) {
@@ -97,7 +104,7 @@ export class AndroidScreenPlayout {
       this.setAudioTarget(this.originalAudio);
       this.audio = receiver;
       this.originalAudio = receiver.jitterBufferTarget;
-      if (this.budget !== undefined) this.setAudioTarget(this.budget);
+      if (this.budget !== undefined) this.setAudioTarget(this.audioBudget);
       return;
     }
     this.restoreVideo();
@@ -215,7 +222,7 @@ export class AndroidScreenPlayout {
   private restoreAudio(): void {
     this.lateVideo = 0;
     if (!this.extraAudio || !this.audio) return;
-    try { this.audio.jitterBufferTarget = this.budget ?? this.originalAudio; } catch { /* Receiver already closed. */ }
+    this.setAudioTarget(this.audioBudget);
     this.extraAudio = false;
   }
 

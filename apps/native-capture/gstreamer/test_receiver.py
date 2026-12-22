@@ -200,10 +200,7 @@ class ReceiverTests(unittest.TestCase):
         gaps = [b - a - duration for (a, duration), (b, _) in zip(pcm, pcm[1:])]
         self.assertLess(max(gaps), gst.MSECOND)
 
-    def test_a_burst_of_in_order_opus_packets_does_not_jump_the_pcm_clock(self):
-        rx = self.screen_with_audio(opus=True)
-        gst = rx.gst
-
+    def opus_burst(self, gst):
         def batch(_pad, info):
             # A short stall makes five consecutive packets arrive together.
             # Only arrival times move. Sequence and RTP sample clocks are intact.
@@ -215,7 +212,57 @@ class ReceiverTests(unittest.TestCase):
                 info.set_buffer(buf)
             return gst.PadProbeReturn.OK
 
-        self.play_opus(rx, batch, latency_ms=150, until_ms=650, lost=0)
+        return batch
+
+    def test_a_burst_of_in_order_opus_packets_does_not_jump_the_pcm_clock(self):
+        rx = self.screen_with_audio(opus=True)
+        self.play_opus(rx, self.opus_burst(rx.gst), latency_ms=150, until_ms=650, lost=0)
+
+    def test_control_does_not_turn_an_opus_burst_into_a_skip(self):
+        rx = self.screen_with_audio(opus=True)
+        rx.command({'type': 'interactive-playout', 'enabled': True, 'active': True})
+        self.play_opus(rx, self.opus_burst(rx.gst), latency_ms=150, until_ms=650, lost=0)
+
+    def test_control_pcm_survives_a_clock_correction_and_release_but_preserves_real_discontinuities(self):
+        rx = self.screen_with_audio()
+        gst = rx.gst
+        rx.command({'type': 'interactive-playout', 'enabled': True, 'active': True})
+        pcm, shifted, resume, done = [], Event(), Event(), Event()
+
+        def shift(_pad, info):
+            buf = info.get_buffer().copy_deep()
+            if len(pcm) == 11:
+                shifted.set()
+                resume.wait(3)
+            if 8 <= len(pcm) < 12:
+                buf.pts += 78 * gst.MSECOND
+            if len(pcm) == 20:
+                buf.pts += 500 * gst.MSECOND
+                buf.set_flags(gst.BufferFlags.DISCONT)
+            info.set_buffer(buf)
+            return gst.PadProbeReturn.OK
+
+        def observe(_pad, info):
+            buf = info.get_buffer()
+            pcm.append((buf.pts, buf.duration))
+            if len(pcm) == 21:
+                done.set()
+            return gst.PadProbeReturn.OK
+
+        rx.pipeline.get_by_name('sound').get_static_pad('src').add_probe(gst.PadProbeType.BUFFER, shift)
+        rx.audio_output.get_static_pad('sink').add_probe(gst.PadProbeType.BUFFER, observe)
+        self.addCleanup(rx.pipeline.set_state, gst.State.NULL)
+        rx.pipeline.set_latency(150 * gst.MSECOND)
+        self.assertNotEqual(rx.pipeline.set_state(gst.State.PLAYING), gst.StateChangeReturn.FAILURE)
+        try:
+            self.assertTrue(shifted.wait(3))
+            rx.command({'type': 'interactive-playout', 'enabled': False, 'active': False})
+        finally:
+            resume.set()
+        self.assertTrue(done.wait(3))
+        errors = [abs(b - a - duration) for (a, duration), (b, _) in zip(pcm, pcm[1:])]
+        self.assertLessEqual(max(errors[:19]), gst.MSECOND)
+        self.assertGreater(errors[19], 450 * gst.MSECOND)
 
     def test_video_repair_does_not_evict_good_opus_packets_after_loss(self):
         rx = self.screen_with_audio(opus=True)
@@ -250,7 +297,55 @@ class ReceiverTests(unittest.TestCase):
         offset = clock.audio.set_ts_offset.call_args.args[0]
         self.assertEqual(240 * gst.MSECOND + offset, 150 * gst.MSECOND)
 
-    def test_interactive_screen_and_audio_share_the_same_clock_at_lower_latency(self):
+    def test_control_video_and_repair_switches_cannot_retime_the_pcm_cursor(self):
+        rx = self.screen_with_audio()
+        clock, gst = rx.video_clock, rx.gst
+        clock.sink = Mock()
+        clock.audio = rx.audio_output = Mock()
+        offset = 0
+        clock.audio.get_ts_offset.side_effect = lambda: offset
+
+        def adjust(value):
+            nonlocal offset
+            offset = value
+
+        clock.audio.set_ts_offset.side_effect = adjust
+        clock.frame_lead = Mock(return_value=0)
+        previous = None
+        for enabled, active, latency, video_lead in (
+                (False, False, 150, 0), (False, True, 240, 0),
+                (True, True, 180, 70), (False, True, 240, 300),
+                (False, True, 268, 120), (True, True, 180, 0)):
+            rx.command({'type': 'interactive-playout', 'enabled': enabled, 'active': active})
+            clock.audio.get_latency.return_value = clock.sink.get_latency.return_value = latency * gst.MSECOND
+            clock.decoded_lead = video_lead * gst.MSECOND
+            for _ in range(90):
+                before = offset
+                clock.schedule_frame(None, None)
+                self.assertEqual(offset, before)
+                clock.schedule_audio(None, None)
+                effective = offset + latency * gst.MSECOND
+                if previous is not None:
+                    self.assertLessEqual(abs(effective - previous), 2 * gst.MSECOND)
+                previous = effective
+            if active:
+                self.assertGreaterEqual(effective, 70 * gst.MSECOND)
+                self.assertLessEqual(effective, 90 * gst.MSECOND)
+
+    def test_control_repair_only_spends_an_extra_frame_on_large_video_clock_lead(self):
+        rx = self.screen_with_audio()
+        clock, gst = rx.video_clock, rx.gst
+        clock.sink = Mock()
+        clock.sink.get_latency.return_value = 200 * gst.MSECOND
+        clock.frame_lead = Mock(return_value=0)
+        rx.command({'type': 'interactive-playout', 'enabled': False, 'active': True})
+        for lead, expected in ((0, 16), (15, 16), (54, 32), (120, 32), (0, 16)):
+            clock.decoded_lead = lead * gst.MSECOND
+            for _ in range(10):
+                clock.schedule_frame(None, None)
+            self.assertEqual((lead + 200) * gst.MSECOND + clock.applied_offset, expected * gst.MSECOND)
+
+    def test_interactive_video_can_present_immediately_while_audio_stays_clocked(self):
         receiver = self.screen_with_audio()
         pipeline, gst = receiver.pipeline, receiver.gst
         decoded, waits, presented = {}, [], []
@@ -274,16 +369,15 @@ class ReceiverTests(unittest.TestCase):
             self.assertNotEqual(pipeline.set_state(gst.State.PLAYING), gst.StateChangeReturn.FAILURE)
             sleep(.5)
             receiver.command({'type': 'interactive-playout', 'enabled': True, 'active': True})
-            sleep(.3)
+            sleep(1.3)
             start = len(waits)
             audio = receiver.audio_output.get_property('stats').get_value('rendered')
             sleep(.6)
             self.assertGreaterEqual(len(waits) - start, 24)
-            self.assertTrue(receiver.video.get_sync())
+            self.assertFalse(receiver.video.get_sync())
             self.assertFalse(receiver.video.get_property('qos'))
-            self.assertLess(median(waits[start:]), .035)
-            self.assertEqual(receiver.audio_output.get_ts_offset() - receiver.video.get_ts_offset(), 16 * gst.MSECOND)
-            self.assertLess(abs(median(video_phase[-20:]) - median(audio_phase[-12:])), .025)
+            self.assertLess(median(waits[start:]), .008)
+            self.assertLess(abs(median(video_phase[-20:]) - median(audio_phase[-12:])), .100)
             self.assertTrue(receiver.audio_output.get_sync())
             self.assertGreater(receiver.audio_output.get_property('stats').get_value('rendered'), audio)
             last = len(waits) - 1
@@ -292,10 +386,12 @@ class ReceiverTests(unittest.TestCase):
             sleep(1.8)
             self.assertGreater(len(waits) - last, 80)
             self.assertLess(max(b - a for a, b in zip(presented[last:], presented[last + 1:])), .090)
-            self.assertLess(median(waits[-10:]), .065)
-            self.assertLess(abs(median(video_phase[-20:]) - median(audio_phase[-12:])), .025)
+            self.assertLess(median(waits[-10:]), .030)
+            self.assertLess(abs(median(video_phase[-20:]) - median(audio_phase[-12:])), .090)
             receiver.command({'type': 'interactive-playout', 'enabled': False, 'active': False})
-            self.assertEqual(receiver.audio_output.get_ts_offset(), receiver.video.get_ts_offset())
+            sleep(2)
+            self.assertTrue(receiver.video.get_sync())
+            self.assertLess(abs(median(video_phase[-20:]) - median(audio_phase[-12:])), .025)
             self.assertTrue(receiver.video.get_property('qos'))
         finally:
             pipeline.set_state(gst.State.NULL)
@@ -448,7 +544,7 @@ class ReceiverTests(unittest.TestCase):
         clock.schedule_frame(None, None)
         self.assertEqual(clock.applied_offset, -3000 * gst.MSECOND)
         audio = gst.ElementFactory.make('fakesink')
-        clock.set_paired_mode(audio, 150, 0)
+        clock.set_paired_mode(audio, 150, False)
         clock.frame_lead.return_value = 0
         clock.schedule_audio(None, None)
         self.assertEqual(audio.get_ts_offset(), 0)
@@ -480,8 +576,8 @@ class ReceiverTests(unittest.TestCase):
         video.set_property.assert_any_call('latency', 208)
         self.assertTrue(receiver.control_rtp_repair)
         video.set_property.assert_any_call('rtx-retry-timeout', 24)
-        audio.set_property.assert_any_call('latency', 80)
-        self.assertEqual(receiver.video_clock.paired_limit_ms, 48)
+        audio.set_property.assert_any_call('latency', 45)
+        self.assertEqual(receiver.video_clock.paired_limit_ms, 16)
         receiver.fec_decoder.get_property.return_value = False
         receiver.command({'type': 'interactive-playout', 'enabled': False, 'active': False})
         video.set_property.assert_any_call('latency', 100)
@@ -748,7 +844,7 @@ class ReceiverTests(unittest.TestCase):
         receiver.configure_audio_playout()
         receiver.audio_ssrc = 43
         receiver.configure_video_playout()
-        receiver.video.set_property.assert_called_with('sync', True)
+        receiver.video.set_property.assert_called_with('sync', False)
         video_buffer.set_property.assert_any_call('latency', 45)
         audio_buffer.set_property.assert_any_call('latency', 45)
         audio_buffer.set_property.assert_any_call('do-lost', True)
@@ -761,7 +857,7 @@ class ReceiverTests(unittest.TestCase):
         video_buffer.set_property.assert_any_call('latency', 80)
         receiver.video.set_property.assert_called_with('sync', True)
         receiver.video_input_queue.set_property.assert_called_with('max-size-time', 80_000_000)
-        audio_buffer.set_property.assert_any_call('latency', 80)
+        audio_buffer.set_property.assert_any_call('latency', 45)
 
         video_buffer.set_property.reset_mock()
         receiver.command({'type': 'interactive-playout', 'enabled': False, 'active': False})
