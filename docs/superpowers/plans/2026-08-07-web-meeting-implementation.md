@@ -1,5 +1,7 @@
 # Web Meeting Implementation Plan
 
+> 首版历史计划，记录单房和当时的 LiveKit、部署设计。当前功能与安装分别见[产品需求](../../01-product-requirements.md)及[部署与运维](../../04-deployment-and-operations.md)。
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** 在现有 2 核 2 GiB Debian 12 服务器上实现并部署一个单房间、最多 5 人、全员自由开麦、单人 1080p30/60 屏幕及电脑音频共享的网页会议系统。

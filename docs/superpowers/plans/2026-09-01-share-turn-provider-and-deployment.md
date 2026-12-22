@@ -1,5 +1,7 @@
 # 共享级 TURN 提供商选择与新服务器部署 Implementation Plan
 
+> 2026 年 9 月历史实施计划。正文中的目标、DNS、旧代理模式和双 TURN 冒烟只对应当时迁移。当前三条业务记录采用 DNS only，TURN 使用服务器 coturn。现行步骤见[跨主机迁移](../../runbooks/server-migration.md)、[部署与运维](../../04-deployment-and-operations.md)和[发布记录](../../runbooks/deployment-record.md)。
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** 在新建的 Debian 13 ECS 上部署 Babagan，并让共享者在每次开始屏幕共享前选择服务器 coturn 或 Cloudflare TURN，同时保证共享双方使用同一 provider。

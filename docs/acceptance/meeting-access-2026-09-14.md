@@ -1,5 +1,7 @@
 # 会议链接访问故障：2026-09-14
 
+> 这是 2026-09-14 的访问故障与 DNS 切换记录。后续部署守卫已改用 meet、rtc、turn 三条 DNS-only 记录，见[防火墙证据检查](../../scripts/firewall-attestation.sh)和[跨主机迁移](../runbooks/server-migration.md)。
+
 ## 故障证据
 
 - 用户报告会议开启一段时间后，新设备打开会议链接缓慢或显示 Cloudflare Host 错误，最近发生于当天午后。
@@ -17,7 +19,7 @@
 - Cloudflare 控制台保存完成；独立 DNS-over-HTTPS 查询返回源站 A 记录、TTL 300 秒；服务器解析及 HTTPS 访问确认直连，健康检查约 0.13 秒。
 - rtc、turn 仍使用原先的 DNS only 记录；媒体服务配置没有变化。
 - 这意味着会议域名不再经过 Cloudflare 的代理安全与缓存功能；应用鉴权和 HTTPS 保留。
-- 旧文档、`firewall-attestation.sh` 和完整部署流程中的 `meet proxied` 检查仍是旧方案。后续完整部署须先更新并验证相应证据检查，不应为通过旧检查而恢复橙云。
+- 当时旧文档和 `firewall-attestation.sh` 仍要求 `meet proxied`，与此次 DNS-only 调整冲突。后来部署流程和证据检查已按三个业务域名均为 DNS-only 修订。
 
 ## 独立的客户端重试缺陷
 

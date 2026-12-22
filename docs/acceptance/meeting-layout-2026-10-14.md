@@ -1,5 +1,7 @@
 # 会议页布局验收（2026-10-14）
 
+> 尺寸来自 2026-10-14 的隔离布局场景。后来的共享态使用占满可用空间的舞台，见[现行布局样式](../../apps/web/src/pages/meeting-room-layout.css)。跨设备媒体质量按[现行验收计划](../05-test-and-acceptance.md)重新取证。
+
 本次从 GitHub main 的 `ebcdc9ce72bdffe64f1f44b4c2bf56e259bc6357` 开始，保留现有配色、导航和媒体流程。
 
 - 桌面无共享时：768px 最大宽度、300px 高的居中空态。

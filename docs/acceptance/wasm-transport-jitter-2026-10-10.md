@@ -1,5 +1,7 @@
 # WASM 发送节奏与接收统计调查
 
+> 这是 2026-10-10 软件编码 DataChannel 的发送节奏调查。末段的无重传说明仅适用于当时的媒体通道。后续原生 DataChannel 的受限补包见 [NVENC 关键帧与补包](nvenc-keyframe-repair.md)，Windows RTP 见 [原生 RTP 指南](../runbooks/gstreamer-native-rtp.md)。
+
 日期：2026-10-10。
 
 ## 现象与证据

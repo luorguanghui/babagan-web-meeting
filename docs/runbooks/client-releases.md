@@ -4,13 +4,32 @@
 
 ## 当前版本与安装
 
-截至 2026-12-09（香港时间），Windows 稳定版为 **0.1.74（发布序号 75）**，Android 稳定版为 **0.1.13（发布序号 14）**。Web 可以独立部署，客户端主窗口加载站点最新页面。以后发布时从各自公网签名清单读取当前序号，再分配更高序号与新版本号。 [Windows 安装包](https://meet.babagan.cloud/downloads/clients/windows/0.1.74/BabaganClientSetup-0.1.74.exe) · [Android APK](https://meet.babagan.cloud/downloads/clients/android/0.1.13/Babagan.apk) · [现网构建交接](babagan-handoff.md#接手基线)
+[稳定版号、发布序号与构建提交](babagan-handoff.md#接手基线)统一在交接页维护。安装使用[官网当前版本](https://meet.babagan.cloud/#downloads)。准备新版本前重新核对目标渠道的公网签名清单，不能仅从源码版本或下方历史序号递推。
 
-如需同步更新 Windows 高权限远控服务和 Agent，在受控端退出客户端后运行完整安装器，勾选安装高权限远控服务并按提示确认 UAC。更新后检查受控端授权、远控端输入和本地停止。
+| 变更 | 如何生效 | 如何验证 |
+| --- | --- | --- |
+| Web 界面、播放策略与音频工作线程 | 网页重新加载，客户端重新打开会议页面 | 对照首页入口哈希和实际加载的静态资源 |
+| Windows GStreamer、UDP 引擎、宿主桥接 | 下载并应用签名更新，在空闲状态重启 | 核对实际运行的客户端版本、收发器及媒体路径 |
+| Windows 高权限服务、Agent、安全桌面采集 | 已安装服务按组件修订值判断升级，需用户确认 UAC。首次启用可使用客户端入口或完整安装器 | 检查服务状态、安装回执、用户拒绝后的普通桌面操作及停止授权 |
+| Android 原生采集、系统权限、画中画 | 安装同签名的 APK，按系统提示确认 | 核对版本码、投屏授权、音频路由和画中画 |
+
+Windows 的 `serviceRevision` 标识服务组件。已安装服务的修订值与随包值不同且版本更旧时，当前客户端在普通桌面、健康检查完成且空闲后可以请求升级。同一修订值会记录自动尝试，取消后可使用客户端中的“更新 UAC/管理员远控服务”再次操作。安装损坏或需更改 WebRTC UDP 防火墙选项时使用完整安装器。只更新播放器时，服务版本号可以保持原值。实现见 [Client.cs](../../apps/desktop/windows/Client.cs)、[PrivilegedProtocol.cs](../../apps/desktop/windows/PrivilegedProtocol.cs)。
+
+### 近期发布索引
+
+| 版本 | 主要改动 |
+| --- | --- |
+| Windows 0.1.93 | 校准共享 Opus 采集时间，限制单轨异常校时。[复现与验证](../acceptance/meeting-audio-2026-12-16.md) |
+| Windows 0.1.91–0.1.92 及配套 Web | 麦克风增强、共享音画播放保护、会议远控拖动延迟 |
+| Windows 0.1.89–0.1.90、Android 0.1.14 | 客户端导航和浮层、Android 画中画、Windows 物理接口选择 |
+| Windows 0.1.85–0.1.88 | 已装服务的协同升级、GPU 安全桌面采集、输入调度和丢包恢复 |
+| Windows 0.1.75–0.1.83 | 原生视频 RS-FEC 与 RTX、丢包反馈、播放队列和权限切换；中间版本含回退，以现行实现为准 |
+
+以下早期记录用于追溯，旧版下载可能已按保留策略下线。恢复旧行为仍要用新版本号和更高序号重新发布。
 
 ### Windows 0.1.74 和 0.1.73 发布记录
 
-Windows 0.1.74（序号 75）构建于 `3844037b4f762998222ec31f00f9396ec8e9950c`。Windows 原生 RTP 接收端每 150 ms 汇总 TWCC 反馈，减少画面快速变化时乱序包导致的误降码率。适用场景包括会议屏幕共享和个人远控，传输覆盖 P2P 直连与 TURN 中继。观看端更新后重启客户端并重新连接。 [媒体链路与复测结果](gstreamer-native-rtp.md#windows-0174-的接收端拥塞反馈)
+Windows 0.1.74（序号 75）构建于 `3844037b4f762998222ec31f00f9396ec8e9950c`。Windows 原生 RTP 接收端每 150 ms 汇总 TWCC 反馈，减少画面快速变化时乱序包导致的误降码率。适用场景包括会议屏幕共享和个人远控，传输覆盖 P2P 直连与 TURN 中继。观看端更新后重启客户端并重新连接。 [媒体链路与复测结果](gstreamer-native-rtp.md#windows-0174-的历史拥塞反馈)
 
 Windows 0.1.73（序号 74）构建于 `8b1feaa92a1ba1b004e8c554953f64b01961575a`，恢复原生画面的独立远控光标与接收统计，并依据完整交付窗口帮助 NVENC 从短暂拥塞中恢复。 [Windows 0.1.73 安装包](https://meet.babagan.cloud/downloads/clients/windows/0.1.73/BabaganClientSetup-0.1.73.exe)
 
@@ -158,11 +177,11 @@ sudo docker compose --env-file infra/.env.production "${compose_files[@]}" \
 ## 构建和签名 Windows 下一版本
 
 1. 更新 `apps/desktop/windows/Package.cs` 的 `Version`，同步 `AssemblyInfo.cs` 的三个程序集版本字段。
-2. 提交源码并在干净检出中构建。读取 `windows-current/stable.json`，选择比线上更大的 `sequence`。再次发布前以线上清单为准。
+2. 提交源码并在干净检出中构建。用可信公钥验证 `windows-current/stable.json`。选择高于该渠道当前值的新版本号和发布序号 `sequence`，并用同一序号构建和签名。
 3. 在配置了现有 Windows 签名私钥的发布机运行。构建和签名使用同一个序号。Windows 单独发布所需的两份软件包由 Windows 安装器构建脚本生成。
 
 ```powershell
-$releaseSequence = 38
+$releaseSequence = [int](Read-Host '输入已核对的 Windows 发行序号')
 ./scripts/prepare-gstreamer-runtime.ps1
 ./scripts/build-desktop-client.ps1 -Sequence $releaseSequence -GStreamerRuntime output/gstreamer-portable
 node scripts/prepare-client-release.mjs --windows-only --sequence $releaseSequence `
@@ -173,10 +192,10 @@ node scripts/prepare-client-release.mjs --windows-only --sequence $releaseSequen
 
 ## 构建和签名 Android 下一版本
 
-在 `apps/android/app/build.gradle` 增加 `versionName` 和 `versionCode`，提交后从干净检出构建。从 `android-current/stable.json` 读取线上发布序号，并选用更大的序号。0.1.7 使用发布序号 8。以下命令示例在 Android 签名机运行。
+在 `apps/android/app/build.gradle` 增加 `versionName` 和 `versionCode`，提交后从干净检出构建。用 Android 可信公钥验证 `android-current/stable.json`，确认新 APK 的 `versionCode` 高于旧安装，并为签名清单选择高于该渠道当前值的发布序号。在 Android 签名机运行以下命令。
 
 ```powershell
-$releaseSequence = 8
+$releaseSequence = [int](Read-Host '输入已核对的 Android 发行序号')
 $signingRoot = Join-Path $env:LOCALAPPDATA 'Babagan/signing'
 ./scripts/build-android-client.ps1 -Configuration Release `
   -SigningStore (Join-Path $signingRoot 'babagan-release.p12') `
@@ -189,7 +208,7 @@ node scripts/prepare-client-release.mjs --android-only --sequence $releaseSequen
 
 ## 服务器验证与发布
 
-将完整目录上传到公开下载目录之外的暂存区，例如 `/opt/babagan-web-meeting/var/client-staging/windows-9`。服务器需要 Python 3.10+ 和 `openssl`。上传使用归档时，先与本地 SHA-256 比对，再解包到暂存区。
+将完整目录上传到公开下载目录之外的暂存区，选择本次发布对应的绝对暂存目录。服务器需要 Python 3.10+ 和 `openssl`。上传使用归档时，先与本地 SHA-256 比对，再解包到暂存区。
 
 首次部署后若只有 `current-release.env`，使用该记录确认的本机检出及其配套公钥，直到首次增量更新写入 `current-update.json`。已有增量发布时按下面的命令定位可信源码。
 
@@ -198,12 +217,14 @@ node scripts/prepare-client-release.mjs --android-only --sequence $releaseSequen
 ```bash
 python3 --version
 openssl version
+read -r -p '本次 Windows 发布暂存目录的绝对路径: ' client_staging
+test -d "$client_staging"
 release_source="$(sudo python3 -c 'import json,pathlib; r=json.load(open("/opt/babagan-web-meeting/var/releases/current-update.json")); print(pathlib.Path(r["rollbackScript"]).parent / "source")')"
-sudo python3 "$release_source/scripts/publish-client-release.py" /opt/babagan-web-meeting/var/client-staging/windows-9 \
+sudo python3 "$release_source/scripts/publish-client-release.py" "$client_staging" \
   --windows-only --public-key "$release_source/scripts/windows-update-public-key.json" \
   --downloads-root /opt/babagan-web-meeting/var/downloads --dry-run
 
-sudo python3 "$release_source/scripts/publish-client-release.py" /opt/babagan-web-meeting/var/client-staging/windows-9 \
+sudo python3 "$release_source/scripts/publish-client-release.py" "$client_staging" \
   --windows-only --public-key "$release_source/scripts/windows-update-public-key.json" \
   --downloads-root /opt/babagan-web-meeting/var/downloads
 ```
@@ -220,7 +241,7 @@ sudo python3 "$release_source/scripts/publish-client-release.py" /opt/babagan-we
 
 每个 HTTP 清单文件单独原子替换。即使请求在切换期间读到不同批次的索引和更新清单，各自引用的软件包也已经落盘。发布目录应使用支持硬链接和原子替换的文件系统，例如 Debian 本机文件系统。
 
-发布后通过官网取回 `windows-current/stable.json` 和 `release-manifest.json` 验签，核对版本与发布序号。对 ZIP 和 EXE 发出 HTTP HEAD 请求，检查下载地址返回成功且 `Content-Length` 与签名发布清单一致。打开主页确认 Windows 按钮指向新安装器。例行验收不再下载完整制品复算 SHA-256。客户端检查更新后，可在空闲时观察下载和版本切换。持久下载卷支持软件包发布后直接对外提供，主页代码变更按网页部署流程另行上线。
+发布后通过官网取回 `windows-current/stable.json` 和 `release-manifest.json` 验签，核对版本与发布序号。对 ZIP 和 EXE 发出 HTTP HEAD 请求，检查下载地址返回成功且 `Content-Length` 与签名发布清单一致。打开主页确认 Windows 按钮指向新安装器。HTTP HEAD 证明路径可获取及长度一致。上传制品的哈希和签名由发布器核对，客户端实际更新时按签名清单验证内容。需要单独证明公开下载字节时，从官网完整下载对应制品并核对 SHA-256。用实际客户端在空闲时验证下载、安装和重启后的版本。持久下载卷支持软件包发布后直接对外提供，主页代码变更按网页部署流程另行上线。
 
 每次更新验收通过后清理本机暂存与生成文件。按平台和渠道保留当前及上一份已验签的发布归档。[本机清理步骤](local-cleanup.md)
 

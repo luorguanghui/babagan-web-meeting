@@ -3,6 +3,8 @@
 日期：2026-08-11（Asia/Hong_Kong）
 验证分支：`feature/p2p-screen-share-hybrid`
 
+这是首版 P2P 加固的历史验收。当前测试入口及上线门槛见[测试与验收](../05-test-and-acceptance.md)。
+
 ## 自动化结果
 
 | 验证 | 结果 | 证据范围 |
@@ -21,13 +23,13 @@
 
 ## 本地浏览器证据的边界
 
-本地 Playwright 使用编译期 `VITE_E2E_FAKE_LIVEKIT=true`，只把 LiveKit SDK 的发布/取消发布副作用替换为成功结果，以保留“LiveKit 发布成功后才启动 P2P”的生产顺序。P2P 信令、offer/answer/ICE、候选选择、RTP、视频解码、`media-ready` 与浏览器播放均为 Chrome/Edge 之间的真实回环 WebRTC。
+本地 Playwright 使用编译期 `VITE_E2E_FAKE_LIVEKIT=true`，只把 LiveKit SDK 的发布/取消发布副作用替换为成功结果，以保留 2026-08-11 当时版本“LiveKit 发布成功后才启动 P2P”的顺序。当前 LiveKit 屏幕发布由观看端显式请求触发。P2P 信令、offer/answer/ICE、候选选择、RTP、视频解码、`media-ready` 与浏览器播放均为 Chrome/Edge 之间的真实回环 WebRTC。
 
 没有 `E2E_BASE_URL` 时，依赖真实 LiveKit 连接与参与者事件的容量、麦克风和主持人 Playwright 用例会明确跳过；指向部署环境后必须重新运行且不得使用假发布标志。
 
-## 尚未执行的生产验收
+## 当时尚未执行的生产验收
 
-以下项目不能由本机回环或假 LiveKit 证明，部署前仍是必做项：
+以下项目记录当时留待生产环境的验收范围：
 
 1. 在目标服务器使用固定的 LiveKit Server v1.11.0 digest，执行更新后的 `scripts/smoke-test.sh`，核对已认证 STUN 响应及跨站 WebSocket 403。
 2. Chrome 与 Edge 跨两个真实公网/NAT 环境验证 host/srflx 直连、CGNAT/禁 UDP 回退及首帧无黑屏交接。

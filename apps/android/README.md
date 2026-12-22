@@ -1,8 +1,10 @@
 # Babagan Android client
 
-Android 8.0+ (API 26), targeting API 36. Version 0.1.13 opens `https://meet.babagan.cloud/client?clientVersion=0.1.13` by default. Trusted meeting deep links keep their original URL. AndroidX WebKit exposes the `BabaganAndroid` bridge to the trusted meeting origin and native handlers require the main frame. The WebView runs the meeting UI. A packaged native worker handles UDP for negotiated enhanced P2P sessions.
+Android 8.0+ (API 26), targeting API 36. The default entry point is `https://meet.babagan.cloud/client?clientVersion=<versionName>`. The host reads `BuildConfig.VERSION_NAME` from the installed APK. Check [app/build.gradle](app/build.gradle) for the source version and the [signed release baseline](../../docs/runbooks/babagan-handoff.md) for the published build. Trusted meeting deep links keep their original URL. AndroidX WebKit exposes the `BabaganAndroid` bridge to the trusted meeting origin and native handlers require the main frame. The WebView runs the meeting UI. A packaged native worker handles UDP for negotiated enhanced P2P sessions.
 
 Babagan binds its Android app process to a validated physical network that Android permits. It prefers the system's physical default and can switch to another available Ethernet, Wi-Fi, or cellular network. The embedded WebView uses that binding for new connections, and signed update requests use the selected `Network` directly. If direct access is unavailable, the startup page waits and the updater reports the connection error. An active meeting keeps its current page and can reconnect as a permitted network becomes available. Android enforces its VPN and lockdown policy on the binding. [Android network binding](https://developer.android.com/reference/android/net/ConnectivityManager#bindProcessToNetwork(android.net.Network)) · [Android VPN policy](https://developer.android.com/develop/connectivity/vpn#bypass_vpn) · [Chromium WebView architecture](https://chromium.googlesource.com/chromium/src/+/show/main/android_webview/docs/architecture.md)
+
+The meeting page supplies the WebView playout policy. Record the web entry asset, WebView version and APK together when testing audio/video synchronization, picture-in-picture, drag latency and control release. The [Android acceptance checklist](../../docs/runbooks/android-client-testing.md) covers each case.
 
 ## Build
 
@@ -26,6 +28,10 @@ Debug builds include unit tests and Android lint by default. Release build:
 ```
 
 Android `apksigner` reads the signing password from the specified file. The build bundles `scripts/android-update-public-key.json` as an APK asset and records its key ID alongside the Android signing certificate fingerprint in `release.json`. Keep the current APK signing key for subsequent upgrades and increment both `versionCode` and `versionName` in `app/build.gradle`.
+
+## Android 0.1.15
+
+[Release record and device checks](../../docs/acceptance/android-native-screen-2026-12-20.md). With the matching web client, P2P screen sharing uses per-viewer native WebRTC senders. Auto tries the device's advertised H.265 then H.264, with NACK and RTX checked on both descriptions. Browser encoding remains available as a fallback. The on-device connection still supplies preview and alternative upload paths. The service can attach the approved Android 10+ playback track directly, independently of the meeting microphone. The notification can request mute, never unmute.
 
 ## Capture and privacy
 

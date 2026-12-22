@@ -1,6 +1,8 @@
 # Cloudflare SFU、连续共享与 Worker 发布记录
 
-## 当前部署
+> 这份发布记录对应 2026-10-10 的 `e88a22b`。11 月 3 日已引入 API 到 Worker 的 Bearer 鉴权，网关模式需要配套配置 `CLOUDFLARE_SFU_GATEWAY_URL` 和 `CLOUDFLARE_SFU_GATEWAY_TOKEN`。回滚时核对 API 和 Worker 的鉴权兼容性。见 [SFU 网关安全迁移](sfu-gateway-security-2026-11-03.md)和[部署与运维](../04-deployment-and-operations.md)。
+
+## 2026-10-10 的部署
 
 - 应用代码：`e88a22bdba5792336e62550cd9033e50aeafde69`，2026-10-10 21:54:44 香港时间完成部署验证。
 - 发布目录：`/opt/babagan-web-meeting/var/releases/update-20261010T135316Z-3791978`。
@@ -17,9 +19,9 @@ CLOUDFLARE_SFU_GATEWAY_URL=https://p2p.babagan.cloud/api/sfu
 P2P_TURN_PROVIDER=coturn
 ```
 
-当前生产环境不再包含 `CLOUDFLARE_SFU_APP_ID` / `CLOUDFLARE_SFU_APP_SECRET`。应用后端调用现有 Worker 的会话路径，不发送服务器 Authorization header；Worker 自己提供已有的 SFU 凭证。浏览器只访问项目的已认证接口，媒体仍直接连接 Cloudflare SFU。没有部署或修改 Worker 代码；也未删除账户中的旧 SFU 应用。
+当次发布的生产环境不再包含 `CLOUDFLARE_SFU_APP_ID` / `CLOUDFLARE_SFU_APP_SECRET`。应用后端调用现有 Worker 的会话路径，当时不发送服务器 Authorization header；Worker 自己提供已有的 SFU 凭证。浏览器只访问项目的已认证接口，媒体仍直接连接 Cloudflare SFU。没有部署或修改 Worker 代码；也未删除账户中的旧 SFU 应用。
 
-直连模式仍可通过成对设置 App ID/Secret、清空 gateway 来启用。部署检查验证当前实际选择的模式，不能使用原 Cloudflare TURN 的豁免跳过检查。
+当时可通过成对设置 App ID/Secret、清空 gateway 启用直连模式。部署检查验证当前实际选择的模式，不能使用原 Cloudflare TURN 的豁免跳过检查。
 
 ## 修复与证据
 

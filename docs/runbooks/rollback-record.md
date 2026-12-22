@@ -4,7 +4,7 @@ This file describes guarded recovery. It is not evidence that a rollback was exe
 
 ## One-click update rollback
 
-For releases made by `scripts/update.sh`, use the release directory and `rollback.sh` referenced by `var/releases/current-update.json` or `var/releases/update-pending.json`. This restores the actual previous API/web image IDs and Compose chain. It does not replace the SQLite database. Retain the protected database backup and inspect migration compatibility before deciding on any database restoration. A failed update keeps its pending record until the operator has verified recovery and archived it.
+For releases made by `scripts/update.sh`, use the release directory and `rollback.sh` referenced by `var/releases/current-update.json` or `var/releases/update-pending.json`. This restores the actual previous image IDs for the updated API and/or Web services with the recorded Compose chain. It does not replace the SQLite database. Retain the protected database backup and inspect migration compatibility before deciding on any database restoration. A failed update keeps its pending record until the operator has verified recovery and archived it.
 
 Do not use an older `current-release.env` to recover an installation changed by one-click updates or release overlays. The rest of this runbook applies to the guarded full-deployment `.env` records.
 
@@ -12,23 +12,23 @@ Do not use an older `current-release.env` to recover an installation changed by 
 
 Confirm all of these first:
 
-- The target is the direct predecessor named by the current release record, or the candidate SHA named by a bootstrap-pending record.
+- Select the recovery record first. A committed release or an ordinary pending deployment names a direct predecessor. A bootstrap-pending record names the failed candidate.
 - The confirmation argument repeats exactly the same full 40-character lowercase SHA.
 - The production env file is mode 600 and Compose configuration validates.
-- The database backup and checksum sidecar exist and match the recorded checksum.
-- Every predecessor image tag resolves to the immutable image ID recorded in the release/pending record.
+- When there is a predecessor, verify its recorded database backup and checksum sidecar. An empty bootstrap uses the recorded volume identity and transaction marker.
+- When there is a predecessor, verify that each image tag resolves to the recorded immutable ID.
 - The smoke token file is non-empty, mode 600, and not expired. Generate a fresh token from the current API image before rollback if necessary.
-- If the failed or current deployment had Cloudflare credentials configured, preserve the deployment-smoke evidence showing default, explicit `coturn`, and explicit `cloudflare` ICE checks before changing state.
+- Preserve the failed release output, including the authenticated coturn ICE and any configured Cloudflare SFU API check, before changing state.
 - There is no active meeting or planned destructive migration window.
 
-A stale smoke-token file can make the core-only RTC check fail even when LiveKit is healthy. The normal deployment smoke creates a temporary meeting and signs a fresh Token, and may also run explicit `SMOKE_REQUESTED_TURN_PROVIDER=coturn|cloudflare` ICE checks when Cloudflare credentials are present, but rollback consumes the supplied file directly.
+Full rollback consumes the supplied smoke token directly, so confirm it remains valid. The core-only check covers the SPA, health, authenticated LiveKit WebSocket and blocked public TCP ports. Record authenticated coturn ICE, any configured SFU API check and actual media separately when verifying the recovered installation. Normal deployment smoke obtains a new token from a disposable meeting.
 
 ## Roll back a committed release
 
-The current release record must name the requested SHA as its direct predecessor:
+The current release record must name the requested SHA as its direct predecessor. Run from the confirmed installation directory. The examples below use `/opt/babagan-web-meeting`.
 
 ~~~bash
-cd /opt/babagan-meeting
+cd /opt/babagan-web-meeting
 TARGET_SHA='<current-release.env 中的 PREVIOUS_RELEASE_SHA>'
 sudo bash scripts/rollback.sh \
   --target-release-sha "$TARGET_SHA" \
@@ -46,14 +46,18 @@ The script:
 6. Runs core-only smoke, including authenticated RTC WebSocket verification.
 7. Updates current-release.env only after health and smoke pass, then writes a mode-600 rollback log.
 
-If health or smoke fails, leave the additional backup and logs intact and recover from the additional backup after review.
+A health or smoke failure can leave the predecessor images running against the restored database while the release record remains unchanged. The script retains the pre-rollback database, backup and logs. Keep the site in maintenance, identify the authoritative data and choose the image and database recovery together before reopening writes. [Recovery procedure](../04-deployment-and-operations.md#6-回滚备份与恢复)
+
+## Recover a pending full deployment
+
+When `pending-release.env` represents an ordinary full deployment, take `PREVIOUS_RELEASE_SHA` from that pending record. Use the same full-rollback arguments above and add `--recover-pending-deploy`. A successful recovery archives that pending record. Confirm the recovered services and release state before reopening writes.
 
 ## Recover a failed empty-server bootstrap
 
 Use this only when var/releases/pending-release.env has RECORD_STATE=bootstrap-pending and the candidate volume/marker still matches the recorded Compose ownership. The target SHA is the failed candidate, not a predecessor:
 
 ~~~bash
-cd /opt/babagan-meeting
+cd /opt/babagan-web-meeting
 FAILED_SHA='<pending-release.env 中的 CANDIDATE_SHA>'
 sudo bash scripts/rollback.sh \
   --recover-pending-deploy \
@@ -85,15 +89,15 @@ Online SQLite backup:
 ~~~bash
 sudo bash scripts/backup.sh \
   /var/lib/docker/volumes/babagan-meeting_api-data/_data/meetings.sqlite \
-  /opt/babagan-meeting/var/backups 7
+  /opt/babagan-web-meeting/var/backups 7
 ~~~
 
 Verified restore creates a new file and never replaces the live database:
 
 ~~~bash
 sudo bash scripts/restore.sh \
-  /opt/babagan-meeting/var/backups/meetings-<UTC>.sqlite \
-  /opt/babagan-meeting/var/restore
+  /opt/babagan-web-meeting/var/backups/meetings-<UTC>.sqlite \
+  /opt/babagan-web-meeting/var/restore
 ~~~
 
-Review checksum and PRAGMA integrity_check before any explicit file swap in a stopped-API maintenance window.
+Review the checksum and `PRAGMA integrity_check` before any explicit file swap in a stopped-API maintenance window. For cross-host DNS rollback, use the [migration procedure](server-migration.md#验收与失败回退) to identify the authoritative database and prevent both sites from taking writes.

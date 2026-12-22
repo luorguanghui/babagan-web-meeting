@@ -1,5 +1,7 @@
 # P2P Production Hardening Implementation Plan
 
+> 历史加固实施计划。当时的直连限制、常驻 SFU 和发布步骤已演变。当前见[P2P 设计](../../07-p2p-screen-share-design.md)、[部署与运维](../../04-deployment-and-operations.md)和[验收](../../05-test-and-acceptance.md)。
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Make P2P screen sharing production-safe by using supported STUN configuration, verified direct-media readiness, a persistent LiveKit safety net, seamless fallback, strict WebSocket origin checks, lifecycle cleanup, and privacy-safe diagnostics.
@@ -500,7 +502,7 @@ Use `P2P_STUN_URLS=stun:stun.example.test:3478` in the controlled smoke environm
 Run:
 
 ```powershell
-rg -n "/rtc/ice|P2P_ICE_CACHE_TTL_SECONDS|117\.151\.175\.232|自动上报|鍖垮悕" docs apps packages infra
+rg -n "/rtc/ice|P2P_ICE_CACHE_TTL_SECONDS|自动上报|鍖垮悕" docs apps packages infra
 pnpm lint
 ```
 

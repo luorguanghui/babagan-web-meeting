@@ -1,5 +1,7 @@
 # P2P TURN recovery and share-state consistency Implementation Plan
 
+> 历史恢复计划。正常 P2P 可在最后一个 SFU 观看者离开时取消 LiveKit 屏幕发布，仍保留当前共享者。按[现行 P2P 设计](../../07-p2p-screen-share-design.md)和[验收](../../05-test-and-acceptance.md)区分撤轨、离会与撤权。旧 TURN 配置与部署步骤只对应当时分支。
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Each task uses checkbox steps for tracking.
 
 **Goal:** Keep screen-share state authoritative across LiveKit, SQLite, browsers, and P2P signaling, while making Cloudflare TURN usable and diagnosable on the Alibaba host.

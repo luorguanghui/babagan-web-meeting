@@ -9,6 +9,8 @@
 | 源码与运行基线 | 记录 `current-update.json` 中分别运行的 Web 和 API 提交、实际容器镜像、Compose 文件顺序。只有完整部署记录时读取 `current-release.env`。选择已审查、包含源站当前 Web 与 API 提交的 Git 版本，在目标站建立自己的发布记录。 |
 | SQLite | 从 `babagan-meeting_api-data` 取 `meetings.sqlite` 的一致备份与 `.sha256`。账号、邀请、设备注册和会议记录随数据库迁移。已开始的会议与远控会话须结束后重建。 |
 | 生产配置 | 通过受限渠道传递 `infra/.env.production`、实际 Compose override、防火墙与 DNS 记录。保留需要延续的凭据，替换新主机的 LiveKit 公网 IP、TURN 公网及中继地址。确认 Cloudflare SFU/MoQ 网关或 API 权限、STUN 列表和 UDP 地址见证配置。 |
+| IPv6 地址见证 | `punch-witness-v6.json` 与 SQLite 分开保管。受限传输到目标 API 数据目录，保持 API 用户可读、权限 0600，核对独立见证的密钥配对与时钟。迁移杭州时另核对双栈见证域名的 A，保留仍指向 Polo 的 AAAA。详见[见证手册](punch-witness-ipv6.md) |
+| 香港 STUN | 保留原高级 IPv6 节点时复测 UDP 3478。换机时核对新前缀、系统启动器、标签、防火墙以及普通和增强两份字面地址。[节点分工](stun-routing.md) |
 | 独立 STUN VPS | 保留节点时继续使用原 STUN 名称和地址。节点也换机时，先用新公网 IPv4／IPv6 地址验证 UDP Binding，再按[独立 STUN VPS 迁移手册](standalone-stun-vps.md#5-迁移独立-stun-vps)切换 DNS 和复验。 |
 | 客户端下载 | 备份实际挂载到 `/srv/downloads` 的整个目录，包含 `clients/`、`runtime/` 和原生共享组件。保留稳定渠道、旧客户端仍使用的渠道及各自引用的制品。现行发布状态有 pending 时先恢复事务。 |
 | 证书与定时任务 | 记录实际 Caddy 证书签发方式、coturn 读取权限及 TURN 续期同步任务。目标主机重新签发证书，或通过受限备份流程迁移 ACME 状态。重新核对 Docker 内部网桥到 7880/TCP 的防火墙规则。 |
@@ -30,7 +32,7 @@ sudo docker inspect -f '{{range .Mounts}}{{if eq .Destination "/srv/downloads"}}
 
 ## 切换与恢复
 
-1. 选择停机窗口，提前记录三条业务 DNS 的原记录与 TTL。等待会议、分享和远控结束。源站通过实际 Compose 文件链停止 API，防止旧 DNS 缓存继续写入旧库。在开放新站给用户前完成最终数据库恢复。预先安排维护窗口与访问控制，使 ACME 签发和部署冒烟可用，并控制迁移期间的用户写入。
+1. 选择停机窗口，提前记录三条业务 DNS 的原 A、AAAA、代理状态和 TTL。等待会议、分享和远控结束。源站通过实际 Compose 文件链停止 API，防止旧 DNS 缓存继续写入旧库。从停写开始到最终数据库恢复和站外验收结束，两站都维持维护状态，避免用户写入。提前确认访问控制允许 ACME 与获准的部署冒烟，冒烟仅使用可清理的临时会议。
 2. 在源站以实际 Docker 卷路径备份最终数据库。备份后的 SQLite 文件及其同名 `.sha256` 一起传输，并在源站另存。保留源站完整状态供回退。
 
 ~~~bash
@@ -39,7 +41,7 @@ volume=$(sudo docker volume inspect -f '{{.Mountpoint}}' babagan-meeting_api-dat
 sudo bash "$APP_DIR/scripts/backup.sh" "$volume/meetings.sqlite" "$APP_DIR/var/migration-backups" 7
 ~~~
 
-3. 在新站按[证书准备](../04-deployment-and-operations.md#34-caddy-证书和-coturn-权限)预启动 Caddy。将 `meet`、`rtc`、`turn` 的 A 记录切到目标 IPv4，保持 DNS only。待三条记录解析到目标、Caddy 取得证书并完成 TURN 证书权限设置后，执行[空库首次发布](../04-deployment-and-operations.md#35-证据token-和首次发布)，取得目标站的有效发布记录。若目标没有 IPv6，移除指向旧机的相关 AAAA；有 IPv6 时同步检查 AAAA、新主机路由、防火墙和证书端点。Cloudflare Worker 域名、SFU/MoQ 及独立 STUN 如不随主机迁移则继续使用原配置。
+3. 在新站按[证书准备](../04-deployment-and-operations.md#34-caddy-证书和-coturn-权限)预启动 Caddy。将 `meet`、`rtc`、`turn` 的 A 记录切到目标 IPv4，保持 DNS only。确认源站 API 已停写，目标站对用户仍处于维护状态。待三条记录解析到目标、Caddy 取得证书并完成 TURN 证书权限设置后，在维护状态执行[空库首次发布](../04-deployment-and-operations.md#35-证据token-和首次发布)，取得目标站的有效发布记录。若目标没有 IPv6，移除指向旧机的相关 AAAA；有 IPv6 时同步检查 AAAA、新主机路由、防火墙和证书端点。Cloudflare Worker 域名、SFU/MoQ 及独立 STUN 如不随主机迁移则继续使用原配置。
 4. 使用以下命令在新站离线恢复。先用 `restore.sh` 生成校验后的独立文件，再从目标站的**空库基线**恢复。示例使用默认部署路径及首次部署生成的 `OVERRIDE_FILE`。如已附加其他覆盖项，应以实际运行的完整 Compose 文件链操作。参数路径来自该目标主机刚生成的文件，不把旧站的发布记录用于目标站。
 
 ~~~bash
@@ -73,7 +75,7 @@ test "$(sudo sqlite3 -readonly "$db" 'PRAGMA integrity_check;')" = ok
 恢复后等待 API 健康。启动时会运行目标版本的 SQL 迁移。失败时保持维护状态，保留最终源站备份、目标空库备份和日志。数据库文件的读写权限应与新站 API 容器的用户一致，默认 `10001:10001`。
 
 5. 在新站恢复整棵下载目录，再按照[只读挂载流程](client-releases.md#首次启用持久下载目录)附加 `client-downloads.override.yml`。目标路径应使用有权限的真实目录，保留目标已存在的有效文件。检查 `/srv/downloads` 为只读，独立 Windows、Android 及旧稳定清单验签通过，主页目录及各清单引用的下载可取得。签名制品跨主机迁移时按原字节复制，无需生成新版本或序号。
-6. 通过以下验收再开放业务。启用 TURN TLS 时核对证书续期同步任务，只有目标站通过验收后才安排退役源站。
+6. 从迁移备份启动的新站应成为唯一接收用户写入的站点。完成以下站外验收后再开放业务，并记录首次开放写入的 UTC 时间。启用 TURN TLS 时核对证书续期同步任务，只有目标站通过验收后才安排退役源站。
 
 ## 验收与失败回退
 

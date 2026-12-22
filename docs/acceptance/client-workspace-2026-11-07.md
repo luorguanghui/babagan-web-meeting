@@ -1,5 +1,7 @@
 # 客户端工作台与 Android 60fps
 
+> 这是 2026-11-07 的 0.1.2/序号 3 工作台与 Android 能力记录。共享系统声音在后续版本增加，见 [Android 真机验收](../runbooks/android-client-testing.md)和[客户端发布](../runbooks/client-releases.md)。工作台实窗与隔离更新记录只覆盖该次安装和 GUI。
+
 Windows/Android 客户端此前直接显示包含安装宣传的公共首页。现在原生启动进入 `/client` 会议工作台，提供粘贴邀请/会议ID、创建会议、当前会议、设备能力与更新操作；客户端导航不再展示下载或安装入口。普通浏览器首页保留宣传与下载功能，已收到的会议深链仍进入对应会议。
 
 Windows/Android 0.1.2原生入口也直接定位工作台，带版本查询参数；Windows保留本机采集连接片段。应用文档返回 `Cache-Control: no-cache`，签名更新清单仍是 `no-store`。两者不在会议中强制刷新或切换版本。

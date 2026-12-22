@@ -1,14 +1,27 @@
 # Windows NVENC 与 GStreamer WebRTC RTP
 
-## Windows 0.1.74 的接收端拥塞反馈
+## 原生播放与时间戳
 
-GStreamer 原生接收端以 150 ms 周期汇总 RTP 的 TWCC 反馈。高动态画面的帧尾包提前到达时，较迟的分片有机会进入同一份反馈，减少发送端因乱序误判拥塞后降低 NVENC 目标码率。会议共享和个人远控共用该 Windows 原生接收器，覆盖 P2P 直连和 TURN 中继。SFU、MoQ 和浏览器播放走各自的接收链路。
+现行 [Windows 接收器](../../apps/native-capture/gstreamer/receiver.py)对 RTP 会话设置 250 ms 的 TWCC 反馈间隔，RTCP 最小报告间隔超过 55 ms 时下调。普通观看的基础抖动缓冲目标为 100 ms，视频密集修复时可扩展至 208 ms。协商启用 RS-FEC 时优先利用冗余校验，结合已协商的 NACK/RTX 补包。普通观看也可用修复能力。反馈周期、丢包等待和最终呈现延迟分别测量。
 
-同一 H.265 NVENC 发送端和可控乱序链路的本机复测中，实收码率从 3.25 Mbps 提升到 6.78 Mbps，渲染约 60 fps，采样期间零渲染掉帧。另一组测试在真实限速时触发降速，解除限速后码率回升。实地复测时在 Windows 观看端更新到 0.1.74，重启并重新连接，再对照实际接收码率、完整帧接收速率和抖动缓冲时长。远控输入确认 P90/P99 另行排查。 [GStreamer RTPSession](https://gstreamer.freedesktop.org/documentation/rtpmanager/RTPSession.html) · [客户端发布记录](client-releases.md#windows-0174-和-0173-发布记录)
+| 环节 | 0.1.93 行为 | 诊断要点 |
+| --- | --- | --- |
+| 共享端 Opus | 每个观看连接独立校准。映射到管线时间后，早于当前时间超过 240 ms 或超前超过 20 ms 时，重新定位到最近一个音频包的起点 | 包间跨度保留，校准不会主动填补音频间隙。视频时钟保持独立 |
+| 接收端 RTP | `rtpbin.max-ts-offset` 设为 80 ms。拒绝过大的跨流校正。Opus 乱序窗口也设有 80 ms 上限 | 两个限制作用不同。不能把 80 ms 当作音画偏差的验收阈值 |
+| 原生输出 | 两轨正常时共享校正。单轨超前差异超过解码队列窗口时，核对 PCM 自己的时间段和设备等待，保留可用的播放位置 | 避免把视频单轨跳时带入 WASAPI。音频先到或后到都要测 |
+| 远控 | 授权、健康低延迟、需要修复和退出控制分别处理。仅在有证据的健康状态给视频额外提前量 | [交互播放](../../apps/web/src/meeting/interactive-video-playout.ts)检查候选对、抖动、帧进度及有声时的音画关系 |
+
+`nativeAudioVideoOffsetMs` 取音频最后样本 PTS 减视频最后样本 PTS，单位为毫秒。接收器可见、两端样本及 PTS 都有效时才提供。负数表示音频样本时间较早。缺字段不等于零，正数也不能直接推算可听音频领先画面多少。连续数秒的大幅负偏差要结合音轨、音量、持续输出和设备状态排查。[无声回归与对照数据](../acceptance/meeting-audio-2026-12-16.md)
+
+## Windows 0.1.74 的历史拥塞反馈
+
+当时的 GStreamer 原生接收端以 150 ms 周期汇总 RTP 的 TWCC 反馈。高动态画面的帧尾包提前到达时，较迟的分片有机会进入同一份反馈，减少发送端因乱序误判拥塞后降低 NVENC 目标码率。会议共享和个人远控共用该 Windows 原生接收器，覆盖 P2P 直连和 TURN 中继。SFU、MoQ 和浏览器播放走各自的接收链路。
+
+同一 H.265 NVENC 发送端和可控乱序链路的本机复测中，实收码率从 3.25 Mbps 提升到 6.78 Mbps，渲染约 60 fps，采样期间零渲染掉帧。另一组测试在真实限速时触发降速，解除限速后码率回升。复核历史结果时需保留该版运行环境。现行版本另测并对照实际接收码率、完整帧接收速率和抖动缓冲时长。远控输入确认 P90/P99 另行排查。上述数字来自本机受控对照。迁移到实机时同时记录发送和观看版本、实际选中的接收器/候选对、乱序或限速窗口，以及实收、呈现和输入确认各自的样本。 [GStreamer RTPSession](https://gstreamer.freedesktop.org/documentation/rtpmanager/RTPSession.html) · [客户端发布记录](client-releases.md#windows-0174-和-0173-发布记录)
 
 ## 媒体链路
 
-Windows 0.1.33 的原生整屏共享使用选源窗口授权的单显示器。GStreamer 通过 `d3d11screencapturesrc` 采集 DXGI 纹理，由显示器所在 GPU 的 `d3d11convert` 缩放并转成目标尺寸的 NV12。系统以适配器 LUID 选择采集和编码设备，优先使用显示器所在的合格 NVIDIA 适配器。每名观看者使用独立 NVENC 实例、码率和 WebRTC 会话。
+Windows 原生整屏共享使用选源窗口授权的单个显示器。GStreamer 通过 `d3d11screencapturesrc` 采集 DXGI 纹理，由显示器所在 GPU 的 `d3d11convert` 缩放并转成目标尺寸的 NV12。系统以适配器 LUID 选择采集和编码设备，优先使用显示器所在的合格 NVIDIA 适配器。每名观看者使用独立 NVENC 实例、码率和 WebRTC 会话。
 
 - 同一适配器直接把 D3D11 显存帧交给 NVENC。诊断记录为 `adapterTransfer=direct`。
 - 显示器和 NVENC 分属不同适配器时，运行时先探测 D3D12 桥接。可用时通过跨适配器共享缓冲区复制 NV12 的 Y、UV 两个平面，用 GPU fence 同步后在目标 NVIDIA GPU 上封装 D3D11 纹理。诊断记录为 `dma-buffer`。
@@ -24,7 +37,7 @@ Windows 0.1.39 的普通桌面远控为获准的观看者单独启动 WGC，在�
 
 GStreamer 通过对应的 RTP payloader 和 `webrtcbin` 发送标准媒体轨。共享端网页复用会议信令转发 SDP 和 ICE。本地预览和浏览器 RTP 兜底使用选源窗口已有的视频轨。纯原生发送时预览限为 15 fps，浏览器 RTP 或 SFU 有需求时恢复原始采集约束。
 
-系统声音来自用户在选源窗口授权的音轨。网页复用 Opus 编码，把带时间戳的音频块交给同一个 GStreamer 媒体会话。键鼠走独立的远控 DataChannel 并沿用本机授权。远控仅在 ICE 选中的两端都是直连候选时开放。
+系统声音来自用户在选源窗口授权的音轨。网页复用 Opus 编码，把带时间戳的音频块交给同一个 GStreamer 媒体会话。键鼠走独立的远控 DataChannel 并沿用本机授权。会议内远控要求 ICE 两端选中直连候选。已授权的个人设备远控允许使用直连或服务器 TURN 中继。
 
 原生自动模式按已探测的 D3D11 NVENC 编码器和 RTP payloader 尝试 AV1、H.265、H.264。HEVC 优先模式按 H.265、H.264、AV1 的顺序尝试。Android 观看端会用 WebRTC 解码能力检查 1080p60 的 AV1。浏览器未确认 AV1 可流畅且高效解码时，观看端优先使用双方共同支持的其他格式，或拒绝仅提供 AV1 的原生提议以触发下一种编码。原生管线运行失败时使用浏览器 RTP 兜底。旧版助手仍可使用 FFmpeg/NVENC 加 GStreamer RTP。RTC 面板分别列出实际视频编码格式、编码器和媒体传输协议。
 
@@ -32,11 +45,11 @@ GStreamer 通过对应的 RTP payloader 和 `webrtcbin` 发送标准媒体轨。
 
 ## 码率恢复与诊断
 
-Windows 原生 RTP 远控发送端以 2 秒为固定窗口，按原始视频 `video`、RS-FEC 校验包 `fec` 和视频重传包 `rtx` 记录 `sent`、`lost` 和 `unknown`。发送数在 RTP 交给传输层时累计。丢失数来自接收端 TWCC 反馈，窗口结束后预留 1 秒收集反馈。到期仍未反馈的发送包计为 `unknown`。统计已知包的丢包率时用 `lost / (sent - unknown)`，同时保留反馈覆盖率。没有发出该类包时三个计数均为零。
+Windows 原生 RTP 远控发送端以 2 秒为固定窗口，按原始视频 `video`、RS-FEC 校验包 `fec` 和视频重传包 `rtx` 记录 `sent`、`lost` 和 `unknown`。发送数在 RTP 交给传输层时累计。丢失数来自接收端 TWCC 反馈，窗口结束后预留 1 秒收集反馈。到期仍未反馈的发送包计为 `unknown`。当 `sent > unknown` 时，按 `lost / (sent - unknown)` 统计已知包的丢失率。没有已知反馈时标为不可用，同时保留反馈覆盖率。没有发出该类包时三个计数均为零。
 
 会议远控在 `screen_share_quality.samples[].links[].rtpLossWindows` 记录，个人远控在受控端的 `personal_remote_diagnostics.rtpLossWindows` 记录。查询滚动 API 日志时，用 `streamId` 和 `startedAt` 去重，按相邻窗口的计数求和再计算丢包率。新 Windows 客户端配合新 Web/API 提供此字段。浏览器发送和 HEVC DataChannel 不提供这组原生 RTP 计数。
 
-GStreamer 的 GCC 估计受每名观看者上限约束。扣除 RTP 分包预算和已选 Opus 音轨后，发送端更新运行中的 NVENC `bitrate`。初始 VBV 按约 100 ms 配置，常规调码率保留 VBV。RTP 会话的关键帧请求以 `GstForceKeyUnit` 传到编码器。 [GStreamer D3D11 NVENC](https://gstreamer.freedesktop.org/documentation/nvcodec/nvd3d11av1enc.html) · [NVIDIA 编码器重配置](https://docs.nvidia.com/video-technologies/video-codec-sdk/13.1/nvenc-video-encoder-api-prog-guide/index.html#reconfigure-api)
+[GStreamer 发送器](../../apps/native-capture/gstreamer/sender.py)的普通自适应路径使用 GCC 估计和该观看者上限的较低值。GPU RTP 在启用远控通道且未使用 HEVC 数据通道时使用 `fixed_rtp_rate`，按分配额度留出修复空间，不能把 GCC 估计直接视为该分支的编码目标。扣除 RTP 分包预算和已选 Opus 音轨后，发送端更新运行中的 NVENC `bitrate`。初始 VBV 按约 100 ms 配置，常规调码率保留 VBV。RTP 会话的关键帧请求以 `GstForceKeyUnit` 传到编码器。 [GStreamer D3D11 NVENC](https://gstreamer.freedesktop.org/documentation/nvcodec/nvd3d11av1enc.html) · [NVIDIA 编码器重配置](https://docs.nvidia.com/video-technologies/video-codec-sdk/13.1/nvenc-video-encoder-api-prog-guide/index.html#reconfigure-api)
 
 原生 GPU 路径使用 UDP IPv6 直连、双方协商了视频 RTX，且 TWCC 显示持续丢包、队列时延稳定、当前估计偏低时，可发送有上限的短时 RTX 探测。只有两次基线相近的探测都显示实际发送量和确认量提升，才临时抬高 GCC 下限。队列压力、交付恶化、反馈超时或所选 ICE 路径改变会撤销或重置本轮验证。对 AV1 和 H.265，编码目标曾在 300 kbps 或以下至少 4 秒，恢复后视频预算达到 450 kbps 且距上次尝试满 30 秒，才随实际升码率尝试一次按新目标重设 VBV。H.264 继续沿用常规码率更新。
 
@@ -67,15 +80,15 @@ node apps/native-capture/diagnostics/cold-nvenc.mjs --gstreamer-rtp --routes=dir
 
 `--remote-control` 使用正常浏览器授权流程及隔离的 Windows 宿主测试替身，交付测试输入，避免移动实机鼠标。对支持 H.265 RTP 的浏览器可用 `--codecs=h265`。如果浏览器的 SDP 拒绝 H.265，可加 `--expect-rtp-codec=h264` 验证经 GStreamer 回退到 H.264。
 
-构建前编译依赖的 contracts 包。向桌面构建脚本同时传入发布序号和便携 GStreamer 目录，生成包含 GStreamer 与混合 GPU 桥接的 ZIP 和安装器。下面用 Windows 0.1.33 的参数做本机构建验证。正式发布前核对稳定清单，使用更高且尚未发布的序号。签名步骤沿用构建时的同一序号。 [签名发布流程](client-releases.md#构建和签名-windows-下一版本)
+构建前编译依赖的 contracts 包。向桌面构建脚本同时传入发布序号和便携 GStreamer 目录，生成包含 GStreamer 与混合 GPU 桥接的 ZIP 和安装器。正式发布前先验签并核对当前 Windows 稳定清单，输入更高且尚未发布的序号。签名沿用构建时的同一序号。 [签名发布流程](client-releases.md#构建和签名-windows-下一版本)
 
 ```powershell
 pnpm --filter '@meeting/contracts' build
-$releaseSequence = 34
+$releaseSequence = [int](Read-Host '输入已核对的 Windows 发行序号')
 pwsh -NoProfile -File scripts/build-desktop-client.ps1 -Sequence $releaseSequence -GStreamerRuntime output/gstreamer-portable
 ```
 
-## 当前版本与实测证据
+## Windows 0.1.33 的历史实测证据
 
 0.1.33 隔离安装通过启动检查，随包探测识别 AV1、H.265、H.264 硬件编码，D3D12 桥接插件加载通过。0.1.33 沿用 0.1.32 的媒体实现。0.1.32 签名包在本机 IPv6 直连、约 15% 受控随机丢包的 NVENC AV1 测试中执行了一次 VBV 重设。该场景末段接收视频码率中位数约 1.11 Mbps，0.1.31 对照约 0.66 Mbps。
 
@@ -95,6 +108,8 @@ pwsh -NoProfile -File scripts/build-desktop-client.ps1 -Sequence $releaseSequenc
 - 中继验证使用了授权的本机 TURN 夹具。旧 `node-turn` 在回环地址下无法与 libnice 完成分配。绑定本机私有接口后 ICE 能完成，旧夹具仍缺少正确的 ChannelBind 完整性校验和入站 ChannelData 转发，网页按计划回退到浏览器 RTP。在单独更正夹具后，原 GStreamer 发送器与 Edge 的 relay 对 relay 流完成 DTLS，实际呈现 109 张 AV1 画面，收到全部 191 个 Opus 包，远控不可用。生产 coturn 和公网仍待复测。记录 `output/gstreamer-runtime/private-turn-media-av1-relay-ingress.json`。
 
 ## 生产发布
+
+当前版本与签名清单见[客户端发布记录](client-releases.md#当前版本与安装)。以下为各次发布的历史证据。
 
 2026-12-02（香港时间），Windows 0.1.33（发布序号 34）进入生产稳定渠道，构建提交为 `5d4a58a91cd62cc3a69ca4ee2e2057c4e4293116`。接手时核对公开发布证明和签名清单，并从交接页查找本地归档。 [公开发布证明](https://meet.babagan.cloud/downloads/clients/windows-current/release-proof.json) · [签名更新清单](https://meet.babagan.cloud/downloads/clients/windows-current/stable.json) · [发布交接](babagan-handoff.md)
 

@@ -31,7 +31,7 @@
 - 验证进程重启后的会议恢复和过期清理。
 - 验证4个独立SQLite写连接只能创建3个开放会议，升级旧数据库保留已有会议与会话；同浏览器三房凭据并存且无法跨房使用，单房结束或清理失败不影响其他房间。
 - P2P 信令：无 Cookie 拒绝升级；有 Cookie 可加入房间名单并收到进退广播；仅共享者可发 `offer`，观看者只能应答共享者；非法目标与越权消息被拒绝；消息限速与 64 KiB 上限；共享锁释放后全员收到失效通知。
-- ICE 凭据端点：参与者 Cookie 可获取 STUN 与短期 TURN 凭据；查询参数支持 `turnProvider=auto|coturn|cloudflare`；响应包含 `availableTurnProviders`、实际 `turnProvider` 和 `Cache-Control: no-store`。无 Cookie 拒绝；coturn 凭据每次在 API 本地生成（HMAC-SHA1，不调用 LiveKit、无缓存）；Cloudflare 失败或未配置时显式/默认请求均应回退为有效 coturn 响应。
+- ICE 凭据端点用有效的房间参与者 Cookie 取得 STUN 和短期 coturn 凭据。分别覆盖省略、`auto` 和 `coturn` 查询，确认提供方、到期时间和 `Cache-Control: no-store`。无 Cookie 或跨房须拒绝，旧 Cloudflare TURN 查询应被参数校验拒绝。配置 Cloudflare SFU 时另测直连模式或网关鉴权。
 
 ### 2.3 浏览器 E2E
 
@@ -39,13 +39,27 @@
 - 使用浏览器提供的虚拟音频设备执行自动化基础路径。
 - 屏幕选择、系统声音和权限弹窗由人工测试补足。
 
+### 2.4 当前路径快速回归
+
+在仓库根目录安装锁文件依赖。原生测试使用项目准备的便携 GStreamer Python；系统 Python 缺少相关依赖时部分测试会跳过。
+
+~~~powershell
+pnpm --filter @meeting/contracts build
+pnpm exec vitest run --maxWorkers=2 apps/api/src/config.test.ts apps/api/src/http/routes/ice-servers.test.ts apps/api/src/p2p/punch-coordination.test.ts apps/api/test/personal-devices.test.ts
+pnpm exec vitest run --maxWorkers=2 apps/web/src/meeting/p2p-ice.test.tsx apps/web/src/meeting/p2p-punch.test.tsx apps/web/src/meeting/p2p-share-controller.test.tsx apps/web/src/meeting/p2p-viewer-controller.test.tsx
+pnpm exec vitest run --maxWorkers=2 apps/web/src/meeting/interactive-video-playout.test.tsx apps/web/src/meeting/android-screen-playout.test.tsx apps/web/src/meeting/screen-playout.test.tsx apps/web/src/meeting/voice-playout.test.tsx apps/web/src/meeting/voice-processor.test.tsx apps/web/src/components/screen-stage.test.tsx
+& ./output/gstreamer-portable/python.exe -I -B -m unittest discover -s apps/native-capture/gstreamer -k one_track_clock_jump -k live_opus -k normal_opus -k late_audio -k future_pts
+~~~
+
+逐项记录通过、失败和跳过。全量门禁和真实设备验证另行执行。近期证据见[共享声音](acceptance/meeting-audio-2026-12-16.md)和[双栈节点](acceptance/stun-routing-2026-12-16.md)。
+
 ## 3. 功能验收用例
 
 | 编号 | 场景 | 预期结果 |
 |---|---|---|
-| AT-001 | 正确管理密码创建会议 | 返回不可预测链接并建立主持人会话 |
-| AT-002 | 错误管理密码 | 拒绝、限速且不创建会议 |
-| AT-003 | 已有活动会议时再次创建 | 返回冲突并显示现有会议状态 |
+| AT-001 | 授权创建会议 | 账号服务启用时验证账号会话，兼容部署验证正确管理密码。成功后返回不可预测链接并建立主持人会话 |
+| AT-002 | 未授权创建会议 | 账号模式拒绝无效会话，兼容模式拒绝错误管理密码并验限速。两者均不创建会议 |
+| AT-003 | 并行开放会议 | 前 3 个房间可建立，第 4 个创建请求返回容量冲突。结束一房可释放名额，其他房间的成员、授权和媒体保持 |
 | AT-004 | 正确/错误会议密码加入 | 正确密码进入；错误密码使用明确但不泄密的提示 |
 | AT-005 | 第 6 人加入 | 被拒绝，现有 5 人不受影响 |
 | AT-006 | 默认静音加入 | 不发布麦克风；点击后可自由开麦 |
@@ -58,22 +72,28 @@
 | AT-013 | 主持人结束会议 | 全员断开，链接立即失效 |
 | AT-014 | 空房 10 分钟 | 房间自动结束 |
 | AT-015 | 创建满 24 小时 | 无法继续签发 Token |
-| AT-016 | P2P 直连共享（双方可穿透） | 屏幕经直连传输，云端不出现对应屏幕流量；画面 3 秒内出现 |
-| AT-017 | P2P 不可达（如 CGNAT 观看者） | 8 秒内自动回退 LiveKit，观看者画面中断不超过 2 秒，语音全程不受影响 |
-| AT-018 | 共享中直连 P2P 断线 | 该观看者自动切换 LiveKit 源，不黑屏超过 2 秒，其他观看者不受影响 |
-| AT-019 | 屏幕音画同步 | P2P 直连下屏幕画面与电脑声音同步，无感知错位（主观 ≤100ms）；回退模式同样验证 |
+| AT-016 | P2P 直连共享（双方可穿透） | 确认实际选中直连候选且有新帧呈现。记录完成选源授权到第一帧、期间云端屏幕流量和该时段的语音 |
+| AT-017 | 禁止直连、保留 coturn | 自动模式可通过已认证的 coturn 起播。记录选中 relay、实际首画和拟定中断目标，LiveKit 屏幕保持无显式请求状态 |
+| AT-018 | 共享中直连 P2P 断线 | 按观看者模式重试和恢复。记录该观看者停画到复画的时间及所有失败样本，另核对第二位观看者和会议语音 |
+| AT-019 | 屏幕音画同步 | 用同源闪光与短音测实际输出，目标绝对差不超过 100 ms。分直连、中继和单份发布记录。原生队列 PTS 差仅供诊断 |
 | AT-020 | 非共享者发起 P2P offer | 信令服务拒绝，目标端不建立连接 |
 | AT-021 | 无 Cookie 访问 P2P 信令 | 升级被拒绝，不进入房间名单 |
 | AT-022 | 接收端独立调节音量 | 通话音量同时作用于全部远端麦克风；共享音量只作用于远端屏幕音频，0% 完全静音，P2P、TURN 和 LiveKit 回退下结果一致，且不改变共享音频动态与音色 |
-| AT-023 | 共享者显式选择 Cloudflare TURN | 共享开始前可见 `Cloudflare TURN` 选项；共享者 `offer` 携带 `turnProvider=cloudflare`；观看者重新拉取 Cloudflare ICE 配置并显示实际 provider 为 Cloudflare |
-| AT-024 | Cloudflare 未配置或临时失败 | 页面隐藏或无法实际使用 Cloudflare 时，`auto`/显式请求都得到可用 coturn 配置；共享双方标签显示实际 provider 为 coturn，不显示错误的 Cloudflare 状态 |
-| AT-025 | Cloudflare TURN 路径探测 | 只有本地共享者实际使用 Cloudflare relay 时创建 probe；两条探测连接均为 relay，页面显示已验证容量、重测中或“不影响 TURN 连接”的不可用状态 |
-| AT-026 | Cloudflare probe 资源隔离 | 一个共享最多一组 probe；增加观看者不创建第二组；共享停止或 Cloudflare 凭据刷新后旧连接、DataChannel 和定时器均关闭 |
-| AT-027 | Cloudflare 自适应码率 | 固定画质目标保持不变；稳定探测只逐步提高动态传输上限；低 RTC 估值、低实际码率、静态内容或单个低 probe 窗口不能单独触发下降 |
-| AT-028 | Cloudflare 弱观看者隔离 | 只有持续承压的观看者降低自身 cap/采样；其他观看者和 40 Mbps 非 Cloudflare 预算不被该观看者改变 |
-| AT-029 | Cloudflare 分辨率底线 | 正常调整保持源短边至少 720p，严重持续压力最多进入 540p；浏览器输出低于 540p 时启用分辨率保护，自动控制永不稳定在 270p |
-| AT-030 | 已建立 TURN 不自动转 SFU | coturn/Cloudflare relay 在高丢包、RTP 停滞、ICE `disconnected`/`failed` 下仍保持 `turn`，不发 `bye(fallback)`；观看者显式选择 SFU 仍立即交接 |
-| AT-031 | 质量预设尺寸边界 | 横屏和竖屏源均按方向限制在所选 720p/1080p bounding box 内，不拉伸、不裁成固定 16:9；TURN 保留手动重试入口 |
+| AT-023 | 强制 coturn 及旧偏好兼容 | 观看者强制中继时验证实际 relay 候选。旧 Cloudflare TURN 偏好回到自动/coturn，正常 ICE 可继续使用 |
+| AT-024 | 显式 LiveKit 和最后一位观看者退出 | 普通 P2P 启动时无需 LiveKit 屏幕轨。观看者明确选择后出现发布，最后一位离开该模式后撤轨，其他 P2P 画面和房间共享锁保留 |
+| AT-025 | Cloudflare SFU 控制面 | 未配置时界面提示不可用。直连及网关各按实际部署方式验收，网关缺少配套令牌应失败。配置存在时冒烟验证 API 鉴权及 SFU 能力 |
+| AT-026 | Cloudflare SFU 发布、订阅、恢复 | 共享者正常时单份上行，多个观看者分别有实际帧和可选电脑声音。故障时验证按需 coturn、SFU 重连、首帧后释放中继及旧资源回收 |
+| AT-027 | Cloudflare MoQ | 配置与运行时支持后，验证实际画面、声音、停止回收，以及参与者退出后剩余观看者的重新订阅 |
+| AT-028 | 多观看者与上行预算 | 改变单个观看者网络并记录其预算、编码和呈现。核对设置上限、40 Mbps 预算、并行换路和第二位观看者的实际表现 |
+| AT-029 | 双端引擎和兼容回退 | Windows 原生和网页发送、Android 发送分别对 Windows 原生接收、WebView/浏览器、Android WebView 验收。使用两端统计核对实际编码、传输、解码和呈现 |
+| AT-030 | 已建立的 TURN 恢复与显式切换 | 记录丢包、媒体停滞和 ICE 失效后的重试与当前偏好。普通 TURN 故障不会创建 LiveKit 屏幕发布，显式选择 SFU 时验证实际交接 |
+| AT-031 | 质量预设尺寸边界 | 横屏和竖屏源的请求按方向限制在 1080p 范围内，保持源比例。分别核对配置帧率、实际采集和接收呈现 |
+| AT-032 | 先入会再发起带声音共享 | 首次连接有声，音轨晚到自动播放，停止再共享无重音。分开验证通话及共享音量 |
+| AT-033 | 声音时钟不一致 | 分别注入音频超前、落后及视频单轨跳时，记录音频持续输出、播放位置和恢复。不要用重进掩盖失败 |
+| AT-034 | IPv6 地址发现和见证 | 检查香港及 Polo 的普通 Binding、Polo 的鉴权回执、双方获准地址族和实际候选。单独模拟首选无响应 |
+| AT-035 | 账号与设备撤销 | 一次性邀请不可重用。不同账号设备相互隔离，撤销后旧授权失效。分别验证个人远控经中继和会议中继只读 |
+| AT-036 | 组件更新 | Windows 分别验证修订值相同、需要升级、取消 UAC 后重试。Android 核对 APK 签名、版本码及系统确认 |
+| AT-037 | 会议与远控界面切换 | 测窗口缩放、面板遮挡、全屏、旋转和画中画，确认无旧画面盖住操作区，静音与控制状态一致 |
 
 ## 4. 媒体质量测试
 
@@ -84,13 +104,21 @@
 - 5 人同时说话时不发生服务器 CPU 饱和或音频轨道丢失。
 - 使用扬声器时验证回声消除；正式会议仍建议耳机。
 
+追加麦克风开关、切换输入、音频上下文暂停、RNNoise 资源加载失败和重连。验证常规麦克风仍可用，收听音量不串路。单独测试播放提示不受支持、统计缺失以及多名成员同时发言。
+
 ### 4.2 屏幕
 
-- 标准模式验证 1920×1080、目标 30fps、帧率优先，文字在 100% 显示比例下可辨认。
-- 高动态模式验证目标 60fps、帧率优先，并共享包含运动内容的窗口。
+- 标准模式请求 1080p30，高动态和清晰 60 档请求 1080p60。核对各路径实际应用的降级偏好、输出尺寸和文字清晰度，确认控制区文案与其一致。
+- 用同源持续拖动、滚动、快速场景变化和静态背景复测。以相同区间记录新源帧、编码耗时和 QP、目标/发送/实收码率、完整帧、解码和实际呈现。对照运动期间与结束后背景细节恢复。合成输入的结果应附采样时长、空值和丢包条件，另验真实整屏、硬件与双端组合。
 - 验证标签页音频和 Windows 可用的系统音频路径。
 - 未返回音频轨道时必须显示正确指导，不能静默失败。
 - 四名观看者同时订阅时不出现长期黑屏或宽高比错误。
+
+### 4.2.1 远控输入与画面反馈
+
+- 分别测 ICE 所选候选对 RTT、可靠输入的成功确认时间，以及触控或键鼠动作到观看端首次显示目标响应的用时。输入确认在被控端提交后回复，报告 P90/P99 时附样本数和未确认项。
+- 对齐输入序号、媒体代次与两端时间基准。记录输入合并与排队、原生提交、应用重绘、采集、编码、接收缓冲和呈现。端到端报告 P50/P95/P99、样本量及丢失和失败情况。
+- 会内远控验收已验证直连、逐次授权和换路后的重新授权。另按账号、设备和授权条件验收「我的设备」的直连或中继。覆盖 Windows 本机停止、Android 触控与软键盘、正常和高权限桌面以及共享声音。设备支持的剪贴板、文件和撤销动作单列。
 
 ### 4.3 P2P 直连验收（真实公网）
 
@@ -100,11 +128,13 @@
 |---|---|---|
 | 公网 IPv4 | 公网 IPv4 | P2P 直连成功 |
 | 公网 IPv4 | 运营商 NAT（可穿透） | P2P 直连成功（srflx） |
-| 公网 IPv4 | CGNAT 且无 IPv6 | 经 coturn TURN 中继（`turn` 模式）；若 TURN 亦不可用则回退 LiveKit |
+| 公网 IPv4 | CGNAT 且无 IPv6 | 以选中候选判定能否直连。直连不可用且 coturn 可达时可经中继播放，两条均失败时记录错误及重试 |
+| 双端公网 IPv6 | 双端有可验证的主机地址 | 区分普通 ICE 与增强协商，核对实际绑定端口、见证回执、媒体预检和选中候选 |
+| 双端双栈 | 一端 IPv6 只有 Binding 无有效见证 | 增强协商不交付未验证组。普通 ICE 和已验证的 IPv4 或 TURN 路径仍可用时应继续恢复 |
 | 双方同一局域网 | 局域网 | 直连成功（host 候选） |
-| 任意 | 启用 TUN 代理（如 Mihomo） | 确认规则配置后直连；未配置时记录失败并提示（不验收为缺陷） |
+| 任意 | 启用或退出 VPN / TUN | 分普通浏览器和原生路径核对出口、DNS 与已有媒体是否连续。记录真实断网时的恢复结果 |
 
-验收指标：直连建立成功率、平均建立时长、回退率、直连 RTT/丢包、共享中切换源的中断时长（≤2 秒）。共享者侧验证云端带宽占用：P2P 直连时云端不应出现屏幕对应的 16–60 Mbps 流量。
+记录直连建立成功率、建立时长、回退率、直连 RTT、丢包和切源中断时长（目标 ≤2 秒）。仅有直连观看者时，云端不应出现随屏幕视频码率增长的中继流量。单独区分语音、信令、采样和其他同时进行的会话。
 
 ## 5. 弱网和回退
 
@@ -117,16 +147,17 @@
 | 超过保留期 | 断网 >30 秒 | 以新连接重新加入 |
 | 禁止媒体 UDP 范围 | 仅 UDP 443 可用 | 经 TURN/UDP 建立连接 |
 | 禁止全部 UDP | TCP 7881 可用 | 使用 RTC/TCP 回退或明确失败提示 |
-| P2P 协商超时 | 观看者 8 秒未收敛 | 自动回退 LiveKit，画面中断 ≤2 秒 |
+| P2P 协商超时 | 初始 ICE 或媒体未形成可用线路 | 测自动选路、TURN 起播和后台重试，按实际线路记录首帧与复画时间 |
 | TURN 中继弱网 | 共享者到观看者 5% 丢包 | 保持 TURN，不自动切 SFU；由浏览器拥塞控制调整实际发送，用户可手动重试或选 SFU |
-| 信令 WS 中断 | P2P 信令断开 | 已建立的 P2P 连接继续工作；共享状态不受影响 |
-| Cloudflare TURN API 不可用 | 服务端无法取到 Cloudflare 短期凭据 | API 回退 coturn，显式 Cloudflare 自动化 smoke 失败，手工共享验证显示实际 provider 为 coturn |
-| Cloudflare probe 暂时失败 | relay-to-relay probe 无法建立或窗口无效 | 共享媒体继续按当前 TURN 连接运行；页面只显示探测不可用，不降低媒体 cap，不误报 TURN 连接失败 |
-| Cloudflare 共享者高延迟/丢包 | probe 结果与 sender pressure 同时恶化 | `control` 需至少两个足以覆盖当前 cap 的低 verification 窗口及该观看者三次压力确认才允许单路下降；校准窗口、单次严重样本、低 RTC 估值或静态内容不得触发 |
+| 信令 WS 中断 | 同页短断、跨页重进、服务端重建分别注入 | 满足恢复条件时在 8 秒内尝试恢复，核对媒体连续性与输入暂停。超时、撤销或服务重建后验证旧授权无效并重新协商 |
+| Cloudflare SFU 控制面不可用 | 已配置服务或网关无法完成已鉴权请求 | 记录能力/发布失败及当前配置路径。由发布入口直接验鉴权，另测浏览器到 SFU 的媒体和已建立共享的短时恢复 |
+| 静态转运动 | 固定来源、设置及接收端，重复同一动作 | 对比源变化帧、QP、编码与呈现帧率，同时保留目标码率、实际码率、抖动缓冲和网络丢包 |
 
 ## 6. 负载与稳定性
 
 标准负载模型：1 个房间、5 人、5 路麦克风、1 路 1080p60 屏幕及屏幕音频、4 名订阅者。
+
+三房容量另验同期满员、每房共享及强制 coturn。本机单房或代码的准入测试各有证据范围。分别记服务器 CPU、内存、入口/出口、TURN allocation/端口、每房起播和恢复，确认一房终止不影响其他房间。
 
 通过标准：
 
@@ -135,7 +166,7 @@
 - 内存不超过 1.8 GiB，首尾 30 分钟平均内存差异不超过 150 MiB。
 - 无 OOM、容器重启、持续磁盘增长或大量 5xx。
 - 出口带宽未触及 200 Mbps 峰值且没有服务器侧持续丢包。
-- P2P 直连成立时，服务器侧屏幕流量接近 0（带宽曲线不应出现与屏幕共享对应的 16–60 Mbps 尖峰）；回退场景除外。
+- 按实际直连、TURN 和 SFU 观看人数核对服务器媒体流量，并记录并行候选评估期间旧路径和候选路径的开销。
 
 ## 7. 安全测试
 
@@ -146,24 +177,24 @@
 - 错误页、日志和监控不包含密码、Token、Cookie、API Secret 或数据库内容。
 - 外部端口扫描只看到批准的端口。
 - TLS 配置通过现代浏览器和自动化 TLS 检查。
-- Cloudflare TURN 长期 Key ID/API Token 只存在服务器 mode 600 env，不出现在浏览器响应、日志、测试报告或 Git。
-- Cloudflare relay-to-relay probe 只在同一 offered target 下取三个有效窗口，且（最大值−最小值）/中位数不超过 25% 才发布稳定容量；记录 provider/protocol、状态、容量、profile target、transport cap、实际码率、FPS、分辨率和 scale，但不记录凭据、参与者身份或媒体内容。
+- 长期 coturn、SFU/MoQ 凭证和 SFU 网关令牌按实际配置存在服务器或 Worker 的受保护环境。核对浏览器或诊断中只有对应的短期授权和允许字段。
+- 核对数字质量记录、脱敏视频协商和服务访问日志的字段边界，以及终态会话撤销与物理保留。备份、外部日志保留、加密与目标部署实际启用的响应头应按[安全与隐私设计](06-security-and-privacy.md)分别取证。
 
 ## 8. 发布门禁
 
 以下任一条件失败即不得发布：
 
-- FR-001 至 FR-014 存在未通过项。
+- FR-001 至 FR-016 存在未通过项。
 - Chrome 或 Edge 的核心流程失败。
 - 5 人 1080p60 负载或两小时稳定性失败。
 - 出现高危安全问题、权限提升或敏感信息泄露。
 - 部署、备份恢复或回滚未在目标环境演练。
 - 本地完整门禁未通过：`pnpm install --frozen-lockfile`、`pnpm lint`、`pnpm typecheck`、`pnpm test`、`pnpm build`、`bash scripts/http-headers.test.sh`、`bash scripts/deployment-smoke.test.sh`、`bash scripts/deployment-scripts.test.sh`、`bash scripts/smoke-test.provider.test.sh`、`git diff --check` 任一失败都不得发布。
-- Cloudflare control 已按 2026-09-05 的明确操作决定写入生产构造，但尚未部署；部署前仍需完成真实 Edge/Chrome 双端验收。若 probe 可信度、资源清理或 FPS/分辨率底线不满足，立即把构造切回 `observe`。
+- 使用当前发布入口记录固定提交、实际 Web/API 版本、两端签名客户端版本及对应测试。选配传输必须有自己的鉴权、发布、订阅和清理证据，单纯的健康检查不足以验收媒体或远控。
 
 测试报告记录构建版本、浏览器版本、网络条件、服务器指标、失败证据和最终批准人，不记录会议媒体。
 
-## 2026-10-09 更新脚本与高动态回归
+## 2026-10-09 高动态回归及后续发布检查
 
 标准／动态共享使用运动内容提示，清晰优先保留细节提示；本机合成画面真实 H.264/P2P 对照和局限见 [调查记录](acceptance/motion-content-hint-investigation-2026-10-09.md)。新更新入口验证 Compose 配置路径、真实旧镜像 ID、活动会议保护、非目标服务不变、公网资源校验与失败回滚。发布前追加：
 
@@ -173,4 +204,4 @@ node --test scripts/verify-websocket.test.mjs
 bash scripts/dns-attestation.test.sh
 ~~~
 
-首次/完整部署的旧 DNS 橙云约束已改为三域名 DNS only；RTC probe 要等待第一条信令消息。Cloudflare smoke 默认保留；明确豁免必须在日志及发布记录中标注。
+当前首次与完整部署按三域名 DNS only 取证。RTC 冒烟等待第一条信令消息，ICE 检查自托管 coturn。配置了 Cloudflare SFU 时另外验证实际控制路径和经鉴权的能力接口。记录 `CLOUDFLARE_SFU_API_OK` 及对应发布证明，实际发布、订阅和故障恢复另行验收。

@@ -1,5 +1,7 @@
 # P2P 持续 TURN：候选记录与数值 STUN 修复
 
+> 这次 2026-10-08 调查涉及当时的 Cloudflare TURN 凭据分支。当前 ICE 路由只签发 coturn 凭据，数值 STUN 仍由 [Compose](../../infra/docker-compose.yml)加入。数值地址成功只能证明该路径可完成地址发现，实际媒体路径以双方选中的候选对为准。
+
 ## 已确认事实
 
 用户提供本机 Edge 154 的两种导出：WebRTC Internals 仅保留当前 PC，RTCStatsDump 还包含已关闭 PC；两份均来自同一台共享端，不能当作双方日志。RTCStatsDump SHA256 为 `5c9c596e89ee4c2c03cdf8bcf8911b15444ac22259545f9db587ea7785fb72bd`。

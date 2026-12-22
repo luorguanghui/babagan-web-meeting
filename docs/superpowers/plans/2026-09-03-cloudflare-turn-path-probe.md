@@ -1,5 +1,7 @@
 # Cloudflare TURN Path Probe Implementation Plan
 
+> 历史实验计划。Cloudflare TURN 探测和控制已从现行产品移除。回环证据及真会观测范围见[当时的实验记录](../../acceptance/cloudflare-turn-loop-probe-2026-09-03.md)和[观察验收](../../acceptance/cloudflare-turn-observation-2026-09-03.md)。当前配置见[部署与运维](../../04-deployment-and-operations.md)。
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Replace the unrelated Cloudflare HTTPS speed test with an independent Cloudflare TURN path probe, then use that probe to raise the sender transport bitrate cap and to drive bounded, frame-rate-first recovery without ever mutating the fixed quality-profile target.

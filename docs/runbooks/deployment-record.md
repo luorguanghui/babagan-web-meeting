@@ -4,7 +4,8 @@ This file is a target-host evidence template. It is not evidence that production
 
 | Field | Value |
 |---|---|
-| Release Git SHA | Pending target-server execution |
+| Candidate Git SHA and selected services | Pending target-server execution |
+| Active Web and API source commits | Pending target-server execution |
 | Operator and UTC timestamps | Pending target-server execution |
 | Image IDs/digests and release record path | Pending target-server execution |
 | Database backup path and SHA-256 | Pending target-server execution |
@@ -12,13 +13,13 @@ This file is a target-host evidence template. It is not evidence that production
 
 ## Existing-installation update records
 
-`sudo bash scripts/update.sh --app-dir /opt/babagan-web-meeting` fetches a clean candidate from GitHub main and preserves the running Compose chain. It records actual predecessor container/image IDs in `var/releases/update-<UTC>-<PID>/`, rather than assuming an old `current-release.env` still describes a hotfixed installation. Success requires healthy services, authenticated smoke and public/container asset checksum equality; the latest verified record is `var/releases/current-update.json`.
+`sudo bash scripts/update.sh --app-dir /opt/babagan-web-meeting` fetches a clean candidate from the installation's Git `origin` and defaults to `main`. It preserves the running Compose chain and records the actual predecessor container and image IDs in `var/releases/update-<UTC>-<PID>/`. The updater selects API and Web by default, with `--web-only` for a Web update. Success requires healthy services, authenticated smoke, and verification of the public Web asset against the running container. Read `serviceCommits` in `var/releases/current-update.json` for the active Web and API commits. Preserve the active Compose file chain, image IDs and Web asset hash.
 
-For a prebuilt API update, package SQL migrations from the reviewed Git commit and verify the final ZIP against those Git bytes before upload. Windows worktrees may use CRLF. [Migration packaging and verification](../04-deployment-and-operations.md#预构建-api-包中的-sql-迁移)
+For a prebuilt release that includes API, package SQL migrations from the reviewed Git commit and verify the final ZIP against those Git bytes before upload. Windows worktrees may use CRLF. [Migration packaging and verification](../04-deployment-and-operations.md#预构建-api-包中的-sql-迁移)
 
-If `update-pending.json` remains, retain its referenced source, backup and logs and investigate before retrying. The release-local rollback script restores application images only; database recovery is a separate, deliberate operation. `--skip-cloudflare-smoke` is explicit and recorded; it must never be reported as Cloudflare acceptance.
+If `update-pending.json` remains, retain its referenced source, backup and logs and investigate before retrying. The release-local rollback script restores application images. Database recovery is a separate operation. Update activation and rollback output are retained in protected logs. If both fail, `failure.json` retains both causes.
 
-The guarded `.env` record procedure below belongs to `scripts/deploy.sh`, for first/full deployments. Full updates reject running images that differ from the recorded baseline and refuse an unresolved `update-pending.json`. Activation and rollback output is retained in protected logs; if both fail, `failure.json` retains both causes.
+The guarded `.env` record procedure below belongs to `scripts/deploy.sh` for first and full deployments. A full deployment on an existing installation rejects running images that differ from the recorded baseline and refuses an unresolved `update-pending.json`.
 
 ## Host migration evidence
 
@@ -30,13 +31,13 @@ Record the source site's Web and API commits, the target site's new release reco
 |---|---|---|
 | Debian 12 or Debian 13, Docker and Compose | cat /etc/os-release; docker version; docker compose version | Pending |
 | Capacity | /proc/meminfo and df -h; deploy gate is 1.1 GiB available RAM and 10 GiB free disk | Pending |
-| DNS | getent for meet.babagan.cloud, rtc.babagan.cloud and turn.babagan.cloud | Pending |
+| DNS | All three service records are DNS only and resolve to the confirmed target IPv4. Check AAAA and reachability separately when IPv6 is configured. | Pending |
 | Production secrets | protected env file and token path, both mode 600; values never copied here | Pending |
-| TURN provider shape | `P2P_TURN_PROVIDER` default plus whether Cloudflare Key ID/API Token are both present; values never copied here | Pending |
+| P2P ICE | `P2P_TURN_PROVIDER=coturn` and the configured STUN/TURN routes, with short-lived credentials returned to an authenticated participant. Record the scope and result only. | Pending |
 | Alibaba security group | TCP 80,443,3478,5349,7881; UDP 443,3478,49160-49200,50000-60000; SSH policy | Pending |
 | Host firewall | same public ports, default deny inbound, SSH policy, and internal Docker-to-host 7880 rule | Pending |
 | Cloudflare | meet DNS-only; rtc DNS-only; turn DNS-only | Pending |
-| Cloudflare API egress | host and API container can reach rtc.live.cloudflare.com:443; if pinned, each connect IP was probed and SNI/Host stays rtc.live.cloudflare.com | Pending |
+| Cloudflare SFU, when enabled | Record direct or gateway mode and SFU API verification. Direct mode requires an App ID and App Secret. Gateway mode requires the gateway URL and its service-authentication token. [Configuration](../04-deployment-and-operations.md#32-生产环境和秘密) | Pending |
 | Database backup | generated by scripts/backup.sh with sidecar SHA-256 | Pending |
 | Caddy/coturn TLS | turn certificate exists in Caddy data volume and coturn can read it | Pending |
 
@@ -48,21 +49,21 @@ Host firewall: TCP 80,443,3478,5349,7881; UDP 443,3478,49160-49200,50000-60000; 
 Cloudflare: meet DNS-only; rtc DNS-only; turn DNS-only
 ~~~
 
-If public SSH is explicitly accepted, use these first two lines instead and pass --allow-public-ssh to deploy.sh:
+If public SSH is explicitly accepted, use these first two lines instead. The current deploy script derives the SSH policy from the matching cloud and host evidence. The legacy `--allow-public-ssh` flag is optional.
 
 ~~~text
 Alibaba inbound: TCP 80,443,3478,5349,7881; UDP 443,3478,49160-49200,50000-60000; SSH public by operator decision
 Host firewall: TCP 80,443,3478,5349,7881; UDP 443,3478,49160-49200,50000-60000; SSH public by operator decision; default deny inbound
 ~~~
 
-Store evidence outside Git with mode 600:
+If IPv6 TURN or a UDP address witness is configured, include its matching cloud and host evidence from the [network preparation section](../04-deployment-and-operations.md#21-dnscloudflare安全组和-ufw). Store evidence outside Git with mode 600.
 
 ~~~bash
 sudo install -d -m 700 /root/babagan-protected
 sudo chmod 600 /root/babagan-protected/network.txt /root/babagan-protected/cloudflare.txt
 ~~~
 
-## Normal update command
+## Guarded full deployment
 
 Run only after local tests pass, the checkout points at the intended full SHA, and no pending-release.env exists:
 
@@ -77,9 +78,9 @@ sudo bash scripts/deploy.sh \
   --cloudflare-evidence /root/babagan-protected/cloudflare.txt
 ~~~
 
-Use --env-file only when the production env is outside infra/.env.production. Use --allow-public-ssh only with the public-SSH evidence above.
+Use `--env-file` when the production environment file is outside `infra/.env.production`. For an installation with separately updated services or unrecorded overlays, follow the existing-installation update path above.
 
-The script performs all read-only checks first. It then creates a checksummed SQLite backup, writes mode-600 var/releases/pending-release.env, builds or pulls the pinned images, runs the migration, starts the candidate stack, waits for caddy/api/livekit/web/coturn to be healthy, and runs deployment-smoke.sh. The deployment smoke creates a disposable meeting and signs a fresh LiveKit Token; the static smoke-token-file is not the source of RTC freshness. When the protected env contains both `CLOUDFLARE_TURN_KEY_ID` and `CLOUDFLARE_TURN_API_TOKEN`, deployment-smoke.sh must also execute explicit `SMOKE_REQUESTED_TURN_PROVIDER=coturn` and `SMOKE_REQUESTED_TURN_PROVIDER=cloudflare` ICE checks in addition to the default request. On success, deploy.sh writes the release record, updates current-release.env, and preserves a completed pending record.
+The script checks the target and baseline before making a checksummed SQLite backup and writing a protected pending record. It prepares pinned images, runs the migration, starts the candidate stack and waits for all five services to become healthy. Deployment smoke creates a disposable meeting, signs a fresh LiveKit token and checks authenticated coturn ICE. When Cloudflare SFU is configured, it also checks the configured control path and authenticated screen-SFU availability. A successful deployment records the release, updates `current-release.env` and preserves the completed pending record.
 
 Preserve all of the following outside Git:
 
@@ -88,8 +89,9 @@ Preserve all of the following outside Git:
 - var/releases/releases/<SHA>.pending-completed.env;
 - the SQLite backup and its .sha256 sidecar;
 - docker compose ps, health endpoints, and deployment-smoke output;
-- the default ICE smoke plus explicit `coturn` and `cloudflare` smoke output when Cloudflare credentials are configured;
-- image IDs for api, web, caddy and livekit.
+- authenticated coturn ICE smoke and the disposable-meeting cleanup result;
+- the `CLOUDFLARE_SFU_API_OK` result when SFU is configured and `cloudflareSfuApiVerified` for an incremental release;
+- image IDs for API, Web, Caddy and LiveKit from the release record, plus the running coturn image ID, health status and enabled address families.
 
 ## Empty-server command
 
@@ -119,4 +121,4 @@ curl --silent --output /dev/null --write-out '%{http_code}\n' https://meet.babag
 sudo test ! -e var/releases/pending-release.env
 ~~~
 
-Record the resulting DEPLOY SUCCEEDED: <SHA> line. A successful run must also show healthy services, HTTP 200 for the SPA, Cache-Control: no-store in the authenticated ICE response, successful RTC WebSocket open, cleanup of the disposable smoke meeting, and when Cloudflare credentials are configured, successful explicit `turnProvider=coturn` and `turnProvider=cloudflare` ICE checks.
+Record `DEPLOY SUCCEEDED: <SHA>`, five healthy services, the SPA and health responses, `Cache-Control: no-store` on authenticated coturn ICE, the authenticated RTC WebSocket check and disposable meeting cleanup. If SFU is configured, record its API check. Measure actual media publication, subscription and recovery in a real meeting using the [acceptance checklist](../05-test-and-acceptance.md).

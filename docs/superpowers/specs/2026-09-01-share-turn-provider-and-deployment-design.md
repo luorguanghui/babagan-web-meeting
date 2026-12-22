@@ -1,5 +1,7 @@
 # 共享级 TURN 提供商选择与新服务器部署设计
 
+> 历史双 TURN 与切站设计。现行使用 coturn，Cloudflare SFU 是独立发布路径。旧目标和代理模式只对应当时的 ECS 迁移，当前操作见[跨主机迁移](../../runbooks/server-migration.md)和[部署与运维](../../04-deployment-and-operations.md)。
+
 日期：2026-09-01  
 状态：已获对话确认，待文件复核
 

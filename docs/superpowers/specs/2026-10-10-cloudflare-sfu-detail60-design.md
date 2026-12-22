@@ -1,5 +1,7 @@
 # Cloudflare SFU 与 detail60 设计
 
+> Cloudflare SFU 首版历史设计。现行 Worker 网关同时需要 URL 和服务间令牌，App Secret 留在 Worker。配置及冒烟见[部署与运维](../../04-deployment-and-operations.md)。
+
 ## 目标与范围
 
 用户要求移除项目的 Cloudflare TURN 中继方法，增加 Cloudflare Serverless SFU 选项以降低共享者编码压力，并增加1080p60/detail画质档与明确60fps采集约束。既有“后续计划无需逐步确认”适用，继续设计、实现、验证、合并及部署；密钥传输等具体敏感操作仍按工具规则单独确认。

@@ -1,5 +1,7 @@
 # Windows 远控时的 NVENC 呈现卡顿
 
+> 这是 2026-11-30 Windows 0.1.21 的原生 DataChannel 呈现记录。下文分别测解码、Canvas 绘制、视频元素呈现、软件音画差和模拟桥接排队。现行路径与远控闭环口径见 [Windows 原生 RTP](../runbooks/gstreamer-native-rtp.md)和[远控时延](../p2p-interactive-latency.md)。
+
 ## 现场记录
 
 2026-11-30（香港时间），生产网页 `5acd9e3`，Windows 客户端 0.1.21。用户确认 Windows 观看端发起远控，发送端同时共享系统声音。以 `viewerLinkKey` 对齐同一共享的两名观看者，用各端的 ICE 代次年龄校正约 4 秒的设备墙钟差。

@@ -1,5 +1,7 @@
 # Cloudflare SFU 与 TURN 的 H.264 偏好统一
 
+> 以下是 2026-11-01 发布时的 H.264 排序调整。随后增加按浏览器能力探测的硬件优先和兼容选项，见 [11 月 4 日浏览器编码策略](turn-sfu-encoding-2026-11-04.md)和[现行实现](../../apps/web/src/meeting/browser-video-encoding.ts)。
+
 日期：2026-11-01。接续已部署版本 `146b0f1b7c5fb0e4f382517c089e2dd2876112f9`。
 
 用户要求 Cloudflare SFU 和 TURN 使用同样的编码设置。本次将 H.264 profile 排序抽到 `video-codec-preference.ts`，P2P／TURN 和 Cloudflare SFU 发布均在创建 offer 前调用。

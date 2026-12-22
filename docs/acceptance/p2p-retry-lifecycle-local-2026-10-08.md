@@ -33,4 +33,4 @@
 
 两端先打开 `edge://webrtc-internals/`，再刷新会议页并共享约一分钟，分别下载 PeerConnection updates and stats。重点对照屏幕 PC 的 ICE 策略、候选生成与 addIceCandidate 错误、candidate-pair 的 state/nominated、requestsSent/responsesReceived，以及关闭/重建时间线。服务器日志和 STUN Binding 成功都不能替代这组客户端证据。
 
-“P2P 优先”目前映射到 `iceTransportPolicy: all`。W3C 定义它允许全部候选，并不提供应用级的直连等待窗口；不能根据此设置推断已经尝试且成功过直连。[WebRTC 规范](https://www.w3.org/TR/webrtc/#dom-rtcicetransportpolicy)。已经提名的候选对在标准 ICE 会话内重新提名需要 ICE restart，不能仅凭单元测试改变模拟候选类型就认定浏览器会自行从 TURN 切回直连。[RFC 8445 §8.1.1](https://www.rfc-editor.org/rfc/rfc8445.html#section-8.1.1)。是否发生该情况仍待上述记录确认。
+该实验版本的“P2P 优先”映射到 `iceTransportPolicy: all`。W3C 定义它允许全部候选，并不提供应用级的直连等待窗口；不能根据此设置推断已经尝试且成功过直连。[WebRTC 规范](https://www.w3.org/TR/webrtc/#dom-rtcicetransportpolicy)。已经提名的候选对在标准 ICE 会话内重新提名需要 ICE restart，不能仅凭单元测试改变模拟候选类型就认定浏览器会自行从 TURN 切回直连。[RFC 8445 §8.1.1](https://www.rfc-editor.org/rfc/rfc8445.html#section-8.1.1)。是否发生该情况仍待上述记录确认。

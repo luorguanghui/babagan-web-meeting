@@ -4,13 +4,22 @@
 
 ```mermaid
 flowchart LR
-    U[Windows Chrome / Edge] -->|HTTPS/WSS| CF[DNS only\nmeet.babagan.cloud]
+    U[浏览器、Windows WebView2、Android WebView] -->|HTTPS/WSS| CF[DNS only\nmeet.babagan.cloud]
     CF -->|HTTPS/WSS| C[Caddy]
     C --> W[React 静态站点]
     C --> A[Fastify API]
     A --> D[(SQLite)]
+    U -.->|"UDP 3478 地址映射"| ST[STUN 节点]
+    U -.->|"IPv4 UDP 3479"| A
+    U -.->|"IPv6 UDP 3479"| P[Polo 地址见证]
+    U -->|"账号和设备信令 WSS"| C
     A -->|Server API / JWT| L[LiveKit SFU]
     S[共享者] <-->|"P2P 直连 屏幕视频+音频"| V[观看者]
+    S <-->|"ICE 中继"| T[coturn]
+    V <-->|"ICE 中继"| T
+    S -.->|"显式按需屏幕轨"| L
+    S -.->|"发布时选用"| CS[Cloudflare SFU / MoQ]
+    CS -.->|"订阅"| V
     S -->|WSS 信令 SDP/ICE| C
     V -->|WSS 信令 SDP/ICE| C
     U -->|WSS rtc.babagan.cloud| C
@@ -22,47 +31,49 @@ flowchart LR
 
 控制面和媒体面严格分离：网页、业务 API 和权限属于控制面；LiveKit 的 WebRTC 连接属于媒体面。Node.js 不转发媒体，Cloudflare 普通代理也不承载 UDP 媒体。
 
-**媒体拓扑（2026-08-11 变更，详见 `07-p2p-screen-share-design.md`）**：
+媒体路径见[屏幕共享设计](07-p2p-screen-share-design.md)。
 
-- **麦克风音频**：全部经 LiveKit SFU 转发（5 人全部音频经云端仅约 1 Mbps，保持现状）。
-- **屏幕共享（视频 + 音频）**：优先走浏览器间 **P2P 直连**（共享者 → 观看者，1:N 星型），云端只承担 SDP/ICE 信令（每连接数 KB）；不能直连时使用 coturn/Cloudflare TURN relay。协商或媒体失败时保留路径偏好并重试；LiveKit 屏幕仅在观看者明确选择 SFU 时发布。
+- **麦克风音频**：全部经 LiveKit SFU 转发。
+- **屏幕共享（视频 + 可选电脑声音）**默认使用 P2P。共享者对每名观看者建立独立会话，优先直连，也可经 coturn 中继。普通 P2P 路径保留观看者的偏好进行恢复，LiveKit 屏幕仅在观看者明确选择时按需发布。
+- **替代发布路径**由共享者在发起前选择。配置并支持时，Cloudflare SFU 或 MoQ 从一份上行媒体为观看者提供订阅。Cloudflare SFU 故障恢复期间可以按需用 coturn 临时维持播放。会议麦克风仍由 LiveKit 承载。
+- **原生客户端**复用会议网页和信令。Windows 可使用本机采集、硬件编码和 GStreamer 原生收发，按宿主能力与协商结果分流。Android 共享经系统授权采集并交由 WebView 的媒体连接发送，Android 观看由 WebView 解码。实际媒体路径以两端协商和统计为准。
 
 ## 2. 组件职责
 
 ### 2.1 React Web
 
-- 创建会议、入会准备和会议室三个界面。
+- 主页、账号登录与邀请、会议创建和加入、会议室、个人设备和客户端更新入口。
 - 浏览器与设备能力检测。
 - 调用 API 获取会议状态和 LiveKit Token。
-- 使用 LiveKit Web SDK 发布麦克风；屏幕共享优先使用 P2P 通道（新增），失败回退发布 LiveKit 屏幕轨道。
+- 使用 LiveKit Web SDK 发布麦克风。普通共享可响应观看者的显式 LiveKit 屏幕请求。
 - P2P 信令客户端：连接 `wss://meet.babagan.cloud/api/v1/meetings/:slug/p2p`，交换 SDP/ICE 候选。
 - P2P 会话控制器：为每名观看者维护独立 `RTCPeerConnection` 会话与回退状态机（见 `07` 设计 §5）。
-- Cloudflare TURN 共享由共享者控制器维护最多一组 relay-to-relay DataChannel 探测；探测快照与媒体 sender 压力分开，页面只展示已验证的 TURN 路径容量。
+- 分开发起共享的传输模式和观看者接收偏好。统计面板分别显示协商与实际媒体路径，近似 RTT、目标码率与各阶段实测指标。
 - 显示连接质量、共享状态、权限和可恢复错误。
 
 Web 不包含业务密钥，不自行判断主持人权限，不把会议密码写入 URL、本地存储或日志。
 
 ### 2.2 Fastify API
 
-- 校验服务器级主持人管理密码。
+- 正式服务在启动时注入账号服务，创建要求有效账号会话。主持人 Cookie 的权限限于单房。管理密码可用于管理结束入口。
 - 创建和恢复主持人会话。
-- 执行单活动会议与 5 人上限约束。
+- 最多允许 3 个开放会议，分别执行每房 5 人和单共享者上限。
 - 校验会议密码并生成不可预测的参与者身份。
 - 签发最小权限 LiveKit Token。
 - 更新成员共享权限、移除成员和结束会议。
 - 执行过期与空房清理任务。
-- **P2P 信令端点（新增）**：`/api/v1/meetings/:slug/p2p` WebSocket，校验参与者 Cookie 与同源 Origin，维护房间在线名单，转发 SDP/ICE/`media-ready` 消息，强制"仅共享者发 offer"等权限规则（见 `07` 设计 §4）。
-- **ICE 配置端点（新增）**：`GET /api/v1/meetings/:slug/ice-servers`，经参与者会话鉴权后返回当前请求对应的 `iceServers`、`availableTurnProviders`、实际 `turnProvider` 和 `turnCredentialsExpiresAt`。当查询参数显式请求 `turnProvider=cloudflare` 且服务端 Cloudflare 凭据可用时，API 返回 Cloudflare 短期凭据；否则返回启动时校验的 `P2P_STUN_URLS` 与 `P2P_TURN_URLS`，并附带参与者绑定的 coturn TURN REST HMAC 凭据。
+- **P2P 信令端点**：`/api/v1/meetings/:slug/p2p` WebSocket，校验参与者 Cookie 与同源 Origin，维护房间在线名单，转发 SDP/ICE/`media-ready` 消息，强制"仅共享者发 offer"等权限规则（见 `07` 设计 §4）。
+- **ICE 配置端点** `GET /api/v1/meetings/:slug/ice-servers` 经参与者会话鉴权后返回 STUN、coturn 短期凭据、提供方和到期时间。查询只接受省略、`auto` 或 `coturn`。Cloudflare SFU 和 MoQ 使用独立的、经过房间鉴权的 API。
 
 ### 2.3 SQLite
 
-保存会议、主持人会话和有限审计事件。参与者在线状态、媒体轨道和连接质量由 LiveKit 管理，不复制到数据库。P2P 信令会话为内存态，不落库。
+SQLite 持久化会议、加入预留、主持人和参与者会话、审计与 Webhook 去重、MoQ 清理记录、账号、邀请和设备注册。会议在线表、协商代次及地址见证的短期状态驻留进程内。LiveKit 管理实际语音和显式屏幕订阅。详见[数据模型](03-implementation-specification.md#3-数据模型)。
 
 ### 2.4 LiveKit
 
 - SFU 转发 Opus 麦克风音频；屏幕仅在观看者明确选择 SFU 时按需发布，最后一名 SFU 观看者离开该路径后取消屏幕发布。
 - 管理房间、参与者、订阅、连接质量和重连。
-- 优先使用直接 UDP；提供 TURN/UDP 443 和 RTC/TCP 7881 回退，服务自身媒体（语音与回退屏幕）。
+- 优先使用直接 UDP；提供 TURN/UDP 443 和 RTC/TCP 7881 回退，服务自身媒体（语音与显式订阅的 LiveKit 屏幕）。
 - 不启用 Egress、Ingress、录制、转码、Agent 或 SIP 服务。
 
 ### 2.5 Caddy
@@ -73,17 +84,21 @@ Web 不包含业务密钥，不自行判断主持人权限，不把会议密码�
 - 为 `turn.babagan.cloud` 申请公众信任证书并把证书卷只读提供给 coturn。
 - 自动申请和续期公众信任证书。
 
-### 2.6 TURN provider（P2P TURN 中继）
+### 2.6 coturn 与 Cloudflare 媒体服务
 
-- 默认保留独立 coturn，为 P2P 屏幕共享提供 relay 候选，供直连失败的观看者仍经 P2P 通道收发屏幕媒体。
-- `P2P_TURN_PROVIDER` 定义“自动”请求的默认 provider；生产可保持 `coturn` 默认，同时在服务端同一份受保护 env 中配置 Cloudflare 凭据，以便页面开放两个 provider 选项。
-- 共享者在每次开始屏幕共享前选择 `auto`、`coturn` 或 `cloudflare`；该偏好只存在浏览器本地存储，不改变服务器默认值，也不把长期凭据暴露给浏览器。
-- API 服务端使用受保护的 Cloudflare TURN Key ID 与创建 app 时一次性返回的 TURN Key API Token/Secret 生成短期凭据；Cloudflare 凭据获取失败、返回空配置或未配置时，API 回退 coturn 并把实际 `turnProvider` 写成 `coturn`。
-- 监听 3478/UDP+TCP、5349/TLS，中继端口池 49160–49200/UDP；禁用 DTLS、管理 CLI，并拒绝 loopback/RFC1918/链路本地/组播对端。
-- coturn 使用 TURN REST 鉴权（`use-auth-secret`），共享密钥与 API 的 `P2P_TURN_SECRET` 一致；API 为已认证参与者签发 600 秒短期凭据。Cloudflare provider 使用 Cloudflare API 生成短期凭据，长期 Token 不下发浏览器。
-- 共享者发出的 P2P `offer` 会附带本次实际 `turnProvider`；观看者收到 `offer` 后若本地 ICE 配置与该 provider 不一致，会重新请求匹配 provider 的 `/ice-servers`，再继续协商。旧 `offer` 缺少该字段时，观看者继续按 coturn 兼容处理。
-- Cloudflare relay 会话仍按观看者独立发送；共享者到 Cloudflare 的 relay-to-relay 探测不经过观看者，也不使用 `speed.cloudflare.com`。一个共享最多创建一组 probe，probe 只使用 relay candidate 和短期 ICE 配置，停止共享或凭据刷新时关闭并重建。
-- Cloudflare 自适应编码将用户画质档位的 `profileTargetBitrateBps` 与动态写入 sender 的 `transportBitrateCapBps` 分开。探测容量只能在稳定且有健康媒体样本时逐步提高 cap；下降必须有独立低 probe 窗口和该观看者自身的持续压力，不能由单独的 RTC 估值、实际码率或静态内容触发。Cloudflare relay 不计入现有 P2P 总上行预算。
+- P2P 屏幕唯一支持的 TURN 提供方为自托管 coturn。它监听 3478/UDP+TCP 和 5349/TLS，中继端口池为 49160–49200/UDP。部署模板禁用 DTLS TURN 与管理 CLI，并限制可中继的对端地址范围。
+- coturn 通过 TURN REST 鉴权。API 使用与 coturn 一致的服务端共享密钥，为已认证参与者签发短期凭据。完整部署门禁要求 TTL 为 600 秒。旧 `offer` 省略 `turnProvider` 时仍按 coturn 处理。
+- Cloudflare SFU 是独立的屏幕发布与订阅服务。直连模式由 API 持有 App ID 和 App Secret，Worker 模式由 API 向 Worker 提交服务间鉴权，SFU 应用凭证由 Worker 持有。Cloudflare MoQ 另用独立中继和短期连接凭据。配置以[部署与运维](04-deployment-and-operations.md)为准。
+
+### 2.7 地址发现和验证
+
+普通 ICE、增强采样、地址见证和中继是四个环节。STUN 告知客户端它的 UDP 映射，增强协商用多点结果判断映射规律。API 验证两端各自的地址证明，仅下发双方都通过的地址族。协议授权的候选仍要通过实际连通和媒体检查。TURN 只在选中中继候选时传输该连接的媒体。
+
+Windows 与 Android 宿主可以调用 [Go 传输进程](../apps/p2p-transport/gather.go)。Windows 原生收发器与网页的 ICE 配置来源相同，各自的接口绑定和候选收集方式不同。生产环境的 IPv4 STUN 优先杭州，IPv6 优先香港、备用 Polo。地址见证仍由杭州与 Polo 提供。见[STUN 路由](runbooks/stun-routing.md)。
+
+### 2.8 账号与个人设备
+
+账号、邀请码及设备注册落在 SQLite。在线设备和会话路由由 [PersonalSignalingRegistry](../apps/api/src/personal/signaling-registry.ts) 在内存中管理。会议端按共享锁授权；个人设备端经账号、设备与主机票据校验。两类会话复用屏幕传输和输入能力，授权不可互换。API 重建会影响在线信令，维护前同时核对会议与个人远控。
 
 ## 3. 网络与 DNS
 
@@ -91,15 +106,18 @@ Web 不包含业务密钥，不自行判断主持人权限，不把会议密码�
 |---|---|---|---|
 | `meet.babagan.cloud:443` | HTTPS/WSS | 客户端直连 Caddy（DNS only） | 网页、API 与 P2P 信令（`/api/*` 反代覆盖 WSS 升级） |
 | `rtc.babagan.cloud:443` | HTTPS/WSS | 客户端 → Caddy → LiveKit | LiveKit 信令 |
-| `turn.babagan.cloud:443` | TURN/UDP | 客户端 → LiveKit | LiveKit 内置 TURN，服务语音与回退屏幕的媒体路径 |
+| `turn.babagan.cloud:443` | TURN/UDP | 客户端 → LiveKit | LiveKit 内置 TURN，服务语音与显式订阅的 LiveKit 屏幕的媒体路径 |
 | `turn.babagan.cloud:3478` | TURN/UDP+TCP | 客户端 → coturn | P2P 屏幕共享的 TURN 中继（relay 候选） |
+| 独立 STUN 节点 `3478` | UDP | 客户端 → 香港 IPv6 或 Polo 双栈 | 普通 Binding，实际下发见[交接页](runbooks/babagan-handoff.md) |
+| 杭州 `3480`、`3481` | UDP | 客户端 → 附加反射端点 | 增强打洞多点采样 |
+| `stun-dual.babagan.cloud:3479` | UDP | A → 杭州 API，AAAA → Polo | 鉴权地址见证，需有效票据 |
 | `turn.babagan.cloud:5349` | TURN/TLS（TCP） | 客户端 → coturn | P2P TURN 的 TLS 入口 |
 | `turn.babagan.cloud:49160–49200` | TURN relay UDP | 客户端 → coturn | P2P 屏幕中继端口池 |
-| 公网 IP `50000–60000` | WebRTC UDP | 客户端 → LiveKit | 直接媒体（麦克风；回退时的屏幕） |
+| 公网 IP `50000–60000` | WebRTC UDP | 客户端 → LiveKit | 直接媒体（麦克风；显式订阅的 LiveKit 屏幕） |
 | 公网 IP `7881` | WebRTC TCP | 客户端 → LiveKit | UDP 不可用时回退 |
 | 公网 IP `80` | HTTP | ACME/Caddy | 证书验证与 HTTPS 跳转 |
 
-P2P 屏幕共享的信令复用 `meet` 的 WSS 路径；ICE 使用 `P2P_STUN_URLS` 与当前 TURN provider 的短期凭据。成功直连（host/srflx）的媒体在共享者与观看者之间流动；无法直连时优先经当前 TURN relay 中继（仍是 P2P 通道）。初始协商失败时保留路径偏好并重试；观看者可明确选择按需 LiveKit 屏幕发布；已确认 TURN relay 后的质量、RTP 停滞或 ICE 状态变化不再自动切 SFU，只保留手动选择 SFU/重试连接。页面会显示实际使用的 TURN provider。
+P2P 信令复用 `meet` 的 WSS 路径。ICE 使用项目配置中的 STUN 和 coturn 凭据。候选对有 relay 时经过 coturn，其他已验证的直连候选承载端间媒体。协商失败、RTP 停滞或 ICE 变化按接收偏好和当前连接状态触发恢复。观看者手选 LiveKit 后才启动按需屏幕发布。统计须区分候选对的实际路由和凭据所用的提供方。
 
 Caddy 不启用占用 UDP 443 的 HTTP/3 监听，避免与 TURN/UDP 443 冲突。服务器内部的 API、SQLite 和 LiveKit 7880 只在 Docker 网络或回环地址开放。
 
@@ -119,15 +137,16 @@ Caddy 不启用占用 UDP 443 的 HTTP/3 监听，避免与 TURN/UDP 443 冲突�
 
 Token 允许所有成员发布 `microphone`，禁止 `camera` 和数据轨道。Web 首次连接不发布音频；用户点击开麦后才创建并发布麦克风轨道。
 
-### 4.3 屏幕共享（P2P 优先，回退 SFU）
+会议网页对麦克风请求单声道、48 kHz、回声消除和噪声抑制，关闭自动增益。发布后按能力加载本地 RNNoise。远端麦克风逐轨管理播放缓冲，通话总音量与共享声音分开。共享声音不经过麦克风降噪。
+
+### 4.3 屏幕共享与恢复
 
 1. 主持人通过 API 授权目标成员（共享锁，语义不变）。
 2. API 更新 LiveKit 参与者权限，只增加 `screen_share` 和 `screen_share_audio` 来源。
-3. 共享者客户端调用浏览器屏幕捕获接口，要求用户主动选择来源；屏幕音频轨道必须保留（P2P 音画同步硬约束）。
-4. 共享者获取屏幕流后直接通过 P2P 信令向每名 P2P 在线观看者发起协商，并在同一条 `RTCPeerConnection` 发送屏幕视频与音频。共享者选择了显式 provider 时，`offer` 会携带实际 `turnProvider` metadata。
-5. 观看者验证候选对、RTP 增长和视频解码，必要时按 `offer.turnProvider` 重新获取 ICE 配置。协商阶段 8 秒未收到媒体，或已建立的 host/srflx 直连出现 ICE 失败、5 秒无 RTP 进展时，可恢复 LiveKit 订阅；已建立 TURN relay 不执行该自动交接。
-6. 共享停止、断线或撤销时，关闭全部 P2P 连接与 LiveKit 屏幕轨道，API/LiveKit 释放共享锁。
-7. 当至少一名观看者实际选中 Cloudflare relay 时，共享者创建一组 relay-only probe；连续窗口结果稳定后发布容量快照。生产构造当前启用 control mode：稳定 probe 与逐观看者 sender pressure 共同驱动 cap/采样，任一证据不足时保持原参数。
+3. 共享者按平台通过浏览器选源或原生宿主取得用户许可。电脑声音受来源和平台能力约束，有音频时与当前观看者的视频共用媒体会话。
+4. 普通共享通过信令对观看者逐一协商。观看者以选定的候选对、接收增长和帧输出判断线路和画面。可以沿用仍有画面的连接并验证备用候选，再按实际解码或呈现证据交接。
+5. 遇到故障时自动模式可重试直连或使用 coturn。显式 TURN 保持中继偏好。观看者明确改用 LiveKit 时，共享端按需建立屏幕发布，最后一个该路径的观看者离开后撤轨，其他 P2P 会话及共享授权继续有效。
+6. 停共享或撤权时关闭相关连接、发布和会话状态。断线处理依会话类型和恢复窗口，过期授权按对应的生命周期清理。
 
 ## 5. 状态模型
 
@@ -138,6 +157,8 @@ stateDiagram-v2
     Active --> Grace: 最后一名成员离开
     Grace --> Active: 10 分钟内重新加入
     Grace --> Ended: 空房满 10 分钟
+    Grace --> Ended: 主持人结束
+    Grace --> Expired: 创建满 24 小时
     Created --> Expired: 创建满 24 小时
     Active --> Expired: 创建满 24 小时
     Created --> Ended: 主持人结束
@@ -150,13 +171,12 @@ stateDiagram-v2
 
 ## 6. 容量与资源预算
 
-**2026-08-11 起（P2P 混合模式）**：
+容量评估分别统计直连、中继及单份发布。
 
 - **现代观看者成功切到 P2P 后不再从云端接收屏幕**：共享者上行承担直连流量；LiveKit 屏幕仅在至少一名观看者明确选择 SFU 时发布。实际节省取决于直连成功率和观看者网络，不能用单台设备的 100 Mbps 测量外推全部共享者。
-- P2P 信令为控制面消息（SDP/ICE），每连接数 KB，对 API 进程可忽略。
-- 云端带宽告警阈值相应下调（见 `04` 文档 §9 变更）。
-- Cloudflare relay probe 是共享者浏览器内的短时、独立 DataChannel 测量，窗口上限 50 Mbps、500 ms，并限制总载荷；它用于估计客户端到 Cloudflare relay 的保守路径容量，不代表媒体 PeerConnection 的同一 allocation，也不绕过浏览器自身拥塞控制。
-- Cloudflare relay 的 per-viewer cap 不加入 40 Mbps 的 aggregate P2P uplink budget；生产构造当前启用逐观看者 control。升档需要稳定高容量和健康媒体样本；降档需要至少两个足以覆盖当前 cap 的低验证窗口及三个连续压力样本。
+- 信令包含 SDP、ICE、增强采样和换路消息。按连接总数、消息速率及队列积压测量 API 负担。
+- 按目标部署记录告警阈值，结合实际直连、中继及各类 SFU 会话分析带宽。
+- P2P 每观看者的发送上限受所选档位和 40 Mbps 总预算约束。与会者数量、备用连接以及音频和协议开销会影响实际用量，短窗测得的码率与配置值应分别记录。
 
 内存预算：LiveKit 900–1200 MiB、Node/Web 200–350 MiB、Caddy 50–100 MiB、系统及页缓存保留 400 MiB 左右。超过 1.8 GiB 或发生交换应告警。P2P 信令在线名单与转发缓冲按房间隔离；当前最多3个开放会议、每房≤5人。此预算是原部署基线，三房满员时仍需实测CPU、内存、带宽及TURN端口占用，不能由准入上限推断容量验收已通过。
 
@@ -164,13 +184,12 @@ stateDiagram-v2
 
 | 决策 | 选择 | 原因 |
 |---|---|---|
-| 媒体拓扑（音频） | SFU | 5 人音频经云端仅约 1 Mbps，保留 LiveKit 成熟能力 |
-| 媒体拓扑（屏幕，2026-08-11 变更） | **P2P 直连 + coturn/Cloudflare TURN 中继 + 按需 SFU** | 直连（host/srflx）成功者绕开云端带宽；relay 候选经所选 provider 中继；观看者可明确选择 LiveKit。共享者实际可用上行决定可行档位 |
+| 媒体拓扑（音频） | SFU | 麦克风订阅、重连与权限由 LiveKit 统一管理 |
+| 媒体拓扑（屏幕） | P2P 直连、coturn 中继、显式按需 LiveKit 或发起时选用 Cloudflare SFU/MoQ | 直连分流云端屏幕流量。多观看者 P2P 的实际可用上行决定可行档位 |
 | 媒体平台 | LiveKit | 屏幕音频、权限、重连与兼容兜底成熟；P2P STUN 独立由 API 配置 |
 | 数据库 | SQLite | 单实例、低写入量，无需额外常驻服务 |
 | 部署 | Docker Compose | 可重复部署、隔离和快速回滚 |
-| TURN | LiveKit 内置 UDP 443 + 独立 coturn 3478/5349 + 可选 Cloudflare Realtime TURN | LiveKit 的 TURN/UDP 443 服务语音与回退屏幕；coturn 为 P2P 屏幕共享提供默认 TURN 中继；Cloudflare 由服务端按需生成短期凭据，供共享级别显式切换 |
-| Cloudflare TURN 容量 | 浏览器 relay-to-relay probe | 不把普通 HTTPS 上传误称为 TURN 容量；独立、可停止的 DataChannel 窗口提供保守路径测量，并通过双重证据门槛控制逐观看者 sender |
+| TURN | LiveKit 自有媒体的 UDP 443 和对等媒体的独立 coturn 3478/5349 | 两套中继各自服务不同的媒体连接 |
 | Cloudflare | 全部 DNS only | HTTPS/WSS 直连 Caddy，UDP 直连媒体端点 |
 | 视频策略 | 无服务端转码 | 保护 2 核 CPU，使用浏览器编码和自适应发送 |
 | P2P 信令 | Fastify WebSocket（`/api/*` 反代） | 信令不新增域名；参与者 Cookie + 同源 Origin 鉴权；服务器不接触媒体内容 |
@@ -181,10 +200,9 @@ stateDiagram-v2
 - Cloudflare 免费通用证书只覆盖根域名和一级子域名，本系统仅使用一级子域名。
 - 系统声音捕获由 Windows 与 Chrome/Edge 决定，网页不能绕过用户授权或浏览器限制。
 - P2P 直连依赖双方 NAT 可穿透：CGNAT 且无 IPv6 的观看者通常使用 TURN relay，不享受直连节省的中继带宽收益。
-- 客户端代理/TUN 软件（如 Mihomo、Clash TUN 模式）会劫持 WebRTC UDP 媒体，需配置直连规则或临时关闭（共享者与观看者均受影响，见 `07` 设计 §6.4）。
-- 共享者家庭 IP 随拨号变化：不影响已建立的连接，只影响下次会议协商（不依赖 DDNS）。
+- 代理、VPN 和虚拟网卡可能改变 DNS 及出口。Windows 客户端在支持的原生路径上核对物理接口。仍需对照候选和媒体统计判断实际出口，详见[网卡变化](p2p-punch-signaling.md#vpn-以及网卡变化)。
+- 家庭公网 IP 变化可能使已选直连候选失效。后续 ICE 协商取得新候选，恢复不依赖家庭公网 DDNS。
 - P2P 直连时屏幕内容不经过云端服务器；对端之间将看到彼此直连 IP，属 WebRTC 直连固有特征。
-- relay-to-relay probe 测量的是浏览器到 Cloudflare 的保守 hairpin 路径，不是媒体 allocation 的精确上行容量；它同时消耗本地上行和下行，结果只用于 bounded cap 调整。探测失败显示为不可用，不等同于 TURN 媒体连接失败。
 
 ## 9. 官方参考
 

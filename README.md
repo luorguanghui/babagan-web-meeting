@@ -1,14 +1,24 @@
 # Babagan 轻量会议系统
 
-面向单个 4–5 人会议的自托管应用，提供实时语音、单人屏幕共享和电脑声音共享。原生客户端支持经授权的会议远程协助和个人设备远控，部分受支持的远控会话可使用剪贴板和文件传输。
+自托管会议应用，最多同时开放 3 个独立会议，每房最多 5 人，同一房间同时只能有一名屏幕共享者。支持实时语音、屏幕与电脑声音共享。原生客户端支持经授权的会议远程协助和个人设备远控，部分受支持的远控会话可使用剪贴板和文件传输。
 
 普通网页默认使用浏览器编码，默认请求 H.264。共享者也可选择 Cloudflare SFU，只上行一份屏幕视频和电脑声音，所有观看者从 SFU 订阅。选定 60 fps 档位后，网页向已授权的采集源请求该帧率，实际帧率以统计为准。
 
 Windows 客户端可用 DXGI 原生整屏采集。有兼容 NVIDIA GPU 时，原生自动模式通过 NVENC 和 GStreamer WebRTC RTP 依次尝试 AV1、H.265 和 H.264，具体取决于发送端硬件和接收端的协商结果。共享期间可在 WebRTC 统计中查看实际编码和传输路径。[Windows 原生共享说明](docs/runbooks/native-capture-user-guide.md)
 
+## 使用与排障
+
+| 目标 | 入口 |
+| --- | --- |
+| 查看正在运行的版本、已生效的网络配置和最近的修复 | [发布与运维交接](docs/runbooks/babagan-handoff.md) |
+| 开会或使用自己的设备 | 登录后创建会议，访客可凭链接、昵称和所需会议密码加入。个人设备远控使用账号绑定与设备授权，详见[产品流程](docs/01-product-requirements.md) |
+| 画面正常但听不到共享声音 | 确认选源包含声音、调节共享音量，核对接收端版本和原生播放详情。[排查步骤](docs/runbooks/native-capture-user-guide.md#有画面但没有共享声音) |
+| 排查直连、网络变化和开会时的高延迟 | [STUN 节点与见证](docs/runbooks/stun-routing.md) · [增强协商](docs/p2p-punch-signaling.md) · [远控延迟](docs/p2p-interactive-latency.md) |
+| 验证 Windows、Android 或网页更新 | [签名与升级](docs/runbooks/client-releases.md) · [Android 实机检查](docs/runbooks/android-client-testing.md) · [验收计划](docs/05-test-and-acceptance.md) |
+
 ## 部署与迁移
 
-参考环境为 Debian 12／13、Docker Engine 与 Compose v2。生产使用 `meet.babagan.cloud`（Web/API）、`rtc.babagan.cloud`（LiveKit）和 `turn.babagan.cloud`（coturn），均为 DNS only。
+参考环境为 Debian 12／13、Docker Engine 与 `docker compose` 插件。生产使用 `meet.babagan.cloud`（Web/API）、`rtc.babagan.cloud`（LiveKit）和 `turn.babagan.cloud`（coturn），均为 DNS only。
 
 - [空白主机首次部署](docs/04-deployment-and-operations.md#3-从零部署-debian-12--debian-13)
 - [保留数据库和签名下载的跨主机迁移](docs/runbooks/server-migration.md)
@@ -18,7 +28,7 @@ Windows 客户端可用 DXGI 原生整屏采集。有兼容 NVIDIA GPU 时，原
 
 ## 已有服务器一键更新
 
-服务器已安装应用时，使用新的增量更新入口；默认从 GitHub `main` 更新 API 和网页，沿用实际运行中的 Compose 配置：
+更新前先比对[实际运行提交](docs/runbooks/babagan-handoff.md#接手基线)。默认从配置的远端 `main` 取源码。远端可能落后于当前生产版本，确认目标包含运行基线后再执行。
 
 ~~~bash
 sudo bash scripts/update.sh --app-dir /opt/babagan-web-meeting
@@ -34,31 +44,46 @@ sudo bash scripts/update.sh --app-dir /opt/babagan-web-meeting
 2. [技术架构](docs/02-technical-architecture.md)
 3. [实现规格](docs/03-implementation-specification.md)
 4. [部署与运维](docs/04-deployment-and-operations.md)
-5. [测试与验收](docs/05-test-and-acceptance.md)
+5. [测试与验收](docs/05-test-and-acceptance.md)及[验收报告模板](docs/templates/acceptance-report.md)
 6. [安全与隐私](docs/06-security-and-privacy.md)
 7. [P2P 屏幕共享混合模式设计](docs/07-p2p-screen-share-design.md)
-8. [经确认的总体设计](docs/superpowers/specs/2026-08-07-web-meeting-design.md)
-9. [经确认的 P2P 混合模式设计](docs/superpowers/specs/2026-08-11-p2p-screen-share-hybrid.md)
-10. [测试驱动实施计划](docs/superpowers/plans/2026-08-07-web-meeting-implementation.md)
-11. [P2P 混合模式实施计划](docs/superpowers/plans/2026-08-11-p2p-hybrid-implementation.md)
-12. [当前发布与排障交接](docs/runbooks/babagan-handoff.md)
-13. [发布后本机清理](docs/runbooks/local-cleanup.md)
+8. [当前发布与排障交接](docs/runbooks/babagan-handoff.md)
+9. [发布后本机清理](docs/runbooks/local-cleanup.md)
+10. [历史设计与实施计划](docs/superpowers/README.md)
 
 [部署与运维](docs/04-deployment-and-operations.md) 汇总各场景的操作入口。[部署证据模板](docs/runbooks/deployment-record.md) 与 [回滚记录模板](docs/runbooks/rollback-record.md) 用于填写目标服务器证据，实际记录保留在服务器受保护目录中。
+
+### 查阅范围
+
+- 维护现行功能时，从上面的七份主文档、[运行版本](docs/runbooks/babagan-handoff.md)和各模块说明开始。开发入口见 [Windows](apps/desktop/windows/README.md)、[Android](apps/android/README.md)、[原生采集](apps/native-capture/README.md)及[快速回归](docs/05-test-and-acceptance.md#24-当前路径快速回归)。
+- [验收记录](docs/acceptance/)按测试日期和条件解读。[历史计划](docs/superpowers/README.md)及带日期的交付说明保留当时的实现背景。评估新方案时先核对现行代码，避免把参考材料中的能力视为已交付功能。
+
+## 本地开发与验证
+
+在仓库根目录使用 Node.js 24 和 [package.json](package.json) 指定的 pnpm 10.34.5。先编译共享契约，再运行工作区检查。
+
+~~~bash
+pnpm install --frozen-lockfile
+pnpm --filter @meeting/contracts build
+pnpm typecheck
+pnpm test
+~~~
+
+`pnpm --filter @meeting/web dev` 启动 Vite，`pnpm --filter @meeting/api dev` 启动 API 开发进程。联调前按 [.env.example](.env.example) 和[配置项](docs/03-implementation-specification.md#2-配置项)准备独立测试环境，向 API 进程传入变量。入会和实际通话还依赖可达的 LiveKit、匹配的来源地址及浏览器允许的安全上下文。原生包有独立的构建和验收步骤。
 
 ## 核心技术决策
 
 - React + TypeScript 构建网页界面。
 - Node.js + Fastify 提供会议、权限、Token API 与 P2P 信令（WebSocket）。
-- SQLite 保存短期会议元数据，不保存媒体。
-- 麦克风语音经 LiveKit 单节点 SFU 转发。屏幕共享默认尝试 P2P 直连，双栈 ICE 优先尝试 IPv6，无法直连时经服务器 coturn 中继。观看者可显式选择 LiveKit SFU。
+- SQLite 保存会议元数据、账号、邀请和设备注册记录。会议过期会撤销访问，数据库记录可能继续保留。服务不录制会议媒体。
+- 麦克风语音经 LiveKit 单节点 SFU 转发。屏幕共享默认尝试 P2P 直连，双栈增强协商优先尝试双方均已验证的公网 IPv6，实际路径由连接和媒体质量决定。无法直连时可经服务器 coturn 中继。观看者可显式选择 LiveKit SFU。
 - Cloudflare SFU由共享者在共享前选择，最多四名观看者订阅同一份视频与电脑声音。正常时只发送一份媒体；持续断联后自动重连，并按观看者需求临时使用服务器 coturn 中转，待 Cloudflare 新画面显示后释放中转，不修改观看者保存的传输偏好。
 - Cloudflare MoQ 是可选的屏幕共享传输，一次上传供会议成员订阅。需要支持 draft‑18 的浏览器和服务器端 Cloudflare 凭据。详见[部署与运维](docs/04-deployment-and-operations.md#cloudflare-moq-屏幕共享)。
 - TURN 中继固定使用服务器 coturn，无需选择提供方。停止共享期间显示“正在停止共享”，旧发布和共享权限释放完成后才能再次开始；不同观看者的 SFU 协商独立进行。
 - 项目移除Cloudflare TURN凭据生成、选择器与探测控制。API保留coturn（3478/UDP+TCP、5349/TLS、49160–49200/UDP中继端口池）；旧Cloudflare TURN偏好回退自动/coturn。
-- Cloudflare SFU可成对配置`CLOUDFLARE_SFU_APP_ID`和`CLOUDFLARE_SFU_APP_SECRET`使用服务器直连；也可仅配置`CLOUDFLARE_SFU_GATEWAY_URL=https://p2p.babagan.cloud/api/sfu`，使用现有Worker内的应用凭证，无需服务器保存SFU密钥。两种模式均不把密钥发送给浏览器；未配置时入口说明不可用。
-- 共享者发给观看者的 P2P `offer` 会携带实际 `turnProvider` metadata；观看者会据此重新拉取匹配 provider 的 ICE 配置，保证同一轮共享双方使用同一 provider。旧的无 metadata `offer` 仍按 coturn 兼容处理。
-- LiveKit 内置 TURN/UDP 443 与 RTC/TCP 7881 作为语音与回退屏幕的媒体兜底。
+- Cloudflare SFU 直连需成对配置 `CLOUDFLARE_SFU_APP_ID` 和 `CLOUDFLARE_SFU_APP_SECRET`。使用现有 Worker 时需成对配置 `CLOUDFLARE_SFU_GATEWAY_URL` 和与 Worker 一致的 `CLOUDFLARE_SFU_GATEWAY_TOKEN`，SFU 应用凭证保留在 Worker。两种方式的长期凭证均只在服务端使用。未配置时入口说明不可用，配置与验收见[部署与运维](docs/04-deployment-and-operations.md#32-生产环境和秘密)。
+- P2P `offer` 可携带 `turnProvider=coturn`。缺少该字段的旧 `offer` 按 coturn 兼容处理。该字段指 ICE 凭据提供方，实际传输路径以选定的候选对为准。
+- LiveKit 内置 TURN/UDP 443 与 RTC/TCP 7881 用于语音及明确选择 LiveKit 的屏幕路径。
 - Caddy 负责 HTTPS、证书续期和反向代理。
 - Docker Compose 统一部署和管理进程。
 
@@ -68,7 +93,7 @@ Windows 10/11 的 Chrome 和 Edge 可作为网页收发端，也可以使用原�
 
 ## P2P 远程协助
 
-1. 被控电脑使用官网当前版 Windows 客户端加入会议。在 P2P 模式下点 **共享屏幕**，选择一块未旋转的整屏，可同时勾选电脑声音。被控电脑已装过高权限远控服务时，运行新版安装器，保留高权限服务选项并在本机确认 Windows UAC。[官网下载 Windows 客户端](https://meet.babagan.cloud/#downloads)
+1. 被控电脑使用官网当前版 Windows 客户端加入会议。在 P2P 模式下点 **共享屏幕**，选择一块未旋转的整屏，可同时勾选电脑声音。需要控制管理员窗口或安全桌面时，在被控电脑上启用对应服务并确认 Windows UAC。[官网下载 Windows 客户端](https://meet.babagan.cloud/#downloads)
 2. 主控从电脑或手机加入同一会议，等共享画面建立 P2P 直连，再点画面下方的 **请求远控**。被控电脑屏幕中央会显示确认框，每次连接需要本人点击 **允许远程控制**。
 3. 电脑主控可在画面上移动鼠标、点击、拖拽、滚动和使用键盘。手机全屏时直接滑动画面移动鼠标，单点或双点在触点处点击，长按后滑动可拖拽。非全屏时，画面下方的 **触控板** 用于移动虚拟光标，点击和长按作用在当前光标处。可用 **右键** 或 **滚动** 切换触控模式，用 **键盘** 发送文字或常用按键。电脑按 `Shift+Esc` 可退出画面的键盘焦点。
 4. 双方都能停止远控。被控电脑可以使用屏幕顶部的 **停止远程控制**，或在提示显示快捷键时按 `Ctrl+Alt+F11`。停共享、离开会议、屏幕连接切换或失去连接后，再次远控需要重新同意。远控过程中，仍能解码的画面卡顿或丢包会保留当前直连。
@@ -83,4 +108,4 @@ Windows 10/11 的 Chrome 和 Edge 可作为网页收发端，也可以使用原�
 
 主页提供 Web 入口、Windows 和 Android 客户端，以及 Windows 原生共享组件。现行版本由两个签名渠道提供。Web 页面调整可独立部署，涉及原生采集、签名更新或高权限服务时需要发布对应客户端包。 [客户端下载](https://meet.babagan.cloud/#downloads) · [当前发布与验收记录](docs/runbooks/babagan-handoff.md)
 
-稳定客户端通过各自的签名清单检查更新。Windows 客户端在可安全切换时自动安装已下载的更新并重启。系统级高权限远控服务由完整安装器经 UAC 授权升级。Android 客户端重新打开后加载最新网页。 [发布与软件包说明](docs/runbooks/client-releases.md) · [手机验收步骤](docs/runbooks/android-client-testing.md)
+稳定客户端通过各自的签名清单检查更新。Windows 客户端在可安全切换时自动安装已下载的更新并重启。已安装的高权限远控服务按组件修订值独立检查升级，需在本机确认 UAC。Android 客户端重新打开后加载最新网页。 [发布与软件包说明](docs/runbooks/client-releases.md) · [手机验收步骤](docs/runbooks/android-client-testing.md)

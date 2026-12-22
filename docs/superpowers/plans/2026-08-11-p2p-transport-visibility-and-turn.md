@@ -1,5 +1,7 @@
 # P2P Transport Visibility and TURN Implementation Plan
 
+> 历史 coturn 上线计划。候选对与短期凭据设计可追溯。现行拓扑、DNS、防火墙、双栈和发布见[部署与运维](../../04-deployment-and-operations.md)及[现行 P2P 设计](../../07-p2p-screen-share-design.md)。
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox notation for execution tracking.
 
 **Goal:** Make the WebRTC statistics panel consume the active screen-share transport, show an accurate Chinese transport-mode badge, and let custom P2P screen share succeed through a same-host coturn relay when direct ICE cannot connect.

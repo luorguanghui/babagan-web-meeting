@@ -1,8 +1,12 @@
 # P2P 增强协商与 UDP 地址验证
 
+普通 ICE、增强探测与地址见证分属不同阶段。先看[实际节点与配置切换](runbooks/stun-routing.md)，再按本文核对协议。[客户端与服务端契约](../packages/contracts/src/p2p.ts)是消息字段的共同来源。
+
 ## VPN 以及网卡变化
 
-Windows 0.1.58 把媒体进程的释放交回实际会话生命周期。Windows 的地址变化通知覆盖虚拟网卡。关闭 TUN 时，只要现有 ICE 候选对仍能传送媒体，就继续沿用同一个会话和 RTP 发送器。实际媒体路径丢失时由现有 ICE 检查和备用线路恢复。 [Windows 地址变化通知](https://learn.microsoft.com/dotnet/api/System.Net.NetworkInformation.NetworkChange) · [WebRTC ICE 状态](https://w3c.github.io/webrtc-pc/#dom-rtciceconnectionstate-disconnected)
+Windows 客户端在可用时选择物理接口，匹配当前拨号连接及地址的 PPPoE 也可使用。原生 ICE 和增强 UDP 分别绑定实际许可的地址。Windows 宿主还为第一方 LiveKit 会议提供按会议授权的本地 TURN/TCP 入口，经物理 IPv4 转发到 RTC 主机的 UDP 媒体端口。它和屏幕的公网 coturn 是两条独立路径。普通浏览器、浏览器编码回退和外部发布仍需检查系统路由。[Windows 网络实现说明](../apps/desktop/windows/README.md)
+
+网卡变化通知也可能来自虚拟网卡。在画面和实际收包持续时保留现有会话，媒体真正失效时再按 ICE 与播放证据恢复。
 
 Web 和 API 配套支持信令重连期间继续播放已验证的媒体路径。会议各端都支持时，意外断线可在 8 秒内用同一参与者授权和同一页的标识重连。短暂离线期间暂停输入，回到会议后由共享者重新确认。退出、撤销和会议结束立即清理。个人设备重连沿用账户与设备校验，并优先在仍可播放的连接上获取新的远控授权。
 
@@ -15,7 +19,7 @@ Windows 0.1.71 完整安装器提供「允许 Babagan 的 WebRTC UDP 直连」�
 
 ## 个人设备远控
 
-Windows 0.1.53 和 Android 0.1.10 支持在「我的设备」中使用同一个生日打洞引擎。两端照常登录并绑定设备，控制发起端可以是 Windows 或 Android，受控设备继续要求 Windows、相同账号、已完成本机授权。会话仍由独立的 `/api/v1/personal/signal` 管理。
+从 Windows 0.1.53 和 Android 0.1.10 起，客户端支持在「我的设备」中使用同一个生日打洞引擎。两端照常登录并绑定设备，控制发起端可以是 Windows 或 Android，受控设备继续要求 Windows、相同账号、已完成本机授权。会话仍由独立的 `/api/v1/personal/signal` 管理。
 
 当前已登录设备通过原有账号 Cookie 和设备密钥获得申请资格。远控双方均支持增强传输，并在当前 ICE 代次声明能力后，服务端为每端发放验证其公网地址的 UDP 回执票据，并签发会话共享探测密钥和两张分别绑定设备角色的原生启动票据。UDP 映射从该代实际使用的 socket 测得，不能用登录时的网络信息代替。原生启动票据一次有效，客户端壳向 `/api/v1/personal/verify-transport` 核对有效会话、角色和打洞 ID，受控端同时检查现有本机采集授权。纯网页和旧客户端仍可按原协议观看或发起远控。
 
@@ -37,18 +41,22 @@ TURN 播放期间仍会自动尝试第 2、3 轮。每轮使用新的 ICE 代次
 
 本地验证可运行 `pnpm exec vitest run apps/api/test/personal-devices.test.ts apps/web/src/meeting/p2p-viewer-controller.test.tsx`。要复现真实 Chromium 视频与远控通道，先按交付说明构建测试专用 UDP 和 TURN 程序，再运行 `node apps/web/e2e/personal-punch-media.mjs <适配器> <TURN> <opening-turn|ipv6-recovery|third-round>`。受控测试使用合成画面和输入接收器，实际键鼠与 Android 设备留给现场验证。[交付说明](2026-12-04-p2p-client-delivery.md)
 
-本地候选包需要配套更新 Web 和 API。已有生日打洞部署沿用现有 UDP witness 与独立 STUN 配置。
+以下是早期验证用的本地候选，需配套当时的 Web 和 API。现行客户端和线上各服务基线见[发布交接](runbooks/babagan-handoff.md)。已有增强协商部署应核对当前 UDP 地址见证与独立 STUN 配置。
 
 | 候选包 | 安装文件 SHA-256 |
 | --- | --- |
 | Windows x64 0.1.53，构建序号 54 | `f6491ad8baab645cad7927b5644d4a50312169d43c3f01fcafe89ae7f4f8b5dd` |
 | Android 0.1.10，版本码 11，使用现有正式 APK 证书 | `d38fabfc52d89ec37f50f97ce68f69abc4b00fbe030e60c24491d74afb6b83ae` |
 
-服务器与新客户端应同时更新。使用现有会议 WebSocket、参会 cookie、Origin 检查和共享者锁。API 默认关闭增强协商。旧版客户端和普通浏览器可以继续在同一房间使用标准 ICE。
+启用增强协商须核对 API、Web 与两端宿主均支持对应协议。会议信令沿用参会 Cookie、Origin 检查和共享者锁。API 未配置验证来源时关闭增强协商，旧客户端和普通浏览器可以继续使用标准 ICE。
+
+### 如何判断候选确实更好
+
+[质量比较代码](../apps/web/src/meeting/p2p-direct-quality.ts)按同一接收计数器的增量计算。每秒至少 5 个 NACK、NACK 与实收包之比至少 3%，且有效区间收到至少 20 个包时可形成修复压力证据。FEC 或 RTX 可能掩盖原始丢失。NACK 是反馈消息数，不可直接当作丢包数。连续可比较的窗口、候选独立性和播放进度共同决定是否交接。[双栈换路条件](runbooks/punch-witness-ipv6.md#验证和诊断)
 
 ## 生产配置
 
-在 `infra/.env.production` 中填写本部署的实际地址。下例采用独立的 UDP 3479 端口，验证服务运行在 API 进程内。保留项目已有的 `P2P_TURN_*` 和 `TURN_EXTERNAL_IP` 配置。
+下例是 API 容器直接承接双栈见证的部署示例。现网使用[独立 IPv6 见证](runbooks/punch-witness-ipv6.md)，杭州只映射 IPv4 UDP 3479。调整 STUN 列表时不要直接覆盖下方所有值，保留实际 TURN 及见证地址。
 
 ```dotenv
 P2P_PUNCH_WITNESS_URL=stun:turn.babagan.cloud:3479
@@ -65,19 +73,19 @@ P2P_PUNCH_STUN_URLS=stun:turn.babagan.cloud:3478,stun:stun.l.google.com:19302,st
 - 若 HTTPS/WS 经过 Caddy、负载均衡器或 CDN，使用上述 UDP 回执即可。`X-Forwarded-For`、`CF-Connecting-IP` 和转发链上的地址都不会用作探测目标凭证。没有额外的报头清洗配置。
 - 仅当 API 直接接受客户端 TCP 连接时，独立部署可以显式设置 `P2P_PUNCH_DIRECT_SOCKET=true`。此时 STUN 返回的公网地址也可以通过与原始 WebSocket 对端地址精确匹配获得许可。每个 WS 只能证明一个地址；验证另一地址族或不同的 UDP 出口仍需 UDP 回执。标准 Compose 的反向代理部署只启用 UDP 回执。
 
-使用本仓库 Compose 直接部署时，清空验证服务 URL、独立采样 STUN 列表和直连监听选项并重启 API 后，下一次 WebSocket 欢迎消息会恢复原有协商。清空 Compose 中的发布端口选项可一并撤销该固定公网 UDP 端口的映射。
+使用本仓库 Compose 直接部署时，清空验证服务 URL、独立采样 STUN 列表和直连监听选项，按实际 Compose 文件链应用配置并重新创建 API。下一次 WebSocket 欢迎消息会恢复标准协商。清空显式公网端口选项后，默认 Compose 可保留仅 loopback 的临时端口映射，应用后应核对实际监听和 Docker 绑定。
 
 ### 已有服务器的受保护更新
 
-使用 `scripts/update-release.py` 更新旧版 Compose 部署时，在原受保护的 `.env.production` 设置上面的 `P2P_PUNCH_WITNESS_URL`、`P2P_PUNCH_WITNESS_PUBLISH` 和可选的 `P2P_PUNCH_STUN_URLS`，保留原 `P2P_STUN_URLS`。该更新方式将 API 的 IPv4 发布固定为 `0.0.0.0:3479:3479/udp`，支持已有生产主机的 IPv4 网络。它沿用当前容器的 Compose 文件链，只在同时更新 API 且明确启用时生成此覆盖。全新的 Compose 双栈部署可按上节设置网络。
+使用[现有服务器增量更新入口](04-deployment-and-operations.md#4-已有服务器一键更新)迁移旧 Compose 链时，保留受保护的 `.env.production` 和原 `P2P_STUN_URLS`。该特定迁移路径仅在包含 API 且显式配置见证时生成 IPv4 覆盖，发布端口固定为 IPv4 UDP 3479。全新双栈部署按上节核对 Compose 网络与实际 IPv6 转发。
 
-更新器先核对既有运行环境，再检验候选 Compose 中的两个增强参数和唯一的 IPv4 UDP 端口映射。启动后核验 API 容器的有效环境、Docker 绑定与容器内实际 UDP 监听。`pending.json` 和 `release.json` 的 `apiUdpWitness.previous`、`apiUdpWitness.candidate` 分别保留变更前后的值和端口绑定。自动回滚沿用原先的 Compose 文件链、不可变镜像和标准回滚约束，并核对恢复后的增强参数与端口绑定。要撤回这次旧部署迁移，使用发布记录中的原链回滚入口。
+更新器先核对既有运行环境，再检验候选 Compose 中的两个增强参数和唯一的 IPv4 UDP 端口映射。启动后核验 API 容器的有效环境、Docker 绑定与容器内实际 UDP 监听。`update-pending.json` 和 `release.json` 的 `apiUdpWitness.previous`、`apiUdpWitness.candidate` 分别保留变更前后的值和端口绑定。自动回滚沿用原先的 Compose 文件链、不可变镜像和标准回滚约束，并核对恢复后的增强参数与端口绑定。要撤回这次旧部署迁移，使用发布记录中的原链回滚入口。
 
 ## 会话归属和地址证明
 
 共享者对每名观看者发送携带 `generation` 的 offer。双方均声明 `punch:true` 后，服务端签发随机 `sessionId` 与本代共享密钥，并为两端分别签发一次采样用的 UDP 票据。`punch-start` 在 answer 之后送达。角色、房间、源身份均取自授权连接。逐观看者的会话记录在 API 进程的当前房间 registry 中，适用现有单实例信令部署。
 
-原生端使用采样 socket 向独立 UDP 验证服务发 STUN Binding Request，在 USERNAME 中携带票据。验证服务向实际来源返回 XOR-MAPPED-ADDRESS 和绑定该票据与源 IP 的随机回执（属性 `0xc061`）。每张票最多产生 32 个回复，30 秒后失效。其余不具备票据的探测请求不产生回复。STUN 报文中的地址编码和事务匹配遵循标准格式。[RFC 8489](https://www.rfc-editor.org/rfc/rfc8489.html)
+原生端从采样套接字发出带 USERNAME 票据的 STUN Binding 请求。见证返回 XOR-MAPPED-ADDRESS 和属性 `0xc061`。杭州 API 在内存中保存按票据和来源端点生成的随机证明。独立 IPv6 见证使用 HMAC，回执绑定票据、实际源 IPv6 和端口。票据约 30 秒有效，每张最多回复 32 次；无有效票据的普通 Binding 不得用于验收 3479。见 [API 验证](../apps/api/src/p2p/punch-witness.ts)、[IPv6 服务](../apps/p2p-transport/cmd/ipv6-witness/main.go)和 [RFC 8489](https://www.rfc-editor.org/rfc/rfc8489.html)。
 
 两端各提交一次采样，服务端验证公网单播 IP、同族样本、反射端点编号、端口及当前参与者状态。原生端可以用公网 IPv6 的实际绑定端口提交 `host:true` 组（`server:-1`），适用于没有独立 srflx 候选的 IPv6 网络。此类组只允许一个端点，用 UDP 回执核验时还须匹配观察到的公网端口。双方都提交后，将同族组和获准的本端组 ID 分别送达对端，以便多网卡设备选中同一组。回执和对方的 UDP 验证票据不会转发。双方没有可验证的同族组或采样超时，服务端发出带会话标识的停止事件。已建立的普通 ICE 链路可继续工作。
 

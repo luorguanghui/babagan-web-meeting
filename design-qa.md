@@ -4,6 +4,8 @@ Date: 2026-11-08 (Asia/Hong_Kong)
 
 final result: passed
 
+This record covers the November 8, 2026 layout and the isolated preview described below. Use the [current acceptance plan](docs/05-test-and-acceptance.md) for later builds and device coverage.
+
 ## Visual target and scope
 
 - Selected visual truth: `docs/acceptance/meeting-sunny-2026-11-08/selected-reference.png`, the third displayed Product Design concept.

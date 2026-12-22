@@ -1,5 +1,7 @@
 # Reusable Server Bootstrap Implementation Plan
 
+> 历史提案。文中拟建的主机准备与引导脚本未交付。现行空机准备、证书、网络预检与发布使用[从零部署](../../04-deployment-and-operations.md)，迁移现有站点使用[跨主机迁移](../../runbooks/server-migration.md)。
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Add non-interactive scripts that prepare a fresh Debian 12 server and its protected runtime configuration, then hand off to the existing guarded release script.

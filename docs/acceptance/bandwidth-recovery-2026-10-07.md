@@ -1,5 +1,7 @@
 # Cloudflare 带宽与分辨率恢复修复发布：2026-10-07
 
+> 这是 2026-10-07 的 Web 专项发布。下文的 Compose 层、旧镜像和回退指令对应当次热补丁。新的发布与回滚按 [部署与运维](../04-deployment-and-operations.md)及[当前接手基线](../runbooks/babagan-handoff.md)核对。
+
 2026-10-07 21:19:48（GMT+8；服务器验证时间 13:19:48 UTC）完成公网验收。
 
 ## 范围与发布方式
@@ -45,9 +47,9 @@
 
 没有执行新的真实多设备长时屏幕共享验收或完整认证 ICE/RTC 冒烟；本次验证不能证明所有实际网络条件下的恢复效果。旧页面需要刷新，并重新开始屏幕共享以载入修复。
 
-## 当前启动参数与回退
+## 当次启动参数与回退
 
-当前 Compose 顺序为基础配置、基线 release overlay、9 月 14 日 web overlay，以及本次新增 overlay。
+当次 Compose 顺序为基础配置、基线 release overlay、9 月 14 日 web overlay，以及本次新增 overlay。
 
 仅回退 web 时，省略本次 overlay，保留 9 月 14 日 overlay，使用已保留旧镜像；无需恢复数据库：
 

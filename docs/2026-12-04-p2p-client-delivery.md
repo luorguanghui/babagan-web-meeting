@@ -1,8 +1,10 @@
 # Babagan 客户端 P2P 屏幕共享与远程协助交付说明
 
+这是 2026-12-04 的本地候选交付记录。构建路径和哈希对应当时暂存制品。复核这些制品需要保留的原件，当前安装包、配套 Web/API 和签名发布入口见[发布交接](runbooks/babagan-handoff.md)。
+
 ## 安装和启用
 
-| 客户端 | 本次构建 | 仓库内的产物 |
+| 客户端 | 本次构建 | 当时的本机产物路径 |
 | --- | --- | --- |
 | Windows x64 | 0.1.52，更新序号 52，随包 GStreamer 1.28.9 和 libnice | `output/birthday-windows/BabaganClientSetup-0.1.52.exe` |
 | Android | 0.1.9，versionCode 10，调试签名，arm64-v8a、armeabi-v7a、x86、x86_64 | `artifacts/android/Babagan-debug.apk` |
@@ -132,7 +134,7 @@ $gstPython = Join-Path $release.payload 'runtime/gstreamer/python.exe'
 node apps/native-capture/diagnostics/punch-gstreamer-media.mjs $gstPython (Get-Command ffmpeg.exe).Source $adapter $turn upgrade
 ```
 
-本机拥有可用全球单播 IPv6 时，设置 `$env:PUNCH_GLOBAL_HOST='1'`，再将命令中的 `$adapter` 换为 `(Join-Path $payload.FullName 'Babagan.P2pTransport.exe')` 即可检验包内生产程序。这个受控用例使用本机地址，公网路由和运营商过滤策略另由现场检验。
+本机拥有可用全球单播 IPv6 时，可使用同轮测试的包内生产程序。生产 worker 路径取自上例 `release.json` 的 `payload` 目录，文件为 `Babagan.P2pTransport.exe`。该用例使用已授权的本机地址，公网路由和运营商过滤策略需现场检验。
 
 Windows 0.1.52 安装器共 127,791,104 字节，SHA-256 为 `3d6c85d5388c0d70934302a5088b5b764a260dc02e351c5231c3c55b78760f12`。已在隔离目录完成安装器解包和客户端启动检查。包内 webrtcbin 实际加载了修补后的 libnice 0.1.24，其 176 个导出符号及序号、12 个运行库依赖均已与原版对照。
 

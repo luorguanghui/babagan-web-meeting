@@ -1,5 +1,7 @@
 # Cloudflare TURN 路径探测与屏幕共享自适应设计
 
+> 历史 Cloudflare TURN 回环研究。回环、观测和控制上线各有独立证据边界。现行 coturn、Cloudflare SFU 和 MoQ 入口见[部署与运维](../../04-deployment-and-operations.md)。
+
 日期：2026-09-03
 
 当前覆盖决定（2026-09-05）：操作方明确要求生产构造启用 `control`。

@@ -1,9 +1,11 @@
 # Cloudflare TURN relay-to-relay 回环探测可行性门槛
 
+> 这份 2026-09-03 回环实验对应历史 Cloudflare TURN 提供方。当前屏幕共享的 TURN 配置使用 coturn，Cloudflare SFU 走独立传输路径。现行入口见 [P2P 设计](../07-p2p-screen-share-design.md)和[测试与验收](../05-test-and-acceptance.md)。
+
 日期：2026-09-03（三轮运行时间约为 UTC 02:05–02:20）
 环境：用户已认证的 Edge 会议标签页（生产站点 `meet.babagan.cloud`），通过 CDP
 `Runtime.evaluate` 在页面内执行；短期 ICE 凭据仅存在于页面内存，未导出、未回显。
-结论：**方案 A（浏览器内双 Cloudflare relay 回环）通过全部门槛**，计划 Tasks 2–9 继续。
+当时决定继续 Tasks 2–9。方案 A 在浏览器内完成双 Cloudflare relay 回环和四档测量。关闭连接有本机证据，服务端 allocation 的释放状态未观测。
 
 ## 门槛判定
 
@@ -14,8 +16,8 @@
 | DataChannel 打开并完成 2/4/8/16 Mbps 阶梯 | 通过 | 每轮 4 个窗口全部返回累计确认 |
 | 发送/接收/累计确认一致，无静默丢弃 | 通过 | 每个窗口 `lossRatio: 0`，`confirmedBytes === sentBytes` |
 | 三轮中位数稳定，离散度 ≤ 25% | 通过 | 中位数 4.286 / 4.241 / 4.311 Mbps，轮间离散度 ≈ 0.68% |
-| 与设备已知上行能力同数量级 | 通过 | 用户实测上行 ≥ 10 Mbps；第 4 档确认 ≥ 8.8 Mbps 且零丢包（见"已知限制"） |
-| 连接、通道、allocation 释放 | 通过 | 三轮 `closed: true`（两端 PeerConnection 均关闭） |
+| 与设备已知上行能力同数量级 | 通过 | 用户实测上行 ≥ 10 Mbps；三轮第 4 档确认速率为 8.835、8.287、8.526 Mbps，均未观察到应用累计确认缺口 |
+| 关闭 PeerConnection 和服务端 allocation 释放 | 部分取证 | 三轮 `closed: true`，两端 PeerConnection 均关闭。服务端 allocation 释放未直接观察 |
 | 不修改生产码率、不进入产物 | 通过 | 实验仅通过 CDP 运行，生产代码零改动 |
 
 ## 三轮脱敏结果
@@ -57,8 +59,7 @@ gathering complete**——该结论已写入实施计划的 Task 1 与全局约�
 
 - 实验运行的 Edge 浏览器版本号未在运行时捕获；Task 9 的真实观察验收会重新记录环境。
 - 实验 harness 的发送节流（20ms tick + 512 KiB 缓冲上限）把第 4 档实际提供速率限制在
-  ~13.8 Mbps，故确认吞吐 8.8 Mbps 是"至少"值，不是路径上限；生产实现按 `bufferedAmount`
-  全速节流，阶梯延伸到 32/50 Mbps。
+  ~13.8 Mbps，三轮测得的确认速率只描述该节流条件下的吞吐。后续方案计划按 `bufferedAmount` 节流，并将阶梯延伸到 32/50 Mbps。
 - 回环路径同时占用客户端上行与下行，结果是保守的 TURN 路径容量；若客户端下行更差，
   不能称为纯上行容量（spec §4.1）。
 - 两个探测 allocation 不是媒体 PeerConnection 的同一个 allocation（同一 Anycast 数据中心）。

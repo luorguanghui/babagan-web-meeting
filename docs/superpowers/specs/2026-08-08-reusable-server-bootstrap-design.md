@@ -1,5 +1,7 @@
 # Reusable Server Bootstrap Design
 
+> 历史提案。正文列出的主机准备脚本未交付，现行安装使用[部署与运维](../../04-deployment-and-operations.md)。
+
 **Goal:** provide a non-interactive, repeatable way to prepare a fresh Debian 12 server for this meeting application, without placing cloud-account credentials or existing secrets in source control.
 
 ## Scope

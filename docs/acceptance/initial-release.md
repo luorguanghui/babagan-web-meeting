@@ -1,10 +1,10 @@
 # Initial release acceptance
 
+> Archived local release candidate from August 2026. The decision and pending checks below describe that candidate. See the [handoff baseline](../runbooks/babagan-handoff.md), [deployment record](../runbooks/deployment-record.md) and [acceptance plan](../05-test-and-acceptance.md) for later releases.
+
 ## Decision
 
-**Not released.** This repository has local implementation evidence but no
-target-server or Cloudflare credentials. The pending target checks below are not
-represented as passing production evidence.
+**Publication was pending on 2026-08-08.** The review had local implementation evidence. The target checks below were pending.
 
 | Field | Evidence |
 |---|---|
@@ -26,7 +26,7 @@ represented as passing production evidence.
 | Recoverable baseline release | Pending target-server baseline record and checksum evidence |
 | Empty-server bootstrap alternative | Pending target-server proof that no prior release, managed stack, or API volume existed |
 
-## Release-blocking target evidence
+## Target evidence required for the August candidate
 
 | Requirement | Evidence required | Status |
 |---|---|---|

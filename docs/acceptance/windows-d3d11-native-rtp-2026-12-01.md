@@ -1,5 +1,7 @@
 # Windows D3D11 NVENC 屏幕共享本机对照
 
+> 这是 2026-12-01 同机、单观看者 AV1 对照。采集到 RTP 输入、测试命令到第一张新画面及观看端实际呈现各有计时起点。后续 Windows 原生接收反馈和发布范围见 [Windows 原生 RTP](../runbooks/gstreamer-native-rtp.md)。
+
 2026-12-01（香港时间）。基线为 Windows 0.1.22 发布提交 `64188c329c509ae1355fb6d5a8212050c5dcbd16` 的采集组件和该发布包的 GStreamer。候选由当前工作树构建，使用同一台 Windows 机器、同一 RTX 4070 Ti（驱动 621.01）、同一 2560×1440 单显示器和同一个合成窗口。两个独立的 Edge 158 进程担任发送端和观看端。实测均为一名观看者、AV1 NVENC、1920×1080、60 fps 配置、初始每人 10 Mbps 总上限，关闭共享音频。使用全屏不透明合成背景并持续检查覆盖，遮挡异常会结束采集。 [复现命令](../../apps/native-capture/diagnostics/TRANSITIONS.md#compare-the-windows-i420-and-d3d11-nvenc-routes)
 
 ## 直连和码率调节

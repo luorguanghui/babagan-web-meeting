@@ -1,6 +1,8 @@
 # 取消常驻 SFU 屏幕备份：2026-10-08
 
-## 最终行为
+> 这是 2026-10-08 去掉常驻 LiveKit 屏幕备份的发布记录。后续 Web 支持显式 Cloudflare SFU、Cloudflare MoQ 及 P2P/coturn 各自的路径。现行拓扑与回退条件见 [P2P 设计](../07-p2p-screen-share-design.md)和[验收计划](../05-test-and-acceptance.md)。
+
+## 该次发布的行为
 
 - 默认屏幕共享只启动 P2P/TURN，不向 LiveKit 发布屏幕备份。
 - 默认接收端不订阅 SFU 屏幕视频或共享音频，仍订阅会议麦克风。

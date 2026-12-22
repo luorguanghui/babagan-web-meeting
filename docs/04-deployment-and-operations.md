@@ -3,9 +3,10 @@
 | 场景 | 操作入口 |
 | --- | --- |
 | 全新的 Debian 12 / 13 主机 | [从零部署](#3-从零部署-debian-12--debian-13)，使用 `deploy.sh --bootstrap-empty` |
-| 保留账号、设备和下载渠道换主机 | [跨主机迁移](runbooks/server-migration.md)，在新站建立发布基线后恢复数据库与下载目录 |
+| 保留账号、设备和下载渠道换主机 | [跨主机迁移](runbooks/server-migration.md)，源站停写后建立目标发布基线，恢复权威数据库及签名下载目录，再验收并开放写入 |
 | 同一生产站更新 Web 或 API | [增量更新](#4-已有服务器一键更新)，只改 Web 时使用 `--web-only` |
 | 发布 Windows／Android 原生包 | [客户端签名发布](runbooks/client-releases.md)，使用已挂载的持久下载目录 |
+| 调整 STUN 顺序或排查 IPv6 见证 | [生产节点与验收](runbooks/stun-routing.md) · [独立 IPv6 见证](runbooks/punch-witness-ipv6.md) |
 | 从零安装或迁移独立 IPv6／双栈 STUN | [独立 STUN VPS 手册](runbooks/standalone-stun-vps.md) |
 
 默认域名是 meet.babagan.cloud、rtc.babagan.cloud、turn.babagan.cloud。命令中的 APP_DIR、TARGET_IP、TURN_RELAY_IP 和仓库地址必须替换成目标环境值。真实密码、Token、API secret 和公网 IP 只放在服务器受保护文件中，不进入 Git、命令历史或本文档。
@@ -25,9 +26,11 @@
 | 首次／完整部署 | scripts/deploy.sh（受保护 release 事务） |
 | 数据 | Docker volume babagan-meeting_api-data 中的 SQLite |
 
-Compose 服务包括 Caddy（80/443、ACME、反代）、API（内部 3000、可选 UDP 地址见证）、LiveKit（7880、7881、UDP 443、50000–60000）、coturn（3478、5349、49160–49200）及 Web（内部 8080）。
+Compose 服务包括 Caddy（80/443、ACME、反代）、API（内部 3000、可选 UDP 地址见证）、LiveKit（7880、7881、UDP 443、50000–60000）、coturn（3478、5349、49160–49200）及 Web（内部 8080）。每个实例最多开放三间会议，每室最多五人。三房并行的容量、独立共享和中继需按同一部署实测。 [三房验收](runbooks/three-concurrent-meetings.md)
 
 基础公网入站为 TCP 80、443、3478、5349、7881，以及 UDP 443、3478、49160–49200、50000–60000。TCP 22 按管理来源限制。启用项目 UDP 地址见证时，还需放行证据中列明的见证 UDP 端口，默认示例为 3479。LiveKit 7880 只允许 Docker bridge 内部 API/Caddy 访问，不加入公网安全组。禁止公开 API 3000、SQLite、7880、Docker 管理端口和监控端口。
+
+上述端口表描述主站。附加 STUN 采样、香港独立 STUN 和 Polo IPv6 见证分属不同节点。按[节点分工](runbooks/stun-routing.md#节点分工)逐机核对，不要把主站中继端口复制到独立 STUN 机器。
 
 ## 2. 共同准备
 
@@ -194,15 +197,15 @@ sudoedit infra/.env.production
 
 `LIVEKIT_URL` 是浏览器客户端使用的 WSS 基地址，例如 `wss://meet.babagan.cloud` 或 `wss://rtc.babagan.cloud`。客户端会自行追加 `/rtc`，不要将同源基地址填成 `wss://meet.babagan.cloud/rtc`，否则真实入会会请求重复路径。部署冒烟使用的直接 WebSocket 探测地址 `wss://meet.babagan.cloud/rtc` 与这个客户端基地址用途不同。上线后还要在真实浏览器静音入会，确认列表至少包含本地参会者、麦克风按钮可用；单次 WebSocket 握手不能证明完整入会正常。
 
-如需 Cloudflare SFU，可在受保护的生产 env 中成对配置 `CLOUDFLARE_SFU_APP_ID` 与 `CLOUDFLARE_SFU_APP_SECRET`，或按下文配置已有 Worker 网关。这里的秘密是 SFU 应用 App Secret，不是旧 Cloudflare TURN Key token，也不是 Cloudflare 用户 API token。App Secret 只由 API 后端读取，不发送到浏览器、Git 或日志。直连凭据和 Worker 网关均未配置时，Cloudflare SFU 入口显示未配置。
+如需 Cloudflare SFU，可在受保护的生产 env 中成对配置 `CLOUDFLARE_SFU_APP_ID` 与 `CLOUDFLARE_SFU_APP_SECRET`，或按下文配置已有 Worker 网关。这里的秘密是 SFU 应用 App Secret，不是旧 Cloudflare TURN Key token，也不是 Cloudflare 用户 API token。直连时 App Secret 由 API 后端读取，网关模式的应用凭据保存在 Worker。凭据不发送到浏览器、Git 或日志。直连凭据和 Worker 网关均未配置时，Cloudflare SFU 入口显示未配置。
 
-共享者在共享前选择 Cloudflare SFU 后，只发送一份屏幕视频与可选电脑声音；所有观看者从同一发布订阅，语音仍使用 LiveKit。P2P/服务器 TURN 与显式 LiveKit SFU 保留，Cloudflare TURN 不再可选。旧 `babagan.screen-turn-provider=cloudflare` 缓存会回退自动/coturn；升级时从当前 env 移除所有 `CLOUDFLARE_TURN_*`，设置 `P2P_TURN_PROVIDER=coturn`，先保留 mode-600 的 env 备份。不要删除 Cloudflare 账户中现有 TURN 应用。
+共享者选择 Cloudflare SFU 时，健康路径上传一份屏幕视频及可选电脑声音，各观看者订阅同一发布，麦克风继续使用 LiveKit。故障恢复期间可临时使用服务器 coturn 补位，SFU 恢复并呈现首帧后停止临时中继。P2P/服务器 TURN 与显式 LiveKit SFU 保留，Cloudflare TURN 不再可选。旧 `babagan.screen-turn-provider=cloudflare` 缓存会回退自动/coturn；升级时从当前 env 移除所有 `CLOUDFLARE_TURN_*`，设置 `P2P_TURN_PROVIDER=coturn`，先保留 mode-600 的 env 备份。不要删除 Cloudflare 账户中现有 TURN 应用。
 
-Cloudflare SFU 默认由服务器直连 `https://rtc.live.cloudflare.com/v1` 发起控制请求，浏览器媒体直接连接 SFU；不使用 VPN 代理，不关闭 TLS 验证。更新后的 smoke 会验证当前配置路径的真实 SFU 会话分配及已认证项目 API 的 SFU 可用状态，配置存在但检查失败会回滚；旧的 Cloudflare TURN smoke 豁免不能用于 SFU。真实发布、订阅和媒体仍需会话验收。
+直连模式由 API 服务器向 Cloudflare 发起控制请求，浏览器媒体直连 SFU。保留 TLS 验证。部署冒烟用当前选定的直连或网关路径验证会话分配和已认证的项目 SFU 可用状态。失败时，首次或完整部署保留 pending 和诊断信息，增量更新按其受保护流程核验应用镜像回退。真实发布、订阅和恢复需另做会议验收。 [发布失败与回滚](runbooks/rollback-record.md)
 
 若直连控制 API 不稳定，可复用现有 `babagan-p2p` Worker 的 `/api/sfu/` 路由：生产环境设置 `CLOUDFLARE_SFU_GATEWAY_URL=https://p2p.babagan.cloud/api/sfu`，并在受保护 env 中配置与 Worker `SFU_GATEWAY_TOKEN` 一致的 `CLOUDFLARE_SFU_GATEWAY_TOKEN`，移除服务器的 SFU App ID/Secret 配置。应用凭证继续由现有 Worker 配置管理，项目不会读取、替换或向 Worker 发送服务器密钥；服务器只转发已授权会议的 SDP 和会话操作。允许的入口只有该自定义域和 `https://babagan-p2p.1312479965.workers.dev/api/sfu`，不接受任意目标。浏览器媒体仍直连 SFU。控制请求不会在两种路径间自动重试，部署冒烟必须验证当前选中的入口成功。
 
-服务器 coturn 是唯一 TURN 提供方，界面不再显示提供方选择框；观看者仍可选择 TURN 接收路径。停止共享后，客户端等待旧发布和共享权限释放完成才允许下一次捕获，期间显示“正在停止共享”。SFU 上游操作按成员串行，不同观看者可并发协商；失效发布立即撤出发现目录，失败的轨道关闭仍保留后台清理。客户端会话请求最多等待 45 秒，以覆盖两次各 10 秒的上游调用及失败清理，不能把超时自动当成未分配成功并盲重试。
+服务器 coturn 是唯一 TURN 提供方，界面不再显示提供方选择框；观看者仍可选择 TURN 接收路径。停止共享后，客户端等待上一次媒体发布和采集资源收尾再允许下一次捕获，期间显示“正在停止共享”。已有主持人授权可继续用于该参与者下一次共享。SFU 上游操作按成员串行，不同观看者可并发协商；失效发布立即撤出发现目录，失败的轨道关闭仍保留后台清理。客户端会话请求最多等待 45 秒，以覆盖两次各 10 秒的上游调用及失败清理，不能把超时自动当成未分配成功并盲重试。
 
 清理已拥有的 SFU 会话时，明确的 HTTP `410` 且 `errorCode=session_error` 表示旧会话已关闭或过期，应退役本地清理记录以允许再次共享；不能因此重试旧会话。其他响应、未确认结果和网络失败继续保留清理状态，不把权限或鉴权错误当作关闭成功。
 
@@ -216,6 +219,12 @@ sudo bash -c 'umask 077; openssl rand -hex 32 > /root/babagan-secrets/cookie-sec
 sudo chmod 600 /root/babagan-secrets/cookie-secret /root/babagan-secrets/turn-secret
 sudo stat -c '%a %n' infra/.env.production
 ~~~
+
+#### 登录账号与兼容管理入口
+
+[生产启动代码](../apps/api/src/server.ts)会初始化账号服务。管理员账号初始名为 `yzt`，优先读取 `ACCOUNT_ADMIN_PASSWORD_HASH`，未指定时沿用 `ADMIN_PASSWORD_HASH`。前者用于账号登录，后者仍用于管理结束接口等。首次部署后先登录并创建一次性邀请，成员注册成功后再测试创建会议。邀请有效期为 24 小时。
+
+如需分离两种管理凭据，分别生成哈希，按已有 Compose 引号规则保存。启动时若管理员账号的哈希与配置不同，会同步数据库并撤销该管理员已有的账号会话。迁移时同时核对两项配置、账号表和 Cookie 签名密钥，避免无意触发批量重新登录。
 
 ### 3.3 Argon2id 管理员哈希
 
@@ -389,7 +398,7 @@ P2P_PUNCH_WITNESS_URL=stun:turn.babagan.cloud:3479
 P2P_PUNCH_WITNESS_PUBLISH=3479:3479
 ~~~
 
-在云安全组及主机防火墙放行目标地址族上的 3479/UDP，并核对 Docker 的实际端口映射。将两个 IPv4 证据行的 UDP 列表改为 `443,3478,3479,49160-49200,50000-60000`；若也经 IPv6 对外启用，则把 IPv6 证据行的 UDP 列表写为 `3478,3479,49160-49200`。仅在与实际规则一致时记录。需要保留多 STUN 采样环境时另外迁移 `P2P_PUNCH_STUN_URLS`；该列表启用时必须有地址验证来源。需要 IPv6 地址见证时还要核验 AAAA、容器 IPv6 网络和宿主路由。
+在云安全组及主机防火墙放行目标地址族上的 3479/UDP，并核对 Docker 的实际端口映射。将两个 IPv4 证据行的 UDP 列表改为 `443,3478,3479,49160-49200,50000-60000`；若也经 IPv6 对外启用，则把 IPv6 证据行的 UDP 列表写为 `3478,3479,49160-49200`。仅在与实际规则一致时记录。需要保留多 STUN 采样环境时另外迁移 `P2P_PUNCH_STUN_URLS`；该列表启用时必须有地址验证来源。由 API 容器直接承接 IPv6 见证时才需要对应容器的双栈转发。独立见证方案另核对 AAAA、独立主机路由、服务与 API 配置文件。
 
 部署后用已登录客户端验证实际直连/中继，并核对 P2P 连接记录里的探测和 ICE 选路事件。见证服务使用经鉴权的探测凭据，普通 STUN 探针或 HTTP 健康页面无法验证这条链路。
 
@@ -408,9 +417,9 @@ Host TURN IPv6 firewall: TCP 80,443,3478,5349; UDP 3478,49160-49200; default den
 
 #### 独立双栈 STUN 节点
 
-独立 VPS 提供标准 UDP STUN Binding，会议主机仍负责 TURN 中继和已配置的鉴权地址见证。安装 coturn、设置完整 `stun-only` 配置、开机启动、放行 UDP 3478、切换 DNS、接入 Babagan 和验证两种地址族，统一见[独立 STUN VPS 操作手册](runbooks/standalone-stun-vps.md)。
+生产环境在杭州保留 coturn 和 IPv4 地址见证，在 Polo 运行独立 IPv6 见证。香港高级 IPv6 只提供 STUN Binding。普通 STUN 查询、鉴权见证及 TURN 中继分别测试。见[STUN 路由和切换](runbooks/stun-routing.md)与[全新独立节点安装](runbooks/standalone-stun-vps.md)。
 
-deploy.sh 仍要求非空的 mode-600 smoke-token-file，主要兼容 rollback；正常 deployment smoke 会现场创建临时会议并签发新 Token，验证服务器coturn。配置了Cloudflare SFU时还会直连验证其App Secret及项目SFU能力接口。准备一个24小时Token：
+`deploy.sh` 要求非空的 mode-600 smoke token 文件，完整回滚用该文件进行 core-only RTC 检查。正常部署冒烟会创建临时会议并签发新 token，验证已认证的 coturn ICE。启用 Cloudflare SFU 时，同一冒烟还核对当前直连或 Worker 网关及已认证的 SFU 能力接口。以下命令在服务器受保护目录准备有效期 24 小时的回滚 token。
 
 ~~~bash
 sudo bash -c 'umask 077; docker run --rm --network none --env-file /opt/babagan-web-meeting/infra/.env.production --entrypoint node babagan-meeting-api:bootstrap --input-type=module -e '\''import {AccessToken} from "livekit-server-sdk"; const t=new AccessToken(process.env.LIVEKIT_API_KEY,process.env.LIVEKIT_API_SECRET,{identity:"deployment-rollback",ttl:86400}); t.addGrant({room:"deployment-smoke",roomJoin:true}); process.stdout.write(await t.toJwt());'\'' > /root/babagan-secrets/smoke-token; chmod 600 /root/babagan-secrets/smoke-token'
@@ -444,6 +453,8 @@ sudo bash scripts/deploy.sh \
 首次失败时使用[受保护的首次部署恢复流程](runbooks/rollback-record.md)，依据 pending 里的候选 SHA 执行 `--recover-pending-deploy`。成功恢复后处于未发布状态。
 
 ## 4. 已有服务器一键更新
+
+先核对[交接基线](runbooks/babagan-handoff.md)，包括未结束的配置发布任务、API 与 Web 的实际运行提交和客户端独立签名渠道。已有部署的 Web 容器标签保存有效 Compose 文件链。单独更新过 API 或 Web 后，两者标签可能不同。历史覆盖层仍可能参与端口映射、镜像和 STUN 列表渲染，不按文件日期决定删除。仅核对主 Compose 文件不足以判定现网参数。
 
 已有安装采用 `scripts/update.sh`。它从安装检出的 Git `origin` 获取独立候选源码，默认分支为 `main`，同时沿用运行中 Web 容器标记的 Compose 文件链。首次安装需要 `deploy.sh`。基础设施变更需另外安排完整部署窗口，并按该脚本核验当前镜像和受保护基线。现网有增量热修时，旧 `current-release.env` 可能无法作为完整部署的基线。
 
@@ -639,7 +650,7 @@ Windows 客户端的安装器与更新 ZIP 通过持久下载卷发布。自 0.1
 
 ### 4.3 发布记录与失败恢复
 
-更新记录位于 `var/releases/update-<UTC>-<PID>/release.json`，最新记录为 `var/releases/current-update.json`。部署前的实际镜像 ID、完整 Compose 配置链、备份及 SHA-256、构建／迁移／激活／回滚／smoke 日志和 `rollback.sh` 均保存在该发布目录，权限为 600/700。没有成功日志时不能把候选镜像当作已验收。
+更新记录位于 `var/releases/update-<UTC>-<PID>/release.json`，最新记录为 `var/releases/current-update.json`。用 `serviceCommits` 分别核对运行中的 Web 和 API，按记录核对运行镜像 ID、公开与容器资源校验值、认证 coturn 冒烟及已配置 SFU 的 `cloudflareSfuApiVerified=true`。部署前的实际镜像 ID、完整 Compose 配置链、备份及 SHA-256、构建／迁移／激活／回滚／smoke 日志和 `rollback.sh` 均保存在该发布目录，权限为 600/700。没有成功日志时不能把候选镜像当作已验收。
 
 激活或验证失败时，仅在配置仍与更新前一致的情况下尝试恢复之前的应用镜像；等待健康检查并核对旧镜像 ID、非目标容器未被替换，全部通过才记录 `applicationImagesRestored=true`。它只证明应用镜像和容器健康已恢复，不表示数据库已回到备份时刻；不自动替换数据库、不删除镜像和备份。配置变化时不使用变化后的 Compose 盲目回退。`var/releases/update-pending.json` 保留本次候选与备份位置，阻止再次更新。终端会提示失败阶段和证据目录，`failure.json` 同时保留初始错误与回退错误；记录写入失败也不会覆盖原始错误。迁移失败或激活前检测到变更时同样保留 pending，停止/中断后不能盲目重跑。先核对当前容器实际状态、`failure.json`、迁移日志及备份校验值，再依据该记录决定恢复数据库或向前修复；确认恢复完成后把 pending 归档到原发布目录。不要直接删除 pending 以绕过恢复。
 
@@ -654,7 +665,7 @@ sudo cat '/opt/babagan-web-meeting/var/releases/update-<UTC>-<PID>/failure.json'
 
 日志和记录留在服务器受保护目录，不要把生产 env、Token 或原始日志上传到公开位置。
 
-该流程的回滚使用记录目录里的 `rollback.sh`，它引用部署前真实镜像的不可变 ID。自动回退由更新器持锁并负责核验；单独执行该脚本只是镜像恢复命令，不包含数据库恢复或完整健康验收。人工执行前必须先确认无其他部署、配置未变、未发生更晚发布，执行后重新核对旧镜像及健康，不能把历史脚本作为任意降级入口。`scripts/rollback.sh` 只适用于下面完整部署流程生成的 `current-release.env`，不能用旧 `.env` 记录回滚新的一键更新。
+该流程的回滚使用记录目录里的 `rollback.sh`，它引用部署前真实镜像的不可变 ID。自动回退由更新器持锁并负责核验；单独执行该脚本只是镜像恢复命令，不包含数据库恢复或完整健康验收。人工执行前必须先确认无其他部署、配置未变、未发生更晚发布，执行后重新核对旧镜像及健康，不能把历史脚本作为任意降级入口。`scripts/rollback.sh` 使用首次或完整部署生成的 `current-release.env` 或 `pending-release.env`。一键更新使用对应记录目录中的发布专用回滚脚本。
 
 ## 4A. 已有服务器完整部署流程
 
@@ -725,9 +736,9 @@ sudo bash scripts/deploy.sh \
 
 非默认 env 文件追加 --env-file /受保护路径/infra.env.production。旧的 --allow-public-ssh 参数仍可接受，但不再需要。
 
-deploy.sh 顺序固定为：只读预检 → SQLite在线备份和checksum → mode-600 pending → 固定镜像拉取/构建 → 一次性迁移 → 版本化镜像tag → 启动并等待五服务healthy → deployment-smoke。smoke创建临时会议并现场签发LiveKit Token，检查健康端点、coturn认证ICE、Cache-Control:no-store、P2P跨站403、RTC WebSocket和公网3000/7880阻断。配置了SFU App ID/Secret时，运行API容器内的直连SFU鉴权CLI以及已认证SFU能力请求；成功后写release record并保存completed pending。SFU诊断不输出App Secret、原始SDP或完整上游错误。
+完整部署先预检，再备份 SQLite 并记录校验值，接着写入受保护的 pending。随后准备固定镜像、执行迁移、写入版本化镜像标签并等五项服务健康。部署冒烟使用临时会议和新 LiveKit token，检查健康端点、已认证的 coturn ICE 与 `Cache-Control: no-store`、P2P 同源限制、RTC WebSocket 及受限公网端口。配置 Cloudflare SFU 时，用当前直连或网关路径执行控制 API 和已认证能力检查。全部通过才写发布记录并归档 pending。保留脱敏诊断结果。
 
-### 4.4 更新后验收
+### 4.4 完整部署后验收
 
 ~~~bash
 cd "$APP_DIR"
@@ -739,7 +750,7 @@ sudo sed -n '1,32p' var/releases/current-release.env
 sudo test ! -e var/releases/pending-release.env
 ~~~
 
-应看到五服务healthy、健康端点分别返回{"status":"ok"}和{"status":"ready"}、首页HTTP200、本次SHA、没有pending。若SFU已配置，smoke还应有`CLOUDFLARE_SFU_API_OK`，增量发布记录`cloudflareSfuApiVerified=true`；这只是鉴权／能力检查，媒体发布与订阅仍需真实会议验收。保留发布、健康与smoke输出到受保护记录。
+应看到五项服务健康、两个健康端点返回对应状态、首页 HTTP 200、完整发布记录中的本次 SHA，以及 pending 已归档。若配置 SFU，冒烟应有 `CLOUDFLARE_SFU_API_OK`。这项检查覆盖控制 API 和能力响应。媒体发布、订阅和恢复需真实会议验证。将发布、健康和冒烟输出保存在受保护记录中。增量更新的验收使用[各服务发布记录](#43-发布记录与失败恢复)。
 
 ## 5. 失败处理：先诊断，不自动回滚
 
@@ -773,7 +784,11 @@ sudo bash scripts/rollback.sh \
   --smoke-token-file /root/babagan-secrets/smoke-token
 ~~~
 
-回滚前重新生成/验证有效 Token，文件 mode 600。脚本会再次备份当前数据库、校验原备份 checksum 和 predecessor 镜像 ID、恢复 SQLite、启动旧镜像、等待健康并运行 core-only smoke；失败时从额外备份恢复，不删除镜像或备份。
+在维护窗口确认无用户写入，并重新生成或验证 mode-600 的回滚 token。脚本先校验事务备份与前任镜像 ID，再备份当前数据库、生成校验后的待恢复库。随后停止 API、换置 SQLite、启动记录的前任镜像并验证健康和 core-only 冒烟。完整回滚的冒烟覆盖网页、健康和已认证 RTC WebSocket，恢复后的 coturn 与选配 SFU 另行验证。
+
+健康检查或 core-only 冒烟失败时，脚本在出错阶段退出。旧镜像可能已启动、数据库可能已经换置，发布记录仍停留在回滚前状态。保持维护访问控制并保全原事务备份、额外备份、原数据库文件及回滚日志。核对正在运行的镜像和数据库，先决定权威数据版本，再在停 API 的窗口依照受保护记录完成数据库和镜像恢复。恢复验证通过后才重新开放业务。 [完整回滚记录](runbooks/rollback-record.md)
+
+普通完整部署的 pending 恢复，从 `pending-release.env` 取 `PREVIOUS_RELEASE_SHA`，复用上方命令并加 `--recover-pending-deploy`。
 
 首次候选失败且为 bootstrap-pending 时：
 
@@ -808,8 +823,8 @@ sudo bash scripts/restore.sh "$APP_DIR/var/backups/meetings-<UTC>.sqlite" "$APP_
 ## 7. 日常运维和安全
 
 - 检查 3.4 节的 TURN 证书续期同步任务；若当前服务器没有自动任务，续期后需按该节人工检查权限、重启 coturn 并验证 5349/TCP。
-- P2P_TURN_SECRET与TURN_SHARED_SECRET必须相同且至少32字符，TTL固定600；P2P TURN只使用coturn。Cloudflare SFU App Secret不得进入Git、浏览器或日志。
-- 共享传输方式在共享前选择，进行中不允许切换；Cloudflare SFU应明确显示为SFU，不能显示为Cloudflare TURN或在失败后暗中增加P2P编码。
+- `P2P_TURN_SECRET` 与 `TURN_SHARED_SECRET` 必须一致且至少 32 字节。完整部署预检要求 TTL 为 600 秒。P2P TURN 使用服务器 coturn。Cloudflare SFU 的应用密钥和网关令牌留在受保护配置中。
+- 共享者在开始前选择传输。观看者可在当前产品允许的 P2P 会话中调整接收偏好。健康 Cloudflare SFU 使用单路发布，恢复期间可按需建立临时 coturn 媒体通道。验收分别记录用户选择、实际路径和恢复阶段。
 - Cache-Control: no-store 是认证 ICE 响应的验收条件。
 - 7880 不对公网开放；7881/TCP、UDP 443、50000–60000 由安全组和 UFW 同步允许。
 - 旧 standalone babagan-coturn.service 不应与 Compose coturn 并存；确认使用容器版后执行 sudo systemctl disable --now babagan-coturn.service。
@@ -845,11 +860,15 @@ sudo docker logs --since 30m babagan-meeting-api-1 2>&1 | grep -F '"event":"scre
 - `rtc.encoderOutputMbps` 由编码字节增量计算。用它和目标码率、接收码率区分编码输出偏低与发出后的损失。`rtc.rtpRateRecovery` 记录恢复阶段、等待原因、反馈窗口的发送与确认量、最近一次探测结论、已验证的码率下限和 VBV 重设次数。`lastTrial.requests` 记录该次探测发出的重传请求，`lastTrial.rtxPackets` 是探测期间 GStreamer 实际发出的 RTX 包数，其中可能包含观看端正常请求的重传。队列时延记录相对变化。
 - 先比较 `requestedFps`、`configuredFps` 和实测 `sourceFps`。静止画面可能自然降帧。Windows 原生采集还提供浏览器收到、提交、保活帧率和队列丢帧。
 - Windows 采集组件 0.2.5 增加 `capture.native.pipeline`。按 `dxgiFps`（进入 FFmpeg 滤镜链）、`filteredFps`（筛帧后）、`helperFps`（组件从 FFmpeg 读取）、`loopbackSentFps`（本机写出完成）的顺序比较各段。用 `contentChangedFps` 看筛帧后实际变化的画面数，用 `loopbackDroppedFrames` 查本机传输丢帧。帧率和丢帧量对应 `intervalMs` 所示的采样时长。
-- 使用按需预览的 Windows 助手时，原生共享者的本地链路可降至约 15 fps。对照采集的 helperFps、编码输出与观看端 playback.renderedFps 判断观看帧率。本机采集统计的 throttledFrames 计主动合并的预览帧，loopbackDroppedFrames 仍计传输丢帧。存在 RTP 或 SFU 原始帧消费者时请求恢复完整供帧。
+- 使用按需预览的 Windows 助手时，原生共享者的本地链路可降至约 15 fps。对照采集的 helperFps、编码输出与观看端 playback.renderedFps 判断观看帧率。本机采集统计的 throttledFrames 计主动合并的预览帧，loopbackDroppedFrames 仍计传输丢帧。浏览器 RTP 或 SFU 需要原始帧时请求恢复完整供帧。
 - 再比较编码、发送、接收、解码和播放帧率。发送端的播放帧率来自本地预览。编码下降时可对照实际发送参数、目标码率、量化参数和单帧编码耗时。
 - 发送正常时对照接收丢包、抖动、冻结时长及播放丢帧，并检查当时是否处于后台或线路恢复中。网络字段在浏览器提供对应计数时才出现。
 
 接收端 WebRTC 面板的「实际接收视频码率」对应观看者的 `rtc.bitrateMbps`。ICE `availableOutgoingBitrate` 估计当前端朝对端的发送方向，接收端面板已隐藏该值。平均抖动缓冲时长按已出缓冲的视频帧计算，从该帧首包进入缓冲区到完整帧离开缓冲区。[WebRTC 统计定义](https://www.w3.org/TR/webrtc-stats/)
+
+### 共享声音排障
+
+共享视频的收包、解码与呈现统计不覆盖电脑声音的整个播放链。先按[声音检查清单](runbooks/native-capture-user-guide.md#有画面但没有共享声音)区分采集、静音、接收和播放。Windows 面板的 `nativeAudioVideoOffsetMs` 是原生输出端的局部采样值，当前服务端质量日志不能还原完整的 PCM 播放时间线。[受控故障对照](acceptance/meeting-audio-2026-12-16.md)
 
 ### 我的设备远控排障
 
@@ -863,9 +882,9 @@ sudo docker logs --since 30m babagan-meeting-api-1 2>&1 | grep -F '"event":"scre
 
 ### Windows 高权限远控排障
 
-复测点击会议页面后远控断开的情况时，先核对被控端客户端与系统级高权限服务的版本。自动更新会切换客户端。已有服务通过新版安装器的高权限服务选项和本机 UAC 确认升级。0.1.33 把输入检查和提交移到后台串行处理。本机撤销立即使授权失效，排队输入会丢弃，已经提交的输入随后清理。
+先确认被控端的客户端版本、服务回执、随包组件修订值和连接状态。已安装服务需要升级时，当前客户端在健康、空闲且位于普通桌面后请求 UAC 确认；用户可从状态栏重试。客户端和服务版本号可以不同。复测点击中断时同时检查本机撤销后旧输入被丢弃、已按下的键鼠得到释放。
 
-受控回归覆盖需要窗口继续处理消息才能完成输入的情形。用直连会话复测时，授权后分别点击会议页空白处和普通内容，再检查本机停止和远控按键释放。原报告设备还没有完成这组实测。[Windows 客户端与安装模式](../apps/desktop/windows/README.md)
+受控回归覆盖需要窗口继续处理消息才能完成输入的情形。用直连会话复测时，授权后分别点击会议页空白处和普通内容，再检查本机停止和远控按键释放。原报告设备还没有完成这组实测。 [Windows 客户端与安装模式](../apps/desktop/windows/README.md) · [当前安装器和发布记录](runbooks/client-releases.md#当前版本与安装)
 
 ### Cloudflare MoQ 屏幕共享
 

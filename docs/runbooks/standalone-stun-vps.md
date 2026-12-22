@@ -2,6 +2,8 @@
 
 适用于 Debian 12／13 上具有公网 IPv6 的独立 VPS。以下示例用 `stun-vps.example.com` 和 UDP 3478。有公网 IPv4 时同一主机名可同时提供 IPv4 和 IPv6。VPS 提供标准 STUN Binding，Babagan 主机的 coturn 继续提供 TURN 中继，项目的鉴权 UDP 地址见证仍由已配置的 API 端点提供。
 
+以下示例针对新建独立主机。维护现有节点先看[生产分工](stun-routing.md)。香港使用专用 `babagan-stun6.service`，Polo 使用 `babagan-stun.service` 和 `babagan-witness.service`，不能套用下文默认 `coturn.service` 的停启命令。更换配置中的 IPv6 字面地址还需更新 API 列表，仅改 DNS 不会替换字面地址。
+
 ## 1. 从零安装 coturn
 
 先在云安全组保留管理来源的 SSH，暂缓开放 STUN 入站，待配置生效后再放行。在目标机确认绑定地址与网卡的实际配置。示例里的地址均需替换。
