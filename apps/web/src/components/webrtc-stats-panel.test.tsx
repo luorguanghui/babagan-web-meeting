@@ -45,6 +45,19 @@ it.each(['windows', undefined, 'android'] as const)('keeps mobile retransmission
   } finally { hook.mockRestore(); }
 });
 
+it('separates video loss, shared audio loss and local Opus playback problems', () => {
+  render(<LanguageProvider initialLocale="zh-CN"><WebRtcStatsPanel embedded mode="p2p" requestedCodec="auto"
+    snapshot={{ sampledAt: 1, counters: {}, receiver: { packetsLost: 0, audioPacketsLost: 2,
+      nativeAudioConcealedMs: 40, nativeAudioLatePackets: 1, nativeAudioQueueOverruns: 0 } }}
+  /></LanguageProvider>);
+  expect(rowValue('视频丢包数')).toHaveTextContent(/^0$/);
+  expect(rowValue('共享音频丢包数')).toHaveTextContent(/^2$/);
+  expect(rowValue('音频迟到包数')).toHaveTextContent(/^1$/);
+  expect(rowValue('音频丢包补偿时长')).toHaveTextContent(/^40 ms$/);
+  expect(rowValue('音频队列溢出次数')).toHaveTextContent(/^0$/);
+  expect(screen.queryByText('原生音视频输出队列时间戳差')).not.toBeInTheDocument();
+});
+
 it('shows the recent jitter buffer delay alongside the receive bitrate', () => {
   render(<LanguageProvider initialLocale="zh-CN"><WebRtcStatsPanel embedded mode="p2p" requestedCodec="auto"
     snapshot={{ sampledAt: 1, counters: {},

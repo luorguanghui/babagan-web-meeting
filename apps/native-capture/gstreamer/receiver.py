@@ -262,7 +262,9 @@ class VideoPlayoutClock:
             if abs(change) <= SYNC_VIDEO_QUEUE_MS * gst.MSECOND:
                 step = gst.MSECOND
                 offset = effective + max(-step, min(step, change)) - latency
-        self.last_audio_latency = latency
+        # The first preroll buffer may precede latency negotiation. Slewing
+        # from zero would leave only 1 ms for the first live block.
+        self.last_audio_latency = latency or None
         if offset != previous:
             audio.set_ts_offset(offset)
         return gst.PadProbeReturn.OK
@@ -491,6 +493,7 @@ class SfuPlayout:
 
 class Receiver:
     sfu_playout = None
+    audio_input_queue = None
     viewing_repair = False
     control_rtp_repair = False
     repair_until = 0
@@ -549,6 +552,7 @@ class Receiver:
         self.video_output_queue = None
         self.video_clock = None
         self.audio = None
+        self.audio_decoder = None
         self.audio_output = None
         self.audio_ssrc = None
         self.video_decoder = None
@@ -847,15 +851,20 @@ class Receiver:
         self.audio_output = self.make(sink_name)
         self.audio_output.set_property('enable-last-sample', True)
         self.audio_output.set_property('sync', True)
-        chain = [self.make(name) for name in ('queue', 'rtpopusdepay', 'opusdec', 'audioconvert', 'audioresample')]
-        # Don't let a delayed device build a second, one-second Opus queue.
-        chain[0].set_property('max-size-time', 160 * self.gst.MSECOND)
-        self.gst.util_set_object_arg(chain[0], 'leaky', 'downstream')
-        chain[2].set_property('plc', True)
-        chain[2].set_property('use-inband-fec', True)
+        self.audio_input_queue = self.make('queue')
+        self.gst.util_set_object_arg(self.audio_input_queue, 'leaky', 'downstream')
+        self.audio_queue_overruns = 0
+        self.audio_input_queue.connect('overrun', self.on_audio_overrun)
+        self.audio_decoder = self.make('opusdec')
+        self.audio_decoder.set_property('plc', True)
+        self.audio_decoder.set_property('use-inband-fec', True)
         # Audio may arrive after a video-only session entered immediate mode.
         self.configure_video_playout()
-        self.link_track(pad, [*chain, self.audio, self.audio_output])
+        self.link_track(pad, [self.audio_input_queue, self.make('rtpopusdepay'), self.audio_decoder,
+                              self.make('audioconvert'), self.make('audioresample'), self.audio, self.audio_output])
+
+    def on_audio_overrun(self, _queue):
+        self.audio_queue_overruns += 1
 
     def link_pad(self, pad, sink):
         if pad.link(sink.get_static_pad('sink')) != self.gst.PadLinkReturn.OK:
@@ -905,11 +914,17 @@ class Receiver:
         return PLAYOUT_LATENCY_MS
 
     def configure_audio_playout(self):
-        if self.video_clock is None:
-            return
         limit = MAX_REPAIR_CLOCK_WAIT_MS if self.viewing_repair else MAX_VIDEO_CLOCK_WAIT_MS
         if self.sfu_playout:
             limit = self.sfu_playout.target_ms + 15
+        # A clocked sink can hold the streaming thread for the whole paired
+        # wait. Leave room for a burst released by the Opus jitter buffer too.
+        # This is a ceiling, not a prefill. Keep it through repair transitions.
+        if self.audio_input_queue is not None:
+            capacity = max(MAX_REPAIR_CLOCK_WAIT_MS, limit) + PLAYOUT_LATENCY_MS
+            self.audio_input_queue.set_property('max-size-time', capacity * self.gst.MSECOND)
+        if self.video_clock is None:
+            return
         if self.audio_output is None:
             self.video_clock.paired_limit_ms = limit
             return
@@ -922,6 +937,7 @@ class Receiver:
 
     def configure_video_playout(self):
         if self.video is None or self.video_input_queue is None or self.video_output_queue is None:
+            self.configure_audio_playout()
             return False
         # A synced video sink would turn the RTX repair budget into a delay
         # on every decoded frame, even on a healthy link with no missing RTP.
@@ -1039,10 +1055,12 @@ class Receiver:
         if self.audio_output is not None and audio_entry is not None:
             audio_jitter = audio_entry[0]
             audio_jitter.set_property('do-lost', True)
-            # Opus concealment needs the next packet, not the full video RTX
-            # deadline. Both sinks still present against the same clock.
+            # A burst beyond the jitter deadline can reset the Opus PTS even
+            # with no sequence gap. Use the normal viewing budget, never the
+            # extended video RTX wait. Keep control and adaptive SFU deadlines.
             audio_jitter.set_property('drop-on-latency', True)
-            audio_latency = min(latency, AUDIO_REORDER_MS)
+            audio_limit = AUDIO_REORDER_MS if self.remote_control_active or self.sfu_playout else PLAYOUT_LATENCY_MS
+            audio_latency = min(latency, audio_limit)
             if audio_jitter.get_property('latency') != audio_latency:
                 audio_jitter.set_property('latency', audio_latency)
                 changed = True
@@ -1139,6 +1157,17 @@ class Receiver:
                     if isinstance(value := reply.get_value(reply.nth_field_name(i)), self.gst.Structure)]
 
         report = plain_stats(self.promise('get-stats', None, extract=collect))
+        if self.audio_ssrc is not None and self.audio_decoder is not None:
+            audio = next((stat for stat in report if stat.get('type') == 'inbound-rtp'
+                          and stat.get('ssrc') == self.audio_ssrc), None)
+            if audio is not None:
+                audio['nativeAudioQueueOverruns'] = self.audio_queue_overruns
+                concealed = self.audio_decoder.get_property('stats').get_value('plc-duration')
+                if concealed is not None:
+                    audio['nativeAudioConcealedMs'] = concealed / self.gst.MSECOND
+                entry = self.jitter.get(self.audio_ssrc)
+                if entry is not None:
+                    audio['nativeAudioLatePackets'] = entry[0].get_property('stats').get_value('num-late')
         if self.video is None:
             return report
         rendered = self.video.get_property('stats')

@@ -45,6 +45,10 @@ export interface WebRtcMediaStats {
   decodedFramesPerSecond?: number;
   renderedFramesPerSecond?: number;
   nativeAudioVideoOffsetMs?: number;
+  audioPacketsLost?: number;
+  nativeAudioLatePackets?: number;
+  nativeAudioConcealedMs?: number;
+  nativeAudioQueueOverruns?: number;
   presentationWaitMs?: number;
   playoutTargetMs?: number;
   playoutStrategy?: typeof playoutStrategies[number];
@@ -209,9 +213,10 @@ export function summarizeWebRtcStats(
     const frames = frameCounters(inbound, timestamp);
     counters.inboundFrames = frames;
     // Never combine unrelated audio, multiple tracks or different peer reports.
-    const audio = entries.filter(item => item.type === 'inbound-rtp' && mediaKind(item) === 'audio'
+    const audioTracks = entries.filter(item => item.type === 'inbound-rtp' && mediaKind(item) === 'audio'
       && item.transportId === inbound.transportId);
-    if (audio.length === 1) counters.inboundAudio = frameCounters(audio[0], numberValue(audio[0].timestamp) ?? sampledAt);
+    const audio = audioTracks.length === 1 ? audioTracks[0] : undefined;
+    if (audio) counters.inboundAudio = frameCounters(audio, numberValue(audio.timestamp) ?? sampledAt);
     const playout = compact({
       videoMinimumMs: intervalMilliseconds(frames, previous?.counters.inboundFrames,
         'jitterBufferMinimumDelay', 'jitterBufferEmittedCount'),
@@ -236,6 +241,10 @@ export function summarizeWebRtcStats(
       decodedFramesPerSecond: frameRate(frames, previous?.counters.inboundFrames, 'framesDecoded'),
       renderedFramesPerSecond: frameRate(frames, previous?.counters.inboundFrames, 'framesRendered'),
       nativeAudioVideoOffsetMs: numberValue(inbound.nativeAudioVideoOffsetMs),
+      audioPacketsLost: numberValue(audio?.packetsLost),
+      nativeAudioLatePackets: numberValue(audio?.nativeAudioLatePackets),
+      nativeAudioConcealedMs: numberValue(audio?.nativeAudioConcealedMs),
+      nativeAudioQueueOverruns: numberValue(audio?.nativeAudioQueueOverruns),
       presentationWaitMs: intervalMilliseconds(frames, previous?.counters.inboundFrames,
         'totalPresentationWait', 'presentationSamples'),
       playoutTargetMs: numberValue(inbound.playoutTargetMs),

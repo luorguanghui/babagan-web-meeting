@@ -12,6 +12,21 @@ function report(values: Record<string, Record<string, unknown>>): RTCStatsReport
 }
 
 describe('WebRTC screen-share statistics', () => {
+  it('separates shared audio loss and local playback counters from video on the same transport', () => {
+    const video = { type: 'inbound-rtp', kind: 'video', transportId: 'share', packetsLost: 0 };
+    const audio = { type: 'inbound-rtp', kind: 'audio', transportId: 'share', packetsLost: 2,
+      nativeAudioConcealedMs: 40, nativeAudioLatePackets: 1, nativeAudioQueueOverruns: 0 };
+    const other = { ...audio, transportId: 'other', packetsLost: 90 };
+    const snapshot = summarizeWebRtcStats([report({ video, other, audio })]);
+    expect(snapshot.receiver).toMatchObject({ packetsLost: 0, audioPacketsLost: 2, nativeAudioConcealedMs: 40,
+      nativeAudioLatePackets: 1, nativeAudioQueueOverruns: 0 });
+    for (const next of [report({ video, other }), report({ video, audio, second: { ...audio } })]) {
+      const { receiver } = summarizeWebRtcStats([next], snapshot);
+      expect(receiver?.audioPacketsLost).toBeUndefined();
+      expect(receiver?.nativeAudioConcealedMs).toBeUndefined();
+    }
+  });
+
   it('matches native presentation times to presented samples independently of RTP assembly', () => {
     const sample = (t: number, count: number, seconds: number, strategy = 'view') => report({
       video: { id: 'v', type: 'inbound-rtp', kind: 'video', ssrc: 9, timestamp: t, framesDecoded: t,

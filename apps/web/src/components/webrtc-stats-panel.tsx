@@ -179,6 +179,7 @@ function StatsSection({ title, stats, actualVideo, sender = false }: {
     [t('stats.encoderTarget'), sender ? unit(stats.encoderTargetBitrateMbps, 'Mbps') : undefined],
     [t('stats.moq.encodedVideo'), sender ? unit(stats.encoderOutputMbps, 'Mbps') : undefined],
     [t('stats.packetLoss'), format(stats.packetsLost)],
+    [t('stats.audioPacketLoss'), format(stats.audioPacketsLost)],
     [t('stats.rtt'), unit(stats.roundTripTimeMs, 'ms')],
     [t('stats.droppedFrames'), format(stats.framesDropped)],
     [t('stats.freezes'), format(stats.freezeCount)],
@@ -212,15 +213,20 @@ function StatsSection({ title, stats, actualVideo, sender = false }: {
     [t('stats.retransmitted'), android ? unit(stats.retransmittedBytes, 'B') : undefined],
     ['NACK / PLI / FIR', `${stats.nackCount ?? missing} / ${stats.pliCount ?? missing} / ${stats.firCount ?? missing}`]
   ];
-  const audioVideoOffset = unit(stats.nativeAudioVideoOffsetMs, 'ms');
+  const playbackDetails = [
+    [t('stats.nativeAudioVideoOffset'), unit(stats.nativeAudioVideoOffsetMs, 'ms')],
+    [t('stats.audioLatePackets'), format(stats.nativeAudioLatePackets)],
+    [t('stats.audioConcealed'), unit(stats.nativeAudioConcealedMs, 'ms')],
+    [t('stats.audioQueueOverruns'), format(stats.nativeAudioQueueOverruns)]
+  ].filter(([, value]) => value !== undefined);
   return <section>
     <h3>{title}</h3>
     <dl>{actualVideo && <ActualVideoRows video={actualVideo} />}{rows.filter(([, value]) => value !== undefined).map(([label, value]) => <div key={label}>
       <dt>{label}</dt><dd>{value}</dd>
     </div>)}</dl>
-    {audioVideoOffset !== undefined && <details>
+    {playbackDetails.length > 0 && <details>
       <summary>{t('stats.playbackDetails')}</summary>
-      <dl><div><dt>{t('stats.nativeAudioVideoOffset')}</dt><dd>{audioVideoOffset}</dd></div></dl>
+      <dl>{playbackDetails.map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>
     </details>}
   </section>;
 }
