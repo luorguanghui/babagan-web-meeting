@@ -202,6 +202,45 @@
   border-radius: 18px;
   background: var(--bg-surface);
   box-shadow: var(--shadow-md);
+  background-clip: padding-box;
+  isolation: isolate;
+  scale: 1;
+  transition: opacity 145ms ease-out, translate 175ms cubic-bezier(.2,.75,.25,1);
+}
+
+.meeting-room.meeting-room .meeting-controls .meeting-quick-popover[data-state='exiting'] {
+  translate: 0 5px;
+  transition-duration: 125ms;
+}
+@starting-style {
+  .meeting-room.meeting-room .meeting-controls .meeting-quick-popover[data-state='open'] {
+    opacity: 0;
+    translate: 0 7px;
+  }
+}
+
+/* Native playback sits above the page. Keep the opaque rounded edge and the
+   native clip stationary while the contents move on the compositor. */
+.meeting-room.meeting-room:has(.screen-stage[data-native-playback]) .meeting-controls .meeting-quick-popover[data-state] {
+  opacity: 1;
+  translate: none;
+  transition: none;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .meeting-room:has(.screen-stage[data-native-playback]) .meeting-quick-popover > .meeting-settings-grid {
+    transition: opacity 130ms ease-out, translate 160ms cubic-bezier(.2,.75,.25,1);
+  }
+  .meeting-room:has(.screen-stage[data-native-playback]) .meeting-quick-popover[data-state='exiting'] > .meeting-settings-grid {
+    opacity: .35; translate: 0 4px; transition-duration: 110ms;
+  }
+  @starting-style {
+    .meeting-room:has(.screen-stage[data-native-playback]) .meeting-quick-popover > .meeting-settings-grid {
+      opacity: .35; translate: 0 6px;
+    }
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .meeting-room.meeting-room .meeting-controls .meeting-quick-popover[data-state] { transition: none; translate: none; }
 }
 
 @media (max-width: 800px), (max-width: 1000px) and (max-height: 500px) {

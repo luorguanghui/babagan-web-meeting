@@ -18,7 +18,8 @@ export function useViewportPanel(
       catch { panel.removeAttribute('popover'); }
     }
     const viewport = window.visualViewport;
-    const position = () => {
+    const position = (event?: Event) => {
+      if (event?.target instanceof Node && panel.contains(event.target)) return;
       const bounds = anchor.getBoundingClientRect();
       const width = viewport?.width ?? window.innerWidth;
       const height = viewport?.height ?? window.innerHeight;
@@ -44,7 +45,7 @@ export function useViewportPanel(
       panel.style.top = Math.round(Math.max(top, Math.min(bottom - h, y))) + 'px';
     };
     position();
-    const observer = typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(position);
+    const observer = typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(() => position());
     observer?.observe(panel);
     observer?.observe(anchor);
     if (anchor.parentElement) observer?.observe(anchor.parentElement);

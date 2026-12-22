@@ -679,10 +679,11 @@ export function ScreenStage({
         {hasSource && <video
           ref={videoRef}
           aria-label={t('screen.videoLabel', { name })}
+          poster="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
           autoPlay
           muted={independentAudio || (muted ?? (Boolean(stream) || !audioTrack))}
           playsInline
-          style={{ objectFit: 'contain', ...(preview ? { opacity: 0 } : {}) }}
+          style={{ objectFit: 'contain', ...(preview || surface ? { opacity: 0 } : {}) }}
         />}
         {remoteInput.screen}
         {independentAudio && <ScreenAudio

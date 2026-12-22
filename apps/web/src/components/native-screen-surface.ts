@@ -3,7 +3,34 @@ import { P2P_ICE_NEGOTIATION_TIMEOUT_MS } from '@meeting/contracts';
 import { type NativeScreenPeer, type NativeSurfaceRect } from '../meeting/native-screen-peer.js';
 import type { AndroidScreenPreview } from '../client/android-screen-preview.js';
 
-const overlaidControls = 'dialog[open], [role="dialog"], .meeting-quick-popover, .screen-stage-fullscreen-exit, .screen-stage-route-status, .screen-stage-display-message, .remote-control-bar, .remote-control-tool-panel';
+const overlaidControls = 'dialog[open], [role="dialog"], .meeting-quick-popover, .meeting-room[data-members-expanded] .meeting-members-sidebar, .screen-stage-fullscreen-exit, .screen-stage-route-status, .screen-stage-display-message, .remote-control-bar, .remote-control-tool-panel';
+
+// Shipped Windows and Android players accept at most 32 rectangular cutouts.
+// Approximate a rounded panel with horizontal spans in physical pixels, merging
+// equal spans and reserving slots for the other controls above the video.
+export function panelCutouts(rect: NativeSurfaceRect, radius: number, slots: number): NativeSurfaceRect[] {
+  const r = Math.floor(Math.min(radius, rect.width / 2, rect.height / 2));
+  if (!(r > 1) || slots < 3) return [rect];
+  const bands = Math.min(r, Math.floor((slots - 1) / 2), 12);
+  const result: NativeSurfaceRect[] = [];
+  for (let i = 0; i < bands; i++) {
+    // Smaller steps near the horizontal tangent, where the inset changes fastest.
+    const top = Math.round(r * (i / bands) ** 2);
+    const bottom = Math.round(r * ((i + 1) / bands) ** 2);
+    if (bottom === top) continue;
+    const dy = r - (top + bottom) / 2;
+    const inset = Math.round(r - Math.sqrt(r * r - dy * dy));
+    if (!inset) break;
+    const last = result.at(-1);
+    if (last && last.x === rect.x + inset) last.height += bottom - top;
+    else result.push({ x: rect.x + inset, y: rect.y + top, width: rect.width - 2 * inset, height: bottom - top });
+  }
+  const used = result.reduce((sum, band) => sum + band.height, 0);
+  const middle = { ...rect, y: rect.y + used, height: rect.height - 2 * used };
+  return [...result, ...(middle.height > 0 ? [middle] : []), ...result.map(band => ({
+    ...band, y: rect.y + rect.height - (band.y - rect.y) - band.height
+  }))];
+}
 
 function isMoving(element: Element): boolean {
   return element.getAnimations?.().some(animation => animation.playState === 'running'
@@ -72,7 +99,9 @@ export function useNativeScreenSurface(peer: NativeScreenPeer | undefined,
         observed.delete(previous);
       }
       if (visible && element && isMoving(element)) schedule();
+      let remaining = controls.size;
       if (visible) for (const control of controls) {
+        remaining--;
         if (!observed.has(control)) {
           resize?.observe(control);
           observed.add(control);
@@ -84,7 +113,10 @@ export function useNativeScreenSurface(peer: NativeScreenPeer | undefined,
         if (bounds.width > 0 && bounds.height > 0 && bounds.right > box.left
           && bounds.left < box.right && bounds.bottom > box.top && bounds.top < box.bottom) {
           const hole = physicalRect(bounds, scale);
-          if (hole.width > 0 && hole.height > 0 && holes.length < 32) holes.push(hole);
+          if (hole.width <= 0 || hole.height <= 0 || holes.length >= 32) continue;
+          const rounded = control.matches('.meeting-quick-popover, .meeting-stage-panel, .chat-lightbox');
+          if (rounded) holes.push(...panelCutouts(hole, parseFloat(style.borderTopLeftRadius) * scale, 32 - holes.length - remaining));
+          else holes.push(hole);
         }
       }
       const level = volumeRef.current;
@@ -97,7 +129,7 @@ export function useNativeScreenSurface(peer: NativeScreenPeer | undefined,
     // frames, and stop requesting frames as soon as transitions finish.
     const mutations = new MutationObserver(schedule);
     mutations.observe(document.body, { childList: true, subtree: true, attributes: true,
-      attributeFilter: ['open', 'hidden', 'class', 'style', 'role', 'data-state', 'data-fullscreen'] });
+      attributeFilter: ['open', 'hidden', 'class', 'style', 'role', 'data-state', 'data-fullscreen', 'data-members-expanded'] });
     if (elementRef.current) resize?.observe(elementRef.current);
     const refresh = () => {
       if (frame !== undefined) cancelAnimationFrame(frame);

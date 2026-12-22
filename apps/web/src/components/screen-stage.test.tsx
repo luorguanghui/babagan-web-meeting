@@ -6,6 +6,47 @@ import * as clientHost from '../client/client-host.js';
 import { RemoteControlViewer } from '../meeting/remote-control-viewer.js';
 import { ScreenStage } from './screen-stage.js';
 import { AndroidScreenPreview } from '../client/android-screen-preview.js';
+import { NativeScreenPeer } from '../meeting/native-screen-peer.js';
+import { panelCutouts } from './native-screen-surface.js';
+
+it.each(['windows', 'android'] as const)('hides the empty Cloudflare video behind the %s native surface, then restores browser video', platform => {
+  vi.stubGlobal('MediaStream', class {});
+  let receive!: (event: import('@meeting/contracts').ClientHostEvent) => void;
+  const peer = new NativeScreenPeer({ platform, request: vi.fn().mockResolvedValue({}),
+    subscribe: listener => { receive = listener; return () => {}; } }, [], 'all', 'cloudflare-sfu');
+  const emit = (data: object) => receive({ v: 1, event: 'nativeReceiver.event', sessionId: peer.id, data });
+  try {
+    emit({ type: 'ready' });
+    emit({ type: 'video', width: 1920, height: 1080 });
+    const view = render(<ScreenStage stream={peer.stream} shareIdentity="first" />);
+    const video = view.container.querySelector('video')!;
+    expect(video.style.opacity).toBe('0');
+    expect(video.poster).toMatch(/^data:image\/gif/);
+    view.rerender(<ScreenStage />);
+    view.rerender(<ScreenStage stream={makeStream()} shareIdentity="other" />);
+    expect(view.container.querySelector('video')!.style.opacity).toBe('');
+    view.unmount();
+  } finally { peer.close(); vi.unstubAllGlobals(); }
+});
+
+it('keeps native video visible at rounded panel corners without gaps or overflowing the clip budget', () => {
+  const rect = { x: 30, y: 45, width: 350, height: 220 };
+  for (const slots of [5, 15, 32]) {
+    const bands = panelCutouts(rect, 18, slots).sort((a, b) => a.y - b.y);
+    expect(bands.length).toBeLessThanOrEqual(slots);
+    expect(bands[0].x).toBeGreaterThan(rect.x);
+    expect(bands.at(-1)?.x).toBe(bands[0].x);
+    expect(bands.some(band => band.width === rect.width)).toBe(true);
+    let next = rect.y;
+    for (const band of bands) {
+      expect(band.y).toBe(next);
+      expect(band.height).toBeGreaterThan(0);
+      next += band.height;
+    }
+    expect(next).toBe(rect.y + rect.height);
+  }
+  expect(panelCutouts(rect, 18, 1)).toEqual([rect]);
+});
 
 type AttachDetach = (element: HTMLMediaElement) => HTMLMediaElement;
 
