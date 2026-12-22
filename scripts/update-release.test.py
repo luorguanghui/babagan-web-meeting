@@ -47,7 +47,24 @@ class UpdateTests(unittest.TestCase):
         with patch.object(updater, 'command', return_value='pnpm-lock.yaml') as run:
             with self.assertRaisesRegex(RuntimeError, 'runtime inputs'):
                 updater.require_prebuilt_runtime(Path('/source'), {'api': 'a' * 40}, 'b' * 40, ['api'])
-            self.assertEqual(run.call_args.args[0][:4], ['git', '-C', str(Path('/source')), 'diff'])
+            self.assertEqual(run.call_args_list[0].args[0][:4], ['git', '-C', str(Path('/source')), 'diff'])
+
+    @unittest.skipUnless(importlib.util.find_spec('yaml'), 'optional PyYAML is required for lockfile comparison')
+    def test_prebuilt_runtime_accepts_web_addition_but_rejects_api_changes(self):
+        old = {'lockfileVersion': '9.0',
+               'importers': {'apps/web': {'dependencies': {}}, 'apps/api': {'dependencies': {'api-lib': '1.0.0'}}},
+               'packages': {'api-lib@1.0.0': {'resolution': {'integrity': 'old'}}},
+               'snapshots': {'api-lib@1.0.0': {}}}
+        new = json.loads(json.dumps(old))
+        new['importers']['apps/web']['dependencies']['web-lib'] = '1.0.0'
+        new['packages']['web-lib@1.0.0'] = {}
+        new['snapshots']['web-lib@1.0.0'] = {}
+        self.assertTrue(updater.only_web_lockfile_additions(json.dumps(old), json.dumps(new)))
+        new['snapshots']['api-lib@1.0.0']['dependencies'] = {'web-lib': '1.0.0'}
+        self.assertFalse(updater.only_web_lockfile_additions(json.dumps(old), json.dumps(new)))
+        new['snapshots']['api-lib@1.0.0'] = {}
+        new['importers']['apps/api']['dependencies']['api-lib'] = '2.0.0'
+        self.assertFalse(updater.only_web_lockfile_additions(json.dumps(old), json.dumps(new)))
 
     def test_codec_http_check_rejects_missing_isolation_and_modified_wasm(self):
         base = 'https://example.test'

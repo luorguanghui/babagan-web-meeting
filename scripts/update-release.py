@@ -128,6 +128,49 @@ def verify_prebuilt(root, commit, selected):
     return manifest
 
 
+def only_web_lockfile_additions(before, after):
+    # A prebuilt Web bundle already contains its dependencies. The API image
+    # can be reused if the Web importer only adds dependencies and every
+    # previously resolved package and all other importers are unchanged.
+    try:
+        import yaml
+    except ImportError:
+        return False
+    try:
+        old, new = yaml.safe_load(before), yaml.safe_load(after)
+    except yaml.YAMLError:
+        return False
+    sections = {'importers', 'packages', 'snapshots'}
+    if not isinstance(old, dict) or not isinstance(new, dict) or old.keys() != new.keys():
+        return False
+    if any(old[key] != new[key] for key in old.keys() - sections):
+        return False
+    for key in sections:
+        if not isinstance(old.get(key), dict) or not isinstance(new.get(key), dict):
+            return False
+    for name in ('packages', 'snapshots'):
+        if any(key not in new[name] or new[name][key] != value for key, value in old[name].items()):
+            return False
+    web = 'apps/web'
+    if web not in old['importers'] or old['importers'].keys() != new['importers'].keys():
+        return False
+    if any(old['importers'][name] != new['importers'][name] for name in old['importers'].keys() - {web}):
+        return False
+    previous_web, candidate_web = old['importers'][web], new['importers'][web]
+    if not isinstance(previous_web, dict) or not isinstance(candidate_web, dict) or previous_web.keys() != candidate_web.keys():
+        return False
+    for key, value in previous_web.items():
+        target = candidate_web[key]
+        if key == 'dependencies':
+            if not isinstance(value, dict) or not isinstance(target, dict):
+                return False
+            if any(dep not in target or value[dep] != target[dep] for dep in value):
+                return False
+        elif value != target:
+            return False
+    return True
+
+
 def require_prebuilt_runtime(source, baseline, commit, selected):
     paths = {
         'api': ['package.json', 'pnpm-lock.yaml', 'pnpm-workspace.yaml', '.npmrc',
@@ -135,8 +178,16 @@ def require_prebuilt_runtime(source, baseline, commit, selected):
         'web': ['apps/web/Dockerfile', 'infra/web/Caddyfile'],
     }
     for service in selected:
-        if command(['git', '-C', str(source), 'diff', '--name-only', baseline[service], commit, '--', *paths[service]]):
-            raise RuntimeError(f'{service} runtime inputs changed; build a full image')
+        git = ['git', '-C', str(source)]
+        changed = command(git + ['diff', '--name-only', baseline[service], commit, '--', *paths[service]])
+        if not changed:
+            continue
+        if service == 'api' and changed == 'pnpm-lock.yaml':
+            before = command(git + ['show', baseline[service] + ':pnpm-lock.yaml'])
+            after = command(git + ['show', commit + ':pnpm-lock.yaml'])
+            if only_web_lockfile_additions(before, after):
+                continue
+        raise RuntimeError(f'{service} runtime inputs changed; build a full image')
 
 
 def prebuilt_dockerfile(service, image, before, commit):
