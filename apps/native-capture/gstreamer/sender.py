@@ -49,6 +49,9 @@ COMPACT_IPV6_VIDEO_MTU = 1160
 DIRECT_CANDIDATES = frozenset(('host', 'srflx', 'prflx'))
 CONTROL_CANDIDATES_WITH_RELAY = DIRECT_CANDIDATES | {'relay'}
 CONTROL_LABEL = 'babagan-remote-control-v1'
+# The viewer sends a lease renewal once a second, even on an idle desktop.
+# Recognize only that envelope. Unknown messages still wake video immediately.
+CONTROL_PULSE = re.compile(r'\{\s*"type"\s*:\s*"pulse"\s*,\s*"id"\s*:\s*"[^"\\]*"\s*\}')
 MAX_REMOTE_CONTROL_MESSAGE_LENGTH = 16_384
 MOTION_LABEL = 'babagan-remote-motion-v1'
 MOTION_SDP_ATTRIBUTE = 'a=x-babagan-remote-motion:1'
@@ -1580,6 +1583,8 @@ class Sender:
         elif kind == 'control':
             message = command['message']
             if isinstance(message, str) and len(message) <= MAX_REMOTE_CONTROL_MESSAGE_LENGTH and self.can_send_control():
+                if self.gpu_video is not None and re.match(r'\{\s*"type"\s*:\s*"granted"\s*,', message):
+                    self.gpu_video.resume_for_input(grant=True)
                 self.channel.send_string_full(message)
         elif kind == 'cursor-mode':
             epoch, show_cursor = command.get('epoch'), command.get('showCursor')
@@ -1778,6 +1783,8 @@ class Sender:
             self.gpu_video = gpu_video.create(gst, self.pipeline, codec=codec, width=width, height=height, fps=fps,
                                               bitrate_bps=self.video_bitrate, monitor_handle=int(handle),
                                               secure_capture=gpu.get('secureCapture'))
+            if self.fixed_rtp_rate:
+                self.gpu_video.enable_idle_skip(shared_audio=self.audio_enabled)
             if self.gpu_video.cursor_separation_supported:
                 self.cursor_shape_probe = windows_cursor_shape_probe()
             video_elements = self.gpu_video.elements
@@ -2854,6 +2861,10 @@ class Sender:
 
         def publish():
             if self.can_send_control() and (not motion or self.motion_negotiated):
+                # Wake before forwarding input to the host. Never inspect keys
+                # or clipboard contents, and never wait on the video thread.
+                if self.gpu_video is not None and (motion or not CONTROL_PULSE.fullmatch(message)):
+                    self.gpu_video.resume_for_input()
                 self.events.emit('control-motion' if motion else 'control', message=message)
             return False
 

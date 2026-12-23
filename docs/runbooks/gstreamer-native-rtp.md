@@ -49,6 +49,18 @@ GStreamer 通过对应的 RTP payloader 和 `webrtcbin` 发送标准媒体轨。
 
 共享端选择 HEVC 优先且采集助手支持 HEVC 数据通道时，拒绝 H.265 RTP 的 Windows 观看端可在 WebCodecs 能力检查通过后请求该通道。NVENC 使用原有已授权的屏幕，只有该观看者的视频改走 WebRTC 数据通道，电脑声音走同一连接的 Opus RTP。数据通道直连从不超过 4 Mbps 的发送预算起步，再按接收反馈和发送队列调节，总码率受共享设置限制。编码或解码失败、持续丢失动态画面时继续尝试 H.264 或其他剩余的编码。验收时对照两端的 `actualVideo`，它会记录 `H265`、`nvenc` 和 `webrtc-datachannel`。
 
+## 远控画面变化检测与跳帧
+
+Windows 原生 GPU RTP 发送端对启用远控通道且未共享电脑声音的连接单独判断重复画面。该开关在共享建链时确定，因此同一类连接在申请控制前也可能节流。浏览器编码、Cloudflare SFU、HEVC 数据通道和安全桌面保持原行为。采集仍按原设置运行，NVENC 之前才丢弃确认相同的帧。原始时间戳、音频调度和接收端同步策略不变。
+
+无光标 WGC 复用同一个样本时可以直接判断重复。其他情况在光标处理之后、转色之前取同一采集 GPU 上的 BGRA 纹理做全像素比较，只读回 4 字节标记。编码入口核对相邻帧时间戳，队列丢帧、结果过期或不确定时放行。比较结果使用非阻塞读取，空闲检查的轮询预算为 0.25 ms。连续四次拿不到结果后暂停检测 1 秒。旧插件或不支持的设备仍可传视频。
+
+- 开始送帧的首秒、发出远控授权后的 5 秒、收到远控操作后的 100 ms、关键帧请求待完成、光标切换及安全桌面交接期间保留正常送帧。授权后的全帧率窗口让接收端有足够的样本判断直连质量。每秒的远控保活消息不触发唤醒。发现内容改变立即放行，并在接下来的 100 ms 暂停比较。
+- 静止时目标每 100 ms 至少保留一帧。保留帧率取决于采集源持续供帧，发送端不会额外生成重复帧。共享电脑声音的连接不启用比较或跳帧，避免改变接收端根据最近的音视频时间戳做出的播放决策。独立会议语音不参与该判断。
+- 查看发送端 `gpu-stats`。累计 `framesCompared` 包含 WGC 样本复用和已得到结论的 GPU 比较，`duplicateFramesSkipped` 只计主动跳过，`comparisonUnavailable` 记录无法确认的次数，`gpuComparison` 表示 GPU 检测器可用。排查时对照 `capturedFrames`、`encoderInputFrames`、`encodedFrames` 和 `encodedBytes`，分别观察静止和恢复操作的时间段。
+
+回归使用 [GPU 测试](../../apps/native-capture/gstreamer/test_gpu_video.py)和 [发送器测试](../../apps/native-capture/gstreamer/test_sender.py)。运行真实比较测试时，把测试脚本及 Python 模块与新构建的 `gstbabaganadapterbridge.dll` 放在同一目录，用随包 GStreamer Python 执行。构建脚本通过 Windows SDK 的 `fxc.exe` 编译比较着色器。回环需覆盖有声和无声、静止后首次输入、持续拖动、丢包修复和控制退出。
+
 ## 码率恢复与诊断
 
 Windows 原生 RTP 远控发送端以 2 秒为固定窗口，按原始视频 `video`、RS-FEC 校验包 `fec` 和视频重传包 `rtx` 记录 `sent`、`lost` 和 `unknown`。发送数在 RTP 交给传输层时累计。丢失数来自接收端 TWCC 反馈，窗口结束后预留 1 秒收集反馈。到期仍未反馈的发送包计为 `unknown`。当 `sent > unknown` 时，按 `lost / (sent - unknown)` 统计已知包的丢失率。没有已知反馈时标为不可用，同时保留反馈覆盖率。没有发出该类包时三个计数均为零。

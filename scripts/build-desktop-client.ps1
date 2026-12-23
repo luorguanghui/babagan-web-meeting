@@ -143,7 +143,9 @@ if ($GStreamerRuntime) {
   $bridgeDll = Join-Path $payload 'apps/native-capture/gstreamer/gstbabaganadapterbridge.dll'
   Push-Location $bridgeBuild
   try {
-    & cmd.exe /c "`"$vcvars64`" >nul && cl.exe /nologo /O2 /W4 /EHsc /std:c++20 /MT /utf-8 /DNOMINMAX /DGST_USE_UNSTABLE_API /DPACKAGE=\`"babagan\`" /LD /I`"$gstSdk/include/gstreamer-1.0`" /I`"$gstSdk/include/glib-2.0`" /I`"$gstSdk/lib/glib-2.0/include`" /I`"$gstSdk/lib/gstreamer-1.0/include`" `"$bridgeSource/adapter-bridge.cpp`" `"$bridgeSource/gst-adapter-bridge.cpp`" /Fe:`"$bridgeDll`" /link /IMPLIB:gstbabaganadapterbridge.lib /LIBPATH:`"$gstSdk/lib`" d3d11.lib d3d12.lib dxgi.lib gstreamer-1.0.lib gstbase-1.0.lib gstd3d11-1.0.lib gstvideo-1.0.lib gobject-2.0.lib glib-2.0.lib"
+    & cmd.exe /c "`"$vcvars64`" >nul && fxc.exe /nologo /O3 /T cs_5_0 /E main /Vn frameChangeShader /Fh frame-change-shader.h `"$bridgeSource/frame-change.hlsl`""
+    if ($LASTEXITCODE -ne 0) { throw 'D3D11 frame comparison shader compilation failed.' }
+    & cmd.exe /c "`"$vcvars64`" >nul && cl.exe /nologo /O2 /W4 /EHsc /std:c++20 /MT /utf-8 /DNOMINMAX /DGST_USE_UNSTABLE_API /DPACKAGE=\`"babagan\`" /LD /I. /I`"$gstSdk/include/gstreamer-1.0`" /I`"$gstSdk/include/glib-2.0`" /I`"$gstSdk/lib/glib-2.0/include`" /I`"$gstSdk/lib/gstreamer-1.0/include`" `"$bridgeSource/adapter-bridge.cpp`" `"$bridgeSource/gst-adapter-bridge.cpp`" `"$bridgeSource/gst-frame-change.cpp`" /Fe:`"$bridgeDll`" /link /IMPLIB:gstbabaganadapterbridge.lib /LIBPATH:`"$gstSdk/lib`" d3d11.lib d3d12.lib dxgi.lib gstreamer-1.0.lib gstbase-1.0.lib gstd3d11-1.0.lib gstvideo-1.0.lib gobject-2.0.lib glib-2.0.lib"
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $bridgeDll -PathType Leaf)) { throw 'GStreamer adapter bridge build failed.' }
     if (-not $SkipTests) {
       & cmd.exe /c "`"$vcvars64`" >nul && cl.exe /nologo /O2 /W4 /EHsc /std:c++20 /MT /utf-8 /DNOMINMAX `"$bridgeSource/adapter-bridge.cpp`" `"$bridgeSource/adapter-bridge.test.cpp`" /Fe:adapter-bridge-test.exe /link d3d11.lib d3d12.lib dxgi.lib"
@@ -159,7 +161,7 @@ if ($GStreamerRuntime) {
     & $bundledPython -I -B (Join-Path $bridgeSource 'test_rtp_pacing.py')
     if ($LASTEXITCODE -ne 0) { throw 'The packaged RTP sender exceeded the frame assembly delay threshold.' }
   }
-  & $bundledPython -I -B -c 'from pathlib import Path; import sys; path = Path(sys.argv[1]); sys.path.insert(0, str(path.parent)); from sender import load_gstreamer; _, gst, *_ = load_gstreamer(); assert gst.version()[:3] == (1, 28, 9); assert gst.Plugin.load_file(str(path)); assert gst.ElementFactory.find("babaganadapterbridge"); assert gst.ElementFactory.find("babagansecuretexture")' $bridgeDll
+  & $bundledPython -I -B -c 'from pathlib import Path; import sys; path = Path(sys.argv[1]); sys.path.insert(0, str(path.parent)); from sender import load_gstreamer; _, gst, *_ = load_gstreamer(); assert gst.version()[:3] == (1, 28, 9); assert gst.Plugin.load_file(str(path)); assert gst.ElementFactory.find("babaganadapterbridge"); assert gst.ElementFactory.find("babagansecuretexture"); assert gst.ElementFactory.find("babaganframechange")' $bridgeDll
   if ($LASTEXITCODE -ne 0) { throw 'The packaged GStreamer runtime could not load the adapter bridge.' }
   # Resolve the actual process module after webrtcbin creates its ICE agent.
   $checkNice = @'

@@ -196,6 +196,7 @@ class SenderProtocolTest(unittest.TestCase):
 
     def test_motion_uses_a_separate_small_event_after_negotiation(self):
         active = sender.Sender((Mock(), Mock(), Mock(), Mock(), Mock()), Mock())
+        active.gpu_video = Mock()
         active.glib.idle_add.side_effect = lambda action, **_kwargs: action()
         active.can_send_control = Mock(return_value=True)
         message = '{"type":"motion","after":0,"sequence":1,"x":300,"y":200}'
@@ -208,6 +209,31 @@ class SenderProtocolTest(unittest.TestCase):
         active.can_send_control.return_value = False
         active.receive_control(None, message, True)
         self.assertEqual(active.events.emit.call_count, 1)
+        active.gpu_video.resume_for_input.assert_called_once_with()
+
+    def test_reliable_control_wakes_video_before_forwarding_without_waiting_for_a_frame(self):
+        order = []
+        active = sender.Sender((Mock(), Mock(), Mock(), Mock(), Mock()), Mock())
+        active.gpu_video = Mock()
+        active.gpu_video.resume_for_input.side_effect = lambda: order.append('wake')
+        active.events.emit.side_effect = lambda *_args, **_kwargs: order.append('forward')
+        active.glib.idle_add.side_effect = lambda action, **_kwargs: action()
+        active.can_send_control = Mock(return_value=True)
+        active.receive_control(None, '{"type":"pulse","id":"current"}')
+        self.assertEqual(order, ['forward'])
+        order.clear()
+        active.receive_control(None, '{"type":"input"}')
+        self.assertEqual(order, ['wake', 'forward'])
+
+    def test_control_grant_warms_playout_without_resetting_on_heartbeat_ack(self):
+        active = sender.Sender((Mock(), Mock(), Mock(), Mock(), Mock()), Mock())
+        active.pipeline = Mock()
+        active.channel = Mock()
+        active.gpu_video = Mock()
+        active.can_send_control = Mock(return_value=True)
+        for payload in ('{"type":"granted","id":"a"}', '{"type":"ack","id":"a"}'):
+            active.command({'type': 'control', 'message': payload})
+        active.gpu_video.resume_for_input.assert_called_once_with(grant=True)
 
     def test_cursor_mode_is_advertised_only_by_the_verified_capture_and_accepted_only_after_negotiation(self):
         active = sender.Sender((Mock(), Mock(), Mock(), Mock(), Mock()), Mock())

@@ -391,6 +391,7 @@ class CursorFreeMonitor:
         self.gst, self.d3d11, self.device = gst, d3d11, device
         self.monitor, self.fps = monitor, fps
         self.pipeline = self.sink = self.sample = self.bus = None
+        self.sample_number = 0
         self.failed = False
 
     def start(self):
@@ -438,6 +439,7 @@ class CursorFreeMonitor:
             return None
         new_sample = self.sink.emit('try-pull-sample', 0)
         if new_sample is not None:
+            self.sample_number += 1
             self.sample = new_sample
         if self.sample is None:
             return None
@@ -538,6 +540,81 @@ class _WinPipeClient:
                 pass
 
 
+class _FrameGate:
+    """Capture never sleeps. Only a proven repeat at the encoder may be omitted."""
+
+    # Leave margin below the native receiver's freeze threshold. One ms of
+    # timestamp tolerance keeps the sixth 60 Hz frame from slipping a tick.
+    REFRESH_NS = 100_000_000
+
+    def __init__(self, detector):
+        self.detector = detector
+        self.last_capture = self.last_seen = self.last_sent = None
+        self.pair = None
+        self.probe_after = 0
+        self.warm_until = None
+        self.input_until = 0
+        self.skipped = self.compared = self.unavailable = self.misses = 0
+
+    def invalidate(self):
+        self.last_capture = self.pair = None
+
+    def submit(self, memory, pts, source, sample_number):
+        # Called on the capture thread, after any cursor-free substitution.
+        before = self.last_capture
+        self.invalidate()
+        if pts < self.probe_after:
+            return
+        self.last_capture = (pts, source, sample_number)
+        same_source = before is not None and before[1] == source and pts > before[0]
+        # WGC can submit the exact same sample with a fresh DXGI timestamp.
+        # Track the sample across calls, including warm-up reads between frames.
+        reused = same_source and sample_number is not None and sample_number == before[2]
+        if not reused and self.detector is not None:
+            try:
+                if not self.detector.emit('submit-frame', memory, pts):
+                    self.detector = None
+            except Exception:
+                self.detector = None
+        if same_source:
+            self.pair = (before[0], pts, reused)
+
+    def check(self, pts):
+        # Called downstream of the leaky queue. Never infer equality across an
+        # input that did not reach the encoder, or from a previous GPU result.
+        before, self.last_seen = self.last_seen, pts
+        pair = self.pair
+        if self.warm_until is None or (before is not None and pts <= before):
+            self.warm_until = pts + 1_000_000_000
+            self.probe_after = self.warm_until
+            return False
+        if (pts < self.warm_until or pair is None or pair[:2] != (before, pts)
+                or self.last_sent is None or not 0 < pts - self.last_sent < self.REFRESH_NS - 1_000_000):
+            return False
+        result = 1 if pair[2] else -1
+        detector = self.detector
+        if not pair[2] and detector is not None:
+            try:
+                result = detector.emit('poll-frame', before, pts)
+            except Exception:
+                self.detector = None
+        if result < 0:
+            self.unavailable += 1
+            self.misses += 1
+            if self.misses >= 4:
+                # Back off rather than taxing a busy adapter on every frame.
+                self.probe_after = pts + 1_000_000_000
+                self.misses = 0
+            return False
+        self.misses = 0
+        self.compared += 1
+        if result == 0:
+            # During motion pass every frame and sample less frequently.
+            self.probe_after = pts + 100_000_000
+            return False
+        return result == 1
+
+
 class GpuVideo:
     def __init__(self, gst, glib, d3d11, video, device, source, converted, encoder, elements, bitrate_bps, verify_dxgi,
                  monitor_luid=None, adapter_bridge=None, secure_bridge=None, clean_capture=None):
@@ -555,6 +632,7 @@ class GpuVideo:
         self._lock = threading.Lock()
         self._failed = False
         self._stopped = False
+        self._frame_gate = None
         self._bitrate = bitrate_bps
         self._capture = {}
         self._encode = {}
@@ -603,6 +681,22 @@ class GpuVideo:
             secure_bridge['secure_pad'].add_probe(gst.PadProbeType.BUFFER, self._select_desktop_input, True)
         self.encoder_pad.add_probe(gst.PadProbeType.BUFFER, self._encoded_frame)
         self.encoder_pad.add_probe(gst.PadProbeType.EVENT_UPSTREAM, self._key_event)
+
+    def enable_idle_skip(self, *, shared_audio):
+        # The remote A/V clock compares the latest rendered video and Opus
+        # timestamps. Never let deliberate gaps affect that measurement.
+        if shared_audio:
+            return
+        detector = _make_bridge_element(self.gst, self.glib, 'babaganframechange')
+        self._frame_gate = _FrameGate(detector)
+
+    def resume_for_input(self, *, grant=False):
+        if self._frame_gate is not None:
+            # On a new grant the receiver needs three healthy one-second
+            # windows. Tiny H.264/HEVC repeats may fit into one RTP packet.
+            duration = 5_000_000_000 if grant else 100_000_000
+            gate = self._frame_gate
+            gate.input_until = max(gate.input_until, time.perf_counter_ns() + duration)
 
     def start_secure_bridge(self):
         if self._secure_bridge is None or self._secure_thread is not None or os.name != 'nt':
@@ -956,6 +1050,10 @@ class GpuVideo:
                 'forceKeyRequests': self._force_count,
                 'gpuVideoFailed': self._failed,
             }
+            if self._frame_gate is not None:
+                gate = self._frame_gate
+                result.update(duplicateFramesSkipped=gate.skipped, framesCompared=gate.compared,
+                              comparisonUnavailable=gate.unavailable, gpuComparison=gate.detector is not None)
             if self._rtp_window:
                 window = sorted(self._rtp_window)
                 rank = (len(window) * 95 + 99) // 100 - 1
@@ -994,6 +1092,7 @@ class GpuVideo:
         if buffer is None:
             return self.gst.PadProbeReturn.OK
         capture_api = 'dxgi'
+        sample_number = None
         if stage == 'capture' and self.verify_dxgi:
             capture_api = self.source.get_property('capture-api').value_nick
             if capture_api != 'dxgi':
@@ -1021,6 +1120,7 @@ class GpuVideo:
                     # Only pass WGC pixels for the entire local-cursor epoch.
                     try:
                         buffer = self._clean_capture.frame(pad.get_current_caps(), buffer)
+                        sample_number = self._clean_capture.sample_number
                         if buffer is None:
                             return self.gst.PadProbeReturn.DROP
                         info.set_buffer(buffer)
@@ -1044,6 +1144,19 @@ class GpuVideo:
                 return self._error('GPU video received a texture from an unexpected Direct3D11 adapter')
 
         now = time.perf_counter_ns()
+        gate = self._frame_gate
+        skip = False
+        if gate is not None and stage != 'convert':
+            if (pts == self.gst.CLOCK_TIME_NONE or self._secure_desktop is not False or self._secure_selected
+                    or stage == 'secure_capture' or buffer.n_memory() != 1
+                    or now < gate.input_until or self._key_pending is not None
+                    or self._cursor_request != self._cursor_reported
+                    or buffer.has_flags(self.gst.BufferFlags.DISCONT)):
+                gate.invalidate()
+            elif stage == 'capture':
+                gate.submit(memory, pts, (capture_api, self._cursor_request), sample_number)
+            elif stage == 'encoder':
+                skip = gate.check(pts)
         with self._lock:
             stat_stage = 'capture' if stage == 'secure_capture' else stage
             self._stats[stat_stage + 'Memory'] = self.d3d11.D3D11_MEMORY_NAME
@@ -1060,9 +1173,17 @@ class GpuVideo:
                 self._stats['convertedFrames'] += 1
                 self._record_latency('convertMaxMs', self._capture.get(pts), now)
             else:
+                if gate is not None:
+                    if (skip and now >= gate.input_until and self._key_pending is None
+                            and self._cursor_request == self._cursor_reported and self._secure_desktop is False
+                            and not self._secure_selected):
+                        self._capture.pop(pts, None)
+                        gate.skipped += 1
+                        return self.gst.PadProbeReturn.DROP
+                    gate.last_sent = pts
                 self._stats['encoderInputFrames'] += 1
                 if pts != self.gst.CLOCK_TIME_NONE:
-                    self._remember(self._encode, pts, now)
+                    self._remember(self._encode, pts, time.perf_counter_ns() if gate is not None else now)
                     pending = self._key_pending
                     if pending and pending['input'] is None and (pending['pts'] is None or pts >= pending['pts']):
                         pending['input'] = pts

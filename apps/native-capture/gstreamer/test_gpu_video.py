@@ -16,6 +16,64 @@ gpu_video = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(gpu_video)
 
 
+class FrameGateTest(unittest.TestCase):
+    def setUp(self):
+        self.detector = Mock()
+        self.detector.emit.return_value = 1
+        self.gate = gpu_video._FrameGate(self.detector)
+
+    def frame(self, index, source='dxgi', sample=None, queued=True):
+        pts = index * 1_000_000_000 // 60
+        self.gate.submit(None, pts, source, sample)
+        if not queued:
+            return
+        skip = self.gate.check(pts)
+        if not skip:
+            self.gate.last_sent = pts
+        return skip
+
+    def test_preserves_warmup_and_caps_the_gap_without_delaying_changed_frames(self):
+        self.assertFalse(any([self.frame(i) for i in range(61)]))
+        self.assertEqual([self.frame(i) for i in range(61, 67)], [True] * 5 + [False])
+        self.detector.emit.side_effect = lambda action, *_: action == 'submit-frame'
+        self.assertFalse(self.frame(67))
+        self.assertFalse(self.frame(68))
+        self.assertEqual(self.gate.compared, 6)
+
+    def test_thirty_hz_capture_keeps_every_third_frame(self):
+        self.frame(0)
+        self.assertEqual([self.frame(i) for i in range(60, 74, 2)], [False, True, True] * 2 + [False])
+
+    def test_queue_loss_source_change_and_clock_restart_force_a_fresh_frame(self):
+        self.frame(0)
+        self.frame(60)
+        self.frame(61, queued=False)
+        self.assertFalse(self.frame(62))
+        self.assertTrue(self.frame(63))
+        self.assertFalse(self.frame(64, 'wgc'))
+        self.assertFalse(self.frame(64, 'wgc'))
+        self.assertFalse(self.frame(1))
+        self.assertFalse(self.frame(2))
+
+    def test_late_result_never_suppresses_a_frame_and_backs_off(self):
+        self.detector.emit.side_effect = lambda action, *_: 1 if action == 'submit-frame' else -1
+        self.frame(0)
+        self.assertFalse(any([self.frame(i) for i in range(60, 70)]))
+        self.assertEqual(self.gate.unavailable, 4)
+
+    def test_lost_plugin_keeps_video_and_only_exact_wgc_reuse_can_skip(self):
+        self.detector.emit.side_effect = RuntimeError('device unavailable')
+        self.frame(0)
+        self.assertFalse(self.frame(60))
+        self.assertIsNone(self.gate.detector)
+        self.assertFalse(self.frame(61))
+        self.assertFalse(self.frame(62, 'wgc', 7))
+        self.assertTrue(self.frame(63, 'wgc', 7))
+        self.assertFalse(self.frame(64, 'wgc', 8))
+        self.gate.invalidate()
+        self.assertFalse(self.frame(65, 'wgc', 8))
+
+
 class GpuVideoSettingsTest(unittest.TestCase):
     def test_secure_pipe_reads_fragments_into_the_same_frame_buffer(self):
         pipe = object.__new__(gpu_video._WinPipeClient)
@@ -76,6 +134,60 @@ class GpuVideoSettingsTest(unittest.TestCase):
             self.assertFalse(gpu.request_cursor_mode(False, 1))
             self.assertIsNone(gpu.take_cursor_mode_applied())
             gpu.source.set_property.assert_not_called()
+
+    def test_shared_audio_bypasses_comparison_and_keeps_the_original_clock(self):
+        gpu = self.cursor_source()
+        with patch.object(gpu_video, '_make_bridge_element') as create:
+            gpu.enable_idle_skip(shared_audio=True)
+            gpu.resume_for_input()
+        create.assert_not_called()
+        self.assertIsNone(gpu._frame_gate)
+
+    def test_fresh_grant_preserves_full_rate_for_playout_health_sampling(self):
+        gpu = self.cursor_source()
+        gpu._frame_gate = gpu_video._FrameGate(None)
+        with patch.object(gpu_video.time, 'perf_counter_ns', return_value=1_000_000_000):
+            gpu.resume_for_input(grant=True)
+            gpu.resume_for_input()
+        self.assertEqual(gpu._frame_gate.input_until, 6_000_000_000)
+
+    def test_input_key_cursor_and_secure_frames_bypass_comparison(self):
+        gpu = self.cursor_source()
+        gpu.gst.BufferFlags = SimpleNamespace(DISCONT=1)
+        detector = Mock()
+        detector.emit.return_value = 1
+        gpu._frame_gate = gate = gpu_video._FrameGate(detector)
+
+        def encode(index):
+            pts = index * 1_000_000_000 // 60
+            memory = SimpleNamespace(allocator=SimpleNamespace(device=gpu.device))
+            gpu.d3d11 = Mock(D3D11_MEMORY_NAME='D3D11Memory')
+            frame = Mock(pts=pts, n_memory=Mock(return_value=1), peek_memory=Mock(return_value=memory),
+                         has_flags=Mock(return_value=False))
+            info = SimpleNamespace(get_buffer=lambda: frame)
+            self.assertEqual(gpu._raw_frame(None, info, 'capture'), 'ok')
+            return gpu._raw_frame(None, info, 'encoder')
+
+        self.assertEqual(encode(0), 'ok')
+        self.assertEqual(encode(60), 'ok')
+        self.assertEqual(encode(61), 'drop')
+        detector.reset_mock()
+        with patch.object(gpu_video.time, 'perf_counter_ns', return_value=5_000_000_000):
+            gpu.resume_for_input()
+            self.assertEqual(encode(62), 'ok')
+        gate.input_until = 0
+        gpu._key_pending = {'input': None, 'pts': None}
+        self.assertEqual(encode(63), 'ok')
+        self.assertEqual(gpu._key_pending['input'], 1_050_000_000)
+        gpu._key_pending = None
+        gpu._cursor_request = (1, True)
+        self.assertEqual(encode(64), 'ok')
+        gpu._cursor_reported = gpu._cursor_request
+        gpu._secure_desktop = True
+        self.assertEqual(encode(65), 'ok')
+        detector.emit.assert_not_called()
+        self.assertEqual(gpu._stats['encoderInputFrames'], 6)
+        self.assertEqual(gate.skipped, 1)
 
     def test_authorized_monitor_wgc_fallback_keeps_the_embedded_cursor(self):
         gpu = self.cursor_source()
@@ -465,6 +577,7 @@ class GpuVideoSettingsTest(unittest.TestCase):
         gv.device = Mock()
         gv._lock = gpu_video.threading.Lock()
         gv._stats = {'capturedFrames': 0, 'encoderInputFrames': 0}
+        gv._frame_gate = None
         gv._running_pts = Mock(return_value=-1)
         gv._error = Mock(return_value='dropped')
         info = Mock()
@@ -563,6 +676,46 @@ class GpuVideoSettingsTest(unittest.TestCase):
 
 @unittest.skipUnless(os.name == 'nt', 'Direct3D11 needs Windows')
 class GpuVideoRecoveryTest(unittest.TestCase):
+    def test_gpu_compares_the_last_pixel_and_rejects_stale_pairs(self):
+        from sender import load_gstreamer
+        try:
+            glib, gst, *_ = load_gstreamer()
+        except ImportError:
+            self.skipTest('Run with the packaged GStreamer Python runtime')
+        if not Path(gpu_video.__file__).with_name('gstbabaganadapterbridge.dll').is_file():
+            self.skipTest('Run alongside the built adapter bridge')
+        detector = gpu_video._make_bridge_element(gst, glib, 'babaganframechange')
+        self.assertIsNotNone(detector)
+        # Width and height are intentionally not multiples of the group size.
+        pipeline = gst.parse_launch(
+            'appsrc name=source format=time caps=video/x-raw,format=BGRA,width=322,height=182,framerate=60/1 '
+            '! d3d11upload ! video/x-raw(memory:D3D11Memory) ! appsink name=out sync=false')
+        source, sink = pipeline.get_by_name('source'), pipeline.get_by_name('out')
+        try:
+            pipeline.set_state(gst.State.PLAYING)
+            for index, (blue, expected) in enumerate(((0, None), (0, 1), (1, 0), (1, 1), (0, 0))):
+                pixels = bytes(322 * 182 * 4 - 4) + bytes([blue, 0, 0, 0])
+                frame = gst.Buffer.new_wrapped(pixels)
+                frame.pts = index * gst.SECOND // 60
+                self.assertEqual(source.emit('push-buffer', frame), gst.FlowReturn.OK)
+                sample = sink.emit('try-pull-sample', 2 * gst.SECOND)
+                self.assertIsNotNone(sample)
+                memory = sample.get_buffer().peek_memory(0)
+                self.assertTrue(detector.emit('submit-frame', memory, index))
+                self.assertEqual(detector.emit('poll-frame', index, index + 1), -1)
+                if expected is None:
+                    continue
+                deadline = monotonic() + 1
+                result = -1
+                while result < 0 and monotonic() < deadline:
+                    result = detector.emit('poll-frame', index - 1, index)
+                    if result < 0:
+                        sleep(.001)
+                self.assertEqual(result, expected)
+                self.assertEqual(detector.emit('poll-frame', index + 2, index), -1)
+        finally:
+            pipeline.set_state(gst.State.NULL)
+
     def test_keeps_inter_frames_until_a_keyframe_is_requested(self):
         from sender import load_gstreamer
         try:
@@ -650,6 +803,8 @@ class SecureDesktopHandoffTest(unittest.TestCase):
         pipeline = Gst.Pipeline.new()
         capture = gpu_video._build(Gst, pipeline, ordinary_source, 'h265', width, height, 60, 2_500_000,
                                    None, secure_capture={'pipe': 'test pipe', 'token': 'test token'})
+        capture.enable_idle_skip(shared_audio=False)
+        shared_reader = capture._secure_bridge['texture_reader'] is not None
 
         def element(name):
             item = Gst.ElementFactory.make(name)
@@ -722,7 +877,9 @@ class SecureDesktopHandoffTest(unittest.TestCase):
                 configuration = json.loads(request)
                 mode = configuration['mode']
                 capture_profile.append((mode, configuration['width'], configuration['height'], configuration['fps']))
-                self.packets = (iter(()) if legacy and mode == 'secure_nv12' else
+                # The synthetic service has CPU frames only. Reject a shared
+                # texture probe the same way an older installed service does.
+                self.packets = (iter(()) if mode == 'secure_dxgi' or (legacy and mode == 'secure_nv12') else
                                 self.capture_packets(configuration['width'], configuration['height'], mode == 'secure_nv12'))
 
             def close(self):
@@ -745,7 +902,8 @@ class SecureDesktopHandoffTest(unittest.TestCase):
                 self.assertTrue(ordinary_seen.is_set(), 'The ordinary desktop frame never decoded')
                 self.assertTrue(secure_seen.wait(5), 'The only secure desktop frame was lost')
                 self.assertEqual(secure_sizes, {(width, height)})
-                self.assertEqual(capture_profile, [('secure_nv12', 1920, 1080, 60)] +
+                self.assertEqual(capture_profile, ([('secure_dxgi', 1920, 1080, 60)] if shared_reader else []) +
+                                 [('secure_nv12', 1920, 1080, 60)] +
                                  ([('secure_bgra', 1356, 762, 60)] if legacy else []))
                 secure_stats = capture.stats()
                 self.assertEqual(secure_stats['lastKeyEventOutputPtsNs'], secure_stats['lastKeyEventRequestedPtsNs'])

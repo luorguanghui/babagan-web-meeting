@@ -19,6 +19,8 @@
 GST_DEBUG_CATEGORY_STATIC(adapter_bridge_debug);
 #define GST_CAT_DEFAULT adapter_bridge_debug
 
+gboolean RegisterFrameChange(GstPlugin* plugin);
+
 namespace {
 
 enum class Route { Pending, Dma, Staging };
@@ -485,7 +487,8 @@ void gst_babagan_secure_texture_init(GstBabaganSecureTexture* self) {
 gboolean Init(GstPlugin* plugin) {
   GST_DEBUG_CATEGORY_INIT(adapter_bridge_debug, "babaganadapterbridge", 0, "Babagan NV12 adapter bridge");
   return gst_element_register(plugin, "babaganadapterbridge", GST_RANK_NONE, gst_babagan_adapter_bridge_get_type()) &&
-         gst_element_register(plugin, "babagansecuretexture", GST_RANK_NONE, gst_babagan_secure_texture_get_type());
+         gst_element_register(plugin, "babagansecuretexture", GST_RANK_NONE, gst_babagan_secure_texture_get_type()) &&
+         RegisterFrameChange(plugin);
 }
 
 } // namespace
