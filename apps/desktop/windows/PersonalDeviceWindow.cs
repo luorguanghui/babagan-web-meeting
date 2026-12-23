@@ -74,7 +74,7 @@ namespace Babagan {
         if (method != "personal.request" || values.Count != 3 || nickname == null)
           throw new InvalidDataException();
         if (active == null || active.SessionId != captureId || !active.Authorization.Active
-            || !IsCurrentPersonalCapture(active) || active.Notice == null || !active.Notice.Visible)
+            || !IsCurrentPersonalCapture(active) || active.Notice == null || !active.Notice.IsPresented)
           return new { allowed = false, clipboard = false };
         bool requireSecureDesktop = personalDesktop.RequiresSecureDesktop(RemoteInput.IsOrdinaryDesktop);
         if (!PersonalSharing() || (requireSecureDesktop && !PersonalSecureDesktopReady) || remoteControl.IsReleasePending)
@@ -205,13 +205,14 @@ namespace Babagan {
           throw new InvalidOperationException();
 
         active.Notice = new DesktopActivityNotice(this);
-        active.Notice.Present("同账号已授权设备", () => StopPersonalCapture(sessionId), personalDevice: true);
-        if (personalCapture != active || !active.Notice.Visible || !authorization.Active) throw new InvalidOperationException();
+        active.Notice.PresentPersonal(tray.StatusIcon, () => StopPersonalCapture(sessionId));
+        if (personalCapture != active || !active.Notice.IsPresented || !authorization.Active) throw new InvalidOperationException();
 
         active.GrantRequested = true;
         var grant = await helper.GrantCapture(sessionId, allowRelayControl: true);
         if (grant == null || !CanAccessPersonalDesktop() || !IsCurrentPersonalCapture(active) || !authorization.Active)
           throw new InvalidOperationException();
+        active.Notice.AnnouncePersonalConnection();
         captureStartup.Start();
         updater.ActivityChanged();
         granted = true;
@@ -234,7 +235,7 @@ namespace Babagan {
     bool PersonalSharing() {
       var active = personalCapture;
       return !closing && !joined && captureDocumentReady && active != null && active.Authorization.Active
-        && active.Notice != null && active.Notice.Visible && helper.CaptureActiveFor(active.SessionId);
+        && active.Notice != null && active.Notice.IsPresented && helper.CaptureActiveFor(active.SessionId);
     }
 
     async void CheckPersonalCapture() {

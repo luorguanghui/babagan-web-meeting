@@ -257,7 +257,8 @@ it('collapses the phone fullscreen tools and clears the ended notification', asy
     await waitFor(() => expect(stage).toHaveAttribute('data-fullscreen'));
     const tools = screen.getByRole('button', { name: 'Remote control tools' });
     expect(tools).toHaveFocus();
-    expect(screen.queryByRole('button', { name: 'Exit full screen' })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Exit full screen' })).toBeVisible();
+    expect(screen.getByRole('button', { name: /Middle mouse scrolling/ })).toBeVisible();
     expect(screen.queryByRole('button', { name: 'Keyboard' })).not.toBeInTheDocument();
     expect(tools).toHaveAttribute('aria-expanded', 'false');
     expect(screen.queryByRole('button', { name: 'Stop remote control' })).not.toBeInTheDocument();
@@ -265,7 +266,7 @@ it('collapses the phone fullscreen tools and clears the ended notification', asy
     expect(screen.getByRole('button', { name: 'Exit full screen' })).toBeVisible();
     expect(screen.getByRole('button', { name: 'Keyboard' })).toBeVisible();
     expect(screen.getByRole('button', { name: 'Stop remote control' })).toBeVisible();
-    fireEvent.click(screen.getByRole('button', { name: 'Right click' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Touchpad' }));
     expect(tools).toHaveAttribute('aria-expanded', 'false');
     expect(tools).toHaveFocus();
     vi.useFakeTimers();
@@ -406,28 +407,33 @@ it('opens the phone input panel only for the current granted tap and keeps manua
   }
 });
 
-it('collapses Windows fullscreen tools without removing the remote control surface', async () => {
-  const host = vi.spyOn(clientHost, 'getClientHost').mockReturnValue({ platform: 'windows' } as ReturnType<typeof clientHost.getClientHost>);
+it.each(['windows', 'browser'])('hides all active desktop fullscreen controls on %s and handles Escape locally', async platform => {
+  const host = vi.spyOn(clientHost, 'getClientHost').mockReturnValue(platform === 'windows'
+    ? { platform } as ReturnType<typeof clientHost.getClientHost> : undefined);
   try {
-    render(<ScreenStage stream={makeStream()} remoteControl={{ viewer: new RemoteControlViewer(), status: { phase: 'active', clipboard: true },
+    const viewer = new RemoteControlViewer();
+    const send = vi.spyOn(viewer, 'sendInput').mockReturnValue(true);
+    render(<ScreenStage stream={makeStream()} remoteControl={{ viewer, status: { phase: 'active', clipboard: true },
       extraActions: <button type="button">Video settings</button> }}><div role="dialog" aria-label="Video diagnostics" /></ScreenStage>);
     const stage = screen.getByRole('region', { name: 'Shared screen stage' });
     const surface = stage.querySelector('.remote-control-surface');
     expect(surface).not.toBeNull();
     Object.assign(stage, { requestFullscreen: undefined, showPopover: vi.fn(), hidePopover: vi.fn() });
     fireEvent.click(screen.getByRole('button', { name: 'View shared screen fullscreen' }));
-    const exit = await screen.findByRole('button', { name: 'Exit full screen' });
-    expect(exit).toHaveFocus();
-    const tools = screen.getByRole('button', { name: 'Remote control tools' });
-    expect(tools).toHaveAttribute('aria-expanded', 'false');
-    expect(screen.queryByRole('button', { name: 'Video settings' })).not.toBeInTheDocument();
+    await waitFor(() => expect(stage).toHaveAttribute('data-fullscreen'));
+    expect(stage.querySelector('button')).toBeNull();
     expect(screen.queryByRole('dialog', { name: 'Video diagnostics' })).not.toBeInTheDocument();
     expect(stage.querySelector('.remote-control-surface')).toBe(surface);
-    fireEvent.click(tools);
+    expect(surface).toHaveFocus();
+    fireEvent.keyDown(surface!, { code: 'KeyA', key: 'a' });
+    fireEvent.keyUp(surface!, { code: 'KeyA', key: 'a' });
+    fireEvent.keyDown(surface!, { code: 'Escape', key: 'Escape' });
+    expect(send.mock.calls.map(([input]) => input)).toEqual([
+      { kind: 'key', code: 'KeyA', down: true }, { kind: 'key', code: 'KeyA', down: false }
+    ]);
+    expect(stage).not.toHaveAttribute('data-fullscreen');
     expect(screen.getByRole('button', { name: 'Clipboard' })).toBeVisible();
     expect(screen.getByRole('button', { name: 'Stop remote control' })).toBeVisible();
-    expect(screen.queryByRole('button', { name: 'Right click' })).not.toBeInTheDocument();
-    fireEvent.click(exit);
     expect(screen.getByRole('button', { name: 'Video settings' })).toBeVisible();
     expect(screen.getByRole('dialog', { name: 'Video diagnostics' })).toBeVisible();
     expect(screen.getByRole('button', { name: 'View shared screen fullscreen' })).toHaveFocus();

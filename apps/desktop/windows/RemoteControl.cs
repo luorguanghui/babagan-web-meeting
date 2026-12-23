@@ -285,7 +285,7 @@ namespace Babagan {
 
     internal Task<bool> RequestPersonal(string id, string nickname, DesktopActivityNotice notice, Func<bool> authorized,
         bool requireSecureDesktop) {
-      return notice != null && notice.Visible
+      return notice != null && notice.IsPresented
         ? Request(id, nickname, notice, authorized, requireSecureDesktop) : Task.FromResult(false);
     }
 
@@ -308,7 +308,7 @@ namespace Babagan {
         if (session != current || !lease.IsCurrent(id)) return false;
         if (!await ready) { lease.StopUnavailable(id); return false; }
         if (personalNotice != null) {
-          if (!personalNotice.Visible || !lease.Approve(id)) { lease.Stop(id); return false; }
+          if (!personalNotice.IsPresented || !lease.Approve(id)) { lease.Stop(id); return false; }
           approval = null;
           StartSessionAuxiliaries(id);
           return true;
@@ -640,7 +640,7 @@ namespace Babagan {
       return notice != null && releasedPersonalActivity == notice && releasedPersonalId == id;
     }
     internal bool ReleasePersonalControl(string id, DesktopActivityNotice notice) {
-      if (notice == null || !notice.Visible) return false;
+      if (notice == null || !notice.IsPresented) return false;
       // A desktop switch can delay key-up delivery. The revoked grant is already
       // unusable, and Request still waits for physical input cleanup before regranting.
       return (personalActivity == notice && lease.StopForTransportRecovery(id))
@@ -844,6 +844,9 @@ namespace Babagan {
     readonly Button stopButton = new LocalNoticeButton("", true);
     Action stop;
     IntPtr hotkeyWindow;
+    NotifyIcon tray;
+    ToolStripMenuItem stopItem;
+    string previousTrayText;
     Rectangle badge;
     int cornerRadius;
 
@@ -865,19 +868,62 @@ namespace Babagan {
 
     internal bool HasStopHotkey { get { return hotkeyWindow != IntPtr.Zero; } }
 
-    internal void Present(string nickname, Action stop, bool personalDevice = false) {
-      var workArea = Screen.FromControl(meeting).WorkingArea;
-      if (!IsHandleCreated) Location = workArea.Location;
-      // MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_F11.
+    internal bool IsPresented {
+      get {
+        if (IsDisposed || !IsHandleCreated || stop == null) return false;
+        if (tray == null) return Visible;
+        return tray.Visible && tray.Icon != null && stopItem != null && stopItem.Available
+          && stopItem.Enabled && stopItem.Owner != null && stopItem.Owner == tray.ContextMenuStrip;
+      }
+    }
+
+    void RegisterStop(Action stop) {
+      // The form handle also receives WM_HOTKEY in tray mode.
       if (!HasStopHotkey && RegisterHotKey(Handle, StopHotkeyId, 0x4003, 0x7A)) hotkeyWindow = Handle;
       this.stop = stop;
-      status.Text = personalDevice ? "个人设备连接中" : "远程控制中";
+    }
+
+    internal void PresentPersonal(NotifyIcon icon, Action disconnect) {
+      if (!icon.Visible || icon.Icon == null || icon.ContextMenuStrip == null) throw new InvalidOperationException();
+      RegisterStop(disconnect);
+      tray = icon;
+      previousTrayText = tray.Text;
+      tray.Text = "Babagan · 个人设备远控中";
+      stopItem = new ToolStripMenuItem("停止个人设备远控");
+      if (HasStopHotkey) stopItem.ShortcutKeyDisplayString = Shortcut;
+      stopItem.Click += (_, e) => { if (!LocalNoticeButton.IsInjected() && stop != null) stop(); };
+      tray.ContextMenuStrip.Items.Insert(0, stopItem);
+    }
+
+    internal void AnnouncePersonalConnection() {
+      tray.ShowBalloonTip(5000, "Babagan · 个人设备已连接",
+        "同账号已授权设备正在访问此电脑。右键单击托盘图标" + (HasStopHotkey ? "或按 " + Shortcut : "") + "可停止连接。",
+        ToolTipIcon.Info);
+    }
+
+    protected override void Dispose(bool disposing) {
+      if (disposing) {
+        stop = null;
+        if (tray != null) {
+          if (stopItem != null) stopItem.Dispose();
+          tray.Text = previousTrayText;
+          tray = null;
+        }
+      }
+      base.Dispose(disposing);
+    }
+
+    internal void Present(string nickname, Action stop) {
+      var workArea = Screen.FromControl(meeting).WorkingArea;
+      if (!IsHandleCreated) Location = workArea.Location;
+      RegisterStop(stop);
+      status.Text = "远程控制中";
       Text = "Babagan · " + status.Text;
       AccessibleName = Text;
       detail.Text = nickname;
       detail.AccessibleName = nickname;
       shortcut.Visible = HasStopHotkey;
-      stopButton.Text = personalDevice ? "停止连接" : "停止远程控制";
+      stopButton.Text = "停止远程控制";
       stopButton.AccessibleDescription = HasStopHotkey ? "快捷键 " + Shortcut : null;
       LayoutContents(workArea);
       if (!Visible) Show();

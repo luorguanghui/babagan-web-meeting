@@ -51,6 +51,7 @@ namespace Babagan {
     const int SwRestore = 9;
     readonly Form window;
     readonly NotifyIcon icon;
+    internal NotifyIcon StatusIcon { get { return icon; } }
     readonly ContextMenuStrip menu = new ContextMenuStrip();
     readonly ToolStripMenuItem startup = new ToolStripMenuItem("开机自启");
     bool restoringWindow;

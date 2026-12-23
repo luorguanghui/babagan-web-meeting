@@ -325,13 +325,20 @@ async function expectPersonalScreenLayout(viewer: Page, touch: boolean) {
     const besideVideo = touchpadBox.x >= videoBox.x + videoBox.width - 1;
     expect(belowVideo || besideVideo, 'touchpad is clear of the screen').toBe(true);
     if (landscape) await expect(video).toBeInViewport({ ratio: .9 });
-    const panel = await openRemoteTools(stage);
-    await expect(stop).toHaveCount(1);
-    for (const name of ['Right click', 'Scroll', 'Keyboard', 'Clipboard', 'Stop remote control']) {
-      const button = (name === 'Keyboard' ? stage : panel).getByRole('button', { name, exact: true });
+    const wheel = stage.getByRole('button', { name: /Middle mouse scrolling/ });
+    await expect(wheel.locator('.lucide-mouse')).toBeVisible();
+    for (const button of [wheel, stage.getByRole('button', { name: 'Keyboard', exact: true })]) {
       await button.tap({ trial: true });
       expect((await button.boundingBox())?.height).toBeGreaterThanOrEqual(44);
     }
+    const panel = await openRemoteTools(stage);
+    for (const button of [panel.getByRole('button', { name: 'Clipboard', exact: true }), stop]) {
+      await button.tap({ trial: true });
+      expect((await button.boundingBox())?.height).toBeGreaterThanOrEqual(44);
+    }
+    await stop.tap();
+    await panel.getByRole('button', { name: 'Keep controlling' }).tap();
+    await expect(stop).toBeVisible();
     await remoteTools(stage).tap();
     await expect(stop).toHaveCount(0);
   } else {
@@ -398,7 +405,7 @@ for (const [name, scenario] of [
     const invite = await page.getByLabel('Invitation code').innerText();
 
     await desktop.goto('/account');
-    await desktop.getByRole('group', { name: 'Account' }).getByRole('button', { name: 'Register with an invite' }).click();
+    await desktop.getByRole('group', { name: 'Account' }).getByRole('button', { name: 'Register', exact: true }).click();
     await desktop.getByLabel('Username').fill(username);
     await desktop.getByLabel('Password', { exact: true }).fill(password);
     await desktop.getByLabel('Invitation code').fill(invite);
@@ -499,7 +506,19 @@ for (const [name, scenario] of [
     });
     await test.step('fits the remote screen and exposes its controls across viewports', async () => {
       await expectPersonalScreenLayout(viewer, !desktopController);
-      if (desktopController) return;
+      if (desktopController) {
+        const desktopStage = viewer.getByRole('region', { name: 'Shared screen stage' });
+        const remoteSurface = desktopStage.getByRole('application', { name: /^Remote desktop/ });
+        const enter = desktopStage.getByRole('button', { name: 'View shared screen fullscreen' });
+        await enter.click();
+        await expect(desktopStage).toHaveAttribute('data-fullscreen', 'true');
+        await expect(desktopStage.getByRole('button')).toHaveCount(0);
+        await expect(remoteSurface).toBeFocused();
+        await viewer.keyboard.press('Escape');
+        await expect(enter).toBeVisible();
+        await expect(desktopStage.getByRole('button', { name: 'Stop remote control' })).toBeVisible();
+        return;
+      }
 
       await viewer.setViewportSize({ width: 320, height: 640 });
       await expectPersonalScreenLayout(viewer, true);
@@ -511,15 +530,63 @@ for (const [name, scenario] of [
       const exit = stage.getByRole('button', { name: 'Exit full screen' });
       const expectFullscreenVideo = async () => {
         await expect(stage).toHaveAttribute('data-fullscreen', 'true');
-        await expect(exit).toHaveCount(0);
+        await expect(exit).toBeVisible();
         await expect(stage.getByRole('application', { name: 'Touchpad' })).toHaveCount(0);
         const video = (await stage.locator('video').boundingBox())!;
-        const tools = (await remoteTools(stage).boundingBox())!;
+        const wheel = (await stage.getByRole('button', { name: /Middle mouse scrolling/ }).boundingBox())!;
         const viewport = viewer.viewportSize()!;
-        expect(video.width).toBeGreaterThanOrEqual(viewport.width - tools.width - 1);
-        expect(video.height).toBeGreaterThanOrEqual(viewport.height - 1);
+        if (viewport.width > viewport.height) {
+          expect(video.x + video.width).toBeLessThanOrEqual(wheel.x);
+          expect(video.height).toBeGreaterThanOrEqual(viewport.height - 1);
+        } else {
+          expect(video.y + video.height).toBeLessThanOrEqual(wheel.y);
+          expect(video.width).toBeGreaterThanOrEqual(viewport.width - 1);
+        }
       };
       await fullscreen.tap();
+      await expectFullscreenVideo();
+      const session = await viewerContext.newCDPSession(viewer);
+      const video = stage.locator('video');
+      const before = (await readNativeInputs(desktop)).length;
+      const initial = (await video.boundingBox())!;
+      const finger = (id: number, x: number) => ({ id, x, y: 160 });
+      const gesture = (type: 'touchStart' | 'touchMove' | 'touchEnd', ...touchPoints: ReturnType<typeof finger>[]) =>
+        session.send('Input.dispatchTouchEvent', { type, touchPoints });
+      await gesture('touchStart', finger(1, 250), finger(2, 390));
+      await gesture('touchMove', finger(1, 180), finger(2, 460));
+      await gesture('touchEnd');
+      const zoomed = (await video.boundingBox())!;
+      expect(zoomed.width / initial.width).toBeCloseTo(2, 1);
+      await gesture('touchStart', finger(1, 340));
+      await gesture('touchMove', finger(1, 280));
+      await gesture('touchEnd');
+      const panned = (await video.boundingBox())!;
+      expect(panned.x - zoomed.x).toBeCloseTo(-60, 0);
+      await gesture('touchStart', finger(1, 280), finger(2, 350));
+      await gesture('touchEnd');
+      await expect.poll(async () => (await readNativeInputs(desktop)).slice(before)).toEqual([
+        expect.objectContaining({ kind: 'button', button: 2, down: true }),
+        expect.objectContaining({ kind: 'button', button: 2, down: false })
+      ]);
+      const wheel = stage.getByRole('button', { name: /Middle mouse scrolling/ });
+      const beforeScroll = (await readNativeInputs(desktop)).length;
+      await wheel.tap();
+      await expect(wheel).toHaveAttribute('aria-pressed', 'true');
+      await gesture('touchStart', finger(1, 340));
+      await gesture('touchMove', { id: 1, x: 340, y: 200 });
+      await gesture('touchEnd');
+      await expect.poll(async () => (await readNativeInputs(desktop)).slice(beforeScroll)).toEqual([
+        expect.objectContaining({ kind: 'wheel', dx: 0, dy: 120 })
+      ]);
+      expect(await video.boundingBox()).toEqual(panned);
+      await wheel.tap();
+      await expect(wheel).toHaveAttribute('aria-pressed', 'false');
+      await gesture('touchStart', finger(1, 340));
+      await gesture('touchMove', finger(1, 380));
+      await gesture('touchEnd');
+      await session.detach();
+      expect((await video.boundingBox())!.x - panned.x).toBeCloseTo(40, 0);
+      await (await openRemoteTools(stage)).getByRole('button', { name: 'Fit screen' }).tap();
       await expectFullscreenVideo();
       const panel = await openRemoteTools(stage);
       await expect(panel.getByRole('button', { name: 'Stop remote control' })).toBeVisible();
@@ -833,12 +900,12 @@ test('Windows approval gates desktop and touch control over the real P2P screen 
       await expect(tools).toHaveAttribute('aria-expanded', 'false');
       const stop = stage.getByRole('button', { name: 'Stop remote control' });
       await expect(stop).toHaveCount(0);
-      await expect(exit).toHaveCount(0);
+      await expect(exit).toBeVisible();
       const toolButton = await tools.boundingBox();
       const stageBox = await stage.boundingBox();
       if (!toolButton || !stageBox) throw new Error('The fullscreen tools trigger is missing');
       expect(toolButton.width).toBe(44);
-      expect(toolButton.x + toolButton.width).toBeCloseTo(stageBox.x + stageBox.width);
+      expect(stageBox.x + stageBox.width - toolButton.x - toolButton.width).toBeCloseTo(6);
       await openRemoteTools(stage);
       await expect(stop).toBeVisible();
       await expect(exit).toBeVisible();
@@ -851,8 +918,13 @@ test('Windows approval gates desktop and touch control over the real P2P screen 
       await expect(touchpad).toBeVisible();
       const inputCount = (await readNativeInputs(page)).length;
       await touchpad.tap();
-      await (await openRemoteTools(stage)).getByRole('button', { name: 'Right click', exact: true }).tap();
-      await touchpad.tap();
+      const client = await touchContext.newCDPSession(touch);
+      const pad = (await touchpad.boundingBox())!;
+      const y = pad.y + pad.height / 2;
+      await client.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [
+        { id: 1, x: pad.x + 60, y }, { id: 2, x: pad.x + 120, y }
+      ] });
+      await client.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
       await stage.getByRole('button', { name: 'Keyboard' }).tap();
       await stage.getByLabel('Text for the remote computer').fill('你好🙂', { timeout: 5_000 });
       await stage.getByRole('button', { name: 'Close panel', exact: true }).tap();
@@ -861,7 +933,6 @@ test('Windows approval gates desktop and touch control over the real P2P screen 
         expect.objectContaining({ kind: 'button', button: 2, down: true }),
         { kind: 'text', text: '你好🙂' }
       ]));
-      await (await openRemoteTools(stage)).getByRole('button', { name: 'Right click', exact: true }).tap();
 
       await (await openRemoteTools(stage)).getByRole('button', { name: 'Clipboard', exact: true }).tap();
       const clipboard = stage.getByRole('dialog', { name: 'Clipboard' });
@@ -878,7 +949,6 @@ test('Windows approval gates desktop and touch control over the real P2P screen 
 
       const bounds = await touchpad.boundingBox();
       if (!bounds) throw new Error('The touchpad is not displayed');
-      const client = await touchContext.newCDPSession(touch);
       const point = { x: bounds.x + bounds.width / 3, y: bounds.y + bounds.height / 2 };
       const start = (at = point) => client.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [at] });
       const move = (dx: number, dy: number, from = point) => client.send('Input.dispatchTouchEvent', {
@@ -911,15 +981,23 @@ test('Windows approval gates desktop and touch control over the real P2P screen 
       await end();
       await expect.poll(() => eventsAfter(beforeHold)).toContainEqual(expect.objectContaining({ kind: 'button', button: 0, down: false }));
 
-      await (await openRemoteTools(stage)).getByRole('button', { name: 'Scroll', exact: true }).tap();
+      const wheel = stage.getByRole('button', { name: /Middle mouse scrolling/ });
       const beforeScroll = (await readNativeInputs(page)).length;
-      await start(); await move(0, -20); await end();
-      await expect.poll(() => eventsAfter(beforeScroll)).toContainEqual(expect.objectContaining({ kind: 'wheel', dx: 0, dy: 50 }));
+      await wheel.tap();
+      await expect(wheel).toHaveAttribute('aria-pressed', 'true');
+      await start(); await move(0, 40); await end();
+      await start(); await move(0, -40); await end();
+      await expect.poll(() => eventsAfter(beforeScroll)).toEqual([
+        expect.objectContaining({ kind: 'wheel', dx: 0, dy: 120 }),
+        expect.objectContaining({ kind: 'wheel', dx: 0, dy: -120 })
+      ]);
+      await wheel.tap();
+      await expect(wheel).toHaveAttribute('aria-pressed', 'false');
 
       await touch.setViewportSize({ width: 844, height: 390 });
       await fullscreen.click();
       await expect(stage).toHaveAttribute('data-fullscreen', 'true');
-      await expect(exit).toHaveCount(0);
+      await expect(exit).toBeVisible();
       await expect(touchpad).toHaveCount(0);
       await expect.poll(() => stage.evaluate(element => document.fullscreenElement === element)).toBe(true);
 
@@ -929,8 +1007,13 @@ test('Windows approval gates desktop and touch control over the real P2P screen 
       if (!fullscreenVideo) throw new Error('The fullscreen video is not displayed');
       const imageWidth = Math.min(fullscreenVideo.width, fullscreenVideo.height * 16 / 9);
       const fullscreenPoint = { x: fullscreenVideo.x + fullscreenVideo.width / 2 - imageWidth / 4, y: fullscreenVideo.y + fullscreenVideo.height / 2 };
+      const beforeDirect = (await readNativeInputs(page)).length;
+      await start(fullscreenPoint); await end();
+      await expect.poll(() => eventsAfter(beforeDirect)).toContainEqual(expect.objectContaining({ kind: 'button', button: 0, down: false }));
       const previousInputs = await readNativeInputs(page);
-      const lastPosition = previousInputs.findLast(input => input.kind === 'wheel')!;
+      const lastPosition = previousInputs.findLast(input => input.kind === 'button')!;
+      expect(Number(lastPosition.x)).toBeCloseTo(65_535 / 4, -2);
+      await (await openRemoteTools(stage)).getByRole('button', { name: 'Touchpad' }).tap();
       const beforeFullscreenClicks = previousInputs.length;
       await start(fullscreenPoint); await end();
       await start({ x: fullscreenPoint.x + imageWidth / 3, y: fullscreenPoint.y + 13 }); await end();

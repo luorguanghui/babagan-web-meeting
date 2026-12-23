@@ -1,6 +1,7 @@
 import { useCallback, useLayoutEffect, useRef, type RefObject } from 'react';
 import { getClientHost } from '../client/client-host.js';
-import { REMOTE_MAX_COORDINATE, remoteScreenBounds, type RemotePosition, type RemoteScreenBounds } from '../meeting/remote-control-protocol.js';
+import { remoteViewBounds, type RemoteView } from './remote-viewport.js';
+import { REMOTE_MAX_COORDINATE, type RemotePosition, type RemoteScreenBounds } from '../meeting/remote-control-protocol.js';
 
 export function remoteImePan(image: RemoteScreenBounds, media: RemoteScreenBounds, anchor: RemotePosition,
   visibleTop: number, visibleBottom: number): number {
@@ -12,7 +13,7 @@ export function remoteImePan(image: RemoteScreenBounds, media: RemoteScreenBound
 }
 
 export function useRemoteImeViewport(enabled: boolean, stageRef: RefObject<HTMLElement | null>,
-  mediaRef: RefObject<HTMLDivElement | null>, videoRef: RefObject<HTMLVideoElement | null>) {
+  mediaRef: RefObject<HTMLDivElement | null>, videoRef: RefObject<HTMLVideoElement | null>, view?: RefObject<RemoteView>) {
   const panel = useRef<HTMLFormElement>(null);
   const anchor = useRef<RemotePosition>({ x: 32_768, y: 32_768 });
   const baseline = useRef<{ height: number; layoutWidth: number; scale: number; mediaWidth: number; mediaHeight: number }>(undefined);
@@ -60,14 +61,14 @@ export function useRemoteImeViewport(enabled: boolean, stageRef: RefObject<HTMLE
       stage.style.setProperty('--remote-ime-media-height', `${before.mediaHeight}px`);
       stage.setAttribute('data-remote-ime-open', '');
       const box = media.getBoundingClientRect();
-      const image = remoteScreenBounds(box, video.videoWidth, video.videoHeight);
+      const image = remoteViewBounds(box, video.videoWidth, video.videoHeight, view?.current);
       if (!manualPan.current && image) {
         pan.current = remoteImePan(image, box, anchor.current, top,
           Math.min(visibleBottom, panel.current?.getBoundingClientRect().top ?? Infinity));
       }
     }
     stage.style.setProperty('--remote-ime-pan', `${pan.current}px`);
-  }, [enabled, mediaRef, stageRef, videoRef]);
+  }, [enabled, mediaRef, stageRef, videoRef, view]);
 
   useLayoutEffect(() => {
     const stage = stageRef.current;

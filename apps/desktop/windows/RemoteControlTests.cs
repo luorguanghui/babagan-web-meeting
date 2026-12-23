@@ -46,7 +46,36 @@ namespace Babagan {
       } finally { Directory.Delete(root, true); }
     }
 
+    static void CheckPersonalNotice() {
+      using (var owner = new System.Windows.Forms.Form())
+      using (var menu = new System.Windows.Forms.ContextMenuStrip())
+      using (var tray = new System.Windows.Forms.NotifyIcon {
+        Text = "Test", Icon = System.Drawing.SystemIcons.Application, ContextMenuStrip = menu, Visible = true
+      }) {
+        int stops = 0;
+        var notice = new DesktopActivityNotice(owner);
+        using (notice) {
+          Check(!notice.IsPresented, "A new notice cannot authorize a session.");
+          notice.PresentPersonal(tray, () => stops++);
+          Check(!notice.Visible && notice.IsPresented && tray.Text.Contains("远控中"),
+            "A personal session has a tray indicator without a desktop overlay.");
+          var action = menu.Items[0];
+          action.Enabled = false;
+          Check(!notice.IsPresented, "A disabled stop action cannot authorize a session.");
+          action.Enabled = true;
+          tray.Visible = false;
+          Check(!notice.IsPresented, "The active tray indicator is required.");
+          tray.Visible = true;
+          action.PerformClick();
+          Check(stops == 1, "The tray action stops the personal session.");
+        }
+        Check(!notice.IsPresented && !notice.HasStopHotkey && tray.Text == "Test" && menu.Items.Count == 0,
+          "Disconnecting clears the stop action and shortcut and restores the client tooltip.");
+      }
+    }
+
     public static void Main() {
+      CheckPersonalNotice();
       CheckServiceUpgrade();
       Check(RemoteClipboard.ValidText("多行🙂\n第二行") && RemoteClipboard.ValidText(new String('测', 2048)),
         "The Windows clipboard accepts bounded Unicode including surrogate pairs");

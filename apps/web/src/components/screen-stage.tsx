@@ -1,5 +1,5 @@
 import { type CSSProperties, type ReactNode, type RefObject, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { ArrowUpLeft, Maximize, Minimize, MonitorUp, PictureInPicture2 } from 'lucide-react';
+import { ArrowUpLeft, Expand, Shrink, MonitorUp, PictureInPicture2 } from 'lucide-react';
 import { useI18n } from '../i18n/i18n.js';
 import type { LiveKitTrackAdapter } from '../meeting/room-controller.js';
 import { keepTrackVisibleInPictureInPicture, openScreenPictureInPicture, ScreenPictureInPictureError, type ScreenPictureInPictureSession } from './screen-picture-in-picture.js';
@@ -8,6 +8,7 @@ import { ScreenAudio } from './screen-audio.js';
 import { getClientHost, getClientSnapshot } from '../client/client-host.js';
 import { RemoteControlBar, useRemoteControlInput, type RemoteKeyboardControl, type RemoteTouchMode } from './remote-control.js';
 import { MobileImeTriggerController, normalizedToRemotePosition, type MobileControlMode } from './mobile-ime-controller.js';
+import { fittedView } from './remote-viewport.js';
 import { useRemoteImeViewport } from './remote-ime-viewport.js';
 import { nativeScreenFor } from '../meeting/native-screen-peer.js';
 import { androidPreviewFor } from '../client/android-screen-preview.js';
@@ -149,7 +150,7 @@ export function ScreenStage({
   const remoteStopRef = useRef<HTMLButtonElement>(null);
   const remoteToolsRef = useRef<HTMLButtonElement>(null);
   const keyboardControl = useRef<RemoteKeyboardControl>(null);
-  const [touchMode, setTouchMode] = useState<RemoteTouchMode>('pointer');
+  const [touchMode, setTouchMode] = useState<RemoteTouchMode>('direct');
   const remoteActive = remoteControl?.status.phase === 'active';
   const remoteRequested = remoteControl?.status.phase === 'requesting';
   const remoteController = remoteControl?.viewer;
@@ -174,11 +175,13 @@ export function ScreenStage({
   const [nativeFullscreen, setNativeFullscreen] = useState(false);
   const [viewportFullscreen, setViewportFullscreen] = useState(false);
   const isFullscreen = nativeFullscreen || viewportFullscreen;
-  const windowsFullscreen = isFullscreen && platform === 'windows';
+  const desktopRemoteFullscreen = isFullscreen && remoteActive && !touchControls;
+  const hideExtraPanels = desktopRemoteFullscreen || (isFullscreen && platform === 'windows');
   const mobileControls = touchControls && remoteActive && !pipKind && !pipBusy;
   const inputViewer = remoteActive && !pipKind && !pipBusy ? remoteController : undefined;
+  const remoteView = useRef(fittedView);
   const { setPanel, setAnchor, onFocus: onImeFocus, onManualPan } = useRemoteImeViewport(Boolean(inputViewer && touchControls),
-    stageRef, mediaHostRef, videoRef);
+    stageRef, mediaHostRef, videoRef, remoteView);
   const imeTriggerRef = useRef<MobileImeTriggerController | null>(null);
   if (!imeTriggerRef.current) {
     imeTriggerRef.current = new MobileImeTriggerController({
@@ -260,10 +263,10 @@ export function ScreenStage({
     const pos = imeTriggerRef.current?.onManualKeyboardButtonClicked();
     if (pos) setAnchor(normalizedToRemotePosition(pos.u, pos.v));
   }, [setAnchor]);
-  useEffect(() => { setTouchMode('pointer'); }, [isFullscreen, remoteActive]);
+  useEffect(() => { setTouchMode('direct'); }, [isFullscreen, remoteActive]);
   const remoteInput = useRemoteControlInput({ videoRef, viewer: inputViewer,
     touchMode, touchControls, fullscreen: isFullscreen, onReleaseFocus: releaseRemoteFocus,
-    onTextTap, onDragOrScroll, cursorViewport: touchControls ? mediaHostRef : undefined, nativeSize, nativePeer: native });
+    onTextTap, onDragOrScroll, viewRef: remoteView, cursorViewport: touchControls ? mediaHostRef : undefined, nativeSize, nativePeer: native });
   const [displayMessage, setDisplayMessage] = useState<string | null>(null);
   const [dimensions, setDimensions] = useState<{ width: number; height: number } | null>(null);
   const hasSource = Boolean(stream || track);
@@ -378,13 +381,15 @@ export function ScreenStage({
     return () => document.removeEventListener('fullscreenchange', changed);
   }, []);
   useLayoutEffect(() => {
-    // The normal trigger is hidden in fullscreen and the floating exit unmounts
-    // afterward. Transfer focus only across those transitions, never on mount.
+    // A desktop controller goes straight to the interactive surface in fullscreen.
     const wasFullscreen = previousFullscreenRef.current;
     previousFullscreenRef.current = isFullscreen;
-    if (isFullscreen && !wasFullscreen) (fullscreenExitRef.current ?? remoteToolsRef.current)?.focus({ preventScroll: true });
+    if (isFullscreen && !wasFullscreen) {
+      const target = desktopRemoteFullscreen ? remoteInput.surfaceRef?.current : fullscreenExitRef.current ?? remoteToolsRef.current;
+      target?.focus({ preventScroll: true });
+    }
     else if (!isFullscreen && wasFullscreen) fullscreenButtonRef.current?.focus({ preventScroll: true });
-  }, [isFullscreen]);
+  }, [desktopRemoteFullscreen, isFullscreen, remoteInput.surfaceRef]);
   const toggleFullscreen = async () => {
     setDisplayMessage(null);
     const stage = stageRef.current;
@@ -409,6 +414,25 @@ export function ScreenStage({
     } catch { setDisplayMessage(t('screen.fullscreenFailed')); }
   };
   useAppBack('fullscreen', viewportFullscreen, () => { void toggleFullscreen(); });
+  useEffect(() => {
+    if (!desktopRemoteFullscreen) return;
+    // Consume Escape locally before the remote keyboard handler, including
+    // in the viewport fallback where the browser cannot exit on its own.
+    const exit = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.isComposing) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (event.repeat) return;
+      if (viewportFullscreen) {
+        setViewportFullscreen(false);
+        closeFullscreenPopover(stageRef.current);
+      } else if (document.fullscreenElement === stageRef.current) {
+        void document.exitFullscreen().catch(() => setDisplayMessage(t('screen.fullscreenFailed')));
+      }
+    };
+    document.addEventListener('keydown', exit, true);
+    return () => document.removeEventListener('keydown', exit, true);
+  }, [desktopRemoteFullscreen, viewportFullscreen, t]);
   const [sourceAspectRatio, setSourceAspectRatio] = useState(16 / 9);
   useEffect(() => {
     if (nativeSize) {
@@ -660,14 +684,14 @@ export function ScreenStage({
       </div>
       {dimensions && <span className="screen-stage-resolution">{dimensions.width} × {dimensions.height}</span>}
     </header>}
-    {hasSource && isFullscreen && !mobileControls && <button
+    {hasSource && isFullscreen && !mobileControls && !desktopRemoteFullscreen && <button
       type="button"
       ref={fullscreenExitRef}
       className="screen-stage-fullscreen-exit"
       aria-label={t('screen.exitFullscreen')}
       title={t('screen.exitFullscreen')}
       onClick={() => { void toggleFullscreen(); }}
-    ><Minimize size={20} strokeWidth={2} aria-hidden="true" /></button>}
+    ><Shrink size={19} strokeWidth={2} aria-hidden="true" /></button>}
     {!hasSource && <div className="screen-empty-content">
       <span className="screen-empty-icon"><MonitorUp aria-hidden="true" size={28} /></span>
       <h2>{t('screen.emptyTitle')}</h2>
@@ -705,24 +729,25 @@ export function ScreenStage({
         </button>
       </div>}
     </div>
-    {hasSource && !mobileControls && <div className="screen-stage-actions screen-stage-tools" hidden={isFullscreen}>
+    {hasSource && !isFullscreen && !mobileControls && <div className="screen-stage-actions screen-stage-tools">
       {pipAllowed && !showPipStatus && <button type="button" className="screen-stage-pip" aria-label={pipKind ? t('screen.pipReturn') : t('screen.pip')} title={pipKind ? t('screen.pipReturn') : t('screen.pip')} aria-pressed={Boolean(pipKind)} disabled={unavailable || pipBusy || (!pipKind && (remoteRequested || remoteActive || sourcePending))} onClick={() => { void togglePip(); }}>
         <PictureInPicture2 size={17} strokeWidth={2} aria-hidden="true" /><span>{pipKind ? t('screen.pipReturnAction') : t('screen.pipAction')}</span>
       </button>}
-      <button ref={fullscreenButtonRef} type="button" className="screen-stage-fullscreen" disabled={pipBusy} aria-label={t('screen.fullscreen')} title={t('screen.fullscreen')} onClick={() => { void toggleFullscreen(); }}>
-        <Maximize size={17} strokeWidth={2} aria-hidden="true" /><span>{t('screen.fullscreenAction')}</span>
+      <button ref={fullscreenButtonRef} type="button" className="screen-stage-fullscreen" disabled={pipBusy} aria-label={t('screen.fullscreen')} title={t(remoteActive && !touchControls ? 'screen.desktopRemoteFullscreen' : 'screen.fullscreen')} onClick={() => { void toggleFullscreen(); }}>
+        <Expand size={18} strokeWidth={2} aria-hidden="true" /><span>{t('screen.fullscreenAction')}</span>
       </button>
     </div>}
     {hasSource && remoteControl && !pipKind && !pipBusy && <RemoteControlBar key={remoteControl.status.phase}
       viewer={remoteControl.viewer} status={remoteControl.status} touchMode={touchMode} onTouchMode={setTouchMode}
       stopRef={remoteStopRef} toolsRef={remoteToolsRef} touchpad={remoteInput.touchpad}
+      wheel={remoteInput.wheel} resetView={remoteInput.resetView}
       keyboardControl={keyboardControl} onImePanel={setPanel} onImeFocus={touchControls ? onImeFocus : undefined}
       onManualKeyboard={touchControls ? onManualKeyboard : undefined}
-      extraActions={windowsFullscreen ? undefined : remoteControl.extraActions}
-      fullscreen={isFullscreen} touchControls={touchControls} compactFullscreenTools={windowsFullscreen}
+      extraActions={remoteControl.extraActions}
+      fullscreen={isFullscreen} touchControls={touchControls}
       onToggleFullscreen={mobileControls ? () => { void toggleFullscreen(); } : undefined}
       fullscreenButtonRef={fullscreenButtonRef} />}
     {displayMessage && <p className="screen-stage-display-message" role="status">{displayMessage}</p>}
-    {hasSource && !windowsFullscreen && children}
+    {hasSource && !hideExtraPanels && children}
   </section>;
 }

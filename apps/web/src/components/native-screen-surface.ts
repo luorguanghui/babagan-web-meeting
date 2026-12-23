@@ -3,7 +3,7 @@ import { P2P_ICE_NEGOTIATION_TIMEOUT_MS } from '@meeting/contracts';
 import { type NativeScreenPeer, type NativeSurfaceRect } from '../meeting/native-screen-peer.js';
 import type { AndroidScreenPreview } from '../client/android-screen-preview.js';
 
-const overlaidControls = 'dialog[open], [role="dialog"], .meeting-quick-popover, .meeting-room[data-members-expanded] .meeting-members-sidebar, .screen-stage-fullscreen-exit, .screen-stage-route-status, .screen-stage-display-message, .remote-control-bar, .remote-control-tool-panel';
+const overlaidControls = 'dialog[open], [role="dialog"], .meeting-quick-popover, .meeting-room[data-members-expanded] .meeting-members-sidebar, .screen-stage-fullscreen-exit, .remote-control-floating > button, .screen-stage-route-status, .screen-stage-display-message, .remote-control-bar, .remote-control-tool-panel';
 
 // Shipped Windows and Android players accept at most 32 rectangular cutouts.
 // Approximate a rounded panel with horizontal spans in physical pixels, merging
@@ -58,9 +58,10 @@ function appendControlCutouts(holes: NativeSurfaceRect[], control: Element, vide
   }
   if (hole.width <= 0 || hole.height <= 0 || hole.x >= video.x + video.width || hole.y >= video.y + video.height
     || hole.x + hole.width <= video.x || hole.y + hole.height <= video.y) return;
-  const rounded = control.matches('.meeting-quick-popover, .meeting-stage-panel, .chat-lightbox');
+  const rounded = control.matches('.meeting-quick-popover, .meeting-stage-panel, .chat-lightbox, .screen-stage-fullscreen-exit, .remote-control-floating > button, .remote-control-tool-panel');
+  const budget = Math.min(control.matches('button') ? 9 : 32, 32 - holes.length - remaining);
   const bands = rounded
-    ? panelCutouts(hole, parseFloat(style.borderTopLeftRadius) * scale, 32 - holes.length - remaining)
+    ? panelCutouts(hole, parseFloat(style.borderTopLeftRadius) * scale, budget)
     : [hole];
   // Only changes inside the video should cause a native window update.
   for (const band of bands) {

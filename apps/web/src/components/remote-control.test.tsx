@@ -38,7 +38,7 @@ function setup(fullscreen = false, configure?: (video: HTMLVideoElement, viewer:
   function Input({ touchMode, fullscreen, showInput = true }: { touchMode: RemoteTouchMode; fullscreen: boolean; showInput?: boolean }) {
     useRemoteCursorResetAck(viewer);
     const input = useRemoteControlInput({ ...props, viewer: showInput ? viewer : undefined, touchMode, fullscreen, touchControls, nativeSize });
-    return <>{input.screen}{input.touchpad}</>;
+    return <>{input.screen}{input.touchpad}{input.wheel}</>;
   }
   const view = render(<Input touchMode="pointer" fullscreen={fullscreen} />);
   const surface = screen.getByRole('application', { name: /^Remote desktop/ });
@@ -46,13 +46,15 @@ function setup(fullscreen = false, configure?: (video: HTMLVideoElement, viewer:
   fireEvent(window, new Event('resize'));
 
   type PointerPhase = 'down' | 'move' | 'up' | 'cancel';
-  const pointer = (phase: PointerPhase, clientX: number, clientY: number, target: HTMLElement, pointerType: 'touch' | 'mouse') => {
+  const pointer = (phase: PointerPhase, clientX: number, clientY: number, target: HTMLElement, pointerType: 'touch' | 'mouse', pointerId = 1) => {
     const event = new MouseEvent(`pointer${phase}`, { bubbles: true, clientX, clientY });
-    fireEvent(target, Object.assign(event, { isPrimary: true, pointerId: 1, pointerType }));
+    fireEvent(target, Object.assign(event, { isPrimary: pointerId === 1, pointerId, pointerType }));
   };
   return {
-    bounds,
+    bounds, video,
     surface,
+    finger: (id: number, phase: PointerPhase, x: number, y: number, target = surface) =>
+      pointer(phase, x, y, target, 'touch', id),
     touch: (phase: PointerPhase, x: number, y: number, target = screen.queryByRole('application', { name: 'Touchpad' }) ?? surface) =>
       pointer(phase, x, y, target, 'touch'),
     mouse: (phase: PointerPhase, x: number, y: number) => pointer(phase, x, y, surface, 'mouse'),
@@ -115,14 +117,15 @@ describe('remote touchpad', () => {
     ]));
   });
 
-  it('only forwards phone touches from the separate pad in windowed mode', () => {
+  it('supports direct taps on the windowed screen and uses that location on the separate pad', () => {
     const { surface, touch, inputs } = setup();
     touch('down', 160, 170, surface);
     touch('up', 160, 170, surface);
-    expect(inputs()).toEqual([]);
+    const point = { x: 16_384, y: 32_768 };
+    expect(inputs()).toEqual([{ kind: 'move', ...point }, ...click(0, point)]);
     touch('down', 40, 500);
     touch('up', 40, 500);
-    expect(inputs()).toEqual(click(0));
+    expect(inputs().slice(-2)).toEqual(click(0, point));
   });
 
   it('starts the touchpad at the last mouse click', () => {
@@ -265,20 +268,171 @@ describe('remote touchpad', () => {
     expect(inputs()).toEqual([{ kind: 'button', ...center, button: 0, down: true }, { kind: 'release' }]);
   });
 
-  it('uses the same cursor for right clicks and scrolling', () => {
-    const { touch, inputs, setMode } = setup();
+  it('right-clicks the current touchpad position without entering scroll mode', () => {
+    const { touch, finger, inputs } = setup();
+    const pad = screen.getByRole('application', { name: 'Touchpad' });
     touch('down', 100, 140);
     touch('move', 140, 160);
     touch('up', 140, 160);
     const point = { x: 39_321, y: 38_593 };
-    setMode('right');
     touch('down', 220, 160);
+    finger(2, 'down', 250, 170, pad);
     touch('up', 220, 160);
-    setMode('scroll');
-    touch('down', 240, 160);
-    touch('move', 240, 140);
-    touch('up', 240, 140);
-    expect(inputs()).toEqual([{ kind: 'move', ...point }, ...click(2, point), { kind: 'wheel', ...point, dx: 0, dy: 50 }]);
+    finger(2, 'up', 250, 170, pad);
+    expect(inputs()).toEqual([{ kind: 'move', ...point }, ...click(2, point)]);
+  });
+
+  it('toggles once per tap even if the browser suppresses the click after a swipe', () => {
+    const { touch, inputs } = setup(true);
+    const wheel = screen.getByRole('button', { name: 'Middle mouse scrolling' });
+    touch('down', 150, 200, wheel);
+    advance(500);
+    expect(wheel.getAttribute('aria-pressed')).toBe('false');
+    touch('up', 150, 200, wheel);
+    fireEvent.click(wheel, { detail: 1 });
+    expect(wheel.getAttribute('aria-pressed')).toBe('true');
+    touch('down', 150, 200, wheel);
+    touch('move', 150, 270, wheel);
+    touch('up', 150, 270, wheel);
+    expect(wheel.getAttribute('aria-pressed')).toBe('true');
+    touch('down', 150, 200, wheel);
+    touch('up', 151, 201, wheel);
+    expect(wheel.getAttribute('aria-pressed')).toBe('false');
+    expect(inputs()).toEqual([]);
+  });
+
+  it.each([false, true])('toggles scrolling across multiple pointer swipes without holding the button (fullscreen=%s)', full => {
+    const { touch, inputs, hideOverlay, setMode } = setup(full);
+    const wheel = screen.getByRole('button', { name: 'Middle mouse scrolling' });
+    expect(wheel.getAttribute('aria-pressed')).toBe('false');
+    fireEvent.click(wheel);
+    expect(wheel.getAttribute('aria-pressed')).toBe('true');
+    expect(inputs()).toEqual([]);
+    touch('down', 100, 140);
+    advance(500);
+    touch('move', 100, 180);
+    touch('up', 100, 180);
+    touch('down', 120, 170);
+    touch('move', 120, 130);
+    touch('up', 120, 130);
+    expect(inputs()).toEqual([
+      { kind: 'wheel', x: 32_768, y: 44_418, dx: 0, dy: 120 },
+      { kind: 'wheel', ...center, dx: 0, dy: -120 }
+    ]);
+    expect(wheel.getAttribute('aria-pressed')).toBe('true');
+    fireEvent.click(wheel);
+    expect(wheel.getAttribute('aria-pressed')).toBe('false');
+    touch('down', 100, 140);
+    touch('move', 100, 160);
+    touch('up', 100, 160);
+    expect(inputs().slice(2)).toEqual([{ kind: 'move', x: 32_768, y: 38_593 }]);
+    fireEvent.click(wheel);
+    hideOverlay();
+    setMode('pointer');
+    expect(screen.getByRole('button', { name: 'Middle mouse scrolling' }).getAttribute('aria-pressed')).toBe('false');
+  });
+
+  it('keeps pinch local and switches back to panning a zoomed screen when scrolling is off', () => {
+    const { video, finger, inputs, setMode } = setup(true);
+    setMode('direct');
+    const wheel = screen.getByRole('button', { name: 'Middle mouse scrolling' });
+    fireEvent.click(wheel);
+    finger(1, 'down', 160, 170);
+    finger(2, 'down', 260, 170);
+    finger(2, 'move', 360, 170);
+    finger(2, 'up', 360, 170);
+    finger(1, 'up', 160, 170);
+    const zoom = video.style.transform;
+    expect(zoom).toContain('scale(2)');
+    finger(1, 'down', 160, 170);
+    finger(1, 'move', 160, 130);
+    finger(1, 'up', 160, 130);
+    expect(video.style.transform).toBe(zoom);
+    expect(inputs()).toEqual([expect.objectContaining({ kind: 'wheel', dy: -120 })]);
+    fireEvent.click(wheel);
+    finger(1, 'down', 160, 170);
+    finger(1, 'move', 160, 130);
+    finger(1, 'up', 160, 130);
+    expect(video.style.transform).not.toBe(zoom);
+    expect(inputs()).toHaveLength(1);
+  });
+
+  it.each([1, 2])('sends one right click at the first finger when contact %i lifts first', first => {
+    const { finger, inputs } = setup(true);
+    const point = (id: number) => id === 1 ? 160 : 260;
+    finger(1, 'down', 160, 170);
+    finger(2, 'down', 260, 170);
+    advance(75);
+    finger(first, 'up', point(first), 170);
+    expect(inputs()).toEqual([]);
+    finger(3 - first, 'up', point(3 - first), 170);
+    expect(inputs()).toEqual(click(2));
+  });
+
+  it('never clicks after cancelled, held or interrupted multi-touch', () => {
+    const { finger, inputs } = setup();
+    for (const reason of ['cancel', 'hold', 'third', 'blur']) {
+      finger(1, 'down', 160, 170);
+      finger(2, 'down', 260, 170);
+      if (reason === 'cancel') finger(2, 'cancel', 260, 170);
+      if (reason === 'hold') advance(500);
+      if (reason === 'third') finger(3, 'down', 220, 130);
+      if (reason === 'blur') fireEvent(window, new Event('blur'));
+      finger(2, 'up', 260, 170);
+      finger(1, 'up', 160, 170);
+    }
+    expect(inputs()).toEqual([]);
+  });
+
+  it.each([false, true])('zooms and pans locally, then clicks the transformed video (fullscreen=%s)', full => {
+    const { finger, inputs, video, bounds, setMode, setFullscreen } = setup(full);
+    setMode('direct');
+    finger(1, 'down', 160, 170);
+    finger(2, 'down', 260, 170);
+    finger(2, 'move', 360, 170);
+    expect(video.style.transform).toBe('translate(100px, 0px) scale(2)');
+    finger(1, 'up', 160, 170);
+    finger(2, 'move', 340, 170);
+    finger(2, 'up', 340, 170);
+    expect(video.style.transform).toBe('translate(80px, 0px) scale(2)');
+    finger(1, 'down', 240, 170);
+    advance(500);
+    finger(1, 'move', 160, 170);
+    finger(1, 'up', 160, 170);
+    expect(inputs()).toEqual([]);
+    expect(video.style.transform).toBe('translate(0px, 0px) scale(2)');
+    bounds.mockReturnValue(new DOMRect(-140, -130, 800, 600));
+    finger(1, 'down', 160, 170);
+    finger(1, 'up', 160, 170);
+    const point = { x: 24_576, y: 32_768 };
+    expect(inputs()).toEqual([{ kind: 'move', ...point }, ...click(0, point)]);
+    finger(1, 'down', 160, 170);
+    finger(2, 'down', 260, 170);
+    finger(2, 'up', 260, 170);
+    finger(1, 'up', 160, 170);
+    expect(inputs().slice(-2)).toEqual(click(2, point));
+    setFullscreen(!full);
+    expect(video.style.transform).toBe('');
+  });
+
+  it('clamps to the visible video, supports a pinch from a letterbox and resets without a click', () => {
+    const { finger, inputs, video } = setup(true);
+    finger(1, 'down', 250, 45);
+    finger(2, 'down', 270, 45);
+    finger(2, 'move', 450, 45);
+    finger(2, 'up', 450, 45);
+    finger(1, 'up', 250, 45);
+    expect(video.style.transform).toContain('scale(6)');
+    finger(1, 'down', 260, 170);
+    finger(1, 'up', -2000, 3000);
+    expect(video.style.transform).toBe('translate(-1050px, 548.75px) scale(6)');
+    finger(1, 'down', 160, 170);
+    finger(2, 'down', 360, 170);
+    finger(2, 'move', 170, 170);
+    finger(1, 'up', 160, 170);
+    finger(2, 'up', 170, 170);
+    expect(video.style.transform).toBe('');
+    expect(inputs()).toEqual([]);
   });
 
   it('pins the visible cursor to the contained image through a display resize', () => {
@@ -553,7 +707,7 @@ it('keeps the fullscreen mobile IME surface invisible and opens remote keys only
   try {
     act(() => keyboardControl.current!.open(false));
     expect(view.container.querySelector('textarea')).toBeNull();
-    expect(screen.getAllByRole('button')).toHaveLength(1);
+    expect(screen.getAllByRole('button')).toHaveLength(2);
     expect(screen.queryByRole('button', { name: 'Keyboard' })).toBeNull();
 
     fireEvent.click(screen.getByRole('button', { name: /control tools/i }));
@@ -645,6 +799,29 @@ it('opens clipboard and files outside the collapsed menu, and returns focus to t
       expect(document.activeElement).toBe(tools);
     }
   } finally { view.unmount(); restoreDialog(); }
+});
+
+it('requires a separate confirmation to stop from mobile tools and clears it on dismissal', () => {
+  const viewer = new RemoteControlViewer();
+  const stop = vi.spyOn(viewer, 'stop');
+  const ui = render(<RemoteControlBar viewer={viewer} status={{ phase: 'active' }} touchControls
+    touchMode="direct" onTouchMode={vi.fn()} stopRef={{ current: null }} />);
+  try {
+    const tools = screen.getByRole('button', { name: 'Remote control tools' });
+    const press = (name: string) => fireEvent.click(screen.getByRole('button', { name }));
+    fireEvent.click(tools);
+    press('Stop remote control');
+    expect(screen.getByRole('alert').textContent).toBe('Stop remote control?');
+    press('Keep controlling');
+    press('Stop remote control');
+    fireEvent.pointerDown(document.body);
+    fireEvent.click(tools);
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(stop).not.toHaveBeenCalled();
+    press('Stop remote control');
+    press('Stop now');
+    expect(stop).toHaveBeenCalledTimes(1);
+  } finally { ui.unmount(); }
 });
 
 it('downloads finished remote files once even if the control toolbar remounts', () => {
