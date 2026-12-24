@@ -1137,7 +1137,7 @@ def ice_uris(servers, resolve_host=None):
                 yield scheme, f'{scheme}://{auth}{endpoint}', families
 
 
-def preferred_stun_uri(uris, local_families, uplink_families=()):
+def preferred_stun_uri(uris, local_families, uplink_families=(), *, prefer_ipv6=False):
     """webrtcbin exposes one STUN server and libnice uses all DNS answers."""
     best_uri = None
     best_score = (0, 0, False)
@@ -1150,9 +1150,8 @@ def preferred_stun_uri(uris, local_families, uplink_families=()):
         if not families and unknown_uri is None:
             unknown_uri = uri
         compatible = families & local_families
-        # On a tie, keep IPv4 server-reflexive gathering. A globally scoped
-        # IPv6 host candidate can already participate in direct ICE checks.
-        score = (len(families & uplink_families) if uplink_families else 0, len(compatible), 4 in compatible)
+        score = (len(families & uplink_families) if uplink_families else 0, len(compatible),
+                 (6 if prefer_ipv6 else 4) in compatible)
         if score > best_score:
             best_uri = uri
             best_score = score
@@ -1172,14 +1171,18 @@ def configure_ice_servers(peer, servers, allowed_ips=None):
             raise RuntimeError('No physical media address')
     if nice_local_ips and not configure_nice_local_addresses(peer, nice_local_ips):
         raise RuntimeError('Unable to bind physical media addresses')
-    local_families = {_parse_ip(ip).version for ip in nice_local_ips}
+    local_addresses = [_parse_ip(ip) for ip in nice_local_ips]
+    local_families = {ip.version for ip in local_addresses}
     uplink_families = set(uplink_families) & local_families
 
     def resolve_host(host):
         return resolve_ice_hostname(host, uplink_ipv4s=uplink_ipv4s, local_families=uplink_families or local_families)
 
     uris = list(ice_uris(servers, resolve_host=resolve_host))
-    stun_uri = preferred_stun_uri(uris, local_families, uplink_families)
+    # An IPv6 host behind NAT66 cannot advertise a public address without
+    # IPv6 STUN. With a global host, keep gathering IPv4 on equal coverage.
+    ula_only = 6 in uplink_families and all(ip in _ULA_IPV6_NET for ip in local_addresses if ip.version == 6)
+    stun_uri = preferred_stun_uri(uris, local_families, uplink_families, prefer_ipv6=ula_only)
     if stun_uri:
         peer.set_property('stun-server', stun_uri)
     for scheme, uri, _ in uris:

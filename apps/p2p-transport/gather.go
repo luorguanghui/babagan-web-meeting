@@ -205,7 +205,10 @@ func (s *session) gather(ctx context.Context) []*localGroup {
 				return
 			}
 			byAddress := map[netip.Addr]*localGroup{}
-			proofs := map[netip.Addr]string{}
+			// resolve selects at most one witness per address family. Its
+			// IPv6 receipt covers the whole mapped endpoint, including the port.
+			var witnessed netip.AddrPort
+			var receipt string
 			var groups []*localGroup
 			bound := socket.LocalAddr().(*net.UDPAddr).AddrPort()
 			translated := false
@@ -222,7 +225,7 @@ func (s *session) gather(ctx context.Context) []*localGroup {
 				}
 				if r.server == -1 {
 					if raw, e := base64.RawURLEncoding.DecodeString(proof); e == nil && len(raw) == 32 {
-						proofs[result.Addr()] = proof
+						witnessed, receipt = result, proof
 					}
 					continue
 				}
@@ -238,12 +241,12 @@ func (s *session) gather(ctx context.Context) []*localGroup {
 				g.Samples = append(g.Samples, sample{Server: r.server, IP: result.Addr().String(), Port: int(result.Port())})
 				g.reflectors = append(g.reflectors, r)
 			}
-			for addr, g := range byAddress {
-				g.Proof = proofs[addr]
+			if g := byAddress[witnessed.Addr()]; g != nil {
+				g.Proof = receipt
 			}
-			if host := virtualIPv6Group(bound, translated, fmt.Sprintf("n%d-host", i), proofs[ip]); host != nil {
+			if host := virtualIPv6Group(bound, translated, fmt.Sprintf("n%d-host", i), witnessed, receipt); host != nil {
 				entry := &localGroup{group: *host, socket: socket, localIP: ip}
-				if g := byAddress[ip]; g != nil {
+				if g := byAddress[netip.MustParseAddr(host.Samples[0].IP)]; g != nil {
 					entry.reflectors = g.reflectors
 				}
 				groups = append([]*localGroup{entry}, groups...)
@@ -264,12 +267,20 @@ func (s *session) gather(ctx context.Context) []*localGroup {
 	return out
 }
 
-func virtualIPv6Group(bound netip.AddrPort, translated bool, id, proof string) *group {
-	ip := bound.Addr()
-	if translated || !ip.Is6() || !publicPeerIP(ip) || bound.Port() < 1024 {
+func virtualIPv6Group(bound netip.AddrPort, translated bool, id string, witnessed netip.AddrPort, proof string) *group {
+	endpoint := bound
+	if bound.Addr().Is6() && bound.Addr().IsPrivate() && proof != "" {
+		// Behind NAT66, keep the ULA-bound socket but offer only the exact
+		// public endpoint reported by the witness for server verification.
+		endpoint = witnessed
+	} else if translated {
 		return nil
 	}
-	return &group{ID: id, Family: 6, Host: true, Proof: proof, Samples: []sample{{Server: -1, IP: ip.String(), Port: int(bound.Port())}}}
+	ip := endpoint.Addr()
+	if !ip.Is6() || !publicPeerIP(ip) || endpoint.Port() < 1024 {
+		return nil
+	}
+	return &group{ID: id, Family: 6, Host: true, Proof: proof, Samples: []sample{{Server: -1, IP: ip.String(), Port: int(endpoint.Port())}}}
 }
 
 func (s *session) observe(ctx context.Context, conn *net.UDPConn, r reflector) (netip.AddrPort, string, bool) {

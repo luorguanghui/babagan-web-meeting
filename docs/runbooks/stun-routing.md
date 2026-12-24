@@ -19,7 +19,7 @@
 1. **普通 ICE**。Compose 在 `P2P_STUN_URLS` 前加入杭州公网 IPv4 的数字端点。[configuredStunUrls](../../apps/api/src/services/turn-credentials.ts) 再从 UDP TURN 派生 STUN 并按首次出现去重。会议通过 `GET /api/v1/meetings/:slug/ice-servers` 领取。个人设备也使用此配置来源。
 2. **增强采样**。`P2P_PUNCH_STUN_URLS` 显式设置时独立生效，支持 1 至 8 个不同的 UDP 端点，必须同时有可用验证来源。未配置时回用普通列表。[Go 进程](../../apps/p2p-transport/gather.go)按网卡并行、在每个本地地址上按列表顺序访问同族端点，按实际地址和端口去重。一个节点成功后仍可能继续采样，备用服务器看到流量属于预期。
 3. **验证**。`punch-start` 给双方的票据不同。API 只交付双方均获准的地址族。公网 IPv6 主机组还需核实实际绑定端口。见[独立 IPv6 见证](punch-witness-ipv6.md)和[信令协议](../p2p-punch-signaling.md#会话归属和地址证明)。
-4. **选路**。浏览器可以并行收集 ICE 候选。Windows 原生 GStreamer 每个连接配置一个 STUN URI，优先匹配可用出口和本地地址族，相同覆盖下倾向 IPv4。当前配置下，原生双栈普通 ICE 可选杭州，IPv6 单栈可选香港；增强协商仍会独立采集 IPv6。不能从列表顺序推断最终直连地址族，也不能承诺每个单服务器实现都会依次重试全部 URL。
+4. **选路**。浏览器可以并行收集 ICE 候选。Windows 原生 GStreamer 每个连接配置一个 STUN URI，优先匹配可用出口和本地地址族。覆盖相同时通常选 IPv4。如果物理网卡有 IPv6 网关，且可用 IPv6 地址全是 ULA（`fc00::/7`），则优先选 IPv6 STUN，尝试获取路由器映射的公网候选。增强协商独立采样。最终路径以实际选中的媒体候选对为准。
 
 ## 配置变更
 

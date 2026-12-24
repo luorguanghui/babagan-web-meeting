@@ -262,7 +262,7 @@ namespace Babagan {
       internal bool IsCurrent() { return BoundInterfaceId(Index, sources) == luid; }
       internal IEnumerable<IPAddress> TransportSources() {
         return sources.Where(address => address.AddressFamily == (Ipv4 ? AddressFamily.InterNetwork : AddressFamily.InterNetworkV6)
-          && IsUpdateAddress(address));
+          && IsTransportSource(address));
       }
       internal List<IPAddress> ResolveHost(string host) {
         return IsCurrent() ? Resolve(host, this) : new List<IPAddress>();
@@ -272,6 +272,16 @@ namespace Babagan {
         return source != null && IsBindableSource(source.Address) && sources.Contains(source.Address) && IsCurrent()
           && (int)socket.GetSocketOption(Level, UnicastInterface) == Index;
       }
+    }
+
+    static bool IsTransportSource(IPAddress address) {
+      // A physical NIC behind NAT66 may have only a ULA (fc00::/7).
+      // Allow it for local media binds, never as an update or STUN destination.
+      if (address.AddressFamily == AddressFamily.InterNetworkV6) {
+        if (address.ScopeId != 0) return false;
+        if ((address.GetAddressBytes()[0] & 0xfe) == 0xfc) return true;
+      }
+      return IsUpdateAddress(address);
     }
 
     static bool IsBindableSource(IPAddress address) {

@@ -219,16 +219,35 @@ func TestLibniceResponseUsername(t *testing.T) {
 	}
 }
 
+func TestWitnessedIPv6MappingFromULA(t *testing.T) {
+	bound := netip.MustParseAddrPort("[fd83:1234::5]:50000")
+	mapped := netip.MustParseAddrPort("[2606:4700:4700::1111]:42001")
+	proof := base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{7}, 32))
+	g := virtualIPv6Group(bound, true, "nic0", mapped, proof)
+	if g == nil || !g.Host || g.Proof != proof || !validGroups([]group{*g}, 1, false) ||
+		g.Samples[0] != (sample{Server: -1, IP: mapped.Addr().String(), Port: 42001}) {
+		t.Fatalf("missing exact witnessed IPv6 mapping: %+v", g)
+	}
+	if virtualIPv6Group(bound, true, "nic0", mapped, "") != nil {
+		t.Fatal("ordinary STUN observation promoted without a receipt")
+	}
+	for _, addr := range []string{"[fd83::1]:42001", "[fe80::1]:42001", "[2606:4700::1]:80", "8.8.8.8:42001"} {
+		if virtualIPv6Group(bound, true, "nic0", netip.MustParseAddrPort(addr), proof) != nil {
+			t.Fatalf("invalid witness endpoint accepted: %s", addr)
+		}
+	}
+}
+
 func TestUntranslatedIPv6HostWithoutReflector(t *testing.T) {
 	addr := netip.MustParseAddrPort("[2606:4700:4700::1111]:40000")
-	host := virtualIPv6Group(addr, false, "nic0", "")
+	host := virtualIPv6Group(addr, false, "nic0", netip.AddrPort{}, "")
 	if host == nil || !host.Host || !validGroups([]group{*host}, 1, false) || host.Samples[0].Server != -1 {
 		t.Fatalf("missing host group %v", host)
 	}
-	if virtualIPv6Group(addr, true, "nat66", "") != nil {
+	if virtualIPv6Group(addr, true, "nat66", netip.AddrPort{}, "") != nil {
 		t.Fatal("NAT66 misclassified as an untranslated host")
 	}
-	if virtualIPv6Group(netip.MustParseAddrPort("[fd00::1]:40000"), false, "ula", "") != nil {
+	if virtualIPv6Group(netip.MustParseAddrPort("[fd00::1]:40000"), false, "ula", netip.AddrPort{}, "") != nil {
 		t.Fatal("ULA exposed as a global host")
 	}
 	g := *host

@@ -16,6 +16,7 @@ namespace Babagan {
       throw new Exception("Unexpected command accepted");
     }
     static void Main(string[] args) {
+      TestPhysicalTransportSources();
       TestPhysicalStunResolution();
       var queued = new BlockingCollection<Action>();
       var events = new List<string>();
@@ -43,6 +44,20 @@ namespace Babagan {
         if (!events[2].Contains("new-page")) throw new Exception("Transport could not restart");
       }
       Console.WriteLine("P2P transport bridge: validation, private-pipe IPC, epoch and restart passed.");
+    }
+
+    static void TestPhysicalTransportSources() {
+      var addresses = new[] { "192.168.1.2", "fd83:1234::1", "fc00::2", "2606:4700::1",
+        "fe80::1%17", "fd83:1234::2%17", "ff02::1", "::", "::1", "::ffff:192.168.1.2" }
+        .Select(IPAddress.Parse).ToArray();
+      var v6 = new PhysicalUpdateConnection.UpdateAdapter(17, false, 1, addresses);
+      var v4 = new PhysicalUpdateConnection.UpdateAdapter(17, true, 1, addresses);
+      if (!v6.TransportSources().SequenceEqual(addresses.Skip(1).Take(3))
+          || !v4.TransportSources().SequenceEqual(addresses.Take(1)))
+        throw new Exception("Physical media must allow unscoped ULA sources and keep address families separate");
+      foreach (var ula in addresses.Skip(1).Take(2))
+        if (PhysicalUpdateConnection.IsUpdateAddress(ula) || PhysicalUpdateConnection.IsPublicWebAddress(ula))
+          throw new Exception("A local IPv6 source must not become a trusted destination");
     }
 
     static void TestPhysicalStunResolution() {

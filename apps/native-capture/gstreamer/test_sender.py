@@ -555,6 +555,23 @@ class SenderProtocolTest(unittest.TestCase):
         self.assertEqual(sender.preferred_stun_uri(uris[:2], {4, 6}, {6}), 'stun://[2606:4700:41::1]:3478')
         self.assertIsNone(sender.preferred_stun_uri(uris[:1], {6}))
 
+    def test_stun_tie_prefers_ipv6_only_for_an_ula_only_ipv6_uplink(self):
+        v4, v6 = 'stun:1.2.3.4:3478', 'stun:[2606:4700:41::1]:3478'
+        for addresses, uplinks, allowed, expected in [
+            (['fd83::4'], {4, 6}, None, v6),
+            (['fd83::4'], {4, 6}, ['192.168.1.2', 'fd83::4'], v6),
+            (['fd83::4'], {4, 6}, ['192.168.1.2'], v4),
+            (['fd83::4'], {4}, None, v4),
+            (['fd83::4', '2606:4700::4'], {4, 6}, None, v4),
+        ]:
+            peer = Mock()
+            interfaces = (['192.168.1.2'], ['192.168.1.2', *addresses], uplinks)
+            with (self.subTest(interfaces=interfaces, allowed=allowed),
+                  patch.object(sender, '_discover_windows_physical_ips', return_value=interfaces),
+                  patch.object(sender, 'configure_nice_local_addresses', return_value=1)):
+                sender.configure_ice_servers(peer, [{'urls': [v4, v6]}], allowed)
+                peer.set_property.assert_called_once_with('stun-server', expected.replace('stun:', 'stun://'))
+
     def test_mixed_fake_and_real_dns_keeps_real_ipv6_available_to_turn(self):
         ipv6 = '2606:4700:41::1'
         ipv4 = '47.110.43.33'
