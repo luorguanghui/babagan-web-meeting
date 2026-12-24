@@ -2,16 +2,16 @@
 
 ## 接手基线
 
-Windows 于 2026-12-25 核验，其余版本的基线记录于 2026-12-23。以下时间均为香港时间。Web、API 和两个客户端独立发布。先核对运行环境，再决定从哪个提交继续工作。部分正式发布来自本机已提交的构建，可能领先于远端 `main`。
+Windows、Web 和 API 于 2026-12-25 核验，Android 基线记录于 2026-12-23。以下时间均为香港时间。Web、API 和两个客户端独立发布。先核对运行环境，再决定从哪个提交继续工作。部分正式发布来自本机已提交的构建，可能领先于远端 `main`。
 
 | 运行项 | 已核验版本或入口 | 构建提交 |
 | --- | --- | --- |
-| Web | `/assets/index-YsNUF389.js` | `93127192a57cf47bfc5c006b6cbe5b9f189da5dd` |
-| API | 会议、聊天、个人设备信令和 IPv4 地址见证 | `9a91b63e14cd8cfe169a9ddf0b241ec2c72e260b` |
-| Windows 稳定渠道 | [0.1.100](https://meet.babagan.cloud/downloads/clients/windows/0.1.100/BabaganClientSetup-0.1.100.exe)，发布序号 101 | `cc1d4e1859aa884f8a94449855430ce43b07e9b4` |
+| Web | `/assets/index-t0L4eLAp.js` | `0427498bb536a1c52c367dc9217dff6b8f1c6058` |
+| API | 会议、聊天、个人设备信令和 IPv6 采样状态诊断 | `0427498bb536a1c52c367dc9217dff6b8f1c6058` |
+| Windows 稳定渠道 | [0.1.101](https://meet.babagan.cloud/downloads/clients/windows/0.1.101/BabaganClientSetup-0.1.101.exe)，发布序号 102 | `0427498bb536a1c52c367dc9217dff6b8f1c6058` |
 | Android 稳定渠道 | [0.1.24](https://meet.babagan.cloud/downloads/clients/android/0.1.24/Babagan.apk)，版本码和发布序号均为 25 | `93127192a57cf47bfc5c006b6cbe5b9f189da5dd` |
 
-杭州主机的安装目录为 `/opt/babagan-web-meeting`。本轮 Web 发布记录位于 `var/releases/update-20261223T101512Z-3100580/release.json`。运行容器的镜像 ID 和 Compose 文件链、`var/releases/current-update.json` 中的 `serviceCommits`、公开站点实际加载的脚本需要相互匹配。仅配置变更可复用镜像，应再查生效环境和单独的配置变更记录。
+杭州主机的安装目录为 `/opt/babagan-web-meeting`。本轮 Web 和 API 发布记录位于 `var/releases/update-20261224T203950Z-3652509/release.json`，状态为 `deployed-and-verified`。运行容器的镜像 ID 和 Compose 文件链、`var/releases/current-update.json` 中的 `serviceCommits`、公开站点实际加载的脚本需要相互匹配。仅配置变更可复用镜像，应再查生效环境和单独的配置变更记录。
 
 - [生产健康检查](https://meet.babagan.cloud/health/ready)覆盖数据库和 LiveKit API。媒体端口、远控和共享声音单独验收。
 - [Windows 发布证明](https://meet.babagan.cloud/downloads/clients/windows-current/release-proof.json)和[Android 发布证明](https://meet.babagan.cloud/downloads/clients/android-current/release-proof.json)用于定位构建。对两个渠道分别用仓库固定的公钥验证 `stable.json` 和 `release-manifest.json`，再对比安装包摘要。更新时同步本表，其他手册引用本表。
