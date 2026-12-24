@@ -1,3 +1,23 @@
+diff --git a/agent/agent.c b/agent/agent.c
+--- a/agent/agent.c
++++ b/agent/agent.c
+@@ -3935,4 +3935,16 @@
+           GList *item;
+           int host_ip_version = nice_address_ip_version (&host_candidate->c.addr);
++          /* webrtcbin exposes a single STUN URI. Gather the complementary
++           * family on the actual host socket, using the same discovery list,
++           * pacing and completion checks as the normal resolver callback. */
++          const NiceAddress *extra = g_object_get_data (G_OBJECT (agent),
++              "babagan-extra-stun");
++
++          if (extra && !agent->force_relay &&
++              transport == NICE_CANDIDATE_TRANSPORT_UDP &&
++              nice_address_ip_version (extra) == host_ip_version) {
++            priv_add_new_candidate_discovery_stun (agent,
++                host_candidate->sockptr, *extra, stream, cid);
++          }
+ 
+           for (item = component->turn_servers; item; item = item->next) {
 diff --git a/agent/conncheck.c b/agent/conncheck.c
 --- a/agent/conncheck.c
 +++ b/agent/conncheck.c

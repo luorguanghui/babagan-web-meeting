@@ -2,6 +2,8 @@
 
 The Windows client uses dynamically linked libnice 0.1.24 with GStreamer 1.28.9 MSVC x64. Babagan modifies regular ICE nomination for a validated native UDP adapter. The patch requires a previously selected relay pair, a successful higher-priority direct check and an exact match with the adapter IP address and port registered by the screen publisher. On interfaces with multiple IPv6 addresses the OS can select a different local source address for this check.
 
+The patch also lets the sender and receiver register one additional STUN address on each NiceAgent when the primary URI covers only one of two available uplink families. The agent owns the NiceAddress until disposal. Discovery uses the existing UDP host sockets, scheduling and completion checks. Relay-only sessions skip both STUN paths. The desktop build runs `apps/native-capture/diagnostics/check-dual-ice.py` with its packaged Python runtime to check both primary families and relay-only behavior against loopback reflectors.
+
 The source directory in the client package contains the original release archive, complete patch, PowerShell build script and upstream license files. The archive SHA-256 is `cfb5e8e778534f2f5b3c6f4958a1eb057c6b95c537c0f100817a537cf5d64fcc`. The client distributes libnice under LGPL-2.1-or-later. [Upstream releases](https://libnice.freedesktop.org/releases/)
 
 ## Rebuild the shared library

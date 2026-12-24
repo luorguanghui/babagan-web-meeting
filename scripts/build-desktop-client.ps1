@@ -183,6 +183,10 @@ print("webrtcbin loaded the packaged libnice 0.1.24")
 '@
   & $bundledPython -I -B -c $checkNice $bridgeDll $niceDll
   if ($LASTEXITCODE -ne 0) { throw 'webrtcbin did not load the packaged libnice module.' }
+  if (-not $SkipTests) {
+    & $bundledPython -I -B (Join-Path $projectRoot 'apps/native-capture/diagnostics/check-dual-ice.py')
+    if ($LASTEXITCODE -ne 0) { throw 'Packaged ICE dual-stack or relay-only check failed.' }
+  }
 }
 $versionMatch = [regex]::Match((Get-Content -LiteralPath (Join-Path $source 'Package.cs') -Raw), 'Version = "([0-9.]+)"')
 $version = $versionMatch.Groups[1].Value

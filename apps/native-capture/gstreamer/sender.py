@@ -951,7 +951,7 @@ class IceHostResolution(NamedTuple):
 
 def resolve_ice_hostname(hostname, uplink_ipv4s=(), getaddrinfo_fn=socket.getaddrinfo,
                          udp_query_fn=_query_udp_dns_a_race, doh_query_fn=_query_doh_a,
-                         local_families=()):
+                         local_families=(), resolved_hosts=None):
     """Keep healthy DNS names for libnice's native dual-stack lookup."""
     addresses = {}
     synthetic_families = set()
@@ -967,6 +967,8 @@ def resolve_ice_hostname(hostname, uplink_ipv4s=(), getaddrinfo_fn=socket.getadd
     except OSError:
         dns_failed = True
     if not synthetic_families and not dns_failed:
+        if resolved_hosts is not None:
+            resolved_hosts[hostname] = addresses
         return IceHostResolution((), frozenset(addresses))
 
     # The existing IPv4 fallback is only useful when the client can use IPv4.
@@ -1000,7 +1002,7 @@ def _find_loaded_dll(prefix):
     return None
 
 
-def configure_nice_local_addresses(peer, local_ips, *, adapter_endpoint=None):
+def configure_nice_local_addresses(peer, local_ips, *, adapter_endpoint=None, extra_stun=None):
     """Bind GstWebRTCNice's NiceAgent to physical local IPs without sinking webrtcbin's floating ice-agent ref."""
     if os.name != 'nt' or (not local_ips and adapter_endpoint is None):
         return 0
@@ -1019,6 +1021,9 @@ def configure_nice_local_addresses(peer, local_ips, *, adapter_endpoint=None):
         gobj.g_object_set_data.restype = None
         nice.nice_address_new.restype = ctypes.c_void_p
         nice.nice_address_free.argtypes = [ctypes.c_void_p]
+        nice.nice_address_free.restype = None
+        nice.nice_address_set_port.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+        nice.nice_address_set_port.restype = None
         nice.nice_address_set_from_string.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
         nice.nice_address_set_from_string.restype = ctypes.c_int
         nice.nice_agent_add_local_address.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
@@ -1056,6 +1061,21 @@ def configure_nice_local_addresses(peer, local_ips, *, adapter_endpoint=None):
                 marker = glib.g_quark_from_string(adapter_endpoint.encode('ascii'))
                 gobj.g_object_set_data(agent_ptr.value, b'babagan-checked-adapter-endpoint', marker)
                 return 0
+            if extra_stun:
+                # Transfer ownership to this NiceAgent before it starts gathering.
+                # A stock libnice simply ignores the extra GObject data.
+                host, port = extra_stun
+                gobj.g_object_set_data_full.argtypes = [ctypes.c_void_p, ctypes.c_char_p,
+                                                        ctypes.c_void_p, ctypes.c_void_p]
+                gobj.g_object_set_data_full.restype = None
+                addr = nice.nice_address_new()
+                if addr:
+                    if nice.nice_address_set_from_string(addr, host.encode('ascii')):
+                        nice.nice_address_set_port(addr, port)
+                        gobj.g_object_set_data_full(agent_ptr.value, b'babagan-extra-stun', addr,
+                                                    nice.nice_address_free)
+                    else:
+                        nice.nice_address_free(addr)
             for ip in local_ips:
                 addr = nice.nice_address_new()
                 if not addr:
@@ -1158,6 +1178,25 @@ def preferred_stun_uri(uris, local_families, uplink_families=(), *, prefer_ipv6=
     return best_uri or unknown_uri
 
 
+def complementary_stun(uris, primary, uplinks, resolved_hosts):
+    """Supply at most one numeric endpoint for the family missing from webrtcbin."""
+    if not primary or not {4, 6}.issubset(uplinks):
+        return None
+    covered = next((families for scheme, uri, families in uris if scheme == 'stun' and uri == primary), ())
+    if len(covered) != 1:
+        return None
+    missing = 6 if 4 in covered else 4
+    for scheme, uri, families in uris:
+        if scheme != 'stun' or missing not in families:
+            continue
+        parsed = urlsplit(uri)
+        host = parsed.hostname
+        ip = resolved_hosts.get(host, {}).get(missing, host)
+        if is_usable_local_ip(ip) and _parse_ip(ip).version == missing and parsed.port != 0:
+            return ip, parsed.port or 3478
+    return None
+
+
 def configure_ice_servers(peer, servers, allowed_ips=None):
     """Use the same physical candidates and DNS policy for both native roles."""
     uplink_ipv4s, nice_local_ips, uplink_families = _discover_windows_physical_ips()
@@ -1169,20 +1208,23 @@ def configure_ice_servers(peer, servers, allowed_ips=None):
         uplink_ipv4s = [ip for ip in uplink_ipv4s if ip in allowed]
         if not nice_local_ips:
             raise RuntimeError('No physical media address')
-    if nice_local_ips and not configure_nice_local_addresses(peer, nice_local_ips):
-        raise RuntimeError('Unable to bind physical media addresses')
     local_addresses = [_parse_ip(ip) for ip in nice_local_ips]
     local_families = {ip.version for ip in local_addresses}
     uplink_families = set(uplink_families) & local_families
+    resolved_hosts = {}
 
     def resolve_host(host):
-        return resolve_ice_hostname(host, uplink_ipv4s=uplink_ipv4s, local_families=uplink_families or local_families)
+        return resolve_ice_hostname(host, uplink_ipv4s=uplink_ipv4s, local_families=uplink_families or local_families,
+                                    resolved_hosts=resolved_hosts)
 
     uris = list(ice_uris(servers, resolve_host=resolve_host))
     # An IPv6 host behind NAT66 cannot advertise a public address without
     # IPv6 STUN. With a global host, keep gathering IPv4 on equal coverage.
     ula_only = 6 in uplink_families and all(ip in _ULA_IPV6_NET for ip in local_addresses if ip.version == 6)
     stun_uri = preferred_stun_uri(uris, local_families, uplink_families, prefer_ipv6=ula_only)
+    extra = complementary_stun(uris, stun_uri, uplink_families, resolved_hosts)
+    if nice_local_ips and not configure_nice_local_addresses(peer, nice_local_ips, extra_stun=extra):
+        raise RuntimeError('Unable to bind physical media addresses')
     if stun_uri:
         peer.set_property('stun-server', stun_uri)
     for scheme, uri, _ in uris:

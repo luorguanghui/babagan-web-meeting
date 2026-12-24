@@ -125,7 +125,7 @@ export class PersonalRemoteSession {
     this.scheduleIceRefresh();
   }
 
-  diagnostics(final: boolean): PersonalDiagnostics {
+  diagnostics(final: boolean, includeIPv6Status = false): PersonalDiagnostics {
     const events = this.log.getSnapshot().flatMap(({ at, event, generation, route, encoder, codec, reason, secureCapture, motionApply, motionRoundTrip }) => {
       const entry = { at: Date.parse(at), event, generation, route, encoder, codec,
         ...(event === 'native-encoder-error' && reason ? { reason } : {}),
@@ -133,8 +133,10 @@ export class PersonalRemoteSession {
         ...(motionRoundTrip ? { motionRoundTrip } : {}) };
       return Value.Check(PersonalDiagnosticEventSchema, entry) ? [entry] : [];
     }).slice(-24);
-    const punch = (this.punch?.coordinator.history() ?? []).flatMap(({ at, id, stage, generation, detail }) => {
-      const entry = { at, punchId: id, stage, generation };
+    const punch = (this.punch?.coordinator.history() ?? []).flatMap(({ at, id, stage, generation, detail, ipv6Status }) => {
+      const entry = { at, punchId: id, stage, generation,
+        ...(includeIPv6Status && stage === 'sampling' && ipv6Status && { ipv6Status }),
+        ...(stage === 'direct' && (detail === 'IPv4' || detail === 'IPv6') && { family: detail === 'IPv4' ? 4 : 6 }) };
       const fields = stage === 'round' && /^([a-z-]+) IPv([46]) #([1-3])(?: · STUN local ([1-8])\/([1-8]), peer ([1-8])\/([1-8]))?$/.exec(detail ?? '');
       const withDetails = fields ? { ...entry, mode: fields[1], family: Number(fields[2]), round: Number(fields[3]),
         ...(fields[4] && { localSamples: Number(fields[4]), localPorts: Number(fields[5]), peerSamples: Number(fields[6]), peerPorts: Number(fields[7]) }) }

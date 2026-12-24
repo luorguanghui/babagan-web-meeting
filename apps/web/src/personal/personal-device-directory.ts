@@ -39,6 +39,7 @@ export class PersonalDeviceDirectory {
   private diagnosticsTimer?: ReturnType<typeof setInterval>;
   private diagnosticsEnabled = false;
   private rtpLossEnabled = false;
+  private ipv6StatusEnabled = false;
   private readonly sentRtpLossWindows = new Set<string>();
   private lastDiagnostics?: string;
   private reconnectDeadline?: ReturnType<typeof setTimeout>;
@@ -219,6 +220,7 @@ export class PersonalDeviceDirectory {
     url.searchParams.set('resume', '1');
     url.searchParams.set('diagnostics', '1');
     url.searchParams.set('rtp-loss', '1');
+    url.searchParams.set('ipv6-status', '1');
     if (this.options.transportHost) url.searchParams.set('punch', '1');
     const resuming = this.session?.resumable ? this.session.id : undefined;
     const socket = this.socket = new WebSocket(url);
@@ -239,6 +241,7 @@ export class PersonalDeviceDirectory {
       this.socket = undefined;
       this.diagnosticsEnabled = false;
       this.rtpLossEnabled = false;
+      this.ipv6StatusEnabled = false;
       this.lastDiagnostics = undefined;
       const transient = ![4003, 4004, 4009, 1008].includes(event.code);
       this.session?.log.record('signaling-closed', { code: event.code });
@@ -259,6 +262,7 @@ export class PersonalDeviceDirectory {
       case 'ready':
         this.diagnosticsEnabled = frame.diagnostics === true;
         this.rtpLossEnabled = frame.rtpLoss === true;
+        this.ipv6StatusEnabled = frame.ipv6Status === true;
         if (resuming && this.session?.id === resuming && frame.resumedSessionId !== resuming) {
           this.endSession('offline', 'signaling-resume-refused');
         }
@@ -350,7 +354,7 @@ export class PersonalDeviceDirectory {
 
   private uploadDiagnostics(session: PersonalRemoteSession, final: boolean): void {
     if (!this.diagnosticsEnabled) return;
-    const batch = session.diagnostics(final);
+    const batch = session.diagnostics(final, this.ipv6StatusEnabled);
     const signature = JSON.stringify(batch);
     const windows = this.rtpLossEnabled && session.role === 'host'
       ? session.getRtpLossWindows().map(window => ({ window, key: `${window.streamId}/${window.startedAt}` }))

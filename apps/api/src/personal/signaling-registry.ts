@@ -26,6 +26,7 @@ interface Connection {
   resumeRequested: boolean;
   diagnosticsRequested: boolean;
   rtpLossRequested: boolean;
+  ipv6StatusRequested: boolean;
   diagnosticReport?: { sessionId: string; sentAt: number; final: boolean };
   endedDiagnostic?: { sessionId: string; role: 'host' | 'viewer'; until: number };
   detachedUntil?: number;
@@ -139,11 +140,11 @@ export class PersonalSignalingRegistry {
 
   attach(socket: WebSocket, auth: AccountSession, punchRequested = false, observedIp?: string,
     handoverRequested = false, qualityHandoverRequested = false, resumeRequested = false, diagnosticsRequested = false,
-    rtpLossRequested = false): void {
+    rtpLossRequested = false, ipv6StatusRequested = false): void {
     const now = this.accounts.clock.now();
     const connection: Connection = {
       socket, auth, acceptsControl: false, punchRequested, observedIp, handoverRequested, qualityHandoverRequested, resumeRequested,
-      helloDeadline: now + messageWindowMs, nextPingAt: now + pingIntervalMs,
+      ipv6StatusRequested, helloDeadline: now + messageWindowMs, nextPingAt: now + pingIntervalMs,
       waitingForPong: false, windowStartedAt: now, messageCount: 0, diagnosticsRequested, rtpLossRequested
     };
     socket.on('error', () => this.disconnect(connection));
@@ -353,7 +354,8 @@ export class PersonalSignalingRegistry {
     connection.acceptsControl = device.platform === 'windows' && input.acceptsControl;
     this.devices.set(device.id, connection);
     this.send(connection, { type: 'ready', ...(canResume && { resumedSessionId: session.id }),
-      ...(connection.diagnosticsRequested && { diagnostics: true, ...(connection.rtpLossRequested && { rtpLoss: true }) }) });
+      ...(connection.diagnosticsRequested && { diagnostics: true, ...(connection.rtpLossRequested && { rtpLoss: true }),
+        ...(connection.ipv6StatusRequested && { ipv6Status: true }) }) });
     if (canResume && this.sockets.has(session.host) && this.sockets.has(session.viewer)) {
       if (session.locked) this.send(session.viewer, { type: 'desktop-lock', sessionId: session.id, locked: true });
       for (const member of [session.host, session.viewer]) {
@@ -437,7 +439,9 @@ export class PersonalSignalingRegistry {
 
   private recordDiagnostics(connection: Connection, report: PersonalDiagnostics, now: number): void {
     if (!connection.diagnosticsRequested || !connection.device || !this.isBoundToAccount(connection, this.accountId(connection))) return;
-    const { sessionId, events, punch, final } = report;
+    const { sessionId, events, final } = report;
+    const punch = report.punch.map(({ ipv6Status, ...entry }) =>
+      connection.ipv6StatusRequested && entry.stage === 'sampling' && ipv6Status ? { ...entry, ipv6Status } : entry);
     const session = connection.session;
     const ended = connection.endedDiagnostic;
     const role = session?.id === sessionId ? (session.host === connection ? 'host' : 'viewer')

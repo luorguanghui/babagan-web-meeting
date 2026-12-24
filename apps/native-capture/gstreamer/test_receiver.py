@@ -131,7 +131,7 @@ class ReceiverTests(unittest.TestCase):
             resolve.return_value = IceHostResolution(('47.110.43.33',), frozenset({4}))
             active.configure_servers([{'urls': ['stun:turn.example.test:3478', 'turn:turn.example.test:3478?transport=udp'],
                                        'username': 'demo', 'credential': 'temporary'}])
-        bind.assert_called_once_with(active.peer, ['10.1.2.3', '2400::7'])
+        bind.assert_called_once_with(active.peer, ['10.1.2.3', '2400::7'], extra_stun=None)
         active.peer.set_property.assert_called_with('stun-server', 'stun://47.110.43.33:3478')
         active.peer.emit.assert_called_with('add-turn-server', 'turn://demo:temporary@47.110.43.33:3478?transport=udp')
 

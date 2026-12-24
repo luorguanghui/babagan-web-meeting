@@ -171,11 +171,14 @@ func permittedLocal(groups []*localGroup, ids []string) []*localGroup {
 }
 
 func (s *session) run() {
-	groups := s.gather(s.ctx)
+	groups, v6 := s.gather(s.ctx)
 	if s.ctx.Err() != nil {
 		return
 	}
 	if len(groups) == 0 {
+		if v6 != "" {
+			s.event("ipv6-status", event{"ipv6Status": v6})
+		}
 		s.end("no-stun-observation")
 		return
 	}
@@ -186,7 +189,11 @@ func (s *session) run() {
 	for i, g := range groups {
 		public[i] = g.group
 	}
-	s.event("samples", event{"groups": public})
+	report := event{"groups": public}
+	if v6 != "" {
+		report["ipv6Status"] = v6
+	}
+	s.event("samples", report)
 	timer := time.NewTimer(15 * time.Second)
 	defer timer.Stop()
 	var peer command
@@ -349,12 +356,18 @@ func (x *exchange) loop(pairs []pair) bool {
 			v6Direct := p.local.Host && p.remote.Host
 			a := selectAction(l, r, x.sharer, round, elapsed, ipv4, v6Direct)
 			if mode != a.mode || current.local != p.local || current.remote.ID != p.remote.ID {
-				clearFan()
+				// Keep live mappings and in-flight replies when expanding the
+				// same pair's source set after the observed-port retry.
+				if current.local != p.local || current.remote.ID != p.remote.ID || len(sockets) > a.fan+1 {
+					clearFan()
+				}
 				current = p
 				mode = a.mode
 				ports = destinations(p.remote, a)
 				n = 0
-				sockets = []*net.UDPConn{p.local.socket}
+				if len(sockets) == 0 {
+					sockets = []*net.UDPConn{p.local.socket}
+				}
 				cooldown = shortCooldown
 				if l.kind == randomSymmetric || r.kind == randomSymmetric || l.kind == linear || r.kind == linear {
 					cooldown = 120 * time.Second

@@ -115,8 +115,12 @@ export const PersonalDiagnosticEventSchema = Type.Object({
   motionRoundTrip: Type.Optional(MotionRoundTripSchema)
 }, exact);
 const SampleCount = Type.Optional(Type.Integer({ minimum: 1, maximum: 8 }));
+export const ipv6SamplingStates = ['no-source', 'bind-failed', 'no-server', 'no-sample',
+  'no-witness', 'no-receipt', 'receipt'] as const;
+export type IPv6SamplingState = typeof ipv6SamplingStates[number];
 export const PersonalPunchDiagnosticSchema = Type.Object({
   at: DiagnosticTimestamp, punchId: PersonalIdSchema, generation: DiagnosticGeneration,
+  ipv6Status: Type.Optional(Type.Union(ipv6SamplingStates.map(state => Type.Literal(state)))),
   stage: Type.Union(['sampling', 'probing', 'round', 'hit', 'qualified', 'selected', 'media', 'control', 'fallback', 'direct']
     .map(stage => Type.Literal(stage))),
   family: Type.Optional(Type.Union([Type.Literal(4), Type.Literal(6)])),
@@ -166,7 +170,8 @@ export const PersonalServerMessageSchema = Type.Union([
   Type.Object({ type: Type.Literal('punch'), ...session, message: P2pPunchStartSchema, transportTicket: PersonalKeySchema }, exact),
   Type.Object({ type: Type.Literal('punch'), ...session, message: P2pPunchUpdateSchema, transportTicket: Type.Optional(Type.Never()) }, exact),
   Type.Object({ type: Type.Literal('ready'), resumedSessionId: Type.Optional(PersonalIdSchema),
-    diagnostics: Type.Optional(Type.Literal(true)), rtpLoss: Type.Optional(Type.Literal(true)) }, exact),
+    diagnostics: Type.Optional(Type.Literal(true)), rtpLoss: Type.Optional(Type.Literal(true)),
+    ipv6Status: Type.Optional(Type.Literal(true)) }, exact),
   Type.Object({ type: Type.Literal('session-network'), ...session,
     state: Type.Union([Type.Literal('reconnecting'), Type.Literal('resumed')]) }, exact),
   Type.Object({ type: Type.Literal('devices-changed') }, exact),

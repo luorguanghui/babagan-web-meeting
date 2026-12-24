@@ -107,12 +107,14 @@ func pairPriority(p pair) int {
 	}
 	weight := 70
 	switch {
+	case a == cone && b == cone:
+		// With several physical uplinks, prefer a stable mapping on both
+		// ends before spending a round on a destination-dependent one.
+		weight = 0
 	case a == cone && b == linear:
 		weight = 10
 	case a == cone && b == randomSymmetric:
 		weight = 20
-	case a == cone && b == cone:
-		weight = 30
 	case a == linear && b == linear:
 		weight = 40
 	case a == linear && b == randomSymmetric:
@@ -171,12 +173,22 @@ func selectAction(local, remote mapping, sharer bool, round int, elapsed time.Du
 		}
 		return action{mode: "observed"}
 	}
+	// A changing port on one side does not mean the other side needs
+	// guessing. Give the verified endpoints an immediate, coordinated
+	// attempt, then vary only the source on the unstable side.
+	if ipv4 && elapsed < 3*time.Second &&
+		(local.kind == randomSymmetric && remote.kind == cone || local.kind == cone && remote.kind == randomSymmetric) {
+		if local.kind == randomSymmetric && elapsed >= time.Second {
+			return action{mode: "observed-source-retry", fan: 12}
+		}
+		return action{mode: "observed"}
+	}
 	if elapsed < 5*time.Second {
 		switch {
 		case local.kind == cone && remote.kind == linear:
 			return action{mode: "cone-predict", guesses: 50, prediction: true}
 		case local.kind == linear && remote.kind == cone:
-			return action{mode: "linear-to-cone", pause: 2 * time.Second}
+			return action{mode: "linear-to-cone"}
 		case local.kind == linear && remote.kind == linear:
 			return action{mode: "both-linear", fan: 30, guesses: 1, prediction: true}
 		}

@@ -19,7 +19,22 @@
 1. **普通 ICE**。Compose 在 `P2P_STUN_URLS` 前加入杭州公网 IPv4 的数字端点。[configuredStunUrls](../../apps/api/src/services/turn-credentials.ts) 再从 UDP TURN 派生 STUN 并按首次出现去重。会议通过 `GET /api/v1/meetings/:slug/ice-servers` 领取。个人设备也使用此配置来源。
 2. **增强采样**。`P2P_PUNCH_STUN_URLS` 显式设置时独立生效，支持 1 至 8 个不同的 UDP 端点，必须同时有可用验证来源。未配置时回用普通列表。[Go 进程](../../apps/p2p-transport/gather.go)按网卡并行、在每个本地地址上按列表顺序访问同族端点，按实际地址和端口去重。一个节点成功后仍可能继续采样，备用服务器看到流量属于预期。
 3. **验证**。`punch-start` 给双方的票据不同。API 只交付双方均获准的地址族。公网 IPv6 主机组还需核实实际绑定端口。见[独立 IPv6 见证](punch-witness-ipv6.md)和[信令协议](../p2p-punch-signaling.md#会话归属和地址证明)。
-4. **选路**。浏览器可以并行收集 ICE 候选。Windows 原生 GStreamer 每个连接配置一个 STUN URI，优先匹配可用出口和本地地址族。覆盖相同时通常选 IPv4。如果物理网卡有 IPv6 网关，且可用 IPv6 地址全是 ULA（`fc00::/7`），则优先选 IPv6 STUN，尝试获取路由器映射的公网候选。增强协商独立采样。最终路径以实际选中的媒体候选对为准。
+4. **选路**。Windows 0.1.100 的原生 GStreamer 每个连接配置一个主 STUN URI，优先匹配可用出口和本地地址族。覆盖相同时通常选 IPv4。如果物理网卡有 IPv6 网关，且可用 IPv6 地址全是 ULA（`fc00::/7`），则优先选 IPv6 STUN。增强协商独立采样。最终路径以实际选中的媒体候选对为准。
+
+### 双栈采集与个人远控诊断（开发版）
+
+双栈出口的主 STUN URI 只覆盖一个地址族时，Windows 收发端从已下发的 STUN 列表中为另一地址族选择一个可用端点，在同一个 ICE 会话的实际媒体套接字上并行采集。双栈域名已覆盖两族时不重复添加。强制中继不会启用额外采集。此功能需要配套的 `sender.py` 和 `nice-10.dll`。
+
+Web 和 API 协商 `ipv6-status=1` 后，可对照 `personal_remote_diagnostics` 中两端的 `punch[].ipv6Status` 与 `personal_punch_samples`。状态只记录采样阶段，不含 IP、端口和回执内容。旧版、仅 IPv4 重试以及普通 ICE 在采样前直连时可能没有此字段。
+
+| 采样状态 | 下一步 |
+| --- | --- |
+| `no-source` / `bind-failed` | 核对该设备上实际可选的 IPv6 源地址和网卡绑定 |
+| `no-server` / `no-sample` | 分别核对 IPv6 节点解析和 UDP 采样响应 |
+| `no-witness` / `no-receipt` | 核对见证 AAAA、UDP 3479 和映射端口 |
+| `receipt` | 继续核对 API 验证结果和双方共同地址族。收到回执不代表媒体已经直连 |
+
+普通直连事件 `direct` 在能确认远端地址时记录 `family`。增强探测的 `round` 只说明尝试过该族，需再看选中和收发证据。
 
 ## 配置变更
 

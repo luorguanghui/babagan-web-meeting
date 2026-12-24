@@ -22,6 +22,35 @@ func TestObservedIPv4CanRecoverOnANewSourcePort(t *testing.T) {
 	testProbeWinsOnNewSourcePort(t, []int{45000}, "observed", "observed-source-retry")
 }
 
+func TestIrregularIPv4TriesObservedPeerBeforeBirthday(t *testing.T) {
+	testProbeWinsOnNewSourcePort(t, []int{49913, 49916, 49918, 49920}, "observed", "observed-source-retry")
+}
+
+func TestIPv4OnlyPeerUsesStableMappingFirst(t *testing.T) {
+	stable := &localGroup{group: groupFor(56513, 56513, 56513)}
+	irregular := &localGroup{group: groupFor(49913, 49916, 49918, 49920)}
+	v6 := &localGroup{group: groupFor(4567)}
+	v6.Family = 6
+	peer := groupFor(42000, 42000, 42000)
+	pairs := orderedPairs([]*localGroup{irregular, v6, stable}, []group{peer}, false)
+	if len(pairs) != 2 || pairs[0].local != stable || pairs[1].local != irregular {
+		t.Fatal("IPv4-only peer must prefer the stable IPv4 source and keep the alternate")
+	}
+	for _, ports := range [][]int{{49913, 49916, 49918, 49920}, {4001, 4002, 4003}} {
+		m := classify(groupFor(ports...))
+		r := classify(peer)
+		a := selectAction(m, r, false, 0, 0, true, false)
+		if a.pause != 0 || a.fan != 0 || a.guesses != 0 {
+			t.Fatalf("first check should use the original socket and verified peer immediately: %+v", a)
+		}
+		if m.kind == randomSymmetric {
+			if a := selectAction(r, m, true, 0, 0, true, false); a.mode != "observed" {
+				t.Fatalf("peer skipped the observed mappings: %+v", a)
+			}
+		}
+	}
+}
+
 func TestStablePortsAtOneReflectorIPCanRecoverOnANewSourcePort(t *testing.T) {
 	// The local side sampled several IPs, while its peer used only the three
 	// ports operated by the primary reflector.

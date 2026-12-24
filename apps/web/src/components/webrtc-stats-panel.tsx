@@ -96,6 +96,15 @@ export function WebRtcStatsPanel({
   </details>;
 }
 
+const ipv6Labels: Record<NonNullable<PunchRecord['ipv6Status']>, [string, string]> = {
+  'no-source': ['没有可用的 IPv6 源地址', 'No usable IPv6 source'],
+  'bind-failed': ['IPv6 套接字绑定失败', 'IPv6 socket bind failed'],
+  'no-server': ['未解析到 IPv6 采样节点', 'No IPv6 sampling endpoint resolved'],
+  'no-sample': ['没有可用的 IPv6 采样结果', 'No usable IPv6 sample'],
+  'no-witness': ['未解析到 IPv6 见证节点', 'No IPv6 witness resolved'],
+  'no-receipt': ['未取得匹配的 IPv6 回执', 'No matching IPv6 receipt'],
+  receipt: ['已收到 IPv6 回执', 'IPv6 receipt received']
+};
 const punchLabels: Record<PunchRecord['stage'],[string,string]> = {
   sampling: ['采集 NAT 映射','Sampling NAT mappings'], probing: ['开始探测','Probing peer'], round: ['探测轮次','Probe round'],
   hit: ['探测命中','Peer responded'], qualified: ['媒体数据报预检通过','Media datagram check passed'],
@@ -112,7 +121,9 @@ function PunchHistory({coordinator}: {coordinator: ConnectionHistory}) {
   return <details><summary>{locale === 'en' ? 'P2P connection history' : 'P2P 连接记录'}</summary>
     <ol>{rows.map((row,i) => <li key={i}>
       <time dateTime={new Date(row.at).toISOString()}>{new Date(row.at).toLocaleTimeString(locale)}</time>{' '}
-      {punchLabels[row.stage][locale === 'en' ? 1 : 0]} {row.detail} · {row.peer} · <code>{row.id}</code> · <code>{row.generation}</code>
+      {punchLabels[row.stage][locale === 'en' ? 1 : 0]} {row.detail}
+      {row.ipv6Status && <> · {ipv6Labels[row.ipv6Status][locale === 'en' ? 1 : 0]}</>}
+      {' · '}{row.peer} · <code>{row.id}</code> · <code>{row.generation}</code>
     </li>)}</ol>
     <details><summary>JSON</summary><textarea readOnly aria-label="P2P JSON" rows={8}
       value={JSON.stringify(rows,null,2)} onFocus={event => event.currentTarget.select()} /></details>

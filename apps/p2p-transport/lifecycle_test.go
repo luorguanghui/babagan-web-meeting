@@ -24,6 +24,47 @@ func TestPhysicalSessionDoesNotBindAnUnlistedSource(t *testing.T) {
 	}
 }
 
+func TestPhysicalIPv6SamplingCoversBothInterfaces(t *testing.T) {
+	ips := []physicalSource{
+		{netip.MustParseAddr("fd83::1"), 13}, {netip.MustParseAddr("fd83::2"), 13},
+		{netip.MustParseAddr("fd83::3"), 13}, {netip.MustParseAddr("2606:4700::1"), 17},
+		{netip.MustParseAddr("192.168.1.7"), 17},
+	}
+	got := physicalIPs(ips, false)
+	if len(got) != 4 || got[0] != ips[0].IP || got[1] != ips[3].IP || got[3] != ips[1].IP {
+		t.Fatalf("unexpected source order %v", got)
+	}
+	if retry := physicalIPs(ips, true); len(retry) != 1 || retry[0] != ips[4].IP {
+		t.Fatal("IPv6 leaked into IPv4-only retry")
+	}
+}
+
+func TestIPv6CollectionStatus(t *testing.T) {
+	ips := []netip.Addr{netip.MustParseAddr("fd83::1")}
+	bound := []bool{true}
+	stun := reflector{server: 0, addr: netip.MustParseAddrPort("[2606:4700::1]:3478")}
+	witness := reflector{server: -1, addr: netip.MustParseAddrPort("[2606:4700::1]:3479")}
+	sample := &localGroup{group: group{Family: 6, Host: true}}
+	for _, tc := range []struct {
+		want   string
+		refs   []reflector
+		groups []*localGroup
+	}{
+		{"no-server", nil, nil},
+		{"no-sample", []reflector{stun}, nil},
+		{"no-witness", []reflector{stun}, []*localGroup{sample}},
+		{"no-receipt", []reflector{stun, witness}, []*localGroup{sample}},
+		{"receipt", []reflector{stun, witness}, []*localGroup{{group: group{Family: 6, Host: true, Proof: "present"}}}},
+	} {
+		if status := ipv6Status(ips, bound, tc.refs, tc.groups); status != tc.want {
+			t.Errorf("got %s, want %s", status, tc.want)
+		}
+	}
+	if ipv6Status(nil, nil, nil, nil) != "no-source" || ipv6Status(ips, []bool{false}, nil, nil) != "bind-failed" {
+		t.Fatal("missing source and failed bind must remain distinguishable")
+	}
+}
+
 func testCommand(url string) command {
 	return command{ID: "session", Op: "start", Role: "viewer", Key: base64.RawURLEncoding.EncodeToString(make([]byte, 32)), Stun: []string{url}, LocalUfrag: "local", RemoteUfrag: "remote", RemotePwd: "abcdefghijklmnopqrstuvwxyz"}
 }

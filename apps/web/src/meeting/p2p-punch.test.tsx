@@ -208,7 +208,7 @@ describe('meeting native ICE adapter', () => {
       coordinator.receive(start);
       await vi.advanceTimersByTimeAsync(1000);
       expect(request).not.toHaveBeenCalled();
-      expect(coordinator.history().at(-1)?.stage).toBe('direct');
+      expect(coordinator.history().at(-1)).toMatchObject({ stage: 'direct', detail: 'IPv6' });
       coordinator.close();
     } finally {
       vi.useRealTimers();

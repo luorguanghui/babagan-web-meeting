@@ -1,6 +1,7 @@
-import type { P2pPunchClientMessage, P2pPunchGroup, P2pPunchServerMessage } from '@meeting/contracts';
+import { ipv6SamplingStates, type IPv6SamplingState, type P2pPunchClientMessage, type P2pPunchGroup, type P2pPunchServerMessage } from '@meeting/contracts';
 import type { ClientHost } from '../client/host-bridge.js';
 import { deserializeIceCandidate, iceCandidateMediaIndex } from './p2p-ice.js';
+import { normalizedIpAddress } from './p2p-media-health.js';
 
 const capabilityTimeoutMs = 8_000;
 const samplingTimeoutMs = 30_000;
@@ -163,6 +164,7 @@ export interface PunchRecord {
   peer: string;
   generation: string;
   stage: Stage;
+  ipv6Status?: IPv6SamplingState;
   detail?: string;
 }
 export type DirectQualityRecord = Omit<PunchRecord, 'at' | 'stage'> & {
@@ -408,7 +410,8 @@ export class PunchCoordinator {
         if (message.reason !== 'signaling-disconnected' || !session.media) this.finish(session, message.reason, false);
       } else if (!session.groupsReceived) {
         session.groupsReceived = true;
-        this.log(session, 'probing');
+        const families = [...new Set(message.groups.map(group => 'IPv' + group.family))];
+        this.log(session, 'probing', families.join(' + '));
         const peer = { groups: message.groups, localIds: message.localIds };
         if (session.active) this.command(session, { op: 'peer', ...peer });
         else session.earlyPeer = peer;
@@ -420,7 +423,7 @@ export class PunchCoordinator {
     const initial = await session.path.inspect().catch((): PunchPathSnapshot => ({ path: 'unknown' }));
     if (!this.owns(session) || !session.remote) return;
     if (initial.path === 'direct') {
-      this.log(session, 'direct');
+      this.log(session, 'direct', normalizedIpAddress(initial.ip)?.family);
       this.finish(session, 'standard-direct', true, false);
       return;
     }
@@ -453,7 +456,7 @@ export class PunchCoordinator {
       const hit = session.hit;
       if (!hit) {
         if (stats.path === 'direct') {
-          this.log(session, 'direct');
+          this.log(session, 'direct', normalizedIpAddress(stats.ip)?.family);
           this.finish(session, 'standard-direct', true, false);
         }
         return;
@@ -513,6 +516,14 @@ export class PunchCoordinator {
   private native(message: NativeCommand) {
     const session = typeof message.id === 'string' ? this.ids.get(message.id) : undefined;
     if (!session?.id || !session.active || !session.remote) return;
+    if (!session.ipv4Only && !session.groupsSent && (message.event === 'samples' || message.event === 'ipv6-status')) {
+      const ipv6Status = ipv6SamplingStates.find(state => state === message.ipv6Status);
+      if (ipv6Status) {
+        this.records = this.records.map(row => row.id === session.id && row.stage === 'sampling'
+          ? { ...row, ipv6Status } : row);
+        for (const listen of this.listeners) listen();
+      }
+    }
     switch (message.event) {
       case 'samples':
         if (!session.groupsSent && Array.isArray(message.groups)) {

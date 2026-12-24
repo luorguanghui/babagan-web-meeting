@@ -175,7 +175,72 @@ func interfaces(refs []reflector, allowLocal, ipv4Only bool) []netip.Addr {
 	return ips
 }
 
-func (s *session) gather(ctx context.Context) []*localGroup {
+// Reserve a slot per physical interface before adding temporary addresses.
+// Otherwise three ULAs on one NIC can crowd out another NIC's global IPv6.
+func physicalIPs(sources []physicalSource, ipv4Only bool) []netip.Addr {
+	var ips []netip.Addr
+	count := map[int]int{}
+	seen := map[netip.Addr]bool{}
+	used := map[int]map[uint32]bool{4: {}, 6: {}}
+	for _, extra := range []bool{false, true} {
+		for _, source := range sources {
+			ip := source.IP
+			f := family(ip)
+			if count[f] >= 3 || seen[ip] || (ipv4Only && f == 6) || (!extra && used[f][source.Index]) {
+				continue
+			}
+			ips = append(ips, ip)
+			count[f]++
+			seen[ip] = true
+			used[f][source.Index] = true
+		}
+	}
+	return ips
+}
+
+// Report only the collection stage. An observed receipt still needs server
+// verification and does not imply that the peer has a usable IPv6 path.
+func ipv6Status(ips []netip.Addr, bound []bool, refs []reflector, groups []*localGroup) string {
+	source, socket, server, witness, sample := false, false, false, false, false
+	for i, ip := range ips {
+		if ip.Is6() {
+			source = true
+			socket = socket || bound[i]
+		}
+	}
+	if !source {
+		return "no-source"
+	}
+	if !socket {
+		return "bind-failed"
+	}
+	for _, r := range refs {
+		if r.addr.Addr().Is6() {
+			server = true
+			witness = witness || r.server == -1
+		}
+	}
+	for _, g := range groups {
+		if g.Family == 6 {
+			sample = true
+			if g.Host && g.Proof != "" {
+				return "receipt"
+			}
+		}
+	}
+	switch {
+	case !server:
+		return "no-server"
+	case !sample:
+		return "no-sample"
+	case !witness:
+		return "no-witness"
+	default:
+		return "no-receipt"
+	}
+}
+
+func (s *session) gather(ctx context.Context) ([]*localGroup, string) {
 	resolveCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	refs := s.resolve(resolveCtx)
 	cancel()
@@ -183,18 +248,10 @@ func (s *session) gather(ctx context.Context) []*localGroup {
 	if s.cmd.PhysicalSources == nil {
 		ips = interfaces(refs, s.host.allowLocal, s.cmd.IPv4Only)
 	} else {
-		count := map[int]int{}
-		seen := map[netip.Addr]bool{}
-		for _, source := range s.cmd.PhysicalSources {
-			ip := source.IP
-			if f := family(ip); count[f] < 3 && !seen[ip] && (!s.cmd.IPv4Only || f == 4) {
-				ips = append(ips, ip)
-				count[f]++
-				seen[ip] = true
-			}
-		}
+		ips = physicalIPs(s.cmd.PhysicalSources, s.cmd.IPv4Only)
 	}
 	got := make([][]*localGroup, len(ips))
+	boundSockets := make([]bool, len(ips))
 	var wg sync.WaitGroup
 	for i, ip := range ips {
 		wg.Add(1)
@@ -204,6 +261,7 @@ func (s *session) gather(ctx context.Context) []*localGroup {
 			if socket == nil {
 				return
 			}
+			boundSockets[i] = true
 			byAddress := map[netip.Addr]*localGroup{}
 			// resolve selects at most one witness per address family. Its
 			// IPv6 receipt covers the whole mapped endpoint, including the port.
@@ -264,7 +322,10 @@ func (s *session) gather(ctx context.Context) []*localGroup {
 		out = append(out, gg...)
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].Family > out[j].Family })
-	return out
+	if s.cmd.IPv4Only {
+		return out, ""
+	}
+	return out, ipv6Status(ips, boundSockets, refs, out)
 }
 
 func virtualIPv6Group(bound netip.AddrPort, translated bool, id string, witnessed netip.AddrPort, proof string) *group {

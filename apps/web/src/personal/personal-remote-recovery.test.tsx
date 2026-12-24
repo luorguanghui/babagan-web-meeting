@@ -130,6 +130,36 @@ it('keeps NVENC RTP playback and input when a legacy HEVC media channel is opene
   } finally { session.close(); }
 });
 
+it('reports only a negotiated IPv6 status and keeps samples off the diagnostic channel', async () => {
+  let listener: ((event: ClientHostEvent) => void) | undefined;
+  const bridge: ClientHost = {
+    platform: 'windows', request: vi.fn().mockResolvedValue({ ok: true }),
+    subscribe: fn => { listener = fn; return () => {}; }
+  };
+  const { session, offer, send } = viewerSession(bridge);
+  const generation = 'share-' + 'b'.repeat(32) + '-1';
+  const id = 'a51e0eac-4ece-4e58-9f89-fb7046072f80';
+  try {
+    await offer(generation);
+    await session.receive({ type: 'punch', sessionId, transportTicket: 'a'.repeat(43), message: {
+      type: 'punch-start', sessionId: id, generation, sharer: windows.id, viewer: android.id,
+      secret: 'b'.repeat(43), stunUrls: ['stun:fixture.example:3478']
+    } });
+    await vi.advanceTimersByTimeAsync(700);
+    listener?.({ v: 1, event: 'p2p.event', data: { id, event: 'ipv6-status', ipv6Status: 'fd00::1' } });
+    expect(session.diagnostics(false, true).punch[0]).not.toHaveProperty('ipv6Status');
+    listener?.({ v: 1, event: 'p2p.event', data: { id, event: 'samples', ipv6Status: 'no-source',
+      groups: [{ id: 'n0', family: 4, samples: [{ server: 0, ip: '203.0.113.1', port: 5000 }] }] } });
+    expect(session.diagnostics(false).punch[0]).not.toHaveProperty('ipv6Status');
+    const batch = session.diagnostics(false, true);
+    expect(batch.punch[0]).toMatchObject({ stage: 'sampling', ipv6Status: 'no-source' });
+    expect(JSON.stringify(batch)).not.toMatch(/fd00|203\.0\.113/);
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'punch', message: expect.not.objectContaining({ ipv6Status: expect.anything() })
+    }));
+  } finally { session.close(); }
+});
+
 it('preserves the personal session past its control timeout while the IPv4 round is still active', async () => {
   let nativeListener: ((event: ClientHostEvent) => void) | undefined;
   const bridge: ClientHost = {

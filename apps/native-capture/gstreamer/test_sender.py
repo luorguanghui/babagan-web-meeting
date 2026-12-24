@@ -568,9 +568,39 @@ class SenderProtocolTest(unittest.TestCase):
             interfaces = (['192.168.1.2'], ['192.168.1.2', *addresses], uplinks)
             with (self.subTest(interfaces=interfaces, allowed=allowed),
                   patch.object(sender, '_discover_windows_physical_ips', return_value=interfaces),
-                  patch.object(sender, 'configure_nice_local_addresses', return_value=1)):
+                  patch.object(sender, 'configure_nice_local_addresses', return_value=1) as bind):
                 sender.configure_ice_servers(peer, [{'urls': [v4, v6]}], allowed)
                 peer.set_property.assert_called_once_with('stun-server', expected.replace('stun:', 'stun://'))
+                extra = None
+                if 6 in uplinks and (allowed is None or 'fd83::4' in allowed):
+                    extra = ('1.2.3.4', 3478) if expected == v6 else ('2606:4700:41::1', 3478)
+                self.assertEqual(bind.call_args.kwargs.get('extra_stun'), extra)
+
+    def test_parallel_stun_preserves_dns_and_only_uses_the_missing_family(self):
+        ips = ['192.168.1.2', 'fd83::4']
+        for answers, expected in [
+            (['47.110.43.33'], ('47.110.43.33', 3480)),
+            (['47.110.43.33', '2606:4700:41::2'], None),
+        ]:
+            peer = Mock()
+            def lookup(host, port):
+                return [(0, 2, 17, '', (ip, 0)) for ip in answers]
+            resolve = sender.resolve_ice_hostname
+            with (self.subTest(answers=answers),
+                  patch.object(sender, '_discover_windows_physical_ips', return_value=(ips[:1], ips, {4, 6})),
+                  patch.object(sender, 'configure_nice_local_addresses', return_value=2) as bind,
+                  patch.object(sender, 'resolve_ice_hostname',
+                               side_effect=lambda *a, **kw: resolve(*a, getaddrinfo_fn=lookup, **kw))):
+                sender.configure_ice_servers(peer, [{'urls': ['stun:both.example.com:3480',
+                    'stun:[2606:4700:41::1]:3478', 'stun:8.8.8.8:3478']}])
+                self.assertEqual(bind.call_args.kwargs.get('extra_stun'), expected)
+                if len(answers) == 2:
+                    peer.set_property.assert_called_once_with('stun-server', 'stun://both.example.com:3480')
+
+    def test_parallel_stun_never_uses_turn_or_an_unusable_address(self):
+        uris = list(sender.ice_uris([{'urls': ['stun:[2606:4700::1]', 'turn:1.2.3.4:3478',
+                                               'stun:198.18.0.1:3478', 'stun:127.0.0.1:3478']}]))
+        self.assertIsNone(sender.complementary_stun(uris, uris[0][1], {4, 6}, {}))
 
     def test_mixed_fake_and_real_dns_keeps_real_ipv6_available_to_turn(self):
         ipv6 = '2606:4700:41::1'
