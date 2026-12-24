@@ -19,6 +19,7 @@ Windows 的 `serviceRevision` 标识服务组件。已安装服务的修订值�
 
 | 版本 | 主要改动 |
 | --- | --- |
+| Windows 0.1.100 | 修复物理网卡只有局域网 IPv6 地址时的直连问题，支持通过见证服务验证 NAT66 映射端口。[发布与验证](../acceptance/windows-ipv6-2026-12-25.md) |
 | Windows 0.1.99、Android 0.1.24 和配套 Web | 手机支持双指缩放、画面平移和中键滚动开关。电脑远控全屏隐藏控件，个人设备的本机停止入口移至托盘。[验收与回滚](../acceptance/remote-controls-2026-12-23.md) |
 | Windows 0.1.98 和配套 Web | 会议远控优先显示最新画面，独立调度共享音频。Android WebView 在支持分轨的远控中保留音频缓冲。[复测与发布记录](../acceptance/meeting-control-audio-2026-12-22.md) |
 | Windows 0.1.97 | 缓解视频修复和音频包集中到达时的共享声音截断，增加原生播放统计。[复测与发布记录](../acceptance/meeting-audio-2026-12-22.md) |

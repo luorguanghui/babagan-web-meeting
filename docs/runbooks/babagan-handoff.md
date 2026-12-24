@@ -2,13 +2,13 @@
 
 ## 接手基线
 
-以下版本于 2026-12-23 核验。以下时间均为香港时间。Web、API 和两个客户端独立发布。先核对运行环境，再决定从哪个提交继续工作。部分正式发布来自本机已提交的构建，可能领先于远端 `main`。
+Windows 于 2026-12-25 核验，其余版本的基线记录于 2026-12-23。以下时间均为香港时间。Web、API 和两个客户端独立发布。先核对运行环境，再决定从哪个提交继续工作。部分正式发布来自本机已提交的构建，可能领先于远端 `main`。
 
 | 运行项 | 已核验版本或入口 | 构建提交 |
 | --- | --- | --- |
 | Web | `/assets/index-YsNUF389.js` | `93127192a57cf47bfc5c006b6cbe5b9f189da5dd` |
 | API | 会议、聊天、个人设备信令和 IPv4 地址见证 | `9a91b63e14cd8cfe169a9ddf0b241ec2c72e260b` |
-| Windows 稳定渠道 | [0.1.99](https://meet.babagan.cloud/downloads/clients/windows/0.1.99/BabaganClientSetup-0.1.99.exe)，发布序号 100 | `93127192a57cf47bfc5c006b6cbe5b9f189da5dd` |
+| Windows 稳定渠道 | [0.1.100](https://meet.babagan.cloud/downloads/clients/windows/0.1.100/BabaganClientSetup-0.1.100.exe)，发布序号 101 | `cc1d4e1859aa884f8a94449855430ce43b07e9b4` |
 | Android 稳定渠道 | [0.1.24](https://meet.babagan.cloud/downloads/clients/android/0.1.24/Babagan.apk)，版本码和发布序号均为 25 | `93127192a57cf47bfc5c006b6cbe5b9f189da5dd` |
 
 杭州主机的安装目录为 `/opt/babagan-web-meeting`。本轮 Web 发布记录位于 `var/releases/update-20261223T101512Z-3100580/release.json`。运行容器的镜像 ID 和 Compose 文件链、`var/releases/current-update.json` 中的 `serviceCommits`、公开站点实际加载的脚本需要相互匹配。仅配置变更可复用镜像，应再查生效环境和单独的配置变更记录。
@@ -26,7 +26,7 @@
 | 视频丢包为零但共享声音短暂中断 | 查看接收端是否已更新至 Windows 0.1.97。记录发生前后的音频丢包、迟到、补偿时长和队列溢出增量。[共享声音连续性复测](../acceptance/meeting-audio-2026-12-22.md) |
 | 先入会后开始共享，画面正常却没有电脑声音 | 两台 Windows 都核对实际运行版本，优先确认接收端已到 0.1.93。检查选源音轨、共享音量和原生输出时间戳。[声音回归记录](../acceptance/meeting-audio-2026-12-16.md) |
 | 手机观看正常，授权后拖动延迟大 | 0.1.92 调整会内远控播放。记录远控状态、输入确认、实际呈现和音频修复窗口。[远控测量](../p2p-interactive-latency.md) |
-| 网卡变化、丢包或有 IPv6 却没直连 | 区分物理网卡、普通 ICE、双方见证通过的地址族和最终候选。Windows 0.1.90 收紧物理接口选择，API 与 Web 另控制质量换路。[增强协商](../p2p-punch-signaling.md) |
+| 网卡变化、丢包或有 IPv6 却没直连 | Windows 0.1.100 修复仅有 ULA 时的 IPv6 绑定、STUN 选择和公网端口验证。区分普通 ICE、双方见证通过的地址族和最终候选。[验收范围](../acceptance/windows-ipv6-2026-12-25.md) · [增强协商](../p2p-punch-signaling.md) |
 | 麦克风杂音或静音恢复 | 0.1.91 对应网页引入本地 RNNoise，检查 Worklet、WASM 和原生回退。共享声音走独立路径。[音频实现](../03-implementation-specification.md#71-音频) |
 | 已安装高权限服务，与客户端版本号不同 | 按服务组件修订值、安装回执和运行状态核实是否需升级。[客户端发布](client-releases.md#当前版本与安装) |
 
