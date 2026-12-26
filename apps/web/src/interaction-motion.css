@@ -1,0 +1,109 @@
+/* Keep hit targets, the video surface and native cutout geometry stationary.
+   The existing drawers and popovers own their own enter/exit timelines. */
+@keyframes feedback-arrive {
+  from { opacity: .45; translate: 0 6px; }
+  to { opacity: 1; translate: 0 0; }
+}
+@keyframes feedback-settle {
+  from { scale: .72; }
+  65% { scale: 1.12; }
+  to { scale: 1; }
+}
+@keyframes feedback-dot {
+  40% { translate: 0 -4px; }
+}
+@keyframes feedback-message {
+  from { opacity: .55; scale: .93; }
+  to { opacity: 1; scale: 1; }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  /* Reveal only new entries. Refreshes that keep a row's key don't replay it. */
+  .client-workspace-meeting,
+  .personal-device,
+  .task-surface > form,
+  .device-check-disclosure[open] .device-check,
+  .client-workspace-error,
+  .task-surface [role='alert'] {
+    animation: feedback-arrive var(--motion-enter) var(--ease-out) backwards;
+  }
+  .client-workspace-meeting:nth-child(2) { animation-delay: 35ms; }
+  .client-workspace-meeting:nth-child(3) { animation-delay: 70ms; }
+  .client-workspace-input-icon {
+    transition: rotate var(--motion-enter) var(--ease-spring), color var(--motion-quick) var(--ease-out);
+  }
+  .client-workspace-input-box:focus-within .client-workspace-input-icon {
+    rotate: -32deg;
+    color: var(--accent-strong);
+  }
+  .client-workspace-input-box:has([aria-invalid='true']) .client-workspace-input-icon {
+    rotate: 0deg;
+    color: var(--danger);
+  }
+
+  /* Respond to the confirmed state, never a pending permission request. */
+  .meeting-action-microphone .meeting-action-icon svg,
+  .meeting-action-share[data-active='true'] .meeting-action-icon,
+  .meeting-topbar-action[aria-pressed='true'] > svg,
+  .participant-list .participant-detail[data-sharing] > svg,
+  .chat-unread,
+  .remote-control-badge,
+  .remote-control-toolbar-button:is([aria-expanded='true'], [aria-pressed='true']) svg,
+  .screen-stage-pip-placeholder > svg {
+    animation: feedback-settle var(--motion-enter) var(--ease-out);
+  }
+  .meeting-settings-advanced > summary svg { transition: rotate var(--motion-enter) var(--ease-out); }
+  .participant-list .participant-microphone { transition: color var(--motion-quick) var(--ease-out); }
+  .participant-list li,
+  .chat-header,
+  .chat-composer,
+  .chat-preview,
+  .chat-latest,
+  .remote-control-keyboard .remote-control-actions,
+  .remote-control-feedback {
+    animation: feedback-arrive var(--motion-enter) var(--ease-out);
+  }
+  .chat-composer {
+    transition: border-color var(--motion-quick) var(--ease-out), box-shadow var(--motion-quick) var(--ease-out);
+  }
+  .chat-row:last-child .chat-bubble {
+    transform-origin: left top;
+    animation: feedback-message var(--motion-enter) var(--ease-out);
+  }
+  .chat-row[data-self]:last-child .chat-bubble { transform-origin: right top; }
+  .chat-lightbox[open] img { animation: feedback-message var(--motion-enter) var(--ease-out); }
+
+  /* The icons lead the action while the buttons keep their press feedback. */
+  .app-nav-item .app-nav-label,
+  .client-workspace-join-button svg,
+  .client-workspace-create-button svg,
+  .client-workspace-icon-button svg,
+  .personal-connect-button svg,
+  .meeting-menu-chevron,
+  .meeting-action-share .meeting-action-icon,
+  .meeting-topbar-action > svg,
+  .screen-stage-tools button svg,
+  .remote-control-toolbar-button svg,
+  .chat-tools button svg {
+    transition: translate var(--motion-enter) var(--ease-spring), rotate var(--motion-enter) var(--ease-out),
+      scale var(--motion-enter) var(--ease-spring);
+  }
+  @media (hover: hover) and (pointer: fine) {
+    @media (min-width: 820px) {
+      .app-nav-item:hover:not(.active) .app-nav-label { translate: 3px 0; }
+    }
+    :is(.client-workspace-join-button, .personal-connect-button):enabled:hover svg,
+    .meeting-menu-row:hover .meeting-menu-chevron { translate: 3px 0; }
+    .client-workspace-create-button:not(:disabled):hover svg { rotate: 90deg; }
+    .client-workspace-icon-button:enabled:hover svg { rotate: 70deg; }
+    .meeting-topbar-action:hover .lucide-settings { rotate: 32deg; }
+    .meeting-action-share:enabled:hover .meeting-action-icon,
+    .remote-control-toolbar-button:enabled:hover svg { translate: 0 -2px; }
+    .screen-stage-fullscreen:enabled:hover svg { scale: 1.15; }
+    .screen-stage-pip:enabled:hover svg { translate: 1px 1px; scale: .9; }
+    .chat-tools button[type='submit']:enabled:hover svg { translate: 2px -2px; }
+    .meeting-action-more:hover circle { animation: feedback-dot 260ms var(--ease-out); }
+    .meeting-action-more:hover circle[cx='12'] { animation-delay: 45ms; }
+    .meeting-action-more:hover circle[cx='19'] { animation-delay: 90ms; }
+  }
+}

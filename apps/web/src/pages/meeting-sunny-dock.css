@@ -171,6 +171,7 @@
 
 .meeting-room.meeting-room .meeting-controls .meeting-split-share[data-active='false'] > button:hover:not(:disabled),
 .meeting-room.meeting-room .meeting-controls .meeting-primary-actions > .meeting-action-more:hover:not(:disabled),
+.meeting-room.meeting-room .meeting-controls .meeting-primary-actions > .meeting-action-more[aria-expanded='true'],
 .meeting-room.meeting-room .meeting-controls .meeting-action-chevron[aria-expanded='true']:not([data-active='true']) {
   background: var(--bg-apricot);
   color: var(--accent-strong);
@@ -195,6 +196,12 @@
   color: var(--on-accent);
 }
 
+.meeting-room {
+  /* The exit fits within both presence windows (180 ms and 200 ms). */
+  --dock-enter: 300ms cubic-bezier(.24,.04,.12,1);
+  --dock-exit: 160ms cubic-bezier(.4,0,.68,.38);
+}
+
 .meeting-room.meeting-room .meeting-controls .meeting-quick-popover {
   position: fixed;
   inset: auto;
@@ -210,20 +217,40 @@
   box-shadow: var(--shadow-md);
   background-clip: padding-box;
   isolation: isolate;
-  scale: 1;
-  transition: opacity 165ms ease-out, translate 220ms cubic-bezier(.2,.75,.25,1), scale 220ms cubic-bezier(.2,.75,.25,1);
+  --panel-travel: 16px;
 }
 
-.meeting-room.meeting-room .meeting-controls .meeting-quick-popover[data-state='exiting'] {
-  translate: 0 9px;
-  scale: .98;
-  transition-duration: 155ms;
+/* The desktop dialog is centered by transform: translate(-50%, -50%).
+   Scaling from its untransformed origin preserves that horizontal center. */
+.meeting-room .meeting-more-panel {
+  --panel-travel: 28px;
+  transform-origin: 0 0;
+}
+.meeting-room .meeting-more-panel .meeting-drawer-body > * { animation: none; }
+@media (max-width: 520px) {
+  .meeting-room .meeting-more-panel {
+    --panel-travel: 36px;
+    transform-origin: center bottom;
+  }
+}
+
+.meeting-room.meeting-room :is(.meeting-quick-popover, .meeting-more-panel)[data-state] {
+  opacity: 1;
+  translate: 0 0;
+  scale: 1;
+  transition: opacity 180ms var(--ease-out), translate var(--dock-enter), scale var(--dock-enter);
+}
+.meeting-room.meeting-room :is(.meeting-quick-popover, .meeting-more-panel)[data-state='exiting'] {
+  opacity: 0;
+  translate: 0 var(--panel-travel);
+  scale: .96;
+  transition: opacity var(--dock-exit), translate var(--dock-exit), scale var(--dock-exit);
 }
 @starting-style {
-  .meeting-room.meeting-room .meeting-controls .meeting-quick-popover[data-state='open'] {
+  .meeting-room.meeting-room :is(.meeting-quick-popover, .meeting-more-panel)[data-state='open'] {
     opacity: 0;
-    translate: 0 12px;
-    scale: .975;
+    translate: 0 var(--panel-travel);
+    scale: .96;
   }
 }
 
@@ -234,25 +261,29 @@
   inherits: false;
   initial-value: 1;
 }
-.meeting-room.meeting-room:has(.screen-stage[data-native-playback]) .meeting-controls .meeting-quick-popover[data-state] {
+.meeting-room.meeting-room:has(.screen-stage[data-native-playback]) :is(.meeting-quick-popover, .meeting-more-panel)[data-state] {
   opacity: 1;
   translate: none;
   scale: none;
   --meeting-panel-open: 1;
   clip-path: inset(calc(100% - var(--meeting-panel-open) * 100%) 0 0 round 18px);
-  transition: --meeting-panel-open 230ms cubic-bezier(.2,.72,.22,1);
+  transition: --meeting-panel-open var(--dock-enter);
 }
-.meeting-room.meeting-room:has(.screen-stage[data-native-playback]) .meeting-controls .meeting-quick-popover[data-state='exiting'] {
+.meeting-room.meeting-room:has(.screen-stage[data-native-playback]) :is(.meeting-quick-popover, .meeting-more-panel)[data-state='exiting'] {
   --meeting-panel-open: 0;
-  transition: --meeting-panel-open 165ms cubic-bezier(.4,0,.7,.4);
+  transition: --meeting-panel-open var(--dock-exit);
 }
 @starting-style {
-  .meeting-room.meeting-room:has(.screen-stage[data-native-playback]) .meeting-controls .meeting-quick-popover[data-state='open'] {
+  .meeting-room.meeting-room:has(.screen-stage[data-native-playback]) :is(.meeting-quick-popover, .meeting-more-panel)[data-state='open'] {
     --meeting-panel-open: 0;
   }
 }
 @media (prefers-reduced-motion: reduce) {
-  .meeting-room.meeting-room .meeting-controls .meeting-quick-popover[data-state] { transition: none; translate: none; }
+  .meeting-room.meeting-room :is(.meeting-quick-popover, .meeting-more-panel)[data-state] {
+    transition: none;
+    translate: none;
+    scale: none;
+  }
 }
 
 @media (max-width: 800px), (max-width: 1000px) and (max-height: 500px) {

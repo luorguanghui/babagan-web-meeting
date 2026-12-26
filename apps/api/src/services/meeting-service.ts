@@ -236,12 +236,14 @@ export class MeetingService {
     });
   }
 
-  async endMeeting(slug: string): Promise<void> {
+  async endMeeting(slug: string, authorize?: () => void): Promise<void> {
     const meeting = this.requireMeeting(slug);
     await this.mutex.runExclusive(meeting.id, async () => {
       const current = this.requireMeeting(slug);
       if (isTerminal(current)) return;
 
+      // A transfer may have committed while this request waited for the room.
+      authorize?.();
       this.end(current, 'ended');
       // The meeting is terminal in the database from this point on. The media
       // close is best-effort here: a slow or failing LiveKit call must never

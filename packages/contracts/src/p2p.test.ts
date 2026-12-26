@@ -61,6 +61,7 @@ describe('P2P signaling contract types', () => {
       | P2pPunchServerMessage
       | { type: 'screen-sfu'; publication: import('./cloudflare-sfu.js').CloudflareSfuPublication | null }
       | { type: 'chat-changed' }
+      | { type: 'host-changed' }
       | { type: 'peer-joined'; peer: { identity: string; nickname: string } }
       | { type: 'peer-network'; peer: { identity: string }; state: 'reconnecting' | 'resumed' }
       | { type: 'peer-left'; peer: { identity: string } }

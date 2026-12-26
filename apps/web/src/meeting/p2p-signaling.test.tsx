@@ -100,6 +100,15 @@ afterEach(() => {
 });
 
 describe('p2p signaling client', () => {
+  it('only accepts a host refresh notification without any embedded identity or permission', async () => {
+    const onHostChanged = vi.fn();
+    const socket = await connectClient(createClient({ ...eventHandlers(), onHostChanged }));
+    socket.message({ type: 'host-changed', hostIdentity: 'participant-1' });
+    expect(onHostChanged).not.toHaveBeenCalled();
+    socket.message({ type: 'host-changed' });
+    expect(onHostChanged).toHaveBeenCalledOnce();
+  });
+
   it('dispatches chat invalidations without accepting embedded content', async () => {
     const onChatChanged = vi.fn();
     const socket = await connectClient(createClient({ ...eventHandlers(), onChatChanged }));

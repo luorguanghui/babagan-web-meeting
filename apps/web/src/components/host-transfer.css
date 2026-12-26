@@ -1,0 +1,258 @@
+.meeting-room .host-change-notice {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: var(--accent-strong);
+  font-size: .8rem;
+  line-height: 1;
+  font-weight: 600;
+}
+
+/* On a phone, let the notice briefly occupy the normal status line. It must
+   neither reflow the title nor displace the video below it. */
+@media (max-width: 640px) {
+  .meeting-room .meeting-room-metadata { position: relative; }
+  .meeting-room .meeting-room-metadata:has(.connection-connected) .host-change-notice {
+    position: absolute;
+    inset-inline: 0;
+    padding-block: 2px;
+    font-size: .75rem;
+    background: var(--canvas);
+  }
+}
+
+.meeting-room .meeting-members-sidebar details.meeting-management {
+  flex: none;
+  margin-inline: 20px;
+  padding-block: 8px 12px;
+}
+
+.meeting-room details.meeting-management > summary {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-height: 44px;
+  padding: 8px 0;
+  font-size: 1rem;
+  color: var(--text-primary);
+  list-style: none;
+}
+
+.meeting-management > summary::-webkit-details-marker { display: none; }
+.meeting-management-action > svg:last-child { margin-left: auto; color: var(--muted); }
+.meeting-management[open] .meeting-management-action > svg:last-child { transform: rotate(180deg); }
+.meeting-management[open] .meeting-management-action > svg:first-child,
+.meeting-room .meeting-management > summary:hover .meeting-management-action { color: var(--accent-strong); }
+
+.host-roster {
+  container-type: inline-size;
+  --action-count: 3;
+  --action-width: 44px;
+}
+
+.host-roster[data-transfer="false"] { --action-count: 2; }
+.host-roster .host-columns,
+.meeting-room .meeting-members-sidebar .host-menu.host-roster li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) repeat(var(--action-count), var(--action-width));
+  align-items: center;
+  gap: 0;
+  padding-block: 8px;
+  border: none;
+}
+
+.host-roster .host-columns {
+  font-size: .75rem;
+  color: var(--text-secondary);
+  line-height: 1.5;
+  padding-block: 6px;
+  text-align: center;
+}
+
+.host-columns span:first-child { text-align: start; }
+.host-menu.host-roster ul { margin: 0; }
+.host-roster .participant-host-actions { display: contents; }
+.host-menu .host-member { display: flex; align-items: center; min-width: 0; gap: 8px; }
+.host-menu .host-member .participant-avatar { width: 32px; height: 32px; font-size: .85rem; }
+.host-menu .host-member .participant-identity { grid-template-columns: minmax(0,1fr); gap: 3px; }
+.host-menu .host-member .participant-name {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  font-size: .875rem;
+  line-height: 1.45;
+  font-weight: 650;
+}
+.host-menu .host-member .participant-name bdi { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.host-menu .host-member .participant-name small { flex: none; font-size: .75rem; color: var(--text-secondary); font-weight: 400; }
+.host-member-state {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  color: var(--text-secondary);
+  font-size: .75rem;
+  line-height: 1.4;
+}
+.host-member-state .participant-microphone { display: flex; }
+.host-menu .host-member-state .participant-host-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: inherit;
+  font-weight: 600;
+  padding: 0;
+  background: transparent;
+  color: var(--accent-strong);
+}
+.host-member-state .host-live { color: var(--accent-strong); font-weight: 600; }
+.host-menu-unified .host-member { grid-column: 1 / 3; }
+
+.host-menu .participant-host-actions button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  justify-self: center;
+  width: 36px;
+  min-height: 36px;
+  padding: 0;
+  border-radius: var(--radius-sm);
+  border: 0;
+  box-shadow: none;
+  background: transparent;
+  color: var(--text-secondary);
+}
+
+.host-menu .participant-host-actions button:hover:not(:disabled),
+.host-menu .participant-host-actions button[aria-expanded="true"] {
+  color: var(--accent-strong);
+  background: var(--bg-apricot);
+  box-shadow: none;
+}
+
+.host-menu .participant-host-actions .host-remove:hover:not(:disabled),
+.host-menu .participant-host-actions .host-remove:focus-visible {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.host-share-track {
+  width: 30px;
+  height: 18px;
+  padding: 2px;
+  background: var(--text-muted);
+  border-radius: var(--radius-pill);
+}
+
+.host-share-track > span {
+  display: grid;
+  place-items: center;
+  width: 14px;
+  height: 14px;
+  background: var(--bg-surface);
+  border-radius: 50%;
+  color: var(--accent-strong);
+  box-shadow: var(--shadow-xs);
+}
+
+.host-share-track svg { opacity: 0; }
+.host-share-switch[aria-pressed="true"] .host-share-track { background: var(--accent-strong); }
+.host-share-switch[aria-pressed="true"] .host-share-track > span { transform: translateX(12px); }
+.host-share-switch[aria-pressed="true"] .host-share-track svg { opacity: 1; }
+.host-menu .host-transfer-trigger[aria-expanded="true"] svg { fill: var(--bg-apricot); transform: rotate(-8deg); }
+
+.host-menu .meeting-end-section {
+  border-top: 1px solid var(--border);
+  padding-top: 14px;
+  margin-top: 12px;
+}
+
+.host-menu .meeting-end-section > button {
+  display: inline-flex;
+  justify-content: center;
+  align-items: center;
+  gap: 8px;
+  font-size: .875rem;
+  border-radius: var(--radius-md);
+}
+
+.host-transfer-confirm {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-rows: 1fr;
+  min-width: 0;
+  scroll-margin-block: 12px;
+}
+
+.host-transfer-inner {
+  min-height: 0;
+  overflow: hidden;
+  padding-inline: 12px;
+  background: var(--surface);
+  border-radius: var(--radius-md);
+  box-shadow: inset 0 0 0 1px var(--border-warm);
+  font-size: .8125rem;
+  color: var(--text-secondary);
+  line-height: 1.55;
+}
+
+.host-transfer-inner p { margin: 4px 0 0; }
+.host-transfer-inner p:first-child { margin-top: 12px; color: var(--text-primary); font-size: .875rem; font-weight: 650; }
+.host-transfer-inner [role="alert"] { color: var(--danger); }
+.host-transfer-buttons { display: flex; flex-wrap: wrap; gap: 8px; margin-block: 12px; }
+.host-transfer-buttons button { flex: 1 0 auto; min-width: 0; max-width: 100%; padding: 8px; font-size: .8125rem; border-radius: var(--radius-sm); }
+
+@container (max-width: 244px) {
+  .host-roster .host-member .participant-avatar { display: none; }
+}
+@container (min-width: 298px) {
+  .host-roster .host-columns, .host-roster li { --action-width: 50px; }
+}
+
+@media (pointer: coarse) {
+  .host-menu .participant-host-actions button { width: 44px; min-height: 44px; }
+  .host-transfer-buttons button { min-height: 44px; }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .host-change-notice,
+  .participant-list .participant-host-badge { animation: host-transfer-reveal var(--motion-page) var(--ease-out); }
+  .meeting-management > summary { transition: color var(--motion-quick) var(--ease-out); }
+  .meeting-management-action > svg:last-child { transition: transform var(--motion-enter) var(--ease-out); }
+  .host-transfer-trigger svg { transition: transform var(--motion-enter) var(--ease-spring); }
+  .host-share-track { transition: background-color var(--motion-quick) var(--ease-out); }
+  .host-share-track > span { transition: transform var(--motion-enter) var(--ease-spring); }
+  .host-share-track svg { transition: opacity var(--motion-quick) var(--ease-out); }
+  .host-transfer-confirm {
+    transition: grid-template-rows var(--motion-enter) var(--ease-out), opacity var(--motion-page) var(--ease-out);
+  }
+  .host-transfer-confirm[data-state="exiting"] {
+    opacity: 0;
+    grid-template-rows: 0fr;
+    transition-duration: var(--motion-page);
+  }
+  @starting-style {
+    .host-transfer-confirm[data-state="open"] { grid-template-rows: 0fr; opacity: 0; }
+  }
+  @supports (interpolate-size: allow-keywords) and selector(details::details-content) {
+    details.meeting-management::details-content {
+      interpolate-size: allow-keywords;
+      overflow: clip;
+      block-size: 0;
+      opacity: 0;
+      transition: block-size var(--motion-enter) var(--ease-out), opacity var(--motion-page) var(--ease-out),
+        content-visibility var(--motion-enter) allow-discrete;
+    }
+    details.meeting-management[open]::details-content {
+      block-size: auto;
+      opacity: 1;
+    }
+  }
+}
+
+@keyframes host-transfer-reveal {
+  from { opacity: 0; transform: translateY(-4px); }
+  to { opacity: 1; transform: none; }
+}

@@ -7,6 +7,9 @@ import {
   OpenMeetingsResponseSchema,
   MAX_OPEN_MEETINGS,
   KickParticipantRequestSchema,
+  HostTransferRequestSchema,
+  type HostTransferRequest,
+  MeetingHostStateSchema,
   MeetingSummarySchema,
   ShareGrantRequestSchema
 } from '@meeting/contracts';
@@ -94,6 +97,34 @@ export function registerMeetingRoutes(app: FastifyInstance, dependencies: {
     return reply.status(204).send();
   });
 
+  app.post('/api/v1/meetings/:slug/host-state', {
+    ...hostOptions(app), schema: { params: SlugParamsSchema, response: { 200: MeetingHostStateSchema } }
+  }, async (request, reply) => {
+    const value = slug(request.params);
+    const member = participantSession(request, value);
+    const state = dependencies.hosts.hostState(member, readMeetingSessionCookie(request, hostCookie, value));
+    reply.header('Cache-Control', 'no-store');
+    if (state.rawHostToken) setHostSessionCookie(reply, state.rawHostToken, value, member.expiresAt);
+    if (state.bound) dependencies.p2p.broadcast(value, { type: 'host-changed' });
+    return { participantIdentity: member.identity, hostIdentity: state.hostIdentity };
+  });
+
+  app.post('/api/v1/meetings/:slug/transfer-host', {
+    ...hostOptions(app), schema: { params: SlugParamsSchema, body: HostTransferRequestSchema }
+  }, async (request, reply) => {
+    const value = slug(request.params);
+    await dependencies.hosts.transferHost(hostSession(request, dependencies.hosts, value), value,
+      participantSession(request, value), (request.body as HostTransferRequest).participantIdentity);
+    dependencies.p2p.broadcast(value, { type: 'host-changed' });
+    return reply.status(204).send();
+  });
+
+  function participantSession(request: FastifyRequest, value: string) {
+    const raw = readMeetingSessionCookie(request, participantCookie, value);
+    if (!raw) throw new SessionAuthenticationError();
+    return dependencies.participants.authenticate(raw, value);
+  }
+
   app.post('/api/v1/meetings/:slug/end', hostOptions(app), async (request, reply) => {
     const value = slug(request.params);
     await dependencies.hosts.endMeeting(hostSession(request, dependencies.hosts, value), value);
@@ -177,8 +208,7 @@ function hostSession(
   slugValue: string
 ) {
   const raw = readMeetingSessionCookie(request, hostCookie, slugValue);
-  if (!raw) throw new SessionAuthenticationError();
-  return hosts.authenticate(raw, slugValue);
+  return hosts.authenticate(raw, slugValue, readMeetingSessionCookie(request, participantCookie, slugValue));
 }
 
 function slug(params: unknown): string {

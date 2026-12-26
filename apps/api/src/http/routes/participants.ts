@@ -14,6 +14,7 @@ import type { MeetingService } from '../../services/meeting-service.js';
 import type { HostApplicationService } from '../../services/host-application-service.js';
 import type { ParticipantApplicationService } from '../../services/participant-application-service.js';
 import {
+  hostCookie,
   participantCookie,
   readMeetingSessionCookie,
   setParticipantSessionCookie
@@ -34,10 +35,14 @@ export function registerParticipantRoutes(app: FastifyInstance, dependencies: {
     schema: { params: SlugParamsSchema, body: JoinMeetingRequestSchema, response: { 200: JoinMeetingResponseSchema } },
     preHandler: app.rateLimit(meetingPasswordRateLimit())
   }, async (request, reply) => {
-    const result = await dependencies.meetings.joinMeeting(slug(request.params), request.body as {
+    const value = slug(request.params);
+    const result = await dependencies.meetings.joinMeeting(value, request.body as {
       nickname: string; meetingPassword?: string;
     });
-    setParticipantSessionCookie(reply, result.participantSessionToken, slug(request.params), result.meetingExpiresAt);
+    setParticipantSessionCookie(reply, result.participantSessionToken, value, result.meetingExpiresAt);
+    if (dependencies.hosts.bindOnJoin(readMeetingSessionCookie(request, hostCookie, value), value, result.participantIdentity)) {
+      dependencies.p2p.broadcast(value, { type: 'host-changed' });
+    }
     return {
       participantIdentity: result.participantIdentity,
       participantName: result.participantName,

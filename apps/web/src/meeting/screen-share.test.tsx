@@ -252,6 +252,57 @@ describe('controlled browser screen sharing', () => {
     expect(controls).toHaveClass('meeting-control-dock');
   });
 
+  it('moves the host badge and controls in place and restores them after a missed handoff on reconnect', async () => {
+    const signaling = fakeSignalingClient();
+    const controller = meetingController({ participants: [
+      { identity: 'participant-1', name: 'Ada', isLocal: true, microphoneEnabled: true, isSharing: false },
+      { identity: 'participant-2', name: 'Ben', isLocal: false, microphoneEnabled: false, isSharing: false }
+    ] });
+    let hostIdentity = 'participant-1';
+    const transferHost = vi.fn(async (_slug: string, to: string) => { hostIdentity = to; });
+    renderP2pRoom({ controller, createSignalingClient: signaling.factory, meetingApi: {
+      ...unauthorizedMeetingApi(), transferHost,
+      getHostState: async () => ({ participantIdentity: 'participant-1', hostIdentity })
+    } });
+    await userEvent.click(screen.getByText('Meeting management'));
+    await userEvent.click(await screen.findByRole('button', { name: 'Transfer host to Ben' }));
+    await userEvent.click(screen.getByRole('button', { name: 'Confirm transfer' }));
+    expect(transferHost).toHaveBeenCalledWith('meeting-slug', 'participant-2');
+    expect(screen.queryByRole('heading', { name: 'Host controls' })).not.toBeInTheDocument();
+    expect(screen.getByText('Ben is now the host.')).toBeVisible();
+    expect(screen.getByText('Meeting management').closest('details')).not.toHaveAttribute('open');
+    expect(screen.getAllByText('Host')).toHaveLength(1);
+    expect(screen.getByText('Host').closest('li')).toHaveTextContent('Ben');
+    expect(screen.getByRole('button', { name: 'Share screen' })).toBeDisabled();
+    hostIdentity = 'participant-1';
+    await act(async () => signaling.welcome([]));
+    await userEvent.click(screen.getByText('Meeting management'));
+    expect(await screen.findByRole('heading', { name: 'Host controls' })).toBeVisible();
+    const controls = screen.getByRole('region', { name: 'Host controls' });
+    expect(within(controls).getByText('Host').closest('li')).toHaveTextContent('Ada');
+    expect(screen.getByText('You are now the host.')).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Share screen' })).toBeEnabled();
+    expect(controller.connect).toHaveBeenCalledOnce();
+    expect(controller.disconnect).not.toHaveBeenCalled();
+    expect(signaling.client.close).not.toHaveBeenCalled();
+  });
+
+  it('does not restore host controls from a late stale reply after a host change', async () => {
+    const signaling = fakeSignalingClient();
+    const old = deferred<{ participantIdentity: string; hostIdentity: string }>();
+    const getHostState = vi.fn().mockReturnValueOnce(old.promise)
+      .mockResolvedValue({ participantIdentity: 'participant-1', hostIdentity: 'participant-2' });
+    renderP2pRoom({ createSignalingClient: signaling.factory, meetingApi: {
+      ...authorizedMeetingApi(), getHostState, adminEnd: vi.fn()
+    } });
+    await userEvent.click(screen.getByText('Meeting management'));
+    await act(async () => signaling.hostChanged());
+    await screen.findByLabelText('Admin password to end meeting');
+    await act(async () => old.resolve({ participantIdentity: 'participant-1', hostIdentity: 'participant-1' }));
+    expect(screen.queryByRole('heading', { name: 'Host controls' })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Share screen' })).toBeDisabled();
+  });
+
   it('shows admin-password termination only after host authorization is rejected', async () => {
     const adminEnd = vi.fn(async () => undefined);
     render(<MeetingRoomPage
@@ -3333,6 +3384,7 @@ function fakeSignalingClient() {
       return client;
     },
     welcome: (peers: Peer[]) => wiring.events?.onWelcome(peers),
+    hostChanged: () => wiring.events?.onHostChanged?.(),
     peerJoined: (peer: Peer) => wiring.events?.onPeerJoined(peer),
     peerLeft: (identity: string) => wiring.events?.onPeerLeft({ identity }),
     offer: (from: string, sdp: string, generation?: string, turnProvider?: 'coturn') =>

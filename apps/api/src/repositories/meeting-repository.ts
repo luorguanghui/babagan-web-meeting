@@ -28,6 +28,9 @@ export interface MeetingRepository {
   deleteReservation(identity: string): void;
   createHostSession(value: HostSession): void;
   findHostSessionByTokenHash(tokenHash: string, now: number): HostSession | null;
+  currentHostSession(meetingId: string, now: number): HostSession | null;
+  bindHostParticipant(hostId: string, identity: string): void;
+  setHostTokenHash(hostId: string, tokenHash: string): void;
   revokeHostSessionsForMeeting(meetingId: string, at: number): void;
   upsertParticipantSession(value: ParticipantSession): void;
   findParticipantSessionByTokenHash(tokenHash: string, now: number): ParticipantSession | null;

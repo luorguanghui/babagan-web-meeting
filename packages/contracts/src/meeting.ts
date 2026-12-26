@@ -161,6 +161,17 @@ export const ShareGrantRequestSchema = Type.Object({
 
 export type ShareGrantRequest = Static<typeof ShareGrantRequestSchema>;
 
+export const HostTransferRequestSchema = Type.Object({
+  participantIdentity: Type.String({ minLength: 1, maxLength: 256 })
+}, { additionalProperties: false });
+export type HostTransferRequest = Static<typeof HostTransferRequestSchema>;
+
+export const MeetingHostStateSchema = Type.Object({
+  participantIdentity: Type.String({ minLength: 1, maxLength: 256 }),
+  hostIdentity: Type.Union([Type.String({ minLength: 1, maxLength: 256 }), Type.Null()])
+}, { additionalProperties: false });
+export type MeetingHostState = Static<typeof MeetingHostStateSchema>;
+
 export const ApiErrorResponseSchema = Type.Object({
   error: Type.Object({
     code: ApiErrorCodeSchema,

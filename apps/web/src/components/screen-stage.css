@@ -105,26 +105,92 @@
   border: 0;
   background: #171b19;
 }
-.screen-stage .screen-stage-fullscreen-exit {
+/* Viewing tools share a single native cutout. A control grant replaces this
+   group with the existing input surface and its dedicated touch toolbar. */
+.screen-stage .screen-viewer-controls {
+  --viewer-size: 36px;
+  --viewer-gap: 12px;
   position: absolute;
-  top: max(10px, env(safe-area-inset-top));
-  right: max(10px, env(safe-area-inset-right));
+  inset: calc(var(--viewer-gap) + env(safe-area-inset-top, 0px))
+    calc(var(--viewer-gap) + env(safe-area-inset-right, 0px)) auto auto;
   z-index: 4;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  border-radius: 14px;
+  color: #fff;
+  background: rgb(25 25 27 / 72%);
+  box-shadow: inset 0 0 0 1px #ffffff24, 0 2px 8px #10101014;
+  transition: opacity 150ms var(--ease-out), translate 210ms var(--ease-out), visibility 0s;
+}
+.screen-stage .screen-viewer-controls[data-touch] {
+  --viewer-size: 44px;
+  --viewer-gap: 10px;
+}
+.screen-stage .screen-viewer-controls[data-state="idle"] {
+  opacity: 0;
+  translate: 10px 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition: opacity 180ms ease-in, translate 190ms cubic-bezier(.4,0,.9,.6), visibility 0s 190ms;
+}
+.screen-stage[data-native-playback] .screen-viewer-controls {
+  background: #29292c;
+  box-shadow: inset 0 0 0 1px #ffffff24;
+}
+/* Native video cannot blend through a cutout. Slide it off the display. */
+.screen-stage[data-native-playback] .screen-viewer-controls[data-state="idle"] {
+  translate: calc(100% + var(--viewer-gap) + env(safe-area-inset-right, 0px)) 0;
+  opacity: 1;
+}
+.screen-viewer-request { display: contents; }
+.screen-viewer-request button > span { display: none; }
+.screen-stage .screen-viewer-controls button {
   display: grid;
   place-items: center;
-  width: 44px;
-  height: 44px;
-  min-height: 44px;
+  position: relative;
+  width: var(--viewer-size);
+  height: var(--viewer-size);
+  min-height: var(--viewer-size);
   padding: 0;
-  border: 1px solid var(--border);
-  border-radius: 12px;
-  color: var(--text-primary);
-  background: var(--bg-surface);
-  box-shadow: 0 2px 10px #221b1626;
+  border: 0;
+  border-radius: 13px;
+  color: inherit;
+  background: transparent;
+  box-shadow: none;
+  touch-action: manipulation;
 }
-.screen-stage .screen-stage-fullscreen-exit:hover:not(:disabled) {
-  color: var(--accent-strong);
-  background: var(--bg-apricot);
-  box-shadow: var(--shadow-sm);
+.screen-viewer-request button::before {
+  content: "";
+  position: absolute;
+  inset: 0 9px auto;
+  height: 1px;
+  background: #ffffff3d;
 }
-.screen-stage .screen-stage-fullscreen-exit:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+.screen-stage .screen-viewer-controls button:is(:hover, :focus-visible):not(:disabled) {
+  background: #ffffff20;
+  color: #fff;
+  box-shadow: none;
+}
+.screen-stage .screen-viewer-controls button:focus-visible {
+  outline: 2px solid #ffbc8c;
+  outline-offset: -3px;
+}
+.screen-viewer-request > [role="status"] {
+  position: absolute;
+  inset: auto calc(100% + 8px) 0 auto;
+  margin: 0;
+  padding: 8px 12px;
+  width: max-content;
+  max-width: min(17rem, calc(100dvw - var(--viewer-size) - 40px - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px)));
+  border-radius: 10px;
+  background: #29292c;
+  color: white;
+  font-size: 13px;
+  line-height: 1.45;
+  pointer-events: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  .screen-stage .screen-viewer-controls,
+  .screen-stage .screen-viewer-controls[data-state="idle"] { transition: none; }
+}

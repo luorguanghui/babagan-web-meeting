@@ -26,6 +26,7 @@ export interface NewMeetingRecord {
 }
 
 export interface HostSession {
+  participantIdentity?: string | null;
   id: string;
   meetingId: string;
   tokenHash: string;

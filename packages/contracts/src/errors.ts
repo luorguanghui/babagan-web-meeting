@@ -9,6 +9,7 @@ export const ApiErrorCodeSchema = Type.Union([
   Type.Literal('ADMIN_AUTH_FAILED'),
   Type.Literal('SHARE_ALREADY_ACTIVE'),
   Type.Literal('SHARE_NOT_AUTHORIZED'),
+  Type.Literal('HOST_TRANSFER_UNAVAILABLE'),
   Type.Literal('UNSUPPORTED_CLIENT'),
   Type.Literal('RATE_LIMITED'),
   Type.Literal('MEDIA_SERVICE_UNAVAILABLE'),

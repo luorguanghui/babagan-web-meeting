@@ -1,5 +1,7 @@
 import {
   RefreshParticipantTokenResponseSchema,
+  MeetingHostStateSchema,
+  type MeetingHostState,
   P2P_ICE_NEGOTIATION_MAX_MS,
   type P2pTurnProvider,
   type JoinMeetingResponse,
@@ -10,7 +12,7 @@ import {
   type ScreenShareQuality
 } from '@meeting/contracts';
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
-import { X } from 'lucide-react';
+import { ChevronDown, SlidersHorizontal, X } from 'lucide-react';
 import { useAndroidAudioRoutes } from '../client/android-audio-routes.js';
 import { readScreenBitrate, saveScreenBitrate } from '../meeting/screen-bitrate-preference.js';
 
@@ -23,13 +25,14 @@ import './meeting-sunny-dock.css';
 import { MeetingChat } from '../components/meeting-chat.js';
 import { AdminEndMeetingForm } from '../components/admin-end-meeting-form.js';
 import { HostMenu } from '../components/host-menu.js';
+import { useMeetingHost, type HostApi } from '../meeting/use-meeting-host.js';
 import { ConnectionBanner } from '../components/connection-banner.js';
 import { MeetingControls, MeetingSettings, type MeetingControlsProps } from '../components/meeting-controls.js';
 import { MeetingDrawer, type MeetingPanel } from '../components/meeting-drawer.js';
 import { useAppBack } from '../components/use-app-back.js';
 import { MeetingMenu, type MeetingMenuAction } from '../components/meeting-menu.js';
 import { MeetingTopBar } from '../components/meeting-top-bar.js';
-import { ParticipantList } from '../components/participant-list.js';
+import { ParticipantHeading, ParticipantList } from '../components/participant-list.js';
 import { MeetingBrandNote } from '../components/meeting-brand-note.js';
 import { ScreenStage } from '../components/screen-stage.js';
 import { RemoteControlHostNotice, useRemoteCursorResetAck } from '../components/remote-control.js';
@@ -131,8 +134,7 @@ export interface MeetingRoomPageProps {
   onTerminal?: (reason: 'ended' | 'expired' | 'rejoin-required') => void;
 }
 
-export interface MeetingRoomApi {
-  authorizeHost(slug: string): Promise<void>;
+export interface MeetingRoomApi extends HostApi {
   verifyParticipantShare(slug: string): Promise<void>;
   grantShare(slug: string, identity: string): Promise<void>;
   releaseOwnShare(slug: string): Promise<void>;
@@ -142,7 +144,6 @@ export interface MeetingRoomApi {
   adminEnd?(slug: string, adminPassword: string): Promise<void>;
 }
 
-type HostAuthorizationState = 'unknown' | 'authorized' | 'unauthorized';
 type RequestedIceTurnProvider = 'auto' | P2pTurnProvider;
 const transportModeKeys: Record<ScreenTransportMode, MessageKey> = {
   'cloudflare-sfu': 'screenTransport.cloudflareSfu', 'cloudflare-moq': 'screenTransport.cloudflareMoq', p2p: 'screenTransport.p2p', turn: 'screenTransport.turn', sfu: 'screenTransport.sfu', mixed: 'screenTransport.mixed',
@@ -163,6 +164,13 @@ async function defaultListDevices(): Promise<MediaDeviceInfo[]> {
 }
 
 const defaultMeetingApi: MeetingRoomApi = {
+  getHostState: slug => apiRequest<MeetingHostState>(
+    `/meetings/${encodeURIComponent(slug)}/host-state`, MeetingHostStateSchema,
+    { method: 'POST', signal: requestTimeoutSignal() }
+  ),
+  transferHost: (slug, identity) => noContent(
+    `/meetings/${encodeURIComponent(slug)}/transfer-host`, 'POST', { participantIdentity: identity }, requestTimeoutSignal()
+  ),
   authorizeHost: (slug) => noContent(`/meetings/${encodeURIComponent(slug)}/host-session`, 'GET', undefined, requestTimeoutSignal()),
   async verifyParticipantShare(slug) {
     const response = await apiRequest<RefreshParticipantTokenResponse>(
@@ -235,7 +243,7 @@ export function MeetingRoomPage({
   onLeft,
   onTerminal
 }: MeetingRoomPageProps) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const { host: clientHost, info: clientInfo } = useClientHost();
   const androidMaxFrameRate = clientInfo?.maxScreenFrameRate ?? 30;
   const androidMaxFrameRateRef = useRef(androidMaxFrameRate);
@@ -278,7 +286,7 @@ export function MeetingRoomPage({
   const [meetingPanel, setMeetingPanel] = useState<MeetingPanel>(null);
   const [membersExpanded, setMembersExpanded] = useState(false);
   const [chatOpen, setChatOpen] = useState(false);
-  const [chatSignaling, setChatSignaling] = useState(false);
+  const [signalingConnected, setSignalingConnected] = useState(false);
   const [chatRevision, setChatRevision] = useState(0);
   const [unread, setUnread] = useState(0);
   const chatButton = useRef<HTMLButtonElement>(null);
@@ -310,9 +318,17 @@ export function MeetingRoomPage({
   const [online, setOnline] = useState(() => navigator.onLine);
   const [leaving, setLeaving] = useState(false);
   const leaveStarted = useRef(false);
-  const [hostAuthorization, setHostAuthorization] = useState<HostAuthorizationState>('unknown');
+  const {
+    authorization: hostAuthorization, authorizedRef: hostAuthorizedRef, authorizeHost,
+    refresh: refreshHost, hostIdentity, transferHost, announcement: hostAnnouncement
+  } = useMeetingHost(meetingApi, slug, join.participantIdentity,
+    sessionActive && reconnectState.kind !== 'terminal' && reconnectState.kind !== 'rejoin-required', signalingConnected);
   const hostAuthorized = hostAuthorization === 'authorized';
-  const hostAuthorizedRef = useRef(false);
+  const wasHost = useRef(false);
+  useEffect(() => {
+    if (wasHost.current && !hostAuthorized && membersSidebarRef.current) membersSidebarRef.current.scrollTop = 0;
+    wasHost.current = hostAuthorized;
+  }, [hostAuthorized]);
   const [nativeCaptureConnection] = useState(() => readNativeCaptureConnection());
   const [screenCodec, setScreenCodec] = useState<ScreenShareCodec>(nativeCaptureConnection || isAndroidClient || isWindowsClient ? 'auto' : 'h264');
   const [nativeCaptureEnabled, setNativeCaptureEnabled] = useState(Boolean(nativeCaptureConnection) || isAndroidClient || isWindowsClient);
@@ -424,7 +440,6 @@ export function MeetingRoomPage({
   const [systemAudioDecision, setSystemAudioDecision] = useState<{ displaySurface: string }>();
   const audioDecisionPresence = useExitPresence(systemAudioDecision ?? null, 200);
   const systemAudioDecisionResolver = useRef<((choice: UnrestrictedSystemAudioChoice) => void) | undefined>(undefined);
-  const authorizeHost = useCallback(() => meetingApi.authorizeHost(slug), [meetingApi, slug]);
   const requestMeetingIceServers = useCallback(async (
     requestedProvider: RequestedIceTurnProvider = 'auto'
   ): Promise<P2pIceServerConfiguration> => {
@@ -448,30 +463,6 @@ export function MeetingRoomPage({
   const { publish: publishMoq, stop: stopMoq, getStatsSession: getMoqStatsSession } = moq;
   const [cfReadyStream, setCfReadyStream] = useState<MediaStream>();
   const cfRef = useRef(cf); cfRef.current = cf;
-  useEffect(() => {
-    let active = true;
-    let retry: ReturnType<typeof setTimeout> | undefined;
-    const delays = [500, 2000];
-    hostAuthorizedRef.current = false;
-    setHostAuthorization('unknown');
-    const check = async () => {
-      try {
-        await authorizeHost();
-        if (!active) return;
-        hostAuthorizedRef.current = true;
-        setHostAuthorization('authorized');
-      } catch (error) {
-        if (!active) return;
-        const transient = error instanceof ApiRequestError
-          ? error.status >= 500 || error.status === 408
-          : error instanceof TypeError || (error instanceof DOMException && error.name === 'TimeoutError');
-        if (transient && delays.length) retry = setTimeout(check, delays.shift());
-        else setHostAuthorization('unauthorized');
-      }
-    };
-    void check();
-    return () => { active = false; clearTimeout(retry); };
-  }, [authorizeHost]);
   const chooseUnrestrictedSystemAudio = useCallback((context: { displaySurface: string }) => new Promise<UnrestrictedSystemAudioChoice>((resolve) => {
     systemAudioDecisionResolver.current = resolve;
     setSystemAudioDecision(context);
@@ -1016,12 +1007,14 @@ export function MeetingRoomPage({
           void screenShareRef.current?.stop();
         }
       },
+      onHostChanged: refreshHost,
       onChatChanged: () => {
         if (chatVisible.current) setChatRevision(n => n + 1);
         else setUnread(n => Math.min(100, n + 1));
       },
       onWelcome: (peers) => {
-        setChatSignaling(true);
+        if (meetingApi.getHostState) refreshHost();
+        setSignalingConnected(true);
         if (chatVisible.current) setChatRevision(n => n + 1);
         if (peers.some(peer => peer.identity === missingSharerIdentity)) cancelMissingSharer();
         if (cfRelayRequestedRef.current) signaling.sendScreenTransport('peer');
@@ -1049,7 +1042,7 @@ export function MeetingRoomPage({
         hybridShareRef.current?.viewerRosterChanged(true);
       },
       onDisconnected: () => {
-        setChatSignaling(false);
+        setSignalingConnected(false);
         signalingAvailable = false;
         cancelRemoteControlRetry();
         remoteHost.setSignalingAvailable(false);
@@ -1112,7 +1105,7 @@ export function MeetingRoomPage({
       p2pShareUnsubscribeRef.current = undefined;
       signaling.close();
     };
-  }, [cancelRemoteControlRetry, controller, createSignalingClient, join.participantIdentity, p2pStats, remoteHost, remoteViewer, requestMeetingIceServers, slug]);
+  }, [cancelRemoteControlRetry, controller, createSignalingClient, join.participantIdentity, p2pStats, remoteHost, remoteViewer, requestMeetingIceServers, slug, refreshHost, meetingApi]);
 
   useEffect(() => {
     void controller.setRemoteScreenShareSubscribed(!cf.sourceIdentity && viewerTransportPreference === 'sfu').catch(() => undefined);
@@ -1327,6 +1320,7 @@ export function MeetingRoomPage({
       ? participant.identity === activeSharer.identity : participant.isSharing
   }));
   const hostParticipants: Array<ParticipantSummary & { isLocal: boolean; microphoneEnabled: boolean }> = displayParticipants;
+  const announcedHost = hostAnnouncement && displayParticipants.find(p => p.identity === hostAnnouncement)?.name;
   const handleStageSourceReady = useCallback(() => {
     if (screenState.stream) return;
     if (cf.publication && cf.stream && !cf.recovering) {
@@ -1620,6 +1614,8 @@ export function MeetingRoomPage({
 
   return <main className={`meeting-room${hasActiveScreenShare ? ' meeting-room-sharing' : ''}`} data-panel={meetingPanel ?? undefined} data-displayed-panel={displayedPanel} data-members-expanded={membersExpanded || chatOpen || undefined} data-chat-open={chatOpen || undefined}>
     <MeetingTopBar
+      hostNotice={hostAnnouncement ? (hostAnnouncement === join.participantIdentity
+        ? t('host.youAreHost') : announcedHost ? t('host.transferredTo', { name: announcedHost }) : t('host.transferred')) : undefined}
       title={meetingName || t('room.heading', { name: join.participantName })}
       connection={<ConnectionBanner state={reconnectState} connection={state.connection} online={online} rateLimited={reconnectRateLimited} />}
       transportLabel={screenTransportLabel}
@@ -1716,6 +1712,7 @@ export function MeetingRoomPage({
       {clientHost && <div className="meeting-client-status"><ClientUpdateStatus />{isAndroidClient && <p>{t(clientInfo?.systemAudio ? 'client.androidDeviceAudioHint' : 'client.androidAudioHint')}</p>}</div>}
       <p className="meeting-settings-callout">{t('room.settingsHint')}</p></MeetingDrawer>}
     {displayedPanel === 'more' && <MeetingDrawer
+      morePanel
       modal={false}
       exiting={panelPresence.exiting}
       title={t('controls.more')}
@@ -1756,17 +1753,28 @@ export function MeetingRoomPage({
         </section>
       </div>
       {sessionActive && <MeetingChat key={join.participantIdentity} slug={slug} identity={join.participantIdentity}
-        open={chatOpen} signaling={chatSignaling} revision={chatRevision} onClose={closeChat} />}
+        open={chatOpen} signaling={signalingConnected} revision={chatRevision} onClose={closeChat} />}
       <aside hidden={chatOpen} ref={membersSidebarRef} tabIndex={-1} className="meeting-members-sidebar" aria-label={t('participants.label')}>
         <button type="button" className="meeting-members-close" aria-label={t('controls.closePanel')} onClick={() => { setMembersExpanded(false); participantButtonRef.current?.focus(); }}><X size={20} aria-hidden="true" /></button>
-        <ParticipantList participants={displayParticipants} localHostIdentity={hostAuthorized ? join.participantIdentity : undefined} />
-        <details className="meeting-management">
-          <summary>{t('room.management')}</summary>
+        {!hostAuthorized && <ParticipantList participants={displayParticipants} hostIdentity={hostIdentity} />}
+        {/* A change of authority must not animate the next role's controls
+            inside the old open disclosure, even for one frame. */}
+        <details key={hostAuthorized ? 'host' : 'member'} className="meeting-management" data-host={hostAuthorized || undefined}>
+          <summary>
+            {hostAuthorized && <ParticipantHeading count={displayParticipants.length} compact />}
+            <span className="meeting-management-action" title={t('room.management')}>
+              <SlidersHorizontal size={16} aria-hidden="true" />
+              <span className={hostAuthorized && locale === 'en' ? 'sr-only' : undefined}>{t('room.management')}</span>
+              {hostAuthorized && locale === 'en' && <span aria-hidden="true">{t('room.manageShort')}</span>}
+              <ChevronDown size={15} aria-hidden="true" />
+            </span>
+          </summary>
           {hostAuthorized ? <>
         <HostMenu
           participants={hostParticipants}
           authorizeHost={authorizeHost}
           authorized={hostAuthorized}
+          onTransferHost={transferHost}
           onGrantShare={(identity) => meetingApi.grantShare(slug, identity)}
           onRevokeShare={() => meetingApi.revokeShare(slug)}
           onKick={(identity) => meetingApi.kick(slug, identity)}
@@ -1785,6 +1793,7 @@ export function MeetingRoomPage({
 
           </>}
         </details>
+        {hostAuthorized && <ParticipantList participants={displayParticipants} hostIdentity={hostIdentity} externalHeading />}
         <MeetingBrandNote />
       </aside>
         <MeetingControls
@@ -1796,7 +1805,8 @@ export function MeetingRoomPage({
           shareSettingsButtonRef={shareSettingsButtonRef}
           quickPanel={quickPanel}
           onQuickPanelChange={(panel) => { setQuickPanel(panel); if (panel) closeMeetingPanel(); }}
-          onMore={() => openMeetingPanel('more')}
+          moreExpanded={meetingPanel === 'more'}
+          onMore={() => meetingPanel === 'more' ? closeMeetingPanel() : openMeetingPanel('more')}
           moreButtonRef={moreButtonRef}
         />
     </div>

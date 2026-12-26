@@ -1,5 +1,6 @@
 import { type CSSProperties, type ReactNode, type RefObject, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { ArrowUpLeft, Expand, Shrink, MonitorUp, PictureInPicture2 } from 'lucide-react';
+import { ArrowUpLeft, Expand, MonitorUp, PictureInPicture2 } from 'lucide-react';
+import { FullscreenViewerControls } from './fullscreen-viewer-controls.js';
 import { useI18n } from '../i18n/i18n.js';
 import type { LiveKitTrackAdapter } from '../meeting/room-controller.js';
 import { keepTrackVisibleInPictureInPicture, openScreenPictureInPicture, ScreenPictureInPictureError, type ScreenPictureInPictureSession } from './screen-picture-in-picture.js';
@@ -424,7 +425,7 @@ export function ScreenStage({
   };
   useAppBack('fullscreen', viewportFullscreen, () => { void toggleFullscreen(); });
   useEffect(() => {
-    if (!desktopRemoteFullscreen) return;
+    if (!desktopRemoteFullscreen && !(viewportFullscreen && !remoteActive)) return;
     // Consume Escape locally before the remote keyboard handler, including
     // in the viewport fallback where the browser cannot exit on its own.
     const exit = (event: KeyboardEvent) => {
@@ -441,7 +442,7 @@ export function ScreenStage({
     };
     document.addEventListener('keydown', exit, true);
     return () => document.removeEventListener('keydown', exit, true);
-  }, [desktopRemoteFullscreen, viewportFullscreen, t]);
+  }, [desktopRemoteFullscreen, remoteActive, viewportFullscreen, t]);
   const [sourceAspectRatio, setSourceAspectRatio] = useState(16 / 9);
   useEffect(() => {
     if (nativeSize) {
@@ -673,6 +674,18 @@ export function ScreenStage({
 
   const stageStyle = { '--stage-aspect-ratio': String(sourceAspectRatio) } as CSSProperties;
   const showPipStatus = pipKind !== null && pipKind !== 'android';
+  const viewingFullscreen = isFullscreen && !remoteActive;
+  const remoteBar = hasSource && remoteControl && !pipKind && !pipBusy && <RemoteControlBar key={remoteControl.status.phase}
+    viewer={remoteControl.viewer} status={remoteControl.status} touchMode={touchMode}
+    onTouchMode={canSwitchTouchMode ? setTouchMode : undefined}
+    stopRef={remoteStopRef} toolsRef={remoteToolsRef} touchpad={remoteInput.touchpad}
+    wheel={remoteInput.wheel} resetView={remoteInput.resetView}
+    keyboardControl={keyboardControl} onImePanel={setPanel} onImeFocus={touchControls ? onImeFocus : undefined}
+    onManualKeyboard={touchControls ? onManualKeyboard : undefined}
+    extraActions={remoteControl.extraActions}
+    fullscreen={isFullscreen} touchControls={touchControls}
+    onToggleFullscreen={mobileControls ? () => { void toggleFullscreen(); } : undefined}
+    fullscreenButtonRef={fullscreenButtonRef} />;
   return <section
     ref={stageRef}
     className={`screen-stage${hasSource ? '' : ' screen-stage-empty'}`}
@@ -693,14 +706,9 @@ export function ScreenStage({
       </div>
       {dimensions && <span className="screen-stage-resolution">{dimensions.width} × {dimensions.height}</span>}
     </header>}
-    {hasSource && isFullscreen && !mobileControls && !desktopRemoteFullscreen && <button
-      type="button"
-      ref={fullscreenExitRef}
-      className="screen-stage-fullscreen-exit"
-      aria-label={t('screen.exitFullscreen')}
-      title={t('screen.exitFullscreen')}
-      onClick={() => { void toggleFullscreen(); }}
-    ><Shrink size={19} strokeWidth={2} aria-hidden="true" /></button>}
+    {hasSource && viewingFullscreen && <FullscreenViewerControls exitRef={fullscreenExitRef}
+      onExit={() => { void toggleFullscreen(); }} pending={remoteRequested} touch={touchControls}
+      reason={remoteControl?.status.reason}>{remoteBar}</FullscreenViewerControls>}
     {!hasSource && <div className="screen-empty-content">
       <span className="screen-empty-icon"><MonitorUp aria-hidden="true" size={28} /></span>
       <h2>{t('screen.emptyTitle')}</h2>
@@ -746,17 +754,7 @@ export function ScreenStage({
         <Expand size={18} strokeWidth={2} aria-hidden="true" /><span>{t('screen.fullscreenAction')}</span>
       </button>
     </div>}
-    {hasSource && remoteControl && !pipKind && !pipBusy && <RemoteControlBar key={remoteControl.status.phase}
-      viewer={remoteControl.viewer} status={remoteControl.status} touchMode={touchMode}
-      onTouchMode={canSwitchTouchMode ? setTouchMode : undefined}
-      stopRef={remoteStopRef} toolsRef={remoteToolsRef} touchpad={remoteInput.touchpad}
-      wheel={remoteInput.wheel} resetView={remoteInput.resetView}
-      keyboardControl={keyboardControl} onImePanel={setPanel} onImeFocus={touchControls ? onImeFocus : undefined}
-      onManualKeyboard={touchControls ? onManualKeyboard : undefined}
-      extraActions={remoteControl.extraActions}
-      fullscreen={isFullscreen} touchControls={touchControls}
-      onToggleFullscreen={mobileControls ? () => { void toggleFullscreen(); } : undefined}
-      fullscreenButtonRef={fullscreenButtonRef} />}
+    {!viewingFullscreen && remoteBar}
     {displayMessage && <p className="screen-stage-display-message" role="status">{displayMessage}</p>}
     {hasSource && !hideExtraPanels && children}
   </section>;

@@ -92,10 +92,13 @@ Web 和 API 从 [共享契约](../packages/contracts/src) 复用 TypeBox Schema 
 |---|---|---|
 | `id` | TEXT PK | 随机会话 ID |
 | `meeting_id` | TEXT FK | 所属会议 |
+| `participant_identity` | TEXT NULL | 当前主持人的参会身份，创建者尚未入会时为空 |
 | `token_hash` | TEXT | 256 位随机 Token 的 SHA-256 哈希 |
 | `created_at` | INTEGER | 创建时间 |
 | `expires_at` | INTEGER | 不晚于会议到期时间 |
-| `revoked_at` | INTEGER NULL | 结束或退出后撤销 |
+| `revoked_at` | INTEGER NULL | 转交或结束会议时撤销 |
+
+迁移 `006_single_meeting_host.sql` 通过唯一索引限制每个会议最多一条未撤销的主持人会话。建会时签发的主持人凭据在入会时关联参会身份。转交与移人、共享授权、撤销和结束会议按房间串行执行，等待中的请求取得锁后再次校验权限。转交前核对双方的参会会话与 LiveKit 在线名单，再在同一事务内撤销旧会话、建立新会话并记录 `host_transferred`。失败回滚时不广播变更。
 
 浏览器只持有原始随机Token的签名安全Cookie，数据库只保存哈希。新Cookie名是`__Host-wm_host_<slug的SHA256前32位>`及对应`__Host-wm_participant_<hash>`，保留`Secure; HttpOnly; SameSite=Strict; Path=/`且不设置Domain，过期时间与会议TTL一致。仅在该房新Cookie缺失时读取旧全局`wm_host`/`wm_participant`，随后仍验证数据库会话的meetingId；无效新Cookie不能退回旧凭据。结束会议只清该房Cookie；离会仅撤销服务端会话，保留有限期Cookie用于最终匿名统计，并防止迟到leave响应删除新rejoin凭据。
 
@@ -145,6 +148,8 @@ Web 和 API 从 [共享契约](../packages/contracts/src) 复用 TypeBox Schema 
 | GET | `/meetings/open` | 公开 | 返回`meetings`列表与`maxOpenMeetings:3`；单房查询失败保留`unavailable:true`并继续占名额，不阻断其他房间 |
 | GET | `/meetings/:slug` | 公开 | 返回名称、状态、是否需要密码和是否满员 |
 | GET | `/meetings/:slug/host-session` | 主持人 | 校验主持人会话是否有效（204） |
+| POST | `/meetings/:slug/host-state` | 本场有效参会者 | 返回请求者的 `participantIdentity` 和本场 `hostIdentity`，必要时向接任者本人签发重入会的主持人 Cookie |
+| POST | `/meetings/:slug/transfer-host` | 已入会的当前主持人 | 请求体为目标 `participantIdentity`，成功返回 204 并向本场广播 `host-changed` |
 | POST | `/meetings/:slug/end` | 主持人 | 结束会议并移除所有成员 |
 | POST | `/meetings/:slug/admin-end` | 管理密码 | 用管理密码结束会议（无需主持人会话） |
 | POST | `/meetings/:slug/kick` | 主持人 | 按身份移除成员 |
@@ -241,6 +246,7 @@ Web 和 API 从 [共享契约](../packages/contracts/src) 复用 TypeBox Schema 
 - 会议操作包括麦克风、设备、接收音量、屏幕共享（含码率档位选择与在线观看人数联动建议）、离开/结束和连接状态；接收音量分为共享音频和聚合通话音频两路。
 - 共享端在发起前选择 P2P 或可用的 Cloudflare SFU/MoQ，选择项在发起、停止或共享中受状态保护。普通远端共享的观看端独立选择自动、强制中继或 LiveKit。观看偏好及手选码率上限可存入浏览器存储，发起传输和质量从页面默认状态初始化。
 - 主持人操作通过成员菜单提供，不占用普通成员界面。
+- 转交须二次确认。收到 `host-changed` 通知、信令重连或页面恢复可见时，重新查询本场主持人。通知不携带凭据，客户端只接受与本地参会身份相符的最新响应。信令不可用时每 20 秒补查一次。
 - 无共享时显示会议名称和等待状态。
 
 ## 7. 媒体实现
@@ -309,6 +315,7 @@ API 每 30 秒执行一次轻量清理：
 | `ADMIN_AUTH_FAILED` | 401 | 管理密码错误 |
 | `SHARE_ALREADY_ACTIVE` | 409 | 已有人正在共享屏幕 |
 | `SHARE_NOT_AUTHORIZED` | 403 | 主持人尚未授权共享 |
+| `HOST_TRANSFER_UNAVAILABLE` | 409 | 目标为本人、不是本场的有效成员，或任一方已不在线 |
 | `UNSUPPORTED_CLIENT` | 400 | 请求不符合当前契约，检查参数和客户端版本 |
 | `RATE_LIMITED` | 429 | 尝试过于频繁，请稍后再试 |
 | `MEDIA_SERVICE_UNAVAILABLE` | 503 | 媒体服务暂时不可用，请重试 |

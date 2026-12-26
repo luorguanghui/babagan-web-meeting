@@ -218,6 +218,70 @@
 .meeting-room .participant-microphone[data-muted='true'] { color: #ae443d; }
 .meeting-room .meeting-members-sidebar .meeting-management { margin: 12px 28px 0; padding: 14px 0; border-top: 1px solid var(--border); }
 .meeting-room .meeting-management > summary { font-size: 18px; font-weight: 650; }
+.meeting-management-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1;
+  min-width: 0;
+}
+/* Keep the management switch stationary. Only one roster is visible, with
+   controls taking the place of the read-only rows while the host edits. */
+.meeting-room .meeting-members-sidebar details.meeting-management[data-host] {
+  container-type: inline-size;
+  margin: 14px 20px 0;
+  border-top: 0;
+  padding: 0;
+  flex: none;
+}
+.meeting-room .meeting-management[data-host] > summary {
+  min-height: 44px;
+  padding: 0;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.meeting-room .meeting-management[data-host] .participant-heading-row {
+  gap: 8px;
+  padding: 0;
+}
+.meeting-management[data-host] .participant-count {
+  display: inline-grid;
+  place-items: center;
+  min-width: 24px;
+  font-size: 13px;
+  padding: 3px 6px;
+}
+.meeting-room .meeting-management[data-host] .meeting-management-action {
+  flex: none;
+  margin-left: auto;
+  gap: 5px;
+  padding: 8px;
+  border-radius: var(--radius-sm);
+  color: var(--text-secondary);
+  font-size: 13px;
+  transition: background-color var(--motion-quick) var(--ease-out), color var(--motion-quick) var(--ease-out);
+}
+@container (max-width: 265px) {
+  .meeting-room .meeting-management[data-host] .participant-heading-row { gap: 4px; }
+  .meeting-room .meeting-management[data-host] .participant-heading-row h2 { font-size: .95rem; }
+  .meeting-management[data-host] .meeting-management-action > svg:first-child { display: none; }
+  .meeting-room .meeting-management[data-host] .meeting-management-action { padding-inline: 5px; }
+}
+@container (max-width: 300px) {
+  .meeting-room[data-members-expanded] .meeting-management[data-host] .meeting-management-action > svg:first-child { display: none; }
+  .meeting-room[data-members-expanded] .meeting-management[data-host] .meeting-management-action { padding-inline: 5px; }
+}
+.meeting-room .meeting-management[data-host]:is([open], :hover) .meeting-management-action {
+  color: var(--accent-strong);
+  background: var(--bg-apricot);
+}
+.meeting-room .meeting-members-sidebar .meeting-management[data-host] + .participant-list { padding-top: 0; }
+.meeting-room .meeting-management[data-host][open] + .participant-list { display: none; }
+.meeting-room .meeting-management[data-host]:not([open])::details-content { transition: none; }
+@media (max-width: 800px), (max-width: 1000px) and (max-height: 500px) {
+  .meeting-room[data-members-expanded] .meeting-management[data-host] > summary { padding-right: 44px; }
+}
 .meeting-room .meeting-brand-note { display: flex; align-items: center; justify-content: center; gap: 12px; padding: 24px 22px 30px; margin-top: auto; color: var(--muted); flex: 0 0 auto; }
 .meeting-room .meeting-brand-note-art { width: 112px; height: 146px; object-fit: contain; flex: 0 0 auto; }
 .meeting-room .meeting-brand-note-copy { font-size: 14px; font-weight: 600; line-height: 1.8; border-left: 1px solid var(--border); padding-left: 12px; }

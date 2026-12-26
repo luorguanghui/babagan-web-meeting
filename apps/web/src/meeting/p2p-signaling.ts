@@ -46,6 +46,7 @@ export interface Peer {
 }
 
 export interface P2pSignalingEvents {
+  onHostChanged?(): void;
   onChatChanged?(): void;
   onScreenSfu?(publication: CloudflareSfuPublication | null): void;
   onWelcome(peers: Peer[]): void;
@@ -412,6 +413,9 @@ export class P2pSignalingClient {
         if (isPeer(peer)) this.events.onPeerJoined(peer);
         break;
       }
+      case 'host-changed':
+        if (this.ready && Object.keys(message).length === 1) this.events.onHostChanged?.();
+        break;
       case 'chat-changed':
         if (this.ready && Object.keys(message).length === 1) this.events.onChatChanged?.();
         break;

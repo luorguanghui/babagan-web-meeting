@@ -1,6 +1,6 @@
 /**
  * TEST-ONLY Vite entry. Open /qa/preview.html?scene=receiver (also settings,
- * host, idle, create, lobby). This file is not imported by the production app.
+ * host, idle, create, lobby, viewer). This file is not imported by the production app.
  *
  * All visible UI below is the real App / MeetingRoomPage. Only their service,
  * signaling, device and media boundaries are replaced. No participant, token,
@@ -16,6 +16,8 @@ import type { JoinMeetingResponse } from '@meeting/contracts';
 import { App } from '../src/app.js';
 import { ApiRequestError } from '../src/api/client.js';
 import { AppShell } from '../src/components/app-shell.js';
+import { ScreenStage } from '../src/components/screen-stage.js';
+import { RemoteControlViewer } from '../src/meeting/remote-control-viewer.js';
 import { LanguageProvider } from '../src/i18n/i18n.js';
 import { createP2pSignalingClient, type P2pSignalingEvents, type P2pWebSocket } from '../src/meeting/p2p-signaling.js';
 import { createP2pStatsCollector } from '../src/meeting/p2p-stats.js';
@@ -23,8 +25,8 @@ import type { LiveKitTrackAdapter, MeetingParticipant, MeetingRoomController, Me
 import { MeetingRoomPage, type MeetingRoomApi } from '../src/pages/meeting-room-page.js';
 import '../src/styles.css';
 
-type Scene = 'receiver' | 'settings' | 'host' | 'idle' | 'create' | 'lobby';
-const scenes: Scene[] = ['receiver', 'settings', 'host', 'idle', 'create', 'lobby'];
+type Scene = 'receiver' | 'settings' | 'host' | 'idle' | 'create' | 'lobby' | 'viewer';
+const scenes: Scene[] = ['receiver', 'settings', 'host', 'idle', 'create', 'lobby', 'viewer'];
 const requestedScene = new URLSearchParams(location.search).get('scene');
 const initialScene = scenes.includes(requestedScene as Scene) ? requestedScene as Scene : 'receiver';
 const sunnyDesign = new URLSearchParams(location.search).get('design') === 'sunny';
@@ -162,7 +164,7 @@ Object.defineProperty(navigator, 'mediaDevices', {
 });
 // The lobby has a Windows/Chromium support check. Model a supported browser;
 // this is test data, not a claim that the actual browser supports production.
-Object.defineProperty(navigator, 'userAgent', {
+if (initialScene !== 'viewer') Object.defineProperty(navigator, 'userAgent', {
   configurable: true,
   value: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/140.0.0.0 Safari/537.36'
 });
@@ -329,8 +331,17 @@ function createFixtureController(scene: Scene) {
     async getScreenShareStatsReports() { return []; },
     async resumeAudioPlayback() { update({ audioPlaybackBlocked: false }); }
   };
+  let hostIdentity = scene === 'host' || sunnyDesign ? join.participantIdentity : 'demo-maya';
   const api: MeetingRoomApi = {
-    async authorizeHost() { if (scene !== 'host' && !sunnyDesign) throw new ApiRequestError('Demo participant is not the host.', 403); },
+    async authorizeHost() { if (hostIdentity !== join.participantIdentity) throw new ApiRequestError('Demo participant is not the host.', 403); },
+    async getHostState() { return { participantIdentity: join.participantIdentity, hostIdentity }; },
+    async transferHost(_slug, identity) {
+      if (hostIdentity !== join.participantIdentity || !state.participants.some(p => p.identity === identity && !p.isLocal)) {
+        throw new ApiRequestError('Cannot transfer the demo meeting.', 409);
+      }
+      diagnostics.actions.push(`fake-host-transfer:${identity}`);
+      hostIdentity = identity;
+    },
     async verifyParticipantShare() { if (!state.screenShareAuthorized) throw new ApiRequestError('No demo share grant.', 403); },
     async grantShare(_slug, identity) {
       diagnostics.actions.push(`fake-grant:${identity}`);
@@ -394,8 +405,7 @@ function RoomScene({ scene }: { scene: Scene }) {
     if (scene !== 'settings' && scene !== 'host') return;
     // Open via the real navigation event, not by altering component state.
     const timer = window.setTimeout(() => {
-      const buttons = [...document.querySelectorAll<HTMLButtonElement>('.meeting-topbar-actions button')];
-      buttons[scene === 'host' ? 0 : 2]?.click();
+      document.querySelector<HTMLButtonElement>(scene === 'host' ? '.meeting-members-toggle' : '.meeting-nav-settings')?.click();
       if (scene === 'host') window.setTimeout(() => {
         const management = document.querySelector<HTMLDetailsElement>('.meeting-management');
         if (management) management.open = true;
@@ -420,6 +430,17 @@ function RoomScene({ scene }: { scene: Scene }) {
     onLeft={() => selectScene('lobby')}
     onTerminal={() => selectScene('create')}
   /></AppShell></LanguageProvider>;
+}
+
+function ViewerScene() {
+  const [phase, setPhase] = useState<'ready' | 'requesting'>('ready');
+  const [viewer] = useState(() => Object.assign(new RemoteControlViewer(), {
+    request: () => setPhase('requesting'),
+    stop: () => setPhase('ready')
+  }));
+  return <LanguageProvider><main className="meeting-room meeting-room-sharing">
+    <ScreenStage track={posterTrack} sharerName="小夏" remoteControl={{ viewer, status: { phase } }} />
+  </main></LanguageProvider>;
 }
 
 function Preview() {
@@ -450,6 +471,7 @@ function Preview() {
       document.removeEventListener('click', keepLocal);
     };
   }, []);
+  if (scene === 'viewer') return <ViewerScene />;
   return scene === 'create' || scene === 'lobby'
     ? <MemoryRouter key={scene} initialEntries={[scene === 'create' ? '/create' : `/m/${slug}`]}><App /></MemoryRouter>
     : <RoomScene key={scene} scene={scene} />;

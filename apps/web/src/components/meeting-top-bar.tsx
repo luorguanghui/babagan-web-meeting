@@ -4,6 +4,7 @@ import { useEffect, useState, type ReactNode, type RefObject } from 'react';
 export function MeetingTopBar({
   title,
   connection,
+  hostNotice,
   transportLabel,
   participantCount,
   navigationLabel,
@@ -23,6 +24,7 @@ export function MeetingTopBar({
 }: {
   title: string;
   connection: ReactNode;
+  hostNotice?: string;
   transportLabel: string;
   participantCount: number;
   navigationLabel: string;
@@ -55,6 +57,7 @@ export function MeetingTopBar({
       <div className="meeting-room-metadata">
         <div className="meeting-connection">{connection}</div>
         <time className="meeting-duration" aria-label={duration}>{duration}</time>
+        {hostNotice && <span role="status" className="host-change-notice" title={hostNotice}>{hostNotice}</span>}
       </div>
     </div>
     {showTransport && <div className="meeting-topbar-status" aria-hidden="true">

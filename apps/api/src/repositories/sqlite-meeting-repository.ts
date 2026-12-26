@@ -37,6 +37,7 @@ interface ReservationRow {
 }
 
 interface HostSessionRow {
+  participant_identity: string | null;
   id: string;
   meeting_id: string;
   token_hash: string;
@@ -171,11 +172,29 @@ export class SqliteMeetingRepository implements MeetingRepository {
 
   findHostSessionByTokenHash(tokenHash: string, now: number): HostSession | null {
     const row = this.db.prepare(`
-      SELECT id, meeting_id, token_hash, created_at, expires_at, revoked_at
+      SELECT id, meeting_id, token_hash, created_at, expires_at, revoked_at, participant_identity
       FROM host_sessions
       WHERE token_hash = ? AND revoked_at IS NULL AND expires_at > ?
     `).get(tokenHash, now) as HostSessionRow | undefined;
     return row ? toHostSession(row) : null;
+  }
+
+  currentHostSession(meetingId: string, now: number): HostSession | null {
+    const row = this.db.prepare(`
+      SELECT id, meeting_id, token_hash, created_at, expires_at, revoked_at, participant_identity
+      FROM host_sessions WHERE meeting_id = ? AND revoked_at IS NULL AND expires_at > ?
+    `).get(meetingId, now) as HostSessionRow | undefined;
+    return row ? toHostSession(row) : null;
+  }
+
+  bindHostParticipant(hostId: string, identity: string): void {
+    this.db.prepare('UPDATE host_sessions SET participant_identity = ? WHERE id = ? AND revoked_at IS NULL')
+      .run(identity, hostId);
+  }
+
+  setHostTokenHash(hostId: string, tokenHash: string): void {
+    this.db.prepare('UPDATE host_sessions SET token_hash = ? WHERE id = ? AND revoked_at IS NULL')
+      .run(tokenHash, hostId);
   }
 
   revokeHostSessionsForMeeting(meetingId: string, at: number): void {
@@ -350,6 +369,7 @@ function toJoinReservation(row: ReservationRow): JoinReservation {
 
 function toHostSession(row: HostSessionRow): HostSession {
   return {
+    participantIdentity: row.participant_identity,
     id: row.id,
     meetingId: row.meeting_id,
     tokenHash: row.token_hash,

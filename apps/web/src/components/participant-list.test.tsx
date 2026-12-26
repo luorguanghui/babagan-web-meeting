@@ -26,3 +26,17 @@ it('shows a host badge only for the explicitly authorized local participant', ()
   expect(within(screen.getByRole('listitem', { name: 'Ada, you, microphone muted' })).getByText('Host')).toBeInTheDocument();
   expect(within(screen.getByRole('listitem', { name: 'Ben, microphone on' })).queryByText('Host')).not.toBeInTheDocument();
 });
+
+it('moves the only host badge to the server-confirmed identity, even with a stale local flag', () => {
+  const participants = [
+    { identity: 'self', name: 'Ada', isLocal: true, microphoneEnabled: false, isSharing: false },
+    { identity: 'remote', name: 'Ben', isLocal: false, microphoneEnabled: true, isSharing: true }
+  ];
+  const { rerender } = render(<ParticipantList participants={participants} localHostIdentity="self" hostIdentity="remote" />);
+  expect(screen.getAllByText('Host')).toHaveLength(1);
+  expect(within(screen.getByRole('listitem', { name: 'Ben, microphone on' })).getByText('Host')).toBeVisible();
+  expect(screen.getByText('Sharing screen')).toBeVisible();
+  rerender(<ParticipantList participants={participants} hostIdentity="self" />);
+  expect(screen.getAllByText('Host')).toHaveLength(1);
+  expect(within(screen.getByRole('listitem', { name: 'Ada, you, microphone muted' })).getByText('Host')).toBeVisible();
+});

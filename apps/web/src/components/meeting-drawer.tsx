@@ -11,6 +11,7 @@ export function MeetingDrawer({
   onBack,
   onClose,
   returnFocusRef,
+  morePanel = false,
   exiting = false,
   modal = true,
   children
@@ -21,6 +22,7 @@ export function MeetingDrawer({
   onBack?: () => void;
   onClose: () => void;
   returnFocusRef?: RefObject<HTMLButtonElement | null>;
+  morePanel?: boolean;
   exiting?: boolean;
   /** Stage panels do not make participants or meeting controls inert. */
   modal?: boolean;
@@ -93,7 +95,7 @@ export function MeetingDrawer({
     };
   }, [close, exiting, modal]);
   return <><div className={`meeting-drawer-backdrop${modal ? '' : ' meeting-stage-panel-backdrop'}`} data-state={exiting ? 'exiting' : 'open'} aria-hidden="true" onClick={exiting ? undefined : close} />
-  <aside ref={drawerRef} className={`meeting-drawer${modal ? '' : ' meeting-stage-panel'}`} data-state={exiting ? 'exiting' : 'open'} inert={exiting || undefined} aria-hidden={exiting || undefined} role="dialog" aria-modal={!modal || exiting ? undefined : true} aria-labelledby={headingId}>
+  <aside ref={drawerRef} className={`meeting-drawer${modal ? '' : ' meeting-stage-panel'}${morePanel ? ' meeting-more-panel' : ''}`} data-state={exiting ? 'exiting' : 'open'} inert={exiting || undefined} aria-hidden={exiting || undefined} role="dialog" aria-modal={!modal || exiting ? undefined : true} aria-labelledby={headingId}>
     <header className="meeting-drawer-header">
       {onBack && <button type="button" className="meeting-drawer-back" aria-label={backLabel} onClick={onBack}>
         <ArrowLeft aria-hidden="true" size={20} />

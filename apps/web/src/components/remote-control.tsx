@@ -181,7 +181,8 @@ export function RemoteControlBar({ viewer, status, touchMode, onTouchMode, stopR
   const toolsPanel = useRef<HTMLDivElement>(null);
   useViewportPanel(toolsPanel, toolsButton, toolsOpen && !fullscreen, 'remote');
   const detailsTrigger = useRef<HTMLButtonElement | null>(null);
-  const bar = fullscreen ? 'remote-control-floating' : 'remote-control-bar';
+  const bar = !fullscreen ? 'remote-control-bar'
+    : status.phase === 'active' ? 'remote-control-floating' : 'screen-viewer-request';
   const systemKeyboardOnly = fullscreen && touchControls;
   const touchAttribute = touchControls || undefined;
   const feedback = status.reason && <RemoteControlFeedback key={status.reason} reason={status.reason} fullscreen={fullscreen} />;
@@ -373,7 +374,7 @@ export function RemoteControlBar({ viewer, status, touchMode, onTouchMode, stopR
     {feedback}
   </div>;
   if (status.phase === 'requesting') return <div className={bar} data-touch-controls={touchAttribute}>
-    <p className={touchControls || fullscreen ? 'remote-control-compact-status' : undefined} role="status">{t('remote.pending')}</p>
+    <p className={touchControls && !fullscreen ? 'remote-control-compact-status' : undefined} role="status">{t('remote.pending')}</p>
     <button type="button" className="secondary remote-control-toolbar-button" onClick={viewer.stop}
       aria-label={t('remote.cancel')} title={t('remote.cancel')}><X size={18} aria-hidden="true" /><span>{t('remote.cancel')}</span></button>
   </div>;

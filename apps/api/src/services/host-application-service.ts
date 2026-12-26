@@ -7,7 +7,7 @@ import {
   type MediaService
 } from '../livekit/media-service.js';
 import type { MeetingRepository } from '../repositories/meeting-repository.js';
-import type { HostSession, MeetingRecord } from '../repositories/models.js';
+import type { HostSession, MeetingRecord, ParticipantSession } from '../repositories/models.js';
 import type { PasswordHasher } from '../security/password-hasher.js';
 import { hashSessionToken } from '../security/session-token.js';
 import { KeyedMutex } from './keyed-mutex.js';
@@ -67,14 +67,96 @@ export class HostApplicationService {
     return { meeting, rawHostToken };
   }
 
-  authenticate(rawToken: string, slug: string): ActiveHostSession {
-    const host = this.dependencies.repository.findHostSessionByTokenHash(
-      hashSessionToken(rawToken),
-      this.dependencies.clock.now()
-    );
-    if (!host) throw new SessionAuthenticationError();
+  authenticate(rawToken: string | null, slug: string, participantToken?: string | null): ActiveHostSession {
+    const { repository, clock } = this.dependencies;
+    const now = clock.now();
+    let host = rawToken ? repository.findHostSessionByTokenHash(hashSessionToken(rawToken), now) : null;
+    if (!host) {
+      const participant = participantToken
+        ? repository.findParticipantSessionByTokenHash(hashSessionToken(participantToken), now) : null;
+      if (!participant) throw new SessionAuthenticationError();
+      host = repository.currentHostSession(participant.meetingId, now);
+      if (!host || host.participantIdentity !== participant.identity) throw new SessionAuthenticationError();
+    }
     this.authorize(host, slug);
     return host;
+  }
+
+  /** Rejoining creates a new participant identity. Only a still-current host
+   * cookie may move the badge to it. A former creator cannot reclaim the role. */
+  bindOnJoin(rawToken: string | null, slug: string, identity: string): boolean {
+    if (!rawToken) return false;
+    const { repository, clock } = this.dependencies;
+    return repository.transaction(() => {
+      const host = repository.findHostSessionByTokenHash(hashSessionToken(rawToken), clock.now());
+      if (!host || repository.findBySlug(slug)?.id !== host.meetingId ||
+        repository.findParticipantSessionByIdentity(identity, clock.now())?.meetingId !== host.meetingId) return false;
+      repository.bindHostParticipant(host.id, identity);
+      return true;
+    });
+  }
+
+  hostState(participant: ParticipantSession, rawToken: string | null) {
+    const { repository, clock, ids } = this.dependencies;
+    return repository.transaction(() => {
+      const now = clock.now();
+      const member = repository.findParticipantSessionByIdentity(participant.identity, now);
+      if (!member || member.meetingId !== participant.meetingId || member.tokenHash !== participant.tokenHash) {
+        throw new SessionAuthenticationError();
+      }
+      const host = repository.currentHostSession(participant.meetingId, now);
+      const hasCookie = !!rawToken && host?.tokenHash === hashSessionToken(rawToken);
+      // Support a creator who joined before the host-identity migration.
+      const bound = !!host && !host.participantIdentity && hasCookie;
+      if (bound) repository.bindHostParticipant(host.id, participant.identity);
+      const hostIdentity = bound ? participant.identity : host?.participantIdentity ?? null;
+      let rawHostToken: string | undefined;
+      if (host && hostIdentity === participant.identity && !hasCookie) {
+        // The recipient already has authority via their participant session.
+        // Only their own authenticated response can carry a rejoin credential.
+        rawHostToken = ids.token();
+        repository.setHostTokenHash(host.id, hashSessionToken(rawHostToken));
+      }
+      return { hostIdentity, rawHostToken, bound };
+    });
+  }
+
+  async transferHost(host: ActiveHostSession, slug: string, actor: ParticipantSession, identity: string): Promise<void> {
+    const { repository, clock, ids, media } = this.dependencies;
+    const meeting = this.authorize(host, slug);
+    await this.mutex.runExclusive(meeting.id, async () => {
+      const validate = () => {
+        this.authorize(host, slug);
+        const now = clock.now();
+        const current = repository.currentHostSession(meeting.id, now);
+        const sender = repository.findParticipantSessionByIdentity(actor.identity, now);
+        if (!sender || sender.tokenHash !== actor.tokenHash || sender.meetingId !== meeting.id
+          || (current?.participantIdentity && current.participantIdentity !== sender.identity)) {
+          throw new SessionAuthenticationError();
+        }
+        const target = repository.findParticipantSessionByIdentity(identity, now);
+        if (identity === sender.identity || target?.meetingId !== meeting.id) throw domainError('HOST_TRANSFER_UNAVAILABLE');
+      };
+      validate();
+      let connected: Set<string>;
+      try { connected = await media.listParticipantIdentities(meeting.id); }
+      catch { throw domainError('MEDIA_SERVICE_UNAVAILABLE'); }
+      if (!connected.has(identity) || !connected.has(actor.identity)) throw domainError('HOST_TRANSFER_UNAVAILABLE');
+      repository.transaction(() => {
+        validate();
+        const now = clock.now();
+        repository.revokeHostSessionsForMeeting(meeting.id, now);
+        const id = ids.uuid();
+        // No usable host cookie exists during handoff. The designated live
+        // participant can act immediately, including before hostState runs.
+        repository.createHostSession({
+          id, meetingId: meeting.id, tokenHash: hashSessionToken(ids.token()),
+          createdAt: now, expiresAt: meeting.expiresAt, revokedAt: null
+        });
+        repository.bindHostParticipant(id, identity);
+        this.insertAudit('host_transferred', meeting.id, identity, JSON.stringify({ from: actor.identity }), now);
+      });
+    });
   }
 
   checkDatabase(): void {
@@ -83,12 +165,8 @@ export class HostApplicationService {
 
   async endMeeting(host: ActiveHostSession, slug: string): Promise<void> {
     const meeting = this.authorize(host, slug);
-    await this.dependencies.meetings.endMeeting(slug);
-    const now = this.dependencies.clock.now();
-    this.dependencies.repository.transaction(() => {
-      this.dependencies.repository.revokeHostSessionsForMeeting(meeting.id, now);
-      this.insertAudit('meeting_ended_by_host', meeting.id, null, '{}', now);
-    });
+    await this.dependencies.meetings.endMeeting(slug, () => this.authorize(host, slug));
+    this.insertAudit('meeting_ended_by_host', meeting.id, null);
   }
 
   async endMeetingWithAdminPassword(slug: string, adminPassword: string): Promise<void> {
@@ -106,6 +184,7 @@ export class HostApplicationService {
   async kickParticipant(host: ActiveHostSession, slug: string, identity: string, onRevoked?: () => void): Promise<void> {
     const meeting = this.authorize(host, slug);
     await this.mutex.runExclusive(meeting.id, async () => {
+      this.authorize(host, slug);
       const activeParticipant = this.dependencies.repository.findParticipantSessionByIdentity(
         identity,
         this.dependencies.clock.now()
@@ -140,7 +219,7 @@ export class HostApplicationService {
   async grantShare(host: ActiveHostSession, slug: string, identity: string): Promise<void> {
     const meeting = this.authorize(host, slug);
     await this.mutex.runExclusive(meeting.id, async () => {
-      const current = this.requireUsableMeeting(slug);
+      const current = this.authorize(host, slug);
       const participant = this.dependencies.repository.findParticipantSessionByIdentity(
         identity,
         this.dependencies.clock.now()
@@ -180,7 +259,7 @@ export class HostApplicationService {
   async revokeShare(host: ActiveHostSession, slug: string): Promise<void> {
     const meeting = this.authorize(host, slug);
     await this.mutex.runExclusive(meeting.id, async () => {
-      const current = this.requireUsableMeeting(slug);
+      const current = this.authorize(host, slug);
       if (current.shareIdentity === null) return;
       try {
         await this.dependencies.media.updateParticipantSources(
@@ -212,7 +291,8 @@ export class HostApplicationService {
   private authorize(host: ActiveHostSession, slug: string): MeetingRecord {
     const meeting = this.requireUsableMeeting(slug);
     const now = this.dependencies.clock.now();
-    if (host.meetingId !== meeting.id || host.revokedAt !== null || host.expiresAt <= now) {
+    if (host.meetingId !== meeting.id || host.revokedAt !== null || host.expiresAt <= now
+      || this.dependencies.repository.currentHostSession(meeting.id, now)?.tokenHash !== host.tokenHash) {
       throw new SessionAuthenticationError();
     }
     return meeting;

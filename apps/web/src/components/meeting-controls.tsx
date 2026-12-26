@@ -96,6 +96,7 @@ export interface MeetingControlsProps {
   onScreenShareToggle?: () => void;
   onP2pRetry?: () => void;
   onMore?: () => void;
+  moreExpanded?: boolean;
   moreButtonRef?: RefObject<HTMLButtonElement | null>;
   includeSettings?: boolean;
   onOpenDiagnostics?: () => void;
@@ -244,7 +245,12 @@ export function MeetingControls(props: MeetingControlsProps) {
           ><ChevronUp aria-hidden="true" size={16} strokeWidth={2} /></button>
           {renderQuickPanel('share')}
         </div>
-        {props.onMore && <button ref={props.moreButtonRef} type="button" className="meeting-action meeting-action-more" aria-label={t('controls.more')} onClick={() => { setQuickPanel(null); props.onMore?.(); }}><span className="meeting-action-icon"><Ellipsis aria-hidden="true" size={20} strokeWidth={2} /></span><span className="meeting-action-label">{t('controls.more')}</span></button>}
+        {props.onMore && <button ref={props.moreButtonRef} type="button" className="meeting-action meeting-action-more"
+          aria-label={t('controls.more')} aria-haspopup="dialog" aria-expanded={!!props.moreExpanded}
+          onClick={() => { setQuickPanel(null); props.onMore?.(); }}>
+          <span className="meeting-action-icon"><Ellipsis aria-hidden="true" size={20} strokeWidth={2} /></span>
+          <span className="meeting-action-label">{t('controls.more')}</span>
+        </button>}
         <button type="button" className="danger meeting-leave-action" aria-label={props.leaving ? t('controls.leaving') : t('controls.leave')} onClick={props.onLeave} disabled={props.leaving}>
           <span className="meeting-action-icon"><LogOut aria-hidden="true" size={20} strokeWidth={2} /></span><span className="meeting-action-label meeting-label-full">{props.leaving ? t('controls.leaving') : t('controls.leave')}</span><span className="meeting-action-label meeting-label-compact" aria-hidden="true">{props.leaving ? t('controls.leavingCompact') : t('controls.leaveCompact')}</span>
         </button>

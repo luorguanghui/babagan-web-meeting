@@ -341,6 +341,165 @@ describe('meeting HTTP API', () => {
       .get('meeting-id')).toEqual({ share_identity: null });
   });
 
+  async function hostRoom() {
+    const created = await fixture.createMeeting();
+    const { slug } = created;
+    const creatorCookie = cookiePair(created.setCookie);
+    const join = async (nickname: string) => {
+      const response = await fixture.join(slug, nickname);
+      return { id: response.json().participantIdentity as string, cookie: cookiePair(response.headers['set-cookie']) };
+    };
+    const [ada, ben, cal] = await Promise.all([join('Ada'), join('Ben'), join('Cal')]);
+    const owner = creatorCookie + '; ' + ada.cookie;
+    fixture.media.identities.set('meeting-id', new Set([ada.id, ben.id, cal.id]));
+    const state = (cookie: string) => fixture.modify('POST', slug + '/host-state', cookie);
+    const transfer = (cookie: string, participantIdentity: string) =>
+      fixture.modify('POST', slug + '/transfer-host', cookie, { participantIdentity });
+    const isHost = async (cookie: string) => (await fixture.app.inject({
+      url: '/api/v1/meetings/' + slug + '/host-session', headers: { cookie }
+    })).statusCode;
+    return { slug, creatorCookie, owner, ada, ben, cal, state, transfer, isHost };
+  }
+
+  it('moves the only host grant, not the share, and the recipient can transfer it back', async () => {
+    const { slug, creatorCookie, owner, ada, ben, cal, state, transfer, isHost } = await hostRoom();
+    expect((await state(owner)).json()).toEqual({ participantIdentity: ada.id, hostIdentity: ada.id });
+    const broadcasts = vi.spyOn(fixture.p2p, 'broadcast');
+    expect((await fixture.modify('PUT', slug + '/share-grant', owner, { participantIdentity: cal.id })).statusCode).toBe(204);
+    const moved = await transfer(owner, ben.id);
+    expect(moved.statusCode, moved.body).toBe(204);
+    expect(moved.headers['set-cookie']).toBeUndefined();
+    expect(broadcasts).toHaveBeenCalledWith(slug, { type: 'host-changed' });
+    expect(await isHost(creatorCookie)).toBe(401);
+    expect(await isHost(owner)).toBe(401);
+    expect(await isHost(ben.cookie)).toBe(204);
+    expect(await isHost(cal.cookie)).toBe(401);
+    expect((await state(owner)).json().hostIdentity).toBe(ben.id);
+    const recipient = await state(ben.cookie);
+    expect(recipient.json()).toEqual({ participantIdentity: ben.id, hostIdentity: ben.id });
+    expect(recipient.headers['set-cookie']).toMatch(/^__Host-wm_host_.*HttpOnly/);
+    const newHostCookie = cookiePair(recipient.headers['set-cookie']);
+    expect((await state(cal.cookie)).headers['set-cookie']).toBeUndefined();
+    expect((await fixture.modify('POST', slug + '/kick', owner, { participantIdentity: ben.id })).statusCode).toBe(401);
+    expect((await fixture.modify('DELETE', slug + '/share-grant', owner)).statusCode).toBe(401);
+    expect((await fixture.modify('POST', slug + '/end', owner)).statusCode).toBe(401);
+    expect(fixture.db.prepare('SELECT share_identity FROM meetings').get()).toEqual({ share_identity: cal.id });
+    expect((await fixture.modify('DELETE', slug + '/share-grant', ben.cookie)).statusCode).toBe(204);
+    expect((await transfer(newHostCookie + '; ' + ben.cookie, ada.id)).statusCode).toBe(204);
+    expect(await isHost(newHostCookie)).toBe(401);
+    expect(await isHost(ben.cookie)).toBe(401);
+    expect(await isHost(creatorCookie)).toBe(401);
+    expect(await isHost(ada.cookie)).toBe(204);
+    expect((await fixture.modify('POST', slug + '/end', ada.cookie)).statusCode).toBe(204);
+  });
+
+  it('notifies all three live sockets without carrying any credentials or restarting signaling', async () => {
+    const { slug, owner, ben, cal, transfer, state } = await hostRoom();
+    await state(owner);
+    await fixture.app.listen({ host: '127.0.0.1', port: 0 });
+    const { port } = fixture.app.server.address() as AddressInfo;
+    const sockets: WebSocket[] = [];
+    try {
+      for (const cookie of [owner, ben.cookie, cal.cookie]) {
+        const socket = new WebSocket(`ws://127.0.0.1:${port}/api/v1/meetings/${slug}/p2p`,
+          { headers: { origin: config.publicBaseUrl.origin, cookie } });
+        sockets.push(socket);
+        await new Promise<void>((resolve, reject) => {
+          socket.once('error', reject);
+          socket.once('message', data => {
+            if (JSON.parse(String(data)).type === 'welcome') resolve();
+            else reject(new Error('Missing signaling welcome'));
+          });
+        });
+      }
+      const updates = sockets.map(socket => new Promise<unknown>(resolve => {
+        socket.on('message', data => {
+          const message = JSON.parse(String(data));
+          if (message.type === 'host-changed') resolve(message);
+        });
+      }));
+      expect((await transfer(owner, ben.id)).statusCode).toBe(204);
+      expect(await Promise.all(updates)).toEqual(Array(3).fill({ type: 'host-changed' }));
+      for (const socket of sockets) expect(socket.readyState).toBe(WebSocket.OPEN);
+    } finally { sockets.forEach(socket => socket.close()); }
+  });
+
+  it('retains only the chosen host on leave and rejoin, even if names match and the creator keeps the old cookie', async () => {
+    const { slug, owner, ada, ben, creatorCookie, state, transfer, isHost } = await hostRoom();
+    expect((await transfer(owner, ben.id)).statusCode).toBe(204);
+    const hostCookie = cookiePair((await state(ben.cookie)).headers['set-cookie']);
+    const rejoin = async (member: string, credential: string) => {
+      expect((await fixture.modify('POST', slug + '/leave', member)).statusCode).toBe(204);
+      const joined = await fixture.modify('POST', slug + '/join', credential, {
+        nickname: 'Ben', meetingPassword: 'join-secret'
+      });
+      expect(joined.statusCode).toBe(200);
+      return { id: joined.json().participantIdentity, cookie: cookiePair(joined.headers['set-cookie']) };
+    };
+    const former = await rejoin(ada.cookie, creatorCookie);
+    const current = await rejoin(ben.cookie, hostCookie);
+    expect(await isHost(creatorCookie + '; ' + former.cookie)).toBe(401);
+    expect(await isHost(ben.cookie)).toBe(401);
+    expect(await isHost(current.cookie)).toBe(204);
+    expect((await state(former.cookie)).json().hostIdentity).toBe(current.id);
+    expect((await state(current.cookie + '; ' + hostCookie)).headers['set-cookie']).toBeUndefined();
+  });
+
+  it('rolls back revocation and sends no role notification if writing the handoff fails', async () => {
+    const { owner, ben, transfer, isHost } = await hostRoom();
+    const broadcasts = vi.spyOn(fixture.p2p, 'broadcast');
+    fixture.db.exec(`CREATE TRIGGER fail_handoff BEFORE INSERT ON audit_events
+      WHEN NEW.event_type = 'host_transferred' BEGIN SELECT RAISE(ABORT, 'write failure'); END;`);
+    expect((await transfer(owner, ben.id)).statusCode).toBe(500);
+    expect(await isHost(owner)).toBe(204);
+    expect(await isHost(ben.cookie)).toBe(401);
+    expect(broadcasts).not.toHaveBeenCalled();
+  });
+
+  it('rejects self, non-host, other rooms, disconnected and revoked targets without losing the grant', async () => {
+    const { slug, owner, ada, ben, cal, transfer, isHost } = await hostRoom();
+    const outside = await fixture.join((await fixture.createMeeting()).slug, 'Outside');
+    expect((await transfer(ben.cookie, cal.id)).statusCode).toBe(401);
+    expect((await transfer(owner, ada.id)).statusCode).toBe(409);
+    expect((await transfer(owner, outside.json().participantIdentity)).statusCode).toBe(409);
+    fixture.media.identities.get('meeting-id')!.delete(ben.id);
+    expect((await transfer(owner, ben.id)).statusCode).toBe(409);
+    await fixture.modify('POST', slug + '/leave', cal.cookie);
+    fixture.media.identities.get('meeting-id')!.add(cal.id);
+    expect((await transfer(owner, cal.id)).statusCode).toBe(409);
+    fixture.media.unavailableMeetings.add('meeting-id');
+    fixture.media.identities.get('meeting-id')!.add(ben.id);
+    expect((await transfer(owner, ben.id)).statusCode).toBe(503);
+    expect(await isHost(owner)).toBe(204);
+    expect(await isHost(ben.cookie)).toBe(401);
+  });
+
+  it('serializes competing transfers and rechecks queued former host commands including end', async () => {
+    const { slug, owner, ben, cal, transfer, isHost } = await hostRoom();
+    const gate = Promise.withResolvers<Set<string>>();
+    const started = Promise.withResolvers<void>();
+    vi.spyOn(fixture.media, 'listParticipantIdentities').mockImplementationOnce(() => {
+      started.resolve();
+      return gate.promise;
+    });
+    const pending = Promise.resolve(transfer(owner, ben.id));
+    await Promise.race([started.promise, pending.then(r => { throw new Error('Transfer failed: ' + r.statusCode); })]);
+    const queued = Promise.all([
+      transfer(owner, cal.id),
+      fixture.modify('POST', slug + '/kick', owner, { participantIdentity: ben.id }),
+      fixture.modify('PUT', slug + '/share-grant', owner, { participantIdentity: cal.id }),
+      fixture.modify('POST', slug + '/end', owner)
+    ]);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    gate.resolve(fixture.media.identities.get('meeting-id')!);
+    expect((await pending).statusCode).toBe(204);
+    expect((await queued).map(r => r.statusCode)).toEqual([401, 401, 401, 401]);
+    expect(await isHost(ben.cookie)).toBe(204);
+    expect(await isHost(cal.cookie)).toBe(401);
+    expect(fixture.db.prepare('SELECT count(*) AS n FROM host_sessions WHERE revoked_at IS NULL').get()).toEqual({ n: 1 });
+    expect(fixture.db.prepare("SELECT subject_id FROM audit_events WHERE event_type = 'host_transferred'").all()).toEqual([{ subject_id: ben.id }]);
+  });
+
   it('authorizes host kick, share grant/revoke and end through the scoped host cookie', async () => {
     const created = await fixture.createMeeting();
     const joined = await fixture.join(created.slug, 'Ada');

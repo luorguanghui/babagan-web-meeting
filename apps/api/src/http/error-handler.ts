@@ -24,6 +24,7 @@ const publicErrors: Record<ApiErrorCode, { statusCode: number; message: string }
   PERSONAL_HOST_TICKET_INVALID: { statusCode: 403, message: 'Host authorization expired or is unavailable. Start a new control session.' },
   SHARE_ALREADY_ACTIVE: { statusCode: 409, message: 'Screen sharing is already active' },
   SHARE_NOT_AUTHORIZED: { statusCode: 403, message: 'Operation is not authorized' },
+  HOST_TRANSFER_UNAVAILABLE: { statusCode: 409, message: 'Choose another connected participant in this meeting.' },
   UNSUPPORTED_CLIENT: { statusCode: 400, message: 'Request is invalid' },
   RATE_LIMITED: { statusCode: 429, message: 'Too many attempts; try again later' },
   MEDIA_SERVICE_UNAVAILABLE: { statusCode: 503, message: 'Media service is unavailable' },

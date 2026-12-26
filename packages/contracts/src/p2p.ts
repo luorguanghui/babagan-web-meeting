@@ -210,6 +210,7 @@ export type P2pClientMessage = Static<typeof P2pClientMessageSchema>;
 
 export const P2pServerMessageSchema = Type.Union([
   Type.Object({ type: Type.Literal('chat-changed') }, { additionalProperties: false }),
+  Type.Object({ type: Type.Literal('host-changed') }, { additionalProperties: false }),
   P2pPunchServerMessageSchema,
   p2pHandoverSchema({ type: Type.Literal('route-handover'), from: IdentitySchema }),
   Type.Object({

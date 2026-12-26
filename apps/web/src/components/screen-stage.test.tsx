@@ -19,7 +19,10 @@ it.each(['fullscreen', 'viewport'])('excludes background chat and controls only 
     return <main className="meeting-room" data-members-expanded>
       <section className="screen-stage">
         <video ref={video} />
-        <button className="screen-stage-fullscreen-exit" />
+        <div className="screen-viewer-controls">
+          <button className="screen-stage-fullscreen-exit" />
+          <div className="screen-viewer-request"><button /></div>
+        </div>
       </section>
       <aside className="meeting-members-sidebar meeting-chat"><textarea defaultValue="draft" /></aside>
       <div className="meeting-quick-popover" />
@@ -28,6 +31,7 @@ it.each(['fullscreen', 'viewport'])('excludes background chat and controls only 
   const side = new DOMRect(2170, 103, 390, 1255);
   const bounds = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
     if (this.matches('video')) return new DOMRect(0, 0, 2560, 1440);
+    if (this.matches('.screen-viewer-controls')) return new DOMRect(2506, 10, 44, 88);
     if (this.matches('button')) return new DOMRect(2506, 10, 44, 44);
     if (this.matches('aside')) return side;
     return new DOMRect(400, 600, 350, 300);
@@ -45,12 +49,22 @@ it.each(['fullscreen', 'viewport'])('excludes background chat and controls only 
       } else stage.toggleAttribute('data-fullscreen', active);
     };
     toggle(true);
-    await waitFor(() => expect(last()).toEqual([{ x: 2506, y: 10, width: 44, height: 44 }]));
+    await waitFor(() => expect(last()).toEqual([{ x: 2506, y: 10, width: 44, height: 88 }]));
+    const tools = stage.querySelector<HTMLElement>('.screen-viewer-controls')!;
+    tools.style.visibility = 'hidden';
+    await waitFor(() => expect(last()).toEqual([]));
+    tools.style.visibility = 'visible';
     toggle(false);
     await waitFor(() => expect(last()).toContainEqual({ x: 2170, y: 103, width: 390, height: 1255 }));
     expect(view.container.querySelector('textarea')).toHaveValue('draft');
     popover.style.setProperty('--meeting-panel-open', '.25');
     await waitFor(() => expect(last()).toContainEqual({ x: 400, y: 825, width: 350, height: 75 }));
+    popover.className = 'meeting-stage-panel meeting-more-panel';
+    popover.setAttribute('role', 'dialog');
+    popover.style.setProperty('--meeting-panel-open', '.6');
+    await waitFor(() => expect(last()).toContainEqual({ x: 400, y: 720, width: 350, height: 180 }));
+    popover.className = 'meeting-quick-popover';
+    popover.removeAttribute('role');
     popover.style.setProperty('--meeting-panel-open', '0');
     await waitFor(() => expect(last()).toHaveLength(2));
     // The strip at the bottom of the popup has not reached the video yet.
@@ -472,6 +486,41 @@ it.each(['windows', 'browser'])('hides all active desktop fullscreen controls on
   } finally {
     host.mockRestore();
   }
+});
+
+it.each(['Android Mobile', 'Windows NT'])('retracts viewer tools on %s without triggering a request and keeps cancel available', async agent => {
+  const userAgent = vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue(agent);
+  const viewer = new RemoteControlViewer();
+  const request = vi.spyOn(viewer, 'request');
+  const stream = makeStream();
+  const renderStage = (phase: 'ready' | 'requesting') => <ScreenStage stream={stream} remoteControl={{ viewer, status: { phase } }} />;
+  try {
+    const view = render(renderStage('ready'));
+    const stage = screen.getByRole('region', { name: 'Shared screen stage' });
+    const video = stage.querySelector('video')!;
+    Object.assign(stage, { requestFullscreen: undefined, showPopover: vi.fn(), hidePopover: vi.fn() });
+    vi.useFakeTimers();
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'View shared screen fullscreen' })); });
+    const tools = stage.querySelector('.screen-viewer-controls');
+    expect(tools).toContainElement(screen.getByRole('button', { name: 'Exit full screen' }));
+    expect(tools).toContainElement(screen.getByRole('button', { name: 'Request remote control' }));
+    act(() => vi.advanceTimersByTime(4000));
+    expect(tools).toHaveAttribute('data-state', 'idle');
+    fireEvent.click(video);
+    expect(tools).toHaveAttribute('data-state', 'open');
+    expect(request).not.toHaveBeenCalled();
+    act(() => vi.advanceTimersByTime(4000));
+    fireEvent.keyDown(document, { key: 'Tab' });
+    expect(tools).toHaveAttribute('data-state', 'open');
+    expect(screen.getByRole('button', { name: 'Exit full screen' })).toHaveFocus();
+    view.rerender(renderStage('requesting'));
+    act(() => vi.advanceTimersByTime(6000));
+    expect(tools).toHaveAttribute('data-state', 'open');
+    expect(tools).toContainElement(screen.getByRole('button', { name: 'Cancel request' }));
+    expect(stage.querySelector('video')).toBe(video);
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(stage).not.toHaveAttribute('data-fullscreen');
+  } finally { userAgent.mockRestore(); }
 });
 
 it('offers a floating request in fullscreen and restores the normal controls on exit', async () => {
