@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | 杭州会议主机 | IPv4 UDP 3478，另有 3480、3481 | 3478 为普通 STUN 首选及 coturn 入口，后两个端口供增强打洞采样 |
 | 香港 Google Cloud | 高级 IPv6 UDP 3478 | IPv6 首选，仅提供 STUN Binding。原有标准 IPv4 业务不变 |
-| Polo VPS | IPv6 与 IPv4 UDP 3478 | IPv6 备用反射端点，IPv4 也参与增强采样 |
+| Polo VPS | IPv6 与 IPv4 UDP 3478，IPv4 UDP 3479 | 双栈反射端点。自 2026-12-27 起还提供第二个独立 IPv4 地址见证，配套 Windows 0.1.103、Android 0.1.26 和新版 Web/API |
 | 杭州 API 和 Polo | `stun-dual.babagan.cloud` UDP 3479 | A 指向杭州，AAAA 指向 Polo。分地址族验证带短期票据的地址证明 |
 | 杭州 coturn / LiveKit | 独立的 TURN 监听和中继范围 | coturn 提供屏幕 P2P 中继。LiveKit 提供语音与显式订阅的屏幕路径，见[端口表](../02-technical-architecture.md#3-网络与-dns) |
 
