@@ -113,15 +113,41 @@ func (s *session) resolve(ctx context.Context) []reflector {
 	wg.Wait()
 	var out []reflector
 	seen := map[netip.AddrPort]bool{}
+	// Send the witness request before the ordinary sequence. A mapping
+	// created after the last STUN sample would shift a linear prediction.
+	if s.cmd.Witness != nil {
+		out = append(out, results[len(targets)-1]...)
+		results = results[:len(targets)-1]
+	}
 	for _, rr := range results {
 		for _, r := range rr {
-			if !seen[r.addr] || r.server == -1 {
+			if !seen[r.addr] {
 				out = append(out, r)
 				seen[r.addr] = true
 			}
 		}
 	}
 	return out
+}
+
+// The signaling contract admits sixteen groups. Preserve witnessed exits
+// and at least one group per family before filling from the remaining list.
+func limitGroups(groups []*localGroup) []*localGroup {
+	if len(groups) <= 16 {
+		return groups
+	}
+	sort.SliceStable(groups, func(i, j int) bool {
+		return groups[i].Proof != "" && groups[j].Proof == ""
+	})
+	for i, g := range groups {
+		if g.Family != groups[0].Family {
+			if i >= 16 {
+				groups[15] = g
+			}
+			break
+		}
+	}
+	return groups[:16]
 }
 
 func interfaces(refs []reflector, allowLocal, ipv4Only bool) []netip.Addr {
@@ -270,12 +296,16 @@ func (s *session) gather(ctx context.Context) ([]*localGroup, string) {
 			var groups []*localGroup
 			bound := socket.LocalAddr().(*net.UDPAddr).AddrPort()
 			translated := false
+			var targets []reflector
 			for _, r := range refs {
-				if ctx.Err() != nil || family(r.addr.Addr()) != family(ip) {
-					continue
+				if family(r.addr.Addr()) == family(ip) {
+					targets = append(targets, r)
 				}
-				result, proof, ok := s.observe(ctx, socket, r)
-				if !ok || family(result.Addr()) != family(ip) {
+			}
+			observations, _ := s.observeAll(ctx, socket, targets)
+			for _, observation := range observations {
+				r, result, proof := observation.reflector, observation.endpoint, observation.proof
+				if family(result.Addr()) != family(ip) {
 					continue
 				}
 				if result != bound {
@@ -321,11 +351,100 @@ func (s *session) gather(ctx context.Context) ([]*localGroup, string) {
 	for _, gg := range got {
 		out = append(out, gg...)
 	}
+	if s.cmd.RetryRound >= 2 && s.cmd.IPv4Only && s.cmd.Witness != nil {
+		if spare := s.retryMapping(ctx, refs, out); spare != nil {
+			out = append(out, spare)
+		}
+	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].Family > out[j].Family })
 	if s.cmd.IPv4Only {
 		return out, ""
 	}
 	return out, ipv6Status(ips, boundSockets, refs, out)
+}
+
+// On a fresh retry, let both sides learn one more actual source port. This
+// helps when a restricted filter admits only a specific public endpoint
+// pair. Unadvertised fan sockets can't coordinate that pair on their own.
+func (s *session) retryMapping(ctx context.Context, refs []reflector, groups []*localGroup) *localGroup {
+	var primary *localGroup
+	for _, g := range groups {
+		if g.Family != 4 || g.Proof == "" {
+			continue
+		}
+		if primary != nil || classify(g.group).kind == linear {
+			// Already have alternate exits, or another binding could consume
+			// the next port in a predictable allocation sequence.
+			return nil
+		}
+		primary = g
+	}
+	if primary == nil || ctx.Err() != nil {
+		return nil
+	}
+	var targets []reflector
+	for _, r := range refs {
+		if r.server == -1 && r.addr.Addr().Is4() {
+			targets = append(targets, r)
+			break
+		}
+	}
+	if len(targets) == 0 {
+		return nil
+	}
+	// Only repeat previously responsive STUN destinations. Include a
+	// different host from the witness, even if the list begins with aliases.
+	servers := independentReflectors(primary.reflectors)
+	if len(servers) == 0 && len(primary.reflectors) > 0 && primary.reflectors[0].addr.Addr() != targets[0].addr.Addr() {
+		servers = primary.reflectors[:1]
+	}
+	if len(servers) == 0 {
+		return nil
+	}
+	conn := s.bind(primary.localIP)
+	if conn == nil {
+		return nil
+	}
+	observations, _ := s.observeAll(ctx, conn, append(targets, servers...))
+	extra := verifiedRetryGroup(primary, observations)
+	if extra == nil || ctx.Err() != nil {
+		s.release(conn)
+		return nil
+	}
+	conn.SetReadDeadline(time.Time{})
+	extra.socket = conn
+	return extra
+}
+
+func verifiedRetryGroup(primary *localGroup, observations []observation) *localGroup {
+	if len(observations) < 2 || observations[0].server != -1 {
+		return nil
+	}
+	w := observations[0]
+	if proof, err := base64.RawURLEncoding.DecodeString(w.proof); err != nil || len(proof) != 32 ||
+		!w.endpoint.Addr().Is4() || w.endpoint.Port() < 1024 {
+		return nil
+	}
+	addr, port := w.endpoint.Addr().String(), int(w.endpoint.Port())
+	for _, sample := range primary.Samples {
+		if sample.IP == addr && sample.Port == port {
+			return nil
+		}
+	}
+	g := &localGroup{group: group{Family: 4, ID: primary.ID + "-retry", Proof: w.proof}, localIP: primary.localIP}
+	independent := false
+	for _, o := range observations[1:] {
+		if o.endpoint != w.endpoint || o.server < 0 {
+			return nil
+		}
+		independent = independent || o.addr.Addr() != w.addr.Addr()
+		g.Samples = append(g.Samples, sample{Server: o.server, IP: addr, Port: port})
+		g.reflectors = append(g.reflectors, o.reflector)
+	}
+	if !independent {
+		return nil
+	}
+	return g
 }
 
 func virtualIPv6Group(bound netip.AddrPort, translated bool, id string, witnessed netip.AddrPort, proof string) *group {
@@ -344,29 +463,71 @@ func virtualIPv6Group(bound netip.AddrPort, translated bool, id string, witnesse
 	return &group{ID: id, Family: 6, Host: true, Proof: proof, Samples: []sample{{Server: -1, IP: ip.String(), Port: int(endpoint.Port())}}}
 }
 
-func (s *session) observe(ctx context.Context, conn *net.UDPConn, r reflector) (netip.AddrPort, string, bool) {
-	request, id := binding(r.token)
+type observation struct {
+	reflector
+	endpoint netip.AddrPort
+	proof    string
+}
+
+// Keep one reader on the actual media socket. Outstanding transactions
+// share a timeout, so a dead reflector doesn't delay all following checks.
+// Return in send order, never reply order. The bool distinguishes lost
+// replies from an incomplete check (e.g. the host packet budget was busy).
+func (s *session) observeAll(ctx context.Context, conn *net.UDPConn, refs []reflector) ([]observation, bool) {
+	type transaction struct {
+		observation
+		request []byte
+		id      txID
+	}
+	checks := make([]transaction, len(refs))
+	for i, r := range refs {
+		checks[i].reflector = r
+		checks[i].request, checks[i].id = binding(r.token)
+	}
+	complete := true
+	remaining := len(checks)
 	var packet [1200]byte
 	for _, timeout := range []time.Duration{250 * time.Millisecond, 500 * time.Millisecond} {
-		if ctx.Err() != nil || !s.host.permit(s, false) {
-			return netip.AddrPort{}, "", false
+		if remaining == 0 || ctx.Err() != nil {
+			break
 		}
-		if _, e := conn.WriteToUDPAddrPort(request, r.addr); e != nil {
-			return netip.AddrPort{}, "", false
+		for i := range checks {
+			c := &checks[i]
+			if c.endpoint.IsValid() {
+				continue
+			}
+			if ctx.Err() != nil || !s.host.permit(s, false) {
+				complete = false
+				continue
+			}
+			if _, err := conn.WriteToUDPAddrPort(c.request, c.addr); err != nil {
+				complete = false
+			}
 		}
 		conn.SetReadDeadline(time.Now().Add(timeout))
-		for ctx.Err() == nil {
+		for remaining > 0 && ctx.Err() == nil {
 			n, src, e := conn.ReadFromUDPAddrPort(packet[:])
 			if e != nil {
 				break
 			}
-			if src != r.addr {
-				continue
-			}
-			if addr, proof, ok := mapped(packet[:n], id); ok {
-				return addr, proof, true
+			for i := range checks {
+				c := &checks[i]
+				if src != c.addr || c.endpoint.IsValid() {
+					continue
+				}
+				if addr, proof, ok := mapped(packet[:n], c.id); ok && family(addr.Addr()) == family(src.Addr()) {
+					c.endpoint, c.proof = addr, proof
+					remaining--
+					break
+				}
 			}
 		}
 	}
-	return netip.AddrPort{}, "", false
+	var results []observation
+	for _, c := range checks {
+		if c.endpoint.IsValid() {
+			results = append(results, c.observation)
+		}
+	}
+	return results, complete && ctx.Err() == nil
 }

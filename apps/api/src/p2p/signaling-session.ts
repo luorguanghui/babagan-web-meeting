@@ -201,6 +201,7 @@ export class P2pSignalingSession {
     }
     switch (message.type) {
       case 'punch-samples':
+      case 'punch-sync':
       case 'punch-cancel':
         this.registry.punch?.request(this.slug, this.identity, this.getShareIdentity(), message);
         return;
@@ -271,7 +272,7 @@ export class P2pSignalingSession {
           : handoverAttempt(message.sdp) !== undefined || state?.baseOffer(message.generation, message.sdp) === false) return;
         if (this.forward(message) && (parent === undefined || !turn)) {
           this.registry.punch?.offer(this.slug, this.identity, message.to, message.generation, !!message.punch && !turn,
-            parent !== undefined, state?.isIPv6Punch(message.generation));
+            parent !== undefined, state?.isIPv6Punch(message.generation), message.sdp);
         }
         return;
       }
@@ -310,7 +311,7 @@ export class P2pSignalingSession {
         if (message.type === 'ice' && state?.allowsIce(message.generation, message.candidate) === false) return;
         if (this.forward(message)) {
           if (message.type === 'answer' && this.getShareIdentity() === message.to) {
-            this.registry.punch?.answer(this.slug, message.to, this.identity, message.generation, !!message.punch);
+            this.registry.punch?.answer(this.slug, message.to, this.identity, message.generation, !!message.punch, message.sdp);
           } else if (message.type === 'bye') {
             state?.reset();
             this.registry.punch?.cancelPair(this.slug, sharer, viewer, 'peer-ended');

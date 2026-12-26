@@ -1,4 +1,5 @@
 import type { P2pClientMessage, P2pPunchGroup, P2pPunchServerMessage } from '@meeting/contracts';
+import { P2P_PUNCH_SYNC_ATTRIBUTE, P2P_PUNCH_SYNC_TIMEOUT_MS, type PunchSyncStep } from '@meeting/contracts';
 import { createHmac } from 'node:crypto';
 import { createSocket } from 'node:dgram';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -55,6 +56,67 @@ describe('authenticated punch signaling', () => {
   beforeEach(() => vi.useFakeTimers());
   afterEach(() => vi.useRealTimers());
 
+  function syncFixture(offer = true, answer = true) {
+    const { pub, viewer, samples } = fixture();
+    const sdp = (enabled: boolean) => 'v=0\r\n' + (enabled ? P2P_PUNCH_SYNC_ATTRIBUTE + '\r\n' : '') + 'm=video';
+    const generation = 'sync-1';
+    pub.send({ type: 'offer', generation, to: viewer.id, sdp: sdp(offer), punch: true });
+    viewer.send({ type: 'answer', generation, to: pub.id, sdp: sdp(answer), punch: true });
+    const start = viewer.starts()[0];
+    const verified = () => {
+      samples(pub, viewer, start, [group(firstIp)]);
+      samples(viewer, pub, start, [group(secondIp)]);
+    };
+    const step = (sender: typeof pub, step: PunchSyncStep, sessionId = start.sessionId) =>
+      sender.send({ type: 'punch-sync', generation, sessionId, step, to: sender === pub ? viewer.id : pub.id });
+    const received = (peer: typeof pub) => peer.messages.filter(m => m.type === 'punch-sync');
+    return { pub, viewer, verified, step, received, start };
+  }
+
+  it('relays each DCUtR step once, only for the authorized roles after address verification', () => {
+    const { pub, viewer, verified, step, received, start } = syncFixture();
+    step(pub, 'connect');
+    expect(received(viewer)).toEqual([]);
+    verified();
+    for (const peer of [pub, viewer]) expect(peer.peers()[0].sync).toBe(1);
+    step(viewer, 'connect');
+    step(pub, 'sync');
+    step(pub, 'connect', '00000000-0000-0000-0000-000000000000');
+    expect(received(viewer)).toEqual([]);
+    step(pub, 'connect');
+    step(pub, 'connect');
+    step(pub, 'accept');
+    step(viewer, 'accept');
+    step(viewer, 'sync');
+    step(pub, 'sync');
+    step(pub, 'sync');
+    const envelope = { type: 'punch-sync', sharer: pub.id, viewer: viewer.id,
+      sessionId: start.sessionId, generation: start.generation };
+    expect(received(viewer)).toEqual([{...envelope, step: 'connect'}, {...envelope, step: 'sync'}]);
+    expect(received(pub)).toEqual([{...envelope, step: 'accept'}]);
+  });
+
+  it.each([[true, false], [false, true], [false, false]])('leaves old wire format intact for %s / %s', (offer, answer) => {
+    const { pub, viewer, verified, step, received } = syncFixture(offer, answer);
+    verified();
+    for (const peer of [pub, viewer]) expect(peer.peers()[0]).not.toHaveProperty('sync');
+    step(pub, 'connect');
+    expect(received(viewer)).toEqual([]);
+  });
+
+  it.each(['timeout', 'cancel', 'replace', 'revoke'])('drops late DCUtR frames after %s', reason => {
+    const { pub, viewer, verified, step, received, start } = syncFixture();
+    verified();
+    step(pub, 'connect');
+    if (reason === 'timeout') vi.advanceTimersByTime(P2P_PUNCH_SYNC_TIMEOUT_MS + 1);
+    if (reason === 'cancel') pub.send({ type: 'punch-cancel', sessionId: start.sessionId, generation: start.generation, to: viewer.id });
+    if (reason === 'replace') pub.send({ type: 'offer', generation: 'new', to: viewer.id, punch: true, sdp: 'v=0' });
+    if (reason === 'revoke') pub.revoke();
+    step(viewer, 'accept');
+    expect(received(pub)).toEqual([]);
+    if (reason === 'timeout') expect(pub.stops()).toEqual([]);
+  });
+
   it('exposes only per-family counts to meeting diagnostics, even when IPv6 is rejected', () => {
     const audit = vi.fn();
     const {pub,viewer,negotiate,samples} = fixture(undefined,audit);
@@ -97,10 +159,10 @@ describe('authenticated punch signaling', () => {
     pub.send({type:'offer',to:viewer.id,generation:'base',sdp:'v=0\na=x-babagan-handover:1\na=x-babagan-handover-quality:1\nm=video'});
     viewer.send({type:'answer',to:pub.id,generation:'base',sdp:'answer'});
     viewer.send({type:'route-handover',to:pub.id,action:'prepare',generation:'base',route:'ipv6-direct',qualityProbe:true,attemptId:attempt});
-    const sdp='v=0\na=x-babagan-handover-from:base\na=x-babagan-handover-attempt:'+attempt+
+    const sdp='v=0\na=x-babagan-punch-sync:1\na=x-babagan-handover-from:base\na=x-babagan-handover-attempt:'+attempt+
       '\na=x-babagan-ice-route:ipv6-direct\na=x-babagan-ipv6-punch:1\nm=video';
     pub.send({type:'offer',to:viewer.id,generation:'alt',sdp,punch:true});
-    viewer.send({type:'answer',to:pub.id,generation:'alt',sdp:'answer',punch:true});
+    viewer.send({type:'answer',to:pub.id,generation:'alt',sdp:'v=0\na=x-babagan-punch-sync:1\nm=video',punch:true});
     expect(viewer.starts()).toHaveLength(1);
     for(const [who,to,v4,v6] of [[pub,viewer,firstIp,'2400::1'],[viewer,pub,secondIp,'2400::2']] as const) {
       const start=who.starts()[0];
@@ -110,7 +172,34 @@ describe('authenticated punch signaling', () => {
     }
     for(const who of [pub,viewer]){
       expect(who.peers()[0].localIds).toEqual(['v6']);
+      expect(who.peers()[0].sync).toBeUndefined();
       expect(who.peers()[0].groups.map(g=>g.family)).toEqual([6]);
+    }
+  });
+
+  it('keeps both families in Auto but restricts a parallel IPv4 retry to IPv4 on both peers', () => {
+    const witness = new PunchWitness('stun:dual.test:3479');
+    const { pub: host, viewer: guest, join, samples } = fixture(witness);
+    const pub = join(host.id, firstIp, 'meeting', true);
+    const viewer = join(guest.id, secondIp, 'meeting', true);
+    pub.send({ type: 'offer', to: viewer.id, generation: 'auto', punch: true, sdp: 'v=0\na=x-babagan-handover:1\nm=video' });
+    viewer.send({ type: 'answer', to: pub.id, generation: 'auto', punch: true, sdp: 'answer' });
+    viewer.send({ type: 'route-handover', to: pub.id, action: 'prepare', generation: 'auto', route: 'ipv4-direct' });
+    pub.send({ type: 'offer', to: viewer.id, generation: 'v4', punch: true,
+      sdp: 'v=0\na=x-babagan-handover-from:auto\na=x-babagan-ice-route:ipv4-direct\nm=video' });
+    viewer.send({ type: 'answer', to: pub.id, generation: 'v4', punch: true, sdp: 'answer' });
+
+    for (const [who, to, v4, v6] of [[pub, viewer, firstIp, '2400::1'], [viewer, pub, secondIp, '2400::2']] as const) {
+      for (const start of who.starts()) {
+        const reply = witness.response(bindingRequest(start.witness!.token), { address: v6, port: 46000 })!;
+        samples(who, to, start, [{ id: 'v6', family: 6, host: true, proof: reply.toString('ascii', 48, 91),
+          samples: [{ server: -1, ip: v6, port: 46000 }] }, group(v4)]);
+      }
+    }
+    for (const who of [pub, viewer]) {
+      expect(who.peers().map(m => [m.generation, m.localIds, m.groups.map(g => g.family)])).toEqual([
+        ['auto', ['v6', 'interface.1'], [6, 4]], ['v4', ['interface.1'], [4]]
+      ]);
     }
   });
 
@@ -427,6 +516,22 @@ describe('authenticated punch signaling', () => {
 });
 
 describe('UDP address witness', () => {
+  it('reports a failed IPv6 bind without disabling IPv4', async ({ skip }) => {
+    const occupied = createSocket({ type: 'udp6', ipv6Only: true });
+    const bound = await new Promise<boolean>(resolve => {
+      occupied.once('error', () => resolve(false));
+      occupied.bind(0, '::', () => resolve(true));
+    });
+    if (!bound) return skip('Host does not support UDP6');
+    const witness = new PunchWitness(`stun:dual.test:${occupied.address().port}`);
+    try {
+      expect(await witness.listen()).toEqual({ ipv4: true, ipv6: false });
+    } finally {
+      await witness.close();
+      occupied.close();
+    }
+  });
+
   it('releases the listening UDP port and outstanding receipts on service shutdown', async () => {
     const probe = createSocket('udp4');
     await new Promise<void>(resolve => probe.bind(0, '127.0.0.1', resolve));

@@ -75,6 +75,12 @@ func TestRetryRoundUsesFreshSingleCycleWithLogicalOrdinal(t *testing.T) {
 			started := time.Now()
 			go func() { done <- x.loop(pairs) }()
 			first := take(t, messages, "probe-start")
+			if test.round == 2 {
+				if first["mode"] != "observed" || first["round"] != test.round {
+					t.Fatalf("missing base socket retry before fan-out: %v", first)
+				}
+				first = take(t, messages, "probe-start")
+			}
 			if first["round"] != test.round || first["mode"] != test.mode || first["cooldownMs"] != test.cooldownMs {
 				t.Fatalf("first probe = %v, want round %d, mode %s, cooldown %d", first, test.round, test.mode, test.cooldownMs)
 			}

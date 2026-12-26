@@ -41,6 +41,9 @@ type exchange struct {
 	peerNonce     nonce
 	pending       path
 	retry, expiry time.Time
+	recheck       path
+	recheckAt     time.Time
+	rechecksLeft  int
 }
 
 func (x *exchange) frame(kind byte, to nonce) []byte {
@@ -70,10 +73,12 @@ func (x *exchange) parse(b []byte) (handshake, bool) {
 	copy(h.echo[:], b[20:32])
 	return h, true
 }
-func (x *exchange) send(p path, kind byte, to nonce) {
+func (x *exchange) send(p path, kind byte, to nonce) bool {
 	if x.ctx.Err() == nil && x.host.permit(x.session, kind != ask) {
 		p.conn.WriteToUDPAddrPort(x.frame(kind, to), p.peer)
+		return true
 	}
+	return false
 }
 func (x *exchange) listen(conn *net.UDPConn) {
 	go func() {
@@ -132,12 +137,41 @@ func (x *exchange) adopt(p path, other nonce) bool {
 	go b.qualify()
 	return true
 }
+
+// A short-lived NAT mapping may only turn up once in a birthday round.
+// Reserve two ordinary probe ticks for the authenticated path. Repeated
+// packets cannot extend this burst or displace a commit in progress.
+func (x *exchange) rememberHit(p path) {
+	if x.pending.conn != nil || x.rechecksLeft != 0 {
+		return
+	}
+	x.recheck = p
+	x.rechecksLeft = 2
+	x.recheckAt = time.Now().Add(120 * time.Millisecond)
+	if x.sharer {
+		x.send(p, ask, nonce{})
+	}
+}
+
 func (x *exchange) receive(r received) bool {
 	switch r.kind {
 	case ask:
 		x.send(r.path, reply, r.nonce)
+		// Only the sharer can commit. A viewer may have discovered a mapping
+		// outside our current schedule. Check it back on the same socket,
+		// still requiring the normal echoed reply and commit/ack exchange.
+		if x.sharer {
+			x.rememberHit(r.path)
+		}
 	case reply:
-		if x.sharer && r.echo == x.local && (x.pending.conn == nil || time.Now().After(x.expiry)) {
+		if r.echo != x.local {
+			break
+		}
+		if !x.sharer {
+			// The viewer can repeat its check but cannot nominate the pair.
+			x.rememberHit(r.path)
+		} else if x.pending.conn == nil || time.Now().After(x.expiry) {
+			x.rechecksLeft = 0
 			x.pending = r.path
 			x.peerNonce = r.nonce
 			x.expiry = time.Now().Add(2 * time.Second)
@@ -182,14 +216,12 @@ func (s *session) run() {
 		s.end("no-stun-observation")
 		return
 	}
-	if len(groups) > 16 {
-		groups = groups[:16]
-	}
+	groups = limitGroups(groups)
 	public := make([]group, len(groups))
 	for i, g := range groups {
 		public[i] = g.group
 	}
-	report := event{"groups": public}
+	report := event{"groups": public, "probeDelay": 1}
 	if v6 != "" {
 		report["ipv6Status"] = v6
 	}
@@ -205,6 +237,9 @@ func (s *session) run() {
 		return
 	case peer = <-s.peer:
 	}
+	// The delay comes from the local coordinator's measured half RTT.
+	// Prepare the socket readers inside that time, outside the probe budget.
+	startAt := time.Now().Add(time.Duration(min(max(peer.DelayMs, 0), 400)) * time.Millisecond)
 	groups = permittedLocal(groups, peer.LocalIDs)
 	remote := peer.Groups
 	pairs := orderedPairs(groups, remote, s.cmd.Role == "sharer")
@@ -224,6 +259,15 @@ func (s *session) run() {
 			x.listen(g.socket)
 		}
 	}
+	if delay := time.Until(startAt); delay > 0 {
+		wait := time.NewTimer(delay)
+		defer wait.Stop()
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-wait.C:
+		}
+	}
 	if x.loop(pairs) {
 		return
 	}
@@ -232,24 +276,54 @@ func (s *session) run() {
 	}
 }
 
-// Recheck two previously answering reflectors on the active interface. A
-// single failing STUN server is insufficient evidence for the circuit breaker.
+// A host listening on multiple ports is still one failure domain.
+func independentReflectors(refs []reflector) []reflector {
+	for i := 1; i < len(refs); i++ {
+		if refs[i].addr.Addr() != refs[0].addr.Addr() {
+			return []reflector{refs[0], refs[i]}
+		}
+	}
+	return nil
+}
+
 func (x *exchange) reachable(g *localGroup) bool {
+	refs := independentReflectors(g.reflectors)
+	if len(refs) == 0 {
+		return true
+	}
 	conn := x.bind(g.localIP)
 	if conn == nil {
 		return true
 	}
 	defer x.release(conn)
-	for _, r := range g.reflectors[:2] {
-		if _, _, ok := x.observe(x.ctx, conn, r); ok {
-			return true
+	observations, complete := x.observeAll(x.ctx, conn, refs)
+	return !complete || len(observations) != 0
+}
+
+// The same socket and endpoint may be advertised both as host and STUN.
+// Visit distinct paths first, before revisiting extra ports of any one pair.
+func observedPaths(pairs []pair) []path {
+	seen := make(map[path]bool)
+	var paths []path
+	for i := 0; i < 8; i++ {
+		for _, p := range pairs {
+			if i >= len(p.remote.Samples) {
+				continue
+			}
+			s := p.remote.Samples[i]
+			target := path{p.local.socket, netip.AddrPortFrom(netip.MustParseAddr(s.IP), uint16(s.Port))}
+			if !seen[target] {
+				seen[target] = true
+				paths = append(paths, target)
+			}
 		}
 	}
-	return false
+	return paths
 }
 
 func (x *exchange) loop(pairs []pair) bool {
 	const cycle = 20 * time.Second
+	const ipv6Lead = 1500 * time.Millisecond
 	const shortCooldown = 5 * time.Second
 	const limitedMappingWindow = 6 * time.Second
 	tick := time.NewTicker(12 * time.Millisecond)
@@ -266,6 +340,8 @@ func (x *exchange) loop(pairs []pair) bool {
 			}
 		}
 	}
+	v6Paths, v4Paths := observedPaths(primary), observedPaths(backup)
+	var v6Index, v4Index, checks int
 	var sockets []*net.UDPConn
 	var ports []uint16
 	var current pair
@@ -283,6 +359,9 @@ func (x *exchange) loop(pairs []pair) bool {
 	clearFan := func() {
 		for _, c := range sockets {
 			if current.local != nil && c != current.local.socket {
+				if x.recheck.conn == c {
+					x.rechecksLeft = 0
+				}
 				x.release(c)
 			}
 		}
@@ -328,18 +407,28 @@ func (x *exchange) loop(pairs []pair) bool {
 				}
 				round++
 				start = time.Now()
+				checks = 0
 				healthStarted = false
 				x.pending = path{}
+				x.rechecksLeft = 0
 				rand.Read(x.local[:])
+				continue
+			}
+			if x.pending.conn != nil {
+				// Keep the nominated socket alive across phase changes while
+				// retransmitting the commit, until its normal two-second expiry.
 				continue
 			}
 			var p pair
 			// Give globally routed IPv6 a head start, then allow a full IPv4
 			// prediction/upgrade interval. Rotate interfaces on later epochs.
-			if len(primary) > 0 && (len(backup) == 0 || elapsed < 1500*time.Millisecond) {
+			if len(primary) > 0 && (len(backup) == 0 || elapsed < ipv6Lead) {
 				p = primary[round%len(primary)]
 			} else {
 				p = backup[round%len(backup)]
+				if len(primary) > 0 {
+					elapsed -= ipv6Lead
+				}
 			}
 			l, r := classify(p.local.group), classify(p.remote)
 			ipv4 := p.remote.Family == 4
@@ -349,7 +438,8 @@ func (x *exchange) loop(pairs []pair) bool {
 				// before committing the rest of the round to crossing probes.
 				r.kind = unknown
 			}
-			if elapsed >= 10*time.Second && !healthStarted && len(p.local.reflectors) > 1 {
+			// A failed recheck on one interface cannot rule out other routes.
+			if elapsed >= 10*time.Second && !healthStarted && len(pairs) == 1 && len(p.local.reflectors) > 1 {
 				healthStarted = true
 				go func(g *localGroup) { health <- x.reachable(g) }(p.local)
 			}
@@ -378,7 +468,35 @@ func (x *exchange) loop(pairs []pair) bool {
 					"peerSamples": len(p.remote.Samples), "peerPorts": r.ports,
 				})
 			}
+			if x.rechecksLeft > 0 && !now.Before(x.recheckAt) {
+				x.send(x.recheck, ask, nonce{})
+				x.rechecksLeft--
+				x.recheckAt = now.Add(240 * time.Millisecond)
+				continue
+			}
 			if elapsed < a.pause || len(ports) == 0 {
+				continue
+			}
+			if !ipv4 {
+				if x.send(v6Paths[v6Index%len(v6Paths)], ask, nonce{}) {
+					v6Index++
+				}
+				continue
+			}
+			// Interleave the verified base paths within the existing packet
+			// budget. Keep the first symmetric prediction sequence intact.
+			checks++
+			if len(v6Paths) > 0 && checks%16 == 0 {
+				if x.send(v6Paths[v6Index%len(v6Paths)], ask, nonce{}) {
+					v6Index++
+				}
+				continue
+			}
+			if (a.mode == "observed" && len(v4Paths) > 1 && checks%2 == 0) ||
+				(checks%8 == 4 && (a.mode != "both-linear" || n >= len(ports))) {
+				if x.send(v4Paths[v4Index%len(v4Paths)], ask, nonce{}) {
+					v4Index++
+				}
 				continue
 			}
 			if len(sockets) <= a.fan {
@@ -388,8 +506,9 @@ func (x *exchange) loop(pairs []pair) bool {
 				}
 			}
 			target := netip.AddrPortFrom(netip.MustParseAddr(p.remote.Samples[0].IP), ports[(n/len(sockets))%len(ports)])
-			x.send(path{sockets[n%len(sockets)], target}, ask, nonce{})
-			n++
+			if x.send(path{sockets[n%len(sockets)], target}, ask, nonce{}) {
+				n++
+			}
 		}
 	}
 	return false

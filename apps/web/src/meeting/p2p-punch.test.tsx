@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { bundleCredentials, browserPunchPath, PunchCoordinator, type PunchPath } from './p2p-punch.js';
+import { IPv6RouteCandidates } from './p2p-ice.js';
 import type { ClientHostEvent, P2pPunchServerMessage } from '@meeting/contracts';
 import type { ClientHost } from '../client/host-bridge.js';
 
@@ -46,22 +47,26 @@ describe('meeting native ICE adapter', () => {
       video: 7
     });
   });
-  it('passes only the sharer BUNDLE host sockets to the private native bridge', async () => {
+  it.each([false, true])('passes only eligible sharer BUNDLE host sockets to the private bridge (IPv4 only %s)', async ipv4Only => {
     vi.useFakeTimers();
     const request = vi.fn().mockResolvedValue({ ok: true });
     const host = { platform: 'windows', request, subscribe: () => () => {} } as unknown as ClientHost;
     const coordinator = new PunchCoordinator('alice', () => host, vi.fn(), undefined, true);
     try {
       const offer = sdp('ours').replace('m=audio', 'a=candidate:video 1 udp 1 10.0.0.2 5000 typ host\r\nm=audio');
-      coordinator.register('bob', 'g', 'sharer', offer, { inspect: async () => ({ path: 'relay' }), add: vi.fn() }, false);
+      coordinator.register('bob', 'g', 'sharer', offer, { inspect: async () => ({ path: 'relay' }), add: vi.fn() }, ipv4Only);
       coordinator.answer('bob', 'g', sdp('theirs'));
       coordinator.noteLocalIce('bob', 'g', JSON.stringify({ candidate: 'candidate:host 1 udp 1 10.0.0.3 5001 typ host', sdpMid: 'v' }));
       coordinator.noteLocalIce('bob', 'g', JSON.stringify({ candidate: 'candidate:audio 1 udp 1 10.0.0.4 5002 typ host', sdpMid: 'a' }));
       coordinator.noteLocalIce('bob', 'g', 'candidate:relay 1 udp 1 8.8.8.8 5003 typ relay');
+      coordinator.noteLocalIce('bob', 'g', 'candidate:global 1 udp 1 2400:0::9 5004 typ host');
+      coordinator.noteLocalIce('bob', 'g', 'candidate:ula 1 udp 1 fd12::8 5005 typ host');
+      coordinator.noteLocalIce('bob', 'g', 'candidate:link 1 udp 1 fe80::8 5006 typ host');
       coordinator.receive(start);
       await vi.advanceTimersByTimeAsync(700);
       expect(request).toHaveBeenCalledWith('p2p.command', { command: expect.objectContaining({ op: 'start',
-        localUfrag: 'ours', localPwd: 'abcdefghijklmnopqrstuvwxyz012345', localIce: ['10.0.0.2:5000', '10.0.0.3:5001']
+        localUfrag: 'ours', localPwd: 'abcdefghijklmnopqrstuvwxyz012345',
+        localIce: ['10.0.0.2:5000', '10.0.0.3:5001', ...(ipv4Only ? [] : ['[2400::9]:5004', '[fd12::8]:5005'])]
       }) });
     } finally {
       coordinator.close();
@@ -211,6 +216,42 @@ describe('meeting native ICE adapter', () => {
       expect(coordinator.history().at(-1)).toMatchObject({ stage: 'direct', detail: 'IPv6' });
       coordinator.close();
     } finally {
+      vi.useRealTimers();
+    }
+  });
+  it.each(['local', 'remote'] as const)('uses only approved alternate %s IPv6 addresses in a native quality probe', async side => {
+    vi.useFakeTimers();
+    let receive!: (event: ClientHostEvent) => void;
+    const request = vi.fn().mockResolvedValue({ ok: true });
+    const host = { platform: 'windows', request, subscribe: (listener: typeof receive) => {
+      receive = listener;
+      return () => {};
+    } } as unknown as ClientHost;
+    const coordinator = new PunchCoordinator('bob', () => host, vi.fn());
+    const group = (id: string, ip: string) => ({ id, family: 6 as const, host: true as const,
+      samples: [{ ip, port: 5000, server: -1 as const }] });
+    const old = group('old', '2400:0::3'), fresh = group('new', '2400::9');
+    const local = group('here', '2400::6'), remote = group('there', '2400::7');
+    const groups = side === 'remote' ? [old, fresh] : [remote];
+    const ourGroups = side === 'local' ? [old, fresh] : [local];
+    try {
+      const ipv6Candidates = new IPv6RouteCandidates({ side, address: '2400::3' });
+      coordinator.register('alice', 'g', 'viewer', sdp('ours'), {
+        inspect: async () => ({ path: 'unknown' }), add: vi.fn(), ipv6Candidates
+      }, false, sdp('theirs'));
+      coordinator.receive(start);
+      await vi.advanceTimersByTimeAsync(700);
+      receive({ v: 1, event: 'p2p.event', data: { id: binding.sessionId, event: 'samples',
+        groups: [...ourGroups, group('not-approved', '2400::8')] } });
+      coordinator.receive({ ...binding, type: 'punch-peer', groups, localIds: ourGroups.map(g => g.id) });
+      expect(request).toHaveBeenLastCalledWith('p2p.command', { command: {
+        op: 'peer', id: binding.sessionId, groups: side === 'remote' ? [fresh] : [remote],
+        localIds: side === 'local' ? ['new'] : ['here']
+      } });
+      expect(ipv6Candidates.alternative({ addressFamily: 'IPv6', protocol: 'udp', localAddress: '2400::6',
+        remoteAddress: '2400::7' })?.side).toBe(side);
+    } finally {
+      coordinator.close();
       vi.useRealTimers();
     }
   });

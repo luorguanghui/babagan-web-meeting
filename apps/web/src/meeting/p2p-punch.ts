@@ -1,6 +1,8 @@
-import { ipv6SamplingStates, type IPv6SamplingState, type P2pPunchClientMessage, type P2pPunchGroup, type P2pPunchServerMessage } from '@meeting/contracts';
+import { ipv6SamplingStates, P2P_PUNCH_SYNC_ATTRIBUTE, P2P_PUNCH_SYNC_MAX_DELAY_MS, P2P_PUNCH_SYNC_TIMEOUT_MS,
+  supportsPunchSync, type IPv6SamplingState, type P2pPunchClientMessage, type P2pPunchGroup,
+  type P2pPunchServerMessage, type PunchSyncStep } from '@meeting/contracts';
 import type { ClientHost } from '../client/host-bridge.js';
-import { deserializeIceCandidate, iceCandidateMediaIndex } from './p2p-ice.js';
+import { deserializeIceCandidate, iceCandidateMediaIndex, type IPv6RouteCandidates } from './p2p-ice.js';
 import { normalizedIpAddress } from './p2p-media-health.js';
 
 const capabilityTimeoutMs = 8_000;
@@ -37,6 +39,7 @@ type PunchPathSnapshot = {
   dataVideo?: boolean;
 };
 export interface PunchPath {
+  ipv6Candidates?: IPv6RouteCandidates;
   inspect(): Promise<PunchPathSnapshot>;
   add(candidate: RTCIceCandidateInit): Promise<void> | void;
 }
@@ -174,6 +177,13 @@ type NativeCommand = Record<string, unknown>;
 type Credentials = NonNullable<ReturnType<typeof bundleCredentials>>;
 const punchKey = (peer: string, generation: string) => JSON.stringify([peer, generation]);
 type AdapterEndpoint = { ip: string; port: number; peerIp?: string; peerPort?: number };
+type PeerTargets = { groups: P2pPunchGroup[]; localIds: string[] };
+interface ProbeSync {
+  targets: PeerTargets;
+  next: PunchSyncStep | 'waiting';
+  startedAt: number;
+  timer: ReturnType<typeof setTimeout>;
+}
 interface PunchSession {
   peer: string;
   generation: string;
@@ -198,9 +208,13 @@ interface PunchSession {
   injected?: boolean;
   groupsSent?: boolean;
   groupsReceived?: boolean;
+  remoteSync?: boolean;
+  nativeDelay?: boolean;
+  sync?: ProbeSync;
   responded?: boolean;
   hit?: AdapterEndpoint & { at: number };
   localIce?: Set<string>;
+  localIpv6?: Map<string, string>;
   selected?: boolean;
   media?: boolean;
   control?: boolean;
@@ -210,7 +224,7 @@ interface PunchSession {
   previousWire?: number;
   endOfCandidates?: () => void;
   localEnd?: () => void;
-  earlyPeer?: { groups: P2pPunchGroup[]; localIds: string[] };
+  earlyPeer?: PeerTargets;
 }
 const record = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
 const endpoint = (ip: string, port: number) => (ip.includes(':') ? '[' + ip + ']' : ip) + ':' + port;
@@ -222,13 +236,16 @@ function sameAddress(left: string | undefined, right: string): boolean {
   catch { return false; }
 }
 
-function localIpv4UdpEndpoint(raw: string): string | undefined {
+function localUdpEndpoint(raw: string, ipv4Only: boolean): string | undefined {
   const fields = deserializeIceCandidate(raw).candidate?.split(/\s+/);
   if (!fields?.[0].startsWith('candidate:') || fields[1] !== '1' || fields[2]?.toLowerCase() !== 'udp'
     || fields[6] !== 'typ' || fields[7] !== 'host') return;
-  const address = fields[4], port = Number(fields[5]);
-  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(address) && address.split('.').every(part => +part <= 255)
-    && Number.isInteger(port) && port >= 1024 && port <= 65535) return endpoint(address, port);
+  const address = normalizedIpAddress(fields[4]), port = Number(fields[5]);
+  if (!address || !Number.isInteger(port) || port < 1024 || port > 65535) return;
+  // The private adapter matches this host address against the actual bound
+  // socket before passing authenticated incoming checks to the ICE agent.
+  if (address.family === 'IPv6' && (ipv4Only || !/^(?:[23][\da-f]{3}|f[cd][\da-f]{2}):/.test(address.ip))) return;
+  return endpoint(address.ip, port);
 }
 
 /** Owns only the supplementary route of a single meeting socket. The media controllers retain their PC. */
@@ -286,6 +303,7 @@ export class PunchCoordinator {
       wirePackets: 0,
       dtlsPackets: 0,
       remote: remoteSdp ? bundleCredentials(remoteSdp) : undefined,
+      remoteSync: !!remoteSdp && supportsPunchSync(remoteSdp),
       localIce: this.personalTransport && host.platform === 'windows' && role === 'sharer' ? new Set() : undefined
     };
     this.entries.set(punchKey(peer, generation), session);
@@ -345,7 +363,7 @@ export class PunchCoordinator {
     const init = deserializeIceCandidate(candidate);
     if ((init.sdpMid != null && init.sdpMid !== session.local.mid)
       || (init.sdpMLineIndex != null && init.sdpMLineIndex !== session.local.index)) return;
-    const address = localIpv4UdpEndpoint(candidate);
+    const address = localUdpEndpoint(candidate, session.ipv4Only);
     if (address) local.add(address);
   }
 
@@ -354,6 +372,7 @@ export class PunchCoordinator {
     if (entry?.role === 'sharer') {
       if (entry.remote) return false;
       entry.remote = bundleCredentials(sdp);
+      entry.remoteSync = supportsPunchSync(sdp);
       if (entry.ipv4Only && entry.advertisedNativeRounds) {
         entry.nativeRetryRound = ([2, 3] as const).find(round => sdpSessionLines(sdp).includes(nativeRoundAttribute + round));
       }
@@ -364,6 +383,9 @@ export class PunchCoordinator {
   describe(peer: string, generation: string | undefined, type: 'offer' | 'answer', sdp: string): string {
     const entry = generation && this.entries.get(punchKey(peer, generation));
     if (!entry) return sdp;
+    if ((type === 'offer' || entry.remoteSync) && !supportsPunchSync(sdp)) {
+      sdp = addSessionAttribute(sdp, P2P_PUNCH_SYNC_ATTRIBUTE);
+    }
     if (type === 'offer' && this.supportsNativeRounds()) {
       const offer = addSessionAttribute(sdp, nativeRoundCapability);
       entry.advertisedNativeRounds = offer !== sdp;
@@ -408,13 +430,80 @@ export class PunchCoordinator {
     } else if (message.sessionId === session.id) {
       if (message.type === 'punch-stop') {
         if (message.reason !== 'signaling-disconnected' || !session.media) this.finish(session, message.reason, false);
+      } else if (message.type === 'punch-sync') {
+        this.syncStep(session, message.step);
       } else if (!session.groupsReceived) {
         session.groupsReceived = true;
-        const families = [...new Set(message.groups.map(group => 'IPv' + group.family))];
-        this.log(session, 'probing', families.join(' + '));
-        const peer = { groups: message.groups, localIds: message.localIds };
-        if (session.active) this.command(session, { op: 'peer', ...peer });
-        else session.earlyPeer = peer;
+        const routes = session.path.ipv6Candidates;
+        const groups = message.groups.filter(group =>
+          !routes || !('host' in group) || routes.allowAddress('remote', group.samples[0].ip));
+        const localIds = message.localIds.filter(id => {
+          const address = session.localIpv6?.get(id);
+          return !routes || !address || routes.allowAddress('local', address);
+        });
+        // Only use addresses approved by the server. When this generation
+        // would repeat the playing path, ordinary ICE may still find another.
+        if (!groups.length || !localIds.length) {
+          this.finish(session, 'no-alternate-path');
+          return;
+        }
+        const targets = { groups, localIds };
+        if (message.sync === 1 && session.remoteSync && session.groupsSent && groups.some(g => g.family === 4)) {
+          this.beginSync(session, targets);
+        } else this.probe(session, targets);
+      }
+    }
+  }
+
+  private probe(session: PunchSession, targets: PeerTargets, detail?: string, delayMs = 0) {
+    if (!this.owns(session)) return;
+    clearTimeout(session.sync?.timer);
+    session.sync = undefined;
+    const families = [...new Set(targets.groups.map(group => 'IPv' + group.family))].join(' + ');
+    this.log(session, 'probing', detail ? families + ' · ' + detail : families);
+    if (session.active) this.command(session, { op: 'peer', ...targets, ...(delayMs > 0 && { delayMs }) });
+    else session.earlyPeer = targets;
+  }
+
+  private sendSync(session: PunchSession, step: PunchSyncStep) {
+    if (!session.id) return;
+    this.signal({ type: 'punch-sync', sessionId: session.id, generation: session.generation, to: session.peer, step });
+  }
+
+  // DCUtR timing over our authenticated signaling relay. Both peers already
+  // have verified destinations, so the three control frames carry no IPs.
+  private beginSync(session: PunchSession, targets: PeerTargets) {
+    const initiator = session.role === 'sharer';
+    session.sync = {
+      targets, next: initiator ? 'accept' : 'connect', startedAt: performance.now(),
+      timer: setTimeout(() => this.probe(session, targets, 'DCUtR timeout'), P2P_PUNCH_SYNC_TIMEOUT_MS)
+    };
+    if (initiator) this.sendSync(session, 'connect');
+  }
+
+  private syncStep(session: PunchSession, step: PunchSyncStep) {
+    const sync = session.sync;
+    if (!sync || step !== sync.next) return;
+    const elapsed = performance.now() - sync.startedAt;
+    if (elapsed >= P2P_PUNCH_SYNC_TIMEOUT_MS) {
+      this.probe(session, sync.targets, 'DCUtR timeout');
+    } else if (step === 'connect') {
+      sync.next = 'sync';
+      this.sendSync(session, 'accept');
+    } else if (step === 'sync') {
+      this.probe(session, sync.targets, 'DCUtR sync');
+    } else {
+      sync.next = 'waiting';
+      this.sendSync(session, 'sync');
+      if (!this.owns(session)) return;
+      const delay = Math.max(0, Math.min(Math.round(elapsed / 2), P2P_PUNCH_SYNC_MAX_DELAY_MS,
+        Math.floor(P2P_PUNCH_SYNC_TIMEOUT_MS - elapsed)));
+      const detail = 'DCUtR RTT ' + Math.round(elapsed) + ' ms · +' + delay + ' ms';
+      // Prefer the worker's monotonic timer over throttled background WebViews.
+      if (!delay || session.nativeDelay) this.probe(session, sync.targets, detail, delay);
+      else {
+        clearTimeout(sync.timer);
+        sync.timer = setTimeout(() => this.probe(session, sync.targets, detail), delay);
       }
     }
   }
@@ -528,6 +617,15 @@ export class PunchCoordinator {
       case 'samples':
         if (!session.groupsSent && Array.isArray(message.groups)) {
           session.groupsSent = true;
+          session.nativeDelay = message.probeDelay === 1;
+          if (session.path.ipv6Candidates) {
+            session.localIpv6 = new Map();
+            for (const group of message.groups as P2pPunchGroup[]) {
+              if (group?.family === 6 && 'host' in group && group.samples?.[0]?.ip) {
+                session.localIpv6.set(group.id, group.samples[0].ip);
+              }
+            }
+          }
           this.signal({
             type: 'punch-samples',
             to: session.peer,
@@ -664,6 +762,8 @@ export class PunchCoordinator {
     if (!this.owns(session)) return;
     this.entries.delete(punchKey(session.peer, session.generation));
     clearTimeout(session.startup);
+    clearTimeout(session.sync?.timer);
+    session.sync = undefined;
     clearInterval(session.poll);
     if (session.id) {
       this.ids.delete(session.id);

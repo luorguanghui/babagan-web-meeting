@@ -17,7 +17,7 @@
 ## 从配置到媒体
 
 1. **普通 ICE**。Compose 在 `P2P_STUN_URLS` 前加入杭州公网 IPv4 的数字端点。[configuredStunUrls](../../apps/api/src/services/turn-credentials.ts) 再从 UDP TURN 派生 STUN 并按首次出现去重。会议通过 `GET /api/v1/meetings/:slug/ice-servers` 领取。个人设备也使用此配置来源。
-2. **增强采样**。`P2P_PUNCH_STUN_URLS` 显式设置时独立生效，支持 1 至 8 个不同的 UDP 端点，必须同时有可用验证来源。未配置时回用普通列表。[Go 进程](../../apps/p2p-transport/gather.go)按网卡并行、在每个本地地址上按列表顺序访问同族端点，按实际地址和端口去重。一个节点成功后仍可能继续采样，备用服务器看到流量属于预期。
+2. **增强采样**。`P2P_PUNCH_STUN_URLS` 显式设置时独立生效，支持 1 至 8 个不同的 UDP 端点，必须同时有可用验证来源。未配置时回用普通列表。当前源码的 [Go 进程](../../apps/p2p-transport/gather.go)按网卡并行，在每个本地地址上先发送见证请求，再依次发送同族 STUN 请求。普通反射器按实际地址和端口去重。未答复的节点共用重试窗口，乱序应答按发送顺序还原。一个节点成功后仍可能继续采样，备用服务器看到流量属于预期。
 3. **验证**。`punch-start` 给双方的票据不同。API 只交付双方均获准的地址族。公网 IPv6 主机组还需核实实际绑定端口。见[独立 IPv6 见证](punch-witness-ipv6.md)和[信令协议](../p2p-punch-signaling.md#会话归属和地址证明)。
 4. **选路**。Windows 0.1.100 的原生 GStreamer 每个连接配置一个主 STUN URI，优先匹配可用出口和本地地址族。覆盖相同时通常选 IPv4。如果物理网卡有 IPv6 网关，且可用 IPv6 地址全是 ULA（`fc00::/7`），则优先选 IPv6 STUN。增强协商独立采样。最终路径以实际选中的媒体候选对为准。
 
@@ -37,6 +37,8 @@ Web 和 API 协商 `ipv6-status=1` 后，可对照 `personal_remote_diagnostics`
 普通直连事件 `direct` 在能确认远端地址时记录 `family`。增强探测的 `round` 只说明尝试过该族，需再看选中和收发证据。
 
 ## 配置变更
+
+规划新列表时，建议在前几项放入两个由己方维护、位于不同公网 IPv4 的可用反射器。保留同一 IP 不同端口有助于观察端口相关性，但这几项不能替代不同 IP 的观测。线性步长至少需三次有效采样。个人设备远控的普通 ICE 重试在发现多个额外公网出口时优先轮换不同出口对应的已配置 STUN，再试同出口其他端点。未经验证的公网地址不会作为增强探测目标。
 
 当前普通 ICE 按顺序返回杭州域名、杭州 IPv4 数字地址、香港 IPv6 和 Polo IPv6。增强采样前 3 项为杭州 IPv4 的 UDP 3478、3480 和 3481，第 4、5 项分别为香港和 Polo 的 IPv6，其后保留 Google、Cloudflare 和 Polo IPv4。普通列表已将两条 IPv6 地址分开列出，原双栈域名继续用于 3479 见证。以下使用文档示例地址，**不可直接部署**。替换为已验证的端点，保留既有 TURN 与见证凭据。
 
@@ -68,6 +70,9 @@ sudo journalctl -u babagan-stun6 --since '1 hour ago' -p warning --no-pager
 
 | 现象 | 下一项核验 |
 | --- | --- |
+| API 启动出现 `punch_witness_partial_bind` | 查看 `local.ipv4`、`local.ipv6` 和 `remoteIpv6Configured`，核查实际使用的地址族是否绑定成功。外置 IPv6 见证时另验远端，单栈部署只需检查所需一族。绑定成功仍需站外验证端口映射与回包 |
+| 两端都有采样，偶尔要重试 | 分别核对同一代次的 `round`、`hit`、`qualified`、`selected`、`media`。端口数为 1 只说明观察值相同。若只收到同一主机多个端口的回复，复查其他 IP 的反射器。若已命中但未通过预检，检查 1200 字节双向传输 |
+| TURN 回退偶发分配失败 | 核对 [coturn 配置](../../infra/coturn/turnserver.conf)的 UDP 49160–49200 共 41 个端口与并发分配数。每个中继 IP 的可用端口和用户额度都可能先于总配额耗尽。扩容时同步调整安全组和主机防火墙，并验证 UDP、TCP、TLS 入口 |
 | `/health/ready` 成功，仍无法直连 | 从站外按地址族发 [STUN Binding](standalone-stun-vps.md#3-从站外验证-ipv4-和-ipv6)，检查事务和映射地址。再确认是否实际收到 TURN 候选 |
 | 香港服务正常，客户端仍未看到 | 检查当前 Compose 末层、API 生效环境、已认证的 ICE 响应及新会话的 `punch-start`。旧连接不会因列表变化自动迁移 |
 | 收到香港和 Polo 的 3478 响应，但没有增强 IPv6 组 | 核对两端 `screen_punch_samples` 的 `submitted` 和 `verified`、3479 的 AAAA、票据时钟与密钥配对。任一端没有获准的 IPv6 组就不能通过增强协商交付该族 |

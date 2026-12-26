@@ -59,6 +59,7 @@ class FakeRTCPeerConnection {
   statsPacketsLost = 0;
   statsNack = 0;
   statsAddress?: string;
+  statsRttMs?: number;
   statsFreezeCount = 0;
   autoProgress = true;
   /** When true, getStats omits the transport/pair/candidate entries (path 'unknown'). */
@@ -92,7 +93,7 @@ class FakeRTCPeerConnection {
         packetsLost: this.statsPacketsLost,
         nackCount: this.statsNack,
         freezeCount: this.statsFreezeCount
-      }, this.statsAddress);
+      }, this.statsAddress, this.statsRttMs);
     if (this.autoProgress) {
       this.statsBytes += 1_000;
       this.statsFrames += 1;
@@ -130,13 +131,13 @@ function statsReport(
   candidateType: RTCIceCandidateType,
   bytesReceived: number,
   framesDecoded: number,
-  counters: { packetsReceived: number; packetsLost: number; freezeCount: number; nackCount?: number }, address?: string
+  counters: { packetsReceived: number; packetsLost: number; freezeCount: number; nackCount?: number }, address?: string, rttMs?: number
 ): RTCStatsReport {
   return new Map<string, RTCStats>([
     ['transport', { id: 'transport', type: 'transport', timestamp: 1, selectedCandidatePairId: 'pair' } as RTCStats],
     ['pair', {
       id: 'pair', type: 'candidate-pair', timestamp: 1, state: 'succeeded',
-      localCandidateId: 'local', remoteCandidateId: 'remote'
+      localCandidateId: 'local', remoteCandidateId: 'remote', currentRoundTripTime: rttMs === undefined ? undefined : rttMs / 1_000
     } as RTCStats],
     ['local', { id: 'local', type: 'local-candidate', timestamp: 1, candidateType, address, protocol: 'udp' } as RTCStats],
     ['remote', { id: 'remote', type: 'remote-candidate', timestamp: 1, candidateType: 'host', address, protocol: 'udp' } as RTCStats],
@@ -173,7 +174,7 @@ function makeHarness(options: {
   isRemoteControlActive?: P2pViewerControllerDependencies['isRemoteControlActive'];
   getPlaybackElement?: () => HTMLVideoElement | null;
 } = {}) {
-  let healthCheck: (() => Promise<void>) | undefined;
+  const healthChecks = new Set<() => Promise<void>>();
   const signaling: P2pViewerSignaling = {
     sendAnswer: vi.fn(), sendIce: vi.fn(), sendMediaReady: vi.fn(), sendRetry: vi.fn(), sendBye: vi.fn()
   };
@@ -198,8 +199,8 @@ function makeHarness(options: {
     healthSampleIntervalMs: 1_000,
     now: options.now,
     scheduleHealthChecks: (check) => {
-      healthCheck = check;
-      return () => undefined;
+      healthChecks.add(check);
+      return () => { healthChecks.delete(check); };
     }
   });
   return {
@@ -207,8 +208,12 @@ function makeHarness(options: {
     signaling,
     onFallback,
     async runHealthCheck() {
+      const healthCheck = [...healthChecks].at(-1);
       if (!healthCheck) throw new Error('health check was not scheduled');
       await healthCheck();
+    },
+    async runAllHealthChecks() {
+      for (const check of [...healthChecks]) await check();
     }
   };
 }
@@ -768,6 +773,10 @@ describe('p2p viewer controller', () => {
     await controller.acceptOffer('host', qualityOffer('auto'), 'base');
     const current = FakeRTCPeerConnection.instances[0], stream = makeStream();
     current.statsAddress = '2400::5';
+    await controller.handleIce('host', 'candidate:1 1 udp 1 2400:0:0::5 5000 typ host', 'base');
+    await controller.handleIce('host', 'candidate:2 1 udp 1 2400::5 5001 typ host', 'base');
+    await controller.handleIce('host', 'candidate:3 1 udp 1 2400::9 5002 typ relay', 'base');
+    await controller.handleIce('host', 'candidate:4 1 tcp 1 2400::10 5003 typ host tcptype passive', 'base');
     current.fireTrack('video', stream).unmute();
     await runHealthCheck();
     for (let i=0; i<55; i++) {
@@ -781,6 +790,114 @@ describe('p2p viewer controller', () => {
     expect(requests[0]).toMatchObject({route:'ipv4-direct',qualityProbe:true});
     expect(controller.getStream()).toBe(stream);
     expect(controller.isImprovingRoute()).toBe(false);
+    controller.close();
+  });
+
+  it.each(['remote', 'local'] as const)('compares another %s IPv6 address when IPv4 cannot connect', async side => {
+    const old = 'candidate:1 1 udp 1 2400:0:0::5 5000 typ host';
+    const other = 'candidate:2 1 udp 1 2400::9 5001 typ host';
+    const candidates = 'a=' + old + '\r\na=' + other + '\r\n';
+    const { controller, signaling, runAllHealthChecks } = makeHarness({
+      onPcCreated: pc => {
+        if (side === 'local') pc.createAnswer.mockResolvedValue({
+          type: 'answer', sdp: 'v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\n' + candidates
+        });
+      }
+    });
+    const handovers = vi.fn<NonNullable<P2pViewerSignaling['sendHandover']>>().mockReturnValue(true);
+    signaling.supportsHandover = signaling.supportsQualityHandover = () => true;
+    signaling.sendHandover = handovers;
+    await controller.acceptOffer('host', qualityOffer('auto'), 'base');
+    if (side === 'remote') {
+      await controller.handleIce('host', old, 'base');
+      await controller.handleIce('host', other, 'base');
+    }
+    const current = FakeRTCPeerConnection.instances[0], stream = makeStream();
+    current.statsAddress = '2400::5';
+    current.fireTrack('video', stream).unmute();
+    await runAllHealthChecks();
+    const advance = async (alternate?: FakeRTCPeerConnection) => {
+      current.statsPacketsReceived += 80;
+      current.statsPacketsLost += 20;
+      current.statsFrames += 30;
+      current.statsBytes += 300_000;
+      if (alternate) {
+        alternate.statsPacketsReceived += 100;
+        alternate.statsFrames += 30;
+        alternate.statsBytes += 300_000;
+      }
+      await vi.advanceTimersByTimeAsync(1_000);
+      await runAllHealthChecks();
+    };
+    for (let i = 0; i < 12; i++) await advance();
+    expect(handovers).toHaveBeenLastCalledWith('host', expect.objectContaining({ route: 'ipv4-direct', qualityProbe: true }));
+    for (let i = 0; i < P2P_ICE_NEGOTIATION_TIMEOUT_MS / 1_000; i++) await advance();
+    const prepare = handovers.mock.calls.at(-1)?.[1];
+    expect(prepare).toMatchObject({ action: 'prepare', route: 'ipv6-direct', qualityProbe: true });
+    if (prepare?.action !== 'prepare') throw new Error('Missing IPv6 comparison');
+    await controller.acceptOffer('host', qualityOffer('ipv6-direct', 'base', prepare.attemptId) + candidates, 'new-v6');
+    const alternate = FakeRTCPeerConnection.instances[1], nextStream = makeStream();
+    const offer = alternate.remoteDescription?.sdp;
+    const answer = vi.mocked(signaling.sendAnswer).mock.calls.at(-1)?.[1];
+    const filtered = side === 'remote' ? offer : answer;
+    expect(filtered).toContain(other);
+    expect(filtered).not.toContain(old);
+    if (side === 'local') {
+      expect(offer).toContain(old);
+      alternate.onicecandidate?.(makeCandidate(old));
+      alternate.onicecandidate?.(makeCandidate(other));
+      expect(signaling.sendIce).toHaveBeenCalledExactlyOnceWith('host', expect.stringContaining(other), 'new-v6');
+    } else {
+      for (const candidate of [old, other, null]) await controller.handleIce('host', candidate, 'new-v6');
+      expect(alternate.addedIceCandidates.map(c => c?.candidate)).toEqual([other, undefined]);
+    }
+    alternate.statsAddress = '2400::9';
+    alternate.fireTrack('video', nextStream).unmute();
+    await runAllHealthChecks();
+    for (let i = 0; i < 3; i++) {
+      expect(controller.getStream()).toBe(stream);
+      await advance(alternate);
+    }
+    expect(controller.getStream()).toBe(nextStream);
+    expect(current.closed).toBe(true);
+    expect(handovers).toHaveBeenLastCalledWith('host', { action: 'select', generation: 'new-v6' });
+    controller.close();
+  });
+
+  it.each([true, false])('honors the IPv4 NAT cooldown across an IPv6 probe and rechecks degradation (recovered %s)', async recovered => {
+    const { controller, signaling, runAllHealthChecks } = makeHarness();
+    const handovers = vi.fn<NonNullable<P2pViewerSignaling['sendHandover']>>().mockReturnValue(true);
+    signaling.supportsHandover = signaling.supportsQualityHandover = signaling.supportsNativeProbeRounds = () => true;
+    signaling.sendHandover = handovers;
+    const start = Date.now();
+    signaling.punchRoundWindow = (_peer, generation) => generation === 'v4'
+      ? { until: start + 32_000, retryAt: start + 152_000 } : undefined;
+    await controller.acceptOffer('host', qualityOffer('auto').replace('m=video', 'a=x-babagan-punch-rounds:1\r\nm=video'), 'base');
+    await controller.handleIce('host', v6, 'base');
+    const current = FakeRTCPeerConnection.instances[0], stream = makeStream();
+    current.statsAddress = '2400::5';
+    current.fireTrack('video', stream).unmute();
+    await runAllHealthChecks();
+    const advanceUntil = async (seconds: number) => {
+      while (Date.now() < start + seconds * 1_000) {
+        current.statsPacketsReceived += 80;
+        if (!recovered || Date.now() < start + 60_000) current.statsPacketsLost += 20;
+        await vi.advanceTimersByTimeAsync(1_000);
+        await runAllHealthChecks();
+      }
+    };
+    const requests = () => handovers.mock.calls.map(call => call[1]).filter(message => message.action === 'prepare');
+    await advanceUntil(12);
+    expect(requests()[0].route).toBe('ipv4-direct');
+    await controller.acceptOffer('host', qualityOffer('ipv4-direct', 'base', requests()[0].attemptId), 'v4');
+    await advanceUntil(32);
+    expect(requests()[1].route).toBe('ipv6-direct');
+    await advanceUntil(151);
+    expect(requests()).toHaveLength(2);
+    await advanceUntil(152);
+    if (recovered) expect(requests()).toHaveLength(2);
+    else expect(requests()[2]).toMatchObject({ route: 'ipv4-direct', nativeOnly: true, qualityProbe: true });
+    expect(controller.getStream()).toBe(stream);
     controller.close();
   });
 
@@ -809,9 +926,39 @@ describe('p2p viewer controller', () => {
     controller.close();
   });
 
-  it.each([5, 12])('compares simultaneous direct media and selects only a sustained improvement (%s percent loss)', async loss => {
+  it('only probes a 130 ms meeting connection for latency after control actually starts', async () => {
+    let active = false;
+    const {controller, signaling, runHealthCheck} = makeHarness({
+      isRemoteControlActive: () => active, isRemoteControlEngaged: () => true
+    });
+    signaling.supportsHandover = signaling.supportsQualityHandover = () => true;
+    signaling.sendHandover = vi.fn(() => true);
+    await controller.acceptOffer('host', advertiseRemoteControl(qualityOffer('auto')), 'active');
+    const playing = FakeRTCPeerConnection.instances[0];
+    playing.statsAddress = '2400::1';
+    playing.statsRttMs = 130;
+    playing.fireTrack('video', makeStream()).unmute();
+    const sample = async () => {
+      playing.statsPacketsReceived += 100;
+      await vi.advanceTimersByTimeAsync(1000);
+      await runHealthCheck();
+    };
+    for (let i = 0; i < 15; ++i) await sample();
+    expect(signaling.sendHandover).not.toHaveBeenCalled();
+    active = true;
+    for (let i = 0; i < 3; ++i) await sample();
+    expect(signaling.sendHandover).not.toHaveBeenCalled();
+    await sample();
+    expect(signaling.sendHandover).toHaveBeenCalledWith('host', expect.objectContaining({route: 'ipv4-direct', qualityProbe: true}));
+    controller.close();
+  });
+
+  it.each([[5, 50, true], [12, 50, false], [5, 85, false]] as const)(
+    'compares control media at %i percent loss and %i ms RTT', async (loss, rtt, shouldSwitch) => {
     const detach = vi.fn(), attach = vi.fn(() => detach);
-    const {controller, signaling, runHealthCheck} = makeHarness({attachRemoteControl: attach});
+    const {controller, signaling, runHealthCheck} = makeHarness({
+      attachRemoteControl: attach, isRemoteControlActive: pc => Object.is(pc, FakeRTCPeerConnection.instances[0])
+    });
     const handovers = vi.fn<NonNullable<P2pViewerSignaling['sendHandover']>>().mockReturnValue(true);
     signaling.supportsHandover = () => true;
     signaling.supportsQualityHandover = () => true;
@@ -819,6 +966,7 @@ describe('p2p viewer controller', () => {
     await controller.acceptOffer('host', advertiseRemoteControl(qualityOffer('auto')), 'active');
     const playing = FakeRTCPeerConnection.instances[0];
     playing.statsAddress = '192.0.2.8';
+    playing.statsRttMs = 50;
     const oldStream = makeStream();
     playing.fireTrack('video', oldStream).unmute();
     await runHealthCheck();
@@ -835,9 +983,14 @@ describe('p2p viewer controller', () => {
     await controller.acceptOffer('host', advertiseRemoteControl(qualityOffer('ipv6-direct', 'active', request.attemptId)), 'alternate');
     const pending = FakeRTCPeerConnection.instances[1];
     pending.statsAddress = '2001:db8::8';
+    pending.statsRttMs = rtt;
     const newStream = makeStream();
-    pending.fireTrack('video', newStream).unmute();
+    const receiver = {track: new FakeTrack('video'), jitterBufferTarget: null};
+    pending.ontrack?.({track: receiver.track, receiver, streams: [newStream]} as unknown as RTCTrackEvent);
+    receiver.track.unmute();
     await runHealthCheck();
+    expect(receiver.jitterBufferTarget).toBe(45);
+    expect(attach).toHaveBeenCalledTimes(1);
     expect(controller.getStream()).toBe(oldStream);
     expect(playing.closed).toBe(false);
     expect(detach).not.toHaveBeenCalled();
@@ -851,7 +1004,7 @@ describe('p2p viewer controller', () => {
       await vi.advanceTimersByTimeAsync(1_000);
       await runHealthCheck();
     }
-    if (loss < 10) {
+    if (shouldSwitch) {
       expect(controller.getStream()).toBe(newStream);
       expect(handovers).toHaveBeenLastCalledWith('host', {action: 'select', generation: 'alternate'});
       expect(playing.closed).toBe(true);

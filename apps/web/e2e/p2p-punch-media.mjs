@@ -18,6 +18,11 @@ import { createServer } from 'vite';
 
 const fixture = process.argv[2];
 const scenario = process.argv[3] ?? 'direct';
+const synchronize = scenario === 'upgrade';
+const syncSteps = [];
+const started = new Map();
+const peerSkewMs = 120;
+const relayDelayMs = 150;
 if (!fixture) throw new Error('Pass the path of the loopback-fixture build.');
 if (!['direct', 'upgrade', 'fallback', 'ice-timeout', 'media-blackhole'].includes(scenario))
   throw new Error('Unexpected scenario.');
@@ -118,6 +123,7 @@ try {
     const reader = createInterface({ input: host.stdout });
     reader.on('line', (line) => {
       const data = JSON.parse(line);
+      if (!started.has(id) && (data.event === 'probe-start' || data.event === 'probe-hit')) started.set(id, Date.now());
       if (data.event === 'media') wire.set([id, data.direction, data.kind].join('/'), data.packets);
       void page
         .evaluate((data) => window.nativeEvent({ v: 1, event: 'p2p.event', data }), data)
@@ -171,6 +177,7 @@ try {
           case 'offer':
           case 'answer':
             assert.equal(msg.punch, true);
+            if (synchronize) assert.match(msg.sdp, /^a=x-babagan-punch-sync:1\r?$/m);
             // Only the local TURN fixture and the adapters may carry media.
             send(peer, {
               ...msg,
@@ -191,6 +198,11 @@ try {
             break;
           case 'punch-samples':
             groups.set(id, msg.groups);
+            break;
+          case 'punch-sync':
+            assert(synchronize && msg.generation === generation && msg.sessionId === binding.sessionId && msg.to === peer);
+            syncSteps.push([id, msg.step]);
+            void delay(relayDelayMs).then(() => send(peer, { ...binding, generation, type: 'punch-sync', step: msg.step }));
             break;
           case 'ice':
             if (turn && typeof msg.candidate === 'string' && / typ relay\b/.test(msg.candidate))
@@ -300,7 +312,8 @@ try {
   }
   for (let i = 0; i < 150 && groups.size !== 2; i++) await delay(50);
   assert.equal(groups.size, 2, 'both native sessions sampled STUN');
-  for (const who of clients.keys()) {
+  for (const who of ['alice', 'bob']) {
+    if (synchronize && who === 'bob') await delay(peerSkewMs);
     if (scenario === 'fallback')
       send(who, { ...binding, generation, type: 'punch-stop', reason: 'no-verified-public-address' });
     else
@@ -308,6 +321,7 @@ try {
         ...binding,
         generation,
         type: 'punch-peer',
+        ...(synchronize && {sync: 1}),
         groups: groups.get(who === 'alice' ? 'bob' : 'alice'),
         localIds: groups.get(who).map((g) => g.id)
       });
@@ -358,6 +372,17 @@ try {
   assert(counts.some((s) => s.kind === 'audio' && s.packets > 0));
   assert(counts.some((s) => s.kind === 'video' && s.frames > 0));
   assert.deepEqual(runtimeErrors, []);
+  if (synchronize) {
+    assert.deepEqual(syncSteps, [['alice', 'connect'], ['bob', 'accept'], ['alice', 'sync']]);
+    const history = await pages.get('alice').evaluate(() => window.historyRows());
+    assert(history.some(r => r.stage === 'probing' && r.detail?.includes('DCUtR RTT')));
+    assert.equal(started.size, 2);
+    // Both child processes report to the same clock. Include IPC and
+    // scheduling jitter in this bound, not just the browser timer delay.
+    const skewMs = Math.abs(started.get('alice') - started.get('bob'));
+    assert(skewMs < peerSkewMs, 'DCUtR did not reduce the fixture skew: ' + skewMs);
+    console.log(JSON.stringify({peerSkewMs, relayDelayMs, skewMs}));
+  }
   if (turn) {
     for (const page of pages.values()) {
       assert(

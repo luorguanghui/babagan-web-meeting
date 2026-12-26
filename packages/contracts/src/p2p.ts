@@ -124,6 +124,15 @@ export const P2pPunchGroupSchema = Type.Union([
 ]);
 export type P2pPunchGroup = Static<typeof P2pPunchGroupSchema>;
 const PunchGroupsSchema = Type.Array(P2pPunchGroupSchema, { maxItems: 16 });
+export const P2P_PUNCH_SYNC_ATTRIBUTE = 'a=x-babagan-punch-sync:1';
+export const P2P_PUNCH_SYNC_TIMEOUT_MS = 1200;
+export const P2P_PUNCH_SYNC_MAX_DELAY_MS = 400;
+export function supportsPunchSync(sdp: string): boolean {
+  const attrs = sdp.split(/\r?\nm=/, 1)[0].split(/\r?\n/).filter(line => line.startsWith('a=x-babagan-punch-sync:'));
+  return attrs.length === 1 && attrs[0] === P2P_PUNCH_SYNC_ATTRIBUTE;
+}
+const PunchSyncStepSchema = Type.Union([Type.Literal('connect'), Type.Literal('accept'), Type.Literal('sync')]);
+export type PunchSyncStep = Static<typeof PunchSyncStepSchema>;
 const punchClientBinding = { sessionId: PunchIdSchema, generation: GenerationSchema, to: IdentitySchema };
 const punchServerBinding = {
   sessionId: PunchIdSchema, generation: GenerationSchema, sharer: IdentitySchema, viewer: IdentitySchema
@@ -138,7 +147,9 @@ export const P2pPunchStartSchema = Type.Object({
   }, { additionalProperties: false });
 export const P2pPunchUpdateSchema = Type.Union([
   Type.Object({ type: Type.Literal('punch-peer'), ...punchServerBinding, groups: PunchGroupsSchema,
+    sync: Type.Optional(Type.Literal(1)),
     localIds: Type.Array(PunchGroupIdSchema, { minItems: 1, maxItems: 16 }) }, { additionalProperties: false }),
+  Type.Object({ type: Type.Literal('punch-sync'), ...punchServerBinding, step: PunchSyncStepSchema }, { additionalProperties: false }),
   Type.Object({
     type: Type.Literal('punch-stop'), ...punchServerBinding, reason: Type.String({ minLength: 1, maxLength: 80 })
   }, { additionalProperties: false })
@@ -148,6 +159,7 @@ export type P2pPunchServerMessage = Static<typeof P2pPunchServerMessageSchema>;
 
 export const P2pPunchClientMessageSchema = Type.Union([
   Type.Object({ type: Type.Literal('punch-samples'), ...punchClientBinding, groups: PunchGroupsSchema }, { additionalProperties: false }),
+  Type.Object({ type: Type.Literal('punch-sync'), ...punchClientBinding, step: PunchSyncStepSchema }, { additionalProperties: false }),
   Type.Object({ type: Type.Literal('punch-cancel'), ...punchClientBinding }, { additionalProperties: false })
 ]);
 export type P2pPunchClientMessage = Static<typeof P2pPunchClientMessageSchema>;

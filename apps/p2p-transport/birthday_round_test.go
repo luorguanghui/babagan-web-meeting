@@ -26,6 +26,49 @@ func TestIrregularIPv4TriesObservedPeerBeforeBirthday(t *testing.T) {
 	testProbeWinsOnNewSourcePort(t, []int{49913, 49916, 49918, 49920}, "observed", "observed-source-retry")
 }
 
+func TestRecentStrideOnlyReordersExistingBirthdayBudget(t *testing.T) {
+	for _, tc := range []struct {
+		g    group
+		step int
+	}{
+		{groupFor(49913, 49916, 49918, 49920), 2},
+		{groupFor(52010, 52005, 52004, 52003), -1},
+		{groupFor(12000, 17000, 17003, 17006), 0},
+		{groupFor(40001, 40000, 40003, 40006), 0},
+		{groupFor(14000, 15001, 37001, 28003), 0},
+		{groupFor(41000, 41003, 41004), 0},
+		{groupFor(65528, 65531, 65533, 65535), 2},
+	} {
+		m := classify(tc.g)
+		if m.kind != randomSymmetric || recentStride(tc.g, m) != tc.step {
+			t.Fatalf("unexpected classification: %v %+v", tc.g, m)
+		}
+		for _, local := range []natKind{cone, linear, randomSymmetric} {
+			a := selectAction(mapping{kind: local}, m, true, 0, 4*time.Second, true, false)
+			ports := destinations(tc.g, a)
+			seen := map[uint16]bool{}
+			for _, p := range ports {
+				if p < 1024 || seen[p] {
+					t.Fatal("invalid or duplicate destination", p)
+				}
+				seen[p] = true
+			}
+			if len(ports) != m.ports+a.guesses {
+				t.Fatal("changed birthday budget", len(ports), a)
+			}
+			if tc.step != 0 && m.last != 65535 && int(ports[0]) != m.last+tc.step {
+				t.Fatal("missed strongest hypothesis", ports[0])
+			}
+			if tc.step == 0 && int(ports[0]) != tc.g.Samples[0].Port {
+				t.Fatal("inferred a stride from unrelated observations")
+			}
+		}
+		if len(destinations(tc.g, action{mode: "observed"})) != m.ports {
+			t.Fatal("predictions escaped the birthday stage")
+		}
+	}
+}
+
 func TestIPv4OnlyPeerUsesStableMappingFirst(t *testing.T) {
 	stable := &localGroup{group: groupFor(56513, 56513, 56513)}
 	irregular := &localGroup{group: groupFor(49913, 49916, 49918, 49920)}

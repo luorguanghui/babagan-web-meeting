@@ -6,7 +6,7 @@ function observation(path: 'baseline' | 'candidate', step: number, options: {
   address?: string; remoteAddress?: string; port?: number; remotePort?: number; pair?: string;
   localType?: RTCIceCandidateType; relatedAddress?: string; ssrc?: number; packets?: number; lost?: number;
   frames?: number; freezes?: number; jitter?: number; rtt?: number; timestamp?: number; reportTimestamp?: number;
-  responses?: number; nacks?: number; bytes?: number;
+  responses?: number; nacks?: number; bytes?: number; bufferMs?: number;
   relay?: boolean; project?: DirectMediaObservation['project'];
 } = {}): DirectMediaObservation {
   const at = options.timestamp ?? step * 1_000;
@@ -26,6 +26,8 @@ function observation(path: 'baseline' | 'candidate', step: number, options: {
       ssrc: options.ssrc ?? 314, trackIdentifier: 'screen', bytesReceived: (options.bytes ?? 9_000) * step, nackCount: options.nacks === undefined ? undefined : options.nacks * step,
       packetsReceived: (options.packets ?? (candidate ? 95 : 90)) * step,
       packetsLost: (options.lost ?? (candidate ? 5 : 10)) * step, framesDecoded: (options.frames ?? 25) * step,
+      jitterBufferDelay: options.bufferMs === undefined ? undefined : step * 25 * options.bufferMs / 1000,
+      jitterBufferEmittedCount: options.bufferMs === undefined ? undefined : step * 25,
       freezeCount: options.freezes ?? 0, jitter: options.jitter ?? .004 }])
   ];
   const report = new Map(stats.map(item => [item.id, { ...item, timestamp: options.reportTimestamp ?? at }])) as unknown as RTCStatsReport;
@@ -33,6 +35,75 @@ function observation(path: 'baseline' | 'candidate', step: number, options: {
 }
 
 describe('DirectMediaQualityComparison', () => {
+  it('identifies why a lower-loss route was rejected when playback delay rose', () => {
+    const comparison = new DirectMediaQualityComparison();
+    const compare = (step: number) => comparison.observe(observation('baseline', step, { bufferMs: 60 }),
+      observation('candidate', step, { bufferMs: 80 }), 'control');
+    compare(0);
+    expect(compare(1)).toMatchObject({ decision: 'keep', reason: 'worse', regression: 'buffer',
+      baseline: { lossRatio: .1 }, candidate: { lossRatio: .05 } });
+  });
+
+  it.each([
+    ['meeting', 90, 90, 'switch', undefined],
+    ['meeting', 180, 180, 'switch', undefined],
+    ['meeting', 181, 60, 'keep', 'ICE RTT'],
+    ['meeting', 60, 181, 'keep', 'buffer'],
+    ['control', 90, 60, 'keep', 'ICE RTT'],
+    ['control', 56, 66, 'keep', 'delay'],
+    ['control', 55, 65, 'switch', undefined],
+  ] as const)('compares 10%% → 5%% loss in %s with RTT %i and buffer %i', (mode, rtt, bufferMs, decision, regression) => {
+    const comparison = new DirectMediaQualityComparison();
+    const compare = (step: number) => comparison.observe(observation('baseline', step, { rtt: .05, bufferMs: 60 }),
+      observation('candidate', step, { rtt: rtt / 1000, bufferMs }), mode);
+    compare(0); compare(1); compare(2);
+    const result = compare(3);
+    expect(result.decision).toBe(decision);
+    expect(result.regression).toBe(regression);
+  });
+
+  it.each([
+    ['meeting', .120, .050, 0, 'tie'],
+    ['meeting', .220, .140, 0, 'improved'],
+    ['control', .120, .115, 0, 'tie'],
+    ['control', .120, .115, 1, 'worse'],
+    ['control', .120, .050, 1, 'worse'],
+    ['control', .120, .050, 0, 'improved'],
+  ] as const)('evaluates RTT in %s from %f to %f with %i more lost packets', (mode, initial, next, lost, expected) => {
+    const comparison = new DirectMediaQualityComparison();
+    const compare = (step: number) => comparison.observe(
+      observation('baseline', step, { rtt: initial, responses: step, packets: 1_000, lost: 0 }),
+      observation('candidate', step, { rtt: next, responses: step, packets: 1_000 - lost, lost }), mode);
+    compare(0);
+    expect(compare(1).reason).toBe(expected);
+  });
+
+  it('restarts evidence on a control grant and requires comparable RTT during control', () => {
+    const comparison = new DirectMediaQualityComparison();
+    const compare = (step: number, missing = false) => {
+      const candidate = observation('candidate', step);
+      if (missing) candidate.health.iceRoundTripTimeMs = undefined;
+      return comparison.observe(observation('baseline', step), candidate, step < 3 ? 'meeting' : 'control');
+    };
+    compare(0); compare(1);
+    expect(compare(2).consecutiveWins).toBe(2);
+    expect(compare(3)).toMatchObject({ reason: 'collecting', consecutiveWins: 0 });
+    expect(compare(4)).toMatchObject({ decision: 'waiting', consecutiveWins: 1 });
+    expect(compare(5, true)).toMatchObject({ reason: 'insufficient-media', consecutiveWins: 0 });
+  });
+
+  it('rejects a control path when RTCP delay increases even though ICE RTT is unchanged', () => {
+    const comparison = new DirectMediaQualityComparison();
+    const compare = (step: number) => {
+      const baseline = observation('baseline', step), candidate = observation('candidate', step);
+      baseline.health.remoteRoundTripTimeMs = 50;
+      candidate.health.remoteRoundTripTimeMs = 80;
+      return comparison.observe(baseline, candidate, 'control');
+    };
+    compare(0);
+    expect(compare(1)).toMatchObject({ reason: 'worse', regression: 'RTCP RTT' });
+  });
+
   it.each([{bytes: 3_000}, {nacks: 15}, {nacks: undefined}])('vetoes a misleading loss win with worse or missing evidence %o', changes => {
     const comparison = new DirectMediaQualityComparison();
     for (let step = 0; step < 6; step++) {
@@ -112,7 +183,7 @@ describe('DirectMediaQualityComparison', () => {
     const comparison = new DirectMediaQualityComparison(1_000);
     const compare = (step: number, responses: number) => comparison.observe(
       observation('baseline', step, { rtt: .120, responses }),
-      observation('candidate', step, { rtt: .040, responses, packets: 90, lost: 10 }));
+      observation('candidate', step, { rtt: .040, responses, packets: 90, lost: 10 }), 'control');
     compare(0, 1);
     expect(compare(1, 1).reason).toBe('tie');
     expect(compare(2, 2)).toMatchObject({ reason: 'improved', consecutiveWins: 1,

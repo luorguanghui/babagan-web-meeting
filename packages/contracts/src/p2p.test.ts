@@ -17,6 +17,7 @@ import {
   P2pServerMessage,
   P2pServerMessageSchema,
   SchemaError,
+  supportsPunchSync,
   parseP2pClientMessage
 } from './index.js';
 
@@ -43,6 +44,7 @@ describe('P2P signaling contract types', () => {
       | { type: 'offer'; to: string; sdp: string; generation?: string; turnProvider?: 'coturn'; punch?: true }
       | { type: 'answer'; to: string; sdp: string; generation?: string; punch?: true }
       | { type: 'punch-samples'; to: string; generation: string; sessionId: string; groups: P2pPunchGroup[] }
+      | { type: 'punch-sync'; to: string; generation: string; sessionId: string; step: 'connect' | 'accept' | 'sync' }
       | { type: 'punch-cancel'; to: string; generation: string; sessionId: string }
       | { type: 'ice'; to: string; candidate: string | null; generation?: string } // null = end-of-candidates
       | { type: 'media-ready'; to: string; generation?: string }
@@ -88,6 +90,20 @@ describe('P2P signaling contract types', () => {
 });
 
 describe('P2P client message schema', () => {
+  it('allows only the negotiated synchronization steps with no caller-provided addresses or timing', () => {
+    const binding = { type: 'punch-sync', generation: 'g', sessionId: '23333aaa-ee44-4fd5-8092-030303030303' };
+    for (const step of ['connect', 'accept', 'sync']) {
+      expect(Value.Check(P2pClientMessageSchema, { ...binding, to: 'b', step })).toBe(true);
+      expect(Value.Check(P2pServerMessageSchema, { ...binding, sharer: 'a', viewer: 'b', step })).toBe(true);
+    }
+    for (const fields of [{step:'sync', delayMs: 10}, {step:'connect', groups: []}, {step:'launch'}]) {
+      expect(Value.Check(P2pClientMessageSchema, { ...binding, to: 'b', ...fields })).toBe(false);
+    }
+    const flag = 'a=x-babagan-punch-sync:1';
+    expect(supportsPunchSync('v=0\r\n' + flag + '\r\nm=video')).toBe(true);
+    expect(supportsPunchSync('v=0\r\nm=video\r\n' + flag)).toBe(false);
+    expect(supportsPunchSync(flag + '\n' + flag + '\nm=video')).toBe(false);
+  });
   it.each(['peer', 'sfu'])('accepts a screen transport request for %s without a target', (transport: string) => {
     expect(parseP2pClientMessage({ type: 'screen-transport', transport })).toEqual({
       type: 'screen-transport', transport

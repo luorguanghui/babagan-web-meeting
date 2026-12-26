@@ -163,11 +163,16 @@ type action struct {
 }
 
 func selectAction(local, remote mapping, sharer bool, round int, elapsed time.Duration, ipv4, v6Direct bool) action {
-	if v6Direct {
+	if v6Direct || !ipv4 {
+		return action{mode: "observed"}
+	}
+	// Port-restricted filtering needs overlapping checks from the same two
+	// sockets. Don't scatter the first packets across unrelated mappings.
+	if local.kind == cone && remote.kind == cone && elapsed < time.Second {
 		return action{mode: "observed"}
 	}
 	if local.kind == unknown || remote.kind == unknown {
-		if ipv4 && elapsed >= 3*time.Second {
+		if elapsed >= 3*time.Second {
 			// Try changing the local NAT mapping while staying on the peer's observed ports.
 			return action{mode: "observed-source-retry", fan: 12}
 		}
@@ -176,7 +181,7 @@ func selectAction(local, remote mapping, sharer bool, round int, elapsed time.Du
 	// A changing port on one side does not mean the other side needs
 	// guessing. Give the verified endpoints an immediate, coordinated
 	// attempt, then vary only the source on the unstable side.
-	if ipv4 && elapsed < 3*time.Second &&
+	if elapsed < 3*time.Second &&
 		(local.kind == randomSymmetric && remote.kind == cone || local.kind == cone && remote.kind == randomSymmetric) {
 		if local.kind == randomSymmetric && elapsed >= time.Second {
 			return action{mode: "observed-source-retry", fan: 12}
@@ -190,7 +195,9 @@ func selectAction(local, remote mapping, sharer bool, round int, elapsed time.Du
 		case local.kind == linear && remote.kind == cone:
 			return action{mode: "linear-to-cone"}
 		case local.kind == linear && remote.kind == linear:
-			return action{mode: "both-linear", fan: 30, guesses: 1, prediction: true}
+			// Each fresh destination may consume the next mapping. Start both
+			// sides at +1 on their sampled sockets and advance in lockstep.
+			return action{mode: "both-linear", guesses: 12, prediction: true}
 		}
 	}
 	switch {
@@ -209,6 +216,26 @@ func selectAction(local, remote mapping, sharer bool, round int, elapsed time.Du
 		return action{mode: "both-random-birthday", guesses: 100}
 	}
 }
+
+// A busy allocator can skip a port and then resume its stride. Only use
+// this as a short prefix of an existing birthday plan. It never changes
+// the NAT classification, fan-out, cooldown or number of destinations.
+func recentStride(g group, m mapping) int {
+	if m.kind == linear {
+		return m.step
+	}
+	if m.kind != randomSymmetric || len(g.Samples) < 4 {
+		return 0
+	}
+	p := g.Samples[len(g.Samples)-4:]
+	first, step := p[1].Port-p[0].Port, p[3].Port-p[2].Port
+	if step == 0 || step < -16 || step > 16 || p[2].Port-p[1].Port != step ||
+		first < -32 || first > 32 || first*step <= 0 {
+		return 0
+	}
+	return step
+}
+
 func destinations(g group, a action) []uint16 {
 	ports := make([]uint16, 0, len(g.Samples)+a.guesses)
 	seen := map[uint16]bool{}
@@ -218,17 +245,32 @@ func destinations(g group, a action) []uint16 {
 			seen[p] = true
 		}
 	}
-	for _, s := range g.Samples {
-		add(uint16(s.Port))
+	observed := func() {
+		for _, s := range g.Samples {
+			add(uint16(s.Port))
+		}
 	}
 	m := classify(g)
+	if !a.prediction && a.guesses > 0 && g.Family == 4 {
+		// A destination-dependent mapping may use up the predicted port
+		// on our very first packet. Try the strongest hypothesis first.
+		if step := recentStride(g, m); step != 0 {
+			for i := 1; i <= min(3, a.guesses); i++ {
+				if p := m.last + step*i; p >= 1024 && p <= 65535 {
+					add(uint16(p))
+				}
+			}
+			a.guesses -= len(ports)
+		}
+	}
+	if a.mode != "both-linear" {
+		observed()
+	}
 	for i := 1; i <= a.guesses; i++ {
 		if a.prediction {
-			stride := i
-			if a.mode == "both-linear" {
-				stride = 30
+			if p := m.last + m.step*i; p >= 1024 && p <= 65535 {
+				add(uint16(p))
 			}
-			add(uint16(m.last + m.step*stride))
 		} else {
 			var v [2]byte
 			for {
@@ -242,6 +284,9 @@ func destinations(g group, a action) []uint16 {
 				}
 			}
 		}
+	}
+	if a.mode == "both-linear" {
+		observed()
 	}
 	return ports
 }

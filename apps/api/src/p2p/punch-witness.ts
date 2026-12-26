@@ -147,7 +147,7 @@ export class PunchWitness {
     return reply;
   }
 
-  async listen(): Promise<void> {
+  async listen(): Promise<{ ipv4: boolean; ipv6: boolean }> {
     const port = Number(new URL(this.url.replace(/^stun:/i, 'udp://')).port) || 3478;
     // Separate sockets let IPv4-only kernels serve IPv4 and dual-stack kernels serve both families.
     const results = await Promise.allSettled((['udp4', 'udp6'] as const).map(type => new Promise<void>((resolve, reject) => {
@@ -165,7 +165,9 @@ export class PunchWitness {
         resolve();
       });
     })));
-    if (results.every(r => r.status === 'rejected')) throw new Error('Could not bind the P2P UDP witness port');
+    const [ipv4, ipv6] = results.map(result => result.status === 'fulfilled');
+    if (!ipv4 && !ipv6) throw new Error('Could not bind the P2P UDP witness port');
+    return { ipv4, ipv6 };
   }
   async close(): Promise<void> {
     this.tickets.clear();

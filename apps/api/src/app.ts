@@ -104,7 +104,11 @@ export async function buildApp(dependencies: AppDependencies): Promise<FastifyIn
         ? readIPv6Witness(dependencies.config.databasePath) : undefined;
       const configured = new PunchWitness(punchConfig.witnessUrl, edge);
       try {
-        await configured.listen();
+        const local = await configured.listen();
+        if (!local.ipv4 || (!local.ipv6 && !edge)) {
+          app.log.warn({ event: 'punch_witness_partial_bind', local, remoteIpv6Configured: !!edge },
+            'P2P UDP witness bound to only one local address family');
+        }
         app.addHook('onClose', () => configured.close());
         witness = configured;
       } catch {
@@ -117,6 +121,7 @@ export async function buildApp(dependencies: AppDependencies): Promise<FastifyIn
       p2p.configurePunch(urls, witness, entry => app.log.info(
         { event: 'screen_punch_samples', ...entry }, 'Screen share verified UDP address families'));
       signaling?.configurePunch(urls, witness);
+      if (!p2p.punch) app.log.warn('P2P punching disabled because no UDP STUN URL is configured');
     }
   }
   const screenSfu = dependencies.screenSfu ?? new CloudflareSfuService({

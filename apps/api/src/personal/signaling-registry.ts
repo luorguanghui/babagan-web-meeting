@@ -122,20 +122,25 @@ export class PersonalSignalingRegistry {
     const knownAddresses = new Set(verifiedIpv4.map(group => group.samples[0].ip));
     const knownReflectors = new Set(verifiedIpv4.flatMap(group => group.samples.map(sample => sample.server)));
     const alternateReflectors = new Set<number>();
+    const firstByAddress = new Map<string, number>();
     for (const group of submitted) {
       const ip = group.family === 4 && publicIp(group.samples[0]?.ip);
       if (!ip || knownAddresses.has(ip)) continue;
       for (const sample of group.samples) {
-        if (!knownReflectors.has(sample.server) && publicIp(sample.ip) === ip) alternateReflectors.add(sample.server);
+        if (!stunUrls[sample.server] || knownReflectors.has(sample.server) || publicIp(sample.ip) !== ip) continue;
+        alternateReflectors.add(sample.server);
+        firstByAddress.set(ip, Math.min(firstByAddress.get(ip) ?? sample.server, sample.server));
       }
     }
-    // Use the configured reflector for ordinary ICE. An unverified address
-    // still cannot become a target for native punching or port prediction.
-    for (const [index, url] of stunUrls.entries()) {
-      if (!alternateReflectors.has(index)) continue;
-      const retries = session.hostStunRetries ??= new Map();
-      if (!retries.has(url)) retries.set(url, false);
-    }
+    if (!alternateReflectors.size) return;
+    // Spend the limited retries on distinct exits first. Only configured STUN
+    // URLs persist for ordinary ICE, never unverified addresses for punching.
+    const preferred = new Set(firstByAddress.values());
+    const order = [...alternateReflectors].sort((a, b) => Number(preferred.has(b)) - Number(preferred.has(a)) || a - b);
+    const previous = session.hostStunRetries;
+    const retries = new Map(order.map(index => [stunUrls[index], previous?.get(stunUrls[index]) ?? false]));
+    for (const [url, used] of previous ?? []) if (!retries.has(url)) retries.set(url, used);
+    session.hostStunRetries = retries;
   }
 
   attach(socket: WebSocket, auth: AccountSession, punchRequested = false, observedIp?: string,
@@ -534,7 +539,7 @@ export class PersonalSignalingRegistry {
       // A late native result can arrive after an otherwise healthy call
       // switches routes. It belongs to the retired ICE generation.
       if (!transport || frame.generation !== transport.generation) return;
-      if (frame.type === 'punch-samples' && (!session.leaseProof || !transport.devices.get(sender)?.verified)) {
+      if (frame.type !== 'punch-cancel' && (!session.leaseProof || !transport.devices.get(sender)?.verified)) {
         this.error(sender, 'forbidden'); return;
       }
       this.punch?.request(session.id, sender.device.id, sharerId, frame);
@@ -574,8 +579,9 @@ export class PersonalSignalingRegistry {
             session.enhancedOffer = enabled ? generation : undefined;
             session.supplementalEnhanced = undefined;
           }
-          if (!supplemental || enabled) this.punch?.offer(session.id, sharerId, viewerId, generation, enabled, supplemental, state?.isIPv6Punch(generation));
-        } else this.punch?.answer(session.id, sharerId, viewerId, generation, enabled);
+          if (!supplemental || enabled) this.punch?.offer(session.id, sharerId, viewerId, generation, enabled,
+            supplemental, state?.isIPv6Punch(generation), message.sdp);
+        } else this.punch?.answer(session.id, sharerId, viewerId, generation, enabled, message.sdp);
       }
       return;
     }

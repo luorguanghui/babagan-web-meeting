@@ -546,6 +546,7 @@ export class P2pSignalingClient {
         break;
       case 'punch-start':
       case 'punch-peer':
+      case 'punch-sync':
       case 'punch-stop':
         if (this.punchSupported && this.ready && Value.Check(P2pServerMessageSchema,message)) {
           this.punch.receive(message as P2pPunchServerMessage);

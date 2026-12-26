@@ -32,6 +32,7 @@ type command struct {
 	RemotePwd       string           `json:"remotePwd"`
 	IPv4Only        bool             `json:"ipv4Only,omitempty"`
 	RetryRound      int              `json:"retryRound,omitempty"`
+	DelayMs         int              `json:"delayMs,omitempty"`
 	Groups          []group          `json:"groups"`
 }
 type event map[string]any

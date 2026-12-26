@@ -50,7 +50,8 @@ func TestBehaviorAndEpochs(t *testing.T) {
 		{linear, linear, true, 0, 0, "both-linear"}, {linear, linear, true, 0, 6 * time.Second, "mixed-birthday"},
 		{linear, randomSymmetric, true, 0, 0, "mixed-birthday"}, {randomSymmetric, linear, false, 0, 0, "mixed-birthday"},
 		{randomSymmetric, randomSymmetric, true, 0, 0, "both-random-birthday"},
-		{cone, cone, true, 0, 0, "cone-cross-send"}, {cone, cone, true, 1, 0, "cone-cross-bind"},
+		{cone, cone, true, 0, 0, "observed"}, {cone, cone, true, 1, 0, "observed"},
+		{cone, cone, true, 0, time.Second, "cone-cross-send"}, {cone, cone, true, 1, time.Second, "cone-cross-bind"},
 		{unknown, randomSymmetric, true, 0, 0, "observed"},
 	} {
 		if a := selectAction(mapping{kind: c.l}, mapping{kind: c.r}, c.owner, c.round, c.age, true, false); a.mode != c.want {

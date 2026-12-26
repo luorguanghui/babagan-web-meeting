@@ -7,12 +7,24 @@ import {
   directRouteFamily,
   directRouteSdp,
   directIceServers,
+  IPv6RouteCandidates,
   ipv4DirectSdp,
   iceCandidateMediaIndex,
   iceConfigurationExpiresSoon,
   normalizeP2pIceServerConfiguration,
   supportsQualityHandover
 } from './p2p-ice.js';
+
+it('does not count a NAT66 base address or a second port as an alternate IPv6 path', () => {
+  const routes = new IPv6RouteCandidates();
+  const path = { addressFamily: 'IPv6', protocol: 'udp', localInterfaceAddress: 'fd12::2', localAddress: '2400::5' } as const;
+  routes.allowCandidate('local', 'candidate:1 1 udp 10 2400:0::5 5510 typ srflx raddr fd12::2 rport 5011');
+  routes.allowCandidate('local', 'candidate:2 1 udp 10 2400::5 5520 typ host');
+  expect(routes.alternative(path)).toBeUndefined();
+  expect(routes.alternative({ ...path, localAddress: undefined })).toBeUndefined();
+  routes.allowAddress('local', '2400::9');
+  expect(routes.alternative(path)).toEqual({ side: 'local', address: '2400::5' });
+});
 
 describe('IPv4 direct negotiation', () => {
   it('keeps IPv4 direct candidates and ICE completion markers in SDP and trickle', () => {

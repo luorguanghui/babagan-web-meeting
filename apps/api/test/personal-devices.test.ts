@@ -250,8 +250,9 @@ describe('personal device API and signaling', () => {
       const pair = await startPersonalSession(host, viewer, false);
       const sessionId = pair.host.sessionId, generation = 'first';
       expect((await fixture.request('POST', verifyPath, {accountId:owner.account.id,sessionId,deviceId:host.device.id,ticket:pair.host.ticket})).statusCode).toBe(204);
-      host.send({type:'offer',sessionId,generation,sdp:'sdp',punch:true}); await viewer.next('offer');
-      viewer.send({type:'answer',sessionId,generation,sdp:'sdp',punch:true}); await host.next('answer');
+      const sdp = 'v=0\r\na=x-babagan-punch-sync:1\r\nm=video';
+      host.send({type:'offer',sessionId,generation,sdp,punch:true}); await viewer.next('offer');
+      viewer.send({type:'answer',sessionId,generation,sdp,punch:true}); await host.next('answer');
       const [a,b] = await Promise.all([host.next('punch'),viewer.next('punch')]);
       for (const [device,other,attachment,ip] of [[host,viewer,a,'11.22.33.44'],[viewer,host,b,'44.33.22.11']] as const) {
         if (attachment.message.type !== 'punch-start' || !attachment.message.witness) throw new Error('Missing peer witness');
@@ -272,8 +273,15 @@ describe('personal device API and signaling', () => {
       }
       for (const device of [host,viewer]) {
         const update = await device.next('punch');
-        expect(update.message).toMatchObject({type:'punch-peer',sessionId:a.message.sessionId,localIds:['nic']});
+        expect(update.message).toMatchObject({type:'punch-peer',sessionId:a.message.sessionId,localIds:['nic'],sync:1});
         expect(update).not.toHaveProperty('transportTicket');
+      }
+      for (const [from, to, step] of [[host, viewer, 'connect'], [viewer, host, 'accept'], [host, viewer, 'sync']] as const) {
+        from.send({type:'punch',sessionId,message:{type:'punch-sync',step,generation,sessionId:a.message.sessionId,to:to.device.id}});
+        const sync = await to.next('punch');
+        expect(sync.message).toEqual({type:'punch-sync',step,generation,sessionId:a.message.sessionId,
+          sharer:host.device.id,viewer:viewer.device.id});
+        expect(sync).not.toHaveProperty('transportTicket');
       }
       viewer.send({type:'retry',sessionId,iceRestartGeneration:generation,route:'turn'});
       expect((await viewer.next('punch')).message).toMatchObject({type:'punch-stop',reason:'turn-route-requested'});
@@ -291,7 +299,7 @@ describe('personal device API and signaling', () => {
     } finally { issues.mockRestore(); }
   });
 
-  it('tries STUN reflectors that observed a different host address on successive IPv4 handovers', async () => {
+  it('prioritizes different observed host addresses over another port on the same IPv4 exit for STUN retries', async () => {
     const issues = vi.spyOn(PunchWitness.prototype, 'issue');
     try {
       const owner = await fixture.login();
@@ -322,8 +330,10 @@ describe('personal device API and signaling', () => {
           generation, to: other.device.id, groups: [
             { id: 'verified', family: 4, proof, samples: [{ server: 0, ip, port: 49001 }] },
             ...(device === host ? [
-              { id: 'alternate-one', family: 4, samples: [{ server: 1, ip: '22.33.44.55', port: 49001 }] },
-              { id: 'alternate-two', family: 4, samples: [{ server: 2, ip: '33.44.55.66', port: 49001 }] }
+              { id: 'alternate-one', family: 4, samples: [
+                { server: 1, ip: '22.33.44.55', port: 49001 }, { server: 2, ip: '22.33.44.55', port: 49002 }
+              ] },
+              { id: 'alternate-two', family: 4, samples: [{ server: 3, ip: '33.44.55.66', port: 49001 }] }
             ] : [])
           ] } });
       }
@@ -756,7 +766,8 @@ async function createFixture() {
   const accounts = new AccountService(new SqliteAccountRepository(db), passwords, clock);
   accounts.bootstrapAdmin('hash:' + adminCredentials.password);
   const p2pPunch = { directSocket: false, witnessUrl: 'stun:localhost:' + witnessPort,
-    stunUrls: ['stun:example.test:3478', 'stun:alternate-one.test:3478', 'stun:alternate-two.test:3478'] };
+    stunUrls: ['stun:example.test:3478', 'stun:alternate-one.test:3478', 'stun:alternate-one.test:3480',
+      'stun:alternate-two.test:3478'] };
   const app = await buildApp({ config: { ...config, p2pPunch }, meetings, hosts, accounts, participants, media, webhooks: { async handle() {} } });
   await app.listen({ host: '127.0.0.1', port: 0 });
   const port = (app.server.address() as AddressInfo).port;

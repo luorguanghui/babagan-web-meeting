@@ -5,6 +5,7 @@ import {
 export { allowsDirectRouteTrickle, directRouteFamily, directRouteSdp, stripHandoverIceCandidates } from '@meeting/contracts';
 
 import { iceCredentialsExpireSoon } from './ice-credentials.js';
+import { normalizedIpAddress, type P2pDirectPath } from './p2p-media-health.js';
 
 const ICE_RESTART_ATTRIBUTE = 'a=x-babagan-ice-restart:';
 
@@ -24,6 +25,50 @@ export function deserializeIceCandidate(raw: string): RTCIceCandidateInit {
     // Older peers may send the candidate attribute without a JSON envelope.
   }
   return { candidate: raw };
+}
+
+type CandidateSide = 'local' | 'remote';
+const globalIPv6Prefix = /^[23][\da-f]{3}:/;
+export interface IPv6Exclusion {
+  side: CandidateSide;
+  address: string;
+}
+
+/** Local evidence for one ICE generation. An extra port at the same IP is not another route. */
+export class IPv6RouteCandidates {
+  private readonly local = new Set<string>();
+  private readonly remote = new Set<string>();
+
+  constructor(private readonly exclude?: IPv6Exclusion) {}
+
+  alternative(path: P2pDirectPath): IPv6Exclusion | undefined {
+    if (path.addressFamily !== 'IPv6') return;
+    // Change just one endpoint so a second address isn't required on both peers.
+    for (const side of ['remote', 'local'] as const) {
+      // Behind NAT66 the ULA of the physical interface and its advertised
+      // public mapping are not evidence of two different routes.
+      const address = side === 'remote' ? path.remoteAddress : path.localAddress ?? path.localInterfaceAddress;
+      if (address && globalIPv6Prefix.test(address) && [...this[side]].some(ip => ip !== address)) return { side, address };
+    }
+  }
+
+  allowAddress(side: CandidateSide, address: string): boolean {
+    const ip = normalizedIpAddress(address);
+    if (ip?.family !== 'IPv6' || !globalIPv6Prefix.test(ip.ip)) return true;
+    if (this[side].size < 16) this[side].add(ip.ip);
+    return this.exclude?.side !== side || this.exclude.address !== ip.ip;
+  }
+
+  allowCandidate(side: CandidateSide, candidate?: string): boolean {
+    if (!candidate || !isDirectRouteCandidate(candidate, 'IPv6')) return true;
+    const fields = candidate.trim().split(/\s+/);
+    return fields[1] !== '1' || fields[2].toLowerCase() !== 'udp' || this.allowAddress(side, fields[4]);
+  }
+
+  filterSdp(side: CandidateSide, sdp: string): string {
+    return sdp.replace(/^a=(candidate:[^\r\n]*)(?:\r?\n|$)/gm,
+      (line, candidate: string) => this.allowCandidate(side, candidate) ? line : '');
+  }
 }
 
 const RECOVERY_ROUTE_ATTRIBUTE = 'a=x-babagan-ice-route:';
