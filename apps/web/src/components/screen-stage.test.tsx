@@ -238,6 +238,36 @@ it('omits phone controls for a Windows browser with a touch screen', () => {
   expect(screen.getByRole('button', { name: 'Stop remote control' })).toBeInTheDocument();
 });
 
+it('starts phone device control on the touchpad, retaining the choice across fullscreen until a new grant', async () => {
+  const userAgent = vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('Android Mobile');
+  const viewer = new RemoteControlViewer();
+  const stream = makeStream();
+  const remoteControl = { viewer, status: { phase: 'active' }, defaultTouchMode: 'pointer' } as const;
+  try {
+    const view = render(<ScreenStage stream={stream} />);
+    const grant = () => view.rerender(<ScreenStage stream={stream} remoteControl={remoteControl} />);
+    grant();
+    const stage = screen.getByRole('region', { name: 'Shared screen stage' });
+    Object.assign(stage, { requestFullscreen: undefined, showPopover: vi.fn(), hidePopover: vi.fn() });
+    const touchpadToggle = () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Remote control tools' }));
+      return screen.getByRole('button', { name: 'Touchpad' });
+    };
+    expect(touchpadToggle()).toHaveAttribute('aria-pressed', 'true');
+    fireEvent.click(screen.getByRole('button', { name: 'View shared screen fullscreen' }));
+    await waitFor(() => expect(stage).toHaveAttribute('data-fullscreen'));
+    const toggle = touchpadToggle();
+    expect(toggle).toHaveAttribute('aria-pressed', 'true');
+    fireEvent.click(toggle);
+    fireEvent.click(screen.getByRole('button', { name: 'Exit full screen' }));
+    await waitFor(() => expect(stage).not.toHaveAttribute('data-fullscreen'));
+    expect(touchpadToggle()).toHaveAttribute('aria-pressed', 'false');
+    view.rerender(<ScreenStage stream={stream} />);
+    grant();
+    expect(touchpadToggle()).toHaveAttribute('aria-pressed', 'true');
+  } finally { userAgent.mockRestore(); }
+});
+
 it('collapses the phone fullscreen tools and clears the ended notification', async () => {
   const userAgent = vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('Mozilla/5.0 (Linux; Android 16) Chrome/144.0.0.0 Mobile');
   const viewer = new RemoteControlViewer();
@@ -250,6 +280,7 @@ it('collapses the phone fullscreen tools and clears the ended notification', asy
     const consoleTools = screen.getByRole('button', { name: 'Remote control tools' });
     fireEvent.click(consoleTools);
     const menu = screen.getByRole('group', { name: 'Remote control tools' });
+    expect(screen.queryByRole('button', { name: 'Touchpad' })).toBeNull();
     expect(enter.parentElement).toBe(consoleTools.parentElement);
     expect(enter.parentElement).toBe(menu.parentElement);
     expect(menu.contains(enter)).toBe(false);
@@ -266,6 +297,7 @@ it('collapses the phone fullscreen tools and clears the ended notification', asy
     expect(screen.getByRole('button', { name: 'Exit full screen' })).toBeVisible();
     expect(screen.getByRole('button', { name: 'Keyboard' })).toBeVisible();
     expect(screen.getByRole('button', { name: 'Stop remote control' })).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Touchpad' })).toHaveAttribute('aria-pressed', 'false');
     fireEvent.click(screen.getByRole('button', { name: 'Touchpad' }));
     expect(tools).toHaveAttribute('aria-expanded', 'false');
     expect(tools).toHaveFocus();

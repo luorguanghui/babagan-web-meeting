@@ -111,7 +111,9 @@ export function PersonalDevicesPage() {
             sharerName={active.peer.label} muted={true} sourcePending={!viewer?.stream} waitForVideoFrame
             onPlaybackConfirmed={viewer?.confirmPlayback}
             improvingRoute={viewer?.improvingRoute}
-            remoteControl={hasControlBar ? { viewer: viewer.controller, status: control, extraActions: settingsAction } : undefined}>
+            remoteControl={hasControlBar ? {
+              viewer: viewer.controller, status: control, defaultTouchMode: 'pointer', extraActions: settingsAction
+            } : undefined}>
             {settingsOpen && <div className="personal-session-settings">
               <MeetingDrawer title={t('personal.videoSettings')} closeLabel={t('controls.closePanel')}
                 onClose={() => setSettingsFor(undefined)} returnFocusRef={settingsButton}>

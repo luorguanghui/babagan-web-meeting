@@ -301,23 +301,25 @@ test('bridges negotiated reliable control and unordered motion data channels', a
   expect(control.readyState).toBe('closed');
 });
 
-test('requests lower native playout delay for healthy remote control and restores it on loss', async () => {
+test.each(['direct', 'personal TURN'] as const)('requests lower native playout delay for healthy %s control and restores it on loss', async route => {
   vi.stubGlobal('MediaStream', class extends EventTarget {});
   let timestamp = 1000;
   let packetsLost = 0;
+  let port = 49160;
   const { host, commands, emit } = fakeHost(false, () => [
     { id: 'video', type: 'inbound-rtp', kind: 'video', transportId: 'transport', ssrc: 42,
-      timestamp, jitter: .002, bytesReceived: timestamp * 100, packetsReceived: timestamp, packetsLost,
+      timestamp, jitter: .0008, bytesReceived: timestamp * 100, packetsReceived: timestamp, packetsLost,
       framesDecoded: timestamp / 20 },
     { id: 'transport', type: 'transport', selectedCandidatePairId: 'pair' },
     { id: 'pair', type: 'candidate-pair', state: 'succeeded', localCandidateId: 'local', remoteCandidateId: 'remote' },
-    { id: 'local', type: 'local-candidate', candidateType: 'host' },
+    { id: 'local', type: 'local-candidate', candidateType: route === 'direct' ? 'host' : 'relay', port },
     { id: 'remote', type: 'remote-candidate', candidateType: 'host' }
   ]);
   const signaling = { sendAnswer: vi.fn(), sendIce: vi.fn(), sendMediaReady: vi.fn(), sendRetry: vi.fn(), sendBye: vi.fn() };
   let check: (() => Promise<void>) | undefined;
   const controller = new P2pViewerController(signaling, [], {
     nativeReceiver: () => host, isRemoteControlEngaged: () => true, isRemoteControlActive: () => true,
+    allowRelayedControlPlayout: route === 'personal TURN',
     scheduleHealthChecks: callback => { check = callback; return () => undefined; }
   });
   try {
@@ -327,12 +329,21 @@ test('requests lower native playout delay for healthy remote control and restore
     expect(check).toBeDefined();
     for (timestamp = 2000; timestamp <= 4000; timestamp += 1000) await check?.();
     const playoutCommands = () => commands.filter(command => command.type === 'interactive-playout');
+    expect(controller.getState()).toBe(route === 'direct' ? 'p2p' : 'turn');
     expect(playoutCommands()).toMatchObject([{ enabled: false, active: true }, { enabled: true, active: true }]);
     packetsLost = 40;
     await check?.();
     expect(playoutCommands()).toMatchObject([
       { enabled: false, active: true }, { enabled: true, active: true }, { enabled: false, active: true }
     ]);
+    if (route === 'personal TURN') {
+      for (timestamp = 6000; timestamp <= 8000; timestamp += 1000) await check?.();
+      expect(playoutCommands().at(-1)).toMatchObject({ enabled: true, active: true });
+      // A new TURN allocation can keep the same native candidate-pair stats ID.
+      port++;
+      await check?.();
+      expect(playoutCommands().at(-1)).toMatchObject({ enabled: false, active: true });
+    }
   } finally { controller.close(); }
 });
 

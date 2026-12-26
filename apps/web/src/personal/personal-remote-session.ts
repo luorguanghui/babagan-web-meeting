@@ -626,6 +626,7 @@ export class PersonalRemoteSession {
     }, this.iceServers, {
       iceTransportPolicy: this.iceTransportPolicy,
       allowProjectMedia: false,
+      allowRelayedControlPlayout: true,
       attachRemoteControl: (channel, pc, getStream, options) => remote.attach(channel, pc, getStream, options),
       isRemoteControlEngaged: remote.isEngagedOn,
       isRemoteControlActive: remote.isActiveOn,
@@ -675,7 +676,18 @@ export class PersonalRemoteSession {
       this.log.record('playback-confirmed', { generation: source?.generation, encoder: source?.rtpVideoEncoder });
       update();
     };
-    this.unsubscribe.push(remote.subscribe(() => { this.logControl(remote.getSnapshot()); update(); }),
+    let controlActive = false;
+    this.unsubscribe.push(remote.subscribe(() => {
+      const status = remote.getSnapshot();
+      const active = status?.phase === 'active';
+      // Input confirmations also publish snapshots. Only a grant change should reset playout.
+      if (active !== controlActive) {
+        controlActive = active;
+        this.viewer?.controlPlayoutChanged();
+      }
+      this.logControl(status);
+      update();
+    }),
       this.viewer.subscribe(state => {
         if (state === 'p2p' || state === 'turn') {
           const source = this.viewer?.getVideoStatsSource();

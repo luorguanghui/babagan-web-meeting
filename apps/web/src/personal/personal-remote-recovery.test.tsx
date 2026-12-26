@@ -44,6 +44,8 @@ class VideoPeer extends EventTarget {
   ontrack?: (event: RTCTrackEvent) => void;
   ondatachannel?: (event: RTCDataChannelEvent) => void;
   readonly control = new ControlChannel();
+  readonly video = { track: { kind: 'video', muted: false, readyState: 'live' } as MediaStreamTrack,
+    jitterBufferTarget: null as number | null, getStats: () => this.getStats() };
   relay = false;
   private framesDecoded = 0;
 
@@ -65,10 +67,9 @@ class VideoPeer extends EventTarget {
   }
 
   deliverTrack(): MediaStream {
-    const track = { kind: 'video', muted: false, readyState: 'live' } as MediaStreamTrack;
+    const { track } = this.video;
     const stream = { getVideoTracks: () => [track] } as MediaStream;
-    const receiver = { track, getStats: () => this.getStats() };
-    this.ontrack?.({ track, receiver, streams: [stream] } as unknown as RTCTrackEvent);
+    this.ontrack?.({ track, receiver: this.video, streams: [stream] } as unknown as RTCTrackEvent);
     return stream;
   }
 }
@@ -267,6 +268,20 @@ it('renews the input grant on the existing playable peer after a signaling-only 
     expect(session.getPlayback()?.control?.phase).toBe('active');
     expect(send).not.toHaveBeenCalledWith({ type: 'retry', sessionId });
     expect(ended).not.toHaveBeenCalled();
+  } finally { session.close(); }
+});
+
+it('changes TURN playback on grant and suspension without waiting for another stats poll', async () => {
+  const { session, offer, present } = viewerSession();
+  try {
+    const peer = await offer('relay');
+    peer.relay = true;
+    await present(peer, 'relay');
+    expect(peer.video.jitterBufferTarget).toBe(100);
+    peer.control.receive({ type: 'granted', id: peer.control.requests[0].id });
+    expect(peer.video.jitterBufferTarget).toBe(45);
+    session.pauseNetwork();
+    expect(peer.video.jitterBufferTarget).toBe(100);
   } finally { session.close(); }
 });
 

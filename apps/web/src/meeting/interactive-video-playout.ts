@@ -20,7 +20,8 @@ export class InteractiveVideoPlayout {
   private active = false;
   private unsupported = false;
 
-  constructor(receiver: PlaybackHints | NativePlayback, private readonly withAudio = false) {
+  constructor(receiver: PlaybackHints | NativePlayback, private readonly withAudio = false,
+    private readonly allowRelay = false) {
     if ('setInteractivePlayout' in receiver) {
       this.native = true;
       this.configure = (enabled, active) => receiver.setInteractivePlayout(enabled, active);
@@ -46,7 +47,8 @@ export class InteractiveVideoPlayout {
     // back off on larger drift, missing samples or sound leading the picture.
     const aligned = skew !== undefined && skew >= (this.applied ? -40 : -30)
       && skew <= (this.applied ? 90 : 70);
-    if (health.path !== 'direct' || !health.pairId || !current
+    const eligible = health.path === 'direct' || (this.allowRelay && health.path === 'relay');
+    if (!eligible || !health.pairId || !current
       || (this.withAudio && !aligned)
       || current.jitterMs === undefined || current.jitterMs > 10) {
       this.reset(active);
@@ -55,7 +57,8 @@ export class InteractiveVideoPlayout {
 
     const previous = this.previous;
     const previousVideo = previous?.inboundVideo;
-    if (!previous || (previous.pairCounterId ?? previous.pairId) !== (health.pairCounterId ?? health.pairId) || !previousVideo
+    if (!previous || previous.path !== health.path || !previousVideo
+      || (previous.pairCounterId ?? previous.pairId) !== (health.pairCounterId ?? health.pairId)
       || current.id !== previousVideo.id || current.ssrc !== previousVideo.ssrc) {
       this.reset(active);
       this.previous = health;

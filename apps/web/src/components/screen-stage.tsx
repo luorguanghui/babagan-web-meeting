@@ -116,7 +116,12 @@ export function ScreenStage({
   sharedAudioVolume?: number;
   /** Receivers use an audio-only player so background video suspension cannot pause sound. */
   independentAudio?: boolean;
-  remoteControl?: { viewer: RemoteControlViewer; status: RemoteControlViewerStatus; extraActions?: ReactNode };
+  remoteControl?: {
+    viewer: RemoteControlViewer;
+    status: RemoteControlViewerStatus;
+    defaultTouchMode?: RemoteTouchMode;
+    extraActions?: ReactNode;
+  };
   children?: ReactNode;
 }) {
   const { t } = useI18n();
@@ -150,7 +155,6 @@ export function ScreenStage({
   const remoteStopRef = useRef<HTMLButtonElement>(null);
   const remoteToolsRef = useRef<HTMLButtonElement>(null);
   const keyboardControl = useRef<RemoteKeyboardControl>(null);
-  const [touchMode, setTouchMode] = useState<RemoteTouchMode>('direct');
   const remoteActive = remoteControl?.status.phase === 'active';
   const remoteRequested = remoteControl?.status.phase === 'requesting';
   const remoteController = remoteControl?.viewer;
@@ -175,6 +179,12 @@ export function ScreenStage({
   const [nativeFullscreen, setNativeFullscreen] = useState(false);
   const [viewportFullscreen, setViewportFullscreen] = useState(false);
   const isFullscreen = nativeFullscreen || viewportFullscreen;
+  const defaultTouchMode = touchControls ? remoteControl?.defaultTouchMode ?? 'direct' : 'direct';
+  const canSwitchTouchMode = touchControls && (isFullscreen || defaultTouchMode === 'pointer');
+  const [touchMode, setTouchMode] = useState<RemoteTouchMode>(defaultTouchMode);
+  useLayoutEffect(() => {
+    setTouchMode(defaultTouchMode);
+  }, [defaultTouchMode, canSwitchTouchMode, remoteActive, remoteController]);
   const desktopRemoteFullscreen = isFullscreen && remoteActive && !touchControls;
   const hideExtraPanels = desktopRemoteFullscreen || (isFullscreen && platform === 'windows');
   const mobileControls = touchControls && remoteActive && !pipKind && !pipBusy;
@@ -263,7 +273,6 @@ export function ScreenStage({
     const pos = imeTriggerRef.current?.onManualKeyboardButtonClicked();
     if (pos) setAnchor(normalizedToRemotePosition(pos.u, pos.v));
   }, [setAnchor]);
-  useEffect(() => { setTouchMode('direct'); }, [isFullscreen, remoteActive]);
   const remoteInput = useRemoteControlInput({ videoRef, viewer: inputViewer,
     touchMode, touchControls, fullscreen: isFullscreen, onReleaseFocus: releaseRemoteFocus,
     onTextTap, onDragOrScroll, viewRef: remoteView, cursorViewport: touchControls ? mediaHostRef : undefined, nativeSize, nativePeer: native });
@@ -738,7 +747,8 @@ export function ScreenStage({
       </button>
     </div>}
     {hasSource && remoteControl && !pipKind && !pipBusy && <RemoteControlBar key={remoteControl.status.phase}
-      viewer={remoteControl.viewer} status={remoteControl.status} touchMode={touchMode} onTouchMode={setTouchMode}
+      viewer={remoteControl.viewer} status={remoteControl.status} touchMode={touchMode}
+      onTouchMode={canSwitchTouchMode ? setTouchMode : undefined}
       stopRef={remoteStopRef} toolsRef={remoteToolsRef} touchpad={remoteInput.touchpad}
       wheel={remoteInput.wheel} resetView={remoteInput.resetView}
       keyboardControl={keyboardControl} onImePanel={setPanel} onImeFocus={touchControls ? onImeFocus : undefined}

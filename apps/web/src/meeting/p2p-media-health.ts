@@ -170,7 +170,7 @@ export function inspectP2pMediaHealth(report: RTCStatsReport): P2pMediaHealth {
   if (iceResponses !== undefined) result.iceResponsesReceived = iceResponses;
   // Browser stats IDs, candidate ports and SSRCs are local counter identities. An ICE
   // restart can replace them even if the address path remains the same.
-  if (directPath) result.pairCounterId = JSON.stringify([pair.id, local.id, local.port, remote.id, remote.port]);
+  if (directPath || path === 'relay') result.pairCounterId = JSON.stringify([pair.id, local.id, local.port, remote.id, remote.port]);
 
   // Some receivers also expose repair SSRCs. Only one decoded stream may
   // supply quality deltas, never combine unrelated video counters.

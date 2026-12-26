@@ -46,6 +46,34 @@ it('leaves relay and stale observations on the browser default', () => {
   expect(receiver.jitterBufferTarget).toBeNull();
 });
 
+it('requires a fresh stable route for authorized native TURN control and backs off on jitter', () => {
+  const setInteractivePlayout = vi.fn();
+  const policy = new InteractiveVideoPlayout({ setInteractivePlayout }, false, true);
+  const relay = (at: number) => stats(at, { path: 'relay' });
+  for (let at = 0; at <= 3000; at += 1000) policy.observe(true, stats(at));
+  expect(setInteractivePlayout).toHaveBeenLastCalledWith(true, true);
+  // Native reports can reuse a pair ID when the selected route changes.
+  for (let at = 4000; at <= 6000; at += 1000) policy.observe(true, relay(at));
+  expect(setInteractivePlayout).toHaveBeenLastCalledWith(false, true);
+  policy.observe(true, relay(7000));
+  expect(setInteractivePlayout).toHaveBeenLastCalledWith(true, true);
+  const noisy = relay(8000);
+  noisy.inboundVideo!.jitterMs = 25;
+  policy.observe(true, noisy);
+  expect(setInteractivePlayout).toHaveBeenLastCalledWith(false, true);
+  for (let at = 9000; at <= 12000; at += 1000) policy.observe(true, stats(at, { path: 'unknown' }));
+  expect(setInteractivePlayout).toHaveBeenLastCalledWith(false, true);
+  policy.observe(false, relay(13000));
+  expect(setInteractivePlayout).toHaveBeenLastCalledWith(false, false);
+});
+
+it('keeps native relay on protected playback without the personal device opt-in', () => {
+  const setInteractivePlayout = vi.fn();
+  const policy = new InteractiveVideoPlayout({ setInteractivePlayout });
+  for (let at = 0; at <= 3000; at += 1000) policy.observe(true, stats(at, { path: 'relay' }));
+  expect(setInteractivePlayout.mock.calls).toEqual([[false, true]]);
+});
+
 it('keeps clocked control on a native receiver when audio drifts or telemetry disappears', () => {
   const setInteractivePlayout = vi.fn();
   const policy = new InteractiveVideoPlayout({ setInteractivePlayout }, true);

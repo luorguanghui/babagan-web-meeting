@@ -139,7 +139,7 @@ export function RemoteControlBar({ viewer, status, touchMode, onTouchMode, stopR
   viewer: RemoteControlViewer;
   status: RemoteControlViewerStatus;
   touchMode: RemoteTouchMode;
-  onTouchMode: (mode: RemoteTouchMode) => void;
+  onTouchMode?: (mode: RemoteTouchMode) => void;
   stopRef: RefObject<HTMLButtonElement | null>;
   toolsRef?: RefObject<HTMLButtonElement | null>;
   touchpad?: ReactNode;
@@ -346,7 +346,7 @@ export function RemoteControlBar({ viewer, status, touchMode, onTouchMode, stopR
   };
   const selectTouchMode = (mode: RemoteTouchMode) => {
     viewer.cancelTextFocus();
-    onTouchMode(mode);
+    onTouchMode?.(mode);
     closeTools();
   };
   const toggleKeyboard = () => {
@@ -518,7 +518,7 @@ export function RemoteControlBar({ viewer, status, touchMode, onTouchMode, stopR
   const controls = <>
     <div className="remote-control-actions">
       {systemKeyboardOnly && keyboardAction}
-      {systemKeyboardOnly && !resetView && <button type="button" className="secondary remote-control-toolbar-button"
+      {touchControls && onTouchMode && !resetView && <button type="button" className="secondary remote-control-toolbar-button"
         aria-pressed={touchMode === 'pointer'} onClick={() => selectTouchMode(touchMode === 'pointer' ? 'direct' : 'pointer')}>
         <span className="t-ico" aria-hidden="true"><Touchpad size={17} /></span><span>{t('remote.touchpad')}</span>
       </button>}
@@ -1305,7 +1305,7 @@ export function useRemoteControlInput({ videoRef, viewer, touchMode, touchContro
       return;
     }
     if (first || (!event.isPrimary && event.pointerType !== 'mouse')) return;
-    const isDirectTapMode = touch && screen && (!fullscreen || touchMode === 'direct' || view.current.scale > 1);
+    const isDirectTapMode = touch && screen && (touchMode === 'direct' || view.current.scale > 1);
     if (!touch) selectCursorInput('direct');
     const hit = position(event.clientX, event.clientY);
     // Keep a contact in the letterbox eligible for a pinch, never for a direct click.

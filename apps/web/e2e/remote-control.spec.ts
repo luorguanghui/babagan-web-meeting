@@ -495,7 +495,10 @@ for (const [name, scenario] of [
       return;
     }
     await test.step('reports the decoder output and the actual fallback encoder', async () => {
-      if (!desktopController) await viewer.getByRole('button', { name: 'Remote control tools' }).tap({ timeout: 5_000 });
+      if (!desktopController) {
+        await viewer.getByRole('button', { name: 'Remote control tools' }).tap({ timeout: 5_000 });
+        await expect(viewer.getByRole('button', { name: 'Touchpad' })).toHaveAttribute('aria-pressed', 'true');
+      }
       await viewer.getByRole('button', { name: 'Video quality and connection' }).click({ timeout: 5_000 });
       const settings = viewer.getByRole('dialog', { name: 'Video quality and connection' });
       await expect(settings.getByText('Browser encoding', { exact: true })).toBeVisible();
@@ -589,6 +592,7 @@ for (const [name, scenario] of [
       await (await openRemoteTools(stage)).getByRole('button', { name: 'Fit screen' }).tap();
       await expectFullscreenVideo();
       const panel = await openRemoteTools(stage);
+      await expect(panel.getByRole('button', { name: 'Touchpad' })).toHaveAttribute('aria-pressed', 'true');
       await expect(panel.getByRole('button', { name: 'Stop remote control' })).toBeVisible();
       await panel.getByRole('button', { name: 'Video quality and connection' }).tap();
       const settings = stage.getByRole('dialog', { name: 'Video quality and connection' });

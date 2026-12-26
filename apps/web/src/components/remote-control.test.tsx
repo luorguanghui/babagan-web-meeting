@@ -117,12 +117,16 @@ describe('remote touchpad', () => {
     ]));
   });
 
-  it('supports direct taps on the windowed screen and uses that location on the separate pad', () => {
-    const { surface, touch, inputs } = setup();
+  it('uses the cursor for windowed touchpad taps until switched to direct touch', () => {
+    const { surface, touch, inputs, setMode } = setup();
+    touch('down', 160, 170, surface);
+    touch('up', 160, 170, surface);
+    expect(inputs()).toEqual(click(0));
+    setMode('direct');
     touch('down', 160, 170, surface);
     touch('up', 160, 170, surface);
     const point = { x: 16_384, y: 32_768 };
-    expect(inputs()).toEqual([{ kind: 'move', ...point }, ...click(0, point)]);
+    expect(inputs().slice(-3)).toEqual([{ kind: 'move', ...point }, ...click(0, point)]);
     touch('down', 40, 500);
     touch('up', 40, 500);
     expect(inputs().slice(-2)).toEqual(click(0, point));

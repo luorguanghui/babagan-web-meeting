@@ -91,6 +91,8 @@ export interface P2pViewerControllerDependencies {
   isRemoteControlEngaged?: (peer: ViewerControlPeer) => boolean;
   /** Only a granted, live control session may change the presentation delay. */
   isRemoteControlActive?: (peer: ViewerControlPeer) => boolean;
+  /** Personal devices may use immediate presentation on a healthy TURN path. */
+  allowRelayedControlPlayout?: boolean;
   /** Check AV1 decoding performance before accepting screen video on Android. */
   preferEfficientAv1?: boolean;
   /** Synchronize Android meeting audio with the screen even when control is available. */
@@ -270,6 +272,7 @@ export class P2pViewerController {
   private readonly getPlaybackElement?: () => HTMLVideoElement | null;
   private readonly attachRemoteControl?: P2pViewerControllerDependencies['attachRemoteControl'];
   private readonly isRemoteControlActive?: P2pViewerControllerDependencies['isRemoteControlActive'];
+  private readonly allowRelayedControlPlayout: boolean;
   private readonly isRemoteControlEngaged?: P2pViewerControllerDependencies['isRemoteControlEngaged'];
   private readonly createPeerConnection: (iceServers: RTCIceServer[], policy: RTCIceTransportPolicy) => RTCPeerConnection;
   private readonly nativeReceiver: () => ClientHost | undefined;
@@ -329,6 +332,7 @@ export class P2pViewerController {
     this.attachRemoteControl = dependencies.attachRemoteControl;
     this.isRemoteControlEngaged = dependencies.isRemoteControlEngaged;
     this.isRemoteControlActive = dependencies.isRemoteControlActive;
+    this.allowRelayedControlPlayout = dependencies.allowRelayedControlPlayout ?? false;
     this.onFallbackRequested = dependencies.onFallbackRequested;
     this.onPeerRecovery = dependencies.onPeerRecovery;
     this.onMediaRecovery = dependencies.onMediaRecovery;
@@ -489,7 +493,9 @@ export class P2pViewerController {
       session.assembleScreenTracks = !native && audio && session.rtpVideoEncoder === 'nvenc'
         && !!session.controlChannel && (!this.preserveScreenAudioSync || canMatch);
       session.synchronizedScreenAudio = audio;
-      if (native) session.interactivePlayout = new InteractiveVideoPlayout(session.pc as NativeScreenPeer, audio);
+      if (native) {
+        session.interactivePlayout = new InteractiveVideoPlayout(session.pc as NativeScreenPeer, audio, this.allowRelayedControlPlayout);
+      }
       let playbackSdp = sdp;
       if (!native && !session.hevcDataChannel) {
         if (canMatch && session.rtpVideoEncoder === 'nvenc' && session.controlChannel) {
