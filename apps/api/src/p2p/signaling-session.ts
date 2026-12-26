@@ -202,6 +202,7 @@ export class P2pSignalingSession {
     switch (message.type) {
       case 'punch-samples':
       case 'punch-sync':
+      case 'punch-sync-result':
       case 'punch-cancel':
         this.registry.punch?.request(this.slug, this.identity, this.getShareIdentity(), message);
         return;

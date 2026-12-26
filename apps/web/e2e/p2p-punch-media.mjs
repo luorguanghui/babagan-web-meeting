@@ -20,6 +20,7 @@ const fixture = process.argv[2];
 const scenario = process.argv[3] ?? 'direct';
 const synchronize = scenario === 'upgrade';
 const syncSteps = [];
+const syncReports = new Map();
 const started = new Map();
 const peerSkewMs = 120;
 const relayDelayMs = 150;
@@ -204,6 +205,11 @@ try {
             syncSteps.push([id, msg.step]);
             void delay(relayDelayMs).then(() => send(peer, { ...binding, generation, type: 'punch-sync', step: msg.step }));
             break;
+          case 'punch-sync-result':
+            assert(synchronize && msg.generation === generation && msg.sessionId === binding.sessionId && msg.to === peer);
+            assert(!syncReports.has(id));
+            syncReports.set(id,msg);
+            break;
           case 'ice':
             if (turn && typeof msg.candidate === 'string' && / typ relay\b/.test(msg.candidate))
               send(peer, { ...msg, from: id });
@@ -321,7 +327,7 @@ try {
         ...binding,
         generation,
         type: 'punch-peer',
-        ...(synchronize && {sync: 1}),
+        ...(synchronize && {sync: 1, syncReport: 1}),
         groups: groups.get(who === 'alice' ? 'bob' : 'alice'),
         localIds: groups.get(who).map((g) => g.id)
       });
@@ -374,6 +380,10 @@ try {
   assert.deepEqual(runtimeErrors, []);
   if (synchronize) {
     assert.deepEqual(syncSteps, [['alice', 'connect'], ['bob', 'accept'], ['alice', 'sync']]);
+    assert.equal(syncReports.get('alice')?.outcome, 'initiator');
+    assert.equal(syncReports.get('bob')?.outcome, 'responder');
+    assert(syncReports.get('alice').rttMs >= relayDelayMs * 2 - 5);
+    assert(syncReports.get('alice').delayMs >= relayDelayMs - 3);
     const history = await pages.get('alice').evaluate(() => window.historyRows());
     assert(history.some(r => r.stage === 'probing' && r.detail?.includes('DCUtR RTT')));
     assert.equal(started.size, 2);

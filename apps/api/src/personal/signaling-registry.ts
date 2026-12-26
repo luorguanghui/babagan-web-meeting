@@ -112,7 +112,9 @@ export class PersonalSignalingRegistry {
         submitted: summarize(submitted), verified: summarize(verified) }, 'Personal remote control STUN samples');
       const session = this.sessions.get(sessionId);
       if (role === 'host' && session?.handover) this.noteHostStunAlternatives(session, submitted, verified, stunUrls);
-    });
+    }, (sessionId, binding, data) => this.log.info({
+      event: 'personal_punch_sync', sessionId, punchId: binding.sessionId, ...data
+    }, 'Personal DCUtR'));
   }
 
   private noteHostStunAlternatives(session: LiveSession, submitted: P2pPunchGroup[], verified: P2pPunchGroup[],

@@ -1,4 +1,4 @@
-import { P2P_MESSAGE_MAX_BYTES } from '@meeting/contracts';
+import { P2P_MESSAGE_MAX_BYTES, viewerLinkKey } from '@meeting/contracts';
 import cookie from '@fastify/cookie';
 import cors from '@fastify/cors';
 import helmet from '@fastify/helmet';
@@ -119,7 +119,9 @@ export async function buildApp(dependencies: AppDependencies): Promise<FastifyIn
     if (punchConfig.directSocket || witness) {
       const urls = punchConfig.stunUrls ?? dependencies.config.p2pStunUrls;
       p2p.configurePunch(urls, witness, entry => app.log.info(
-        { event: 'screen_punch_samples', ...entry }, 'Screen share verified UDP address families'));
+        { event: 'screen_punch_samples', ...entry }, 'Screen share verified UDP address families'),
+        (_room, binding, data) => app.log.info({event: 'screen_punch_sync', punchId: binding.sessionId,
+          viewerLinkKey: viewerLinkKey(binding.generation), ...data}, 'Screen DCUtR'));
       signaling?.configurePunch(urls, witness);
       if (!p2p.punch) app.log.warn('P2P punching disabled because no UDP STUN URL is configured');
     }

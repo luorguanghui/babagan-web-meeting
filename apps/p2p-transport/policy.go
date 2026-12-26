@@ -15,11 +15,12 @@ type sample struct {
 }
 
 type group struct {
-	Host    bool     `json:"host,omitempty"`
-	ID      string   `json:"id"`
-	Family  int      `json:"family"`
-	Samples []sample `json:"samples"`
-	Proof   string   `json:"proof,omitempty"`
+	Host      bool     `json:"host,omitempty"`
+	ID        string   `json:"id"`
+	Family    int      `json:"family"`
+	Samples   []sample `json:"samples"`
+	Proof     string   `json:"proof,omitempty"`
+	ProofPort int      `json:"proofPort,omitempty"`
 }
 
 type natKind int
@@ -55,6 +56,10 @@ func classify(g group) mapping {
 	}
 	m := mapping{last: ports[len(ports)-1], ports: len(distinct)}
 	if len(ports) < 2 {
+		if g.Family == 4 && g.ProofPort == m.last {
+			// STUN and the separately authenticated witness port agree.
+			m.kind = cone
+		}
 		return m
 	}
 	step := ports[1] - ports[0]
@@ -184,7 +189,9 @@ func selectAction(local, remote mapping, sharer bool, round int, elapsed time.Du
 	if elapsed < 3*time.Second &&
 		(local.kind == randomSymmetric && remote.kind == cone || local.kind == cone && remote.kind == randomSymmetric) {
 		if local.kind == randomSymmetric && elapsed >= time.Second {
-			return action{mode: "observed-source-retry", fan: 12}
+			// Open the existing socket budget before the peer's first
+			// birthday pass, so early guesses have live mappings to hit.
+			return action{mode: "observed-source-retry", fan: 150}
 		}
 		return action{mode: "observed"}
 	}
@@ -236,6 +243,22 @@ func recentStride(g group, m mapping) int {
 	return step
 }
 
+// Some allocators randomize only within a small port block. Reserve a
+// minority of the existing guesses for that block when four distinct
+// observations agree. Keep the rest uniformly distributed.
+func observedBlock(g group, m mapping) uint16 {
+	if g.Family != 4 || m.kind != randomSymmetric || m.ports < 4 {
+		return 0
+	}
+	base := m.last &^ 1023
+	for _, sample := range g.Samples {
+		if sample.Port&^1023 != base {
+			return 0
+		}
+	}
+	return uint16(base)
+}
+
 func destinations(g group, a action) []uint16 {
 	ports := make([]uint16, 0, len(g.Samples)+a.guesses)
 	seen := map[uint16]bool{}
@@ -251,6 +274,7 @@ func destinations(g group, a action) []uint16 {
 		}
 	}
 	m := classify(g)
+	block := observedBlock(g, m)
 	if !a.prediction && a.guesses > 0 && g.Family == 4 {
 		// A destination-dependent mapping may use up the predicted port
 		// on our very first packet. Try the strongest hypothesis first.
@@ -278,6 +302,9 @@ func destinations(g group, a action) []uint16 {
 					return ports
 				}
 				p := binary.BigEndian.Uint16(v[:])
+				if block != 0 && i%4 == 0 {
+					p = block | (p & 1023)
+				}
 				if p >= 1024 && !seen[p] {
 					add(p)
 					break

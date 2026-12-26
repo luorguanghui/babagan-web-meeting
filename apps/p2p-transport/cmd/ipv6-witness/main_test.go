@@ -47,6 +47,16 @@ func TestSignedBinding(t *testing.T) {
 	}
 }
 
+func TestIPv4WitnessBindsAddressAndPort(t *testing.T) {
+	s := testServer()
+	reply := s.response(bindingRequest(), netip.MustParseAddrPort("11.22.33.44:45000"), 1800000000)
+	if len(reply) != 80 || binary.BigEndian.Uint16(reply[2:]) != 60 || reply[25] != 1 ||
+		binary.BigEndian.Uint16(reply[26:])^0x2112 != 45000 || binary.BigEndian.Uint32(reply[28:])^0x2112a442 != 0x0b16212c ||
+		string(reply[36:79]) != "5UneMJ5T95V0V3vozOXlqcc1_hOP0K1-VLra5rGnE00" {
+		t.Fatal("invalid IPv4 address proof")
+	}
+}
+
 func TestRejectInvalid(t *testing.T) {
 	s := testServer()
 	b := bindingRequest()

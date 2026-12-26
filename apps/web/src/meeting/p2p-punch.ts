@@ -1,5 +1,5 @@
-import { ipv6SamplingStates, P2P_PUNCH_SYNC_ATTRIBUTE, P2P_PUNCH_SYNC_MAX_DELAY_MS, P2P_PUNCH_SYNC_TIMEOUT_MS,
-  supportsPunchSync, type IPv6SamplingState, type P2pPunchClientMessage, type P2pPunchGroup,
+import { ipv6SamplingStates, P2P_PUNCH_PATHS_ATTRIBUTE, P2P_PUNCH_SYNC_ATTRIBUTE, P2P_PUNCH_SYNC_MAX_DELAY_MS, P2P_PUNCH_SYNC_TIMEOUT_MS,
+  supportsPunchSync, supportsPunchPaths, type PunchSyncResult, type IPv6SamplingState, type P2pPunchClientMessage, type P2pPunchGroup,
   type P2pPunchServerMessage, type PunchSyncStep } from '@meeting/contracts';
 import type { ClientHost } from '../client/host-bridge.js';
 import { deserializeIceCandidate, iceCandidateMediaIndex, type IPv6RouteCandidates } from './p2p-ice.js';
@@ -10,7 +10,8 @@ const samplingTimeoutMs = 30_000;
 // Keep the playback handover aligned with the worker's probe epoch and cooldown.
 const firstRoundMs = 20_000;
 const shortCooldownMs = 5_000;
-const symmetricCooldownMs = 120_000;
+const legacyCooldownMs = 120_000;
+const mappingCooldowns = [shortCooldownMs, 8_000, 15_000, legacyCooldownMs];
 const preflightMs = 4_000;
 const candidateCheckMs = 15_000;
 const nativeRoundCapability = 'a=x-babagan-punch-rounds:1';
@@ -183,6 +184,7 @@ interface ProbeSync {
   next: PunchSyncStep | 'waiting';
   startedAt: number;
   timer: ReturnType<typeof setTimeout>;
+  report: boolean;
 }
 interface PunchSession {
   peer: string;
@@ -209,6 +211,8 @@ interface PunchSession {
   groupsSent?: boolean;
   groupsReceived?: boolean;
   remoteSync?: boolean;
+  remotePaths?: boolean;
+  syncResult?: Pick<PunchSyncResult, 'outcome' | 'delayMs' | 'rttMs'> & { startedAt: number };
   nativeDelay?: boolean;
   sync?: ProbeSync;
   responded?: boolean;
@@ -304,6 +308,7 @@ export class PunchCoordinator {
       dtlsPackets: 0,
       remote: remoteSdp ? bundleCredentials(remoteSdp) : undefined,
       remoteSync: !!remoteSdp && supportsPunchSync(remoteSdp),
+      remotePaths: !!remoteSdp && supportsPunchPaths(remoteSdp),
       localIce: this.personalTransport && host.platform === 'windows' && role === 'sharer' ? new Set() : undefined
     };
     this.entries.set(punchKey(peer, generation), session);
@@ -373,6 +378,7 @@ export class PunchCoordinator {
       if (entry.remote) return false;
       entry.remote = bundleCredentials(sdp);
       entry.remoteSync = supportsPunchSync(sdp);
+      entry.remotePaths = supportsPunchPaths(sdp);
       if (entry.ipv4Only && entry.advertisedNativeRounds) {
         entry.nativeRetryRound = ([2, 3] as const).find(round => sdpSessionLines(sdp).includes(nativeRoundAttribute + round));
       }
@@ -385,6 +391,9 @@ export class PunchCoordinator {
     if (!entry) return sdp;
     if ((type === 'offer' || entry.remoteSync) && !supportsPunchSync(sdp)) {
       sdp = addSessionAttribute(sdp, P2P_PUNCH_SYNC_ATTRIBUTE);
+    }
+    if ((type === 'offer' || entry.remotePaths) && !supportsPunchPaths(sdp)) {
+      sdp = addSessionAttribute(sdp, P2P_PUNCH_PATHS_ATTRIBUTE);
     }
     if (type === 'offer' && this.supportsNativeRounds()) {
       const offer = addSessionAttribute(sdp, nativeRoundCapability);
@@ -413,7 +422,7 @@ export class PunchCoordinator {
     if (message.type === 'punch-start') {
       if (session.id || this.ids.has(message.sessionId)) return;
       session.id = message.sessionId;
-      // Sampling, three 20 s rounds, two 120 s cool-downs, plus time to finish ICE.
+      // Outer bound for legacy workers. Actual retry times follow probe-start.
       session.probeDeadline = Date.now() + 345_000;
       session.roundDeadline = Date.now() + samplingTimeoutMs;
       this.ids.set(session.id, session);
@@ -449,19 +458,23 @@ export class PunchCoordinator {
         }
         const targets = { groups, localIds };
         if (message.sync === 1 && session.remoteSync && session.groupsSent && groups.some(g => g.family === 4)) {
-          this.beginSync(session, targets);
+          this.beginSync(session, targets, message.syncReport === 1 && !!session.remotePaths);
         } else this.probe(session, targets);
       }
     }
   }
 
-  private probe(session: PunchSession, targets: PeerTargets, detail?: string, delayMs = 0) {
+  private probe(session: PunchSession, targets: PeerTargets, detail?: string, delayMs = 0, rttMs?: number) {
     if (!this.owns(session)) return;
+    if (session.sync?.report) {
+      const outcome = rttMs !== undefined ? 'initiator' : detail === 'DCUtR sync' ? 'responder' : 'timeout';
+      session.syncResult = { outcome, startedAt: session.sync.startedAt, rttMs, delayMs };
+    }
     clearTimeout(session.sync?.timer);
     session.sync = undefined;
     const families = [...new Set(targets.groups.map(group => 'IPv' + group.family))].join(' + ');
     this.log(session, 'probing', detail ? families + ' · ' + detail : families);
-    if (session.active) this.command(session, { op: 'peer', ...targets, ...(delayMs > 0 && { delayMs }) });
+    if (session.active) this.command(session, { op: 'peer', ...targets, ...(session.nativeDelay && delayMs > 0 && { delayMs }) });
     else session.earlyPeer = targets;
   }
 
@@ -472,10 +485,10 @@ export class PunchCoordinator {
 
   // DCUtR timing over our authenticated signaling relay. Both peers already
   // have verified destinations, so the three control frames carry no IPs.
-  private beginSync(session: PunchSession, targets: PeerTargets) {
+  private beginSync(session: PunchSession, targets: PeerTargets, report: boolean) {
     const initiator = session.role === 'sharer';
     session.sync = {
-      targets, next: initiator ? 'accept' : 'connect', startedAt: performance.now(),
+      targets, report, next: initiator ? 'accept' : 'connect', startedAt: performance.now(),
       timer: setTimeout(() => this.probe(session, targets, 'DCUtR timeout'), P2P_PUNCH_SYNC_TIMEOUT_MS)
     };
     if (initiator) this.sendSync(session, 'connect');
@@ -500,10 +513,10 @@ export class PunchCoordinator {
         Math.floor(P2P_PUNCH_SYNC_TIMEOUT_MS - elapsed)));
       const detail = 'DCUtR RTT ' + Math.round(elapsed) + ' ms · +' + delay + ' ms';
       // Prefer the worker's monotonic timer over throttled background WebViews.
-      if (!delay || session.nativeDelay) this.probe(session, sync.targets, detail, delay);
+      if (!delay || session.nativeDelay) this.probe(session, sync.targets, detail, delay, Math.round(elapsed));
       else {
         clearTimeout(sync.timer);
-        sync.timer = setTimeout(() => this.probe(session, sync.targets, detail), delay);
+        sync.timer = setTimeout(() => this.probe(session, sync.targets, detail, delay, Math.round(elapsed)), delay);
       }
     }
   }
@@ -602,6 +615,16 @@ export class PunchCoordinator {
     }
   }
 
+  private reportProbeStart(session: PunchSession, cooldownMs?: number) {
+    if (!session.syncResult || !session.id) return;
+    const { startedAt, ...result } = session.syncResult;
+    session.syncResult = undefined;
+    const startMs = Math.round(performance.now() - startedAt);
+    if (startMs < 0 || startMs > 30_000) return;
+    this.signal({ type: 'punch-sync-result', generation: session.generation, sessionId: session.id, to: session.peer,
+      ...result, startMs, round: session.nativeRetryRound ?? session.retryRound ?? 1, cooldownMs });
+  }
+
   private native(message: NativeCommand) {
     const session = typeof message.id === 'string' ? this.ids.get(message.id) : undefined;
     if (!session?.id || !session.active || !session.remote) return;
@@ -642,12 +665,13 @@ export class PunchCoordinator {
             session.roundDeadline = session.firstRoundEndsAt;
           }
           // Only the cone-to-cone branch is known to use the shorter cooldown.
-          if (message.cooldownMs === shortCooldownMs || message.cooldownMs === symmetricCooldownMs) {
+          if (typeof message.cooldownMs === 'number' && mappingCooldowns.includes(message.cooldownMs)) {
             session.cooldownMs = message.cooldownMs;
           } else if (message.family === 4 && message.mode !== 'cone-cross-send' && message.mode !== 'cone-cross-bind') {
-            session.cooldownMs = symmetricCooldownMs;
+            session.cooldownMs = legacyCooldownMs;
           }
         }
+        this.reportProbeStart(session, session.cooldownMs);
         const { localSamples, localPorts, peerSamples, peerPorts } = message;
         const round = [message.mode, message.family && 'IPv' + message.family,
           message.round && '#' + (session.nativeRetryRound ?? session.retryRound ?? message.round)].filter(Boolean).join(' ');
@@ -657,6 +681,7 @@ export class PunchCoordinator {
         break;
       }
       case 'probe-hit':
+        this.reportProbeStart(session);
         if (!session.responded) {
           session.responded = true;
           session.roundDeadline = Date.now() + preflightMs;

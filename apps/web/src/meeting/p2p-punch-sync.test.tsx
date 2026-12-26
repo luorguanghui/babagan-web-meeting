@@ -24,6 +24,9 @@ function endpoint(id: string) {
   const coordinator = new PunchCoordinator(id, () => host, message => signals.push(message), () => true);
   return {
     coordinator,
+    results: () => signals.filter(m => m.type === 'punch-sync-result'),
+    probeStarted: (cooldownMs: number) => receive({ v:1, event:'p2p.event',
+      data:{ id:binding.sessionId, event:'probe-start', mode:'observed', family:4, round:2, cooldownMs } }),
     sample: (nativeDelay: boolean) => receive({v: 1, event: 'p2p.event',
       data: { id: binding.sessionId, event: 'samples', groups: targets.groups, ...(nativeDelay && {probeDelay: 1}) }}),
     steps: () => signals.filter(m => m.type === 'punch-sync').map(m => m.step),
@@ -50,6 +53,39 @@ async function ready(nativeDelay = false) {
 describe('DCUtR probe timing', () => {
   beforeEach(() => vi.useFakeTimers());
   afterEach(() => vi.useRealTimers());
+
+  it('reports the actual locally scheduled start once on a negotiated generation', async () => {
+    const {a,b} = await ready(true);
+    for (const side of [a,b]) side.coordinator.receive({...peer, syncReport:1});
+    await vi.advanceTimersByTimeAsync(60);
+    b.coordinator.receive(frame('connect'));
+    await vi.advanceTimersByTimeAsync(60);
+    a.coordinator.receive(frame('accept'));
+    await vi.advanceTimersByTimeAsync(60);
+    b.coordinator.receive(frame('sync'));
+    await vi.advanceTimersByTimeAsync(14);
+    for (const side of [a,b]) {
+      side.probeStarted(15_000);
+      side.probeStarted(15_000);
+      expect(side.results()).toHaveLength(1);
+    }
+    expect(a.results()[0]).toMatchObject({outcome:'initiator',rttMs:120,delayMs:60,startMs:194,round:2,cooldownMs:15_000});
+    expect(b.results()[0]).toMatchObject({outcome:'responder',delayMs:0,startMs:194});
+    expect(b.coordinator.roundWindow('host','g')?.retryAt).toBe(Date.now()+35_000);
+    a.coordinator.close();
+    b.coordinator.close();
+  });
+
+  it('reports timeout fallback and the shortened cooldown even without a sync reply', async () => {
+    const {a,b} = await ready(true);
+    a.coordinator.receive({...peer,syncReport:1});
+    await vi.advanceTimersByTimeAsync(1200);
+    a.probeStarted(8000);
+    expect(a.results()[0]).toMatchObject({outcome:'timeout',startMs:1200,delayMs:0});
+    expect(a.coordinator.roundWindow('guest','g')?.retryAt).toBe(Date.now()+28_000);
+    a.coordinator.close();
+    b.coordinator.close();
+  });
 
   it('aligns starts across a 70 ms path even when the verified peer lists arrive 40 ms apart', async () => {
     const {a, b} = await ready();

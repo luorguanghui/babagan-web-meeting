@@ -41,8 +41,9 @@ func (s *server) mac(purpose string, data []byte) []byte {
 // The API separately requires an active, single-peer ticket and the exact
 // host address and port. Only the UDP reader goroutine owns this map.
 func (s *server) response(b []byte, src netip.AddrPort, now int64) []byte {
+	ip := src.Addr()
 	if len(b) != 88 || binary.BigEndian.Uint64(b) != 0x000100442112a442 || binary.BigEndian.Uint32(b[20:]) != 0x00060040 ||
-		!src.Addr().Is6() || src.Addr().As16()[0]>>5 != 1 || src.Port() < 1024 {
+		!ip.IsGlobalUnicast() || ip.IsPrivate() || ip.Is4In6() || ip.Is6() && ip.As16()[0]>>5 != 1 || src.Port() < 1024 {
 		return nil
 	}
 	var ticket [32]byte
@@ -67,25 +68,33 @@ func (s *server) response(b []byte, src netip.AddrPort, now int64) []byte {
 	}
 	s.tickets[ticket] = allowance{expires, limit.used + 1}
 
-	out := make([]byte, 92)
-	binary.BigEndian.PutUint32(out, 0x01010048)
+	addr := ip.AsSlice()
+	offset := 28 + len(addr)
+	out := make([]byte, offset+48)
+	binary.BigEndian.PutUint16(out, 0x0101)
+	binary.BigEndian.PutUint16(out[2:], uint16(len(out)-20))
 	copy(out[4:20], b[4:20])
-	binary.BigEndian.PutUint32(out[20:], 0x00200014)
+	binary.BigEndian.PutUint16(out[20:], 0x0020)
+	binary.BigEndian.PutUint16(out[22:], uint16(len(addr)+4))
+	purpose := "babagan/v6-receipt/1\x00"
 	out[25] = 2
+	if ip.Is4() {
+		purpose = "babagan/v4-receipt/1\x00"
+		out[25] = 1
+	}
 	binary.BigEndian.PutUint16(out[26:], src.Port()^0x2112)
-	addr := src.Addr().As16()
 	for i, v := range addr {
 		out[28+i] = v ^ b[4+i]
 	}
-	binary.BigEndian.PutUint32(out[44:], 0xc061002b)
-	payload := append(ticket[:], addr[:]...)
+	binary.BigEndian.PutUint32(out[offset:], 0xc061002b)
+	payload := append(ticket[:], addr...)
 	payload = binary.BigEndian.AppendUint16(payload, src.Port())
-	base64.RawURLEncoding.Encode(out[48:91], s.mac("babagan/v6-receipt/1\x00", payload))
+	base64.RawURLEncoding.Encode(out[offset+4:offset+47], s.mac(purpose, payload))
 	return out
 }
 
 func main() {
-	addr := flag.String("listen", "[::]:3479", "IPv6 UDP listen address")
+	addr := flag.String("listen", "[::]:3479", "UDP listen address (IP literal and port)")
 	path := flag.String("key-file", "", "hex-encoded 32-byte witness key")
 	flag.Parse()
 	raw, err := os.ReadFile(*path)
@@ -100,14 +109,22 @@ func main() {
 	if _, err = hex.Decode(key[:], []byte(value)); err != nil {
 		log.Fatal("invalid key encoding")
 	}
-	conn, err := net.ListenPacket("udp6", *addr)
+	endpoint, err := netip.ParseAddrPort(*addr)
+	if err != nil || endpoint.Addr().Is4In6() {
+		log.Fatal("invalid listen address")
+	}
+	network := "udp6"
+	if endpoint.Addr().Is4() {
+		network = "udp4"
+	}
+	conn, err := net.ListenPacket(network, *addr)
 	if err != nil {
 		log.Fatal(err)
 	}
 	defer conn.Close()
 	udp := conn.(*net.UDPConn)
 	s := newServer(key)
-	log.Print("IPv6 witness ready")
+	log.Print(network, " witness ready")
 	var packet [512]byte
 	for {
 		n, src, err := udp.ReadFromUDPAddrPort(packet[:])

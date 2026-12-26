@@ -68,6 +68,7 @@ let browser,
 const relayOnly = scenario === 'relay-only';
 const thirdRound = scenario === 'third-round';
 const syncSteps = [];
+const syncReports = new Map();
 const openingTurn = scenario === 'opening-turn' || thirdRound;
 const qualityDelay = scenario === 'quality-delay';
 const qualityKeep = scenario === 'quality-keep' || qualityDelay;
@@ -222,6 +223,10 @@ function onSignal(i, msg) {
         assert(thirdRound && msg.message.generation === generation);
         syncSteps.push([i, msg.message.step]);
         signal(1 - i, { type: 'punch', sessionId, message: { type: 'punch-sync', ...binding(), step: msg.message.step } });
+      }
+      if (msg.message.type === 'punch-sync-result') {
+        assert(thirdRound && msg.message.generation === generation && !syncReports.has(i));
+        syncReports.set(i, msg.message);
       }
       return;
     case 'ice':
@@ -515,7 +520,7 @@ try {
         sessionId,
         message: {
           type: 'punch-peer',
-          ...(thirdRound && { sync: 1 }),
+          ...(thirdRound && { sync: 1, syncReport: 1 }),
           ...binding(),
           groups: groups[1 - i],
           localIds: groups[i].map((g) => g.id)
@@ -543,6 +548,8 @@ try {
   assert.equal(result.livePeers, 1);
   if (thirdRound) {
     assert.deepEqual(syncSteps, [[0, 'connect'], [1, 'accept'], [0, 'sync']]);
+    assert.equal(syncReports.get(0)?.outcome, 'initiator');
+    assert.equal(syncReports.get(1)?.outcome, 'responder');
     assert(result.events.some(r => r.stage === 'probing' && r.detail?.includes('DCUtR sync')));
   }
   if (handoverEnabled) {

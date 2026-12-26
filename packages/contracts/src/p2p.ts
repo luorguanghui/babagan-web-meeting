@@ -114,6 +114,7 @@ const punchGroup = { id: PunchGroupIdSchema, proof: Type.Optional(PunchSecretSch
 const punchEndpoint = { ip: Type.String({ minLength: 2, maxLength: 45 }), port: Type.Integer({ minimum: 1024, maximum: 65535 }) };
 export const P2pPunchGroupSchema = Type.Union([
   Type.Object({ ...punchGroup, family: Type.Union([Type.Literal(4), Type.Literal(6)]),
+    proofPort: Type.Optional(punchEndpoint.port),
     samples: Type.Array(Type.Object({ server: Type.Integer({ minimum: 0, maximum: 7 }), ...punchEndpoint },
       { additionalProperties: false }), { minItems: 1, maxItems: 8 })
   }, { additionalProperties: false }),
@@ -125,6 +126,10 @@ export const P2pPunchGroupSchema = Type.Union([
 export type P2pPunchGroup = Static<typeof P2pPunchGroupSchema>;
 const PunchGroupsSchema = Type.Array(P2pPunchGroupSchema, { maxItems: 16 });
 export const P2P_PUNCH_SYNC_ATTRIBUTE = 'a=x-babagan-punch-sync:1';
+export const P2P_PUNCH_PATHS_ATTRIBUTE = 'a=x-babagan-punch-paths:1';
+export function supportsPunchPaths(sdp: string): boolean {
+  return sdp.split(/\r?\nm=/, 1)[0].split(/\r?\n/).includes(P2P_PUNCH_PATHS_ATTRIBUTE);
+}
 export const P2P_PUNCH_SYNC_TIMEOUT_MS = 1200;
 export const P2P_PUNCH_SYNC_MAX_DELAY_MS = 400;
 export function supportsPunchSync(sdp: string): boolean {
@@ -142,12 +147,14 @@ export const P2pPunchStartSchema = Type.Object({
     secret: PunchSecretSchema, stunUrls: Type.Array(Type.String({ maxLength: 512 }), { minItems: 1, maxItems: 8 }),
     witness: Type.Optional(Type.Object({
       url: Type.String({ minLength: 6, maxLength: 512 }),
+      ipv4Url: Type.Optional(Type.String({maxLength: 40, pattern: '^stun:[0-9.]+:[0-9]{1,5}$'})),
       token: Type.String({ pattern: '^[a-f0-9]{64}$' })
     }, { additionalProperties: false }))
   }, { additionalProperties: false });
 export const P2pPunchUpdateSchema = Type.Union([
   Type.Object({ type: Type.Literal('punch-peer'), ...punchServerBinding, groups: PunchGroupsSchema,
     sync: Type.Optional(Type.Literal(1)),
+    syncReport: Type.Optional(Type.Literal(1)),
     localIds: Type.Array(PunchGroupIdSchema, { minItems: 1, maxItems: 16 }) }, { additionalProperties: false }),
   Type.Object({ type: Type.Literal('punch-sync'), ...punchServerBinding, step: PunchSyncStepSchema }, { additionalProperties: false }),
   Type.Object({
@@ -157,7 +164,18 @@ export const P2pPunchUpdateSchema = Type.Union([
 export const P2pPunchServerMessageSchema = Type.Union([P2pPunchStartSchema, P2pPunchUpdateSchema]);
 export type P2pPunchServerMessage = Static<typeof P2pPunchServerMessageSchema>;
 
+const PunchSyncResultSchema = Type.Object({
+  type: Type.Literal('punch-sync-result'), ...punchClientBinding,
+  outcome: Type.Union([Type.Literal('initiator'), Type.Literal('responder'), Type.Literal('timeout')]),
+  rttMs: Type.Optional(Type.Integer({minimum: 0, maximum: P2P_PUNCH_SYNC_TIMEOUT_MS})),
+  delayMs: Type.Integer({minimum: 0, maximum: P2P_PUNCH_SYNC_MAX_DELAY_MS}),
+  startMs: Type.Integer({minimum: 0, maximum: 30_000}),
+  round: Type.Integer({minimum: 1, maximum: 3}),
+  cooldownMs: Type.Optional(Type.Integer({minimum: 0, maximum: 120_000}))
+}, { additionalProperties: false });
+export type PunchSyncResult = Static<typeof PunchSyncResultSchema>;
 export const P2pPunchClientMessageSchema = Type.Union([
+  PunchSyncResultSchema,
   Type.Object({ type: Type.Literal('punch-samples'), ...punchClientBinding, groups: PunchGroupsSchema }, { additionalProperties: false }),
   Type.Object({ type: Type.Literal('punch-sync'), ...punchClientBinding, step: PunchSyncStepSchema }, { additionalProperties: false }),
   Type.Object({ type: Type.Literal('punch-cancel'), ...punchClientBinding }, { additionalProperties: false })

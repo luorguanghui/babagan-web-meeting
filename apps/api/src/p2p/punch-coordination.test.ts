@@ -23,9 +23,9 @@ function bindingRequest(token: string) {
   packet.writeUInt16BE(6, 20); packet.writeUInt16BE(64, 22); packet.write(token, 24);
   return packet;
 }
-function fixture(witness?: PunchWitness, audit?: (entry: unknown) => void) {
+function fixture(witness?: PunchWitness, audit?: (entry: unknown) => void, syncAudit?: Parameters<P2pRoomRegistry['configurePunch']>[3]) {
   const registry = new P2pRoomRegistry();
-  registry.configurePunch(stunUrls, witness, audit);
+  registry.configurePunch(stunUrls, witness, audit, syncAudit);
   const share = 'publisher';
   function join(id: string, observedIp?: string, slug = 'meeting', routeHandover = false, qualityHandover = false) {
     let valid = true;
@@ -55,6 +55,49 @@ function fixture(witness?: PunchWitness, audit?: (entry: unknown) => void) {
 describe('authenticated punch signaling', () => {
   beforeEach(() => vi.useFakeTimers());
   afterEach(() => vi.useRealTimers());
+
+  it('accepts independently verified exits and records both DCUtR outcomes without forwarding measurements', () => {
+    const key = Buffer.from(Array.from({length:32}, (_, i) => i));
+    const witness = new PunchWitness('stun:local.test:3479', {host:'dual.test', key, ipv4Address:'11.12.13.14'});
+    const audit = vi.fn();
+    const {pub, viewer, samples} = fixture(witness, undefined, audit);
+    const sdp = 'v=0\r\na=x-babagan-punch-sync:1\r\na=x-babagan-punch-paths:1\r\nm=video';
+    const generation = 'multi';
+    pub.send({type:'offer',to:viewer.id,generation,sdp,punch:true});
+    viewer.send({type:'answer',to:pub.id,generation,sdp,punch:true});
+    const start = pub.starts()[0], sessionId = start.sessionId;
+    expect(start.witness?.ipv4Url).toBe('stun:11.12.13.14:3479');
+    const ticket = start.witness!.token;
+    const proof = createHmac('sha256',key).update('babagan/v4-receipt/1\0').update(Buffer.from(ticket,'hex'))
+      .update(Buffer.from([51,52,53,54,175,200])).digest('base64url');
+    const local = witness.response(bindingRequest(ticket), {address:'66.55.44.33',port:41000})!;
+    const remote = {id:'polo',family:4 as const,proof,proofPort:45000,samples:[{server:2,ip:'51.52.53.54',port:45000}]};
+    expect(witness.verifies(ticket,'51.52.53.54',proof,45000)).toBe(true);
+    expect(witness.verifies(ticket,'51.52.53.54',proof,45001)).toBe(false);
+    expect(witness.verifies(ticket,'51.52.53.55',proof,45000)).toBe(false);
+    expect(witness.verifies(viewer.starts()[0].witness!.token,'51.52.53.54',proof,45000)).toBe(false);
+    samples(pub,viewer,start,[group('66.55.44.33',local.toString('ascii',36,79)),remote,{...remote,id:'bad',proofPort:45001}]);
+    samples(viewer,pub,start,[group(secondIp)]);
+    expect(viewer.peers()[0].groups.map(g=>g.id)).toEqual(['interface.1','polo']);
+    expect(pub.peers()[0].localIds).toEqual(['interface.1','polo']);
+    expect(viewer.peers()[0].syncReport).toBe(1);
+    expect(viewer.peers()[0].groups[1]).not.toHaveProperty('proof');
+    expect(witness.verifies(ticket,'51.52.53.54',proof,45000)).toBe(false);
+    for(const step of ['connect','accept','sync'] as const) {
+      (step === 'accept' ? viewer : pub).send({type:'punch-sync',to:step === 'accept' ? pub.id : viewer.id,sessionId,generation,step});
+    }
+    const event = {type:'punch-sync-result' as const,sessionId,generation,round:1, cooldownMs:8000,startMs:150};
+    for (let n=0;n<2;n++) {
+      pub.send({...event,to:viewer.id,outcome:'initiator',rttMs:100,delayMs:50});
+      viewer.send({...event,to:pub.id,outcome:'responder',delayMs:0});
+    }
+    const data = audit.mock.calls.map(call => call[2]);
+    expect(data.map(item => item.step)).toEqual(['ready','connect','accept','sync','started','started']);
+    expect(data[0]).toMatchObject({ipv4Pairs:2, hostExits:2, viewerExits:1});
+    expect(data[4]).toMatchObject({role:'host',outcome:'initiator',rttMs:100,delayMs:50,round:1,cooldownMs:8000});
+    expect(JSON.stringify(data)).not.toContain('51.52.53.54');
+    expect(JSON.stringify(data)).not.toContain(ticket);
+  });
 
   function syncFixture(offer = true, answer = true) {
     const { pub, viewer, samples } = fixture();

@@ -321,6 +321,39 @@ func observedPaths(pairs []pair) []path {
 	return paths
 }
 
+func probeCooldown(l, r mapping, round int) time.Duration {
+	if l.kind < linear && r.kind < linear {
+		return 5 * time.Second
+	}
+	if round == 0 {
+		return 8 * time.Second
+	}
+	return 15 * time.Second
+}
+
+// Fan sockets are already bound to a physical source. Cycle each socket
+// through verified stable exits on the other side, including an exit seen
+// only at the second witness. Never open another fan per destination.
+func stableTargets(pairs []pair, current pair) []netip.AddrPort {
+	var targets []netip.AddrPort
+	seen := make(map[netip.AddrPort]bool)
+	add := func(g group) {
+		s := g.Samples[0]
+		endpoint := netip.AddrPortFrom(netip.MustParseAddr(s.IP), uint16(s.Port))
+		if !seen[endpoint] {
+			seen[endpoint] = true
+			targets = append(targets, endpoint)
+		}
+	}
+	add(current.remote)
+	for _, p := range pairs {
+		if p.local.socket == current.local.socket && classify(p.remote).ports == 1 {
+			add(p.remote)
+		}
+	}
+	return targets
+}
+
 func (x *exchange) loop(pairs []pair) bool {
 	const cycle = 20 * time.Second
 	const ipv6Lead = 1500 * time.Millisecond
@@ -343,6 +376,7 @@ func (x *exchange) loop(pairs []pair) bool {
 	v6Paths, v4Paths := observedPaths(primary), observedPaths(backup)
 	var v6Index, v4Index, checks int
 	var sockets []*net.UDPConn
+	var stable []netip.AddrPort
 	var ports []uint16
 	var current pair
 	var mode string
@@ -358,7 +392,7 @@ func (x *exchange) loop(pairs []pair) bool {
 	start := time.Now()
 	clearFan := func() {
 		for _, c := range sockets {
-			if current.local != nil && c != current.local.socket {
+			if mode != "cone-birthday-send" && current.local != nil && c != current.local.socket {
 				if x.recheck.conn == c {
 					x.rechecksLeft = 0
 				}
@@ -454,14 +488,28 @@ func (x *exchange) loop(pairs []pair) bool {
 				current = p
 				mode = a.mode
 				ports = destinations(p.remote, a)
+				stable = nil
+				if ipv4 && a.fan > 0 && r.kind == cone {
+					stable = stableTargets(backup, p)
+				}
+				if mode == "cone-birthday-send" {
+					// Alternate across physical interfaces as well as the
+					// initial pair. Share a single target list and send rate.
+					sockets = []*net.UDPConn{p.local.socket}
+					seen := map[*net.UDPConn]bool{p.local.socket: true}
+					for _, candidate := range backup {
+						if candidate.remote.ID == p.remote.ID && !seen[candidate.local.socket] &&
+							classify(candidate.local.group).kind == cone {
+							sockets = append(sockets, candidate.local.socket)
+							seen[candidate.local.socket] = true
+						}
+					}
+				}
 				n = 0
 				if len(sockets) == 0 {
 					sockets = []*net.UDPConn{p.local.socket}
 				}
-				cooldown = shortCooldown
-				if l.kind == randomSymmetric || r.kind == randomSymmetric || l.kind == linear || r.kind == linear {
-					cooldown = 120 * time.Second
-				}
+				cooldown = probeCooldown(l, r, round)
 				x.event("probe-start", event{
 					"mode": mode, "family": p.remote.Family, "round": round + 1, "cooldownMs": cooldown.Milliseconds(),
 					"localSamples": len(p.local.Samples), "localPorts": l.ports,
@@ -506,6 +554,9 @@ func (x *exchange) loop(pairs []pair) bool {
 				}
 			}
 			target := netip.AddrPortFrom(netip.MustParseAddr(p.remote.Samples[0].IP), ports[(n/len(sockets))%len(ports)])
+			if len(stable) > 1 {
+				target = stable[(n%len(sockets)+n/len(sockets))%len(stable)]
+			}
 			if x.send(path{sockets[n%len(sockets)], target}, ask, nonce{}) {
 				n++
 			}

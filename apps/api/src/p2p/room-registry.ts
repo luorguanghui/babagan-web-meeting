@@ -1,5 +1,5 @@
 import { P2P_CLOSE_PARTICIPANT_SESSION, viewerLinkKey, type P2pPunchGroup, type CloudflareSfuPublication, type P2pServerMessage } from '@meeting/contracts';
-import { createPunchCoordinator, type PunchCoordinator, type PunchParticipant } from './punch-coordinator.js';
+import { createPunchCoordinator, type PunchCoordinator, type PunchParticipant, type SyncAudit } from './punch-coordinator.js';
 import { RouteHandover } from './route-handover.js';
 import type { PunchWitness } from './punch-witness.js';
 
@@ -49,7 +49,7 @@ export class P2pRoomRegistry {
   configurePunch(stunUrls: string[], witness?: PunchWitness, audit?: (entry: {
     viewerLinkKey: string; role: 'host' | 'viewer';
     submitted: { ipv4: number; ipv6: number }; verified: { ipv4: number; ipv6: number };
-  }) => void): void {
+  }) => void, syncAudit?: SyncAudit): void {
     const count = (groups: P2pPunchGroup[]) => ({
       ipv4: groups.filter(g => g.family === 4).length, ipv6: groups.filter(g => g.family === 6).length
     });
@@ -62,7 +62,7 @@ export class P2pRoomRegistry {
       }, (_room, binding, role, submitted, verified) => {
         const link = viewerLinkKey(binding.generation);
         if (link) audit?.({ viewerLinkKey: link, role, submitted: count(submitted), verified: count(verified) });
-      });
+      }, syncAudit);
   }
 
   handover(slug: string, sharer: string, viewer: string): RouteHandover | undefined {

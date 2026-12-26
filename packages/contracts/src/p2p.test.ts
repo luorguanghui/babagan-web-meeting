@@ -45,6 +45,7 @@ describe('P2P signaling contract types', () => {
       | { type: 'answer'; to: string; sdp: string; generation?: string; punch?: true }
       | { type: 'punch-samples'; to: string; generation: string; sessionId: string; groups: P2pPunchGroup[] }
       | { type: 'punch-sync'; to: string; generation: string; sessionId: string; step: 'connect' | 'accept' | 'sync' }
+      | import('./p2p.js').PunchSyncResult
       | { type: 'punch-cancel'; to: string; generation: string; sessionId: string }
       | { type: 'ice'; to: string; candidate: string | null; generation?: string } // null = end-of-candidates
       | { type: 'media-ready'; to: string; generation?: string }

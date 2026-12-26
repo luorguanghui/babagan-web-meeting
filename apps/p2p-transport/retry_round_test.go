@@ -37,7 +37,7 @@ func TestRetryRoundUsesFreshSingleCycleWithLogicalOrdinal(t *testing.T) {
 		cooldownMs int64
 	}{
 		{2, "cone-cross-bind", 5_000},
-		{3, "cone-predict", 120_000},
+		{3, "cone-predict", 15_000},
 	} {
 		t.Run(fmt.Sprint(test.round), func(t *testing.T) {
 			t.Parallel()

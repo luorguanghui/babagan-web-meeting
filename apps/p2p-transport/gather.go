@@ -14,8 +14,9 @@ import (
 )
 
 type witness struct {
-	URL   string `json:"url"`
-	Token string `json:"token"`
+	URL     string `json:"url"`
+	IPv4URL string `json:"ipv4Url,omitempty"`
+	Token   string `json:"token"`
 }
 type resolved struct {
 	Server int    `json:"server"`
@@ -118,6 +119,13 @@ func (s *session) resolve(ctx context.Context) []reflector {
 	if s.cmd.Witness != nil {
 		out = append(out, results[len(targets)-1]...)
 		results = results[:len(targets)-1]
+		// Numeric address supplied by the API. Do not reuse the primary
+		// witness's DNS hint or send this ticket to any ordinary reflector.
+		if host, port, ok := splitSTUN(s.cmd.Witness.IPv4URL); ok {
+			if ip, err := netip.ParseAddr(host); err == nil && ip.Is4() && (publicPeerIP(ip) || s.host.allowLocal) {
+				out = append(out, reflector{server: -2, addr: netip.AddrPortFrom(ip, port), token: s.cmd.Witness.Token})
+			}
+		}
 	}
 	for _, rr := range results {
 		for _, r := range rr {
@@ -289,8 +297,6 @@ func (s *session) gather(ctx context.Context) ([]*localGroup, string) {
 			}
 			boundSockets[i] = true
 			byAddress := map[netip.Addr]*localGroup{}
-			// resolve selects at most one witness per address family. Its
-			// IPv6 receipt covers the whole mapped endpoint, including the port.
 			var witnessed netip.AddrPort
 			var receipt string
 			var groups []*localGroup
@@ -310,6 +316,9 @@ func (s *session) gather(ctx context.Context) ([]*localGroup, string) {
 				}
 				if result != bound {
 					translated = true
+				}
+				if r.server == -2 {
+					continue
 				}
 				if r.server == -1 {
 					if raw, e := base64.RawURLEncoding.DecodeString(proof); e == nil && len(raw) == 32 {
@@ -331,6 +340,12 @@ func (s *session) gather(ctx context.Context) ([]*localGroup, string) {
 			}
 			if g := byAddress[witnessed.Addr()]; g != nil {
 				g.Proof = receipt
+			}
+			if ip.Is4() && s.cmd.Witness != nil && s.cmd.Witness.IPv4URL != "" {
+				attachIPv4Receipts(byAddress, observations)
+				if recovered := s.recheckExit(ctx, ip, groups, targets, observations); recovered != nil {
+					groups = append(groups, recovered)
+				}
 			}
 			if host := virtualIPv6Group(bound, translated, fmt.Sprintf("n%d-host", i), witnessed, receipt); host != nil {
 				entry := &localGroup{group: *host, socket: socket, localIP: ip}
@@ -361,6 +376,80 @@ func (s *session) gather(ctx context.Context) ([]*localGroup, string) {
 		return out, ""
 	}
 	return out, ipv6Status(ips, boundSockets, refs, out)
+}
+
+// Receipts are per socket and per egress IP, even when two addresses
+// originate on the same NIC. Preserve the ordinary STUN sample order.
+func attachIPv4Receipts(groups map[netip.Addr]*localGroup, observations []observation) {
+	for _, o := range observations {
+		if o.server >= 0 || o.endpoint.Port() < 1024 {
+			continue
+		}
+		g := groups[o.endpoint.Addr()]
+		if g == nil || g.ProofPort != 0 {
+			continue
+		}
+		if raw, err := base64.RawURLEncoding.DecodeString(o.proof); err == nil && len(raw) == 32 {
+			g.Proof = o.proof
+			g.ProofPort = int(o.endpoint.Port())
+		}
+	}
+}
+
+// A return path can fail consistently for one source port. If an observed
+// exit lacks its witness, retry once on a fresh socket and keep only the
+// samples collected by that socket. Never transfer a proof to another port.
+func (s *session) recheckExit(ctx context.Context, ip netip.Addr, groups []*localGroup, targets []reflector, observations []observation) *localGroup {
+	var missing *localGroup
+	for _, g := range groups {
+		if classify(g.group).kind == linear {
+			return nil
+		}
+		if g.Proof == "" && missing == nil {
+			missing = g
+		}
+	}
+	if missing == nil || ctx.Err() != nil {
+		return nil
+	}
+	var retry []reflector
+	for _, r := range targets {
+		if r.server >= 0 {
+			continue
+		}
+		answered := false
+		for _, o := range observations {
+			if o.server == r.server && o.proof != "" {
+				answered = true
+			}
+		}
+		if !answered {
+			retry = append(retry, r)
+		}
+	}
+	if len(retry) == 0 {
+		return nil
+	}
+	conn := s.bind(ip)
+	if conn == nil {
+		return nil
+	}
+	observed, _ := s.observeAll(ctx, conn, append(retry, missing.reflectors...))
+	addr := netip.MustParseAddr(missing.Samples[0].IP)
+	g := &localGroup{group: group{ID: missing.ID + "-fresh", Family: 4}, socket: conn, localIP: ip}
+	for _, o := range observed {
+		if o.server >= 0 && o.endpoint.Addr() == addr && o.endpoint.Port() >= 1024 {
+			g.Samples = append(g.Samples, sample{Server: o.server, IP: addr.String(), Port: int(o.endpoint.Port())})
+			g.reflectors = append(g.reflectors, o.reflector)
+		}
+	}
+	attachIPv4Receipts(map[netip.Addr]*localGroup{addr: g}, observed)
+	if len(g.Samples) == 0 || g.Proof == "" || ctx.Err() != nil {
+		s.release(conn)
+		return nil
+	}
+	conn.SetReadDeadline(time.Time{})
+	return g
 }
 
 // On a fresh retry, let both sides learn one more actual source port. This
