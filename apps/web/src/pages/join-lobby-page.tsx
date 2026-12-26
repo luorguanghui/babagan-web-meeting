@@ -14,6 +14,7 @@ import { TaskPageLayout } from '../components/task-page-layout.js';
 import { apiErrorText, type Translate, useI18n } from '../i18n/i18n.js';
 import { MeetingRoomPage } from './meeting-room-page.js';
 import { useClientHost } from '../client/client-host.js';
+import { useClientWebUpdates } from '../client/client-web-updates.js';
 
 interface JoinLobbyPageProps { slug: string; }
 type ClientNotice = { kind: 'block'; message: string } | { kind: 'notice'; message: string } | undefined;
@@ -67,6 +68,8 @@ export function JoinLobbyPage({ slug }: JoinLobbyPageProps) {
   const [error, setError] = useState<string>();
   const [joined, setJoined] = useState<JoinedMeeting>();
   const [isJoining, setIsJoining] = useState(false);
+  const [lobbyInUse, setLobbyInUse] = useState(false);
+  useClientWebUpdates(!joined && !isJoining && !lobbyInUse);
   const [previewCleanup, setPreviewCleanup] = useState<(() => void) | null>(null);
   const [summaryState, setSummaryState] = useState<LobbySummaryState>({ kind: 'loading' });
   const [deviceCheckOpen, setDeviceCheckOpen] = useState(() => !window.matchMedia?.('(max-width: 44.999rem)').matches);
@@ -130,6 +133,7 @@ export function JoinLobbyPage({ slug }: JoinLobbyPageProps) {
       catch { /* Joining still works when the browser disallows storage. */ }
       setNickname(response.participantName);
       setJoined({ slug, meetingName: readySummary?.name ?? '', response }); setMeetingPassword('');
+      setLobbyInUse(false);
     } catch (reason) {
       if (isTerminalMeetingFailure(reason)) {
         previewCleanup?.();
@@ -158,7 +162,7 @@ export function JoinLobbyPage({ slug }: JoinLobbyPageProps) {
     </section>}
   >
     {notice && <p className={`message ${notice.kind === 'block' ? 'error' : 'notice'}`} role={notice.kind === 'block' ? 'alert' : 'status'}>{notice.message}</p>}
-    <form aria-label={t('join.form')} onSubmit={join} noValidate>
+    <form aria-label={t('join.form')} onSubmit={join} onChange={() => setLobbyInUse(true)} noValidate>
       <label>{t('join.nickname')}<input aria-label={t('join.nickname')} value={nickname} onChange={(event) => setNickname(event.target.value)} maxLength={40} autoComplete="name" /></label>
       <label>{t('join.password')} <span className="optional">{passwordRequired ? t('join.required') : t('common.optional')}</span><input aria-label={t('join.password')} aria-required={passwordRequired} required={passwordRequired} type="password" value={meetingPassword} onChange={(event) => setMeetingPassword(event.target.value)} maxLength={128} autoComplete="current-password" /></label>
       {error && <p className="message error" role="alert">{error}</p>}
@@ -166,6 +170,7 @@ export function JoinLobbyPage({ slug }: JoinLobbyPageProps) {
     </form>
     <details
       className="device-check-disclosure"
+      onClickCapture={() => setLobbyInUse(true)}
       open={deviceCheckOpen}
       onToggle={(event) => setDeviceCheckOpen(event.currentTarget.open)}
     >

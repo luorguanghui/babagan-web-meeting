@@ -122,7 +122,7 @@ export class P2pSignalingSession {
       ...(peerResumed && { peerResumed: true }),
       ...(this.registry.punch?.available(this.slug, this.identity) && { punch: true }),
       iceRestart: true, routeRetry: true,
-      ...(this.routeHandover && { routeHandover: true }),
+      ...(this.routeHandover && { routeHandover: true, directProbe: true }),
       ...(this.qualityHandover && { qualityHandover: true }),
       screenSfu: this.registry.getScreenSfu(this.slug),
       peers
@@ -227,6 +227,20 @@ export class P2pSignalingSession {
         }
         if (!this.registry.sendTo(this.slug, shareIdentity, { ...message, from: this.identity })) {
           this.sendError('P2P_PEER_NOT_FOUND', 'The target peer is not online');
+        }
+        return;
+      }
+      case 'direct-probe': {
+        if (this.getShareIdentity() !== this.identity || message.to === this.identity) {
+          this.sendError('P2P_FORBIDDEN', 'Only the screen sharer may suggest a direct probe');
+          return;
+        }
+        // Only the viewer can prepare or select another route. This hint never resets either lane.
+        const state = this.registry.handover(this.slug, this.identity, message.to);
+        if (state?.canSuggestDirectProbe(message.generation)) {
+          this.registry.sendTo(this.slug, message.to, {
+            type: 'direct-probe', from: this.identity, generation: message.generation
+          });
         }
         return;
       }

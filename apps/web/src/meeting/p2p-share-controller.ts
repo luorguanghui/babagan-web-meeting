@@ -110,7 +110,7 @@ export interface P2pShareController {
   handleRetry(from: string, restartGeneration?: string, route?: P2pRecoveryRoute): void;
   recoverControlLink?(identity: string): void;
   setPersonalVideoHeight?(identity: string, height: NativeCaptureVideoHeight): Promise<boolean>;
-  /** The sharer asked to re-drive every viewer: fresh sessions for the whole roster. */
+  /** Probe relayed viewers and re-offer only where media has not started. */
   retryAll(viewers: Peer[]): Promise<void>;
   stop(): Promise<void>;   // 关闭全部 PC，广播 bye
   setExternalRawVideoDemand?(required: boolean): Promise<void>;
@@ -141,6 +141,7 @@ export interface P2pEncodingDiagnostics {
  * it structurally, so tests can inject a fake without a WebSocket.
  */
 export interface P2pShareSignaling extends PunchHooks {
+  sendDirectProbe?(to: string, generation: string): void;
   supportsIceRestart?(): boolean;
   supportsRouteRetry?(): boolean;
   supportsHandover?(): boolean;
@@ -815,6 +816,7 @@ class P2pShareControllerImpl implements P2pShareController {
   private async retryViewer(from: string, retryToken: number, recoveringTurn: boolean, route?: P2pRecoveryRoute): Promise<void> {
     const previous = this.sessions.get(from);
     const previousNative = this.nativeSessions.get(from);
+    const awaitingFirstFrame = previous?.state === 'negotiating' && !previous.mediaReadyReceived;
     const iceConfiguration = await this.resolveIceServers(route === undefined).catch(() => undefined);
     if (this.pendingRetryTokens.get(from) !== retryToken) return;
     this.pendingRetryTokens.delete(from);
@@ -824,6 +826,7 @@ class P2pShareControllerImpl implements P2pShareController {
     // Another recovery may have replaced the connection while this request
     // waited. Do not tear down the newer negotiation or healthy media.
     if (current !== previous || this.nativeSessions.get(from) !== previousNative) return;
+    if (!route && awaitingFirstFrame && current?.mediaReadyReceived && !current.pcClosed) return;
     if ((!current || current.pcClosed) && this.startNativeSession(from, this.activeStream, this.activeOptions, iceConfiguration)) {
       this.sessions.delete(from);
       this.emit();
@@ -842,32 +845,40 @@ class P2pShareControllerImpl implements P2pShareController {
     await this.establishSession(session);
   }
 
+  private needsManualOffer(identity: string, sender?: SenderSession): boolean {
+    if (this.hasHandover(identity) || this.pendingRetryTokens.has(identity)) return false;
+    if (!sender || sender.state === 'closed' || sender.state === 'livekit-fallback') return true;
+    // Path classification can lag the viewer's first decoded frame.
+    return sender.state === 'negotiating' && ('peer' in sender
+      ? !sender.ready && !sender.replacing : !sender.mediaReadyReceived && !sender.recoveryPending);
+  }
+
   async retryAll(viewers: Peer[]): Promise<void> {
     const stream = this.activeStream;
     const options = this.activeOptions;
     if (stream === undefined || options === undefined) return;
-    this.pendingRetryTokens.clear();
-    for (const identity of this.handoverAlternates.keys()) this.cancelHandover(identity);
-    this.pendingHandovers.clear();
-    const roster = this.pendingRoster = new Set(viewers.map(viewer => viewer.identity));
-    const iceConfiguration = await this.resolveIceServers(true);
+    const retry = new Map<string, SenderSession | undefined>();
+    for (const { identity } of viewers) {
+      const sender = this.activeSender(identity);
+      if (sender?.state === 'turn' && this.deps.iceTransportPolicy !== 'relay') {
+        this.deps.signaling.sendDirectProbe?.(identity, sender.generation);
+      } else if (this.needsManualOffer(identity, sender)) retry.set(identity, sender);
+    }
+    if (!retry.size) return;
+    const roster = this.pendingRoster = new Set(retry.keys());
+    const iceConfiguration = await this.resolveIceServers(true).catch(() => undefined);
     if (this.pendingRoster !== roster) return;
     this.pendingRoster = undefined;
-    for (const session of this.nativeSessions.values()) this.closeNativeSession(session);
-    this.nativeSessions.clear();
-    for (const session of this.sessions.values()) {
-      if (session.state !== 'closed') {
-        this.clearTimers(session);
-        this.closePc(session);
-      }
-    }
-    this.sessions.clear();
+    if (!iceConfiguration) return;
     const sessionsToEstablish: ViewerSession[] = [];
-    for (const viewer of viewers) {
-      if (!roster.has(viewer.identity)) continue;
-      if (this.startNativeSession(viewer.identity, stream, options, iceConfiguration)) continue;
-      const session = this.createSession(viewer.identity, stream, options, iceConfiguration, 'manual');
-      sessionsToEstablish.push(session);
+    for (const identity of roster) {
+      const sender = this.activeSender(identity);
+      if (sender !== retry.get(identity) || !this.needsManualOffer(identity, sender)) continue;
+      if (sender) this.closeSender(sender);
+      this.nativeSessions.delete(identity);
+      this.sessions.delete(identity);
+      if (this.startNativeSession(identity, stream, options, iceConfiguration)) continue;
+      sessionsToEstablish.push(this.createSession(identity, stream, options, iceConfiguration, 'manual'));
     }
 
     this.emit();

@@ -311,6 +311,28 @@ describe('p2p signaling client', () => {
       .toBe('ws://meet.example.test/api/v1/meetings/meeting-slug/p2p');
   });
 
+  it('only exchanges direct probe suggestions on a live, compatible socket', async () => {
+    const handlers = { ...eventHandlers(), onDirectProbe: vi.fn() };
+    const client = createClient(handlers);
+    const connected = client.connect();
+    const socket = lastSocket();
+    socket.open();
+    socket.message({ type: 'welcome', peers: [], routeHandover: true, directProbe: true });
+    await connected;
+    client.sendDirectProbe('viewer', 'base');
+    expect(socket.sent).toContainEqual({ type: 'direct-probe', to: 'viewer', generation: 'base' });
+    socket.message({ type: 'direct-probe', from: 'host' });
+    socket.message({ type: 'direct-probe', from: 'host', generation: 'base' });
+    expect(handlers.onDirectProbe).toHaveBeenCalledExactlyOnceWith('host', 'base');
+    socket.fail();
+    client.sendDirectProbe('viewer', 'base');
+    await vi.advanceTimersByTimeAsync(1_000);
+    lastSocket().open();
+    lastSocket().message({ type: 'welcome', peers: [], routeHandover: true });
+    client.sendDirectProbe('viewer', 'base');
+    expect(lastSocket().sent).not.toContainEqual(expect.objectContaining({ type: 'direct-probe' }));
+  });
+
   it('negotiates handover support and does not replay a route selection after reconnecting', async () => {
     const handlers = { ...eventHandlers(), onHandover: vi.fn() };
     const client = createClient(handlers);

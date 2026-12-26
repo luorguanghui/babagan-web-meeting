@@ -1007,6 +1007,141 @@ describe('p2p viewer controller', () => {
     controller.close();
   });
 
+  async function playingRelay(policy: RTCIceTransportPolicy = 'all') {
+    const harness = makeHarness({ iceTransportPolicy: policy });
+    const { controller, signaling, runHealthCheck } = harness;
+    const handovers = vi.fn<NonNullable<P2pViewerSignaling['sendHandover']>>().mockReturnValue(true);
+    signaling.supportsHandover = () => true;
+    signaling.sendHandover = handovers;
+    await controller.acceptOffer('host', qualityOffer('auto'), 'base');
+    const relay = FakeRTCPeerConnection.instances[0];
+    relay.statsCandidateType = 'relay';
+    const displayed = makeStream();
+    relay.fireTrack('video', displayed).unmute();
+    await runHealthCheck();
+    expect(controller.getState()).toBe('turn');
+    return { ...harness, handovers, relay, displayed };
+  }
+
+  it('keeps TURN playing across repeated manual direct retries until the new peer decodes direct video', async () => {
+    const { controller, signaling, handovers, runHealthCheck, relay, displayed } = await playingRelay();
+    controller.requestRetry();
+    controller.requestRetry();
+    expect(signaling.sendRetry).not.toHaveBeenCalled();
+    const requests = handovers.mock.calls.map(([, message]) => message).filter(m => m.action === 'prepare');
+    expect(requests).toEqual([{ action: 'prepare', generation: 'base', route: 'ipv4-direct', attemptId: expect.any(String) }]);
+    await controller.acceptOffer('host', qualityOffer('ipv4-direct', 'base', requests[0].attemptId), 'direct');
+    const candidate = FakeRTCPeerConnection.instances[1];
+    const next = makeStream();
+    candidate.autoProgress = false;
+    candidate.statsFrames = 0;
+    candidate.fireTrack('video', next).unmute();
+    await runHealthCheck();
+    expect(controller.getStream()).toBe(displayed);
+    expect(relay.closed).toBe(false);
+    candidate.statsFrames++;
+    await runHealthCheck();
+    expect(controller.getStream()).toBe(next);
+    expect(controller.getState()).toBe('p2p');
+    expect(relay.closed).toBe(true);
+    expect(handovers).toHaveBeenLastCalledWith('host', { action: 'select', generation: 'direct' });
+    controller.close();
+  });
+
+  it('drops only the timed-out candidate and rejects its late offer on the next manual direct retry', async () => {
+    const { controller, signaling, handovers, relay, displayed } = await playingRelay();
+    controller.requestRetry();
+    const first = handovers.mock.lastCall?.[1];
+    if (first?.action !== 'prepare') throw new Error('Missing background direct offer request');
+    const late = qualityOffer('ipv4-direct', 'base', first.attemptId);
+    await controller.acceptOffer('host', late, 'pending');
+    await vi.advanceTimersByTimeAsync(P2P_ICE_NEGOTIATION_TIMEOUT_MS);
+    expect(FakeRTCPeerConnection.instances[1].closed).toBe(true);
+    expect(controller.isImprovingRoute()).toBe(false);
+    expect(handovers).toHaveBeenLastCalledWith('host', { action: 'select', generation: 'base' });
+    expect(relay.closed).toBe(false);
+    expect(controller.getStream()).toBe(displayed);
+    controller.requestRetry();
+    expect(controller.isImprovingRoute()).toBe(true);
+    await controller.acceptOffer('host', late, 'late');
+    expect(FakeRTCPeerConnection.instances).toHaveLength(2);
+    signaling.sendRouteRetry = vi.fn(() => true);
+    relay.setIceConnectionState('failed');
+    expect(controller.isImprovingRoute()).toBe(false);
+    expect(signaling.sendRetry).toHaveBeenCalledWith('host');
+    await controller.acceptOffer('host', qualityOffer('auto'), 'recovered');
+    expect(controller.getState()).toBe('negotiating');
+    controller.close();
+  });
+
+  it('does not queue a destructive retry for playing TURN when signaling is offline', async () => {
+    const { controller, signaling, relay } = await playingRelay();
+    signaling.supportsHandover = () => false;
+    controller.requestRetry();
+    expect(signaling.sendRetry).not.toHaveBeenCalled();
+    expect(relay.closed).toBe(false);
+    controller.close();
+  });
+
+  it('keeps TURN recovery available after exhausting direct probes on a naturally relayed Auto offer', async () => {
+    const { controller, signaling, relay, runHealthCheck, handovers } = await playingRelay();
+    const until = Date.now() + 1_000;
+    signaling.punchRoundWindow = (_peer, generation) => generation === 'base' ? { until, retryAt: until } : undefined;
+    signaling.sendRouteRetry = vi.fn(() => true);
+    await runHealthCheck();
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(controller.isImprovingRoute()).toBe(false);
+    controller.requestRetry();
+    expect(controller.isImprovingRoute()).toBe(true);
+    expect(handovers).toHaveBeenLastCalledWith('host', expect.objectContaining({ action: 'prepare', route: 'ipv4-direct' }));
+    await vi.advanceTimersByTimeAsync(P2P_ICE_NEGOTIATION_TIMEOUT_MS);
+    relay.setIceConnectionState('failed');
+    expect(signaling.sendRouteRetry).toHaveBeenCalledWith('host', 'base', 'turn');
+    await controller.acceptOffer('host', qualityOffer('turn'), 'new-relay');
+    expect(controller.getState()).toBe('negotiating');
+    controller.close();
+  });
+
+  it('also probes browser direct routes in the background on the automatic retry timer', async () => {
+    const { controller, signaling, runHealthCheck } = makeHarness();
+    signaling.supportsHandover = () => true;
+    signaling.sendHandover = vi.fn(() => true);
+    await controller.acceptOffer('host', handoverOffer('auto').replace('a=x-babagan-rtp-video-encoder:nvenc\r\n', ''), 'base');
+    const relay = FakeRTCPeerConnection.instances[0];
+    relay.statsCandidateType = 'relay';
+    relay.fireTrack('video', makeStream()).unmute();
+    await runHealthCheck();
+    await vi.advanceTimersByTimeAsync(P2P_ICE_NEGOTIATION_MAX_MS);
+    expect(signaling.sendRetry).not.toHaveBeenCalled();
+    expect(signaling.sendHandover).toHaveBeenLastCalledWith('host', {
+      action: 'prepare', generation: 'base', route: 'ipv4-direct'
+    });
+    relay.setIceConnectionState('failed');
+    expect(signaling.sendRetry).toHaveBeenCalledExactlyOnceWith('host');
+    controller.close();
+  });
+
+  it('accepts a direct probe only from the current sharer for the displayed relay generation', async () => {
+    const { controller, signaling, handovers } = await playingRelay();
+    controller.handleDirectProbe('other', 'base');
+    controller.handleDirectProbe('host', 'stale');
+    expect(handovers).not.toHaveBeenCalled();
+    controller.handleDirectProbe('host', 'base');
+    expect(handovers).toHaveBeenLastCalledWith('host', expect.objectContaining({
+      action: 'prepare', generation: 'base', route: 'ipv4-direct'
+    }));
+    expect(signaling.sendRetry).not.toHaveBeenCalled();
+    controller.close();
+  });
+
+  it('leaves a forced relay alone on a direct retry', async () => {
+    const { controller, signaling, handovers } = await playingRelay('relay');
+    controller.requestRetry();
+    expect(signaling.sendRetry).not.toHaveBeenCalled();
+    expect(handovers).not.toHaveBeenCalled();
+    controller.close();
+  });
+
   it('cancels the background generation on both peers when the viewer explicitly selects relay', async () => {
     const { controller, signaling, runHealthCheck } = makeHarness();
     signaling.supportsHandover = () => true;

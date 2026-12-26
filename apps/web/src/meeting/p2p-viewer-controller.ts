@@ -215,7 +215,7 @@ interface ViewerHandover {
   timer?: ReturnType<typeof setTimeout>;
   prepared: boolean;
   attemptId?: string;
-  replaceIpv4?: boolean;
+  selectBaseFirst?: boolean;
   directRetry?: DirectRetry;
   retryAfterTurn?: DirectRetry;
   quality?: QualityHandover;
@@ -238,7 +238,8 @@ interface QualityHandover {
 }
 
 interface DirectRetry {
-  round: PunchRetryRound;
+  /** Only scheduled follow-up rounds carry a punch round number. */
+  round?: PunchRetryRound;
   at: number;
 }
 
@@ -893,22 +894,41 @@ export class P2pViewerController {
     this.requestRetry('ice-disconnected');
   }
 
-  /**
-   * Asks the sharer (via the retry button) to re-drive a fresh offer for this
-   * viewer. The sharer rebuilds the session with a new PC and ICE, and this
-   * viewer's `acceptOffer` treats the fresh offer as a renegotiation.
-   */
+  /** A sharer can invite the current viewer to probe, never force a rebuild or change its policy. */
+  handleDirectProbe(from: string, generation: string): void {
+    const session = this.session;
+    if (from !== this.sharerIdentity || session?.generation !== generation || this.state !== 'turn'
+      || session.recoveringPeer || !session.mediaReadySent || !session.supportsHandover) return;
+    this.requestRetry('manual');
+  }
+
+  /** Probe beside working media. Only re-drive the offer when the viewer needs a new session. */
   requestRetry(reason: ScreenIceRetryReason = 'manual'): void {
     if (this.closed || this.sharerIdentity === undefined) return;
+    if (reason === 'manual' && (this.explicitSfu || this.iceTransportPolicy === 'relay' || this.handover)) return;
     if (reason === 'manual' || reason === 'settings') this.nativeReceiverFailed = false;
     this.lastIceRetry = { reason, at: this.now() };
-    if ((reason === 'manual' || reason === 'settings') && this.handover && this.session) {
+    if (reason === 'settings' && this.handover && this.session) {
       this.sendHandoverSelection(this.session);
       this.clearHandover();
       this.emit();
     }
     if (this.iceTransportPolicy === 'all' && !this.explicitSfu) this.signaling.resumeConnection?.();
     const session = this.session;
+    if (reason === 'direct-probe' && session?.generation && this.signaling.isPunchActive?.(this.sharerIdentity,session.generation)) return;
+    if ((reason === 'manual' || reason === 'direct-probe') && session?.mediaReadySent && !session.recoveringPeer) {
+      if (this.state === 'turn' && session.supportsHandover) {
+        // An unavailable signaling socket must not turn a probe into a queued full retry.
+        if (!session.requestedRoute && !session.iceRestartApplying) {
+          this.beginHandover(session, 'ipv4-direct', false, { at: this.now() });
+        }
+        return;
+      }
+      if (reason === 'manual' && this.hasRecentVideo()) return;
+    }
+    // Only legacy retries can replace the selected peer. A parallel probe
+    // must leave immediate recovery available if the displayed route fails.
+    if (reason === 'direct-probe') this.lastRecoveryRequestAt = this.now();
     if (session && this.iceTransportPolicy === 'all' && !this.explicitSfu && reason === 'manual') {
       if (session.route === 'ipv4-direct') {
         if (this.requestRecoveryRoute(session, 'ipv4-direct')) return;
@@ -919,7 +939,6 @@ export class P2pViewerController {
         return;
       }
     }
-    if (reason === 'direct-probe' && session?.generation && this.signaling.isPunchActive?.(this.sharerIdentity,session.generation)) return;
     if (session?.supportsNativeRtpRetry && session.generation
       && this.signaling.sendIceRestart?.(this.sharerIdentity, session.generation)) return;
     if (reason === 'direct-probe' && this.state === 'turn' && session?.supportsIceRestart && session.generation) {
@@ -1130,7 +1149,7 @@ export class P2pViewerController {
         if (hasDecodedVideo && (session.route !== 'auto' || progressed)) {
           const handover = this.handover;
           if (handover?.quality) await this.compareDirectCandidate(handover, session, health, progressed, project);
-          else this.selectBackground(session, health);
+          else if (!handover?.directRetry || progressed) this.selectBackground(session, health);
         }
         return;
       }
@@ -1586,6 +1605,8 @@ export class P2pViewerController {
     const duration = route === 'turn' ? P2P_ICE_NEGOTIATION_MAX_MS : P2P_ICE_NEGOTIATION_TIMEOUT_MS;
     const deadline = Math.max(this.now(), directRetry?.at ?? 0) + duration;
     const handover: ViewerHandover = { base, route, initial, deadline, prepared: false, directRetry, quality, manualTurn };
+    // A timed-out probe may still occupy the sender's alternate slot after a socket outage.
+    if (directRetry && !directRetry.round) handover.selectBaseFirst = true;
     this.handover = handover;
     this.clearAutoRetry();
     this.clearRecoveryTimer(base);
@@ -1601,9 +1622,9 @@ export class P2pViewerController {
     const { base, route } = handover;
     if (handover.prepared || !this.sharerIdentity || !base.generation
       || (handover.directRetry && this.now() < handover.directRetry.at)) return;
-    if (handover.replaceIpv4) {
+    if (handover.selectBaseFirst) {
       if (!this.sendHandoverSelection(base)) return;
-      handover.replaceIpv4 = false;
+      handover.selectBaseFirst = false;
     }
     if (base.supportsHandoverAttempts) handover.attemptId ??= crypto.randomUUID();
     handover.prepared = this.signaling.sendHandover?.(this.sharerIdentity, {
@@ -1658,7 +1679,7 @@ export class P2pViewerController {
         handover.route = 'turn';
         handover.prepared = false;
         handover.attemptId = undefined;
-        handover.replaceIpv4 = true;
+        handover.selectBaseFirst = true;
         handover.deadline = this.now() + P2P_ICE_NEGOTIATION_MAX_MS;
         this.prepareHandover(handover);
         this.scheduleHandoverCheck(handover);
@@ -1693,7 +1714,8 @@ export class P2pViewerController {
     this.clearHandover();
     if (selected && retry && this.beginHandover(base, 'ipv4-direct', false, retry)) return;
     if (handover.manualTurn) this.turnSwitchFailed = true;
-    else if (!handover.initial) base.routeRecoveryCancelled = true;
+    else if (!handover.initial && !handover.directRetry) base.routeRecoveryCancelled = true;
+    if (handover.directRetry) this.armAutoRetry();
     if (this.state === 'negotiating') this.armMediaTimer(base);
     this.emit();
   }
@@ -1728,7 +1750,7 @@ export class P2pViewerController {
     const previous = this.session;
     const handover = this.handover;
     if (!previous || !handover || !session.stream) return false;
-    if (handover.quality && ['failed', 'closed', 'disconnected'].includes(session.pc.iceConnectionState)) return false;
+    if ((handover.quality || handover.directRetry) && ['failed', 'closed', 'disconnected'].includes(session.pc.iceConnectionState)) return false;
     if (previous.controlChannel && this.isRemoteControlEngaged?.(previous.pc) && session.controlChannel?.readyState !== 'open') return false;
     if (session.route === 'turn' && health.path === 'direct') return false;
     if (session.route === 'auto' && health.path !== 'direct') return false;
@@ -1946,7 +1968,8 @@ export class P2pViewerController {
     }
     if (session.requestedRoute) return;
     if (!session.recoveringPeer || session.recoveryReason !== reason) this.onMediaRecovery?.(reason, session.generation);
-    if ((session.route === 'ipv4-direct' || session.route === 'turn') && this.requestRecoveryRoute(session, 'turn')) return;
+    if ((session.route === 'ipv4-direct' || session.route === 'turn' || this.desiredRoute === 'turn')
+      && this.requestRecoveryRoute(session, 'turn')) return;
     if (session.route === 'ipv6-direct' && this.requestRecoveryRoute(session, 'ipv4-direct')) return;
     if (session.lastIpv6Pair && this.requestRecoveryRoute(session, 'ipv4-direct')) return;
     if (!session.recoveringPeer && reason !== 'media-quality') this.onPeerRecovery?.();
@@ -2087,7 +2110,6 @@ export class P2pViewerController {
       this.autoRetryTimer = undefined;
       if (this.session && this.isRemoteControlEngaged?.(this.session.pc)) return;
       this.autoRetryAttempt = Math.min(this.autoRetryAttempt + 1, P2P_AUTO_RETRY_DELAYS_MS.length - 1);
-      this.lastRecoveryRequestAt = this.now();
       this.requestRetry('direct-probe');
       // Signaling or credential refresh may fail without producing an offer.
       // Keep the existing picture and retry even if no state change arrives.

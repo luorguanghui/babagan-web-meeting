@@ -9,7 +9,9 @@ import { LanguageProvider } from '../i18n/i18n.js';
 import { ClientWorkspacePage } from './client-workspace-page.js';
 
 const client = vi.hoisted(() => ({ snapshot: { joined: false, update: 'idle' } as ClientSnapshot, check: vi.fn(async () => {}) }));
-vi.mock('../client/client-host.js', () => ({ useClientHost: () => client.snapshot, checkClientUpdate: client.check }));
+vi.mock('../client/client-host.js', () => ({
+  useClientHost: () => client.snapshot, getClientSnapshot: () => client.snapshot, checkClientUpdate: client.check
+}));
 const slug = 'abcdefghijklmnopqrstuv';
 const meeting = { slug, name: 'Weekly project room', status: 'active', joinUrl: `https://meet.babagan.cloud/m/${slug}`, requiresPassword: false, isFull: false };
 function host(platform: 'windows' | 'android'): ClientHost {
@@ -95,6 +97,41 @@ it('keeps creation available from an empty workspace', async () => {
   show(); await screen.findByText('No meeting is open right now');
   fireEvent.click(screen.getByRole('link', { name: 'Create meeting' }));
   expect(screen.getByLabelText('Navigation destination')).toHaveTextContent('/create');
+});
+
+it('updates the native workspace in place after a web release without losing a draft invitation', async () => {
+  client.snapshot = { host: host('windows'), joined: false, update: 'current' };
+  const entry = document.createElement('script');
+  entry.type = 'module';
+  entry.src = '/assets/index-oldBuild.js';
+  document.head.append(entry);
+  const replace = vi.fn();
+  vi.stubGlobal('location', { href: 'https://meet.example.test/client?clientVersion=1.2.3', replace });
+  let version = 'oldBuild';
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+    if (input === '/index.html') return new Response(
+      `<script type="module" crossorigin src="/assets/index-${version}.js"></script>`, { headers: { 'Content-Type': 'text/html' } });
+    if (String(input).startsWith('/assets/')) return new Response(null, { headers: { 'Content-Type': 'text/javascript' } });
+    return Response.json({ meetings: [], maxOpenMeetings: 3 });
+  }));
+  try {
+    show();
+    await screen.findByText('No meeting is open right now');
+    expect(fetch).toHaveBeenCalledWith('/index.html', expect.objectContaining({ cache: 'no-store' }));
+    expect(replace).not.toHaveBeenCalled();
+    const input = screen.getByLabelText('Meeting link or ID');
+    fireEvent.change(input, { target: { value: slug } });
+    version = 'newBuild';
+    fireEvent(window, new Event('focus'));
+    await Promise.resolve();
+    expect(replace).not.toHaveBeenCalled();
+    fireEvent.change(input, { target: { value: '' } });
+    await waitFor(() => expect(replace).toHaveBeenCalledOnce());
+    const next = new URL(replace.mock.calls[0][0]);
+    expect(next.pathname).toBe('/client');
+    expect(next.searchParams.get('clientVersion')).toBe('1.2.3');
+    expect(next.searchParams.get('webVersion')).toContain('newBuild');
+  } finally { entry.remove(); }
 });
 
 it('does not label a detected Windows bridge as ready before capabilities are reported', async () => {

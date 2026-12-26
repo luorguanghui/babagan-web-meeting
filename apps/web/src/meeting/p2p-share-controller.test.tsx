@@ -2710,6 +2710,22 @@ describe('p2p share controller', () => {
     expect(controller.getViewerStates().get('viewer-1')).toBe('negotiating');
   });
 
+  it('keeps first media that arrives during a viewer retry credential refresh', async () => {
+    const { controller, fetchIceServers, signaling } = makeHarness();
+    await controller.start(makeStream(), shareOptions, [viewers[0]]);
+    const pc = FakeRTCPeerConnection.instances[0];
+    const waiting = Promise.withResolvers<RTCIceServer[]>();
+    fetchIceServers.mockReturnValueOnce(waiting.promise);
+    controller.handleRetry('viewer-1');
+    pc.setIceConnectionState('connected');
+    controller.handleMediaReady('viewer-1');
+    waiting.resolve(iceServers);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(pc.closed).toBe(false);
+    expect(signaling.sendOffer).toHaveBeenCalledOnce();
+    await controller.stop();
+  });
+
   it('keeps the active TURN connection alive while a viewer retry waits for ICE credentials', async () => {
     const { controller, signaling, fetchIceServers } = makeHarness();
     await controller.start(makeStream(), shareOptions, [viewers[0]]);
@@ -2841,7 +2857,47 @@ describe('p2p share controller', () => {
     expect(FakeRTCPeerConnection.instances[1].closed).toBe(false);
   });
 
-  it('re-drives every viewer with fresh credentials and sessions on retryAll', async () => {
+  it('preserves playing peers on retryAll, asks TURN to probe and replaces only unfinished connections', async () => {
+    const { controller, signaling } = makeHarness();
+    const sendDirectProbe = vi.fn();
+    Object.assign(signaling, { supportsHandover: () => true, sendDirectProbe });
+    const roster = viewers.slice(0, 3);
+    await controller.start(makeStream(), shareOptions, roster);
+    const [direct, relay, waiting] = FakeRTCPeerConnection.instances;
+    relay.statsCandidateType = 'relay';
+    for (const [i, pc] of [direct, relay].entries()) {
+      pc.setIceConnectionState('connected');
+      controller.handleMediaReady(roster[i].identity, vi.mocked(signaling.sendOffer).mock.calls[i][2]);
+    }
+    await vi.advanceTimersByTimeAsync(0);
+    expect(controller.getViewerStates().get('viewer-2')).toBe('turn');
+    await controller.retryAll(roster);
+    expect(direct.closed).toBe(false);
+    expect(relay.closed).toBe(false);
+    expect(waiting.closed).toBe(true);
+    expect(sendDirectProbe).toHaveBeenCalledExactlyOnceWith('viewer-2', vi.mocked(signaling.sendOffer).mock.calls[1][2]);
+    expect(FakeRTCPeerConnection.instances).toHaveLength(4);
+    await controller.stop();
+  });
+
+  it('does not replace a peer that started playing while retryAll awaited credentials', async () => {
+    const { controller, fetchIceServers } = makeHarness();
+    await controller.start(makeStream(), shareOptions, [viewers[0]]);
+    const pc = FakeRTCPeerConnection.instances[0];
+    const waiting = Promise.withResolvers<RTCIceServer[]>();
+    fetchIceServers.mockReturnValueOnce(waiting.promise);
+    const retry = controller.retryAll([viewers[0]]);
+    pc.setIceConnectionState('connected');
+    controller.handleMediaReady('viewer-1');
+    await vi.advanceTimersByTimeAsync(0);
+    waiting.resolve(iceServers);
+    await retry;
+    expect(pc.closed).toBe(false);
+    expect(controller.getViewerStates().get('viewer-1')).toBe('p2p');
+    await controller.stop();
+  });
+
+  it('re-drives negotiating viewers with fresh credentials and sessions on retryAll', async () => {
     const { controller, signaling, fetchIceServers } = makeHarness();
     await controller.start(makeStream(), shareOptions, viewers.slice(0, 2));
     const oldPcs = [...FakeRTCPeerConnection.instances];

@@ -72,6 +72,10 @@ export class RouteHandover {
     return true;
   }
 
+  canSuggestDirectProbe(generation: string): boolean {
+    return this.active?.generation === generation && this.active.answered && this.active.capable;
+  }
+
   canRelay(generation?: string): boolean {
     return generation === undefined || !this.seen.has(generation) || this.route(generation) !== undefined;
   }

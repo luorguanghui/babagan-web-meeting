@@ -18,6 +18,7 @@ import { type FormEvent, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 
 import { checkClientUpdate, useClientHost } from '../client/client-host.js';
+import { useClientWebUpdates } from '../client/client-web-updates.js';
 import { ClientUpdateProgress } from '../client/client-update-progress.js';
 import { useI18n } from '../i18n/i18n.js';
 import { parseClientMeetingInput } from './client-meeting-input.js';
@@ -42,7 +43,7 @@ const words = {
     browserCapture: 'Browser screen capture', browserCaptureDetail: 'Available sources and shared sound depend on your browser. Choose them when you start sharing.',
     unavailable: 'Screen capture is unavailable', unavailableDetail: 'This device has not reported screen-sharing support. Opening a meeting does not start capture.',
     updates: 'Client updates', version: 'Version', versionPending: 'Version not confirmed', checkUpdate: 'Check for updates',
-    updateDetail: 'Downloads and installation wait until you leave the meeting.', windowsUpdateDetail: 'An installed update takes effect the next time you open the client.', androidUpdateDetail: 'Android may ask you to confirm installation when you are idle.',
+    updateDetail: 'The web app refreshes automatically when idle. Client installation waits until you leave the meeting.', windowsUpdateDetail: 'An installed client update takes effect the next time you open the app.', androidUpdateDetail: 'Android may ask you to confirm installation when you are idle.',
     settings: 'Devices and preferences', settingsDevice: 'Choose your microphone, speakers and sharing options in the meeting settings.', settingsPermission: 'This workspace does not turn on your microphone, camera or screen sharing.', settingsLanguage: 'Change the language in the navigation bar.', webUpdates: 'The web app loads updates when you open it again.',
   },
   'zh-CN': {
@@ -62,7 +63,7 @@ const words = {
     browserCapture: '浏览器屏幕采集', browserCaptureDetail: '可选画面与声音由浏览器决定，开始共享时再选择。',
     unavailable: '屏幕采集暂不可用', unavailableDetail: '当前设备未报告屏幕共享支持。打开会议不会启动采集。',
     updates: '客户端更新', version: '版本', versionPending: '版本尚未确认', checkUpdate: '检查更新',
-    updateDetail: '下载和安装会等待你离开会议后进行。', windowsUpdateDetail: '安装完成后，下次打开客户端时生效。', androidUpdateDetail: '空闲时 Android 可能会请你确认安装。',
+    updateDetail: '网页有新版时会在空闲时自动刷新。客户端安装包会等到离会后再下载和安装。', windowsUpdateDetail: '客户端升级后，下次打开时生效。', androidUpdateDetail: '空闲时 Android 可能会请你确认安装。',
     settings: '设备与偏好设置', settingsDevice: '麦克风、扬声器和共享选项，可在会议设置中调整。', settingsPermission: '此工作台不会自动打开麦克风、摄像头或屏幕共享。', settingsLanguage: '可在应用导航区切换界面语言。', webUpdates: '重新打开网页时会加载新版应用。',
   },
 } as const;
@@ -73,6 +74,7 @@ export function ClientWorkspacePage() {
   const client = useClientHost();
   const navigate = useNavigate();
   const [meetingInput, setMeetingInput] = useState('');
+  useClientWebUpdates(!meetingInput);
   const [inputInvalid, setInputInvalid] = useState(false);
   const open = useOpenMeetings();
   const input = useRef<HTMLInputElement>(null);

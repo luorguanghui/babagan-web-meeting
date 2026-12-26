@@ -2855,6 +2855,28 @@ describe('P2P-first screen sharing in the room', () => {
 
     expect(share.handleViewerLeft).toHaveBeenCalledWith('viewer-2');
   });
+  it('offers sharer retry only for unfinished or relayed viewers and excludes explicit SFU viewers', async () => {
+    const { stream } = displayStream({ audio: true });
+    const signaling = fakeSignalingClient();
+    const share = fakeShareController();
+    renderP2pRoom({
+      meetingApi: authorizedMeetingApi(), getDisplayMedia: async () => stream,
+      createSignalingClient: signaling.factory,
+      shareControllerFactory: (deps) => { share.installHooks(deps); return share.controller; }
+    });
+    act(() => signaling.welcome(p2pViewers));
+    const button = await screen.findByRole('button', { name: 'Share screen' });
+    await waitFor(() => expect(button).toBeEnabled());
+    await userEvent.click(button);
+    await waitFor(() => expect(share.start).toHaveBeenCalledOnce());
+    act(() => share.triggerStates([['viewer-1', 'turn'], ['viewer-2', 'p2p']]));
+    await act(async () => signaling.transport('viewer-2', 'sfu'));
+    await userEvent.click(screen.getByRole('button', { name: 'Retry direct connection' }));
+    expect(share.controller.retryAll).toHaveBeenCalledWith([p2pViewers[0]]);
+    act(() => share.triggerStates([['viewer-1', 'p2p'], ['viewer-2', 'closed']]));
+    expect(screen.queryByRole('button', { name: 'Retry direct connection' })).toBeNull();
+  });
+
   it('starts P2P negotiation without an SFU backup when viewers are online', async () => {
     const order: string[] = [];
     const { stream } = displayStream({ audio: true });

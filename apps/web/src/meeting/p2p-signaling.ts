@@ -61,6 +61,7 @@ export interface P2pSignalingEvents {
   /** A viewer asked the sharer to re-drive a fresh offer for them. */
   onRetry(from: string, iceRestartGeneration?: string, route?: P2pRecoveryRoute): void;
   onHandover?(from: string, handover: P2pHandover): void;
+  onDirectProbe?(from: string, generation: string): void;
   /** A viewer requested a transport for the current screen share. */
   onScreenTransport?(from: string, transport: 'peer' | 'sfu'): void;
   onBye(from: string, reason?: string): void;
@@ -147,6 +148,7 @@ export class P2pSignalingClient {
   private iceRestartSupported = false;
   private routeRetrySupported = false;
   private handoverSupported = false;
+  private directProbeSupported = false;
   private qualityHandoverSupported = false;
   private closed = false;
   private connectPromise?: Promise<void>;
@@ -251,6 +253,10 @@ export class P2pSignalingClient {
   supportsRouteRetry(): boolean { return this.routeRetrySupported; }
 
   supportsHandover(): boolean { return this.handoverSupported; }
+
+  sendDirectProbe(to: string, generation: string): void {
+    if (this.ready && this.directProbeSupported) this.sendEphemeral({ type: 'direct-probe', to, generation });
+  }
 
   supportsQualityHandover(): boolean { return this.qualityHandoverSupported; }
 
@@ -398,6 +404,7 @@ export class P2pSignalingClient {
         this.iceRestartSupported = message.iceRestart === true;
         this.routeRetrySupported = message.routeRetry === true;
         this.handoverSupported = message.routeHandover === true;
+        this.directProbeSupported = this.handoverSupported && message.directProbe === true;
         this.qualityHandoverSupported = this.handoverSupported && message.qualityHandover === true;
         this.punchSupported = message.punch === true;
         this.lastPongAt = Date.now();
@@ -497,6 +504,11 @@ export class P2pSignalingClient {
         if (from !== undefined) {
           if (typeof message.generation === 'string') this.events.onMediaReady(from, message.generation);
           else this.events.onMediaReady(from);
+        }
+        break;
+      case 'direct-probe':
+        if (this.ready && this.directProbeSupported && from && typeof message.generation === 'string' && message.generation) {
+          this.events.onDirectProbe?.(from, message.generation);
         }
         break;
       case 'route-handover': {
@@ -618,6 +630,7 @@ export class P2pSignalingClient {
     this.ready = false;
     this.punchSupported = false;
     this.handoverSupported = false;
+    this.directProbeSupported = false;
     this.qualityHandoverSupported = false;
     this.punchedOffer = undefined;
     this.enhancedOffers.clear();

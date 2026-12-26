@@ -155,6 +155,9 @@ export const P2pClientMessageSchema = Type.Union([
   P2pPunchClientMessageSchema,
   p2pHandoverSchema({ type: Type.Literal('route-handover'), to: IdentitySchema }),
   Type.Object({
+    type: Type.Literal('direct-probe'), to: IdentitySchema, generation: GenerationSchema
+  }, { additionalProperties: false }),
+  Type.Object({
     type: Type.Literal('hello'),
     participantIdentity: IdentitySchema
   }, { additionalProperties: false }),
@@ -214,6 +217,9 @@ export const P2pServerMessageSchema = Type.Union([
   P2pPunchServerMessageSchema,
   p2pHandoverSchema({ type: Type.Literal('route-handover'), from: IdentitySchema }),
   Type.Object({
+    type: Type.Literal('direct-probe'), from: IdentitySchema, generation: GenerationSchema
+  }, { additionalProperties: false }),
+  Type.Object({
     type: Type.Literal('screen-sfu'),
     publication: Type.Union([CloudflareSfuPublicationSchema, Type.Null()])
   }, { additionalProperties: false }),
@@ -224,6 +230,7 @@ export const P2pServerMessageSchema = Type.Union([
     iceRestart: Type.Optional(Type.Literal(true)),
     routeRetry: Type.Optional(Type.Literal(true)),
     routeHandover: Type.Optional(Type.Literal(true)),
+    directProbe: Type.Optional(Type.Literal(true)),
     qualityHandover: Type.Optional(Type.Literal(true)),
     screenSfu: Type.Optional(Type.Union([CloudflareSfuPublicationSchema, Type.Null()])),
     peers: Type.Array(Type.Object({

@@ -81,6 +81,7 @@ flowchart LR
 | `answer` | 观看者 → 共享者 | `to, sdp, generation?, punch?` | 应答协商（仅能回给共享者） |
 | `ice` | 双方 | `to, candidate, generation?` | Trickle ICE 候选，逐条转发（`candidate` 为 JSON 序列化的 `RTCIceCandidateInit` 或 `null`） |
 | `media-ready` | 观看者 → 共享者 | `to, generation?` | 观看者确认传输已连接且视频解码后通知共享者 |
+| `direct-probe` | 共享者 → 观看者 | `to, generation` | 建议在保留当前画面的同时探测直连。服务端只转发当前共享者对已应答的选中代次的请求 |
 | `retry` | 观看者 → 共享者 | `to`，可带 `iceRestartGeneration`，指定 `route` 时必须带代次 | 请求重试或重建并重新协商 |
 | `screen-transport` | 观看者 → 服务端 → 当前共享者 | `transport` 为 `peer` 或 `sfu`，服务端注入 `from` | 明确选择按需 SFU 或返回 P2P/TURN |
 | `bye` | 双方 | `to, reason?` | 主动关闭与对端的 P2P 连接 |
@@ -127,6 +128,8 @@ flowchart LR
 | TURN 中继 | 实际选中至少一个 relay 候选且有可用媒体。强制中继继续沿用该偏好。自动模式可保留 TURN 画面并重试直连 |
 | 显式 LiveKit | 观看端明确请求并等待屏幕轨道及画面。仅保留仍有 LiveKit 需求的发布 |
 | 关闭 | 共享停止、观看者离开或权限撤销时清理对应会话 |
+
+自动模式下，正在通过 TURN 观看时点击“重试 P2P 直连”，支持并行协商的双方会在后台尝试 IPv4 直连。观看端确认直连收到新的解码帧后才切换，超时则丢弃候选并继续播放原画面。已有探测时，重复点击会沿用这次探测。共享者点击重试时，只有在服务端通过 `welcome.directProbe` 声明支持后才会向中继观看者发送建议。已直连和明确选择 SFU 的观看者保持原状。尚未出画面的会话可重新协商。
 
 连接重试、候选切换和画面接管因平台、协商能力、当前传输和故障阶段而异。选路诊断用实际候选、帧输出、媒体代次和回退原因联合解释。增强协商的分轮、冷却及并行比较见[增强协商说明](p2p-punch-signaling.md)。
 

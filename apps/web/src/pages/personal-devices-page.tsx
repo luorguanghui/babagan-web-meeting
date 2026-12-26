@@ -18,6 +18,7 @@ import type { PersonalDevice } from '@meeting/contracts';
 
 import { useAccount } from '../account/account-context.js';
 import { useClientHost } from '../client/client-host.js';
+import { useClientWebUpdates } from '../client/client-web-updates.js';
 import { MeetingDrawer } from '../components/meeting-drawer.js';
 import { useRemoteCursorResetAck } from '../components/remote-control.js';
 import { ScreenStage } from '../components/screen-stage.js';
@@ -37,6 +38,7 @@ export function PersonalDevicesPage() {
   const [relayOnly, setRelayOnly] = useState(false);
   const [removing, setRemoving] = useState<string>();
   const [removeError, setRemoveError] = useState(false);
+  useClientWebUpdates(!removing && !relayOnly);
   const [settingsFor, setSettingsFor] = useState<PersonalViewerSnapshot['controller']>();
   const settingsButton = useRef<HTMLButtonElement>(null);
 

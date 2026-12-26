@@ -19,6 +19,7 @@ import { Link } from 'react-router-dom';
 
 import { useAccount } from '../account/account-context.js';
 import { apiRequest } from '../api/client.js';
+import { useClientWebUpdates } from '../client/client-web-updates.js';
 import { apiErrorText, useI18n } from '../i18n/i18n.js';
 import { usePersonalDevices } from '../personal/personal-devices-context.js';
 import { useAppBack } from '../components/use-app-back.js';
@@ -34,6 +35,7 @@ export function AccountPage() {
   const [invite, setInvite] = useState<AccountInvitation>();
   const [copied, setCopied] = useState(false);
   const account = state.account;
+  useClientWebUpdates(!!account && !pending && !invite && state.kind === 'ready');
   useAppBack('panel', !account && register && !pending, () => {
     setRegister(false);
     setError(undefined);

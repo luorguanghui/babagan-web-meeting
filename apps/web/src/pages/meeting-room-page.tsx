@@ -942,6 +942,7 @@ export function MeetingRoomPage({
       onHandover: (from, handover) => {
         p2pShareRef.current?.handleHandover?.(from, handover);
       },
+      onDirectProbe: (from, generation) => viewerP2pRef.current?.handleDirectProbe(from, generation),
       onScreenTransport: (from, transport) => {
         if (screenSourceTransportRef.current === 'cloudflare-sfu') {
           if (transport === 'peer') void cfRelayRef.current?.request(from);
@@ -1565,13 +1566,17 @@ export function MeetingRoomPage({
     onViewerTransportPreferenceChange: handleViewerTransportPreferenceChange,
     screenViewerCount: viewerCount,
     p2pRetryVisible: Boolean(
-      (screenSourceTransport === 'p2p' && screenState.status === 'sharing' && viewerCount > 0)
-      || (!moq.remote && hasActiveScreenShare && canRetryViewerScreenTransport(viewerP2pState))
+      (screenSourceTransport === 'p2p' && screenState.status === 'sharing'
+        && viewerCount > [...shareViewerStates.values()].filter(mode => mode === 'p2p' || mode === 'livekit-fallback').length)
+      || (!moq.remote && !cf.sourceIdentity && viewerTransportPreference === 'auto'
+        && hasActiveScreenShare && canRetryViewerScreenTransport(viewerP2pState))
     ),
     onP2pRetry: () => {
       signalingRef.current?.retryConnection();
-      if (screenState.status === 'sharing') void p2pShareRef.current?.retryAll(viewerRosterRef.current);
-      else viewerP2pRef.current?.requestRetry();
+      if (screenState.status === 'sharing') {
+        const peers = viewerRosterRef.current.filter(peer => shareViewerStates.get(peer.identity) !== 'livekit-fallback');
+        void p2pShareRef.current?.retryAll(peers).catch(() => setNotice(t('room.shareFailed')));
+      } else viewerP2pRef.current?.requestRetry();
     },
     onScreenShareToggle: () => void toggleScreenShare(),
     onLeave: () => void leave()

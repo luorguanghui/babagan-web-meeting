@@ -9,6 +9,7 @@ import { Link } from 'react-router-dom';
 
 import { useAccount } from '../account/account-context.js';
 import { ApiRequestError, apiNoContent, apiRequest } from '../api/client.js';
+import { useClientWebUpdates } from '../client/client-web-updates.js';
 import { CurrentMeetingCard } from '../components/current-meeting-card.js';
 import { TaskPageLayout } from '../components/task-page-layout.js';
 import { apiErrorText, type MessageKey, useI18n } from '../i18n/i18n.js';
@@ -33,6 +34,7 @@ export function CreateMeetingPage() {
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [copyStatus, setCopyStatus] = useState<'copied' | 'failed'>();
   const open = useOpenMeetings();
+  useClientWebUpdates(!name && !adminPassword && !meetingPassword && !created && !isSubmitting);
 
   useEffect(() => {
     if (created) invitationRef.current?.focus();

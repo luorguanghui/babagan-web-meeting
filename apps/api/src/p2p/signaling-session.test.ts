@@ -107,6 +107,28 @@ describe('P2pSignalingSession', () => {
     expect(sharer.socket.messages().at(-1)).toEqual(errorMessage('P2P_PEER_NOT_FOUND'));
   });
 
+  it('allows only the sharer to suggest a direct probe for an answered current generation', () => {
+    const harness = createHarness();
+    harness.shareIdentity = 'ada';
+    const sharer = createSession(harness, 'ada', 'Ada', resume('ada'));
+    const viewer = createSession(harness, 'bob', 'Bob', resume('bob'));
+    const suggest = (generation: string) => sharer.session.handleMessage(JSON.stringify({
+      type: 'direct-probe', to: 'bob', generation
+    }));
+    const sdp = 'v=0\r\na=x-babagan-handover:1\r\nm=video 9 RTP/AVP 96\r\n';
+    sharer.session.handleMessage(JSON.stringify({ type: 'offer', to: 'bob', generation: 'base', sdp }));
+    suggest('base');
+    viewer.session.handleMessage(JSON.stringify({ type: 'answer', to: 'ada', generation: 'base', sdp }));
+    suggest('stale');
+    suggest('base');
+    expect(viewer.socket.messages().filter(m => (m as {type: string}).type === 'direct-probe')).toEqual([
+      { type: 'direct-probe', from: 'ada', generation: 'base' }
+    ]);
+    expect(sharer.socket.messages()[0]).toMatchObject({ directProbe: true });
+    viewer.session.handleMessage(JSON.stringify({ type: 'direct-probe', to: 'ada', generation: 'base' }));
+    expect(viewer.socket.messages().at(-1)).toEqual(errorMessage('P2P_FORBIDDEN'));
+  });
+
   it('preserves the route state across a transient close and rejects signaling while detached', () => {
     const harness = createHarness();
     harness.shareIdentity = 'ada';
