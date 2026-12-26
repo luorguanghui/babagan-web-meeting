@@ -2,18 +2,18 @@
 
 ## 接手基线
 
-Web 和 API 于 2026-12-27 核验，Windows 于 2026-12-25 核验，Android 基线记录于 2026-12-23。以下时间均为香港时间。Web、API 和两个客户端独立发布。先核对运行环境，再决定从哪个提交继续工作。部分正式发布来自本机已提交的构建，可能领先于远端 `main`。
+Web、API 和两个客户端稳定渠道于 2026-12-27 核验。以下时间均为香港时间。先核对运行环境，再决定从哪个提交继续工作。部分正式发布来自本机已提交的构建，可能领先于远端 `main`。
 
 | 运行项 | 已核验版本或入口 | 构建提交 |
 | --- | --- | --- |
-| Web | `/assets/index-DhRiaUQw.js` | `46d308287c11ae0da4bb5feb135d64a467637a75` |
-| API | 主持人转交和唯一主持人权限，含迁移 `006_single_meeting_host.sql` | `46d308287c11ae0da4bb5feb135d64a467637a75` |
-| Windows 稳定渠道 | [0.1.101](https://meet.babagan.cloud/downloads/clients/windows/0.1.101/BabaganClientSetup-0.1.101.exe)，发布序号 102 | `0427498bb536a1c52c367dc9217dff6b8f1c6058` |
-| Android 稳定渠道 | [0.1.24](https://meet.babagan.cloud/downloads/clients/android/0.1.24/Babagan.apk)，版本码和发布序号均为 25 | `93127192a57cf47bfc5c006b6cbe5b9f189da5dd` |
+| Web | `/assets/index-DX3MHcVY.js` | `6709fedf6b62dead9a20053c9554a6f7c56f04bc` |
+| API | DCUtR 同步、IPv4 候选过滤和见证诊断 | `6709fedf6b62dead9a20053c9554a6f7c56f04bc` |
+| Windows 稳定渠道 | [0.1.102](https://meet.babagan.cloud/downloads/clients/windows/0.1.102/BabaganClientSetup-0.1.102.exe)，发布序号 103 | `6709fedf6b62dead9a20053c9554a6f7c56f04bc` |
+| Android 稳定渠道 | [0.1.25](https://meet.babagan.cloud/downloads/clients/android/0.1.25/Babagan.apk)，版本码和发布序号均为 26 | `6709fedf6b62dead9a20053c9554a6f7c56f04bc` |
 
-杭州主机的安装目录为 `/opt/babagan-web-meeting`。2026-12-27 01:21 发布了 Web 和 API，包含会议管理、主持人转交、面板动效和全屏观看工具。发布记录位于 `var/releases/update-20261226T172035Z-170206/release.json`，状态为 `deployed-and-verified`。公网脚本 SHA-256 为 `42183be9a04c57a609ed154f04443c5946e1c1090d9676ed3e5196504bd7bf43`，五个服务健康，生产冒烟与 Cloudflare SFU 检查通过。回滚所需的上一个 Web 和 API 发布分别位于 `var/releases/update-20261226T101553Z-55319/` 和 `var/releases/update-20261224T203950Z-3652509/`。运行容器的镜像 ID 和 Compose 文件链、`var/releases/current-update.json` 中的 `serviceCommits`、公开站点实际加载的脚本需要相互匹配。
+杭州主机的安装目录为 `/opt/babagan-web-meeting`。2026-12-27 04:55 核验 Web 和 API，包含生日打洞、DCUtR 和会议与远控的质量选路改进。发布记录位于 `var/releases/update-20261226T205424Z-234226/release.json`，状态为 `deployed-and-verified`。公网脚本 SHA-256 为 `4dc9c8bbd8dc0f4ee233fab7348ef2e40e3620b5c5fadcb3444588656ac53917`。五个服务健康，生产冒烟与 Cloudflare SFU 检查通过。上一版 Web 和 API 为 `db04a32`，记录位于 `var/releases/update-20261226T180954Z-187094/`。
 
-同次云端清理移除了已退出渠道的 Windows 0.1.98、0.1.99、旧预构建副本和本次传输暂存。清单位于新发布目录的 `cleanup-plan.json`。生产保留 Windows 0.1.101 和 0.1.100、Android 0.1.24 和 0.1.23，以及旧渠道仍使用的 0.1.6。发布机在 `Babagan/release-archives/web-api/` 保存本次和上次 Web/API 的已校验归档。
+两个稳定渠道的公网清单均已用固定公钥验签。Windows 安装器、更新 ZIP 和 Android APK 均返回 HTTP 200，响应长度与签名清单一致。Android 安装证书沿用 0.1.24 的签名身份。发布机在 `Babagan/release-archives/` 保存 Web/API 与两个客户端的本轮归档。真实网络的双 NAT3 直连率待现场复测。
 
 - [生产健康检查](https://meet.babagan.cloud/health/ready)覆盖数据库和 LiveKit API。媒体端口、远控和共享声音单独验收。
 - [Windows 发布证明](https://meet.babagan.cloud/downloads/clients/windows-current/release-proof.json)和[Android 发布证明](https://meet.babagan.cloud/downloads/clients/android-current/release-proof.json)用于定位构建。对两个渠道分别用仓库固定的公钥验证 `stable.json` 和 `release-manifest.json`，再对比安装包摘要。更新时同步本表，其他手册引用本表。
