@@ -25,6 +25,7 @@ Windows 的 `serviceRevision` 标识服务组件。已安装服务的修订值�
 
 | 版本 | 主要改动 |
 | --- | --- |
+| Android 0.1.27 | 退至后台时持久化 WebView 登录与退出状态。[构建、发布与升级验收](../acceptance/android-login-2026-12-28.md) |
 | Windows 0.1.104 | 安全桌面帧直接读入 GStreamer 缓冲区，修复 NVENC 卡顿。隔离 Rust 工具链缓存。[构建和升级验收](../acceptance/windows-secure-capture-2026-12-28.md) |
 | Windows 0.1.101 和配套 Web/API | 普通 ICE 并行采样 IPv4 和 IPv6，优化 IPv4 打洞重试，记录 IPv6 采样状态和普通直连的地址族。[发布与验证](../acceptance/windows-dual-stack-2026-12-25.md) |
 | Windows 0.1.100 | 修复物理网卡只有局域网 IPv6 地址时的直连问题，支持通过见证服务验证 NAT66 映射端口。[发布与验证](../acceptance/windows-ipv6-2026-12-25.md) |
