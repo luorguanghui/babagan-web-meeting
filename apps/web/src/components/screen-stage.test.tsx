@@ -256,12 +256,13 @@ it('starts phone device control on the touchpad, retaining the choice across ful
   const userAgent = vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('Android Mobile');
   const viewer = new RemoteControlViewer();
   const stream = makeStream();
-  const remoteControl = { viewer, status: { phase: 'active' }, defaultTouchMode: 'pointer' } as const;
+  const remoteControl = { viewer, status: { phase: 'active' }, defaultTouchMode: 'pointer', sessionHeader: <h1>Office PC</h1> } as const;
   try {
     const view = render(<ScreenStage stream={stream} />);
     const grant = () => view.rerender(<ScreenStage stream={stream} remoteControl={remoteControl} />);
     grant();
     const stage = screen.getByRole('region', { name: 'Shared screen stage' });
+    expect(stage.previousElementSibling).toBe(screen.getByRole('heading', { name: 'Office PC' }));
     Object.assign(stage, { requestFullscreen: undefined, showPopover: vi.fn(), hidePopover: vi.fn() });
     const touchpadToggle = () => {
       fireEvent.click(screen.getByRole('button', { name: 'Remote control tools' }));
@@ -459,15 +460,21 @@ it.each(['windows', 'browser'])('hides all active desktop fullscreen controls on
   try {
     const viewer = new RemoteControlViewer();
     const send = vi.spyOn(viewer, 'sendInput').mockReturnValue(true);
-    render(<ScreenStage stream={makeStream()} remoteControl={{ viewer, status: { phase: 'active', clipboard: true },
+    render(<ScreenStage stream={makeStream()} improvingRoute remoteControl={{ viewer, status: { phase: 'active', clipboard: true },
+      sessionHeader: <h1>Office PC</h1>,
       extraActions: <button type="button">Video settings</button> }}><div role="dialog" aria-label="Video diagnostics" /></ScreenStage>);
     const stage = screen.getByRole('region', { name: 'Shared screen stage' });
+    const header = screen.getByRole('heading', { name: 'Office PC' }).closest('header');
+    const route = () => screen.getByText('Trying a better connection…');
+    expect(header).toContainElement(route());
     const surface = stage.querySelector('.remote-control-surface');
     expect(surface).not.toBeNull();
     Object.assign(stage, { requestFullscreen: undefined, showPopover: vi.fn(), hidePopover: vi.fn() });
     fireEvent.click(screen.getByRole('button', { name: 'View shared screen fullscreen' }));
     await waitFor(() => expect(stage).toHaveAttribute('data-fullscreen'));
     expect(stage.querySelector('button')).toBeNull();
+    expect(header).not.toBeVisible();
+    expect(route()).toBeVisible();
     expect(screen.queryByRole('dialog', { name: 'Video diagnostics' })).not.toBeInTheDocument();
     expect(stage.querySelector('.remote-control-surface')).toBe(surface);
     expect(surface).toHaveFocus();
@@ -478,6 +485,8 @@ it.each(['windows', 'browser'])('hides all active desktop fullscreen controls on
       { kind: 'key', code: 'KeyA', down: true }, { kind: 'key', code: 'KeyA', down: false }
     ]);
     expect(stage).not.toHaveAttribute('data-fullscreen');
+    expect(header).toContainElement(route());
+    expect(header).toBeVisible();
     expect(screen.getByRole('button', { name: 'Clipboard' })).toBeVisible();
     expect(screen.getByRole('button', { name: 'Stop remote control' })).toBeVisible();
     expect(screen.getByRole('button', { name: 'Video settings' })).toBeVisible();

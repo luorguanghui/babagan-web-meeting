@@ -42,8 +42,8 @@ vi.mock('../personal/personal-devices-context.js', () => ({
   })
 }));
 vi.mock('../components/screen-stage.js', () => ({
-  ScreenStage: ({ children, remoteControl }: { children: ReactNode; remoteControl?: { extraActions?: ReactNode } }) =>
-    <section aria-label="Remote screen">{remoteControl?.extraActions}{children}</section>
+  ScreenStage: ({ children, remoteControl }: { children: ReactNode; remoteControl?: { sessionHeader?: ReactNode; extraActions?: ReactNode } }) =>
+    <section aria-label="Remote screen">{remoteControl?.sessionHeader}{remoteControl?.extraActions}{children}</section>
 }));
 vi.mock('../personal/use-personal-rtc-stats.js', () => ({ usePersonalRtcStats: remote.readStats }));
 
@@ -62,6 +62,9 @@ function renderDevices() {
 
 it('shows connection and encoder statistics on demand and can request 2160p from the remote screen', () => {
   renderDevices();
+  const stage = screen.getByRole('region', { name: 'Remote screen' });
+  expect(stage).toContainElement(screen.getByRole('heading', { name: 'Office PC' }));
+  expect(stage).toContainElement(screen.getByText('Connected through TURN'));
   expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
   expect(remote.readStats).toHaveBeenLastCalledWith(false, remote.getVideoStatsSource);
   fireEvent.click(screen.getByRole('button', { name: 'Video quality and connection' }));

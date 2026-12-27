@@ -298,7 +298,7 @@
   letter-spacing: -0.015em;
 }
 
-.personal-session .personal-section-header p {
+.personal-session-title p {
   margin: 3px 0 0;
   color: var(--text-secondary);
   font-size: 0.84rem;
@@ -399,7 +399,8 @@
   font-size: 0.78rem;
 }
 
-.personal-presence {
+.personal-presence,
+.screen-stage-header .personal-session-title [data-connected] {
   display: inline-flex;
   align-items: center;
   gap: 5px;
@@ -407,7 +408,8 @@
   color: var(--text-muted);
 }
 
-.personal-presence::before {
+.personal-presence::before,
+.screen-stage-header .personal-session-title [data-connected]::before {
   content: '';
   width: 7px;
   height: 7px;
@@ -415,11 +417,13 @@
   background: #A99E93;
 }
 
-.personal-presence[data-online='true'] {
+.personal-presence[data-online='true'],
+.screen-stage-header .personal-session-title [data-connected] {
   color: var(--success);
 }
 
-.personal-presence[data-online='true']::before {
+.personal-presence[data-online='true']::before,
+.screen-stage-header .personal-session-title [data-connected]::before {
   background: var(--success);
 }
 
@@ -544,10 +548,97 @@
   grid-area: 3 / 1 / auto / -1;
   max-height: none;
   overflow: visible;
-  border: 1px solid var(--border);
-  border-radius: .85rem;
+  padding: 0;
+  border: 0;
+  container: personal-controls / inline-size;
 }
 .personal-session .remote-control-bar .remote-control-active-label { display: none; }
+.personal-session .screen-stage > .remote-control-bar > .remote-control-actions > button { min-height: 40px; }
+.personal-session .screen-stage > .remote-control-bar .personal-settings-button { margin-inline-start: auto; }
+
+/* Keep the named stop action visible as the toolbar gets narrower. */
+@container personal-controls (max-width: 58rem) {
+  .personal-settings-button:lang(en) > span:not(.t-ico) { display: none; }
+}
+@container personal-controls (max-width: 46rem) {
+  .remote-control-toolbar-button.secondary:not(.personal-settings-button) > span:not(.t-ico, .remote-control-badge) {
+    display: none;
+  }
+}
+@container personal-controls (max-width: 28rem) {
+  .personal-settings-button > span:not(.t-ico) { display: none; }
+}
+
+/* A desktop controller has a single title row and a single action row.
+   The touch console and the fullscreen player keep their own layouts. */
+.personal-session .screen-stage:has(> .remote-control-bar) .screen-stage-header {
+  grid-area: 1 / 1;
+  justify-content: start;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  color: var(--text-primary);
+}
+.personal-session .screen-stage:has(> .remote-control-bar) .screen-stage-tools {
+  grid-area: 1 / 2;
+}
+.personal-session .screen-stage:has(> .remote-control-bar) .screen-stage-media-home {
+  grid-row: 2;
+}
+.personal-session .screen-stage-header .personal-session-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+}
+.personal-session .screen-stage-header .personal-session-title p {
+  margin: 0;
+}
+.personal-session .screen-stage-header .screen-stage-route-status {
+  position: static;
+  max-width: 100%;
+  padding: 0;
+  color: var(--text-muted);
+  background: none;
+}
+.personal-session .screen-stage:has(> .remote-control-bar) .screen-stage-resolution {
+  margin-inline-start: auto;
+  font-variant-numeric: tabular-nums;
+}
+@media (min-width: 820px) {
+  .personal-devices-page:has(.screen-stage > .remote-control-bar) {
+    --session-gutter: clamp(16px, 3dvh, 48px);
+    --session-padding: clamp(14px, 1.4vw, 22px);
+    --session-video-height: 82dvh;
+    max-width: none;
+    min-height: 100%;
+    align-content: safe center;
+    padding: var(--session-gutter) clamp(18px, 2.5vw, 60px);
+  }
+  .personal-session:has(.screen-stage > .remote-control-bar) {
+    justify-self: center;
+    width: max-content;
+    max-width: 100%;
+    padding: var(--session-padding);
+  }
+  .personal-session .screen-stage:has(> .remote-control-bar) {
+    width: max(50rem, calc(var(--session-video-height) * var(--stage-aspect-ratio)));
+    max-height: calc(100dvh - 2 * (var(--session-gutter) + var(--session-padding) + 1px));
+    grid-template-rows: auto minmax(0, 1fr) auto;
+    gap: clamp(10px, 1.2dvh, 18px) 16px;
+  }
+  .personal-session .screen-stage:has(> .remote-control-bar) .screen-stage-media-home {
+    min-width: 0;
+    align-self: stretch;
+    aspect-ratio: var(--stage-aspect-ratio);
+    max-height: var(--session-video-height);
+  }
+  .personal-session .screen-stage:has(> .remote-control-bar) .screen-stage-media {
+    width: auto;
+    height: 100%;
+    max-width: 100%;
+  }
+}
+
 .personal-session-settings { position: fixed; inset: 0; z-index: 40; --panel-width: 26rem; --mobile-status-height: 0px; }
 .personal-session-settings .meeting-drawer {
   width: min(100%, var(--panel-width));
@@ -608,16 +699,14 @@
   background: transparent;
   box-shadow: none;
 }
-.personal-session:has(.screen-stage[data-mobile-remote-controls]) .personal-section-header {
+.personal-session:has(.screen-stage[data-mobile-remote-controls]) .personal-session-title {
   padding: 0 2px;
-}
-.personal-session:has(.screen-stage[data-mobile-remote-controls]) .personal-section-header > div:first-child {
   display: flex;
   align-items: baseline;
   flex-wrap: wrap;
   gap: 6px 12px;
 }
-.personal-session:has(.screen-stage[data-mobile-remote-controls]) .personal-section-header p {
+.personal-session:has(.screen-stage[data-mobile-remote-controls]) .personal-session-title p {
   margin: 0;
   color: var(--muted);
   font-size: .875rem;

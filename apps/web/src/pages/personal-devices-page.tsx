@@ -64,11 +64,22 @@ export function PersonalDevicesPage() {
   const enrollmentState = !snapshot.nativeSupported ? 'pending'
     : readiness?.ready && readiness.privileged ? 'elevated'
     : readiness?.ready ? 'ready' : 'pending';
-  const settingsAction = viewer?.stream && <button ref={settingsButton} type="button" className="secondary remote-control-toolbar-button"
+  const settingsAction = viewer?.stream && <button ref={settingsButton} type="button" className="secondary remote-control-toolbar-button personal-settings-button"
     aria-label={t('personal.videoSettings')} aria-haspopup="dialog" title={t('personal.videoSettings')}
     onClick={() => setSettingsFor(viewer.controller)}>
     <span className="t-ico" aria-hidden="true"><Settings2 size={17} strokeWidth={2} /></span><span>{t('personal.videoSettings')}</span>
   </button>;
+  const sessionTitle = active && <div className="personal-session-title">
+    <h1 id="device-library-heading">{active.peer.label}</h1>
+    <p role="status" data-connected={hasControlBar && !active.reconnecting && !active.locked && !viewer.recovering || undefined}>
+      {active.reconnecting ? t('personal.reconnecting')
+        : active.locked ? t('personal.desktopLocked') : viewer?.recovering ? t('personal.recoveringControl')
+        : active.role === 'host' ? t('personal.isControlled')
+        : control?.phase === 'active'
+          ? t(viewer?.transport === 'turn' ? 'personal.connectedRelay' : viewer?.transport === 'p2p' ? 'personal.connectedDirect' : 'personal.connected')
+          : t(viewer?.controlBlocked ? 'personal.controlNotGranted' : 'personal.connecting')}
+    </p>
+  </div>;
 
   return <main className="personal-devices-page" aria-labelledby="device-library-heading">
     {!active && <header className="personal-heading">
@@ -92,14 +103,9 @@ export function PersonalDevicesPage() {
       </div>
       : <>
         {active && <section className="personal-session" aria-label={t('personal.session')}>
-          <div className="personal-section-header">
-            <div><h1 id="device-library-heading">{active.peer.label}</h1><p role="status">{active.reconnecting ? t('personal.reconnecting')
-              : active.locked ? t('personal.desktopLocked') : viewer?.recovering ? t('personal.recoveringControl')
-              : active.role === 'host' ? t('personal.isControlled')
-              : control?.phase === 'active'
-                ? t(viewer?.transport === 'turn' ? 'personal.connectedRelay' : viewer?.transport === 'p2p' ? 'personal.connectedDirect' : 'personal.connected')
-                : t(viewer?.controlBlocked ? 'personal.controlNotGranted' : 'personal.connecting')}</p></div>
-            {!hasControlBar && <div className="personal-actions">
+          {!hasControlBar && <div className="personal-section-header">
+            {sessionTitle}
+            <div className="personal-actions">
               {settingsAction}
               {viewer?.controlBlocked && <button className="secondary" type="button" onClick={viewer.retryControl}>
                 {t('personal.retryControl')}
@@ -107,14 +113,15 @@ export function PersonalDevicesPage() {
               <button className="danger personal-stop-button" type="button" onClick={() => directory?.stop()}>
                 <Square size={14} strokeWidth={2.2} aria-hidden="true" /><span>{t('personal.stop')}</span>
               </button>
-            </div>}
-          </div>
+            </div>
+          </div>}
           {active.role === 'viewer' && <ScreenStage stream={viewer?.stream} shareIdentity={active.peer.id}
             sharerName={active.peer.label} muted={true} sourcePending={!viewer?.stream} waitForVideoFrame
             onPlaybackConfirmed={viewer?.confirmPlayback}
             improvingRoute={viewer?.improvingRoute}
             remoteControl={hasControlBar ? {
-              viewer: viewer.controller, status: control, defaultTouchMode: 'pointer', extraActions: settingsAction
+              viewer: viewer.controller, status: control, defaultTouchMode: 'pointer', extraActions: settingsAction,
+              sessionHeader: sessionTitle
             } : undefined}>
             {settingsOpen && <div className="personal-session-settings">
               <MeetingDrawer title={t('personal.videoSettings')} closeLabel={t('controls.closePanel')}

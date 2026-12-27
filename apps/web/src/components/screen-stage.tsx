@@ -122,6 +122,7 @@ export function ScreenStage({
     status: RemoteControlViewerStatus;
     defaultTouchMode?: RemoteTouchMode;
     extraActions?: ReactNode;
+    sessionHeader?: ReactNode;
   };
   children?: ReactNode;
 }) {
@@ -675,6 +676,10 @@ export function ScreenStage({
   const stageStyle = { '--stage-aspect-ratio': String(sourceAspectRatio) } as CSSProperties;
   const showPipStatus = pipKind !== null && pipKind !== 'android';
   const viewingFullscreen = isFullscreen && !remoteActive;
+  const sessionHeader = remoteControl?.sessionHeader;
+  const inlineHeader = !touchControls && sessionHeader != null;
+  const routeStatus = hasSource && !unavailable && improvingRoute && !pipKind &&
+    <span className="screen-stage-route-status" role="status">{t('screen.improvingRoute')}</span>;
   const remoteBar = hasSource && remoteControl && !pipKind && !pipBusy && <RemoteControlBar key={remoteControl.status.phase}
     viewer={remoteControl.viewer} status={remoteControl.status} touchMode={touchMode}
     onTouchMode={canSwitchTouchMode ? setTouchMode : undefined}
@@ -686,7 +691,7 @@ export function ScreenStage({
     fullscreen={isFullscreen} touchControls={touchControls}
     onToggleFullscreen={mobileControls ? () => { void toggleFullscreen(); } : undefined}
     fullscreenButtonRef={fullscreenButtonRef} />;
-  return <section
+  const stage = <section
     ref={stageRef}
     className={`screen-stage${hasSource ? '' : ' screen-stage-empty'}`}
     aria-label={t('screen.stage')}
@@ -699,11 +704,12 @@ export function ScreenStage({
     style={stageStyle}
   >
     {hasSource && <header className="screen-stage-header" hidden={isFullscreen}>
-      <div className="screen-stage-sharer">
+      {inlineHeader ? sessionHeader : <div className="screen-stage-sharer">
         <span className="screen-stage-avatar" aria-hidden="true">{[...name][0]}</span>
         <span>{labels.sharing}</span>
         <span className="screen-stage-live">{t('screen.liveLabel')}</span>
-      </div>
+      </div>}
+      {inlineHeader && !isFullscreen && routeStatus}
       {dimensions && <span className="screen-stage-resolution">{dimensions.width} × {dimensions.height}</span>}
     </header>}
     {hasSource && viewingFullscreen && <FullscreenViewerControls exitRef={fullscreenExitRef}
@@ -735,8 +741,7 @@ export function ScreenStage({
       </div>
       {hasSource && unavailable && !pipKind &&
         <div className="screen-stage-recovery" role="status">{t('screen.recovering')}</div>}
-      {hasSource && !unavailable && improvingRoute && !pipKind &&
-        <span className="screen-stage-route-status" role="status">{t('screen.improvingRoute')}</span>}
+      {(!inlineHeader || isFullscreen) && routeStatus}
       {showPipStatus && <div className="screen-stage-pip-placeholder">
         <PictureInPicture2 size={38} strokeWidth={1.6} aria-hidden="true" />
         <p role="status">{t('screen.pipActive')}</p>
@@ -758,4 +763,5 @@ export function ScreenStage({
     {displayMessage && <p className="screen-stage-display-message" role="status">{displayMessage}</p>}
     {hasSource && !hideExtraPanels && children}
   </section>;
+  return <>{touchControls && sessionHeader}{stage}</>;
 }
