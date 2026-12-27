@@ -98,6 +98,16 @@ const MotionRoundTripSchema = Type.Object({
   p99Ms: DiagnosticDuration
 }, exact);
 
+const nativeEncoderErrorReasons = ['pipeline-error', 'helper-exited', 'local-connection-lost', 'sender-error',
+  'offer-timeout', 'ice-setup-error'] as const;
+export type NativeEncoderErrorReason = typeof nativeEncoderErrorReasons[number];
+
+/** Older diagnostic collectors reject an entire signaling frame on an unknown reason. */
+export function personalEncoderErrorReason(reason: string | undefined, includeStartupErrors: boolean): NativeEncoderErrorReason | undefined {
+  if (!includeStartupErrors && (reason === 'offer-timeout' || reason === 'ice-setup-error')) return 'sender-error';
+  return nativeEncoderErrorReasons.find(allowed => allowed === reason);
+}
+
 export const PersonalDiagnosticEventSchema = Type.Object({
   at: DiagnosticTimestamp,
   event: Type.Union(['session-start', 'session-ended', 'offer', 'answer', 'media-ready', 'media-route',
@@ -108,8 +118,7 @@ export const PersonalDiagnosticEventSchema = Type.Object({
   route: Type.Optional(Type.Union(['auto', 'p2p', 'turn', 'ipv4-direct', 'ipv6-direct'].map(name => Type.Literal(name)))),
   encoder: Type.Optional(Type.Union([Type.Literal('nvenc'), Type.Literal('browser')])),
   codec: Type.Optional(Type.Union(['av1', 'h265', 'h264'].map(name => Type.Literal(name)))),
-  reason: Type.Optional(Type.Union(['pipeline-error', 'helper-exited', 'local-connection-lost', 'sender-error']
-    .map(name => Type.Literal(name)))),
+  reason: Type.Optional(Type.Union(nativeEncoderErrorReasons.map(name => Type.Literal(name)))),
   secureCapture: Type.Optional(SecureCaptureDiagnosticSchema),
   motionApply: Type.Optional(MotionApplyDiagnosticSchema),
   motionRoundTrip: Type.Optional(MotionRoundTripSchema)
@@ -171,7 +180,7 @@ export const PersonalServerMessageSchema = Type.Union([
   Type.Object({ type: Type.Literal('punch'), ...session, message: P2pPunchUpdateSchema, transportTicket: Type.Optional(Type.Never()) }, exact),
   Type.Object({ type: Type.Literal('ready'), resumedSessionId: Type.Optional(PersonalIdSchema),
     diagnostics: Type.Optional(Type.Literal(true)), rtpLoss: Type.Optional(Type.Literal(true)),
-    ipv6Status: Type.Optional(Type.Literal(true)) }, exact),
+    ipv6Status: Type.Optional(Type.Literal(true)), nativeStartupErrors: Type.Optional(Type.Literal(true)) }, exact),
   Type.Object({ type: Type.Literal('session-network'), ...session,
     state: Type.Union([Type.Literal('reconnecting'), Type.Literal('resumed')]) }, exact),
   Type.Object({ type: Type.Literal('devices-changed') }, exact),

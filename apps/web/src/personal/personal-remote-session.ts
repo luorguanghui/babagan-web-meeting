@@ -1,5 +1,5 @@
 import type { ClientHostRequest, NativeCaptureVideoHeight, PersonalAccount, PersonalClientMessage, PersonalDevice, PersonalServerMessage, PersonalSession, PersonalSignal, P2pHandover } from '@meeting/contracts';
-import { PersonalDiagnosticEventSchema, PersonalPunchDiagnosticSchema, type PersonalDiagnostics } from '@meeting/contracts';
+import { PersonalDiagnosticEventSchema, PersonalPunchDiagnosticSchema, personalEncoderErrorReason, type PersonalDiagnostics } from '@meeting/contracts';
 import { Value } from '@sinclair/typebox/value';
 
 import type { ClientHost, HostRequestOptions } from '../client/host-bridge.js';
@@ -9,6 +9,7 @@ import type { NativeRtpVideoStats } from '../meeting/native-rtp-peer.js';
 import { createP2pShareController, type P2pShareController } from '../meeting/p2p-share-controller.js';
 import { P2pViewerController, type P2pViewerVideoStatsSource, type ViewerP2pState, type ViewerTurnSwitchState } from '../meeting/p2p-viewer-controller.js';
 import { readRtpVideoEncoder } from '../meeting/native-screen-sdp.js';
+import { singleVideoCodec } from '../meeting/screen-video-decoding.js';
 import { readRecoveryRoute } from '../meeting/p2p-ice.js';
 import { RemoteControlHost } from '../meeting/remote-control-host.js';
 import { REMOTE_CONTROL_RETRY_DELAY_MS } from '../meeting/remote-control-protocol.js';
@@ -125,10 +126,11 @@ export class PersonalRemoteSession {
     this.scheduleIceRefresh();
   }
 
-  diagnostics(final: boolean, includeIPv6Status = false): PersonalDiagnostics {
+  diagnostics(final: boolean, includeIPv6Status = false, includeStartupErrors = false): PersonalDiagnostics {
     const events = this.log.getSnapshot().flatMap(({ at, event, generation, route, encoder, codec, reason, secureCapture, motionApply, motionRoundTrip }) => {
+      const wireReason = event === 'native-encoder-error' && personalEncoderErrorReason(reason, includeStartupErrors);
       const entry = { at: Date.parse(at), event, generation, route, encoder, codec,
-        ...(event === 'native-encoder-error' && reason ? { reason } : {}),
+        ...(wireReason ? { reason: wireReason } : {}),
         ...(secureCapture ? { secureCapture } : {}), ...(motionApply ? { motionApply } : {}),
         ...(motionRoundTrip ? { motionRoundTrip } : {}) };
       return Value.Check(PersonalDiagnosticEventSchema, entry) ? [entry] : [];
@@ -140,7 +142,7 @@ export class PersonalRemoteSession {
       const fields = stage === 'round' && /^([a-z-]+) IPv([46]) #([1-3])(?: · STUN local ([1-8])\/([1-8]), peer ([1-8])\/([1-8]))?$/.exec(detail ?? '');
       const withDetails = fields ? { ...entry, mode: fields[1], family: Number(fields[2]), round: Number(fields[3]),
         ...(fields[4] && { localSamples: Number(fields[4]), localPorts: Number(fields[5]), peerSamples: Number(fields[6]), peerPorts: Number(fields[7]) }) }
-        : stage === 'fallback' ? { ...entry, reason: detail } : entry;
+        : stage === 'fallback' ? { ...entry, reason: detail === 'media-preflight-timeout' ? 'preflight-timeout' : detail } : entry;
       if (Value.Check(PersonalPunchDiagnosticSchema, withDetails)) return [withDetails];
       return Value.Check(PersonalPunchDiagnosticSchema, entry) ? [entry] : [];
     }).slice(-24);
@@ -384,7 +386,8 @@ export class PersonalRemoteSession {
 
   private logDescription(message: PersonalDescription, direction: 'sent' | 'received' | 'send-failed'): void {
     this.log.record(message.type, { direction, route: readRecoveryRoute(message.sdp),
-      encoder: readRtpVideoEncoder(message.sdp), generation: message.generation });
+      encoder: readRtpVideoEncoder(message.sdp), codec: singleVideoCodec(message.sdp, message.type === 'offer'),
+      generation: message.generation });
   }
 
   private logHandover(handover: P2pHandover, direction: 'sent' | 'received' | 'send-failed'): void {

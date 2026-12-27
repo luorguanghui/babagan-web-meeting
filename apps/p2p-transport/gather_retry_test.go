@@ -43,6 +43,9 @@ func TestFreshIPv4RetryExchangesASecondWitnessedSocket(t *testing.T) {
 	x.cmd.Witness = &witness{URL: "stun:" + server.LocalAddr().String(), Token: "local-witness-ticket"}
 	for _, round := range []int{0, 2, 3} {
 		x.cmd.RetryRound = round
+		if round == 3 {
+			x.cmd.Witness.IPv4URL = x.cmd.Witness.URL
+		}
 		groups, _ := x.gather(x.ctx)
 		want := 1
 		if round != 0 {
@@ -58,6 +61,12 @@ func TestFreshIPv4RetryExchangesASecondWitnessedSocket(t *testing.T) {
 		}
 		if round != 0 {
 			a, b := groups[0], groups[1]
+			if round == 2 && b.ProofPort != 0 {
+				t.Fatal("sent a proof port to a legacy coordinator")
+			}
+			if round == 3 && (b.ProofPort != b.Samples[0].Port || classify(b.group).kind != cone) {
+				t.Fatal("lost the verified source port on the single-sample retry")
+			}
 			if a.socket == b.socket || a.ID == b.ID || !validGroups([]group{a.group, b.group}, 1, true) {
 				t.Fatal("retry did not produce a distinct candidate")
 			}

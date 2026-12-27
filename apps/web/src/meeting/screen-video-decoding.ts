@@ -1,3 +1,4 @@
+import { NATIVE_VIDEO_CODECS } from '@meeting/contracts';
 import { hasActiveMedia } from './native-screen-sdp.js';
 import { screenShareQualityPresets } from './screen-share.js';
 
@@ -20,9 +21,8 @@ export async function supportsHevcWebCodecs(level: number | undefined): Promise<
   }
 }
 
-/** The local answer identifies the codec profiles that are actually common to both peers. */
-function answeredVideoFormats(sdp: string): Pick<RTCRtpCodec, 'mimeType' | 'sdpFmtpLine'>[] {
-  if (!hasActiveMedia(sdp, 'video')) return [];
+function activeVideoFormats(sdp: string, offer = false): Pick<RTCRtpCodec, 'mimeType' | 'sdpFmtpLine'>[] {
+  if (!hasActiveMedia(sdp, 'video', offer)) return [];
   const section = sdp.split(/\r?\nm=/).find(part => part.startsWith('video '));
   if (!section) return [];
   const [media, ...attributes] = section.split(/\r?\n/);
@@ -33,6 +33,13 @@ function answeredVideoFormats(sdp: string): Pick<RTCRtpCodec, 'mimeType' | 'sdpF
     const prefix = `a=fmtp:${mapping[1]} `;
     return [{ mimeType: `video/${mapping[2]}`, sdpFmtpLine: attributes.find(value => value.startsWith(prefix))?.slice(prefix.length) }];
   });
+}
+
+/** A browser may advertise several choices. Only log a codec if the SDP is unambiguous. */
+export function singleVideoCodec(sdp: string, offer: boolean) {
+  const formats = new Set(activeVideoFormats(sdp, offer).map(({ mimeType }) => mimeType.toLowerCase())
+    .filter(type => av1Codec.test(type) || compatibleCodec.test(type)));
+  if (formats.size === 1) return NATIVE_VIDEO_CODECS.find(codec => formats.has('video/' + codec));
 }
 
 async function canDecodeAv1Efficiently(av1: Pick<RTCRtpCodec, 'mimeType' | 'sdpFmtpLine'>): Promise<boolean> {
@@ -58,7 +65,7 @@ export async function preferEfficientAv1Decoding(
   pc: RTCPeerConnection, answer: RTCSessionDescriptionInit, canRetryNativeCodec: boolean, isCurrent: () => boolean
 ): Promise<RTCSessionDescriptionInit> {
   if (!answer.sdp || !isCurrent()) return answer;
-  const formats = answeredVideoFormats(answer.sdp);
+  const formats = activeVideoFormats(answer.sdp);
   const av1 = formats.find(codec => av1Codec.test(codec.mimeType));
   if (!av1 || (!canRetryNativeCodec && !formats.some(codec => compatibleCodec.test(codec.mimeType)))) return answer;
 
@@ -76,7 +83,7 @@ export async function preferEfficientAv1Decoding(
   try {
     const preferred = await pc.createAnswer();
     if (preferred.sdp) {
-      const negotiated = answeredVideoFormats(preferred.sdp);
+      const negotiated = activeVideoFormats(preferred.sdp);
       if (negotiated.some(codec => compatibleCodec.test(codec.mimeType))
         && !negotiated.some(codec => av1Codec.test(codec.mimeType))) return preferred;
       if (canRetryNativeCodec && !hasActiveMedia(preferred.sdp, 'video')) return preferred;

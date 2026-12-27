@@ -151,6 +151,30 @@ describe('personal device API and signaling', () => {
     }
   });
 
+  it.each([true, false])('negotiates bounded native startup error reports (host requested: %s)', async requested => {
+    const owner = await fixture.login();
+    const host = await fixture.connect(owner, 'windows', true, deviceKey(), false, false, false, false, true,
+      undefined, false, false, requested);
+    const viewer = await fixture.connect(owner, 'android', false, deviceKey(), false, false, false, false, true);
+    expect(host.ready).toEqual({ type: 'ready', diagnostics: true, ...(requested && { nativeStartupErrors: true }) });
+    expect(viewer.ready).toEqual({ type: 'ready', diagnostics: true });
+    const { host: { sessionId } } = await startPersonalSession(host, viewer);
+    const logged = vi.spyOn(fixture.app.log, 'info');
+    const events = ['offer-timeout', 'ice-setup-error', 'pipeline-error'].map(reason =>
+      ({ at: initialTime, event: 'native-encoder-error', codec: 'av1', reason }));
+    const batch = { type: 'diagnostics', sessionId, final: false, events, punch: [] };
+    host.send(batch);
+    const legacy = events.map(entry => entry.reason === 'pipeline-error' ? entry : { ...entry, reason: 'sender-error' });
+    await vi.waitFor(() => expect(logged).toHaveBeenCalledWith(expect.objectContaining({
+      event: 'personal_remote_diagnostics', role: 'host', sessionId, events: requested ? events : legacy
+    }), expect.any(String)));
+
+    // No arbitrary helper messages, even if the capability has been negotiated.
+    host.send({ ...batch, final: true, events: [{ ...events[0], reason: 'raw helper details' }] });
+    expect(await host.closed).toBe(1008);
+    expect(JSON.stringify(logged.mock.calls)).not.toContain('raw helper details');
+  });
+
   it('accepts opt-in diagnostics from both devices, including the final report after the session closes', async () => {
     const owner = await fixture.login();
     const host = await fixture.connect(owner, 'windows', true, deviceKey(), false, false, false, false, true, undefined, true, true);
@@ -790,7 +814,8 @@ async function createFixture() {
   }
 
   async function open(cookie?: string, requestOrigin: string | null = origin, punch = false, handover = false, qualityHandover = false,
-    resume = false, diagnostics = false, hevc?: { send?: boolean; receive?: boolean }, rtpLoss = false, ipv6Status = false) {
+    resume = false, diagnostics = false, hevc?: { send?: boolean; receive?: boolean }, rtpLoss = false, ipv6Status = false,
+    nativeStartupErrors = false) {
     const messages: PersonalServerMessage[] = [];
     const url = new URL('/api/v1/personal/signal', 'ws://127.0.0.1:' + port);
     if (punch) url.searchParams.set('punch', '1');
@@ -800,6 +825,7 @@ async function createFixture() {
     if (diagnostics) url.searchParams.set('diagnostics', '1');
     if (rtpLoss) url.searchParams.set('rtp-loss', '1');
     if (ipv6Status) url.searchParams.set('ipv6-status', '1');
+    if (nativeStartupErrors) url.searchParams.set('native-startup-errors', '1');
     if (hevc?.send) url.searchParams.set('hevc-dc-send', '1');
     if (hevc?.receive) url.searchParams.set('hevc-dc-receive', '1');
     const socket = new WebSocket(url, {
@@ -841,9 +867,10 @@ async function createFixture() {
     },
     async connect(owner: SignedIn, platform: PersonalDevice['platform'], acceptsControl = platform === 'windows', key = deviceKey(),
       punch = false, handover = false, qualityHandover = false, resume = false, diagnostics = false,
-      hevc?: { send?: boolean; receive?: boolean }, rtpLoss = false, ipv6Status = false) {
+      hevc?: { send?: boolean; receive?: boolean }, rtpLoss = false, ipv6Status = false, nativeStartupErrors = false) {
       const enrolled = await device(owner, platform, key);
-      const connection = await open(owner.cookie, origin, punch, handover, qualityHandover, resume, diagnostics, hevc, rtpLoss, ipv6Status);
+      const connection = await open(owner.cookie, origin, punch, handover, qualityHandover, resume, diagnostics,
+        hevc, rtpLoss, ipv6Status, nativeStartupErrors);
       connection.send({ type: 'hello', deviceId: enrolled.id, key, acceptsControl });
       const ready = await connection.next('ready');
       return { ...connection, device: enrolled, key, ready };

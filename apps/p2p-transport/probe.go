@@ -272,7 +272,7 @@ func (s *session) run() {
 		return
 	}
 	if s.ctx.Err() == nil {
-		s.end("probe-budget-or-timeout")
+		s.end(s.probeEndReason())
 	}
 }
 
@@ -354,6 +354,47 @@ func stableTargets(pairs []pair, current pair) []netip.AddrPort {
 	return targets
 }
 
+// A peer can reach different destinations through different public IPs.
+// The IP seen by the first reflector need not be the one used towards us.
+// Split one birthday budget across the peer's verified changing exits,
+// retaining the ordered prediction phase and the original source socket.
+func probeTargets(pairs []pair, current pair, a action) []netip.AddrPort {
+	exits := []group{current.remote}
+	switch a.mode {
+	case "mixed-birthday", "both-random-birthday", "cone-birthday-send":
+		seen := map[string]bool{current.remote.Samples[0].IP: true}
+		for _, p := range pairs {
+			ip := p.remote.Samples[0].IP
+			if p.local.socket == current.local.socket && p.remote.Family == 4 && !seen[ip] && classify(p.remote).kind >= linear {
+				seen[ip] = true
+				exits = append(exits, p.remote)
+			}
+		}
+	}
+	lists := make([][]uint16, len(exits))
+	ips := make([]netip.Addr, len(exits))
+	longest := 0
+	for i, g := range exits {
+		plan := a
+		plan.guesses = a.guesses / len(exits)
+		if i < a.guesses%len(exits) {
+			plan.guesses++
+		}
+		ips[i] = netip.MustParseAddr(g.Samples[0].IP)
+		lists[i] = destinations(g, plan)
+		longest = max(longest, len(lists[i]))
+	}
+	var targets []netip.AddrPort
+	for i := 0; i < longest; i++ {
+		for j, ports := range lists {
+			if i < len(ports) {
+				targets = append(targets, netip.AddrPortFrom(ips[j], ports[i]))
+			}
+		}
+	}
+	return targets
+}
+
 func (x *exchange) loop(pairs []pair) bool {
 	const cycle = 20 * time.Second
 	const ipv6Lead = 1500 * time.Millisecond
@@ -377,7 +418,7 @@ func (x *exchange) loop(pairs []pair) bool {
 	var v6Index, v4Index, checks int
 	var sockets []*net.UDPConn
 	var stable []netip.AddrPort
-	var ports []uint16
+	var targets []netip.AddrPort
 	var current pair
 	var mode string
 	var n int
@@ -487,7 +528,7 @@ func (x *exchange) loop(pairs []pair) bool {
 				}
 				current = p
 				mode = a.mode
-				ports = destinations(p.remote, a)
+				targets = probeTargets(backup, p, a)
 				stable = nil
 				if ipv4 && a.fan > 0 && r.kind == cone {
 					stable = stableTargets(backup, p)
@@ -522,7 +563,7 @@ func (x *exchange) loop(pairs []pair) bool {
 				x.recheckAt = now.Add(240 * time.Millisecond)
 				continue
 			}
-			if elapsed < a.pause || len(ports) == 0 {
+			if elapsed < a.pause || len(targets) == 0 {
 				continue
 			}
 			if !ipv4 {
@@ -541,7 +582,7 @@ func (x *exchange) loop(pairs []pair) bool {
 				continue
 			}
 			if (a.mode == "observed" && len(v4Paths) > 1 && checks%2 == 0) ||
-				(checks%8 == 4 && (a.mode != "both-linear" || n >= len(ports))) {
+				(checks%8 == 4 && (a.mode != "both-linear" || n >= len(targets))) {
 				if x.send(v4Paths[v4Index%len(v4Paths)], ask, nonce{}) {
 					v4Index++
 				}
@@ -553,7 +594,7 @@ func (x *exchange) loop(pairs []pair) bool {
 					x.listen(c)
 				}
 			}
-			target := netip.AddrPortFrom(netip.MustParseAddr(p.remote.Samples[0].IP), ports[(n/len(sockets))%len(ports)])
+			target := targets[(n/len(sockets))%len(targets)]
 			if len(stable) > 1 {
 				target = stable[(n%len(sockets)+n/len(sockets))%len(stable)]
 			}

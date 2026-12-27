@@ -30,8 +30,33 @@ it('shows a failed probe with its generation and no media-switch label', () => {
     punch={{ history: () => rows, subscribe: () => () => {} }} /></LanguageProvider>);
   expect(screen.getByText('P2P 连接记录')).toBeInTheDocument();
   expect(screen.getByText(/没有可用的 IPv6 源地址/)).toBeInTheDocument();
+  expect(screen.getByText(/媒体预检超时/)).toBeInTheDocument();
   expect(screen.getByLabelText('P2P JSON')).toHaveValue(JSON.stringify(rows, null, 2));
   expect(screen.queryByText('打洞线路承载视频')).not.toBeInTheDocument();
+});
+
+it.each([
+  ['zh-CN', '样本数/不同公网端口数', '探测超时', '发包额度已用尽', '继续使用中继', '超时或发包额度用尽'],
+  ['en', 'samples/distinct public ports', 'Probe timed out', 'Packet budget exhausted', 'Relay retained', 'Timeout or packet budget exhausted']
+] as const)('explains STUN counts and probe outcomes in %s without changing the raw history', (locale, counts, ...outcomes) => {
+  const base = { at: 1000, id: 'viewer-session', peer: 'Bob', generation: 'share-3' };
+  const detail = 'both-linear IPv4 #1 · STUN local 5/5, peer 3/3';
+  const reasons = ['probe-timeout', 'probe-packet-budget-exhausted', 'round-finished', 'probe-budget-or-timeout'];
+  const rows: PunchRecord[] = [
+    { ...base, stage: 'round', detail },
+    ...reasons.map(reason => ({ ...base, stage: 'fallback' as const, detail: reason }))
+  ];
+  const { container } = render(<LanguageProvider initialLocale={locale}><WebRtcStatsPanel embedded mode="turn" requestedCodec="auto"
+    punch={{ history: () => rows, subscribe: () => () => {} }} /></LanguageProvider>);
+  expect(screen.getByText(counts, { exact: false })).toBeInTheDocument();
+  const items = container.querySelectorAll('li');
+  expect(items[0]).toHaveTextContent(detail);
+  expect(items[0]).toHaveTextContent(locale === 'en' ? 'Trying predicted ports' : '先预测下一批端口');
+  reasons.forEach((reason, i) => {
+    expect(items[i + 1]).toHaveTextContent(reason);
+    expect(items[i + 1]).toHaveTextContent(outcomes[i]);
+  });
+  expect(screen.getByLabelText('P2P JSON')).toHaveValue(JSON.stringify(rows, null, 2));
 });
 
 it.each(['windows', undefined, 'android'] as const)('keeps mobile retransmission rows off the desktop (%s)', platform => {

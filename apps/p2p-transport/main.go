@@ -36,6 +36,12 @@ type command struct {
 	Groups          []group          `json:"groups"`
 }
 type event map[string]any
+
+const (
+	sessionPacketLimit = 6200
+	hostMinuteLimit    = 9000
+)
+
 type host struct {
 	mu                     sync.Mutex
 	sessions               map[string]*session
@@ -80,7 +86,7 @@ func (h *host) permit(s *session, handshake bool) bool {
 	if handshake {
 		limit += 8
 	} // leave a bounded reserve for replies to authenticated peers
-	if h.packets >= 200 || h.minutePackets >= 9000 || s.packets >= limit || s.total >= 6200 {
+	if h.packets >= 200 || h.minutePackets >= hostMinuteLimit || s.packets >= limit || s.total >= sessionPacketLimit {
 		return false
 	}
 	h.packets++
@@ -89,6 +95,19 @@ func (h *host) permit(s *session, handshake bool) bool {
 	s.total++
 	return true
 }
+
+// Per-second pacing is transient. Only report exhaustion if a cumulative
+// limit still prevents sending when the final probe window ends.
+func (s *session) probeEndReason() string {
+	h := s.host
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if s.total >= sessionPacketLimit || (h.minute == time.Now().Unix()/60 && h.minutePackets >= hostMinuteLimit) {
+		return "probe-packet-budget-exhausted"
+	}
+	return "probe-timeout"
+}
+
 func (s *session) bind(ip netip.Addr) *net.UDPConn {
 	return s.bindUDP(ip, false)
 }

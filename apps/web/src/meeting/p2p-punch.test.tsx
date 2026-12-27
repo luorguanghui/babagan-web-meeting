@@ -331,6 +331,28 @@ describe('meeting native ICE adapter', () => {
       coordinator.close();
     } finally { vi.useRealTimers(); }
   });
+  it.each(['media-preflight-timeout', 'probe-timeout', 'probe-packet-budget-exhausted'])(
+    'preserves the original native reason %s in local history', async reason => {
+      vi.useFakeTimers();
+      let receive!: (event: ClientHostEvent) => void;
+      const host = {
+        platform: 'windows', request: vi.fn().mockResolvedValue({ ok: true }),
+        subscribe: (listener: typeof receive) => { receive = listener; return () => {}; }
+      } as unknown as ClientHost;
+      const coordinator = new PunchCoordinator('bob', () => host, vi.fn());
+      try {
+        coordinator.register('alice', 'g', 'viewer', sdp('ours'), {
+          inspect: async () => ({ path: 'relay' }), add: vi.fn()
+        }, false, sdp('theirs'));
+        coordinator.receive(start);
+        await vi.advanceTimersByTimeAsync(700);
+        receive({ v: 1, event: 'p2p.event', data: { id: binding.sessionId, event: 'closed', reason } });
+        expect(coordinator.history().at(-1)).toMatchObject({ stage: 'fallback', detail: reason });
+      } finally {
+        coordinator.close();
+        vi.useRealTimers();
+      }
+    });
   it('does not claim video or control until the selected route and both media counters advance', async () => {
     vi.useFakeTimers();
     try {

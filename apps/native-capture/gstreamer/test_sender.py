@@ -1,5 +1,6 @@
 import io
 import struct
+import threading
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
@@ -531,6 +532,62 @@ class SenderProtocolTest(unittest.TestCase):
         self.assertEqual([str(ip) for ip in sender._select_windows_unicast(candidates)], [
             '192.168.1.2', '2606:4700:41:a:54d2:3eab:9:10', '2606:4700:41:b::2', 'fd00:89::4',
         ])
+
+    def test_ice_binding_failure_is_reported_before_any_encoder_starts(self):
+        active = sender.Sender((Mock(), Mock(), Mock(), Mock(), Mock()), Mock())
+        active.make = Mock()
+        active.create_offer = Mock()
+        with (patch.object(sender, '_discover_windows_physical_ips', return_value=(['10.0.0.1'], ['10.0.0.1'], {4})),
+              patch.object(sender, 'configure_nice_local_addresses', return_value=0),
+              patch.object(sender.gpu_video, 'create') as encoder):
+            active.start({'width': 160, 'height': 90, 'frameRate': 60, 'codec': 'av1',
+                          'maxBitrate': 8_000_000, 'remoteControl': True, 'gpu': {'monitorHandle': '1'}})
+        active.events.emit.assert_called_once_with('error', message='Native RTP ICE setup failed.')
+        active.loop.quit.assert_called_once()
+        encoder.assert_not_called()
+        active.create_offer.assert_not_called()
+
+    def test_slow_ice_dns_cannot_block_other_hosts_or_replace_a_working_literal(self):
+        peer = Mock()
+        release, finished = threading.Event(), threading.Event()
+        def lookup(host, **_):
+            if host == 'slow.test':
+                release.wait(2)
+                finished.set()
+                return sender.IceHostResolution(('47.110.43.33',), frozenset({4}))
+            return sender.IceHostResolution(('2606:4700:41::1',), frozenset({6}))
+
+        ips = ['192.168.1.2', '2606:4700:41::2']
+        servers = [{'urls': ['stun:slow.test:3478', 'stun:1.2.3.4:3478', 'stun:fast.test:3478',
+                             'turn:slow.test:3478?transport=udp', 'turns:tls.test:5349?transport=tcp'],
+                    'username': 'u', 'credential': 'p'}]
+        try:
+            with (patch.object(sender, '_ICE_DNS_BUDGET_SECONDS', 0.2),
+                  patch.object(sender, '_discover_windows_physical_ips', return_value=(ips[:1], ips, {4, 6})),
+                  patch.object(sender, 'configure_nice_local_addresses', return_value=2) as bind,
+                  patch.object(sender, 'resolve_ice_hostname', side_effect=lookup) as resolve):
+                sender.configure_ice_servers(peer, servers)
+                self.assertFalse(finished.is_set())
+                self.assertCountEqual([c.args[0] for c in resolve.call_args_list], ['slow.test', 'fast.test'])
+                peer.set_property.assert_called_once_with('stun-server', 'stun://1.2.3.4:3478')
+                self.assertEqual(bind.call_args.kwargs['extra_stun'], ('2606:4700:41::1', 3478))
+                self.assertEqual(peer.emit.call_args_list, [
+                    call('add-turn-server', 'turn://u:p@slow.test:3478?transport=udp'),
+                    call('add-turn-server', 'turns://u:p@tls.test:5349?transport=tcp'),
+                ])
+        finally:
+            release.set()
+            self.assertTrue(finished.wait(2))
+
+    def test_dns_expiry_does_not_launch_more_network_requests(self):
+        udp_query, doh_query = Mock(), Mock()
+        result = sender.resolve_ice_hostname(
+            'slow.test', deadline=0, getaddrinfo_fn=Mock(side_effect=OSError()),
+            udp_query_fn=udp_query, doh_query_fn=doh_query,
+        )
+        self.assertEqual(result, sender.IceHostResolution((), frozenset()))
+        udp_query.assert_not_called()
+        doh_query.assert_not_called()
 
     def test_healthy_aaaa_never_invokes_an_ipv4_dns_fallback(self):
         udp_query, doh_query = Mock(), Mock()

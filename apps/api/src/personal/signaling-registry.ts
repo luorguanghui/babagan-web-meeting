@@ -2,7 +2,7 @@ import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 
 import type { WebSocket } from '@fastify/websocket';
 import {
-  P2P_MESSAGE_MAX_BYTES, PersonalClientMessageSchema, rtpLossCountsConsistent,
+  P2P_MESSAGE_MAX_BYTES, PersonalClientMessageSchema, personalEncoderErrorReason, rtpLossCountsConsistent,
   type PersonalClientMessage, type PersonalDevice, type PersonalDiagnostics, type PersonalServerMessage, type VerifyPersonalHost,
   type P2pPunchGroup, type P2pPunchServerMessage, type VerifyPersonalTransport
 } from '@meeting/contracts';
@@ -27,6 +27,7 @@ interface Connection {
   diagnosticsRequested: boolean;
   rtpLossRequested: boolean;
   ipv6StatusRequested: boolean;
+  nativeStartupErrorsRequested: boolean;
   diagnosticReport?: { sessionId: string; sentAt: number; final: boolean };
   endedDiagnostic?: { sessionId: string; role: 'host' | 'viewer'; until: number };
   detachedUntil?: number;
@@ -147,11 +148,11 @@ export class PersonalSignalingRegistry {
 
   attach(socket: WebSocket, auth: AccountSession, punchRequested = false, observedIp?: string,
     handoverRequested = false, qualityHandoverRequested = false, resumeRequested = false, diagnosticsRequested = false,
-    rtpLossRequested = false, ipv6StatusRequested = false): void {
+    rtpLossRequested = false, ipv6StatusRequested = false, nativeStartupErrorsRequested = false): void {
     const now = this.accounts.clock.now();
     const connection: Connection = {
       socket, auth, acceptsControl: false, punchRequested, observedIp, handoverRequested, qualityHandoverRequested, resumeRequested,
-      ipv6StatusRequested, helloDeadline: now + messageWindowMs, nextPingAt: now + pingIntervalMs,
+      ipv6StatusRequested, nativeStartupErrorsRequested, helloDeadline: now + messageWindowMs, nextPingAt: now + pingIntervalMs,
       waitingForPong: false, windowStartedAt: now, messageCount: 0, diagnosticsRequested, rtpLossRequested
     };
     socket.on('error', () => this.disconnect(connection));
@@ -362,7 +363,8 @@ export class PersonalSignalingRegistry {
     this.devices.set(device.id, connection);
     this.send(connection, { type: 'ready', ...(canResume && { resumedSessionId: session.id }),
       ...(connection.diagnosticsRequested && { diagnostics: true, ...(connection.rtpLossRequested && { rtpLoss: true }),
-        ...(connection.ipv6StatusRequested && { ipv6Status: true }) }) });
+        ...(connection.ipv6StatusRequested && { ipv6Status: true }),
+        ...(connection.nativeStartupErrorsRequested && { nativeStartupErrors: true }) }) });
     if (canResume && this.sockets.has(session.host) && this.sockets.has(session.viewer)) {
       if (session.locked) this.send(session.viewer, { type: 'desktop-lock', sessionId: session.id, locked: true });
       for (const member of [session.host, session.viewer]) {
@@ -446,7 +448,7 @@ export class PersonalSignalingRegistry {
 
   private recordDiagnostics(connection: Connection, report: PersonalDiagnostics, now: number): void {
     if (!connection.diagnosticsRequested || !connection.device || !this.isBoundToAccount(connection, this.accountId(connection))) return;
-    const { sessionId, events, final } = report;
+    const { sessionId, final } = report;
     const punch = report.punch.map(({ ipv6Status, ...entry }) =>
       connection.ipv6StatusRequested && entry.stage === 'sampling' && ipv6Status ? { ...entry, ipv6Status } : entry);
     const session = connection.session;
@@ -454,6 +456,11 @@ export class PersonalSignalingRegistry {
     const role = session?.id === sessionId ? (session.host === connection ? 'host' : 'viewer')
       : final && ended?.sessionId === sessionId && now < ended.until ? ended.role : undefined;
     if (!role) return;
+    const events = report.events.map(({ reason, ...entry }) => {
+      const allowed = entry.event === 'native-encoder-error'
+        && personalEncoderErrorReason(reason, role === 'host' && connection.nativeStartupErrorsRequested);
+      return allowed ? { ...entry, reason: allowed } : entry;
+    });
     const rtpLossWindows = role === 'host' && connection.rtpLossRequested
       ? report.rtpLossWindows?.filter(rtpLossCountsConsistent) : undefined;
     if (!events.length && !punch.length && !rtpLossWindows?.length) return;

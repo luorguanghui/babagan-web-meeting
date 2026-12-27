@@ -117,6 +117,24 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+it('records individual codec offers and answers by generation without guessing from a browser preference list', async () => {
+  const { session } = viewerSession();
+  try {
+    const generation = 'share-' + 'a'.repeat(32) + '-1';
+    const sdp = nativeOffer.replace('H264', 'AV1').replace('SAVPF 96', 'SAVPF 96 97')
+      + 'a=rtpmap:97 rtx/90000\r\na=rtpmap:98 H264/90000\r\n';
+    await session.receive({ type: 'offer', sessionId, generation, sdp });
+    const next = 'share-' + 'a'.repeat(32) + '-2';
+    await session.receive({ type: 'offer', sessionId, generation: next,
+      sdp: sdp.replace('SAVPF 96 97', 'SAVPF 96 97 98').replace('nvenc', 'browser') });
+    const events = session.diagnostics(false).events;
+    expect(events).toContainEqual(expect.objectContaining({ event: 'offer', generation, codec: 'av1' }));
+    expect(events).toContainEqual(expect.objectContaining({ event: 'answer', generation: next, codec: 'h264' }));
+    expect(events.find(item => item.event === 'offer' && item.generation === next)?.codec).toBeUndefined();
+    expect(session.log.toJson()).not.toContain('a=ice-pwd');
+  } finally { session.close(); }
+});
+
 it('keeps NVENC RTP playback and input when a legacy HEVC media channel is opened', async () => {
   const { session, offer, present } = viewerSession();
   try {
@@ -158,6 +176,8 @@ it('reports only a negotiated IPv6 status and keeps samples off the diagnostic c
     expect(send).toHaveBeenCalledWith(expect.objectContaining({
       type: 'punch', message: expect.not.objectContaining({ ipv6Status: expect.anything() })
     }));
+    listener?.({ v: 1, event: 'p2p.event', data: { id, event: 'closed', reason: 'media-preflight-timeout' } });
+    expect(session.diagnostics(false).punch.at(-1)).toMatchObject({ stage: 'fallback', reason: 'preflight-timeout' });
   } finally { session.close(); }
 });
 

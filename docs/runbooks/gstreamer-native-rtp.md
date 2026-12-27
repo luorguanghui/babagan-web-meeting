@@ -51,6 +51,16 @@ GStreamer 通过对应的 RTP payloader 和 `webrtcbin` 发送标准媒体轨。
 
 共享端选择 HEVC 优先且采集助手支持 HEVC 数据通道时，拒绝 H.265 RTP 的 Windows 观看端可在 WebCodecs 能力检查通过后请求该通道。NVENC 使用原有已授权的屏幕，只有该观看者的视频改走 WebRTC 数据通道，电脑声音走同一连接的 Opus RTP。数据通道直连从不超过 4 Mbps 的发送预算起步，再按接收反馈和发送队列调节，总码率受共享设置限制。编码或解码失败、持续丢失动态画面时继续尝试 H.264 或其他剩余的编码。验收时对照两端的 `actualVideo`，它会记录 `H265`、`nvenc` 和 `webrtc-datachannel`。
 
+## 个人远控的编码重试
+
+按 `generation` 对照受控端的启动、offer、answer 和观看端的 `media-route`。若首次 offer 之前已报错，对端当时尚未收到该轮编码提议。每次只有唯一可识别的主视频编码时才从 SDP 记录 `codec`，多个候选时以实际接收统计为准。切换为 TURN 本身不会修改原生编码偏好。
+
+Windows 发送和接收的 ICE 域名预解析最多并行处理 4 个域名，共用 2 秒。超时保留原始域名供 libnice 解析。未能绑定允许的物理网卡时，发送端在启动编码器前报告 ICE 初始化失败。原生助手的 offer 超时仍是 8 秒。
+
+个人设备主连接在发出 offer 前遇到助手超时、ICE 初始化失败或本地连接中断，优先沿用当前编码。一次启动最多尝试 3 次，共用 30 秒，剩余时间不足 8 秒不会再启动同一轮重试。若一直失败，仍可进入浏览器回退。缺少 answer、ICE 刚连通或重连不再直接触发下一编码。明确拒绝、编码管线失败，或已收到 answer 且连续连通至少 8 秒仍没有画面确认时，保留原有兼容处理。
+
+Web 请求 `native-startup-errors=1` 且 API 在 `ready` 中回应 `nativeStartupErrors` 后，可在受控端 `personal_remote_diagnostics` 中区分 `offer-timeout` 和 `ice-setup-error`。旧版只能记录 `sender-error`，不能据此认定编码器或 DNS 单独导致失败。
+
 ## 码率恢复与诊断
 
 Windows 原生 RTP 远控发送端以 2 秒为固定窗口，按原始视频 `video`、RS-FEC 校验包 `fec` 和视频重传包 `rtx` 记录 `sent`、`lost` 和 `unknown`。发送数在 RTP 交给传输层时累计。丢失数来自接收端 TWCC 反馈，窗口结束后预留 1 秒收集反馈。到期仍未反馈的发送包计为 `unknown`。当 `sent > unknown` 时，按 `lost / (sent - unknown)` 统计已知包的丢失率。没有已知反馈时标为不可用，同时保留反馈覆盖率。没有发出该类包时三个计数均为零。

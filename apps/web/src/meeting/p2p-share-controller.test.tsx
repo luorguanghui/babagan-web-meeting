@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   NATIVE_RTP_PROTOCOL,
   P2P_ICE_DISCONNECT_TIMEOUT_MS,
+  P2P_ICE_NEGOTIATION_MAX_MS,
   P2P_ICE_NEGOTIATION_TIMEOUT_MS,
   type NativeVideoCodec,
   type P2pScreenBitrate
@@ -21,6 +22,7 @@ import {
   computeResolutionScale,
   configureOpusSdp,
   createP2pShareController,
+  type NativeEncodingDiagnostic,
   type P2pShareOptions,
   type P2pShareSignaling,
   type ViewerSessionState
@@ -289,6 +291,7 @@ function makeHarness(options: {
   turnCredentialsExpiresAt?: number;
   isRemoteControlEngaged?: (peer: RTCPeerConnection) => boolean;
   allowRelayedControl?: boolean;
+  onNativeEncoding?: (diagnostic: NativeEncodingDiagnostic) => void;
 } = {}) {
   const signaling: P2pShareSignaling = { sendOffer: vi.fn(), sendIce: vi.fn(), sendBye: vi.fn() };
   const onViewerFallback = vi.fn();
@@ -308,6 +311,7 @@ function makeHarness(options: {
     signaling,
     iceTransportPolicy: options.iceTransportPolicy,
     allowRelayedControl: options.allowRelayedControl,
+    onNativeEncoding: options.onNativeEncoding,
     createPeerConnection: (servers) => {
       const pc = new FakeRTCPeerConnection({ iceServers: servers });
       options.onPcCreated?.(pc);
@@ -1116,6 +1120,43 @@ describe('p2p share controller', () => {
     } finally { await controller.stop(); binding.mockRestore(); }
   });
 
+  it.each(['no-answer', 'late-ice', 'ice-reconnected'] as const)(
+    'keeps the personal AV1 preference across a network retry and TURN handover (%s)', async failure => {
+      const { binding, sockets } = mockNativeRtp(undefined, undefined, undefined, ['h264', 'av1']);
+      const { controller, signaling } = makeHarness({ allowRelayedControl: true });
+      signaling.supportsHandover = () => true;
+      const { identity } = viewers[0];
+      try {
+        await controller.start(makeStream(true, false), nativeShareOptions, [viewers[0]]);
+        const first = sockets[0];
+        first.open();
+        first.receive({ type: 'offer', sdp: mediaSdp });
+        const generation = vi.mocked(signaling.sendOffer).mock.lastCall![2]!;
+        if (failure === 'no-answer') {
+          await vi.advanceTimersByTimeAsync(P2P_ICE_NEGOTIATION_MAX_MS);
+        } else {
+          await controller.handleAnswer(identity, mediaSdp, generation);
+          if (failure === 'ice-reconnected') first.receive(connectedState);
+          await vi.advanceTimersByTimeAsync(P2P_ICE_NEGOTIATION_TIMEOUT_MS);
+          if (failure === 'ice-reconnected') first.receive({ ...connectedState, iceConnectionState: 'disconnected' });
+          first.receive(connectedState);
+          controller.handleRetry(identity, generation);
+          await vi.advanceTimersByTimeAsync(0);
+        }
+        const retry = sockets[1];
+        retry.open();
+        expect(retry.commands[0]).toMatchObject({ type: 'start', codec: 'av1' });
+        retry.receive({ type: 'offer', sdp: mediaSdp });
+        const retriedGeneration = vi.mocked(signaling.sendOffer).mock.lastCall![2]!;
+        controller.handleHandover(identity, { action: 'prepare', generation: retriedGeneration, route: 'turn' });
+        await vi.advanceTimersByTimeAsync(0);
+        sockets[2].open();
+        expect(sockets[2].commands[0]).toMatchObject({ type: 'start', codec: 'av1' });
+        expect(FakeRTCPeerConnection.instances).toHaveLength(0);
+      } finally { await controller.stop(); binding.mockRestore(); }
+    }
+  );
+
   it('tries a compatible native codec when a connected viewer receives no decodable video', async () => {
     const { binding, sockets } = mockNativeRtp();
     const { controller, signaling } = makeHarness();
@@ -1128,12 +1169,122 @@ describe('p2p share controller', () => {
       const generation = vi.mocked(signaling.sendOffer).mock.calls[0][2];
       await controller.handleAnswer(viewer.identity, mediaSdp, generation);
       sockets[0].receive(connectedState);
+      await vi.advanceTimersByTimeAsync(P2P_ICE_NEGOTIATION_TIMEOUT_MS);
       controller.handleRetry(viewer.identity, generation);
       await vi.advanceTimersByTimeAsync(0);
       expect(sockets).toHaveLength(2);
       sockets[1].open();
       expect(sockets[1].commands[0]).toMatchObject({ type: 'start', codec: 'h264' });
       expect(FakeRTCPeerConnection.instances).toHaveLength(0);
+    } finally { await controller.stop(); binding.mockRestore(); }
+  });
+
+  it('keeps AV1 through two 8s personal sender start timeouts before the first offer and subsequent TURN handover', async () => {
+    const { binding, sockets } = mockNativeRtp();
+    const onNativeEncoding = vi.fn();
+    const { controller, signaling } = makeHarness({ allowRelayedControl: true, onNativeEncoding });
+    signaling.supportsHandover = () => true;
+    const { identity } = viewers[0];
+    try {
+      await controller.start(makeStream(true, false), nativeShareOptions, [viewers[0]]);
+      for (const index of [0, 1]) {
+        const socket = sockets[index];
+        socket.open();
+        expect(socket.commands[0]).toMatchObject({ codec: 'av1' });
+        await vi.advanceTimersByTimeAsync(8_000);
+        socket.receive({ type: 'error', message: 'Native RTP offer timed out.' });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(socket.readyState).toBe(3);
+      }
+      expect(onNativeEncoding).toHaveBeenCalledWith(expect.objectContaining({
+        event: 'native-encoder-error', codec: 'av1', reason: 'offer-timeout'
+      }));
+      expect(signaling.sendOffer).not.toHaveBeenCalled();
+      sockets[2].open();
+      expect(sockets[2].commands[0]).toMatchObject({ codec: 'av1' });
+      await vi.advanceTimersByTimeAsync(7_000);
+      sockets[2].receive({ type: 'offer', sdp: mediaSdp });
+      const generation = vi.mocked(signaling.sendOffer).mock.lastCall![2]!;
+      await controller.handleAnswer(identity, mediaSdp, generation);
+      controller.handleHandover(identity, { action: 'prepare', generation, route: 'turn' });
+      await vi.advanceTimersByTimeAsync(0);
+      sockets[3].open();
+      expect(sockets[3].commands[0]).toMatchObject({ codec: 'av1' });
+      expect(FakeRTCPeerConnection.instances).toHaveLength(0);
+    } finally { await controller.stop(); binding.mockRestore(); }
+  });
+
+  it('preserves AV1 and the existing retry limit when the replacement helper times out', async () => {
+    const { binding, sockets } = mockNativeRtp();
+    const { controller, signaling } = makeHarness({ allowRelayedControl: true });
+    try {
+      await controller.start(makeStream(true, false), nativeShareOptions, [viewers[0]]);
+      sockets[0].open();
+      sockets[0].receive({ type: 'offer', sdp: mediaSdp });
+      controller.handleRetry(viewers[0].identity, vi.mocked(signaling.sendOffer).mock.lastCall![2]);
+      await vi.advanceTimersByTimeAsync(0);
+      sockets[1].open();
+      await vi.advanceTimersByTimeAsync(8_000);
+      sockets[1].receive({ type: 'error', message: 'Native RTP offer timed out.' });
+      await vi.advanceTimersByTimeAsync(0);
+      sockets[2].open();
+      expect(sockets[2].commands[0]).toMatchObject({ codec: 'av1' });
+      sockets[2].receive({ type: 'offer', sdp: mediaSdp });
+      await vi.advanceTimersByTimeAsync(P2P_ICE_NEGOTIATION_MAX_MS);
+      expect(sockets).toHaveLength(3);
+      expect(FakeRTCPeerConnection.instances).toHaveLength(1);
+    } finally { await controller.stop(); binding.mockRestore(); }
+  });
+
+  it.each([[8_000, 3], [12_000, 2]])('bounds personal startup retries when each helper times out after %d ms', async (delay, attempts) => {
+    const { binding, sockets } = mockNativeRtp();
+    const { controller } = makeHarness({ allowRelayedControl: true });
+    try {
+      await controller.start(makeStream(true, false), nativeShareOptions, [viewers[0]]);
+      for (let index = 0; index < attempts; index++) {
+        sockets[index].open();
+        expect(sockets[index].commands[0]).toMatchObject({ codec: 'av1' });
+        await vi.advanceTimersByTimeAsync(delay);
+        sockets[index].receive({ type: 'error', message: 'Native RTP offer timed out.' });
+        await vi.advanceTimersByTimeAsync(0);
+      }
+      expect(sockets).toHaveLength(attempts);
+      expect(FakeRTCPeerConnection.instances).toHaveLength(1);
+    } finally { await controller.stop(); binding.mockRestore(); }
+  });
+
+  it.each(['local-disconnect', 'ice-setup-error'])('shares the personal helper startup deadline after %s', async failure => {
+    const { binding, sockets } = mockNativeRtp();
+    const onNativeEncoding = vi.fn();
+    const { controller } = makeHarness({ allowRelayedControl: true, onNativeEncoding });
+    try {
+      await controller.start(makeStream(true, false), nativeShareOptions, [viewers[0]]);
+      sockets[0].open();
+      await vi.advanceTimersByTimeAsync(4_000);
+      if (failure === 'local-disconnect') sockets[0].finishClose();
+      else sockets[0].receive({ type: 'error', message: 'Native RTP ICE setup failed.' });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(onNativeEncoding).toHaveBeenCalledWith(expect.objectContaining({ event: 'native-encoder-error',
+        reason: failure === 'local-disconnect' ? 'local-connection-lost' : 'ice-setup-error' }));
+      sockets[1].open();
+      expect(sockets[1].commands[0]).toMatchObject({ codec: 'av1' });
+      await vi.advanceTimersByTimeAsync(P2P_ICE_NEGOTIATION_MAX_MS - 4_000);
+      expect(sockets[1].readyState).toBe(3);
+      expect(sockets).toHaveLength(2);
+      expect(FakeRTCPeerConnection.instances).toHaveLength(1);
+    } finally { await controller.stop(); binding.mockRestore(); }
+  });
+
+  it('keeps native alternatives for an actual personal encoder pipeline failure before the offer', async () => {
+    const { binding, sockets } = mockNativeRtp();
+    const { controller } = makeHarness({ allowRelayedControl: true });
+    try {
+      await controller.start(makeStream(true, false), nativeShareOptions, [viewers[0]]);
+      sockets[0].open();
+      sockets[0].receive({ type: 'error', message: 'GStreamer sender pipeline error' });
+      await vi.advanceTimersByTimeAsync(0);
+      sockets[1].open();
+      expect(sockets[1].commands[0]).toMatchObject({ codec: 'h265' });
     } finally { await controller.stop(); binding.mockRestore(); }
   });
 

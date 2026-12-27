@@ -123,6 +123,16 @@ it('starts with NVENC priority and applies a viewer resolution change to the sam
     const link = controlLink();
     const dependencies = vi.mocked(createP2pShareController).mock.lastCall![0];
     const generation = 'share-0123456789abcdef0123456789abcdef-1';
+    for (const reason of ['offer-timeout', 'ice-setup-error'] as const) {
+      dependencies.onNativeEncoding!({ event: 'native-encoder-error', generation, codec: 'av1', reason });
+      expect(session.log.getSnapshot().at(-1)).toMatchObject({ reason, codec: 'av1' });
+    }
+    const reasons = (supported = false) => session.diagnostics(false, false, supported).events
+      .filter(entry => entry.event === 'native-encoder-error').map(entry => entry.reason);
+    expect(reasons()).toEqual(['sender-error', 'sender-error']);
+    expect(reasons(true)).toEqual(['offer-timeout', 'ice-setup-error']);
+    session.log.record('native-encoder-error', { generation, reason: 'raw helper details' });
+    expect(JSON.stringify(session.diagnostics(false, false, true))).not.toContain('raw helper details');
     dependencies.onNativeVideoStats!(generation, { at: 1000, encodedFrames: 110, secureCapture: {
       active: false, backend: 'unknown', readFrames: 0, uploadedFrames: 0
     } });

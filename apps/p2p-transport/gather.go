@@ -501,6 +501,11 @@ func (s *session) retryMapping(ctx context.Context, refs []reflector, groups []*
 		return nil
 	}
 	conn.SetReadDeadline(time.Time{})
+	// Only the negotiated multi-exit protocol admits proofPort. The
+	// independent witness and all STUN responses agree on this socket.
+	if s.cmd.Witness.IPv4URL != "" {
+		extra.ProofPort = extra.Samples[0].Port
+	}
 	extra.socket = conn
 	return extra
 }

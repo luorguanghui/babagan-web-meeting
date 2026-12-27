@@ -164,6 +164,7 @@ type action struct {
 	mode         string
 	fan, guesses int
 	prediction   bool
+	stagger      bool
 	pause        time.Duration
 }
 
@@ -202,9 +203,7 @@ func selectAction(local, remote mapping, sharer bool, round int, elapsed time.Du
 		case local.kind == linear && remote.kind == cone:
 			return action{mode: "linear-to-cone"}
 		case local.kind == linear && remote.kind == linear:
-			// Each fresh destination may consume the next mapping. Start both
-			// sides at +1 on their sampled sockets and advance in lockstep.
-			return action{mode: "both-linear", guesses: 12, prediction: true}
+			return action{mode: "both-linear", guesses: 12, prediction: true, stagger: sharer}
 		}
 	}
 	switch {
@@ -235,12 +234,20 @@ func recentStride(g group, m mapping) int {
 		return 0
 	}
 	p := g.Samples[len(g.Samples)-4:]
-	first, step := p[1].Port-p[0].Port, p[3].Port-p[2].Port
-	if step == 0 || step < -16 || step > 16 || p[2].Port-p[1].Port != step ||
-		first < -32 || first > 32 || first*step <= 0 {
-		return 0
+	first, middle, last := p[1].Port-p[0].Port, p[2].Port-p[1].Port, p[3].Port-p[2].Port
+	if last != 0 && last >= -16 && last <= 16 {
+		if middle == last && first >= -32 && first <= 32 && first*last > 0 {
+			return last
+		}
+		if first == last && middle == 2*last {
+			return last
+		}
 	}
-	return step
+	// A single missing response can leave a double gap at the end too.
+	if first != 0 && first >= -16 && first <= 16 && middle == first && last == 2*first {
+		return first
+	}
+	return 0
 }
 
 // Some allocators randomize only within a small port block. Reserve a
@@ -292,7 +299,15 @@ func destinations(g group, a action) []uint16 {
 	}
 	for i := 1; i <= a.guesses; i++ {
 		if a.prediction {
-			if p := m.last + m.step*i; p >= 1024 && p <= 65535 {
+			// With destination-dependent mappings, identical schedules stay
+			// out of phase forever if either allocator skipped a slot. Keep
+			// +1,+2,+3, then let only the sharer try +5,+7,... while the
+			// viewer continues +4,+5,... (also works with older viewers).
+			offset := i
+			if a.stagger && i > 3 {
+				offset += i - 3
+			}
+			if p := m.last + m.step*offset; p >= 1024 && p <= 65535 {
 				add(uint16(p))
 			}
 		} else {

@@ -233,6 +233,23 @@ func TestDeviceAndSessionBudgets(t *testing.T) {
 	}
 }
 
+func TestProbeEndReasonSeparatesPacingFromExhaustion(t *testing.T) {
+	h := &host{packets: 200, minutePackets: hostMinuteLimit, minute: time.Now().Unix()/60 - 1}
+	s := &session{host: h, packets: 100}
+	if got := s.probeEndReason(); got != "probe-timeout" {
+		t.Fatal("per-second pacing or an expired quota was misreported", got)
+	}
+	h.minute = time.Now().Unix() / 60
+	if got := s.probeEndReason(); got != "probe-packet-budget-exhausted" {
+		t.Fatal("missed host exhaustion", got)
+	}
+	h.minutePackets = 0
+	s.total = sessionPacketLimit
+	if got := s.probeEndReason(); got != "probe-packet-budget-exhausted" {
+		t.Fatal("missed session exhaustion", got)
+	}
+}
+
 func TestDTLS13UnifiedRecord(t *testing.T) {
 	for bits := 0; bits < 32; bits++ {
 		record := make([]byte, 24)

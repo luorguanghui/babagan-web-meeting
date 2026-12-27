@@ -44,6 +44,46 @@ it('forwards GStreamer ICE completion, cursor and motion events without stopping
   }
 });
 
+it.each(['Native RTP ICE setup failed.', 'Native RTP offer timed out.'])(
+  'reports %s exactly once and ignores late offers', async message => {
+    vi.useFakeTimers();
+    const { promise: done, resolve } = Promise.withResolvers<void>();
+    const stop = vi.fn(() => resolve());
+    let emit!: (event: Record<string, unknown>) => void;
+    const sessions = new CaptureGstreamerRtpSessions({
+      probe: async () => ({ codecs: ['av1'], gpuCodecs: ['av1'] }),
+      start: (_format, _options, onEvent) => {
+        emit = onEvent;
+        return { done, stop, control: vi.fn(), video: vi.fn(), audio: vi.fn() };
+      }
+    }, { type: 'format', format: 'D3D11', width: 1920, height: 1080, frameRate: 60 },
+    ['av1'], { monitorHandle: '65537', allowRelayControl: true });
+    const socket = Object.assign(new EventEmitter(), {
+      readyState: WebSocket.OPEN, bufferedAmount: 0, send: vi.fn(), close: vi.fn(), terminate: vi.fn()
+    });
+    try {
+      sessions.accept(socket as unknown as WebSocket);
+      socket.emit('message', Buffer.from(JSON.stringify({
+        type: 'start', codec: 'av1', maxBitrate: 5_000_000, audio: false, remoteControl: true,
+        iceServers: [], iceTransportPolicy: 'all'
+      })), false);
+      if (message === 'Native RTP ICE setup failed.') emit({ type: 'error', message });
+      else {
+        await vi.advanceTimersByTimeAsync(7999);
+        expect(stop).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(1);
+      }
+      expect(stop).toHaveBeenCalledOnce();
+      emit({ type: 'offer', sdp: 'v=0\r\n' });
+      await vi.advanceTimersByTimeAsync(8000);
+      expect(socket.send).toHaveBeenCalledExactlyOnceWith(JSON.stringify({ type: 'error', message }));
+      expect(socket.close).toHaveBeenCalledOnce();
+    } finally {
+      await sessions.stop();
+      vi.useRealTimers();
+    }
+  });
+
 it.each([false, true])('leaves GPU congestion in the sender and forwards caps (SFU=%s)', async cloudflareSfu => {
   vi.useFakeTimers();
   try {

@@ -103,7 +103,7 @@ const ipv6Labels: Record<NonNullable<PunchRecord['ipv6Status']>, [string, string
   'no-sample': ['没有可用的 IPv6 采样结果', 'No usable IPv6 sample'],
   'no-witness': ['未解析到 IPv6 见证节点', 'No IPv6 witness resolved'],
   'no-receipt': ['未取得匹配的 IPv6 回执', 'No matching IPv6 receipt'],
-  receipt: ['已收到 IPv6 回执', 'IPv6 receipt received']
+  receipt: ['本机已收到 IPv6 回执，直连还需对端有可用的 IPv6 地址', 'IPv6 receipt received locally. Direct IPv6 also requires a usable peer address.']
 };
 const punchLabels: Record<PunchRecord['stage'],[string,string]> = {
   sampling: ['采集 NAT 映射','Sampling NAT mappings'], probing: ['开始探测','Probing peer'], round: ['探测轮次','Probe round'],
@@ -114,17 +114,39 @@ const punchLabels: Record<PunchRecord['stage'],[string,string]> = {
   'quality-probe': ['开始比较直连','Comparing direct paths'], 'quality-keep': ['保留当前线路','Kept current route'],
   'quality-switch': ['画面切到更优直连','Playback switched to a better direct path']
 };
+const punchModeLabels = new Map<string, [string, string]>([
+  ['both-linear', ['双方端口等步长变化，先预测下一批端口', 'Both port sequences have a steady stride. Trying predicted ports.']],
+  ['mixed-birthday', ['至少一方端口等步长变化，加入随机探测', 'At least one sequence has a steady stride. Adding randomized probes.']],
+  ['both-random-birthday', ['双方端口均不规则，尝试随机碰撞', 'Both port sequences are irregular. Trying randomized ports.']]
+]);
+const punchEndLabels = new Map<string, [string, string]>([
+  ['round-finished', ['本轮结束，继续使用中继', 'Relay retained after this round']],
+  ['probe-timeout', ['探测超时，未完成握手', 'Probe timed out before the handshake completed']],
+  ['probe-packet-budget-exhausted', ['探测发包额度已用尽', 'Packet budget exhausted']],
+  ['probe-budget-or-timeout', ['超时或发包额度用尽，旧版未区分', 'Timeout or packet budget exhausted (legacy report)']],
+  ['media-preflight-timeout', ['媒体预检超时', 'Media preflight timed out']]
+]);
 function PunchHistory({coordinator}: {coordinator: ConnectionHistory}) {
   const rows = useSyncExternalStore(coordinator.subscribe,coordinator.history);
   const {locale} = useI18n();
   if (!rows.length) return null;
+  const language = locale === 'en' ? 1 : 0;
   return <details><summary>{locale === 'en' ? 'P2P connection history' : 'P2P 连接记录'}</summary>
-    <ol>{rows.map((row,i) => <li key={i}>
-      <time dateTime={new Date(row.at).toISOString()}>{new Date(row.at).toLocaleTimeString(locale)}</time>{' '}
-      {punchLabels[row.stage][locale === 'en' ? 1 : 0]} {row.detail}
-      {row.ipv6Status && <> · {ipv6Labels[row.ipv6Status][locale === 'en' ? 1 : 0]}</>}
-      {' · '}{row.peer} · <code>{row.id}</code> · <code>{row.generation}</code>
-    </li>)}</ol>
+    {rows.some(row => row.stage === 'round' && row.detail?.includes('STUN local')) &&
+      <p className="webrtc-stats-note">{locale === 'en'
+        ? 'STUN counts show samples/distinct public ports for each side. Probes can change mode as port mappings vary or a phase ends without a match.'
+        : 'STUN 的 local（本机）和 peer（对端）均显示样本数/不同公网端口数。双方端口映射变化或当前阶段未命中时，探测模式可能切换。'}</p>}
+    <ol>{rows.map((row,i) => {
+      const explanation = row.detail && (row.stage === 'fallback' ? punchEndLabels.get(row.detail)
+        : row.stage === 'round' ? punchModeLabels.get(row.detail.split(' ', 1)[0]) : undefined);
+      return <li key={i}>
+        <time dateTime={new Date(row.at).toISOString()}>{new Date(row.at).toLocaleTimeString(locale)}</time>{' '}
+        {punchLabels[row.stage][language]} {row.detail}
+        {explanation && <> · {explanation[language]}</>}
+        {row.ipv6Status && <> · {ipv6Labels[row.ipv6Status][language]}</>}
+        {' · '}{row.peer} · <code>{row.id}</code> · <code>{row.generation}</code>
+      </li>;
+    })}</ol>
     <details><summary>JSON</summary><textarea readOnly aria-label="P2P JSON" rows={8}
       value={JSON.stringify(rows,null,2)} onFocus={event => event.currentTarget.select()} /></details>
   </details>;

@@ -61,6 +61,8 @@ RTP_LOSS_FEEDBACK_GRACE_MS = 1000
 _FAKE_IPV4_NET = ipaddress.IPv4Network('198.18.0.0/15')
 _FAKE_IPV6_NET = ipaddress.IPv6Network('2001:2::/48')
 _ULA_IPV6_NET = ipaddress.IPv6Network('fc00::/7')
+_ICE_DNS_BUDGET_SECONDS = 2.0
+_ICE_DNS_WORKERS = 4
 _PUBLIC_DNS_SERVERS = ('223.5.5.5', '119.29.29.29', '8.8.8.8', '1.1.1.1')
 _DOH_ENDPOINTS = (
     'https://223.5.5.5/resolve?name={host}&type=A',
@@ -926,9 +928,13 @@ def _query_udp_dns_a_race(hostname, dns_servers=_PUBLIC_DNS_SERVERS, bind_ip=Non
         sock.close()
 
 
-def _query_doh_a(hostname, timeout=1.2):
+def _query_doh_a(hostname, timeout=1.2, *, deadline=None):
     encoded = quote(hostname, safe='.-')
     for template in _DOH_ENDPOINTS:
+        if deadline is not None:
+            timeout = min(timeout, deadline - time.monotonic())
+            if timeout <= 0:
+                break
         try:
             req = Request(template.format(host=encoded), headers={'Accept': 'application/dns-json'})
             with urlopen(req, timeout=timeout) as resp:
@@ -951,7 +957,7 @@ class IceHostResolution(NamedTuple):
 
 def resolve_ice_hostname(hostname, uplink_ipv4s=(), getaddrinfo_fn=socket.getaddrinfo,
                          udp_query_fn=_query_udp_dns_a_race, doh_query_fn=_query_doh_a,
-                         local_families=(), resolved_hosts=None):
+                         local_families=(), resolved_hosts=None, deadline=None):
     """Keep healthy DNS names for libnice's native dual-stack lookup."""
     addresses = {}
     synthetic_families = set()
@@ -975,14 +981,16 @@ def resolve_ice_hostname(hostname, uplink_ipv4s=(), getaddrinfo_fn=socket.getadd
     # Healthy AAAA data survives even when the A lookup returned a fake address.
     if 4 not in addresses and (not local_families or 4 in local_families) and (dns_failed or 4 in synthetic_families):
         for bind_ip in (uplink_ipv4s or (None,)):
+            if deadline is not None and time.monotonic() >= deadline:
+                break
             for ip in udp_query_fn(hostname, _PUBLIC_DNS_SERVERS, bind_ip=bind_ip):
                 if isinstance(_parse_ip(ip), ipaddress.IPv4Address) and is_usable_local_ip(ip):
                     addresses[4] = ip
                     break
             if 4 in addresses:
                 break
-        if 4 not in addresses:
-            ip = doh_query_fn(hostname)
+        if 4 not in addresses and (deadline is None or time.monotonic() < deadline):
+            ip = doh_query_fn(hostname) if deadline is None else doh_query_fn(hostname, deadline=deadline)
             if isinstance(_parse_ip(ip), ipaddress.IPv4Address) and is_usable_local_ip(ip):
                 addresses[4] = ip
     return IceHostResolution(tuple(addresses.values()), frozenset(addresses))
@@ -1197,6 +1205,47 @@ def complementary_stun(uris, primary, uplinks, resolved_hosts):
     return None
 
 
+def _resolve_ice_hosts(servers, uplink_ipv4s, local_families):
+    # Family selection is an optimization. A slow OS lookup must not consume
+    # the sender's entire offer deadline or stall the receiver's ready event.
+    # Unfinished lookups retain their URI for libnice's own DNS resolution.
+    unknown = IceHostResolution((), frozenset())
+    results = dict.fromkeys((urlsplit(uri).hostname for scheme, uri, families in ice_uris(servers)
+                             if scheme != 'turns' and not families), unknown)
+    resolved_hosts = {}
+    pending = deque(results)
+    completed = queue.Queue()
+    deadline = time.monotonic() + _ICE_DNS_BUDGET_SECONDS
+
+    def worker():
+        while time.monotonic() < deadline:
+            try:
+                host = pending.popleft()
+            except IndexError:
+                return
+            # Never let a late resolver mutate addresses already used by ICE.
+            addresses = {}
+            try:
+                result = resolve_ice_hostname(host, uplink_ipv4s=uplink_ipv4s, local_families=local_families,
+                                              resolved_hosts=addresses, deadline=deadline)
+            except (OSError, ValueError):
+                result = unknown
+            completed.put((host, result, addresses))
+
+    # getaddrinfo has no cancellable timeout. Daemon workers keep a stalled
+    # OS resolver from holding the sidecar open when the session closes.
+    for _ in range(min(_ICE_DNS_WORKERS, len(results))):
+        threading.Thread(target=worker, daemon=True).start()
+    for _ in results:
+        try:
+            host, result, addresses = completed.get(timeout=max(0, deadline - time.monotonic()))
+        except queue.Empty:
+            break
+        results[host] = result
+        resolved_hosts.update(addresses)
+    return results, resolved_hosts
+
+
 def configure_ice_servers(peer, servers, allowed_ips=None):
     """Use the same physical candidates and DNS policy for both native roles."""
     uplink_ipv4s, nice_local_ips, uplink_families = _discover_windows_physical_ips()
@@ -1211,13 +1260,8 @@ def configure_ice_servers(peer, servers, allowed_ips=None):
     local_addresses = [_parse_ip(ip) for ip in nice_local_ips]
     local_families = {ip.version for ip in local_addresses}
     uplink_families = set(uplink_families) & local_families
-    resolved_hosts = {}
-
-    def resolve_host(host):
-        return resolve_ice_hostname(host, uplink_ipv4s=uplink_ipv4s, local_families=uplink_families or local_families,
-                                    resolved_hosts=resolved_hosts)
-
-    uris = list(ice_uris(servers, resolve_host=resolve_host))
+    results, resolved_hosts = _resolve_ice_hosts(servers, uplink_ipv4s, uplink_families or local_families)
+    uris = list(ice_uris(servers, resolve_host=results.__getitem__))
     # An IPv6 host behind NAT66 cannot advertise a public address without
     # IPv6 STUN. With a global host, keep gathering IPv4 on equal coverage.
     ula_only = 6 in uplink_families and all(ip in _ULA_IPV6_NET for ip in local_addresses if ip.version == 6)
@@ -1796,7 +1840,11 @@ class Sender:
             self.requested_bitrate, RELAY_START_BITRATE if policy == 'relay' else start_bitrate)
         if policy == 'relay':
             self.peer.set_property('ice-transport-policy', self.webrtc.WebRTCICETransportPolicy.RELAY)
-        self.trusted_local_ips = configure_ice_servers(self.peer, options.get('iceServers', []))
+        try:
+            self.trusted_local_ips = configure_ice_servers(self.peer, options.get('iceServers', []))
+        except (RuntimeError, OSError, ValueError):
+            # Fail closed on physical binding errors, before GPU startup.
+            return self.fail('Native RTP ICE setup failed.')
         self.peer.connect('on-ice-candidate', self.local_ice)
         self.peer.connect('on-negotiation-needed', lambda *_: self.glib.idle_add(self.create_offer))
         for name in ('connection-state', 'ice-connection-state', 'ice-gathering-state'):
