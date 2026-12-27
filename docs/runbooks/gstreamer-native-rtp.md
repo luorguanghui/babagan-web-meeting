@@ -35,7 +35,9 @@ Windows 原生整屏共享使用选源窗口授权的单个显示器。GStreamer
 
 从 Windows 0.1.59 起，DXGI Desktop Duplication 不受支持时，随包的 GStreamer 1.28.9 可以在同一台已授权显示器上改用 Windows Graphics Capture（WGC）。原生管线继续核对实际采集和编码适配器，并通过原有的 NV12 跨适配器传输交给 NVENC。以 WGC 为整屏帧源时，鼠标指针随画面传输。原生助手启动探测未识别到 NVENC 时，每次经授权发起原生共享可重试一次探测。
 
-已授权的高权限服务可为 UAC 安全桌面提供单独帧源。安全桌面帧在 NVENC 所在适配器上传和转色后，与普通 DXGI 帧在编码器前切换，沿用该观看者的媒体会话。
+已授权的高权限服务为 UAC 和锁屏登录界面提供单独帧源。安全桌面帧与普通 DXGI 帧在 NVENC 编码器前切换，沿用同一媒体会话。同一适配器支持共享纹理时优先走 `gpu-shared`。显示器与 NVENC 分属不同适配器或共享纹理不可用时走 `cpu-pipe`，将 NV12 或旧服务的 BGRA 帧从管道直接读入映射的 GStreamer 缓冲区，读完后再获取桌面切换锁。
+
+若只有安全桌面卡顿，查看被控端 `secure-capture` 事件的 `transfer`、`pipeFps`、`uploadFps` 和 `encodedFps`。`grabMs` 只计服务端抓帧耗时，安全桌面的 `captureToRtpP95Ms` 从上传后的探针开始计时，两者都不包含管道读取和缓冲区填充。在 Windows 上用随包 Python 运行 [SecureDesktopHandoffTest](../../apps/native-capture/gstreamer/test_gpu_video.py)，覆盖 1080p60 动态帧、旧服务回退和普通桌面恢复。模拟管道时应保留实际的读取逻辑，直接返回 `bytes` 会漏掉 0.1.103 中 `Gst.Buffer.fill` 逐字节处理 `bytearray` 的性能问题。
 
 Windows 0.1.39 的普通桌面远控为获准的观看者单独启动 WGC，在开始采集前关闭系统光标。WebView2 的选屏预览同时运行时，DXGI 的原始桌面纹理可能已带有系统指针。这时用同一已授权显示器的 WGC 纹理作为 NVENC 输入，沿用 DXGI 帧时间戳。静止时复用最近的无光标纹理。主控收到首个对应的 RTP 帧后显示虚拟指针。退出远控时释放 WGC 会话；安全桌面继续按原有握手切换。
 

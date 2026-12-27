@@ -16,6 +16,8 @@ $sequence = [long](Read-Host "Enter the verified next Windows release sequence")
 ./scripts/build-desktop-client.ps1 -Sequence $sequence -GStreamerRuntime output/gstreamer-portable
 ```
 
+The RTP build keeps Rust and Cargo under `%LOCALAPPDATA%/BabaganDevelopment/gst-rtp-build`. A physical `pacer-rust` cache is reusable. Fresh builds and builds with a legacy junction use `pacer-rust-local` so cleaning a checkout cannot remove the toolchain. Keep this directory separate from the disposable `pacer-cargo-target` build output. For a custom cache, set `BABAGAN_GST_RTP_BUILD_ROOT` to a persistent ASCII path. Run `./scripts/gst-rust-cache.test.ps1` to check recovery after a junction target or toolchain binary disappears.
+
 The GStreamer build also compiles libnice 0.1.24 for the native UDP adapter with MSVC x64, Python 3.12 and Git. It compares export ordinals and imported DLLs with the stock library and verifies which DLL webrtcbin actually loads. The ZIP and installer include the source archive, patch, rebuild instructions and licenses under `sources/libnice/`.
 
 The build pins and verifies the WebView2 SDK NuGet archive and embeds the repository's **public** update key. It requires the existing workspace Node dependencies and the Windows .NET Framework compiler; it does not require a .NET SDK or install a global runtime. The private release key is never packaged.

@@ -133,6 +133,7 @@ if ($GStreamerRuntime) {
   Add-Content -LiteralPath (Join-Path $payload 'THIRD-PARTY-NOTICES.txt') -Value 'libnice 0.1.24, modified by Babagan for a checked direct UDP candidate. The replaceable shared library is distributed under LGPL-2.1-or-later. Complete original source, Babagan patch, license texts and rebuild script are in sources/libnice/.'
   $rtpDll = Join-Path $runtime 'gstreamer/Lib/site-packages/gstreamer_plugins/lib/gstreamer-1.0/gstrsrtp.dll'
   $rtpBuild = Join-Path $buildRoot 'gst-rtp'
+  if (-not $SkipTests) { & (Join-Path $PSScriptRoot 'gst-rust-cache.test.ps1') }
   & pwsh -NoProfile -File (Join-Path $PSScriptRoot 'build-gst-rtp.ps1') -GStreamerSdk $gstSdk -VcVars64 $vcvars64 -StockDll $rtpDll -Destination $rtpBuild
   if ($LASTEXITCODE -ne 0) { throw 'Bundled GStreamer RTP timer build failed.' }
   Copy-Item -LiteralPath (Join-Path $rtpBuild 'gstrsrtp.dll') -Destination $rtpDll -Force

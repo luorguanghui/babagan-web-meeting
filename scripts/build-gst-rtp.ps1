@@ -63,16 +63,18 @@ try {
   Copy-Item -LiteralPath $fecSource -Destination (Join-Path $source 'net/rtp/src/rsfec') -Recurse
 
   $toolchain = '1.92.0-x86_64-pc-windows-msvc'
-  $env:CARGO_HOME = Join-Path $workBase 'pacer-rust/cargo'
-  $env:RUSTUP_HOME = Join-Path $workBase 'pacer-rust/rustup'
+  $cacheScript = Join-Path $PSScriptRoot 'gst-rust-cache.ps1'
+  $cache = & $cacheScript $workBase $toolchain
+  $env:CARGO_HOME = Join-Path $cache.Root 'cargo'
+  $env:RUSTUP_HOME = Join-Path $cache.Root 'rustup'
   $cargo = Join-Path $env:CARGO_HOME 'bin/cargo.exe'
   $rustup = Join-Path $env:CARGO_HOME 'bin/rustup.exe'
-  if (!(Test-Path -LiteralPath $cargo)) {
+  if ($cache.Bootstrap) {
     $installer = Get-PinnedFile 'rustup-init-1.29.3.exe' 'https://static.rust-lang.org/rustup/archive/1.29.3/x86_64-pc-windows-msvc/rustup-init.exe' '38027D51D69A5D05493627A0634DBEA52D6CD793C8F072D2373D3F4163EEC7DB'
     & $installer -y --no-modify-path --profile minimal --default-toolchain none
     if ($LASTEXITCODE -ne 0) { throw 'Unable to bootstrap the pinned Rust toolchain manager.' }
   }
-  if (!(Test-Path -LiteralPath (Join-Path $env:RUSTUP_HOME "toolchains/$toolchain/bin/rustc.exe"))) {
+  if ($cache.Install) {
     & $rustup toolchain install $toolchain --profile minimal
     if ($LASTEXITCODE -ne 0) { throw 'Unable to install the pinned Rust compiler.' }
   }
@@ -101,7 +103,7 @@ try {
 
   Copy-Item -LiteralPath (Join-Path $env:CARGO_TARGET_DIR 'release/gstrsrtp.dll') -Destination $out -Force
   $srcOut = (New-Item -ItemType Directory -Path (Join-Path $out 'source') -Force).FullName
-  foreach ($file in @($archive, $patchPath, $PSCommandPath, (Join-Path $source 'LICENSE-MPL-2.0'))) {
+  foreach ($file in @($archive, $patchPath, $PSCommandPath, $cacheScript, (Join-Path $source 'LICENSE-MPL-2.0'))) {
     Copy-Item -LiteralPath $file -Destination $srcOut -Force
   }
   $publishedFec = (New-Item -ItemType Directory -Path (Join-Path $srcOut 'rsfec') -Force).FullName

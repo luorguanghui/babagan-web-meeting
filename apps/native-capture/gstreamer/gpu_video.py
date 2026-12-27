@@ -461,7 +461,7 @@ class CursorFreeMonitor:
 
 
 class _WinPipeClient:
-    """Cancellable Windows Named Pipe client for secure desktop BGRA frame streaming."""
+    """Cancellable Windows Named Pipe client for secure desktop frames."""
 
     def __init__(self, pipe_name):
         self._kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
@@ -508,20 +508,20 @@ class _WinPipeClient:
             written_total += written.value
 
     def read_exact(self, size):
-        if size == 0:
-            return b''
-        # Read directly into the payload passed to GStreamer. ctypes buffer.raw
-        # would copy every multi-megabyte frame before the appsrc upload.
         payload = bytearray(size)
+        return payload if self.read_exact_into(payload) else None
+
+    def read_exact_into(self, payload):
+        size = len(payload)
         buf = (ctypes.c_ubyte * size).from_buffer(payload)
         read = wintypes.DWORD()
         offset = 0
         while offset < size:
             ok = self._kernel32.ReadFile(self._handle, ctypes.byref(buf, offset), size - offset, ctypes.byref(read), None)
             if not ok or read.value == 0:
-                return None
+                return False
             offset += read.value
-        return payload
+        return True
 
     def close(self):
         with self._lock:
@@ -689,7 +689,7 @@ class GpuVideo:
             self._error('The authorized DXGI source could not resume on the ordinary desktop')
         return False
 
-    def _push_secure_frame(self, frame, caps, shared):
+    def _push_secure_frame(self, buffer, caps):
         # Serialize appsrc submissions and desktop changes under the desktop lock.
         bridge = self._secure_bridge
         if self._stopped or self._failed:
@@ -703,11 +703,6 @@ class GpuVideo:
         if self._secure_src_caps != caps:
             bridge['secure_src'].set_property('caps', self.gst.Caps.from_string(caps))
             self._secure_src_caps = caps
-        if shared:
-            buffer = frame
-        else:
-            buffer = self.gst.Buffer.new_allocate(None, len(frame), None)
-            buffer.fill(0, frame)
         buffer.pts = buffer.dts = pts
         buffer.duration = self.gst.SECOND // bridge['fps']
         bridge['secure_src'].emit('push-buffer', buffer)
@@ -802,9 +797,19 @@ class GpuVideo:
                     sample_info = pipe.read_exact(info_size) if nv12 else None
                     if nv12 and sample_info is None:
                         break
-                    frame = pipe.read_exact(expected_bytes)
-                    if frame is None:
+                    # On hybrid GPUs the pipe carries a full NV12/BGRA image.
+                    # Gst.Buffer.fill marshals a bytearray one byte at a time
+                    # under the GIL. Read straight into Gst memory outside the
+                    # desktop lock, and unmap even on a partial pipe read.
+                    frame = self.gst.Buffer.new_allocate(None, expected_bytes, None)
+                    mapped, mapping = frame.map(self.gst.MapFlags.WRITE)
+                    if not mapped:
                         break
+                    try:
+                        if not pipe.read_exact_into(mapping.data):
+                            break
+                    finally:
+                        frame.unmap(mapping)
                     if reader is not None:
                         reader.emit('reset-reader')
                     caps = cpu_caps
@@ -826,9 +831,9 @@ class GpuVideo:
                                 stats['secureCaptureGrabMs'] = elapsed_us / 1000
                     if self._cursor_request is not None and not self._cursor_request[1]:
                         # A static prompt may not send another frame after the reset ACK.
-                        self._pending_secure_frame = (frame, caps, shared)
+                        self._pending_secure_frame = (frame, caps)
                     else:
-                        self._push_secure_frame(frame, caps, shared)
+                        self._push_secure_frame(frame, caps)
         except OSError:
             # Secure desktop bridge is optional; never tear down the active DXGI pipeline.
             pass

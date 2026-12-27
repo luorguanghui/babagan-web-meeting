@@ -16,6 +16,29 @@ gpu_video = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(gpu_video)
 
 
+class PacketPipe(gpu_video._WinPipeClient):
+    """Keep the actual Windows reader and supply synthetic ReadFile fragments."""
+
+    def __init__(self, packets):
+        self._handle = 1
+        self._kernel32 = SimpleNamespace(ReadFile=self.read_file)
+        self.packets = packets
+
+    def write_all(self, request):
+        self.mode = json.loads(request)['mode']
+
+    def read_file(self, _handle, target, count, written, _overlapped):
+        data = next(self.packets, None)
+        if data is None or len(data) > count:
+            return False
+        ctypes.memmove(target, data, len(data))
+        written._obj.value = len(data)
+        return True
+
+    def close(self):
+        pass
+
+
 class GpuVideoSettingsTest(unittest.TestCase):
     def test_secure_pipe_reads_fragments_into_the_same_frame_buffer(self):
         pipe = object.__new__(gpu_video._WinPipeClient)
@@ -184,6 +207,11 @@ class GpuVideoSettingsTest(unittest.TestCase):
                                               len(metadata) + len(payload)), metadata, payload)
 
     def secure_pipe_bridge(self, *, locked_start=False):
+        def allocate(_allocator, size, _params):
+            buffer = Mock(data=bytearray(size))
+            buffer.map.return_value = True, SimpleNamespace(data=memoryview(buffer.data))
+            return buffer
+
         bridge = {key: Mock() for key in ('secure_upload', 'dxgi_pad', 'secure_pad', 'selector', 'pipeline', 'secure_src')}
         bridge.update(config={'pipe': 'test pipe', 'token': 'test token'}, width=162, height=64, fps=60)
         clock = bridge['pipeline'].get_clock.return_value
@@ -192,13 +220,26 @@ class GpuVideoSettingsTest(unittest.TestCase):
         gpu = self.cursor_source(secure_bridge=bridge, locked_start=locked_start)
         gpu.gst.SECOND = 1_000_000_000
         gpu.gst.Buffer = Mock()
+        gpu.gst.Buffer.new_allocate.side_effect = allocate
+        gpu.gst.MapFlags = SimpleNamespace(WRITE=2)
         gpu.gst.Caps = Mock()
         return gpu, bridge, clock
 
     def read_secure_packets(self, gpu, packets):
-        with patch.object(gpu_video, '_WinPipeClient') as pipe:
-            pipe.return_value.read_exact.side_effect = lambda _size: next(packets, None)
+        with patch.object(gpu_video, '_WinPipeClient', return_value=PacketPipe(packets)):
             gpu._run_secure_reader()
+
+    def test_truncated_pipe_frame_is_unmapped_and_never_submitted(self):
+        gpu, bridge, _ = self.secure_pipe_bridge(locked_start=True)
+        frame = gpu.gst.Buffer.new_allocate(None, 164 * 64 * 3 // 2, None)
+        gpu.gst.Buffer.new_allocate.side_effect = [frame]
+        state = self.secure_packet(1, 0, 0, b'\x01Winlogon')
+        header, metadata, pixels = self.nv12_packet(7)
+        self.read_secure_packets(gpu, iter((*state, header, metadata, pixels[:128])))
+        self.assertEqual(frame.data[:128], pixels[:128])
+        frame.unmap.assert_called_once_with(frame.map.return_value[1])
+        bridge['secure_src'].emit.assert_not_called()
+        self.assertEqual(gpu._stats['secureFramesRead'], 0)
 
     def test_locked_start_uses_secure_frames_then_starts_dxgi_in_the_same_pipeline(self):
         gpu, bridge, _clock = self.secure_pipe_bridge(locked_start=True)
@@ -247,7 +288,6 @@ class GpuVideoSettingsTest(unittest.TestCase):
         metadata = gpu_video._SECURE_FRAME_INFO.pack(1500)
         header, _ = self.secure_packet(4, 1920, 1080, metadata + name)
         descriptor = (header, metadata, name)
-        first, fallback = Mock(), Mock()
 
         def shared_packets():
             yield from state
@@ -265,14 +305,12 @@ class GpuVideoSettingsTest(unittest.TestCase):
             yield from self.nv12_packet(1)
             self.assertEqual(gpu._stats['secureCaptureTransfer'], 'cpu-pipe')
 
-        shared_frames, cpu_frames = shared_packets(), cpu_packets()
-        first.read_exact.side_effect = lambda _size: next(shared_frames, None)
-        fallback.read_exact.side_effect = lambda _size: next(cpu_frames, None)
+        first, fallback = PacketPipe(shared_packets()), PacketPipe(cpu_packets())
         with patch.object(gpu_video, '_WinPipeClient', side_effect=[first, fallback]) as pipe:
             gpu._run_secure_reader()
         self.assertEqual(pipe.call_count, 2)
-        self.assertEqual(json.loads(first.write_all.call_args.args[0])['mode'], 'secure_dxgi')
-        self.assertEqual(json.loads(fallback.write_all.call_args.args[0])['mode'], 'secure_nv12')
+        self.assertEqual(first.mode, 'secure_dxgi')
+        self.assertEqual(fallback.mode, 'secure_nv12')
         self.assertEqual(bridge['secure_src'].emit.call_count, 2)
 
     def test_relock_invalidates_a_queued_dxgi_start(self):
@@ -300,9 +338,9 @@ class GpuVideoSettingsTest(unittest.TestCase):
 
             clock.get_time.return_value = 300
             self.assertTrue(gpu.request_cursor_mode(True, 2))
-            frame = gpu.gst.Buffer.new_allocate.return_value
+            frame = bridge['secure_src'].emit.call_args.args[1]
             bridge['secure_src'].emit.assert_called_once_with('push-buffer', frame)
-            frame.fill.assert_called_once_with(0, self.nv12_packet(2)[2])
+            self.assertEqual(frame.data, self.nv12_packet(2)[2])
             self.assertEqual(frame.pts, 200)
 
         self.read_secure_packets(gpu, packets())
@@ -685,9 +723,9 @@ class SecureDesktopHandoffTest(unittest.TestCase):
                 ordinary_seen.set()
             return Gst.FlowReturn.OK
 
-        class SecurePipe:
+        class SecurePipe(PacketPipe):
             def __init__(self, _name):
-                self.packets = None
+                super().__init__(iter(()))
 
             @staticmethod
             def capture_packets(frame_width, frame_height, nv12):
@@ -715,18 +753,12 @@ class SecureDesktopHandoffTest(unittest.TestCase):
                     resume.wait(5)
                     yield from packet(1, 0, 0, b'\x00Default')
 
-            def read_exact(self, _size):
-                return next(self.packets, None)
-
             def write_all(self, request):
                 configuration = json.loads(request)
                 mode = configuration['mode']
                 capture_profile.append((mode, configuration['width'], configuration['height'], configuration['fps']))
                 self.packets = (iter(()) if legacy and mode == 'secure_nv12' else
                                 self.capture_packets(configuration['width'], configuration['height'], mode == 'secure_nv12'))
-
-            def close(self):
-                pass
 
         sink.connect('new-sample', consume_frame)
         capture_profile = []
