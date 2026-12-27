@@ -2,14 +2,16 @@
 
 ## 接手基线
 
-Web 于 2026-12-28 更新，API 和两个客户端稳定渠道沿用 2026-12-27 的版本。以下时间均为香港时间。先核对运行环境，再决定从哪个提交继续工作。部分正式发布来自本机已提交的构建，可能领先于远端 `main`。
+Web 和 Windows 稳定渠道于 2026-12-28 更新，API 和 Android 稳定渠道沿用 2026-12-27 的版本。以下时间均为香港时间。先核对运行环境，再决定从哪个提交继续工作。部分正式发布来自本机已提交的构建，可能领先于远端 `main`。
 
 | 运行项 | 已核验版本或入口 | 构建提交 |
 | --- | --- | --- |
 | Web | `/assets/index-DE4ts8M_.js` | `600920a2db96077f4646046e0e623f8495b35ddc` |
 | API | 多出口 IPv4 见证和 DCUtR 双端计时 | `e89787875a006d3e4112ff83f9d91607ebc9ed7e` |
-| Windows 稳定渠道 | [0.1.103](https://meet.babagan.cloud/downloads/clients/windows/0.1.103/BabaganClientSetup-0.1.103.exe)，发布序号 104 | `e89787875a006d3e4112ff83f9d91607ebc9ed7e` |
+| Windows 稳定渠道 | [0.1.104](https://meet.babagan.cloud/downloads/clients/windows/0.1.104/BabaganClientSetup-0.1.104.exe)，发布序号 105 | `465b43268bd7357ef423e5d32b00d7b95ca5d2f0` |
 | Android 稳定渠道 | [0.1.26](https://meet.babagan.cloud/downloads/clients/android/0.1.26/Babagan.apk)，版本码和发布序号均为 27 | `e89787875a006d3e4112ff83f9d91607ebc9ed7e` |
+
+2026-12-28 01:22 仅发布 Windows 0.1.104，修复 UAC 和锁屏期间 NVENC 安全桌面管道的逐字节复制。签名更新清单、发布清单、证明及首页下载索引均与本地归档一致。0.1.103 原版更新器已从公网下载并校验 ZIP。高权限服务修订值不变。参见[构建和升级验收](../acceptance/windows-secure-capture-2026-12-28.md)。
 
 杭州主机的安装目录为 `/opt/babagan-web-meeting`。2026-12-28 00:25 仅更新 Web，调整个人设备远控布局。发布记录位于 `var/releases/update-20261227T162418Z-547720/release.json`，状态为 `deployed-and-verified`。同目录保留 `rollback.sh`。公网 JS 的 SHA-256 为 `f4f83eed6f5a3a2cdd8076ceb09d86d41eb06397f00f5c8625aae682b91b417f`，CSS 和 JS 均与本地构建一致。五个服务健康。
 
