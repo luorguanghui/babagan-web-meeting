@@ -89,6 +89,35 @@ No tests in this project capture the Windows desktop or launch games. Device tes
 
 ## Current validation
 
+### Login persistence across process restarts
+
+The account uses the server's expiring HttpOnly cookie. On stop, the owning activity flushes WebView's pending cookie writes, including deletions. The login form can complete without a page navigation. No password or cookie value is copied into app preferences.
+
+On a fresh, dedicated emulator, run the [session probe](app/src/androidTest/java/cloud/babagan/meeting/SessionPersistenceProbe.java) in three separate processes. It uses a synthetic marker on `session-probe.invalid`. The second launch checks that the login survived before simulating logout. The third launch checks that the deletion survived. Set `$serial` to the test emulator's ADB serial and run from the repository root after Android setup.
+
+```powershell
+$dev = Join-Path $env:LOCALAPPDATA 'BabaganDevelopment'
+$env:ANDROID_HOME = Join-Path $dev 'android-sdk'
+$env:GRADLE_USER_HOME = Join-Path $dev 'gradle-cache'
+$env:BABAGAN_ANDROID_BUILD_ROOT = Join-Path $dev 'android-build'
+$env:BABAGAN_GO = Join-Path $dev 'go-toolchain/go/bin/go.exe'
+$adb = Join-Path $env:ANDROID_HOME 'platform-tools/adb.exe'
+$apks = Join-Path $env:BABAGAN_ANDROID_BUILD_ROOT 'app/outputs/apk'
+& "$dev/gradle-8.13/bin/gradle.bat" -p apps/android -PsessionPersistenceProbe assembleDebug assembleDebugAndroidTest
+if ($LASTEXITCODE) { throw 'Probe build failed' }
+& $adb -s $serial install -r -g "$apks/debug/app-debug.apk"
+if ($LASTEXITCODE) { throw 'Debug install failed' }
+& $adb -s $serial install -r "$apks/androidTest/debug/app-debug-androidTest.apk"
+if ($LASTEXITCODE) { throw 'Test install failed' }
+foreach ($step in 'login','logout','verify') {
+    & $adb -s $serial shell am force-stop cloud.babagan.meeting
+    $report = & $adb -s $serial shell am instrument -w -e step $step cloud.babagan.meeting.test/cloud.babagan.meeting.SessionPersistenceProbe
+    if ($LASTEXITCODE -or !(($report -join ' ').Contains("passed=$step"))) { throw "Failed $step $report" }
+}
+```
+
+### Media
+
 The 0.1.4 PiP and audio-route changes passed 50 JVM tests. PiP checks cover session ownership, stale/duplicate requests, release-before-enter, stop-before-mode-callback, cleanup and exact aspect-ratio bounds. Audio-route checks cover confirmed/pending selection, unplug fallback, external route changes, leave/late permission generations and protected system-call modes. Debug build and lint are also run before release. These checks do not substitute for physical-device playback/return/system-close/audio verification; no emulator was reinstalled for this change.
 
 The dated record in `validation/2026-11-07.json` describes the earlier release checks. The 0.1.2 workspace/frame-rate change passed the Debug build, 28 JVM tests, Android lint, 40 focused web tests and web type checking. Its release package is built and signed separately after the source commit. Device media and update installation have **not** been validated: this host has no usable emulator acceleration, and bounded software-emulation attempts terminated with native access-violation crashes before Android boot. Build results do not establish successful screen sharing or sustained frame rate; those require the user's device and receiver statistics.

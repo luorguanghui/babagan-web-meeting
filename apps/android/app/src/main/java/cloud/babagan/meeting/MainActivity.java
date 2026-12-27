@@ -611,6 +611,9 @@ public final class MainActivity extends Activity implements ScreenCaptureService
     @Override protected void onStop() {
         if (capture != null) capture.activityVisible(this, false);
         if (pictureInPicture != null) pictureInPicture.stopped();
+        // Login and logout change HttpOnly cookies without a page navigation.
+        // Finish WebView's pending writes before Android can reclaim this stopped process.
+        if (web != null) CookieManager.getInstance().flush();
         super.onStop();
     }
     @Override public void onConfigurationChanged(android.content.res.Configuration configuration){super.onConfigurationChanged(configuration);if(fullscreen!=null)fullscreen.reapply();}
