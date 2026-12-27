@@ -2,14 +2,18 @@
 
 ## 接手基线
 
-Web、Windows 和 Android 稳定渠道于 2026-12-28 更新，API 沿用 2026-12-27 的版本。以下时间均为香港时间。先核对运行环境，再决定从哪个提交继续工作。部分正式发布来自本机已提交的构建，可能领先于远端 `main`。
+Web、API、Windows 和 Android 稳定渠道于 2026-12-28 从同一提交更新。以下时间均为香港时间。先核对运行环境，再决定从哪个提交继续工作。部分正式发布来自本机已提交的构建，可能领先于远端 `main`。
 
 | 运行项 | 已核验版本或入口 | 构建提交 |
 | --- | --- | --- |
-| Web | `/assets/index-DE4ts8M_.js` | `600920a2db96077f4646046e0e623f8495b35ddc` |
-| API | 多出口 IPv4 见证和 DCUtR 双端计时 | `e89787875a006d3e4112ff83f9d91607ebc9ed7e` |
-| Windows 稳定渠道 | [0.1.104](https://meet.babagan.cloud/downloads/clients/windows/0.1.104/BabaganClientSetup-0.1.104.exe)，发布序号 105 | `465b43268bd7357ef423e5d32b00d7b95ca5d2f0` |
-| Android 稳定渠道 | [0.1.27](https://meet.babagan.cloud/downloads/clients/android/0.1.27/Babagan.apk)，版本码和发布序号均为 28 | `971dc5ccdd76f4b7a516962139c57f504ac71953` |
+| Web | `/assets/index-B1KKg-as.js` | `50993061bd0f3a5824c760227a791f29d3d7fdaf` |
+| API | 个人远控启动错误和编码诊断 | `50993061bd0f3a5824c760227a791f29d3d7fdaf` |
+| Windows 稳定渠道 | [0.1.105](https://meet.babagan.cloud/downloads/clients/windows/0.1.105/BabaganClientSetup-0.1.105.exe)，发布序号 106 | `50993061bd0f3a5824c760227a791f29d3d7fdaf` |
+| Android 稳定渠道 | [0.1.28](https://meet.babagan.cloud/downloads/clients/android/0.1.28/Babagan.apk)，版本码和发布序号均为 29 | `50993061bd0f3a5824c760227a791f29d3d7fdaf` |
+
+2026-12-28 02:10:58 杭州 Web 和 API 完成验证。当前记录为 `/opt/babagan-web-meeting/var/releases/update-20261227T180946Z-578183/release.json`，同目录保留 `rollback.sh`。Windows 和 Android 已发布，两端完整公网下载、签名和首页入口均已核对。参见 [P2P 和远控发布验收](../acceptance/p2p-codec-2026-12-28.md)。
+
+### 此前版本
 
 2026-12-28 01:43 仅发布 Android 0.1.27，修复退到后台后因进程回收而丢失登录状态的问题。公网 APK 与签名制品逐字节一致，原版 0.1.26 已自动发现并下载更新。系统安装和重启待手机验收。[发布与验收记录](../acceptance/android-login-2026-12-28.md)
 
@@ -17,7 +21,7 @@ Web、Windows 和 Android 稳定渠道于 2026-12-28 更新，API 沿用 2026-12
 
 杭州主机的安装目录为 `/opt/babagan-web-meeting`。2026-12-28 00:25 仅更新 Web，调整个人设备远控布局。发布记录位于 `var/releases/update-20261227T162418Z-547720/release.json`，状态为 `deployed-and-verified`。同目录保留 `rollback.sh`。公网 JS 的 SHA-256 为 `f4f83eed6f5a3a2cdd8076ceb09d86d41eb06397f00f5c8625aae682b91b417f`，CSS 和 JS 均与本地构建一致。五个服务健康。
 
-2026-12-27 05:31 核验上一版 Web 和当前 API，发布记录位于 `var/releases/update-20261226T212958Z-246839/release.json`，状态为 `deployed-and-verified`。公网脚本 SHA-256 为 `c6d84bf914093699b7b9a1a5c2586e2e82f49fbb54fdc803733ed55ec882d571`。五个服务健康，生产冒烟与 Cloudflare SFU 检查通过。上一版 Web 和 API 为 `6709fed`，记录位于 `var/releases/update-20261226T205424Z-234226/`。Polo 的 `babagan-witness-v4.service` 独立监听 IPv4 UDP 3479。杭州生产 API 通过 6 个源端口测试，5 个取得有效回执，错端口与撤销票据均被拒绝。
+2026-12-27 05:31 核验当时的 Web 和 API，发布记录位于 `var/releases/update-20261226T212958Z-246839/release.json`，状态为 `deployed-and-verified`。公网脚本 SHA-256 为 `c6d84bf914093699b7b9a1a5c2586e2e82f49fbb54fdc803733ed55ec882d571`。五个服务健康，生产冒烟与 Cloudflare SFU 检查通过。上一版 Web 和 API 为 `6709fed`，记录位于 `var/releases/update-20261226T205424Z-234226/`。Polo 的 `babagan-witness-v4.service` 独立监听 IPv4 UDP 3479。杭州生产 API 通过 6 个源端口测试，5 个取得有效回执，错端口与撤销票据均被拒绝。
 
 两个稳定渠道的公网清单均已用固定公钥验签。Windows 安装器、更新 ZIP 和 Android APK 均返回 HTTP 200，响应长度与签名清单一致。Android 安装证书沿用 0.1.25 的签名身份。发布机在 `Babagan/release-archives/` 留存当前和上一版归档。杭州保留两套回滚入口和旧渠道 0.1.6 下载，清理记录位于本轮发布目录的 `cleanup-e897878.json`。两套 Compose 配置清理后验证通过。真实网络的双 NAT3 直连率待现场复测。
 
