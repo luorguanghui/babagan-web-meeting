@@ -1,6 +1,6 @@
 # Cloudflare SFU 共享时的间歇性低帧率
 
-2026-12-29，香港时间。以下为线上旧版日志和本地验证，尚未部署。
+2026-12-29，香港时间。Web、Windows 0.1.106 和 Android 0.1.29 已发布。以下区分旧版现场日志、本地受控实验和生产发布验证。
 
 ## 现场
 
@@ -44,4 +44,20 @@ Android 17 x86_64 模拟器，使用项目固定的 WebRTC 144.7559.15。两端�
 
 本机 Windows 无丢包回环的纯黑、局部运动、色条与全屏噪声分别测 8 秒，1080p60 平均解码均约 60 fps。模拟器丢包实验没有经过真实 Cloudflare，没有测量真机 1080p 的最终显示或音画同步。长时间带宽不足、连续丢包或重传本身丢失都可能导致卡顿。
 
-完整生效需要更新 Web、Windows 原生采集组件和 Android 客户端。API 没有改动。复核时记录静止桌面、局部运动和全屏运动的分段时间，在同一分享下对照编码帧率、收齐帧率、重传字节、播放缓冲、冻结时长和呈现帧率，同时检查有电脑声音时的音画同步。
+完整生效需要载入新版网页，在共享端使用更新后的 Windows 客户端和内置采集组件，在观看端安装新版 Android 客户端。独立下载的 Windows 共享助手这次没有换包。复核时记录静止桌面、局部运动和全屏运动的分段时间，在同一分享下对照编码帧率、收齐帧率、重传字节、播放缓冲、冻结时长和呈现帧率，同时检查有电脑声音时的音画同步。
+
+## 生产发布与回滚
+
+03:47:03 杭州 Web 发布通过验证。Web 与两个正式客户端来自干净提交 `760abced0be4d0079807ee1720e4f5cb9117da48`，API 仍为 `efa101f810150f65d0e5c625d0e9acc7c226df47`。发布前没有开放会议或近期活跃远控。新入口 `/assets/index-DZjn2ga8.js` 的 SHA-256 为 `70f8c68bf6e1e98042b49bf5b4fe12e78691e505ff3d3fd976076d358977098b`。公网入口、JS、CSS 和 Android 网站关联证书已核对，Cloudflare SFU 接口检查通过。03:48:48 五个容器均健康，未发现待恢复发布事务。
+
+| 稳定渠道制品 | 发布序号 | 字节 | 公网下载 SHA-256 |
+| --- | ---: | ---: | --- |
+| [Windows 安装器](https://meet.babagan.cloud/downloads/clients/windows/0.1.106/BabaganClientSetup-0.1.106.exe) | 107 | 132382208 | `125fd066b1ac6712d3ab12ffd81a9b06abc310bcfbc8052aca29bd9f78e97ccb` |
+| [Windows 更新 ZIP](https://meet.babagan.cloud/downloads/clients/windows/0.1.106/client.zip) | 107 | 132002502 | `7ed54eedab21bf0c00549778f30a000b1882f9349fd3bac30cb9a80b9f898b46` |
+| [Android APK](https://meet.babagan.cloud/downloads/clients/android/0.1.29/Babagan.apk) | 30 | 30294418 | `1ae6738894195e038e4cb7638fd00decd2b7f792cc4209c15c615300724ace20` |
+
+两个渠道均由生产发布器预检、验签和发布。官网链接、完整公网下载与本机签名归档一致。旧版 Windows 0.1.105 更新器在隔离目录中忙时只提示，空闲后下载并验证 ZIP，旧启动器切换至 0.1.106，保留上一版指针并通过助手启动检查。Android 原证书的 v2、v3 验签通过，0.1.28 的更新验证器接受新版并拒绝回退。未在用户设备上安装。
+
+构建前测试通过 2,441 项，跳过 31 项。Android 138 项单元测试与 lint 通过。GStreamer 收发测试共 149 项通过。Windows 首次打包遇到控制台编码问题，恢复构建环境后完整重跑通过，包含 89 项更新与回滚检查、P2P 传输及远控检查。打包时仍有可选插件加载警告。
+
+Web 回滚入口位于 `/opt/babagan-web-meeting/var/releases/update-20261228T194618Z-987569/rollback.sh`。客户端回退需从恢复后的源码按更高版本和序号重新签发。本机 Babagan 发布归档位于 `release-archives/web/web-760abce-full.zip`、`release-archives/windows/0.1.106-seq107` 和 `release-archives/android/0.1.29-seq30`。

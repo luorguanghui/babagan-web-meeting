@@ -2,18 +2,20 @@
 
 ## 接手基线
 
-2026-12-28 16:43 更新 Web 和 API，Windows 和 Android 稳定渠道保持原版本。以下时间均为香港时间。先核对运行环境，再决定从哪个提交继续工作。部分正式发布来自本机已提交的构建，可能领先于远端 `main`。
+2026-12-29 03:47 更新 Web、Windows 和 Android，API 保持原版本。以下时间均为香港时间。先核对运行环境，再决定从哪个提交继续工作。部分正式发布来自本机已提交的构建，可能领先于远端 `main`。
 
 | 运行项 | 已核验版本或入口 | 构建提交 |
 | --- | --- | --- |
-| Web | `/assets/index-uY2e4OOX.js` | `efa101f810150f65d0e5c625d0e9acc7c226df47` |
+| Web | `/assets/index-DZjn2ga8.js` | `760abced0be4d0079807ee1720e4f5cb9117da48` |
 | API | 共享者离会后重新授权与旧通知处理 | `efa101f810150f65d0e5c625d0e9acc7c226df47` |
-| Windows 稳定渠道 | [0.1.105](https://meet.babagan.cloud/downloads/clients/windows/0.1.105/BabaganClientSetup-0.1.105.exe)，发布序号 106 | `50993061bd0f3a5824c760227a791f29d3d7fdaf` |
-| Android 稳定渠道 | [0.1.28](https://meet.babagan.cloud/downloads/clients/android/0.1.28/Babagan.apk)，版本码和发布序号均为 29 | `50993061bd0f3a5824c760227a791f29d3d7fdaf` |
+| Windows 稳定渠道 | [0.1.106](https://meet.babagan.cloud/downloads/clients/windows/0.1.106/BabaganClientSetup-0.1.106.exe)，发布序号 107 | `760abced0be4d0079807ee1720e4f5cb9117da48` |
+| Android 稳定渠道 | [0.1.29](https://meet.babagan.cloud/downloads/clients/android/0.1.29/Babagan.apk)，版本码和发布序号均为 30 | `760abced0be4d0079807ee1720e4f5cb9117da48` |
 
-2026-12-28 16:43:21 杭州 Web 和 API 通过验收。发布记录为 `/opt/babagan-web-meeting/var/releases/update-20261228T084225Z-810551/release.json`，同目录已核对 `rollback.sh`，数据库备份摘要匹配。切换前没有开放会议或近期活跃远控。切换时短暂出现 502，随后存活、就绪和会议列表均返回 200。五个服务健康，Cloudflare SFU 检查通过，无待恢复事务。公网 JS 和 CSS 与本地构建一致，JS SHA-256 为 `d6bd40df90ae905948e4f5acdb912c67457030531c8012e1079df9037cc59601`。本机归档位于 Babagan 的 `release-archives/web-api/efa101f`。三端共享回归在本地使用模拟 LiveKit 与真实 WebRTC 验证。
+杭州 Web 发布记录为 `/opt/babagan-web-meeting/var/releases/update-20261228T194618Z-987569/release.json`，同目录已核对 `rollback.sh`。公网静态文件、稳定渠道签名和三个完整下载均已核验，五项服务健康。Android 的 Cloudflare 原生播放器增加补包等待，Windows 采集组件保留已协商的关键帧反馈。真机 1080p60 和音画同步待复测。[Cloudflare SFU 补包与发布验收](../acceptance/cloudflare-delivery-2026-12-29.md)
 
 ### 此前版本
+
+2026-12-28 16:43:21 杭州 Web 和 API 通过验收。发布记录为 `/opt/babagan-web-meeting/var/releases/update-20261228T084225Z-810551/release.json`，同目录已核对 `rollback.sh`，数据库备份摘要匹配。切换前没有开放会议或近期活跃远控。切换时短暂出现 502，随后存活、就绪和会议列表均返回 200。五个服务健康，Cloudflare SFU 检查通过，无待恢复事务。公网 JS 和 CSS 与本地构建一致，JS SHA-256 为 `d6bd40df90ae905948e4f5acdb912c67457030531c8012e1079df9037cc59601`。本机归档位于 Babagan 的 `release-archives/web-api/efa101f`。三端共享回归在本地使用模拟 LiveKit 与真实 WebRTC 验证。
 
 2026-12-28 02:10:58 杭州 Web 和 API 上一版记录为 `/opt/babagan-web-meeting/var/releases/update-20261227T180946Z-578183/release.json`。Windows 和 Android 已发布，两端完整公网下载、签名和首页入口均已核对。参见 [P2P 和远控发布验收](../acceptance/p2p-codec-2026-12-28.md)。
 
