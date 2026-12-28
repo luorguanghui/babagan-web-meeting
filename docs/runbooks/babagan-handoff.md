@@ -2,18 +2,20 @@
 
 ## 接手基线
 
-Web、API、Windows 和 Android 稳定渠道于 2026-12-28 从同一提交更新。以下时间均为香港时间。先核对运行环境，再决定从哪个提交继续工作。部分正式发布来自本机已提交的构建，可能领先于远端 `main`。
+2026-12-28 16:43 更新 Web 和 API，Windows 和 Android 稳定渠道保持原版本。以下时间均为香港时间。先核对运行环境，再决定从哪个提交继续工作。部分正式发布来自本机已提交的构建，可能领先于远端 `main`。
 
 | 运行项 | 已核验版本或入口 | 构建提交 |
 | --- | --- | --- |
-| Web | `/assets/index-B1KKg-as.js` | `50993061bd0f3a5824c760227a791f29d3d7fdaf` |
-| API | 个人远控启动错误和编码诊断 | `50993061bd0f3a5824c760227a791f29d3d7fdaf` |
+| Web | `/assets/index-uY2e4OOX.js` | `efa101f810150f65d0e5c625d0e9acc7c226df47` |
+| API | 共享者离会后重新授权与旧通知处理 | `efa101f810150f65d0e5c625d0e9acc7c226df47` |
 | Windows 稳定渠道 | [0.1.105](https://meet.babagan.cloud/downloads/clients/windows/0.1.105/BabaganClientSetup-0.1.105.exe)，发布序号 106 | `50993061bd0f3a5824c760227a791f29d3d7fdaf` |
 | Android 稳定渠道 | [0.1.28](https://meet.babagan.cloud/downloads/clients/android/0.1.28/Babagan.apk)，版本码和发布序号均为 29 | `50993061bd0f3a5824c760227a791f29d3d7fdaf` |
 
-2026-12-28 02:10:58 杭州 Web 和 API 完成验证。当前记录为 `/opt/babagan-web-meeting/var/releases/update-20261227T180946Z-578183/release.json`，同目录保留 `rollback.sh`。Windows 和 Android 已发布，两端完整公网下载、签名和首页入口均已核对。参见 [P2P 和远控发布验收](../acceptance/p2p-codec-2026-12-28.md)。
+2026-12-28 16:43:21 杭州 Web 和 API 通过验收。发布记录为 `/opt/babagan-web-meeting/var/releases/update-20261228T084225Z-810551/release.json`，同目录已核对 `rollback.sh`，数据库备份摘要匹配。切换前没有开放会议或近期活跃远控。切换时短暂出现 502，随后存活、就绪和会议列表均返回 200。五个服务健康，Cloudflare SFU 检查通过，无待恢复事务。公网 JS 和 CSS 与本地构建一致，JS SHA-256 为 `d6bd40df90ae905948e4f5acdb912c67457030531c8012e1079df9037cc59601`。本机归档位于 Babagan 的 `release-archives/web-api/efa101f`。三端共享回归在本地使用模拟 LiveKit 与真实 WebRTC 验证。
 
 ### 此前版本
+
+2026-12-28 02:10:58 杭州 Web 和 API 上一版记录为 `/opt/babagan-web-meeting/var/releases/update-20261227T180946Z-578183/release.json`。Windows 和 Android 已发布，两端完整公网下载、签名和首页入口均已核对。参见 [P2P 和远控发布验收](../acceptance/p2p-codec-2026-12-28.md)。
 
 2026-12-28 01:43 仅发布 Android 0.1.27，修复退到后台后因进程回收而丢失登录状态的问题。公网 APK 与签名制品逐字节一致，原版 0.1.26 已自动发现并下载更新。系统安装和重启待手机验收。[发布与验收记录](../acceptance/android-login-2026-12-28.md)
 
