@@ -11,8 +11,8 @@ android {
         applicationId 'cloud.babagan.meeting'
         minSdk 26
         targetSdk 36
-        versionCode 29
-        versionName '0.1.28'
+        versionCode 30
+        versionName '0.1.29'
         testInstrumentationRunner project.hasProperty('sessionPersistenceProbe') ?
             'cloud.babagan.meeting.SessionPersistenceProbe' : 'androidx.test.runner.AndroidJUnitRunner'
     }

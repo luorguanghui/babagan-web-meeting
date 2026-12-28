@@ -1,5 +1,6 @@
 import { repairPressure } from './p2p-direct-quality.js';
 import type { P2pMediaHealth } from './p2p-media-health.js';
+import { sameCounter, summarizeWebRtcStats, type WebRtcStatsSnapshot } from './webrtc-stats.js';
 
 type Receiver = { jitterBufferTarget?: number | null; playoutDelayHint?: number | null };
 type Hint = { apply(ms: number): void; restore(): void };
@@ -23,6 +24,72 @@ export function setSubscriptionDelay(receiver: Receiver | undefined) {
   const setting = receiver && hint(receiver);
   if (!setting) return;
   try { setting.apply(screenSharePlayoutMs); return setting.restore; } catch { return; }
+}
+
+/** Browser Cloudflare subscription. Native receivers own their jitter buffers. */
+export class CloudflarePlayout {
+  private readonly receivers = new Map<RTCRtpReceiver, Hint>();
+  private previous?: WebRtcStatsSnapshot;
+  private holdUntil = 0;
+  private target = screenSharePlayoutMs;
+
+  get requestedVideoMs() {
+    return [...this.receivers.keys()].some(receiver => receiver.track?.kind === 'video') ? this.target : undefined;
+  }
+
+  attach(receiver: RTCRtpReceiver) {
+    if (this.receivers.has(receiver)) return;
+    const setting = hint(receiver);
+    if (!setting) return;
+    try {
+      setting.apply(this.target);
+      this.receivers.set(receiver, setting);
+    } catch { setting.restore(); }
+  }
+
+  observe(report?: RTCStatsReport) {
+    if (!this.receivers.size) return;
+    const previous = this.previous;
+    const current = report && summarizeWebRtcStats([report], previous);
+    const video = current?.receiver, before = previous?.receiver;
+    const frames = current?.counters.inboundFrames, last = previous?.counters.inboundFrames;
+    if (frames && last && frames.id === last.id && frames.ssrc === last.ssrc && frames.timestamp === last.timestamp) return;
+    this.previous = current;
+    if (!video || !before || !frames || !last || !sameCounter(frames, last)
+      || frames.timestamp - last.timestamp > 2500 || (video.packetsReceived ?? 0) < (before.packetsReceived ?? 0)) {
+      this.holdUntil = 0;
+      this.setTarget(screenSharePlayoutMs);
+      return;
+    }
+    const at = frames.timestamp;
+    // Successful RTX can hide a packet gap from the net loss counter.
+    const repair = (video.retransmittedBytes ?? 0) > (before.retransmittedBytes ?? Infinity)
+      || (video.packetsLost ?? 0) > (before.packetsLost ?? Infinity)
+      || (video.nackCount ?? 0) - (before.nackCount ?? Infinity) >= 3;
+    if (repair) {
+      const rtt = video.roundTripTimeMs || 150;
+      const budget = rtt + 50 + 2 * Math.min(60, video.jitterMs ?? 0);
+      this.holdUntil = at + 8000;
+      this.setTarget(Math.min(500, Math.max(this.target, 10 * Math.ceil(budget / 10))));
+    } else if (at >= this.holdUntil) {
+      this.setTarget(Math.max(screenSharePlayoutMs, this.target - 20));
+    }
+  }
+
+  private setTarget(ms: number) {
+    if (this.target === ms) return;
+    this.target = ms;
+    try { for (const setting of this.receivers.values()) setting.apply(ms); }
+    catch { this.close(); }
+  }
+
+  close() {
+    for (const setting of this.receivers.values()) setting.restore();
+    this.receivers.clear();
+    this.previous = undefined;
+    this.holdUntil = 0;
+    this.target = screenSharePlayoutMs;
+  }
 }
 
 export function needsScreenRepair(previous: P2pMediaHealth, current: P2pMediaHealth, elapsed: number) {

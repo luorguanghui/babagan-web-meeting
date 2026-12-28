@@ -56,6 +56,7 @@ final class SfuReceiver implements PeerConnection.Observer, SfuVideoView.Rendere
             audioDevice = JavaAudioDeviceModule.builder(context).setUseStereoOutput(true).createAudioDeviceModule();
             audioDevice.setSpeakerMute(true);
             factory = PeerConnectionFactory.builder()
+                .setFieldTrials(SfuPlayout.REPAIR_FIELD_TRIALS)
                 .setVideoDecoderFactory(new SfuDecoderFactory(egl.getEglBaseContext()))
                 .setAudioDeviceModule(audioDevice).createPeerConnectionFactory();
             PeerConnection.RTCConfiguration config = new PeerConnection.RTCConfiguration(ScreenRtpConfig.servers(servers));
@@ -235,6 +236,7 @@ final class SfuReceiver implements PeerConnection.Observer, SfuVideoView.Rendere
             long rendered = renderer.rendered.get();
             renderer.delayMs = playout.renderDelay(now, inbound.optLong("framesReceived",0),
                 inbound.optLong("framesDecoded",0), rendered, visible);
+            inbound.put("sfuBufferTargetMs", SfuPlayout.MIN_PLAYOUT_MS);
             inbound.put("sfuRenderDelayMs", renderer.delayMs);
             inbound.put("framesRendered", rendered);
         }

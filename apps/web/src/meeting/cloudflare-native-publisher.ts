@@ -53,7 +53,7 @@ function acceptsCodec(sdp: string, codec: NativeVideoCodec): boolean {
     .some(([, pt, name]) => payloads.includes(pt) && name.toLowerCase() === codec);
 }
 
-// The installed D3D11 sender otherwise uses an unlimited GOP once the SFU
+// Legacy D3D11 senders otherwise use an unlimited GOP once the SFU
 // advertises PLI/FIR. That feedback does not guarantee a keyframe reaches
 // each late subscriber. Opt into the sender's two-second refresh locally.
 // Keep ordinary NACK, RTX, congestion feedback and the SFU offer intact.
@@ -69,6 +69,7 @@ export class CloudflareNativePublisher {
   private readonly audio?: ProjectAudioCapture;
   private readonly candidates: Candidate[] = [];
   private offer?: string;
+  private independentRefresh = false;
   private gathered = false;
   private candidateDrain?: ReturnType<typeof setTimeout>;
   private connected = false;
@@ -87,7 +88,11 @@ export class CloudflareNativePublisher {
       codec, maxBitrate: options.maxBitrate, audio, remoteControl: false, iceServers, iceTransportPolicy: 'all',
       ...(getClientSnapshot().info?.nativeScreenSfuRate === 1 ? { cloudflareSfu: true } : {})
     }, {
-      offer: sdp => { this.offer = sdp; this.check?.(); },
+      offer: (sdp, refresh) => {
+        this.offer = sdp;
+        this.independentRefresh = refresh === true;
+        this.check?.();
+      },
       candidate: c => {
         if (c && this.candidates.length < 128) this.candidates.push(c);
         if (!c || this.gathered || this.candidateDrain) this.finishGathering();
@@ -117,7 +122,8 @@ export class CloudflareNativePublisher {
     if (this.stopped || this.failure || answer.type !== 'answer' || !answer.sdp || !acceptsCodec(answer.sdp, this.codec)
       || (this.audio && !hasActiveMedia(answer.sdp, 'audio'))) throw new Error('SFU rejected native media.');
     this.answered = true;
-    if (!this.peer.answer(withSfuKeyframeRefresh(answer.sdp))) throw new Error('Native SFU answer failed.');
+    const sdp = this.independentRefresh ? answer.sdp : withSfuKeyframeRefresh(answer.sdp);
+    if (!this.peer.answer(sdp)) throw new Error('Native SFU answer failed.');
     await this.wait(15000, () => this.connected && this.flowing);
     this.active = true;
   }

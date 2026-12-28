@@ -44,6 +44,8 @@ function setup(configure: (pc: Pc) => void = () => {}) {
 afterEach(() => vi.unstubAllGlobals());
 
 class NativeSocket extends EventTarget {
+  constructor(private readonly refresh = false) { super(); }
+  answer?: string;
   protocol = NATIVE_RTP_PROTOCOL;
   readyState = 1; bufferedAmount = 0;
   start?: Record<string, unknown>;
@@ -52,9 +54,10 @@ class NativeSocket extends EventTarget {
   send(raw: string | ArrayBuffer) {
     if (typeof raw !== 'string') return;
     const message = JSON.parse(raw);
+    if (message.type === 'answer') this.answer = message.sdp;
     if (message.type === 'start') {
       this.start = message;
-      this.emit({ type: 'offer', sdp: nativeSdp(message.codec) });
+      this.emit({ type: 'offer', sdp: nativeSdp(message.codec), ...(this.refresh && { sfuKeyframeRefresh: true }) });
       this.emit({ type: 'candidate', candidate: { candidate: 'candidate:1 1 UDP 123 192.0.2.1 3456 typ host', sdpMLineIndex: 0 } });
       this.emit({ type: 'candidate', candidate: null });
     }
@@ -66,13 +69,13 @@ class NativeSocket extends EventTarget {
   }
 }
 const nativeSdp = (codec: string) => `v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=mid:video0\r\na=rtpmap:96 ${codec.toUpperCase()}/90000\r\n`;
-function nativeSetup(platform?: 'android') {
+function nativeSetup(platform?: 'android', refresh = false) {
   const { api, pcs, create } = setup();
   const sockets: NativeSocket[] = [], video = new Track('video');
   registerNativeCaptureTrack(video as unknown as MediaStreamTrack, {
     codecs: ['av1', 'h265', 'h264'], signal: new AbortController().signal, platform,
     open() {
-      const socket = new NativeSocket(); sockets.push(socket);
+      const socket = new NativeSocket(refresh); sockets.push(socket);
       queueMicrotask(() => socket.dispatchEvent(new Event('open')));
       return socket;
     }
@@ -86,6 +89,19 @@ function nativeSetup(platform?: 'android') {
   return { api, session, publish, sockets, pcs, video, error, allocation };
 }
 describe('Windows Cloudflare RTP publication', () => {
+  it.each([true, false])('preserves keyframe feedback when periodic refresh is independent of PLI (%s)', async refresh => {
+    const { api, session, publish, sockets, allocation } = nativeSetup(undefined, refresh);
+    const response = allocation('h265');
+    const ordinary = response.sessionDescription.sdp + 'a=rtcp-fb:96 nack\r\na=rtcp-fb:96 transport-cc\r\n';
+    const full = ordinary + 'a=rtcp-fb:96 nack pli\r\na=rtcp-fb:96 ccm fir\r\n';
+    response.sessionDescription.sdp = full;
+    vi.mocked(api.publish).mockResolvedValue(response);
+    const started = publish();
+    await vi.waitFor(() => expect(api.publish).toHaveBeenCalledOnce());
+    sockets[0].connect(); await started;
+    expect(sockets[0].answer).toBe(refresh ? full : ordinary);
+    await session.close();
+  });
   it('opts into the SFU rate controller only on a capable Windows host', async () => {
     const info = { protocol: 1, platform: 'windows', appVersion: '0.1.96', screenCapture: true,
       systemAudio: true, nativeScreenSfuRate: 1 } as const;
@@ -193,6 +209,45 @@ describe('Windows Cloudflare RTP publication', () => {
 });
 
 describe('Cloudflare native screen session', () => {
+  it('gives RTX one round trip on the affected subscription and releases the extra delay after repair', async () => {
+    const video = { track: new Track('video'), jitterBufferTarget: null as number | null };
+    const audio = { playoutDelayHint: .05 };
+    const inbound = { kind: 'video', id: 'v', ssrc: 2, type: 'inbound-rtp', timestamp: 1000,
+      packetsReceived: 750, nackCount: 10, packetsLost: 0, retransmittedBytesReceived: 0, jitter: .007 };
+    const pair = { type: 'candidate-pair', id: 'p', state: 'succeeded', nominated: true, currentRoundTripTime: .203 };
+    const { pcs, create, api } = setup(pc => Object.assign(pc, {
+      getStats: async () => new Map<string, object>([['p', pair], ['v', { ...inbound }]])
+    }));
+    const session = create();
+    await session.subscribe(publication);
+    pcs[0].ontrack?.({ track: video.track, receiver: video, transceiver: { mid: '7' } });
+    const tick = async (nacks: number, rtx: number) => {
+      inbound.timestamp += 1000; inbound.packetsReceived += 765;
+      inbound.nackCount += nacks; inbound.retransmittedBytesReceived += rtx;
+      return session.getQualitySource();
+    };
+    await tick(0, 0); await tick(0, 0);
+    expect(video.jitterBufferTarget).toBe(120);
+    const sample = await tick(21, 17_850);
+    expect(video.jitterBufferTarget).toBeGreaterThan(240);
+    const raised = video.jitterBufferTarget!;
+    expect(sample?.matchedVideoTargetMs).toBe(raised);
+    pcs[0].ontrack?.({ track: new Track('audio'), receiver: audio, transceiver: { mid: '8' } });
+    expect(audio.playoutDelayHint).toBe(raised / 1000);
+    for (let i = 0; i < 4; i++) await tick(0, 0);
+    expect(video.jitterBufferTarget).toBe(raised);
+    for (let i = 0; i < 35; i++) await tick(0, 0);
+    expect([video.jitterBufferTarget, audio.playoutDelayHint]).toEqual([120, .12]);
+    pair.currentRoundTripTime = 1.5;
+    await tick(0, 1200);
+    expect(video.jitterBufferTarget).toBe(500);
+    inbound.ssrc++;
+    await tick(50, 5000);
+    expect([video.jitterBufferTarget, audio.playoutDelayHint]).toEqual([120, .12]);
+    expect(api.subscribe).toHaveBeenCalledOnce();
+    await session.close();
+    expect([video.jitterBufferTarget, audio.playoutDelayHint]).toEqual([null, .05]);
+  });
   it.each([true, false])('requires decoded video before replacing the relay when the browser omits HEVC (decoded=%s)', async decoded => {
     vi.useFakeTimers();
     try {

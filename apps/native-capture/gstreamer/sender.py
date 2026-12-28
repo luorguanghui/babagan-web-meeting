@@ -2720,7 +2720,11 @@ class Sender:
             self.cursor_offered = CURSOR_SDP_ATTRIBUTE in sdp.splitlines()
         if self.motion_channel is not None:
             sdp = re.sub(r'(\r?\n)(?=m=)', lambda match: match[1] + MOTION_SDP_ATTRIBUTE + match[1], sdp, count=1)
-        self.events.emit('offer', sdp=sdp)
+        # Local capability only. The SFU SDP stays unchanged, including PLI/FIR.
+        if self.sfu_rate is not None:
+            self.events.emit('offer', sdp=sdp, sfuKeyframeRefresh=True)
+        else:
+            self.events.emit('offer', sdp=sdp)
         self.offer_sent = True
         for candidate in self.early_local_ice:
             self.events.emit('candidate', candidate=candidate)
@@ -2742,7 +2746,10 @@ class Sender:
             video = message.get_media(0)
             if video is None or video.get_media() != 'video' or video.get_port() == 0:
                 return self.fail('The viewer declined the native RTP video codec.')
-            needs_periodic_keyframe = self.gpu_video is not None and not self.has_keyframe_feedback(video)
+            # A late subscriber may miss an IDR even when the SFU accepts PLI.
+            # Keep its safety refresh independent of negotiated RTCP feedback.
+            needs_periodic_keyframe = self.gpu_video is not None and (
+                self.sfu_rate is not None or not self.has_keyframe_feedback(video))
         answer = self.webrtc.WebRTCSessionDescription.new(self.webrtc.WebRTCSDPType.ANSWER, message)
         remote_cursor = self.cursor_offered and CURSOR_SDP_ATTRIBUTE in sdp.splitlines()
         remote_motion = self.motion_channel is not None and MOTION_SDP_ATTRIBUTE in sdp.splitlines()
@@ -2776,8 +2783,7 @@ class Sender:
             self.rtp_loss = RtpLossWindows(time.monotonic_ns() // 1_000_000, time.time_ns() // 1_000_000)
             self.glib.timeout_add(500, self.publish_rtp_loss)
         if needs_periodic_keyframe:
-            # A peer without PLI or FIR still needs an independent recovery point.
-            self.glib.timeout_add_seconds(2, self.refresh_feedbackless_video)
+            self.glib.timeout_add_seconds(2, self.refresh_video)
         self.recalculate_latency()
         for candidate, punch_adapter in self.early_ice:
             self.add_ice(candidate, punch_adapter)
@@ -2795,7 +2801,7 @@ class Sender:
                 return True
         return False
 
-    def refresh_feedbackless_video(self):
+    def refresh_video(self):
         if self.failed:
             return False
         if self.last_state and self.last_state[0] == 'connected' and self.last_state[1] in ('connected', 'completed'):

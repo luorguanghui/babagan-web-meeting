@@ -54,6 +54,16 @@ public final class SfuPlayoutTest {
         assertEquals(45,tick(10,40,207,4,65,true));
     }
 
+    @Test public void missingFramesDoNotBuildAnotherQueueBehindNetworkRepair() {
+        policy.sample(0,"a",700,0,0,0,7,203,0,0,true);
+        policy.sample(750,"a",1465,1,21,0,7,203,0,0,true);
+        assertEquals(0, policy.renderDelay(750, 0, 0, 0, true));
+        policy.sample(1500,"a",2100,1,28,1,7,203,.78,3,true);
+        assertEquals(0, policy.renderDelay(1500, 3, 3, 2, true));
+        policy.sample(2250,"a",2800,1,28,1,7,203,12.48,48,true);
+        assertEquals(0, policy.renderDelay(2250, 48, 48, 47, true));
+    }
+
     @Test public void resetsOnStreamReplacementOrRegressionAndIgnoresRepeatedPolls() {
         tick(0,0,160,1,0,false);
         int raised = tick(1,6,180,9,0,false);

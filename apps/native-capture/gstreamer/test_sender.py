@@ -1513,9 +1513,11 @@ class SenderFixedRtpRateTest(unittest.TestCase):
 
 
 class SenderVideoRecoveryTest(unittest.TestCase):
-    def remote_answer(self, feedback):
+    def remote_answer(self, feedback, sfu=False):
         sdp = Mock()
         active = sender.Sender((Mock(), None, None, sdp, Mock()), Mock())
+        if sfu:
+            active.sfu_rate = sender.SfuVideoRate()
         active.gpu_video = Mock()
         active.peer = Mock()
         message = Mock()
@@ -1532,6 +1534,17 @@ class SenderVideoRecoveryTest(unittest.TestCase):
         _, _, finish_answer = active.peer.emit.call_args.args
         finish_answer(Mock())
         return active
+
+    def test_sfu_keeps_periodic_idrs_alongside_negotiated_pli_and_fir(self):
+        active = self.remote_answer(['96 nack', '96 nack pli', '96 ccm fir'], sfu=True)
+        active.glib.timeout_add_seconds.assert_called_once()
+        seconds, refresh = active.glib.timeout_add_seconds.call_args.args
+        self.assertEqual(seconds, 2)
+        active.last_state = ('connected', 'completed')
+        self.assertTrue(refresh())
+        active.gpu_video.request_keyframe.assert_called_once()
+        active.local_description_set(Mock(), 'v=0\r\n')
+        active.events.emit.assert_called_with('offer', sdp='v=0\r\n', sfuKeyframeRefresh=True)
 
     def test_no_periodic_keyframes_when_the_video_payload_negotiates_recovery_feedback(self):
         for feedback in (['96 nack pli'], ['96 ccm fir'], ['* nack pli']):

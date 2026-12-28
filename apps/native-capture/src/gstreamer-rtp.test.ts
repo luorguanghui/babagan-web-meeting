@@ -34,7 +34,8 @@ it('forwards GStreamer ICE completion, cursor and motion events without stopping
     const available = { type: 'cursor-available', epoch: 2 };
     const motion = { type: 'control-motion', message: '{"type":"motion","sequence":1,"after":0,"x":300,"y":200}' };
     const progress = { type: 'video-progress', runningTimeUs: 500_010 };
-    const events = [endOfMedia, endOfGathering, complete, hidden, changed, unavailable, restored, available, motion, progress];
+    const offer = { type: 'offer', sdp: 'v=0\r\n', sfuKeyframeRefresh: true };
+    const events = [offer, endOfMedia, endOfGathering, complete, hidden, changed, unavailable, restored, available, motion, progress];
     for (const event of events) stdout.write(JSON.stringify(event) + '\n');
     expect(onEvent.mock.calls).toEqual(events.map(event => [event]));
     expect(kill).not.toHaveBeenCalled();

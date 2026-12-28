@@ -1,7 +1,13 @@
 package cloud.babagan.meeting;
 
-/** Extra presentation slack after libwebrtc's own jitter buffer and A/V sync. */
+/** Playout policy for the receive-only Cloudflare WebRTC factory. */
 final class SfuPlayout {
+    // A repaired reference frame must arrive before decoding, not just before
+    // the TextureView draw. Allow one ~210 ms round trip plus gap detection.
+    // This SDK exposes the receive playout limits per factory, not per track.
+    static final int MIN_PLAYOUT_MS = 260;
+    static final String REPAIR_FIELD_TRIALS = "WebRTC-ForcePlayoutDelay/min_ms:" + MIN_PLAYOUT_MS + ",max_ms:1000/";
+
     private long lastAt = -1, received, lost, nacks, freezes, holdUntil;
     private double delayTotal;
     private long drainUntil;
@@ -62,8 +68,9 @@ final class SfuPlayout {
             double existing = output > emitted ? (bufferSeconds - delayTotal) * 1000 / (output - emitted) : 0;
             // Repaired packets may already have spent a round trip waiting
             // in WebRTC. Let that queue drain before adding presentation delay.
-            // Ignore sparse startup samples and isolated keyframes.
-            if (output - emitted >= 8 && existing >= 140) drainUntil = now + 2250;
+            // Missing frames produce no jitter-buffer delay samples at all.
+            // Don't add a second queue while waiting for those retransmissions.
+            if ((output - emitted >= 8 && existing >= 140) || (pressure && output == emitted)) drainUntil = now + 2250;
             double desired = Math.max(0, jitter * 2 - 6);
             if (pressure) {
                 double fraction = (double) dropped / (packets - received + dropped);

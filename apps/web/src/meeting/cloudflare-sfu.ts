@@ -7,7 +7,7 @@ import { isTerminalCloudflareError } from './cloudflare-recovery.js';
 import type { ScreenSharePublishOptions } from './screen-share.js';
 import { applyBrowserVideoCodecPreference, setScreenVideoEncoding, type BrowserEncodingPreference } from './browser-video-encoding.js';
 import { changeScreenTrack } from './screen-stream.js';
-import { setSubscriptionDelay } from './screen-playout.js';
+import { CloudflarePlayout } from './screen-playout.js';
 import { hasActiveMedia, readHevcLevel, withNativeScreenBitrateHints } from './native-screen-sdp.js';
 import { computeResolutionScale } from './screen-resolution.js';
 import { readScreenSenderEncoding, type ScreenQualitySource } from './screen-share-quality.js';
@@ -48,7 +48,7 @@ export class CloudflareScreenSession {
   private readonly abort = new AbortController();
   private readonly clones: MediaStreamTrack[] = [];
   private readonly remoteTracks = new Set<MediaStreamTrack>();
-  private readonly delays = new Map<RTCRtpReceiver, () => void>();
+  private readonly playout = new CloudflarePlayout();
   private shown = false;
   private disconnectTimer?: ReturnType<typeof setTimeout>;
   private lossReported = false;
@@ -166,10 +166,7 @@ export class CloudflareScreenSession {
         const expected = mapping.tracks?.find(t => t.mid === event.transceiver.mid);
         if (!expected || expected.kind !== event.track.kind)
           return;
-        if (event.receiver && !this.delays.has(event.receiver)) {
-          const restore = setSubscriptionDelay(event.receiver);
-          if (restore) this.delays.set(event.receiver, restore);
-        }
+        if (event.receiver) this.playout.attach(event.receiver);
         if (!stream.getTracks().includes(event.track))
           changeScreenTrack(stream, 'addTrack', event.track);
         const show = () => { if (this.current(epoch) && this.pc === pc && !this.shown && event.track.kind === 'video' && !event.track.muted && event.track.readyState === 'live') {
@@ -279,8 +276,10 @@ export class CloudflareScreenSession {
     if (!pc) return undefined;
     const report = await pc.getStats().catch(() => undefined);
     if (pc !== this.pc) return undefined;
+    this.playout.observe(report);
     const sender = pc.getSenders?.().find(value => value.track?.kind === 'video');
     return { key: pc, transport: 'cloudflare-sfu', report, encoding: readScreenSenderEncoding(sender),
+      matchedVideoTargetMs: this.playout.requestedVideoMs,
       ...(rejectedNativeCodecs ? { rejectedNativeCodecs, nativeFallback: 'codec-options-exhausted' as const } : {}) };
   }
   private async closeNative() {
@@ -291,8 +290,7 @@ export class CloudflareScreenSession {
   private releasePeer() {
     this.receiver?.close();
     this.receiver = undefined;
-    for (const restore of this.delays.values()) restore();
-    this.delays.clear();
+    this.playout.close();
     this.pc?.close();
     this.pc = undefined;
     for (const track of this.clones) track.stop();

@@ -76,7 +76,7 @@ export interface NativeRtpVideoStats {
 type NativeRtpCandidate = Pick<RTCIceCandidateInit, 'candidate' | 'sdpMLineIndex' | 'sdpMid'>;
 
 export interface NativeRtpEvents {
-  offer(sdp: string): void;
+  offer(sdp: string, sfuKeyframeRefresh?: boolean): void;
   candidate(candidate: NativeRtpCandidate | null): void;
   state(state: NativeRtpState): void;
   error(message: string): void;
@@ -315,7 +315,8 @@ export class NativeRtpPeer {
         if (typeof message.sdp === 'string' && message.sdp.length > 0 && message.sdp.length <= 65_536) {
           this.cursorOffered = hasRemoteCursor(message.sdp);
           this.motionOffered = hasRemoteMotion(message.sdp);
-          this.events.offer(message.sdp);
+          if (message.sfuKeyframeRefresh === true) this.events.offer(message.sdp, true);
+          else this.events.offer(message.sdp);
         }
         break;
       case 'candidate': {

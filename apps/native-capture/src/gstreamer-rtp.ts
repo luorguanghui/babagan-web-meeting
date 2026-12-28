@@ -395,7 +395,9 @@ function sidecarEvent(raw: Buffer): Json | undefined {
   if (!record(value)) return;
   switch (value.type) {
     case 'offer':
-      if (boundedText(value.sdp, maxControlBytes) && /^v=0\r?\n/.test(value.sdp)) return { type: 'offer', sdp: value.sdp };
+      if (boundedText(value.sdp, maxControlBytes) && /^v=0\r?\n/.test(value.sdp)) return {
+        type: 'offer', sdp: value.sdp, ...(value.sfuKeyframeRefresh === true && { sfuKeyframeRefresh: true })
+      };
       break;
     case 'candidate':
       if (candidate(value.candidate)) return { type: 'candidate', candidate: value.candidate };
