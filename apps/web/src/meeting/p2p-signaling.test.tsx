@@ -415,7 +415,7 @@ describe('p2p signaling client', () => {
     socket.message({ type: 'peer-joined', peer: { identity: 'p2', nickname: 'Bob' } });
     socket.message({ type: 'peer-left', peer: { identity: 'p2' } });
     socket.message({ type: 'pong' });
-    socket.message({ type: 'share-gone', reason: 'sharer left' });
+    socket.message({ type: 'share-gone', reason: 'sharer left', sharerIdentity: 'sharer' });
     socket.message({ type: 'error', code: 'RATE_LIMITED', message: 'slow down' });
 
     expect(handlers.onOffer).toHaveBeenCalledWith('sharer', sdp, undefined, 'coturn');
@@ -428,6 +428,7 @@ describe('p2p signaling client', () => {
     expect(handlers.onPeerJoined).toHaveBeenCalledWith({ identity: 'p2', nickname: 'Bob' });
     expect(handlers.onPeerLeft).toHaveBeenCalledWith({ identity: 'p2' });
     expect(handlers.onShareGone).toHaveBeenCalledOnce();
+    expect(handlers.onShareGone).toHaveBeenCalledWith('sharer');
     expect(handlers.onError).toHaveBeenCalledWith('RATE_LIMITED');
     expect(handlers.onOffer).toHaveBeenCalledOnce();
   });

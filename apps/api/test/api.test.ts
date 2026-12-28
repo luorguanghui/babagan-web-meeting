@@ -361,6 +361,98 @@ describe('meeting HTTP API', () => {
     return { slug, creatorCookie, owner, ada, ben, cal, state, transfer, isHost };
   }
 
+  it.each(['missed webhook', 'failed leave'])('grants the next online member after a %s without waiting for an exit retry', async (exit) => {
+    const { slug, owner, ben, cal } = await hostRoom();
+    const grant = (participantIdentity: string) => fixture.modify('PUT', slug + '/share-grant', owner, { participantIdentity });
+    expect((await grant(ben.id)).statusCode).toBe(204);
+    if (exit === 'failed leave') {
+      fixture.media.removeFailuresRemaining = 1;
+      expect((await fixture.modify('POST', slug + '/leave', ben.cookie)).statusCode).toBe(500);
+      // The revoked session alone is insufficient while the publisher is still connected.
+      expect((await grant(cal.id)).statusCode).toBe(409);
+    }
+    fixture.media.identities.get('meeting-id')!.delete(ben.id);
+    const next = await grant(cal.id);
+    expect(next.statusCode, next.body).toBe(204);
+    expect((await fixture.modify('POST', slug + '/token', cal.cookie)).json().permissions.canShareScreen).toBe(true);
+    expect(fixture.media.sourceUpdates.at(-1)).toEqual({
+      identity: cal.id, sources: ['microphone', 'screen_share', 'screen_share_audio']
+    });
+    if (exit === 'missed webhook') {
+      expect((await fixture.modify('POST', slug + '/token', ben.cookie)).json().permissions.canShareScreen).toBe(false);
+    }
+    expect((await fixture.modify('POST', slug + '/leave', ben.cookie)).statusCode).toBe(204);
+    expect((await fixture.modify('POST', slug + '/token', cal.cookie)).json().permissions.canShareScreen).toBe(true);
+  });
+
+  it.each(['leave', 'kick', 'stop', 'revoke'])('a queued %s for the previous sharer cannot cancel a new grant', async action => {
+    const { slug, owner, ben, cal } = await hostRoom();
+    const grant = (participantIdentity: string) => fixture.modify('PUT', slug + '/share-grant', owner, { participantIdentity });
+    expect((await grant(ben.id)).statusCode).toBe(204);
+    const roster = deferred<Set<string>>(), checking = deferred<void>();
+    vi.spyOn(fixture.media, 'listParticipantIdentities').mockImplementationOnce(() => {
+      checking.resolve();
+      return roster.promise;
+    });
+    const releases = vi.spyOn(fixture.p2p, 'broadcastShareGone');
+    const serialized = vi.spyOn(fixture.mutex, 'runExclusive');
+    const pending = Promise.resolve(grant(cal.id));
+    await Promise.race([checking.promise, pending.then(() => { throw new Error('Expected roster check'); })]);
+    const cleanup = Promise.resolve(
+      action === 'leave' ? fixture.modify('POST', slug + '/leave', ben.cookie)
+      : action === 'kick' ? fixture.modify('POST', slug + '/kick', owner, { participantIdentity: ben.id })
+      : action === 'stop' ? fixture.modify('DELETE', slug + '/share', ben.cookie)
+      : fixture.modify('DELETE', slug + '/share-grant', owner)
+    );
+    try { await vi.waitFor(() => expect(serialized).toHaveBeenCalledTimes(2)); }
+    finally { roster.resolve(new Set([cal.id])); }
+    expect((await pending).statusCode).toBe(204);
+    expect((await cleanup).statusCode).toBe(204);
+    expect((await fixture.modify('POST', slug + '/token', cal.cookie)).json().permissions.canShareScreen).toBe(true);
+    expect(releases).toHaveBeenCalledOnce();
+  });
+
+  it('protects the current grant when the media roster is unavailable or the holder is still online', async () => {
+    const { slug, owner, ben, cal } = await hostRoom();
+    const grant = (participantIdentity: string) => fixture.modify('PUT', slug + '/share-grant', owner, { participantIdentity });
+    expect((await grant(ben.id)).statusCode).toBe(204);
+    fixture.media.unavailableMeetings.add('meeting-id');
+    expect((await grant(cal.id)).statusCode).toBe(503);
+    fixture.media.unavailableMeetings.clear();
+    expect((await grant(cal.id)).json().error.code).toBe('SHARE_ALREADY_ACTIVE');
+    expect((await fixture.modify('POST', slug + '/token', ben.cookie)).json().permissions.canShareScreen).toBe(true);
+    expect((await fixture.modify('POST', slug + '/token', cal.cookie)).json().permissions.canShareScreen).toBe(false);
+  });
+
+  it('does not acknowledge a grant released by a departure during the media update', async () => {
+    const { slug, owner, ben, cal } = await hostRoom();
+    vi.spyOn(fixture.media, 'updateParticipantSources').mockImplementationOnce(async () => {
+      fixture.db.prepare('UPDATE meetings SET share_identity = NULL, version = version + 1 WHERE share_identity = ?').run(ben.id);
+    });
+    const grant = (participantIdentity: string) => fixture.modify('PUT', slug + '/share-grant', owner, { participantIdentity });
+    const departed = await grant(ben.id);
+    expect(departed.statusCode).toBe(403);
+    expect(departed.json().error.code).toBe('SHARE_NOT_AUTHORIZED');
+    expect((await grant(cal.id)).statusCode).toBe(204);
+  });
+
+  it('restores the same member’s media permissions without replacing their grant after reconnect', async () => {
+    const { slug, owner, ben } = await hostRoom();
+    const grant = () => fixture.modify('PUT', slug + '/share-grant', owner, { participantIdentity: ben.id });
+    expect((await grant()).statusCode).toBe(204);
+    const generation = () => fixture.db.prepare('SELECT share_grant_generation FROM meetings').get();
+    const original = generation();
+    fixture.media.sourceUpdates.length = 0;
+    expect((await grant()).statusCode).toBe(204);
+    expect(fixture.media.sourceUpdates).toEqual([{
+      identity: ben.id, sources: ['microphone', 'screen_share', 'screen_share_audio']
+    }]);
+    expect(generation()).toEqual(original);
+    vi.spyOn(fixture.media, 'updateParticipantSources').mockRejectedValueOnce(new Error('offline'));
+    expect((await grant()).statusCode).toBe(503);
+    expect((await fixture.modify('POST', slug + '/token', ben.cookie)).json().permissions.canShareScreen).toBe(true);
+  });
+
   it('moves the only host grant, not the share, and the recipient can transfer it back', async () => {
     const { slug, creatorCookie, owner, ada, ben, cal, state, transfer, isHost } = await hostRoom();
     expect((await state(owner)).json()).toEqual({ participantIdentity: ada.id, hostIdentity: ada.id });
@@ -784,6 +876,7 @@ describe('server lifecycle', () => {
 });
 
 interface ApiFixture {
+  mutex: KeyedMutex;
   app: Awaited<ReturnType<typeof buildApp>>;
   db: Database.Database;
   directory: string;
@@ -829,7 +922,7 @@ async function createFixture(options: { meetingSummaryError?: Error; sfuApi?: Cl
   const app = await buildApp({ config, meetings, hosts, participants, media, webhooks, p2p, screenSfu });
 
   const fixture: ApiFixture = {
-    app, db, directory, media, p2p, webhooks,
+    app, db, directory, media, p2p, webhooks, mutex,
     async createMeeting() {
       const response = await app.inject({
         method: 'POST', url: '/api/v1/meetings', headers: { origin: config.publicBaseUrl.origin },

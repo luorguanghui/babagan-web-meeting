@@ -2340,6 +2340,24 @@ describe('P2P-first screen sharing in the room', () => {
     expect(capture).toHaveBeenCalledOnce();
   });
 
+  it('continues starting when the previous sharer departs during the grant', async () => {
+    const grant = deferred<void>(), signaling = fakeSignalingClient();
+    const selected = displayStream({ audio: false });
+    renderP2pRoom({
+      meetingApi: { ...authorizedMeetingApi(), grantShare: () => grant.promise },
+      getDisplayMedia: async () => selected.stream,
+      createSignalingClient: signaling.factory, shareControllerFactory: fakeShareControllerFactory
+    });
+    act(() => signaling.welcome([p2pViewers[0]]));
+    const button = await screen.findByRole('button', { name: 'Share screen' });
+    await waitFor(() => expect(button).toBeEnabled());
+    await userEvent.click(button);
+    await act(async () => { signaling.shareGone('former-sharer'); grant.resolve(); });
+    expect(screen.getByLabelText("Ada's shared screen")).toBeVisible();
+    await act(async () => signaling.shareGone('participant-1'));
+    expect(screen.getByRole('button', { name: 'Share screen' })).toBeEnabled();
+  });
+
   it('cancels a start that is revoked by the host while the grant is in flight', async () => {
     const grant = deferred<void>();
     const capture = vi.fn();
@@ -3414,7 +3432,7 @@ function fakeSignalingClient() {
     ice: (from: string, candidate: string | null, generation?: string) => wiring.events?.onIce(from, candidate, generation),
     transport: (from: string, transport: 'peer' | 'sfu') => wiring.events?.onScreenTransport?.(from, transport),
     bye: (from: string, reason?: string) => wiring.events?.onBye(from, reason),
-    shareGone: () => wiring.events?.onShareGone()
+    shareGone: (identity?: string) => wiring.events?.onShareGone(identity)
   };
 }
 

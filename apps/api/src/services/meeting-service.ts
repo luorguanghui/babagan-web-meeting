@@ -221,7 +221,7 @@ export class MeetingService {
     });
   }
 
-  async leaveMeeting(slug: string, identity: string, onRevoked?: () => void): Promise<void> {
+  async leaveMeeting(slug: string, identity: string, onRevoked?: () => void, onShareReleased?: () => void): Promise<void> {
     const meeting = this.requireMeeting(slug);
     await this.mutex.runExclusive(meeting.id, async () => {
       const current = this.requireMeeting(slug);
@@ -231,7 +231,7 @@ export class MeetingService {
       });
       onRevoked?.();
       await this.dependencies.media.removeParticipant(current.id, identity);
-      this.dependencies.repository.clearShareIdentityIfMatches(current.id, identity);
+      if (this.dependencies.repository.clearShareIdentityIfMatches(current.id, identity)) onShareReleased?.();
       await this.synchronize(this.requireMeeting(slug));
     });
   }

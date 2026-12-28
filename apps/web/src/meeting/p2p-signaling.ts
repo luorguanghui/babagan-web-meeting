@@ -65,7 +65,7 @@ export interface P2pSignalingEvents {
   /** A viewer requested a transport for the current screen share. */
   onScreenTransport?(from: string, transport: 'peer' | 'sfu'): void;
   onBye(from: string, reason?: string): void;
-  onShareGone(): void;
+  onShareGone(sharerIdentity?: string): void;
   onError(code: string): void;
 }
 
@@ -453,7 +453,7 @@ export class P2pSignalingClient {
         this.punchedOffer = undefined;
         this.enhancedOffers.clear();
         this.punch.reset('share-ended');
-        this.events.onShareGone();
+        this.events.onShareGone(typeof message.sharerIdentity === 'string' ? message.sharerIdentity : undefined);
         break;
       case 'error':
         if (typeof message.code === 'string') this.events.onError(message.code);

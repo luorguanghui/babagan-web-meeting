@@ -991,7 +991,7 @@ export function MeetingRoomPage({
           void controller.setRemoteScreenShareSubscribed(false).catch(() => undefined);
         }
       },
-      onShareGone: () => {
+      onShareGone: (sharerIdentity) => {
         cancelMissingSharer();
         retireViewerSignals();
         cfRelayRequestedRef.current = false;
@@ -1003,8 +1003,10 @@ export function MeetingRoomPage({
         pendingFallbackCompletionRef.current = undefined;
         setFallbackP2pStream(undefined);
         void controller.setRemoteScreenShareSubscribed(viewerTransportPreferenceRef.current === 'sfu').catch(() => undefined);
-        // The host revoked (or the server ended) our share: tear it down fully.
-        if (screenShareRef.current?.getState().status !== 'idle') {
+        // A replacement publisher may be starting while retiring its old viewer.
+        // Unscoped messages also cover meeting end and older servers.
+        if ((!sharerIdentity || sharerIdentity === join.participantIdentity)
+          && screenShareRef.current?.getState().status !== 'idle') {
           void screenShareRef.current?.stop();
         }
       },

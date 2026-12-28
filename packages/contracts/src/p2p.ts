@@ -291,6 +291,7 @@ export const P2pServerMessageSchema = Type.Union([
   }, { additionalProperties: false }),
   Type.Object({
     type: Type.Literal('share-gone'),
+    sharerIdentity: Type.Optional(IdentitySchema),
     reason: Type.String({ minLength: 1 })
   }, { additionalProperties: false }),
   Type.Object({

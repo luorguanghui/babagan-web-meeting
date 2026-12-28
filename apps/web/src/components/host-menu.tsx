@@ -48,9 +48,10 @@ export function HostMenu({
   const menu = useRef<HTMLElement>(null);
   const confirmation = useRef<HTMLDivElement>(null);
   const cancelButton = useRef<HTMLButtonElement>(null);
-  const [sharingIdentity, setSharingIdentity] = useState<string | undefined>(
-    () => participants.find((participant) => participant.canShareScreen ?? participant.isSharing)?.identity
-  );
+  const externalSharingIdentity = participants.find(p => p.canShareScreen ?? p.isSharing)?.identity;
+  const [sharingIdentity, setSharingIdentity] = useState(externalSharingIdentity);
+  const [changingShare, setChangingShare] = useState(false);
+  const shareRequest = useRef<{ identity: string } | undefined>(undefined);
 
   useEffect(() => {
     if (controlledAuthorized !== undefined) return;
@@ -63,8 +64,17 @@ export function HostMenu({
     return () => { active = false; };
   }, [authorizeHost, controlledAuthorized, onAuthorizationChange]);
 
-  const externalSharingIdentity = participants.find((participant) => participant.canShareScreen ?? participant.isSharing)?.identity;
   useEffect(() => { setSharingIdentity(externalSharingIdentity); }, [externalSharingIdentity]);
+  useEffect(() => {
+    // The member can disappear before LiveKit ever reports the grant. In
+    // that case the external identity stays undefined across the departure.
+    const present = (identity: string) => participants.some(p => p.identity === identity);
+    if (sharingIdentity && !present(sharingIdentity)) setSharingIdentity(externalSharingIdentity);
+    if (shareRequest.current && !present(shareRequest.current.identity)) {
+      shareRequest.current = undefined;
+      setChangingShare(false);
+    }
+  }, [participants, sharingIdentity, externalSharingIdentity]);
   const authorized = controlledAuthorized ?? locallyAuthorized;
   const target = authorized && onTransferHost ? participants.find(
     participant => participant.isLocal === false && participant.identity === transferTarget
@@ -121,13 +131,33 @@ export function HostMenu({
 
   if (!authorized) return null;
 
-  async function act(action: () => Promise<void>): Promise<boolean> {
+  async function changeShare(identity: string, granted: boolean) {
+    const request = { identity };
+    shareRequest.current = request;
+    setChangingShare(true);
     setError(undefined);
-    try { await action(); return true; }
-    catch { setError(t('host.failed')); return false; }
+    try {
+      if (granted) await onRevokeShare();
+      else await onGrantShare(identity);
+      if (shareRequest.current === request) setSharingIdentity(granted ? undefined : identity);
+    } catch (reason) {
+      if (shareRequest.current !== request) return;
+      const code = reason instanceof ApiRequestError ? reason.details?.error.code : undefined;
+      if (code === 'SHARE_ALREADY_ACTIVE') setError(t('host.shareOccupied'));
+      else if (code === 'SHARE_NOT_AUTHORIZED') setError(t('host.shareUnavailable'));
+      else setError(apiErrorText(reason, t, 'host.failed'));
+    } finally {
+      if (shareRequest.current === request) {
+        shareRequest.current = undefined;
+        setChangingShare(false);
+      }
+    }
   }
-  async function grant(identity: string) { if (await act(() => onGrantShare(identity))) setSharingIdentity(identity); }
-  async function revoke() { if (await act(onRevokeShare)) setSharingIdentity(undefined); }
+  async function kick(identity: string) {
+    setError(undefined);
+    try { await onKick(identity); }
+    catch (reason) { setError(apiErrorText(reason, t, 'host.failed')); }
+  }
   async function endMeeting(): Promise<void> {
     setError(undefined);
     setEnding(true);
@@ -188,8 +218,8 @@ export function HostMenu({
           {unified && mic}
           <div className="participant-host-actions">
             <button type="button" className="host-share-switch" title={shareLabel} aria-label={shareLabel}
-              aria-pressed={granted} disabled={transferring || ending || (!granted && sharingIdentity !== undefined)}
-              onClick={() => { if (granted) void revoke(); else void grant(participant.identity); }}>
+              aria-pressed={granted} disabled={changingShare || transferring || ending || (!granted && sharingIdentity !== undefined)}
+              onClick={() => void changeShare(participant.identity, granted)}>
               <span className="host-share-track" aria-hidden="true"><span><Check size={11} strokeWidth={3}/></span></span>
             </button>
             {onTransferHost && participant.isLocal === false && <button type="button" className="host-transfer-trigger"
@@ -207,7 +237,7 @@ export function HostMenu({
               <Crown size={18} aria-hidden="true" />
             </button>}
             {!participant.isLocal && <button type="button" className="host-remove" title={kickLabel} aria-label={kickLabel}
-              disabled={transferring || ending} onClick={() => void act(() => onKick(participant.identity))}>
+              disabled={transferring || ending} onClick={() => void kick(participant.identity)}>
               <UserRoundMinus size={18} aria-hidden="true" />
             </button>}
           </div>

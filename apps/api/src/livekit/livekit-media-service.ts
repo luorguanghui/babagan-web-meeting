@@ -59,14 +59,20 @@ export class LiveKitMediaService implements MediaService {
     requestedSources: PublishSource[]
   ): Promise<void> {
     const sources = normalizePublishSources(requestedSources);
-    await this.rooms.updateParticipant(roomName, identity, {
-      permission: {
-        canSubscribe: true,
-        canPublish: true,
-        canPublishData: false,
-        canPublishSources: sources.map(toTrackSource)
-      }
-    });
+    try {
+      await this.rooms.updateParticipant(roomName, identity, {
+        permission: {
+          canSubscribe: true,
+          canPublish: true,
+          canPublishData: false,
+          canPublishSources: sources.map(toTrackSource)
+        }
+      });
+    } catch (error) {
+      // A departed participant has nothing left to revoke.
+      if (!sources.includes('screen_share') && isParticipantNotFound(error)) return;
+      throw error;
+    }
   }
 
   async removeParticipant(roomName: string, identity: string): Promise<void> {

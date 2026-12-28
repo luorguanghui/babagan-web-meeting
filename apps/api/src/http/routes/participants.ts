@@ -64,12 +64,9 @@ export function registerParticipantRoutes(app: FastifyInstance, dependencies: {
   app.post('/api/v1/meetings/:slug/leave', participantOptions(app), async (request, reply) => {
     const value = slug(request.params);
     const participant = leaveSession(request, dependencies.participants, value);
-    // leaveMeeting releases the share lock only when the leaver is the sharer;
-    // read the holder first so `share-gone` is only announced in that case.
-    const wasSharer = dependencies.participants.getShareIdentity(value) === participant.identity;
     await dependencies.meetings.leaveMeeting(value, participant.identity,
-      () => dependencies.p2p.disconnectParticipant(value, participant.identity));
-    if (wasSharer) dependencies.p2p.broadcastShareGone(value);
+      () => dependencies.p2p.disconnectParticipant(value, participant.identity),
+      () => dependencies.p2p.broadcastShareGone(value, 'share released', participant.identity));
     await Promise.all([
       dependencies.screenMoq.closeParticipant(value, participant.identity),
       dependencies.screenSfu.closeParticipant(value, participant.identity)
@@ -83,9 +80,8 @@ export function registerParticipantRoutes(app: FastifyInstance, dependencies: {
     const value = slug(request.params);
     const active = session(request, dependencies.participants, value);
     // Stop the publication while retaining the host's grant for the next start.
-    const wasSharer = dependencies.participants.getShareIdentity(value) === active.identity;
-    await dependencies.hosts.releaseParticipantShare(value, active.identity);
-    if (wasSharer) {
+    const stopped = await dependencies.hosts.releaseParticipantShare(value, active.identity);
+    if (stopped && dependencies.participants.getShareIdentity(value) === active.identity) {
       dependencies.p2p.broadcastShareGone(value);
       await Promise.all([
         dependencies.screenMoq.closeParticipant(value, active.identity),

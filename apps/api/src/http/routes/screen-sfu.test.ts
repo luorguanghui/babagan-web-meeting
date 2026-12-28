@@ -109,6 +109,30 @@ describe('Cloudflare SFU broker routes', () => {
     expect(requests.filter(r => r.url.endsWith('/tracks/close'))).toHaveLength(0);
     expect((await call(f.slug, f.viewer, `/sessions/${v.sessionId}`, 'DELETE')).statusCode).toBe(204);
   });
+  it('announces the departure before slow SFU cleanup can interrupt a replacement share', async () => {
+    const f = await setup();
+    const p = (await call(f.slug, f.publisher, '/publish', 'POST', offer)).json();
+    await call(f.slug, f.publisher, '/publish/ready', 'POST', { sessionId: p.sessionId });
+    const payload = JSON.stringify({ id: 'publisher-left', event: 'participant_left', createdAt: '1',
+      room: { name: 'meeting-id', numParticipants: 1 }, participant: { identity: 'participant-1' } });
+    const signer = new AccessToken(config.livekitApiKey, config.livekitApiSecret);
+    signer.sha256 = createHash('sha256').update(payload).digest('base64');
+    const original = globalThis.fetch;
+    const events: string[] = [];
+    vi.spyOn(fixture.p2p, 'broadcastShareGone').mockImplementation(() => { events.push('share gone'); });
+    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+      if (String(url).endsWith('/tracks/close')) {
+        const next = await fixture.app.inject({ method: 'PUT', url: `/api/v1/meetings/${f.slug}/share-grant`,
+          headers: { cookie: fixture.hostCookie, origin: config.publicBaseUrl.origin }, payload: { participantIdentity: 'participant-2' } });
+        events.push('grant ' + next.statusCode);
+      }
+      return original(url, init);
+    });
+    const left = await fixture.app.inject({ method: 'POST', url: '/internal/livekit/webhook',
+      headers: { 'content-type': 'application/webhook+json', authorization: await signer.toJwt() }, payload });
+    expect(left.statusCode).toBe(204);
+    expect(events).toEqual(['share gone', 'grant 204']);
+  });
   it('stops SFU tracks but allows repeated publication until the host explicitly revokes the grant', async () => {
     const f = await setup();
     for (let i = 0; i < 3; i++) {
@@ -558,6 +582,7 @@ describe('Cloudflare SFU broker routes', () => {
   });
 });
 interface IceFixture {
+  p2p: P2pRoomRegistry;
   app: Awaited<ReturnType<typeof buildApp>>;
   db: Database.Database;
   directory: string;
@@ -604,7 +629,7 @@ async function createFixture(overrides: Partial<TestConfig> = {}, useAppCreatedS
   });
 
   return {
-    app, db, directory, media, screenSfu, hostCookie: '',
+    app, db, directory, media, screenSfu, p2p, hostCookie: '',
     async createMeeting() {
       const response = await app.inject({
         method: 'POST', url: '/api/v1/meetings', headers: { origin: fixtureConfig.publicBaseUrl.origin },

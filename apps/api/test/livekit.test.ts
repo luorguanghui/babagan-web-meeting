@@ -133,6 +133,16 @@ describe('LiveKit media adapter', () => {
     expect(rooms.removed).toEqual([{ roomName: 'meeting-1', identity: 'gone-participant' }]);
   });
 
+  it('accepts a permission downgrade for a departed participant but never grants a missing participant', async () => {
+    const rooms = new FakeRoomService();
+    const missing = new ServerError('Not Found', 'participant not found', 404, 'not_found');
+    rooms.updateParticipant = async () => { throw missing; };
+    const media = createMedia(rooms);
+    await expect(media.updateParticipantSources('meeting-1', 'gone', ['microphone'])).resolves.toBeUndefined();
+    await expect(media.updateParticipantSources('meeting-1', 'gone', ['microphone', 'screen_share', 'screen_share_audio']))
+      .rejects.toBe(missing);
+  });
+
   it.each([
     new ServerError('Not Found', 'room not found', 404, 'not_found'),
     new ServerError('Unavailable', 'room service unavailable', 503, 'unavailable'),

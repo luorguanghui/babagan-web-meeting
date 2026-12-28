@@ -181,7 +181,9 @@ export class HostApplicationService {
     this.insertAudit('meeting_ended_by_admin_password', meeting.id, null);
   }
 
-  async kickParticipant(host: ActiveHostSession, slug: string, identity: string, onRevoked?: () => void): Promise<void> {
+  async kickParticipant(
+    host: ActiveHostSession, slug: string, identity: string, onRevoked?: () => void, onShareReleased?: () => void
+  ): Promise<void> {
     const meeting = this.authorize(host, slug);
     await this.mutex.runExclusive(meeting.id, async () => {
       this.authorize(host, slug);
@@ -212,37 +214,49 @@ export class HostApplicationService {
       } catch {
         throw domainError('MEDIA_SERVICE_UNAVAILABLE');
       }
-      this.dependencies.repository.clearShareIdentityIfMatches(meeting.id, identity);
+      if (this.dependencies.repository.clearShareIdentityIfMatches(meeting.id, identity)) onShareReleased?.();
     });
   }
 
-  async grantShare(host: ActiveHostSession, slug: string, identity: string): Promise<void> {
+  async grantShare(host: ActiveHostSession, slug: string, identity: string, onReplaced?: (previous: string) => void): Promise<void> {
+    const { media, repository, clock } = this.dependencies;
     const meeting = this.authorize(host, slug);
     await this.mutex.runExclusive(meeting.id, async () => {
-      const current = this.authorize(host, slug);
-      const participant = this.dependencies.repository.findParticipantSessionByIdentity(
-        identity,
-        this.dependencies.clock.now()
-      );
-      if (!participant || participant.meetingId !== current.id) {
-        throw domainError('SHARE_NOT_AUTHORIZED');
+      const validate = () => {
+        const current = this.authorize(host, slug);
+        if (repository.findParticipantSessionByIdentity(identity, clock.now())?.meetingId !== current.id) {
+          throw domainError('SHARE_NOT_AUTHORIZED');
+        }
+        return current;
+      };
+      let current = validate();
+      if (current.shareIdentity !== null && current.shareIdentity !== identity) {
+        // A closed tab can miss /leave and its webhook. A revoked session alone
+        // does not prove that the old LiveKit publisher has disconnected.
+        const previous = current;
+        let connected: Set<string>;
+        try { connected = await media.listParticipantIdentities(current.id); }
+        catch { throw domainError('MEDIA_SERVICE_UNAVAILABLE'); }
+        current = validate();
+        if (current.shareIdentity !== null && (
+          current.shareGrantGeneration !== previous.shareGrantGeneration ||
+          connected.has(current.shareIdentity) || !connected.has(identity)
+        )) throw domainError('SHARE_ALREADY_ACTIVE');
       }
-      if (current.shareIdentity !== null) {
-        if (current.shareIdentity === identity) return;
-        throw domainError('SHARE_ALREADY_ACTIVE');
+      const refresh = current.shareIdentity === identity;
+      if (!refresh) {
+        const acquired = repository.trySetShareIdentity(current.id, current.version, identity);
+        if (!acquired.ok) throw domainError('SHARE_ALREADY_ACTIVE');
+        if (current.shareIdentity !== null) onReplaced?.(current.shareIdentity);
       }
-      const acquired = this.dependencies.repository.trySetShareIdentity(current.id, current.version, identity);
-      if (!acquired.ok) throw domainError('SHARE_ALREADY_ACTIVE');
 
+      // A reconnect may have restored microphone-only permissions. Reapply the
+      // sources without rotating or rolling back an existing grant.
       try {
-        await this.dependencies.media.updateParticipantSources(
-          current.id,
-          identity,
-          [...SHARE_PUBLISH_SOURCES]
-        );
+        await media.updateParticipantSources(current.id, identity, [...SHARE_PUBLISH_SOURCES]);
       } catch {
-        this.dependencies.repository.transaction(() => {
-          this.clearMatchingShare(current.slug, identity);
+        repository.transaction(() => {
+          if (!refresh) this.clearMatchingShare(current.slug, identity);
           this.insertAudit(
             'system_error',
             current.id,
@@ -252,39 +266,46 @@ export class HostApplicationService {
         });
         throw domainError('MEDIA_SERVICE_UNAVAILABLE');
       }
-      this.insertAudit('screen_share_granted', current.id, identity);
+      // Departure webhooks commit independently while LiveKit is updating.
+      if (this.requireUsableMeeting(slug).shareIdentity !== identity) throw domainError('SHARE_NOT_AUTHORIZED');
+      if (!refresh) this.insertAudit('screen_share_granted', current.id, identity);
     });
   }
 
-  async revokeShare(host: ActiveHostSession, slug: string): Promise<void> {
+  async revokeShare(host: ActiveHostSession, slug: string, onShareReleased?: () => void): Promise<void> {
     const meeting = this.authorize(host, slug);
     await this.mutex.runExclusive(meeting.id, async () => {
       const current = this.authorize(host, slug);
-      if (current.shareIdentity === null) return;
+      // A revoke queued during handoff belongs to the grant seen at request time.
+      const holder = current.shareIdentity;
+      if (holder === null || current.shareGrantGeneration !== meeting.shareGrantGeneration) return;
       try {
         await this.dependencies.media.updateParticipantSources(
           current.id,
-          current.shareIdentity,
+          holder,
           [...NORMAL_PUBLISH_SOURCES]
         );
       } catch {
         throw domainError('MEDIA_SERVICE_UNAVAILABLE');
       }
-      this.dependencies.repository.transaction(() => {
-        this.clearMatchingShare(current.slug, current.shareIdentity!);
-        this.insertAudit('screen_share_revoked', current.id, current.shareIdentity);
+      const released = this.dependencies.repository.transaction(() => {
+        if (!this.dependencies.repository.clearShareIdentityIfMatches(current.id, holder)) return false;
+        this.insertAudit('screen_share_revoked', current.id, holder);
+        return true;
       });
+      if (released) onShareReleased?.();
     });
   }
 
-  async releaseParticipantShare(slug: string, identity: string): Promise<void> {
+  async releaseParticipantShare(slug: string, identity: string): Promise<boolean> {
     const meeting = this.requireUsableMeeting(slug);
-    await this.mutex.runExclusive(meeting.id, async () => {
+    return this.mutex.runExclusive(meeting.id, async () => {
       const current = this.requireUsableMeeting(slug);
-      if (current.shareIdentity !== identity) return;
+      if (current.shareIdentity !== identity || current.shareGrantGeneration !== meeting.shareGrantGeneration) return false;
       // Stopping capture ends this publication, not the host's permission.
       // Only explicit host revoke, leaving/kicking, or meeting end clears it.
       this.insertAudit('screen_share_stopped', current.id, identity);
+      return true;
     });
   }
 

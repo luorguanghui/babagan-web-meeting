@@ -71,7 +71,7 @@ describe('P2P signaling contract types', () => {
       | { type: 'peer-network'; peer: { identity: string }; state: 'reconnecting' | 'resumed' }
       | { type: 'peer-left'; peer: { identity: string } }
       | { type: 'pong' }
-      | { type: 'share-gone'; reason: string }
+      | { type: 'share-gone'; reason: string; sharerIdentity?: string }
       | { type: 'error'; code: string; message: string }
       | { type: 'screen-transport'; from: string; transport: 'peer' | 'sfu' }
     >();
@@ -258,6 +258,7 @@ describe('P2P server message schema', () => {
     expect(Value.Check(P2pServerMessageSchema, { type: 'peer-left', peer: { identity: 'participant-2' } })).toBe(true);
     expect(Value.Check(P2pServerMessageSchema, { type: 'pong' })).toBe(true);
     expect(Value.Check(P2pServerMessageSchema, { type: 'share-gone', reason: 'revoked' })).toBe(true);
+    expect(Value.Check(P2pServerMessageSchema, { type: 'share-gone', reason: 'share released', sharerIdentity: 'previous' })).toBe(true);
     expect(Value.Check(P2pServerMessageSchema, { type: 'error', code: 'P2P_FORBIDDEN', message: 'denied' })).toBe(true);
   });
 

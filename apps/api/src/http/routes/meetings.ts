@@ -150,12 +150,9 @@ export function registerMeetingRoutes(app: FastifyInstance, dependencies: {
   }, async (request, reply) => {
     const value = slug(request.params);
     const body = request.body as { participantIdentity: string };
-    // The share lock is released inside kickParticipant; read the holder first
-    // so `share-gone` is only announced when the kicked peer was the sharer.
-    const wasSharer = dependencies.participants.getShareIdentity(value) === body.participantIdentity;
     await dependencies.hosts.kickParticipant(hostSession(request, dependencies.hosts, value), value, body.participantIdentity,
-      () => dependencies.p2p.disconnectParticipant(value, body.participantIdentity));
-    if (wasSharer) dependencies.p2p.broadcastShareGone(value);
+      () => dependencies.p2p.disconnectParticipant(value, body.participantIdentity),
+      () => dependencies.p2p.broadcastShareGone(value, 'share released', body.participantIdentity));
     await Promise.all([
       dependencies.screenMoq.closeParticipant(value, body.participantIdentity),
       dependencies.screenSfu.closeParticipant(value, body.participantIdentity)
@@ -168,17 +165,18 @@ export function registerMeetingRoutes(app: FastifyInstance, dependencies: {
   }, async (request, reply) => {
     const value = slug(request.params);
     const body = request.body as { participantIdentity: string };
-    await dependencies.hosts.grantShare(hostSession(request, dependencies.hosts, value), value, body.participantIdentity);
+    await dependencies.hosts.grantShare(hostSession(request, dependencies.hosts, value), value, body.participantIdentity, previous => {
+      dependencies.p2p.broadcastShareGone(value, 'share released', previous);
+      void Promise.all([dependencies.screenMoq.reconcile(value), dependencies.screenSfu.reconcile(value)])
+        .catch(() => app.log.error({}, 'Failed to clean up a departed screen sharer'));
+    });
     return reply.status(204).send();
   });
 
   app.delete('/api/v1/meetings/:slug/share-grant', hostOptions(app), async (request, reply) => {
     const value = slug(request.params);
-    // revokeShare is a no-op when no share is active; read the holder first so
-    // `share-gone` is only announced when the lock is actually released.
-    const wasSharing = dependencies.participants.getShareIdentity(value) !== null;
-    await dependencies.hosts.revokeShare(hostSession(request, dependencies.hosts, value), value);
-    if (wasSharing) dependencies.p2p.broadcastShareGone(value);
+    await dependencies.hosts.revokeShare(hostSession(request, dependencies.hosts, value), value,
+      () => dependencies.p2p.broadcastShareGone(value));
     await Promise.all([dependencies.screenMoq.reconcile(value), dependencies.screenSfu.reconcile(value)]);
     return reply.status(204).send();
   });

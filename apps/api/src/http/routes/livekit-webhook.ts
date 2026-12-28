@@ -21,13 +21,18 @@ export function registerLiveKitWebhookRoute(
     if (!(body instanceof Uint8Array)) throw new Error('Expected raw webhook body');
     const result = await webhooks.handle(body, request.headers.authorization);
     if (result.roomFinished) onTerminal?.(result.roomFinished);
+    // A new grant can start while the previous publisher's SFU tracks close.
+    if (result.shareGone) {
+      const { slug, reason } = result.shareGone;
+      if (result.participantLeft) p2p.broadcastShareGone(slug, reason, result.participantLeft.identity);
+      else p2p.broadcastShareGone(slug, reason);
+    }
     if (result.participantLeft) {
       const { slug, identity } = result.participantLeft;
       await Promise.all([screenMoq?.reconcile(slug), screenSfu?.closeParticipant(slug, identity)]);
     }
     if (result.shareGone) {
       await Promise.all([screenMoq?.reconcile(result.shareGone.slug), screenSfu?.reconcile(result.shareGone.slug)]);
-      p2p.broadcastShareGone(result.shareGone.slug, result.shareGone.reason);
     }
     return reply.status(204).send();
   });

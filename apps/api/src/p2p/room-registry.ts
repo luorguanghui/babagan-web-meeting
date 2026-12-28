@@ -238,12 +238,12 @@ export class P2pRoomRegistry {
     }
   }
 
-  /** Notifies every connected peer that the shared screen lock is gone. */
-  broadcastShareGone(slug: string, reason = 'share released'): void {
+  /** Retire the old viewer streams without cancelling a replacement publisher. */
+  broadcastShareGone(slug: string, reason = 'share released', sharerIdentity?: string): void {
     this.expireDetached(slug);
     this.handovers.delete(slug);
     this.punch?.remove(slug);
-    this.broadcast(slug, { type: 'share-gone', reason });
+    this.broadcast(slug, { type: 'share-gone', reason, sharerIdentity });
   }
 
   /** Terminates every signaling session for a meeting and forgets the room. */

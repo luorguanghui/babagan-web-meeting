@@ -451,6 +451,26 @@ describe('P2P signaling websocket endpoint', () => {
     expect((await inbox.closed()).code).toBe(1009);
   });
 
+  it('retires a missing sharer before the next offer without cancelling the new sharer’s start', async () => {
+    const { slug, hostCookie } = await fixture.createMeeting();
+    const old = await fixture.join(slug, 'Ada');
+    const next = await fixture.join(slug, 'Ben');
+    const viewer = await fixture.join(slug, 'Cal');
+    await fixture.grantShare(slug, hostCookie, old.identity);
+    const pub = await fixture.connect(slug, next.cookie);
+    const sub = await fixture.connect(slug, viewer.cookie);
+    const pubInbox = collect(pub), subInbox = collect(sub);
+    try {
+      vi.spyOn(fixture.media, 'listParticipantIdentities').mockResolvedValue(new Set([next.identity, viewer.identity]));
+      await fixture.grantShare(slug, hostCookie, next.identity);
+      pub.send(JSON.stringify({ type: 'offer', to: viewer.identity, sdp: 'new-screen' }));
+      expect(await subInbox.waitFor(m => m.type === 'offer')).toMatchObject({ from: next.identity });
+      const release = { type: 'share-gone', reason: 'share released', sharerIdentity: old.identity };
+      expect(subInbox.messages).toContainEqual(release);
+      expect(pubInbox.messages).toContainEqual(release);
+    } finally { pub.close(); sub.close(); }
+  });
+
   it('broadcasts share-gone to all peers when the host revokes the share', async () => {
     const created = await fixture.createMeeting();
     const ada = await fixture.join(created.slug, 'Ada');

@@ -40,6 +40,63 @@ function hostControls() {
   };
 }
 
+it.each(['before', 'after'])('unlocks the other switches if the grantee leaves %s the response without a permission event', async timing => {
+  const props = hostControls();
+  const participants = props.participants.map(p => ({ ...p, isSharing: false, canShareScreen: false }));
+  let finish!: () => void;
+  props.onGrantShare.mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve; }));
+  const view = render(<HostMenu {...props} participants={participants} />);
+  await userEvent.click(screen.getByRole('button', { name: 'Grant screen sharing to Ben' }));
+  if (timing === 'after') {
+    await act(async () => finish());
+    expect(screen.getByRole('button', { name: 'Grant screen sharing to Lin' })).toBeDisabled();
+  }
+  view.rerender(<HostMenu {...props} participants={participants.filter(p => p.identity !== 'ben')} />);
+  if (timing === 'before') await act(async () => finish());
+  const next = screen.getByRole('button', { name: 'Grant screen sharing to Lin' });
+  expect(next).toBeEnabled();
+  await userEvent.click(next);
+  expect(screen.getByRole('button', { name: 'Revoke screen sharing from Lin', pressed: true })).toBeEnabled();
+});
+
+it('ignores a departed member’s late grant response after the host has granted someone else', async () => {
+  const props = hostControls();
+  const participants = props.participants.map(p => ({ ...p, isSharing: false }));
+  let finish!: () => void;
+  props.onGrantShare.mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve; }));
+  const view = render(<HostMenu {...props} participants={participants} />);
+  await userEvent.click(screen.getByRole('button', { name: 'Grant screen sharing to Ben' }));
+  expect(screen.getByRole('button', { name: 'Grant screen sharing to Lin' })).toBeDisabled();
+  view.rerender(<HostMenu {...props} participants={participants.filter(p => p.identity !== 'ben')} />);
+  await userEvent.click(screen.getByRole('button', { name: 'Grant screen sharing to Lin' }));
+  await act(async () => finish());
+  expect(screen.getByRole('button', { name: 'Revoke screen sharing from Lin', pressed: true })).toBeEnabled();
+});
+
+it('explains a failed media check and lets the host retry the grant', async () => {
+  const props = hostControls();
+  props.onGrantShare.mockRejectedValueOnce(new ApiRequestError('internal', 503, {
+    error: { code: 'MEDIA_SERVICE_UNAVAILABLE', message: 'internal', correlationId: 'id' }
+  }));
+  render(<HostMenu {...props} participants={props.participants.filter(p => !p.isSharing)} />);
+  const grant = screen.getByRole('button', { name: 'Grant screen sharing to Lin' });
+  await userEvent.click(grant);
+  expect(screen.getByRole('alert')).toHaveTextContent(/media service/i);
+  await userEvent.click(grant);
+  expect(screen.queryByRole('alert')).toBeNull();
+  expect(screen.getByRole('button', { name: 'Revoke screen sharing from Lin' })).toBeEnabled();
+});
+
+it('explains a conflicting grant even if the current holder has not started sharing', async () => {
+  const props = hostControls();
+  props.onGrantShare.mockRejectedValueOnce(new ApiRequestError('internal', 409, {
+    error: { code: 'SHARE_ALREADY_ACTIVE', message: 'internal', correlationId: 'id' }
+  }));
+  render(<LanguageProvider initialLocale="zh-CN"><HostMenu {...props} participants={props.participants.filter(p => !p.isSharing)} /></LanguageProvider>);
+  await userEvent.click(screen.getByRole('button', { name: '允许 Lin 共享屏幕' }));
+  expect(screen.getByRole('alert')).toHaveTextContent('撤销');
+});
+
 it('presents one labelled action row per member, including the host’s own sharing switch without self-removal', async () => {
   const props = hostControls();
   render(<HostMenu {...props} />);
