@@ -23,7 +23,7 @@ Windows 采样先给每个地址族的不同网卡各留一次机会，再补充
 
 同步点位于每个新探测会话的起点。原生程序在此基础上计算 IPv6 先行时间、IPv4 原端口互探、预测阶段和生日打洞阶段，使一端的新映射与另一端的探测尽量重叠。使用新代次的第 2、3 轮重试会分别重新测时。同一原生会话内部的后续轮次沿用原有计时和冷却。信令往返路径不对称、主线程阻塞和系统调度都会产生残余偏差。
 
-本地按[交付说明](2026-12-04-p2p-client-delivery.md)构建测试专用程序。`p2p-punch-media.mjs` 的 `upgrade` 场景将观看端地址下发推迟 120 毫秒，三次信令转发各延迟 150 毫秒。在同一进程中记录两个原生程序首个 `probe-start` 或 `probe-hit` 事件到达时间，检查偏差和媒体接管。`personal-punch-media.mjs` 的 `third-round` 场景核对新代次同步及控制输入。事件偏差包含进程通信耗时，公网成功率需要独立统计。
+按[本地媒体验证](#本地媒体验证)构建测试专用程序。`p2p-punch-media.mjs` 的 `upgrade` 场景将观看端地址下发推迟 120 毫秒，三次信令转发各延迟 150 毫秒。在同一进程中记录两个原生程序首个 `probe-start` 或 `probe-hit` 事件到达时间，检查偏差和媒体接管。`personal-punch-media.mjs` 的 `third-round` 场景核对新代次同步及控制输入。事件偏差包含进程通信耗时，公网成功率需要独立统计。
 
 ### 多出口和同步日志
 
@@ -107,14 +107,7 @@ RTT 是网络往返时延。上述增量用于筛选线路，实际操作到画�
 
 「P2P 连接记录」显示模式、质量判断和可用的丢包及 RTT 对照。`worse` 会附带首先未通过的指标，如 `buffer` 表示缓冲等待、`delay` 表示合计增量超出远控预算、`fps` 表示帧率下降。用回环测试适配器运行 `personal-punch-media.mjs` 的 `quality-upgrade`、`quality-keep` 和 `quality-delay`，分别验证改善时切换、候选丢包更高时保留，以及丢包从 10% 降至 5% 但 RTT 从 50 增至 85 毫秒时保留。
 
-本地验证可运行 `pnpm exec vitest run apps/api/test/personal-devices.test.ts apps/web/src/meeting/p2p-viewer-controller.test.tsx`。要复现真实 Chromium 视频与远控通道，先按交付说明构建测试专用 UDP 和 TURN 程序，再运行 `node apps/web/e2e/personal-punch-media.mjs <适配器> <TURN> <opening-turn|ipv6-recovery|third-round>`。受控测试使用合成画面和输入接收器，实际键鼠与 Android 设备留给现场验证。[交付说明](2026-12-04-p2p-client-delivery.md)
-
-以下是早期验证用的本地候选，需配套当时的 Web 和 API。现行客户端和线上各服务基线见[发布交接](runbooks/babagan-handoff.md)。已有增强协商部署应核对当前 UDP 地址见证与独立 STUN 配置。
-
-| 候选包 | 安装文件 SHA-256 |
-| --- | --- |
-| Windows x64 0.1.53，构建序号 54 | `f6491ad8baab645cad7927b5644d4a50312169d43c3f01fcafe89ae7f4f8b5dd` |
-| Android 0.1.10，版本码 11，使用现有正式 APK 证书 | `d38fabfc52d89ec37f50f97ce68f69abc4b00fbe030e60c24491d74afb6b83ae` |
+版本和配置以[发布交接](runbooks/babagan-handoff.md#接手基线)与当前部署清单为准。回归场景见[本地媒体验证](#本地媒体验证)。
 
 启用增强协商须核对 API、Web 与两端宿主均支持对应协议。会议信令沿用参会 Cookie、Origin 检查和共享者锁。API 未配置验证来源时关闭增强协商，旧客户端和普通浏览器可以继续使用标准 ICE。
 
@@ -172,3 +165,38 @@ UDP 回执只证明该端可在指定公网 IP 收到回复。后续必须完成
 | 原会话停止 | `generation-changed`、`peer-left`、`peer-cancelled`、`share-ended` 等 |
 
 本配置用于交付及现场诊断。公网映射行为、运营商设备限流、IPv6 可达性和直连收益由现场设备验证。
+
+## 本地媒体验证
+
+在仓库根目录使用 PowerShell 7、项目指定的 Node 和 pnpm、Go 1.23 或更新版本。先安装锁定依赖，确认本机有可用的私有 IPv4 接口和测试用 Chromium。普通回归先运行以下两条命令。
+
+```powershell
+pnpm --filter @meeting/contracts build
+pnpm exec vitest run apps/api/test/personal-devices.test.ts apps/web/src/meeting/p2p-viewer-controller.test.tsx
+```
+
+需要验证真实浏览器媒体时再构建本地测试程序。带 `babagan_loopback_fixture` 标签的二进制仅供测试，正式客户端使用各平台打包脚本。
+
+```powershell
+$goTool = if ($env:BABAGAN_GO) { $env:BABAGAN_GO } else { (Get-Command go.exe).Source }
+$fixtureDir = Join-Path $PWD 'output/p2p-transport'
+New-Item -ItemType Directory -Force -Path $fixtureDir | Out-Null
+$adapter = Join-Path $fixtureDir 'punch-fixture.exe'
+$turn = Join-Path $fixtureDir 'turn-fixture.exe'
+Push-Location apps/p2p-transport
+try {
+  & $goTool test -count=1 ./...
+  if ($LASTEXITCODE) { throw 'Go tests failed' }
+  & $goTool vet ./...
+  if ($LASTEXITCODE) { throw 'Go vet failed' }
+  & $goTool build -tags babagan_loopback_fixture -o $adapter .
+  if ($LASTEXITCODE) { throw 'Adapter build failed' }
+  & $goTool build -tags babagan_loopback_fixture -o $turn ./testfixture/turn
+  if ($LASTEXITCODE) { throw 'TURN fixture build failed' }
+} finally { Pop-Location }
+
+node apps/web/e2e/p2p-punch-media.mjs $adapter upgrade $turn
+node apps/web/e2e/personal-punch-media.mjs $adapter $turn third-round
+```
+
+[会内共享](../apps/web/e2e/p2p-punch-media.mjs)把场景名放在两个程序路径之间，还可选 `direct`、`fallback`、`ice-timeout` 和 `media-blackhole`。[个人设备](../apps/web/e2e/personal-punch-media.mjs)把场景名放在最后，覆盖起播、恢复及质量切换。逐项核对退出码。合成媒体和输入接收器只验证本地链路，公网可达性、实际键鼠与 Android 表现另做实机验收。

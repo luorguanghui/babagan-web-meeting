@@ -8,6 +8,7 @@ apps/web/test-results/
 apps/web/playwright-report/
 artifacts/
 /output/
+/graphify-out/
 /apps/web/public/downloads/*.exe
 /apps/web/public/downloads/native-release.json
 /apps/web/public/downloads/runtime/

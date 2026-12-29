@@ -25,11 +25,9 @@ Windows GPU RTP 共享声在连接就绪后从实时位置起播。原生发送�
 
 `nativeAudioVideoOffsetMs` 取音频最后样本 PTS 减视频最后样本 PTS，单位为毫秒。接收器可见、两端样本及 PTS 都有效时才提供。负数表示音频样本时间较早。缺字段不等于零，正数也不能直接推算可听音频领先画面多少。连续数秒的大幅负偏差要结合音轨、音量、持续输出和设备状态排查。[无声回归与对照数据](../acceptance/meeting-audio-2026-12-16.md)
 
-## Windows 0.1.74 的历史拥塞反馈
+## 拥塞与乱序排查
 
-当时的 GStreamer 原生接收端以 150 ms 周期汇总 RTP 的 TWCC 反馈。高动态画面的帧尾包提前到达时，较迟的分片有机会进入同一份反馈，减少发送端因乱序误判拥塞后降低 NVENC 目标码率。会议共享和个人远控共用该 Windows 原生接收器，覆盖 P2P 直连和 TURN 中继。SFU、MoQ 和浏览器播放走各自的接收链路。
-
-同一 H.265 NVENC 发送端和可控乱序链路的本机复测中，实收码率从 3.25 Mbps 提升到 6.78 Mbps，渲染约 60 fps，采样期间零渲染掉帧。另一组测试在真实限速时触发降速，解除限速后码率回升。复核历史结果时需保留该版运行环境。现行版本另测并对照实际接收码率、完整帧接收速率和抖动缓冲时长。远控输入确认 P90/P99 另行排查。上述数字来自本机受控对照。迁移到实机时同时记录发送和观看版本、实际选中的接收器/候选对、乱序或限速窗口，以及实收、呈现和输入确认各自的样本。 [GStreamer RTPSession](https://gstreamer.freedesktop.org/documentation/rtpmanager/RTPSession.html) · [客户端发布记录](client-releases.md#windows-0174-和-0173-发布记录)
+会议共享和个人远控共用 Windows 原生接收器。排查降码率时，对齐两端的实际版本、接收器、候选对及限速或乱序窗口。分别查看发送端目标码率、接收端实收码率、完整帧、抖动缓冲、呈现掉帧和远控确认时间。一个版本的本机 TWCC 对照数据不能代替当前公网复测。[现场日志查询](../04-deployment-and-operations.md#屏幕共享掉帧日志)
 
 ## 媒体链路
 
@@ -112,39 +110,8 @@ $releaseSequence = [int](Read-Host '输入已核对的 Windows 发行序号')
 pwsh -NoProfile -File scripts/build-desktop-client.ps1 -Sequence $releaseSequence -GStreamerRuntime output/gstreamer-portable
 ```
 
-## Windows 0.1.33 的历史实测证据
-
-0.1.33 隔离安装通过启动检查，随包探测识别 AV1、H.265、H.264 硬件编码，D3D12 桥接插件加载通过。0.1.33 沿用 0.1.32 的媒体实现。0.1.32 签名包在本机 IPv6 直连、约 15% 受控随机丢包的 NVENC AV1 测试中执行了一次 VBV 重设。该场景末段接收视频码率中位数约 1.11 Mbps，0.1.31 对照约 0.66 Mbps。
-
-用户曾在实际 IPv6 直连会议的接收端看到约 8.9 Mbps。这是该次会话的现场采样值。用同场次的发送端编码输出、接收端实收、丢包和缓冲记录判断后续波动。 [现场日志查询](../04-deployment-and-operations.md#屏幕共享掉帧日志)
-
-## Windows 0.1.23 的编码器验证
-
-同一 RTX 4070 Ti 的独立 D3D11 合成纹理验证覆盖 AV1、H.265 和 H.264。设定 8→4 Mbps 时，NVML 观察到三个编码各自的硬件会话 ID 保持不变。RTP payloader 发出的上行关键帧请求之后，下一次进入 NVENC 的图像对应带完整头部的独立帧，三种编码均通过。驱动声明支持动态码率。原始记录位于 `output/gstreamer-gpu/synthetic-rtp-qpc-av1-h265-h264.json` 与 `output/gstreamer-gpu/nvenc-session-ids.txt`。
-
-## Windows 0.1.22 的已测条件
-
-- 真实 FFmpeg/NVENC、RTX、Edge 158、双观看端、1080p60、AV1 直连和 Opus。最终码率预算下两路经 GStreamer 发送标准媒体轨，实际呈现了 629 和 626 帧，首画后的最大间隔约 50 和 53 ms。远控授权后交付了一条输入。记录 `output/native-validation/cold-1796058556699`。
-- HEVC 优先在同一 Edge 上被拒绝，随后改用 GStreamer AV1 继续输出视频和 Opus。记录 `output/native-validation/cold-1796057983629`。支持整条 HEVC RTP 路径的目标设备仍待实测。
-- H.264 的 1080p60 独立直连复测确认了浏览器 RTP 解码、Opus 和协商的控制通道。记录 `output/gstreamer-runtime/direct-smoke-1080p60-av1-h264-h265.json`。
-- GStreamer 的关键帧反馈接到既有编码池。正在运动时由原编码器的周期关键帧提供恢复，静止时可重放仍对应当前桌面的独立帧。码率切换仍以现有 NVENC 进程的就绪关键帧交接，编码池满时保留原流。需要现场测量持续公网拥塞时的恢复和清晰度。
-- 会话选择的是总发送上限。GStreamer 按总上限和估算带宽调度，FFmpeg/NVENC 的目标为扣除分包开销和已选 Opus 音轨之后的预算。调小总上限会尝试一次就绪关键帧交接，即使降幅小于自动调速阈值。
-- 中继验证使用了授权的本机 TURN 夹具。旧 `node-turn` 在回环地址下无法与 libnice 完成分配。绑定本机私有接口后 ICE 能完成，旧夹具仍缺少正确的 ChannelBind 完整性校验和入站 ChannelData 转发，网页按计划回退到浏览器 RTP。在单独更正夹具后，原 GStreamer 发送器与 Edge 的 relay 对 relay 流完成 DTLS，实际呈现 109 张 AV1 画面，收到全部 191 个 Opus 包，远控不可用。生产 coturn 和公网仍待复测。记录 `output/gstreamer-runtime/private-turn-media-av1-relay-ingress.json`。
-
 ## 生产发布
 
-当前版本与签名清单见[客户端发布记录](client-releases.md#当前版本与安装)。以下为各次发布的历史证据。
+从[发布交接](babagan-handoff.md#接手基线)核对实际版本和签名渠道，按[客户端发布流程](client-releases.md#构建和签名-windows-下一版本)构建。复测原生发送时可对照 [D3D11 编码器验证](../acceptance/windows-d3d11-native-rtp-2026-12-01.md)、[大动态中途入会](../acceptance/nvenc-motion-join-2026-12-01.md)和[共享音频与控制](../acceptance/screen-audio-control-2026-12-29.md)。实际结果应注明设备、编码器、观看人数、网络路径和测量区间。
 
-2026-12-02（香港时间），Windows 0.1.33（发布序号 34）进入生产稳定渠道，构建提交为 `5d4a58a91cd62cc3a69ca4ee2e2057c4e4293116`。接手时核对公开发布证明和签名清单，并从交接页查找本地归档。 [公开发布证明](https://meet.babagan.cloud/downloads/clients/windows-current/release-proof.json) · [签名更新清单](https://meet.babagan.cloud/downloads/clients/windows-current/stable.json) · [发布交接](babagan-handoff.md)
-
-### 历史发布
-
-2026-12-01 02:21（UTC+8），D3D11 网页、日志 API 和 Windows 0.1.23（序号 24）在同一次发布上线。三者构建提交为 `40de64285c3c4a9765f897f2ed5ad0b4380129e6`，相对 `e93c8c2` 仅更新 Windows 版本元数据。发布记录为 `var/releases/update-20261130T182002Z-2632145/release.json`。已核验生产容器、实际运行的日志契约、网页资源、签名清单及两份 Windows 下载的 SHA-256。
-
-0.1.23 上线后清理了 40 个未受当时签名清单引用的历史 Windows 安装与更新文件、23 份已核验的旧上传归档及 3 个旧暂存目录。保留 Windows 0.1.23、0.1.22 和旧签名渠道引用的 0.1.6。三个安装地址和生产回滚资料均通过清理后检查。通用 Git bundle 继续保留。
-
-2026-12-01 01:20（UTC+8）发布配套网页和 Windows 0.1.22，稳定更新序号为 23。网页和客户端构建提交均为 `64188c329c509ae1355fb6d5a8212050c5dcbd16`，生产 API 为 `8704ddce812b41cdb9184b19cca1a5b36b87fcf5`。发布前确认没有活动会议。生产发布记录位于 `var/releases/update-20261130T171950Z-2615470/release.json`。发布后五个生产容器均通过健康检查。
-
-Windows 0.1.22 的记录用于对照旧 FFmpeg/NVENC 与 GStreamer RTP 路径。与 0.1.23 同期记录的生产 coturn 和 H.265 兼容性验证范围见上方历史测试。 [Windows 0.1.22 安装包](https://meet.babagan.cloud/downloads/clients/windows/0.1.22/BabaganClientSetup-0.1.22.exe)
-
-0.1.23 已移除项目软件视频编码及对应的 OpenH264 下载资产。本次发布从已复核的独立检出运行更新器，按新清单校验现行媒体资产。 [独立检出更新器](../04-deployment-and-operations.md#41-旧服务器首次获取更新器)
+旧版 FFmpeg/NVENC 管线、早期 GStreamer 实测和历史发布地址见[历史资料](../maintenance.md#历史资料)。

@@ -4,6 +4,7 @@
 _archive
 .playwright-cli
 output
+graphify-out
 var
 artifacts
 **/__pycache__

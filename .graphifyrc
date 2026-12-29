@@ -1,0 +1,2 @@
+# Disable HTML generation in Graphify's Git hooks.
+viz_node_limit=0

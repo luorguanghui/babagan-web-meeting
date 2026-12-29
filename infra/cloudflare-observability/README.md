@@ -82,4 +82,4 @@ npx wrangler@4.156.2 deploy --config infra/cloudflare-observability/wrangler.jso
 
 Worker Secrets：`CALLS_APP_ID`、`CALLS_APP_TOKEN`、`SFU_GATEWAY_TOKEN`。服务器的 `CLOUDFLARE_SFU_GATEWAY_TOKEN` 必须与第三项一致，独立于 SFU App Secret。只保存于 mode-600 生产配置，不下发浏览器、不写日志、不提交 Git。
 
-新版本先更新 API、确认认证请求成功，再启用网关强制鉴权。强制鉴权后，不要单独回滚到不发送鉴权头的旧 API。详见 `docs/acceptance/sfu-gateway-security-2026-11-03.md`。
+新版本先更新 API、确认认证请求成功，再启用网关强制鉴权。强制鉴权后，不要单独回滚到不发送鉴权头的旧 API。部署步骤见[生产配置](../../docs/04-deployment-and-operations.md#32-生产环境和秘密)。回归时运行 `node --test infra/cloudflare-observability/sfu-gateway.test.mjs`。

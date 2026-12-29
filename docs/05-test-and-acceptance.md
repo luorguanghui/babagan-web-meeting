@@ -194,9 +194,9 @@ pnpm exec vitest run --maxWorkers=2 apps/web/src/meeting/interactive-video-playo
 
 测试报告记录构建版本、浏览器版本、网络条件、服务器指标、失败证据和最终批准人，不记录会议媒体。
 
-## 2026-10-09 高动态回归及后续发布检查
+## 9. 高动态共享与发布回归
 
-标准／动态共享使用运动内容提示，清晰优先保留细节提示；本机合成画面真实 H.264/P2P 对照和局限见 [调查记录](acceptance/motion-content-hint-investigation-2026-10-09.md)。新更新入口验证 Compose 配置路径、真实旧镜像 ID、活动会议保护、非目标服务不变、公网资源校验与失败回滚。发布前追加：
+按[共享预设](07-p2p-screen-share-design.md#73-自适应)核对运动与细节提示。分别记录源帧率、发送和接收端数据，避免把配置值当作实测帧率。发布前另行验证 Compose 配置路径、真实旧镜像 ID、活动会议保护、非目标服务不变、公网资源校验与失败回滚。补充运行以下检查。
 
 ~~~bash
 python3 scripts/update-release.test.py

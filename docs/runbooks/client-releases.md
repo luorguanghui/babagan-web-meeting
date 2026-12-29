@@ -19,98 +19,20 @@ Windows 的 `serviceRevision` 标识服务组件。已安装服务的修订值�
 
 客户端首次加载含自动更新功能的网页后，前台空闲页面每分钟检查一次 `/index.html`，切回前台或网络恢复时也会检查。入口脚本或样式文件名变化后，页面先确认新资源可用，再保留当前路径和原有参数，带上 `webVersion` 重新加载。会议、远控、设备授权和未完成的表单会推迟刷新。普通浏览器页面继续由用户自行刷新。
 
-首次发布此功能时，已经打开的旧页面需要重新加载一次。若本次发布同时启用共享者发起的直连探测，还需发布支持 `direct-probe` 的 API。
+若改动包含新的信令消息或契约字段，先核对线上 API 和旧客户端的兼容性，再决定是否仅发布网页。
 
-### 近期发布索引
+### 按变更核对验收
 
-| 版本 | 主要改动 |
+当前稳定版号、构建提交、渠道及回滚基线由[发布交接](babagan-handoff.md#接手基线)维护。以下是按功能选取的复测依据。记录中的版本号、制品哈希和测试结果只适用于该次发布。
+
+| 变更范围 | 验收与复测 |
 | --- | --- |
-| Windows 0.1.105、Android 0.1.28 和配套 Web/API | 改善双端端口预测和多出口打洞。修复个人远控因启动超时误换编码的问题。[发布与验收](../acceptance/p2p-codec-2026-12-28.md) |
-| Android 0.1.27 | 退至后台时持久化 WebView 登录与退出状态。[构建、发布与升级验收](../acceptance/android-login-2026-12-28.md) |
-| Windows 0.1.104 | 安全桌面帧直接读入 GStreamer 缓冲区，修复 NVENC 卡顿。隔离 Rust 工具链缓存。[构建和升级验收](../acceptance/windows-secure-capture-2026-12-28.md) |
-| Windows 0.1.101 和配套 Web/API | 普通 ICE 并行采样 IPv4 和 IPv6，优化 IPv4 打洞重试，记录 IPv6 采样状态和普通直连的地址族。[发布与验证](../acceptance/windows-dual-stack-2026-12-25.md) |
-| Windows 0.1.100 | 修复物理网卡只有局域网 IPv6 地址时的直连问题，支持通过见证服务验证 NAT66 映射端口。[发布与验证](../acceptance/windows-ipv6-2026-12-25.md) |
-| Windows 0.1.99、Android 0.1.24 和配套 Web | 手机支持双指缩放、画面平移和中键滚动开关。电脑远控全屏隐藏控件，个人设备的本机停止入口移至托盘。[验收与回滚](../acceptance/remote-controls-2026-12-23.md) |
-| Windows 0.1.98 和配套 Web | 会议远控优先显示最新画面，独立调度共享音频。Android WebView 在支持分轨的远控中保留音频缓冲。[复测与发布记录](../acceptance/meeting-control-audio-2026-12-22.md) |
-| Windows 0.1.97 | 缓解视频修复和音频包集中到达时的共享声音截断，增加原生播放统计。[复测与发布记录](../acceptance/meeting-audio-2026-12-22.md) |
-| Windows 0.1.93 | 校准共享 Opus 采集时间，限制单轨异常校时。[复现与验证](../acceptance/meeting-audio-2026-12-16.md) |
-| Windows 0.1.91–0.1.92 及配套 Web | 麦克风增强、共享音画播放保护、会议远控拖动延迟 |
-| Windows 0.1.89–0.1.90、Android 0.1.14 | 客户端导航和浮层、Android 画中画、Windows 物理接口选择 |
-| Windows 0.1.85–0.1.88 | 已装服务的协同升级、GPU 安全桌面采集、输入调度和丢包恢复 |
-| Windows 0.1.75–0.1.83 | 原生视频 RS-FEC 与 RTX、丢包反馈、播放队列和权限切换；中间版本含回退，以现行实现为准 |
+| Windows 安装、修复、卸载和升级 | [安装与更新](../acceptance/windows-installation-2026-12-30.md) · [安全桌面](../acceptance/windows-secure-capture-2026-12-28.md) |
+| Android 登录、投屏与播放 | [登录持久化](../acceptance/android-login-2026-12-28.md) · [原生共享](../acceptance/android-native-screen-2026-12-20.md) · [手机实测步骤](android-client-testing.md) |
+| 共享声音、远控与传输切换 | [音视频与输入](../acceptance/screen-audio-control-2026-12-29.md) · [双栈链路](../acceptance/windows-dual-stack-2026-12-25.md) · [P2P 与远控](../acceptance/p2p-codec-2026-12-28.md) |
+| Cloudflare SFU | [视频交付](../acceptance/cloudflare-delivery-2026-12-29.md) · [Android 接收](../acceptance/android-cloudflare-receive-2026-12-21.md) |
 
-以下早期记录用于追溯，旧版下载可能已按保留策略下线。恢复旧行为仍要用新版本号和更高序号重新发布。
-
-### Windows 0.1.74 和 0.1.73 发布记录
-
-Windows 0.1.74（序号 75）构建于 `3844037b4f762998222ec31f00f9396ec8e9950c`。Windows 原生 RTP 接收端每 150 ms 汇总 TWCC 反馈，减少画面快速变化时乱序包导致的误降码率。适用场景包括会议屏幕共享和个人远控，传输覆盖 P2P 直连与 TURN 中继。观看端更新后重启客户端并重新连接。 [媒体链路与复测结果](gstreamer-native-rtp.md#windows-0174-的历史拥塞反馈)
-
-Windows 0.1.73（序号 74）构建于 `8b1feaa92a1ba1b004e8c554953f64b01961575a`，恢复原生画面的独立远控光标与接收统计，并依据完整交付窗口帮助 NVENC 从短暂拥塞中恢复。 [Windows 0.1.73 安装包](https://meet.babagan.cloud/downloads/clients/windows/0.1.73/BabaganClientSetup-0.1.73.exe)
-
-### Windows 0.1.33 发布记录
-
-2026-12-02 发布 Windows 0.1.33（序号 34），构建提交为 `5d4a58a91cd62cc3a69ca4ee2e2057c4e4293116`。该版将 Windows 远控输入移出 WebView2 界面线程，高权限 Agent 在独立线程执行输入。
-
-### Windows 0.1.32 发布记录
-
-Windows 0.1.32（发布序号 33）的构建提交为 `f4505c4b0d98da77d6b17345f51c59edcee9bc03`，涉及原生 AV1 码率恢复和诊断。当时的签名发布材料与 0.1.33 一并归档。 [签名材料留存](babagan-handoff.md#签名材料与本地留存)
-
-### 较早的发布记录
-
-2026-12-01 发布了 **Windows 0.1.23（发布序号 24）**、网页和日志 API，构建提交均为 `40de64285c3c4a9765f897f2ed5ad0b4380129e6`，基于 D3D11 候选 `e93c8c2`。原生整屏共享在显存内完成采集、缩放、转色和 NVENC 输入，GStreamer 负责 WebRTC RTP。日志 API 接收实际编码器、编码格式和媒体协议字段。 [Windows 0.1.23 安装包](https://meet.babagan.cloud/downloads/clients/windows/0.1.23/BabaganClientSetup-0.1.23.exe) · [生产发布记录](gstreamer-native-rtp.md#生产发布)
-
-同日清理了 20 个已退出下载清单的历史 Windows 客户端版本。服务器保留 0.1.23、回滚所需的 0.1.22 和旧签名渠道仍引用的 0.1.6。
-
-2026-12-01 发布了 **Windows 0.1.22（发布序号 23）**和配套网页，两者的构建提交均为 `64188c329c509ae1355fb6d5a8212050c5dcbd16`。Windows 原生屏幕共享保留 NVENC 编码，由 GStreamer 发送 WebRTC RTP。 [Windows 0.1.22 安装包](https://meet.babagan.cloud/downloads/clients/windows/0.1.22/BabaganClientSetup-0.1.22.exe) · [生产发布记录](gstreamer-native-rtp.md#生产发布)
-
-2026-11-30 发布了 **Windows 0.1.21（发布序号 22）**、对应网页和信令 API，同一构建提交为 `8704ddce812b41cdb9184b19cca1a5b36b87fcf5`。纯 NVENC 时减少共享端本地预览的裸帧传输。有 RTP 或 SFU 观看时恢复完整供帧。自动模式下健康的 TURN 连接可原地发起一次直接路径重探。 [Windows 0.1.21 安装包](https://meet.babagan.cloud/downloads/clients/windows/0.1.21/BabaganClientSetup-0.1.21.exe) · [实测及生产发布记录](https://github.com/luorguanghui/babagan-web-meeting/blob/ef998fedfb238ec0a8b4a29a9a27d1d138c9754b/docs/superpowers/specs/2026-11-30-native-sharing-p2p-next-design.md#生产发布)
-
-同日生产网页更新至 `90fa23d68717243c8b1650f6b434c345cec769c4`，修复 NVENC 码控反馈和解码器重建，并减小 H.265 在 TURN 上使用的 SCTP 分片。Windows 0.1.21 用户可重开客户端加载新版网页。 [实测及生产发布记录](../acceptance/nvenc-0.1.21-turn-startup.md#生产发布)
-
-同日生产网页更新至 `5acd9e36f25aa9da40e27acec1106abdee17dc0e`，修复 Windows 小窗、P2P 协商与静止画面误重连、远控输入积压。Windows 0.1.21 客户端重开即可加载新版。 [实测及生产发布记录](../acceptance/screen-share-interaction-recovery-2026-11-30.md#生产发布)
-
-### Windows 0.1.20 发布记录
-
-2026-11-30 发布了 **Windows 0.1.20（发布序号 21）**、对应网页和日志 API，构建提交为 `68f65918ee6d83c28b805853756dd628a053b15a`。本版修复原生 NVENC 的分片入队和编码器交接，H.265 VBV 设为 90 ms。 [Windows 0.1.20 安装包](https://meet.babagan.cloud/downloads/clients/windows/0.1.20/BabaganClientSetup-0.1.20.exe) · [验收记录](../acceptance/nvenc-keyframe-repair.md)
-
-同日网页单独更新至 `fa4c7de53a5adb8ba23a281a135106f506fe19fe`，修复原生共享声音在视频分片之间的发送调度和音视频播放时钟。使用 Windows 0.1.20 或 Android 客户端时，重开客户端即可加载新版网页。 [生产发布记录](../acceptance/nvenc-keyframe-repair.md#共享声音修复的生产发布)
-
-同日网页更新至 `ecf0aa788bdb7aa57b95f01dc5e84017934180b1`，修复 ICE 候选处理顺序、原生视频通道积压、共享声音播放间断和远控触控板切换跳点。客户端重开即可加载新版。 [生产发布记录](../acceptance/reference-library-review-2026-11-30.md#生产发布)
-
-### Windows 0.1.19 发布记录
-
-2026-11-30 发布了 **Windows 0.1.19（发布序号 20）**、对应网页及日志 API，构建提交为 `134adfa0865ed5476166f7999b70fcd65affe6f9`。原生 NVENC 新增 200 ms 关键帧时限、按链路压力补发缺片和分阶段卡顿记录。 [Windows 0.1.19 安装包](https://meet.babagan.cloud/downloads/clients/windows/0.1.19/BabaganClientSetup-0.1.19.exe) · [验收记录](../acceptance/nvenc-keyframe-repair.md)
-
-### Windows 0.1.18 发布记录
-
-2026-11-30 发布了 **Windows 0.1.18（发布序号 19）**，构建提交为 `a1c34284a3ca17ef765275e33464bb94bf84fbdf`，AV1 NVENC 的 VBV 恢复为 100 ms。对应网页使用构建 `63ecc72`。 [Windows 0.1.18 安装包](https://meet.babagan.cloud/downloads/clients/windows/0.1.18/BabaganClientSetup-0.1.18.exe)
-
-### Windows 0.1.17 发布记录
-
-2026-11-30 发布了 **Windows 0.1.17（发布序号 18）** 和对应网页，构建提交为 `63ecc7213883edfed2633aa2b3c9b28679b92881`。本次发布基于 `597e231`，将 AV1 NVENC VBV 调到 200 ms，每名观看者起播上限为 8 Mbps。 [Windows 0.1.17 安装包](https://meet.babagan.cloud/downloads/clients/windows/0.1.17/BabaganClientSetup-0.1.17.exe)
-
-### Windows 0.1.16 发布记录
-
-2026-11-30 发布了 **Windows 0.1.16（发布序号 17）** 和对应网页，构建提交为 `6190d997deac0daebba400cea2b6a48a8eb8cf9a`。网页和原生采集助手恢复到 `5add902`，发布包使用新的版本号以便 0.1.15 客户端升级。日志 API 构建为 `ed06959`，Android 稳定版为 0.1.6。 [Windows 0.1.16 安装包](https://meet.babagan.cloud/downloads/clients/windows/0.1.16/BabaganClientSetup-0.1.16.exe)
-
-此前发布的 Windows 0.1.15（序号 16）使用 Phase 1 补丁和构建提交 `8f3373b`，随后由恢复版接替。
-
-### Windows 0.1.14 发布记录
-
-2026-11-30 发布了 **Windows 0.1.14（发布序号 15）**、对应网页和支持新日志字段的 API，构建提交为 `ed06959d4a1981ee921817de08e2d91578a610a3`。Android 当前版本为 0.1.6（发布序号 7）。
-
-| Windows 0.1.14 文件 | SHA-256 |
-| --- | --- |
-| `BabaganClientSetup-0.1.14.exe` | `0134e9d6f171936824027f131f22fb0a4bdb4c739c49cbd71198a06b0e87842a` |
-| `client.zip` | `82488995ce7b0553d90e11c66a64d1c88b70d31ad355984d771fb2ae968cb183` |
-
-官网 Windows 0.1.7 至 0.1.13 从 `windows-current/stable.json` 检查更新，空闲时准备更新，下次启动生效。Windows 0.1.6 及更早版本，以及带原公钥的 0.1.7 试用包，可通过安装器迁移到当前签名渠道。 [官网 Windows 0.1.14 安装包](https://meet.babagan.cloud/downloads/clients/windows/0.1.14/BabaganClientSetup-0.1.14.exe)
-
-Windows 安装器自带采集助手，按需复用或下载 Node.js、FFmpeg 和 WebView2。在支持原生采集的单显示器上用 P2P 共享整屏，共享编码选“自动”，默认依次尝试 AV1、H.265 和 H.264 NVENC。需要优先使用 H.265 时，在高级设置的“屏幕编码方式”选择“H.265 → H.264 → AV1”。每名观看者独立协商，可在连接信息中查看实际使用的 `av1_nvenc`、`hevc_nvenc` 或 `h264_nvenc`。原生硬件候选均无法使用时，该连接尝试浏览器编码。Cloudflare SFU 使用浏览器编码。
-
-0.1.14 针对多名观看者同时开始接收 NVENC 的情况，先探测可交付速率，再按每人上限调整码率。升码率时可在新关键帧就绪后交接。网页与 API 同步增加逐观看者反馈和回退日志字段。[双观看者复现记录](../acceptance/nvenc-cold-start-0.1.14.md) · [日志字段](../04-deployment-and-operations.md#屏幕共享掉帧日志) · [发布故障与处理](../acceptance/nvenc-cold-start-0.1.14.md#发布中遇到的问题与处理)
-
-Android 0.1.6 用户可退出会议并重新打开客户端，载入支持 NVENC 接收反馈和日志上传的新版网页。 [手机验收步骤](android-client-testing.md)
+历史版本说明见[维护入口](../maintenance.md#历史资料)。旧下载地址可能已下线。需要恢复旧行为时，使用新版本号和更高发布序号重新发布。
 
 ## 文件和信任边界
 

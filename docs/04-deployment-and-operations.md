@@ -853,7 +853,7 @@ sudo docker logs --since 30m babagan-meeting-api-1 2>&1 | grep -F '"event":"scre
 
 - 从 0.1.14 开始，`viewerLinkKey` 将同一观看者两端的样本关联起来。它在一次共享内跨重协商保留，观看者离开或共享结束后重新生成。先按它区分两台手机，再按 `at` 对齐。缺少新字段的旧客户端仍按原方式记录。
 - 在 `links[].project` 中查看实际 `implementation`。对连续样本取差值，可比较编码输出 `encodedFrames/encodedBytes` 与应用的通道提交 `channelFrames/channelBytes`。`viewerReceivedBps/viewerDecodedFps` 来自该观看端最近的有效反馈。采集和编码正常、通道提交充足但实收偏低时，继续对照 `mediaBufferedBytes`、累计 `keyframeRequests` 和 `links[].ice`。`userCapBps` 是用户设置上限，`wireBudgetBps` 是当前通道预算，`videoTargetBps` 是请求的编码目标，`effectiveVideoBps` 是已经生效的编码目标。反馈缺失或过期的指标省略。
-- 通道提交先下降、已提交字节大多送达时，查看发送方的 `droppedFrames`、缓冲、关键帧请求和当前预算。预算与生效编码目标可以独立变化。回退前帧率高但画面发糊时，可检查 1080p 下的 `effectiveVideoBps` 和 `viewerReceivedBps`。 [0.1.14 现场与受控对照](acceptance/nvenc-delivery-recovery.md)
+- 通道提交先下降、已提交字节大多送达时，查看发送方的 `droppedFrames`、缓冲、关键帧请求和当前预算。预算与生效编码目标可以独立变化。回退前帧率高但画面发糊时，可检查 1080p 下的 `effectiveVideoBps` 和 `viewerReceivedBps`。 [当前原生码率诊断](runbooks/gstreamer-native-rtp.md#码率恢复与诊断)
 - 观看端记录 `receivedBytes`、`decodedFrames`、`renderedFrames` 和从接收数据通道到首帧解码的 `firstDecodeAfterChannelMs`。画面最终呈现仍以 `playback.renderedFps` 为准。改走 RTP 时核对 `nativeFallback`、`previousNativeCodec` 和 `rejectedNativeCodecs`，分别区分发送端提交不足、观看端呈现不足和原生编码候选耗尽。`rateRecoveryRemainingMs` 表示已触发的码率修正尚有多长观察期。
 - NVENC 的 `links[].project.nativeCadence` 记录过去 2 秒内各阶段已经结束的帧间隔。`capture` 是 Windows 助手采集到 I420 的间隔，`encoded` 是浏览器从本机助手读到 NVENC 帧的间隔，`submitted` 是整帧提交到数据通道的间隔。观看端按 `receiveStart`（首片到达）、`received`（整帧收齐）、`decoded`（解码输出）、`drawn`（Canvas 绘制并请求输出）检查。`playback.cadence` 由视频元素在原生画面上的呈现回调测得，跳过可能漏记回调的区间。各阶段提供 `maxGapMs` 和 `gapsOver50Ms`。用 `viewerLinkKey` 连接两端，结合画面是否在动、持续低帧率和隐藏状态判断间隔是否为卡顿。
 - 支持原生关键帧补包的两端记录 `keyframeRepair`。`pressure` 和 `correlation` 是接收端根据最近突发组计算的链路类别和皮尔逊系数。`requested` 计补包请求，`resentFragments` 计实际额外提交的分片，`completedAfterRequest` 计请求后完整收齐的关键帧，`suppressed` 计发送端未能完成的补包请求。SCTP 自己也会重传，因此请求后收齐只能说明这帧恢复，补包效果还需和 `resentFragments` 对齐。
@@ -928,5 +928,4 @@ Windows 原生共享的 Opus 编码资源位于 `apps/web/public/screen-codecs/l
 
 网页容器的 `infra/web/Caddyfile` 为页面和同源 Worker/WASM 提供 COOP `same-origin`、COEP `require-corp`。一键更新器核对公开资源与当前容器的清单，以及模块和源码的 HTTP 状态、大小和 SHA-256，并检查 WASM MIME 为 `application/wasm`。验证失败会沿用原有的不可变镜像回滚流程。
 
-发布前验证真实 P2P 和 TURN、共享声音同步及长时间运行。旧版软件编码的测量记录仍见 `docs/acceptance/wasm-screen-implementation-2026-10-10.md`。
-
+发布前验证真实 P2P 和 TURN、共享声音同步及长时间运行。音频测试见[维护入口](maintenance.md)，已退役的软件视频发送实验见[历史资料](maintenance.md#历史资料)。

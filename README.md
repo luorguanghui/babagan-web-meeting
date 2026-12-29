@@ -42,7 +42,7 @@ sudo bash scripts/update.sh --app-dir /opt/babagan-web-meeting
 
 只更新网页可追加 `--web-only`；固定已审查的版本可追加 `--commit <完整 SHA>`。旧服务器还没有此脚本时，先按 [部署指南 §4](docs/04-deployment-and-operations.md#4-已有服务器一键更新) 的首次安装命令获取更新器。脚本按运行镜像核验各服务版本，同版本跳过部署，拒绝降级或无法证明来源的更新；构建前检查环境，激活前复核配置并在线备份数据库，失败回退后检查旧镜像和健康状态。主工作树、生产配置、数据库和现有媒体服务保持受保护。默认目标仍是 `main`；未合并的功能分支必须显式指定 `--ref <发布分支>`，详见部署指南。
 
-[高动态共享修复与上线记录](docs/acceptance/motion-content-hint-investigation-2026-10-09.md)：标准／动态模式在发布前使用 `motion` 内容提示，分辨率优先模式保留 `detail`；新增实际采集、编码、发送和接收统计。真实设备是否稳定达到 60 fps 仍需实际会话验收。
+日常改动先查[维护入口](docs/maintenance.md)和[快速回归](docs/05-test-and-acceptance.md#24-当前路径快速回归)。共享档位表示请求目标，实测帧率按[媒体质量测试](docs/05-test-and-acceptance.md#4-媒体质量测试)核对。
 
 ## 文档索引
 

@@ -1,0 +1,27 @@
+# Keep local graphs focused on implementation and the maintained architecture docs.
+/docs/acceptance/
+/docs/templates/
+/apps/android/validation/
+/apps/web/public/screen-codecs/*/libav-*.mjs
+/apps/web/public/screen-codecs/*/manifest.json
+*.png
+*.jpg
+*.jpeg
+*.svg
+*.html
+*.txt
+
+# Use AGENTS.md and operational runbooks directly from the current checkout.
+*.md
+!/README.md
+!/apps/android/README.md
+!/apps/desktop/windows/README.md
+!/apps/native-capture/README.md
+!/docs/02-technical-architecture.md
+!/docs/03-implementation-specification.md
+!/docs/06-security-and-privacy.md
+!/docs/07-p2p-screen-share-design.md
+!/docs/p2p-interactive-latency.md
+!/docs/p2p-punch-signaling.md
+!/docs/runbooks/gstreamer-native-rtp.md
+!/docs/runbooks/stun-routing.md
