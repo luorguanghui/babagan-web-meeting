@@ -91,4 +91,4 @@ node apps/native-capture/diagnostics/synthetic-transport.mjs 'C:/Tools/ffmpeg/bi
 
 This diagnostic uses only FFmpeg `testsrc2` pixels. It separately measures unpaced Y4M pipe parsing, real-time 60fps parsing with PTS, and the same source through the real helper WebSocket to a Node client. Save local measurements under `output/native-validation/`. For shared audio and remote control, use the [Opus and video loopback](../../docs/acceptance/screen-audio-control-2026-12-29.md#复测).
 
-The separate `diagnostics/synthetic-http-browser.mjs` prototype uses a blank Edge test page and a separate helper process, also with generated pixels only. Its recorded result was 596/600 packets received at 59.57fps with a two-frame output bound. It demonstrated the HTTP/BYOB transport choice; production-browser, encoding and receiver checks are separate stages.
+For the current HTTP capture path, run the [helper integration tests](src/http.test.ts) and [browser receiver tests](../web/src/meeting/native-capture.test.tsx). The [frame selection tests](src/filter.test.ts) and [cadence tests](src/cadence.test.ts) use the actual capture filters with synthetic input.
