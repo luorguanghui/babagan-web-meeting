@@ -8,7 +8,7 @@ const stream = {} as MediaStream;
 
 function setup() {
   let disconnect!: () => void;
-  const media = { close: vi.fn(), closed: new Promise<void>(resolve => { disconnect = resolve; }) };
+  const media = { close: vi.fn(), closed: new Promise<void>(resolve => { disconnect = resolve; }), hasSentVideo: vi.fn(() => false) };
   const api = { publish: vi.fn(async () => connection), ready: vi.fn(async () => {}), stop: vi.fn(async () => {}) };
   const open = vi.fn(async () => media);
   const failed = vi.fn();
@@ -18,6 +18,80 @@ function setup() {
 afterEach(() => vi.useRealTimers());
 
 describe('MoQ screen publication', () => {
+  it('repairs an acknowledged but empty publication only on sustained viewer demand', async () => {
+    vi.useFakeTimers();
+    const f = setup();
+    await f.publisher.start(stream, options);
+    await vi.advanceTimersByTimeAsync(12_000);
+    expect(f.failed).not.toHaveBeenCalled();
+    f.publisher.viewerTransport('first', 'peer');
+    f.publisher.viewerTransport('first', 'sfu');
+    await vi.advanceTimersByTimeAsync(5_000);
+    f.publisher.viewerTransport('first', 'peer');
+    f.publisher.viewerTransport('second', 'peer');
+    expect(f.failed).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(5_000);
+    f.publisher.viewerTransport('first', 'peer');
+    f.publisher.viewerTransport('second', 'peer');
+    expect(f.failed).toHaveBeenCalledExactlyOnceWith('no-video');
+    expect(f.api.stop).toHaveBeenCalledOnce();
+  });
+
+  it('leaves a working stream alone when one viewer requires TURN', async () => {
+    vi.useFakeTimers();
+    const f = setup();
+    await f.publisher.start(stream, options);
+    await vi.advanceTimersByTimeAsync(15_000);
+    f.publisher.viewerTransport('mobile', 'peer');
+    f.media.hasSentVideo.mockReturnValue(true);
+    await vi.advanceTimersByTimeAsync(5_000);
+    f.publisher.viewerTransport('mobile', 'peer');
+    expect(f.failed).not.toHaveBeenCalled();
+    await f.publisher.close();
+  });
+
+  it('can replace a stranded resubscription for the only viewer after three spaced requests', async () => {
+    vi.useFakeTimers();
+    const f = setup();
+    f.media.hasSentVideo.mockReturnValue(true);
+    await f.publisher.start(stream, options);
+    for (let i = 0; i < 3; i++) {
+      await vi.advanceTimersByTimeAsync(5_000);
+      f.publisher.viewerTransport('mobile', 'peer', false);
+    }
+    expect(f.failed).not.toHaveBeenCalled();
+    f.publisher.viewerTransport('mobile', 'peer', true);
+    await vi.advanceTimersByTimeAsync(5_000);
+    f.publisher.viewerTransport('mobile', 'peer', true);
+    f.publisher.viewerTransport('mobile', 'sfu', true);
+    await vi.advanceTimersByTimeAsync(5_000);
+    f.publisher.viewerTransport('mobile', 'peer', true);
+    await vi.advanceTimersByTimeAsync(5_000);
+    f.publisher.viewerTransport('mobile', 'peer', true);
+    f.publisher.viewerTransport('mobile', 'peer', true);
+    expect(f.failed).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(5_000);
+    f.publisher.viewerTransport('mobile', 'peer', true);
+    expect(f.failed).toHaveBeenCalledExactlyOnceWith('viewer-stalled');
+  });
+
+  it('resets retry evidence on playback, a roster change and prolonged silence', async () => {
+    vi.useFakeTimers();
+    const f = setup();
+    await f.publisher.start(stream, options);
+    await vi.advanceTimersByTimeAsync(9_000);
+    f.publisher.viewerTransport('mobile', 'peer', true);
+    f.media.hasSentVideo.mockReturnValue(true);
+    for (const only of [true, true, false, true, true]) {
+      await vi.advanceTimersByTimeAsync(5_000);
+      f.publisher.viewerTransport('mobile', 'peer', only);
+    }
+    await vi.advanceTimersByTimeAsync(16_000);
+    f.publisher.viewerTransport('mobile', 'peer', true);
+    expect(f.failed).not.toHaveBeenCalled();
+    await f.publisher.close();
+  });
+
   it('withdraws a refused namespace and announces only the replacement after acknowledgement', async () => {
     const f = setup();
     f.api.publish.mockResolvedValueOnce(connection).mockResolvedValueOnce({ ...connection, shareId: 'fresh' });

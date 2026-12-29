@@ -72,6 +72,28 @@ it('re-publishes once after a relay failure without asking for screen capture ag
   expect(result.current.publisherFailed).toBe(false);
 });
 
+it('retries the last working viewer route within a publication and obtains a new grant first', async () => {
+  vi.useFakeTimers();
+  const disconnected = Promise.withResolvers<void>();
+  const close = vi.fn();
+  const stream = {} as MediaStream;
+  vi.mocked(openMoqSubscriber).mockImplementationOnce(async connection => {
+    connection.report?.({ route: 'bridge', stage: 'ready', previousFailure: 'transport' });
+    return { close, closed: disconnected.promise, stream };
+  }).mockResolvedValueOnce({ close: vi.fn(), closed: new Promise(() => {}), stream });
+  const fetcher = vi.fn(async (url: RequestInfo | URL) => String(url).endsWith('/subscribe')
+    ? Response.json(grant) : Response.json({ available: true, publication }));
+  vi.stubGlobal('fetch', fetcher);
+  const { result } = renderHook(() => useScreenMoq('room', 'mobile', true));
+  await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+  await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+  expect(result.current.stream).toBe(stream);
+  await act(async () => { disconnected.resolve(); await vi.advanceTimersByTimeAsync(2_100); });
+  expect(fetcher.mock.calls.filter(([path]) => String(path).endsWith('/subscribe'))).toHaveLength(2);
+  expect(close).toHaveBeenCalledOnce();
+  expect(openMoqSubscriber).toHaveBeenLastCalledWith(expect.objectContaining({ preferBridge: true }), expect.any(AbortSignal));
+});
+
 it('survives two quick disconnects and cancels the next backoff when the user stops', async () => {
   vi.useFakeTimers();
   const sessions = Array.from({ length: 3 }, () => Promise.withResolvers<void>());
@@ -96,6 +118,71 @@ it('survives two quick disconnects and cancels the next backoff when the user st
   await act(async () => { await result.current.stop(); await vi.advanceTimersByTimeAsync(10_000); });
   expect(openMoqPublisher).toHaveBeenCalledTimes(3);
   expect(result.current.publisherRecovering).toBe(false);
+});
+
+it('replaces an empty publication only once and changes the upstream route without recapturing', async () => {
+  vi.useFakeTimers();
+  const close = vi.fn();
+  vi.mocked(openMoqPublisher).mockImplementation(async () => ({
+    close, closed: new Promise<void>(() => {}), hasSentVideo: () => false
+  }));
+  let count = 0;
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (String(input).endsWith('/publish')) return Response.json({ ...grant, shareId: 'share-' + ++count });
+    if (init?.method) return new Response(null, { status: 204 });
+    return Response.json({ available: true, publication: null });
+  }));
+  const { result } = renderHook(() => useScreenMoq('room', 'owner-1', true));
+  const source = {} as MediaStream;
+  await act(async () => result.current.publish(source, { codec: 'auto', maxBitrate: 5_000_000, frameRate: 30,
+    degradationPreference: 'maintain-framerate' }));
+  for (let i = 0; i < 5; i++) {
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5_000);
+      result.current.viewerTransport('mobile', 'peer');
+      await vi.advanceTimersByTimeAsync(0);
+    });
+  }
+  expect(close).toHaveBeenCalledOnce();
+  expect(count).toBe(2);
+  expect(openMoqPublisher).toHaveBeenLastCalledWith(expect.objectContaining({ preferBridge: true, shareId: 'share-2' }),
+    source, expect.anything(), expect.any(AbortSignal));
+  await act(async () => result.current.stop());
+});
+
+it('limits viewer-triggered relay replacement to two per minute and resets the limit on a new share', async () => {
+  vi.useFakeTimers();
+  vi.mocked(openMoqPublisher).mockImplementation(async () => ({
+    close: vi.fn(), closed: new Promise<void>(() => {}), hasSentVideo: () => true
+  }));
+  let count = 0;
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (String(input).endsWith('/publish')) return Response.json({ ...grant, shareId: 'share-' + ++count });
+    if (init?.method) return new Response(null, { status: 204 });
+    return Response.json({ available: true, publication: null });
+  }));
+  const { result } = renderHook(() => useScreenMoq('room', 'owner-1', true));
+  const publish = () => result.current.publish({} as MediaStream, { codec: 'auto', maxBitrate: 5_000_000,
+    frameRate: 30, degradationPreference: 'maintain-framerate' });
+  const demand = async () => {
+    for (let i = 0; i < 3; i++) {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5_000);
+        result.current.viewerTransport('mobile', 'peer', true);
+        await vi.advanceTimersByTimeAsync(1_000);
+      });
+    }
+  };
+  await act(async () => publish());
+  await demand();
+  await demand();
+  expect(count).toBe(3);
+  await demand();
+  expect(count).toBe(3);
+  await act(async () => result.current.stop());
+  await act(async () => publish());
+  await demand();
+  expect(count).toBe(5);
 });
 
 it('exposes an unavailable mode by default and does not poll a disabled server', async () => {

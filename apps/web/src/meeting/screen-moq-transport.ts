@@ -9,6 +9,7 @@ export interface MediaGrant {
   namespace: string;
   slug?: string;
   shareId?: string;
+  preferBridge?: boolean;
   report?: (progress: ScreenMoqProgress) => void;
 }
 
@@ -22,7 +23,7 @@ export function mediaRoutes(grant: MediaGrant): MoqRoute[] {
   if (host?.platform === 'windows' && info?.physicalMoq === 1) routes.push('physical');
   else if (typeof WebTransport === 'function' && 'protocol' in WebTransport.prototype) routes.push('direct');
   if (grant.slug && grant.shareId && typeof WebSocket === 'function') routes.push('bridge');
-  return routes;
+  return grant.preferBridge && routes.includes('bridge') ? routes.reverse() : routes;
 }
 
 // Return the opening transport immediately so its owner can close it on

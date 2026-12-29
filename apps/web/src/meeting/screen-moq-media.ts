@@ -223,6 +223,7 @@ export async function openMoqPublisher(
     if (!announcement || !await session.until(announcement.accepted)) throw new Error('MoQ publication refused');
     return {
       close: session.close, closed: session.closed,
+      hasSentVideo: () => encoder.out.stats.peek().frames > 0 || (compatible?.out.stats.peek().frames ?? 0) > 0,
       async readStats(): Promise<MoqMediaReading> {
         const selected = compatible?.out.active.peek() && !encoder.out.active.peek() ? compatible : encoder;
         const catalog = selected.out.catalog.peek();

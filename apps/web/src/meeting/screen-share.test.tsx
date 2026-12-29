@@ -2964,7 +2964,7 @@ describe('P2P-first screen sharing in the room', () => {
 
 describe('MoQ network recovery in the room', () => {
   afterEach(() => vi.doUnmock('@moq/publish'));
-  const grant = { shareId: 'moq-active', namespace: 'screen.hang', url: 'https://relay.example.test/test-token' };
+  const grant = { shareId: 'moq-active', namespace: 'screen.hang', url: 'https://draft-18.cloudflare.mediaoverquic.com/test-token' };
   const publication = { shareId: grant.shareId, sharerIdentity: 'Ben', sharerName: 'Ben', namespace: grant.namespace };
   function serve(role: 'publisher' | 'viewer', denied = false) {
     const paths: string[] = [];
@@ -2986,14 +2986,14 @@ describe('MoQ network recovery in the room', () => {
 
   it.each([false, true])('reuses the capture for SFU only on MoQ media failure, denied=%s', async denied => {
     const paths = serve('publisher', denied);
-    // Skip the browser-only encoder package. The real transport fails before encoding.
+    // Load the SDK before timing UI behavior. Exercise both media paths
+    // without making a WebSocket request to the test environment.
     vi.doMock('@moq/publish', () => ({}));
     vi.spyOn(await import('./screen-moq-support.js'), 'supportsMoqPublisher').mockReturnValue(true);
-    vi.stubGlobal('WebTransport', class {
-      ready = Promise.reject(new Error('Opening handshake failed'));
-      closed = this.ready;
-      close() {}
-    });
+    vi.stubGlobal('WebTransport', class { get protocol() { return 'moqt-18'; } });
+    const attempts = vi.spyOn(await import('./screen-moq-transport.js'), 'createMoqTransport')
+      .mockRejectedValue(new Error('Opening handshake failed'));
+    await import('./screen-moq-media.js');
     CfPagePc.instances = [];
     vi.stubGlobal('RTCPeerConnection', CfPagePc);
     const signaling = fakeSignalingClient();
@@ -3008,10 +3008,12 @@ describe('MoQ network recovery in the room', () => {
     if (denied) {
       await waitFor(() => expect(video.stop).toHaveBeenCalledOnce());
       expect(paths).not.toContain('POST screen-sfu/publish');
+      expect(attempts).not.toHaveBeenCalled();
       return;
     }
     await waitFor(() => expect(paths).toContain('POST screen-sfu/publish/ready'));
     expect(paths.filter(p => p === 'POST screen-moq/publish')).toHaveLength(1);
+    expect(attempts.mock.calls.map(([, route]) => route)).toEqual(['direct', 'bridge']);
     expect(paths.filter(p => p === 'DELETE screen-moq/publications/moq-active')).toHaveLength(1);
     expect(capture).toHaveBeenCalledOnce();
     expect(video.stop).not.toHaveBeenCalled();
@@ -3020,6 +3022,50 @@ describe('MoQ network recovery in the room', () => {
     await waitFor(() => expect(paths).toContain('DELETE screen-sfu/sessions/backup'));
     expect(video.stop).toHaveBeenCalledOnce();
   });
+
+  it.each(['solo', 'another voice participant', 'another signaling peer'])(
+    'limits MoQ republishing after playback to a confirmed sole viewer (%s)', async roster => {
+      const paths = serve('publisher');
+      const sender = vi.fn(async () => ({
+        close: vi.fn(), closed: new Promise<void>(() => {}), hasSentVideo: () => true
+      }));
+      vi.spyOn(await import('./screen-moq-support.js'), 'supportsMoqPublisher').mockReturnValue(true);
+      vi.spyOn(await import('./screen-moq-media.js'), 'openMoqPublisher').mockImplementation(sender);
+      const signaling = fakeSignalingClient();
+      const share = fakeShareController();
+      const { stream, video } = displayStream({ audio: false });
+      const capture = vi.fn(async () => stream);
+      const member = (identity: string) => ({ identity, name: identity, isLocal: identity === 'participant-1',
+        microphoneEnabled: false, isSharing: false });
+      const controller = meetingController({ participants: [member('participant-1'), member('mobile'),
+        ...(roster === 'another voice participant' ? [member('other')] : [])] });
+      renderP2pRoom({ controller, getDisplayMedia: capture, createSignalingClient: signaling.factory,
+        shareControllerFactory: () => share.controller });
+      act(() => signaling.welcome([{ identity: 'mobile', nickname: 'Mobile' },
+        ...(roster === 'another signaling peer' ? [{ identity: 'other', nickname: 'Other' }] : [])]));
+      await userEvent.click(screen.getByRole('button', { name: 'Screen sharing settings' }));
+      await userEvent.click(screen.getByText('Advanced settings'));
+      await userEvent.selectOptions(screen.getByLabelText('Screen-share transport'), 'cloudflare-moq');
+      await userEvent.keyboard('{Escape}');
+      await userEvent.click(screen.getByRole('button', { name: 'Share screen' }));
+      await screen.findByRole('button', { name: 'Stop sharing screen' });
+      await waitFor(() => expect(paths).toContain('PUT screen-moq/publications/moq-active'));
+      let now = Date.now();
+      const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
+      for (let i = 0; i < 3; i++) {
+        now += 5_000;
+        await act(async () => signaling.transport('mobile', 'peer'));
+      }
+      clock.mockRestore();
+      expect(share.start).toHaveBeenCalledOnce();
+      expect(sender).toHaveBeenCalledTimes(roster === 'solo' ? 2 : 1);
+      expect(capture).toHaveBeenCalledOnce();
+      expect(video.stop).not.toHaveBeenCalled();
+      expect(paths).not.toContain('POST screen-sfu/publish');
+      await userEvent.click(screen.getByRole('button', { name: 'Stop sharing screen' }));
+      await waitFor(() => expect(video.stop).toHaveBeenCalledOnce());
+    }
+  );
 
   it.each([false, true])('requests coturn only for an authorized viewer and releases it after visible MoQ playback, denied=%s', async denied => {
     const paths = serve('viewer', denied);

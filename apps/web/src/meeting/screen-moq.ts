@@ -13,6 +13,7 @@ export interface MoqMediaSession {
   close(): void;
   closed: Promise<void>;
   readStats?(): Promise<MoqMediaReading>;
+  hasSentVideo?(): boolean;
 }
 
 type OpenPublisher = (
@@ -27,6 +28,7 @@ interface PublicationApi {
 
 const heartbeatMs = 8_000;
 const heartbeatRetryMs = 2_000;
+type RepairReason = 'no-video' | 'viewer-stalled';
 
 export class MoqScreenPublisher {
   private readonly lifetime = new AbortController();
@@ -35,11 +37,13 @@ export class MoqScreenPublisher {
   private heartbeat?: ReturnType<typeof setTimeout>;
   private closing?: Promise<void>;
   private missedHeartbeat = false;
+  private readyAt?: number;
+  private readonly waitingViewers = new Map<string, { sent: boolean; last: number; requests: number }>();
 
   constructor(
     private readonly api: PublicationApi,
     private readonly open: OpenPublisher,
-    private readonly onFailure: () => void
+    private readonly onFailure: (reason?: RepairReason) => void
   ) {}
 
   async start(stream: MediaStream, options: ScreenSharePublishOptions): Promise<void> {
@@ -81,6 +85,7 @@ export class MoqScreenPublisher {
       media.closed.then(() => { throw new Error('MoQ media closed during publication.'); })
     ]);
     signal.throwIfAborted();
+    this.readyAt = Date.now();
     void media.closed.then(() => this.fail(), () => this.fail());
     this.scheduleHeartbeat(heartbeatMs);
   }
@@ -89,10 +94,35 @@ export class MoqScreenPublisher {
     return this.media;
   }
 
+  // An acknowledged namespace can strand either the first subscription
+  // or a resubscription. Never reset a live feed on behalf of one viewer
+  // when another participant could still be watching it.
+  viewerTransport(identity: string, transport: 'peer' | 'sfu', soleViewer = false): void {
+    const sent = this.media?.hasSentVideo?.();
+    if (transport === 'sfu' || this.readyAt === undefined || sent === undefined || (sent && !soleViewer)) {
+      this.waitingViewers.delete(identity);
+      return;
+    }
+    const now = Date.now();
+    const prior = this.waitingViewers.get(identity);
+    if (!prior || prior.sent !== sent || now - prior.last > 8_000) {
+      this.waitingViewers.set(identity, { sent, last: now, requests: 1 });
+      return;
+    }
+    // Replayed signaling messages are not fresh evidence of a stall.
+    if (now - prior.last < 4_000) return;
+    prior.last = now;
+    prior.requests++;
+    if (now - this.readyAt >= 8_000 && prior.requests >= (sent ? 3 : 2)) {
+      void this.fail(sent ? 'viewer-stalled' : 'no-video');
+    }
+  }
+
   close(): Promise<void> {
     if (this.closing) return this.closing;
     this.lifetime.abort();
     clearTimeout(this.heartbeat);
+    this.waitingViewers.clear();
     this.media?.close();
     this.media = undefined;
     const id = this.shareId;
@@ -124,10 +154,10 @@ export class MoqScreenPublisher {
     }
   }
 
-  private async fail(): Promise<void> {
+  private async fail(reason?: RepairReason): Promise<void> {
     if (this.lifetime.signal.aborted) return;
     const cleanup = this.close();
-    this.onFailure();
+    this.onFailure(reason);
     await cleanup;
   }
 }

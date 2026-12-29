@@ -12,6 +12,18 @@ const pollMs = 2_500;
 export function useScreenMoq(slug: string, identity: string, enabled: boolean) {
   const api = useMemo(() => createScreenMoqApi(slug), [slug]);
   const publisher = useRef<MoqScreenPublisher | undefined>(undefined);
+  const repairedEmptyPublication = useRef(false);
+  const viewerRepairs = useRef<number[]>([]);
+  const viewerTransport = useCallback((identity: string, transport: 'peer' | 'sfu', soleViewer = false) => {
+    const owner = publisher.current;
+    if (!owner) return;
+    // Viewer feedback must not create an unbounded sequence of relays.
+    const now = Date.now();
+    viewerRepairs.current = viewerRepairs.current.filter(time => now - time < 60_000);
+    if (transport === 'peer' && (viewerRepairs.current.length >= 2 ||
+      (repairedEmptyPublication.current && !owner.getStatsSession()?.hasSentVideo?.()))) return;
+    owner.viewerTransport(identity, transport, soleViewer);
+  }, []);
   const progress = useRef<{ sender?: ScreenMoqProgress; viewer?: ScreenMoqProgress }>({});
   const getProgress = useCallback((role: 'sender' | 'viewer') => progress.current[role], []);
   const cancelRecovery = useRef<(() => void) | undefined>(undefined);
@@ -97,6 +109,7 @@ export function useScreenMoq(slug: string, identity: string, enabled: boolean) {
     let timer: ReturnType<typeof setTimeout>;
     let retryMs = 2_000;
     let authorized = false;
+    let preferBridge = false;
     const closeMedia = () => {
       if (viewerMedia.current === media) viewerMedia.current = undefined;
       media?.close();
@@ -107,8 +120,10 @@ export function useScreenMoq(slug: string, identity: string, enabled: boolean) {
       const connection = await api.subscribe(shareId, signal);
       signal.throwIfAborted();
       authorized = true;
-      const session = await loaded.openMoqSubscriber({ ...connection, slug, report: next => {
-        if (!signal.aborted) progress.current.viewer = next;
+      const session = await loaded.openMoqSubscriber({ ...connection, slug, ...(preferBridge ? { preferBridge } : {}), report: next => {
+        if (signal.aborted) return;
+        progress.current.viewer = next;
+        if (next.stage === 'ready') preferBridge = next.route === 'bridge';
       } }, signal);
       if (signal.aborted) { session.close(); return; }
       media = session;
@@ -142,6 +157,8 @@ export function useScreenMoq(slug: string, identity: string, enabled: boolean) {
   const publish = useCallback(async (stream: MediaStream, options: ScreenSharePublishOptions,
     fallback?: () => Promise<void>) => {
     setPublisherFailed(false);
+    repairedEmptyPublication.current = false;
+    viewerRepairs.current = [];
     let lastRecoveryAt = -Infinity;
     let recentRestarts = 0;
     const backoff = (ms: number) => new Promise<void>(resolve => {
@@ -157,10 +174,15 @@ export function useScreenMoq(slug: string, identity: string, enabled: boolean) {
       const owner = new MoqScreenPublisher(api, async (connection, source, configuration, signal) => {
         const { openMoqPublisher } = await import('./screen-moq-media.js');
         signal.throwIfAborted();
-        return openMoqPublisher({ ...connection, slug, report: next => {
+        return openMoqPublisher({ ...connection, slug, ...(repairedEmptyPublication.current ? { preferBridge: true } : {}), report: next => {
           if (!signal.aborted && publisher.current === owner) progress.current.sender = next;
         } }, source, configuration, signal);
-      }, () => { void recover(owner); });
+      }, reason => {
+        if (publisher.current !== owner) return;
+        if (reason) viewerRepairs.current.push(Date.now());
+        if (reason === 'no-video') repairedEmptyPublication.current = true;
+        void recover(owner);
+      });
       return owner;
     };
     async function start(owner: MoqScreenPublisher) {
@@ -218,6 +240,7 @@ export function useScreenMoq(slug: string, identity: string, enabled: boolean) {
     viewerError: viewerFailure?.shareId === shareId ? viewerFailure?.error : undefined,
     getStatsSession,
     getProgress,
+    viewerTransport,
     publisherFailed,
     publisherRecovering,
     clearPublisherError,

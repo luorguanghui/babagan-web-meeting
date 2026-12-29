@@ -37,6 +37,7 @@ it('prioritizes physical Windows routes, with no system-default QUIC attempt on 
   const socket = vi.fn();
   vi.stubGlobal('WebSocket', class { constructor(...args: unknown[]) { socket(...args); } });
   expect(mediaRoutes(grant)).toEqual(['physical', 'bridge']);
+  expect(mediaRoutes({ ...grant, preferBridge: true })).toEqual(['bridge', 'physical']);
   await createMoqTransport(grant, 'physical', signal);
   expect(request).toHaveBeenCalledWith('meeting.moq', { token: 'temporary-secret' }, expect.objectContaining({ signal }));
   expect(socket).toHaveBeenCalledWith('ws://127.0.0.1:51234/moq', ['qmux-02.moqt-18', 'auth.' + 'x'.repeat(43)]);

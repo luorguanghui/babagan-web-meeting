@@ -377,6 +377,9 @@ export function MeetingRoomPage({
   const viewerSharerIdentityRef = useRef<string | undefined>(undefined);
   const signalingRef = useRef<P2pSignalingClient | undefined>(undefined);
   const viewerRosterRef = useRef<Peer[]>([]);
+  const soleRemoteRef = useRef<string | undefined>(undefined);
+  const remoteMembers = state.participants.filter(member => !member.isLocal);
+  soleRemoteRef.current = state.connection === 'connected' && remoteMembers.length === 1 ? remoteMembers[0].identity : undefined;
   const [remoteHost] = useState(() => new RemoteControlHost(() => {
     const { host, info } = getClientSnapshot();
     return host?.platform === 'windows' && info?.remoteControl ? host : undefined;
@@ -462,6 +465,7 @@ export function MeetingRoomPage({
   const moq = useScreenMoq(slug, join.participantIdentity,
     sessionActive && reconnectState.kind !== 'terminal' && reconnectState.kind !== 'rejoin-required');
   const { publish: publishMoq, stop: stopMoq, getStatsSession: getMoqStatsSession, withdrawRemote: withdrawMoq, getProgress: getMoqProgress } = moq;
+  const moqViewerTransport = moq.viewerTransport;
   const moqSharerRef = useRef<string | undefined>(undefined);
   moqSharerRef.current = moq.remote?.sharerIdentity;
   const cloudSharer = cf.sourceIdentity ?? moq.remote?.sharerIdentity;
@@ -954,6 +958,8 @@ export function MeetingRoomPage({
       onDirectProbe: (from, generation) => viewerP2pRef.current?.handleDirectProbe(from, generation),
       onScreenTransport: (from, transport) => {
         if (cfRelayRef.current) {
+          const peers = viewerRosterRef.current;
+          moqViewerTransport(from, transport, soleRemoteRef.current === from && peers.length === 1 && peers[0].identity === from);
           if (transport === 'peer') void cfRelayRef.current?.request(from);
           else cfRelayRef.current?.release(from);
           return;
@@ -1120,7 +1126,7 @@ export function MeetingRoomPage({
       p2pShareUnsubscribeRef.current = undefined;
       signaling.close();
     };
-  }, [cancelRemoteControlRetry, controller, createSignalingClient, join.participantIdentity, p2pStats, remoteHost, remoteViewer, requestMeetingIceServers, slug, refreshHost, meetingApi, withdrawMoq]);
+  }, [cancelRemoteControlRetry, controller, createSignalingClient, join.participantIdentity, p2pStats, remoteHost, remoteViewer, requestMeetingIceServers, slug, refreshHost, meetingApi, withdrawMoq, moqViewerTransport]);
 
   useEffect(() => {
     void controller.setRemoteScreenShareSubscribed(!cloudSharer && viewerTransportPreference === 'sfu').catch(() => undefined);
@@ -1532,7 +1538,7 @@ export function MeetingRoomPage({
     microphoneEnabled: state.microphoneEnabled,
     audioPlaybackBlocked: state.audioPlaybackBlocked,
     callAudioVolume,
-    voiceParticipants: state.participants.filter(participant => !participant.isLocal),
+    voiceParticipants: remoteMembers,
     voiceBoostLimited: state.voiceBoostLimited,
     sharedAudioVolume,
     sharedAudioVolumeVisible: Boolean(!screenState.stream && hasActiveScreenShare),
