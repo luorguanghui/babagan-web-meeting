@@ -231,7 +231,7 @@ node scripts/prepare-client-release.mjs --android-only --sequence $releaseSequen
 
 若状态为 `application-rolled-back`，先按 `serviceCommits.web` 和恢复后的 Web 镜像 ID 核对历史 `update-*/release.json`，使用相符记录目录下的 `source`。恢复至首次完整部署时核对 `current-release.env` 和对应检出。跳过下面从 `rollbackScript` 取路径的赋值，避免误用已回退的候选源码。
 
-生产主检出不一定等于当前网页发布版本。应使用部署记录指向的受信任源码目录中的发布器与公钥；下面从现有发布记录定位它，不使用待发布包中的代码或公钥。首次下载卷迁移已经完成，后续客户端发布无需重启网页容器。
+生产主检出不一定等于当前网页发布版本。使用部署记录指向的受信任源码目录中的公钥。杭州 Web 仍为 `f4782d5` 时，使用随 Windows 0.1.108 验证过的三文件发布器并比对其摘要。后续 Web 部署包含 `11b96a0` 后可直接使用配套发布器。不要从待发布包中选择发布器或公钥。首次下载卷迁移已经完成，后续客户端发布无需重启网页容器。
 
 ```bash
 python3 --version
@@ -239,11 +239,16 @@ openssl version
 read -r -p '本次 Windows 发布暂存目录的绝对路径: ' client_staging
 test -d "$client_staging"
 release_source="$(sudo python3 -c 'import json,pathlib; r=json.load(open("/opt/babagan-web-meeting/var/releases/current-update.json")); print(pathlib.Path(r["rollbackScript"]).parent / "source")')"
-sudo python3 "$release_source/scripts/publish-client-release.py" "$client_staging" \
+publisher="$release_source/scripts/publish-client-release.py"
+if [ "$(sudo git -C "$release_source" rev-parse HEAD)" = f4782d549ee78a5dc203beb7f5e24086fcedf40c ]; then
+  publisher=/opt/babagan-web-meeting/var/releases/windows-0.1.108-11b96a0/scripts/publish-client-release.py
+  echo "deb86fd3ab0ead8429f8e74b25676602758e5cb3979c236c2fdd7998dede3157  $publisher" | sudo sha256sum -c - || exit 1
+fi
+sudo python3 "$publisher" "$client_staging" \
   --windows-only --public-key "$release_source/scripts/windows-update-public-key.json" \
-  --downloads-root /opt/babagan-web-meeting/var/downloads --dry-run
+  --downloads-root /opt/babagan-web-meeting/var/downloads --dry-run || exit 1
 
-sudo python3 "$release_source/scripts/publish-client-release.py" "$client_staging" \
+sudo python3 "$publisher" "$client_staging" \
   --windows-only --public-key "$release_source/scripts/windows-update-public-key.json" \
   --downloads-root /opt/babagan-web-meeting/var/downloads
 ```
@@ -269,7 +274,7 @@ sudo python3 "$release_source/scripts/publish-client-release.py" "$client_stagin
 Windows 发布状态保存在 `/opt/babagan-web-meeting/var/.downloads-windows-client-publisher/`。历史联合发布仍使用 `.downloads-client-publisher/`。`pending.json` 包含元数据备份，`history/` 保留提交与回滚记录。进程捕获错误时恢复原元数据，下次正式发布也会先恢复被中断的事务。单独恢复 Windows 发布时运行以下命令。
 
 ```bash
-sudo python3 "$release_source/scripts/publish-client-release.py" \
+sudo python3 "$publisher" \
   --windows-only --public-key "$release_source/scripts/windows-update-public-key.json" \
   --downloads-root /opt/babagan-web-meeting/var/downloads --recover-only
 ```
