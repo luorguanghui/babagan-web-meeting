@@ -53,7 +53,14 @@ if (!$go) {
   $tool = Get-Command go.exe -ErrorAction SilentlyContinue
   $go = if ($tool) { $tool.Source } else { $development.Go }
 }
-if (!(Test-Path -LiteralPath $go -PathType Leaf)) { throw 'Set BABAGAN_GO to the Go compiler (1.23+).' }
+if (!(Test-Path -LiteralPath $go -PathType Leaf)) { throw 'Set BABAGAN_GO to the Go compiler (1.26.1+).' }
+Push-Location (Join-Path $projectRoot 'apps/moq-transport')
+try {
+  & $go build -mod=readonly -trimpath -buildvcs=false '-ldflags=-s -w' -o (Join-Path $payload 'Babagan.MoqTransport.exe') .
+  if ($LASTEXITCODE -ne 0) { throw 'MoQ transport build failed.' }
+  & $go run (Join-Path $PSScriptRoot 'transport-notices.go') $go (Join-Path $payload 'LICENSE-MoqTransport.txt') (Join-Path $payload 'Babagan.MoqTransport.exe')
+  if ($LASTEXITCODE -ne 0) { throw 'Unable to collect licenses for the MoQ transport.' }
+} finally { Pop-Location }
 Push-Location (Join-Path $projectRoot 'apps/p2p-transport')
 try {
   & $go build -trimpath -buildvcs=false '-ldflags=-s -w' -o (Join-Path $payload 'Babagan.P2pTransport.exe') .
@@ -259,7 +266,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Desktop privileged agent build failed.' }
 if ($LASTEXITCODE -ne 0) { throw 'Desktop bootstrap build failed.' }
 & $compiler @options "/out:$(Join-Path $payload 'Babagan.Uninstall.exe')" @minimal @privileged @integration $uninstall
 if ($LASTEXITCODE -ne 0) { throw 'Desktop uninstaller build failed.' }
-& $compiler @options @webViewReferences @automationReferences "/out:$(Join-Path $payload 'Babagan.Client.exe')" "/resource:$key,update-key.json" "/resource:$(Join-Path $source 'runtime-artifacts.json'),webview-runtime.json" $serviceRevisionResource $pickerResource @common @remoteControl $displayPicker @integration $desktopTray $desktopTaskbar $playerWindow $personalDevices $physicalWeb (Join-Path $source 'MeetingRtc.cs') (Join-Path $source 'PersonalDeviceWindow.cs') (Join-Path $source 'Helper.cs') (Join-Path $source 'P2pTransport.cs') (Join-Path $source 'NativeScreenReceiver.cs') (Join-Path $source 'Client.cs')
+& $compiler @options @webViewReferences @automationReferences "/out:$(Join-Path $payload 'Babagan.Client.exe')" "/resource:$key,update-key.json" "/resource:$(Join-Path $source 'runtime-artifacts.json'),webview-runtime.json" $serviceRevisionResource $pickerResource @common @remoteControl $displayPicker @integration $desktopTray $desktopTaskbar $playerWindow $personalDevices $physicalWeb (Join-Path $source 'MeetingRtc.cs') (Join-Path $source 'MeetingMoq.cs') (Join-Path $source 'PersonalDeviceWindow.cs') (Join-Path $source 'Helper.cs') (Join-Path $source 'P2pTransport.cs') (Join-Path $source 'NativeScreenReceiver.cs') (Join-Path $source 'Client.cs')
 if ($LASTEXITCODE -ne 0) { throw 'Desktop client build failed.' }
 if (-not $SkipTests) {
   & node --test (Join-Path $PSScriptRoot 'windows-payload.test.mjs')
@@ -275,7 +282,7 @@ if (-not $SkipTests) {
   & $test $payload
   if ($LASTEXITCODE -ne 0) { throw 'P2P transport bridge tests failed.' }
   $test = Join-Path $buildRoot 'MeetingRtcTests.exe'
-  & $compiler /nologo /target:exe /platform:x64 /utf8output /reference:System.Web.Extensions.dll /reference:System.IO.Compression.dll "/out:$test" (Join-Path $source 'Package.cs') (Join-Path $source 'PhysicalUpdateConnection.cs') (Join-Path $source 'MeetingRtc.cs') (Join-Path $source 'MeetingRtcTests.cs')
+  & $compiler /nologo /target:exe /platform:x64 /utf8output /reference:System.Web.Extensions.dll /reference:System.IO.Compression.dll "/out:$test" (Join-Path $source 'Package.cs') (Join-Path $source 'PhysicalUpdateConnection.cs') (Join-Path $source 'MeetingRtc.cs') (Join-Path $source 'MeetingMoq.cs') (Join-Path $source 'MeetingRtcTests.cs')
   if ($LASTEXITCODE -ne 0) { throw 'Meeting RTC adapter tests compilation failed.' }
   & $test
   if ($LASTEXITCODE -ne 0) { throw 'Meeting RTC adapter tests failed.' }

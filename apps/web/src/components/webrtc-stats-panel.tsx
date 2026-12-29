@@ -162,6 +162,8 @@ function MoqStatsContent({ stats, active }: {
   const sender = stats.role === 'sender';
   const rows: Array<[string, string | undefined]> = [
     [t('stats.moq.protocol'), stats.protocol],
+    [t('stats.moq.route'), stats.route === 'physical' ? t('stats.moq.physical')
+      : stats.route === 'bridge' ? t('stats.moq.bridge') : stats.route === 'direct' ? t('stats.moq.direct') : undefined],
     [t('stats.moq.codec'), stats.codec],
     [t('stats.resolution'), stats.width && stats.height ? `${stats.width}×${stats.height}` : undefined],
     [t(sender ? 'stats.encodedFps' : 'stats.moq.receivedFps'), moqValue(stats.frameRate, 'fps')],

@@ -19,6 +19,8 @@ class Stream extends EventTarget {
   addTrack(t: Track) { this.tracks.push(t); }
 }
 class Pc extends EventTarget {
+  getConfiguration = vi.fn(() => ({ iceServers: [] }));
+  setConfiguration = vi.fn();
   connectionState = 'connected'; iceGatheringState = 'complete'; localDescription = { type: 'offer', sdp: 'local' };
   remoteDescription: unknown; ontrack?: (e: unknown) => void; close = vi.fn(); senders: Track[] = [];
   transceivers: Array<{ mid: string; sender: { getParameters(): { encodings: RTCRtpEncodingParameters[] }; setParameters: ReturnType<typeof vi.fn> }; setCodecPreferences: ReturnType<typeof vi.fn> }> = [];
@@ -42,6 +44,59 @@ function setup(configure: (pc: Pc) => void = () => {}) {
   return { pcs, api, create };
 }
 afterEach(() => vi.unstubAllGlobals());
+
+describe('Windows physical SFU browser connections', () => {
+  const options = { codec: 'h264', maxBitrate: 4_000_000, frameRate: 30, degradationPreference: 'maintain-framerate' } as const;
+  const candidate = 'a=candidate:1 1 udp 123 141.101.90.0 1473 typ host\r\n';
+  function physicalHost() {
+    const request = vi.fn(async () => ({ port: 53456, username: 'meeting', credential: 'x'.repeat(43) }));
+    const state = vi.spyOn(clientState, 'getClientSnapshot').mockReturnValue({ ...clientState.getClientSnapshot(),
+      host: { platform: 'windows', request, subscribe: vi.fn() } as unknown as NonNullable<clientState.ClientSnapshot['host']>,
+      info: { protocol: 1, platform: 'windows', appVersion: '0.1.109', screenCapture: true, physicalSfu: 1 } });
+    return { request, state };
+  }
+  it('uses only the authenticated loopback relay for both browser roles and survives transient disconnects', async () => {
+    const { request, state } = physicalHost();
+    vi.useFakeTimers();
+    try {
+      const { pcs, api, create } = setup();
+      vi.mocked(api.publish).mockResolvedValue({ sessionId: 'published', shareId: 'share', tracks: [],
+        sessionDescription: { type: 'answer', sdp: candidate } });
+      vi.mocked(api.subscribe).mockResolvedValue({ sessionId: 'viewer', shareId: 'share', tracks: [],
+        sessionDescription: { type: 'offer', sdp: candidate } });
+      const lost = vi.fn();
+      const sender = create(vi.fn(), lost), viewer = create(vi.fn(), lost);
+      await sender.publish(new Stream([new Track('video')]) as unknown as MediaStream, options);
+      await viewer.subscribe(publication);
+      expect(request).toHaveBeenCalledTimes(2);
+      expect(request).toHaveBeenCalledWith('meeting.sfu', undefined, expect.anything());
+      for (const pc of pcs) {
+        expect(pc.setConfiguration).toHaveBeenCalledWith({ iceTransportPolicy: 'relay', iceServers: [{
+          urls: 'turn:127.0.0.1:53456?transport=tcp', username: 'meeting', credential: 'x'.repeat(43)
+        }] });
+        pc.connectionState = 'disconnected'; pc.dispatchEvent(new Event('connectionstatechange'));
+        await vi.advanceTimersByTimeAsync(800);
+        pc.connectionState = 'connected'; pc.dispatchEvent(new Event('connectionstatechange'));
+      }
+      await vi.advanceTimersByTimeAsync(2_500);
+      expect(lost).not.toHaveBeenCalled();
+      await Promise.all([sender.close(), viewer.close()]);
+    } finally { state.mockRestore(); vi.useRealTimers(); }
+  });
+  it('does not expand the worker destination if the SFU changes its candidate', async () => {
+    const { request, state } = physicalHost();
+    try {
+      const { api, create } = setup();
+      const sender = create(), viewer = create();
+      await expect(sender.publish(new Stream([new Track('video')]) as unknown as MediaStream, options))
+        .rejects.toThrow('another media address');
+      expect(api.ready).not.toHaveBeenCalled();
+      await viewer.subscribe(publication);
+      expect(request).toHaveBeenCalledTimes(1);
+      await Promise.all([sender.close(), viewer.close()]);
+    } finally { state.mockRestore(); }
+  });
+});
 
 class NativeSocket extends EventTarget {
   constructor(private readonly refresh = false) { super(); }

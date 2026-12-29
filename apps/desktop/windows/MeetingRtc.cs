@@ -14,13 +14,17 @@ namespace Babagan {
   // The local TURN endpoint is ephemeral and lives only for this meeting.
   internal sealed class MeetingRtc : IDisposable {
     readonly string worker;
+    readonly bool screen;
     CancellationTokenSource lifetime;
     Task<object> opening;
     Process process;
     PhysicalUpdateConnection.UpdateAdapter adapter;
     IPAddress source;
 
-    internal MeetingRtc(string directory) { worker = Package.Child(directory, "Babagan.P2pTransport.exe"); }
+    internal MeetingRtc(string directory, bool screen = false) {
+      worker = Package.Child(directory, "Babagan.P2pTransport.exe");
+      this.screen = screen;
+    }
 
     internal static int ParseEndpoint(string address) {
       const string prefix = "127.0.0.1:";
@@ -49,7 +53,7 @@ namespace Babagan {
         var remote = ((IPEndPoint)connection.RemoteEndPoint).Address;
         source = ((IPEndPoint)connection.LocalEndPoint).Address;
         adapter = PhysicalUpdateConnection.BoundAdapters().First(a => a.Ipv4 && a.Owns(connection));
-        var info = new ProcessStartInfo(worker, "--meeting-rtc") {
+        var info = new ProcessStartInfo(worker, screen ? "--screen-sfu" : "--meeting-rtc") {
           UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true, RedirectStandardOutput = true
         };
         var child = process = Process.Start(info);

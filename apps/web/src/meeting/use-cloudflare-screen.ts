@@ -19,7 +19,7 @@ export function useCloudflareScreen(slug: string, identity: string, fetchIceServ
   const api = useMemo(() => createCloudflareScreenApi(slug), [slug]);
   const reportError = useCallback((e: unknown) => setError(`Cloudflare SFU: ${e instanceof Error ? e.message : 'Screen connection failed.'}`), []);
   const createSession = useCallback((onStream?: (s: MediaStream) => void, onError = reportError, onRecovering = setPublisherRecovering) => new CloudflareScreenRecovery({
-    createSession: (s, e) => new CloudflareScreenSession({ api, fetchIceServers, onStream: s, onError: e }),
+    createSession: (s, e, physicalSfu) => new CloudflareScreenSession({ api, fetchIceServers, onStream: s, onError: e, physicalSfu }),
     onStream, onError, onRecovering: value => { onRecovering(value); if (!value) setError(undefined); }
   }), [api, fetchIceServers, reportError]);
   const announce = useCallback((next: CloudflareSfuPublication | null) => {

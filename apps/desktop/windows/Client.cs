@@ -70,6 +70,8 @@ namespace Babagan {
     readonly DisplayPicker displayPicker;
     readonly P2pTransport p2p;
     readonly MeetingRtc meetingRtc = new MeetingRtc(AppDomain.CurrentDomain.BaseDirectory);
+    readonly MeetingRtc screenRtc = new MeetingRtc(AppDomain.CurrentDomain.BaseDirectory, true);
+    readonly MeetingMoq meetingMoq = new MeetingMoq(AppDomain.CurrentDomain.BaseDirectory);
     readonly NativeScreenReceiver screenReceiver;
     readonly System.Windows.Forms.Timer captureStartup = new System.Windows.Forms.Timer { Interval = 18000 };
     readonly Dictionary<CoreWebView2PermissionKind, CoreWebView2PermissionState> permissions = new Dictionary<CoreWebView2PermissionKind, CoreWebView2PermissionState>();
@@ -350,6 +352,8 @@ namespace Babagan {
             RestorePlayerWindow();
             p2p.Reset(null);
             meetingRtc.Reset();
+            screenRtc.Reset();
+            meetingMoq.Reset();
             joined = false;
             captureDocumentReady = false;
             navigationId = e.NavigationId;
@@ -380,6 +384,8 @@ namespace Babagan {
           InvalidatePersonalDocument();
           p2p.Reset(null);
           meetingRtc.Reset();
+          screenRtc.Reset();
+          meetingMoq.Reset();
           captureDocumentReady = false;
           RefreshPickerEpoch();
           remoteControl.Stop();
@@ -510,9 +516,11 @@ namespace Babagan {
             { "screenCapture", true }, { "systemAudio", false }, { "nativeDisplayPicker", displayPicker.Registered },
             { "personalDevices", true }, { "deviceName", deviceName }, { "remoteControl", true }, { "autoUpdate", true }, { "updateState", updater.State }
           };
+          if (meetingMoq.Available) info.Add("physicalMoq", 1);
           if (p2p.Available) {
             info.Add("p2pTransport", 1);
             info.Add("physicalRtc", 1);
+            info.Add("physicalSfu", 1);
             info.Add("personalP2pTransport", 1);
             info.Add("p2pProbeRound", 1);
           }
@@ -532,11 +540,20 @@ namespace Babagan {
             captureDocumentReady && (joined || personalSessionActive));
           result = new { ok = true };
         }
-        else if (method == "meeting.rtc") {
+        else if (method == "meeting.moq") {
+          var parameters = request.ContainsKey("params") ? request["params"] as Dictionary<string, object> : null;
+          if (closing || !captureDocumentReady || !joined || parameters == null || parameters.Count != 1 ||
+              !parameters.ContainsKey("token") || !String.Equals(e.Source, web.CoreWebView2.Source, StringComparison.Ordinal))
+            throw new InvalidOperationException();
+          var epoch = navigationId;
+          result = await meetingMoq.Open(parameters["token"] as string, cancel.Token);
+          if (closing || navigationId != epoch || !joined) return;
+        }
+        else if (method == "meeting.rtc" || method == "meeting.sfu") {
           if (closing || !captureDocumentReady || !joined || request.ContainsKey("params") ||
               !String.Equals(e.Source, web.CoreWebView2.Source, StringComparison.Ordinal)) throw new InvalidOperationException();
           var epoch = navigationId;
-          result = await meetingRtc.Open(cancel.Token);
+          result = await (method == "meeting.sfu" ? screenRtc : meetingRtc).Open(cancel.Token);
           if (closing || navigationId != epoch || !joined) return;
         }
         else if (method == "p2p.command") {
@@ -572,7 +589,7 @@ namespace Babagan {
             }
             RefreshPickerEpoch();
           }
-          if (!joined) meetingRtc.Reset();
+          if (!joined) { meetingRtc.Reset(); screenRtc.Reset(); meetingMoq.Reset(); }
           if (!joined && !personalTransport.InUse) p2p.Reset(null);
           if (!joined && !personalSessionActive) screenReceiver.Reset();
           if (!joined && personalCapture == null) remoteControl.Stop();
@@ -749,6 +766,8 @@ namespace Babagan {
         closing = true;
         screenReceiver.Dispose();
         meetingRtc.Dispose();
+        screenRtc.Dispose();
+        meetingMoq.Dispose();
         p2p.Dispose();
         if (webRoute != null) webRoute.Dispose();
         NetworkChange.NetworkAddressChanged -= OnNetworkChanged;

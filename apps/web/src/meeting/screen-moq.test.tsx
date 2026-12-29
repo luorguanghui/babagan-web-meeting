@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { MoqScreenPublisher } from './screen-moq.js';
+import { MoqMediaError, MoqScreenPublisher } from './screen-moq.js';
 import type { ScreenSharePublishOptions } from './screen-share.js';
 
 const connection = { shareId: 'test-share', namespace: 'screen', url: 'https://draft-18.cloudflare.mediaoverquic.com/test-token' };
@@ -18,6 +18,31 @@ function setup() {
 afterEach(() => vi.useRealTimers());
 
 describe('MoQ screen publication', () => {
+  it('withdraws a refused namespace and announces only the replacement after acknowledgement', async () => {
+    const f = setup();
+    f.api.publish.mockResolvedValueOnce(connection).mockResolvedValueOnce({ ...connection, shareId: 'fresh' });
+    f.open.mockRejectedValueOnce(new MoqMediaError('Not registered', 'announce'));
+    await f.publisher.start(stream, options);
+    expect(f.api.stop).toHaveBeenCalledExactlyOnceWith(connection.shareId);
+    expect(f.api.stop.mock.invocationCallOrder[0]).toBeLessThan(f.api.publish.mock.invocationCallOrder[1]);
+    expect(f.api.ready).toHaveBeenCalledExactlyOnceWith('fresh', expect.any(AbortSignal));
+    await f.publisher.close();
+  });
+
+  it('honors stop while waiting to retire an unconfirmed namespace', async () => {
+    const f = setup();
+    const retirement = Promise.withResolvers<void>();
+    f.open.mockRejectedValueOnce(new MoqMediaError('Not registered', 'announce'));
+    f.api.stop.mockReturnValueOnce(retirement.promise);
+    const opening = f.publisher.start(stream, options);
+    await vi.waitFor(() => expect(f.api.stop).toHaveBeenCalledOnce());
+    await f.publisher.close();
+    retirement.resolve();
+    await expect(opening).rejects.toMatchObject({ name: 'AbortError' });
+    expect(f.api.publish).toHaveBeenCalledOnce();
+    expect(f.api.ready).not.toHaveBeenCalled();
+  });
+
   it('announces only after media is ready, renews the lease and removes it once on stop', async () => {
     vi.useFakeTimers();
     const f = setup();

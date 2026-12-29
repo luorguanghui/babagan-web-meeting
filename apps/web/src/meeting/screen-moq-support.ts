@@ -1,5 +1,6 @@
 function supportsTransport(): boolean {
-  return globalThis.isSecureContext && typeof WebTransport === 'function' && 'protocol' in WebTransport.prototype;
+  return globalThis.isSecureContext && (typeof WebSocket === 'function'
+    || typeof WebTransport === 'function' && 'protocol' in WebTransport.prototype);
 }
 
 export function supportsMoqPublisher(): boolean {

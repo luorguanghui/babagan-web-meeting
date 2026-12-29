@@ -87,7 +87,7 @@ export function readScreenSenderEncoding(sender?: RTCRtpSender): ScreenShareEnco
   };
 }
 
-type SampleInput = Pick<ScreenShareQualitySample, 'at' | 'mode' | 'recovering'> & {
+type SampleInput = Pick<ScreenShareQualitySample, 'at' | 'mode' | 'recovering' | 'moq'> & {
   links: ScreenQualitySource[];
   capture?: { track: MediaStreamTrack; options?: ScreenSharePublishOptions; android: boolean;
     constraint?: ScreenCaptureConstraintResult };
@@ -160,7 +160,7 @@ export class ScreenShareQualityRecorder {
         };
       }
     } else if (input.playback) playback = this.readPlayback(input.playback, at, cadence);
-    this.samples.push({ at, mode, recovering, hidden: document.hidden, links, capture, playback });
+    this.samples.push({ at, mode, recovering, hidden: document.hidden, links, capture, playback, moq: input.moq });
     if (this.samples.length > SCREEN_SHARE_QUALITY_BATCH_SIZE) this.samples.shift();
     if ((this.retry || this.samples.length === SCREEN_SHARE_QUALITY_BATCH_SIZE) && !this.sending && at >= this.retryAt) {
       void this.flush(false);

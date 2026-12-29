@@ -14,6 +14,9 @@ import type { CloudflareMoqService } from '../../services/cloudflare-moq.js';
 import type { ParticipantApplicationService } from '../../services/participant-application-service.js';
 import { SessionAuthenticationError } from '../auth.js';
 import { generalApiRateLimit } from '../rate-limit.js';
+import { assertTrustedOrigin } from '../origin.js';
+import { bridgeMoq, moqSubprotocol } from '../../services/moq-transport.js';
+import type { AppConfig } from '../../config.js';
 
 const Slug = Type.String({ minLength: 22, maxLength: 256 });
 const SlugParams = Type.Object({ slug: Slug });
@@ -22,6 +25,8 @@ const ShareParams = Type.Object({ slug: Slug, shareId: ScreenMoqSubscribeRequest
 export function registerScreenMoqRoutes(app: FastifyInstance, dependencies: {
   participants: ParticipantApplicationService;
   screenMoq: CloudflareMoqService;
+  config: Pick<AppConfig, 'publicBaseUrl'>;
+  moqBridge?: typeof bridgeMoq;
 }): void {
   const base = '/api/v1/meetings/:slug/screen-moq';
   const limit = app.rateLimit({ ...generalApiRateLimit(), groupId: 'screen-moq' });
@@ -66,6 +71,32 @@ export function registerScreenMoqRoutes(app: FastifyInstance, dependencies: {
   }, async (request, reply) => {
     reply.header('Cache-Control', 'no-store');
     return dependencies.screenMoq.subscribe(request.params.slug, participant(request), request.body.shareId);
+  });
+
+  type TransportParams = { slug: string; shareId: string };
+  function transportGrant(request: FastifyRequest<{ Params: TransportParams }>) {
+    const { slug, shareId } = request.params;
+    return dependencies.screenMoq.transportGrant(slug, participant(request), shareId);
+  }
+  app.get<{ Params: TransportParams }>(base + '/publications/:shareId/transport', {
+    websocket: true, schema: { params: ShareParams }, logLevel: 'warn',
+    onRequest: async request => {
+      assertTrustedOrigin(request, dependencies.config.publicBaseUrl);
+      if (request.headers['sec-websocket-protocol'] !== moqSubprotocol || request.url.includes('?')) {
+        throw domainError('UNSUPPORTED_CLIENT');
+      }
+    },
+    preHandler: [app.rateLimit({ ...generalApiRateLimit({ max: 40 }), groupId: 'moq-transport' }), async request => {
+      transportGrant(request);
+    }]
+  }, (socket, request) => {
+    socket.on('error', () => socket.terminate());
+    try {
+      const grant = transportGrant(request);
+      const lease = grant.attach();
+      socket.once('close', lease.detach);
+      (dependencies.moqBridge ?? bridgeMoq)(socket, grant.url, lease.signal);
+    } catch { socket.terminate(); }
   });
 
   app.put<{ Params: { slug: string; shareId: string } }>(base + '/publications/:shareId', publicationOptions, async (request, reply) => {

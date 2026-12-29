@@ -30,6 +30,7 @@ Git 钩子仅在当前克隆生效。新环境使用装有 `graphifyy` 的 Pytho
 | --- | --- |
 | 入会、权限、主持人、聊天 | Web 页面经 `apps/web/src/api/client.ts` 访问 Fastify。进入 `apps/api/src/` 后，按 `http/routes/` → `services/` → `repositories/` 追踪。依赖在 `server.ts` 组装，路由在 `app.ts` 注册。SQLite 存持久状态，聊天和在线信令表在进程内。 |
 | 语音、屏幕、重连 | 从 `apps/web/src/pages/meeting-room-page.tsx` 进入 `apps/web/src/meeting/`。麦克风看 `room-controller.ts` 和 LiveKit。屏幕分开查 `screen-share.ts`、`p2p-share-controller.ts`、`p2p-viewer-controller.ts`。信令对应 `apps/api/src/p2p/`。区分直连、coturn、按需 LiveKit 屏幕和 Cloudflare SFU/MoQ。 |
+| Cloudflare 共享 | MoQ 从 `use-screen-moq.ts` 追到 `screen-moq-media.ts` 和 `screen-moq-transport.ts`，对照 API 的 `services/cloudflare-moq.ts`、`services/moq-transport.ts` 与 `apps/moq-transport/`。Windows 物理网卡看 `MeetingMoq.cs`、`MeetingRtc.cs` 和 `apps/p2p-transport/meeting_windows.go`。SFU 的浏览器和原生分支均在 `cloudflare-sfu.ts`。 |
 | 远控、设备、链路切换 | 会内协助与个人设备的授权和信令独立，收发控制器共用。个人设备查 `apps/web/src/personal/personal-remote-session.ts` 和 `apps/api/src/personal/signaling-registry.ts`。改共用逻辑时，覆盖两种场景的断线恢复、停止及授权撤销。 |
 | 原生采集、宿主、UDP | 从 `apps/web/src/client/host-bridge.ts` 追到 `apps/desktop/windows/Client.cs` 或 Android 的 `MainActivity.java`。Windows 助手见 `apps/native-capture/`。两端共用 `apps/p2p-transport/`，打包入口为 `scripts/build-desktop-client.ps1` 和 `apps/android/app/build.gradle`。 |
 | 跨端协议、部署 | `packages/contracts/src/` 同时供 Web、API 和原生采集使用。改消息时检查旧客户端兼容和原生端对应实现。反向代理、LiveKit 与 coturn 见 `infra/docker-compose.yml` 和 `infra/caddy/Caddyfile`。 |
@@ -39,3 +40,5 @@ Git 钩子仅在当前克隆生效。新环境使用装有 `graphifyy` 的 Pytho
 根目录使用 Node 24 和 `package.json` 指定的 pnpm。单独运行 Vitest 前先执行 `pnpm --filter @meeting/contracts build`，再用 `pnpm exec vitest run --maxWorkers=2 <测试文件>`。按改动选择 `docs/05-test-and-acceptance.md` §2.4 的快速回归。跨服务测试在 `apps/api/test/`，浏览器场景在 `apps/web/e2e/`，原生与实机验证见 `docs/maintenance.md`。
 
 全量检查用 `pnpm test`、`pnpm typecheck`、`pnpm lint`、`pnpm build`。说明哪些检查实际运行、哪些仍需设备或服务。入口、协议边界或测试命令变化时，同步修正这里对应的指引。
+
+MoQ 传输组件使用 Go 1.26.1 以上版本。分别在 `apps/moq-transport` 和 `apps/p2p-transport` 执行 `go test ./...`。发布转接功能时在 API 构建后运行 `node scripts/build-moq-transport.mjs`，核对 Linux 可执行位、发布确认、首帧及停止回收。详见[部署指南](docs/04-deployment-and-operations.md#cloudflare-moq-屏幕共享)。

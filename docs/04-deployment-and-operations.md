@@ -892,15 +892,23 @@ sudo docker logs --since 30m babagan-meeting-api-1 2>&1 | grep -F '"event":"scre
 
 ### Cloudflare MoQ 屏幕共享
 
-Cloudflare MoQ 是发起共享时可选的传输方式。发送端和观看端需要支持 MoQT draft‑18 的 WebTransport、WebCodecs 和 HTTPS。项目可复用网页或原生组件采集的视频和系统声音，麦克风语音仍经 LiveKit。
+Cloudflare MoQ 是发起共享时可选的传输方式，使用 HTTPS、WebCodecs 和 MoQT draft-18。Windows 0.1.109 起通过物理网卡直连，其他端优先使用浏览器 WebTransport。直连不可用时，客户端可经同源 WSS 到达会议服务器，由 Linux 传输组件连接同一 Cloudflare 中继。麦克风语音仍经 LiveKit。
 
 1. 在 Cloudflare 创建仅作用于该账户、具有 `Account > MoQ > Edit` 权限的 API Token。在服务器受保护的生产环境文件中配置 `CLOUDFLARE_MOQ_ACCOUNT_ID` 和 `CLOUDFLARE_MOQ_API_TOKEN`。管理凭据由 API 容器使用。
-2. 按 API 和网页联合发布流程部署。每次 MoQ 共享由 API 自动分配一个隔离中继和短期连接令牌。中继随共享开始创建、随共享结束回收。
+2. API 和网页联合发布。在有 Go 1.26.1 或更高版本的发布机上先运行 `pnpm build`，再运行 `node scripts/build-moq-transport.mjs`。脚本可用 `BABAGAN_GO` 指定编译器，Linux 架构默认 amd64，arm64 主机需追加 `arm64`。将 `apps/api/dist/moq-transport` 和 `LICENSE-MoqTransport.txt` 一起纳入预构建目录的 `api/` 和清单。在 Linux 暂存目录将该程序保留为 755，并在发布后用 `docker exec babagan-meeting-api-1 test -x /app/dist/moq-transport` 核对。若直接构建 Docker 镜像，在同一构建上下文中先准备这两个文件。
+
+   独立源码检出不会自带可执行文件。未预构建该组件的 API 只能提供直连所需的取址服务。启用转接的主机需要能够向 `draft-18.cloudflare.mediaoverquic.com` 发送 UDP 443，现有 Caddy `/api/*` 配置透传 WebSocket，无需新增公网监听端口。
 3. 在会议设置的「我发起共享时」选择「Cloudflare MoQ」，再发起共享。其他成员在同一会议里自动订阅。用两台客户端核对画面和系统声音，并确认停止共享后中继被回收。
 
-共享端首次 WebTransport 握手失败后，会在同一个 12 秒启动窗口内用原授权重试一次。若媒体仍无法启动且已启用 Cloudflare SFU，客户端会撤回 MoQ 发布，沿用本次采集切换到 Cloudflare SFU，并在会议里提示。下次发起仍优先使用选中的 MoQ。
+每次共享使用独立中继和发布名称。API 在发布连接前创建五分钟有效的发布授权和最多四个只读席位，按已鉴权会话分配，观看者重试时复用自己的有效授权。若先开播再添加令牌，部分 Cloudflare 边缘可能已完成 HTTP/3 握手却拒绝后续 MoQ SETUP。超过预分配窗口的观看者使用新短期授权，必要时由已鉴权的 API 转接。默认只读凭据仅留在服务器端。
 
-已取得订阅授权的观看者若连不上 MoQ 或播放中断，会请求临时 coturn 中继，同时继续重试 MoQ。仅有故障的观看者会增加一路上传。MoQ 画面在播放器中实际显示后，该路中继才会释放。两端都需重新加载新版会议页。排查时应核对实际传输方式，发布和订阅接口返回 200 只表示已取得连接授权。客户端直连 Cloudflare 仍需网络能够通过 QUIC 建立 WebTransport 连接。
+共享端收到中继的发布确认后才通知观看者。确认失败时先撤回，再用新中继尝试一次。网络连续切换或观看者退出导致中继撤回时，客户端保留原采集，退避后重建。媒体仍无法启动并且已启用 Cloudflare SFU 时，客户端会提示切换。停止共享或授权拒绝后不再尝试新链路。
+
+观看者按名称直接订阅目录。首帧超时或持续积压时可按需选择 VP8 兼容轨。MoQ 连接和转接均失败时，客户端请求临时 coturn，继续重试并在 MoQ 实际显示后释放临时中继。使用两种画质的观看者同时在线时，共享端需要两路编码。
+
+在「连接信息」核对 MoQ 连接路径和播放帧率。质量日志 `samples[].moq` 记录 `physical`（Windows 物理网络）、`direct`（浏览器 WebTransport）或 `bridge`（会议服务器转接）。按 `transport`、`setup`、`encoder`、`announce`、`catalog`、`frame` 和 `ready` 区分进度。跨路径重试可见 `previousFailure`。取址 200 仅证明 API 已签发授权。不要复制完整连接 URL。
+
+Windows 原生 SFU 继续通过 libnice 绑定物理网卡。浏览器收发可用独立的本机 TURN/TCP，物理网卡发往本次实测的 `141.101.90.0:1473/udp`。若提供方更换候选地址，复查发布和订阅的 SDP，同时核对 `cloudflare-sfu.ts` 和 `meeting_windows.go` 的限制。其他地址使用常规 ICE。
 
 观看者主动离开会议或被移除时，API 会回收旧中继以撤回该观看者的访问。连接会短暂中断，发送端会尝试用原采集内容重新发布，其余成员会自动重新订阅。若未配置备用 SFU 且共享启动失败，可手动选择 P2P 再发起。[Cloudflare MoQ 文档](https://developers.cloudflare.com/moq/)
 

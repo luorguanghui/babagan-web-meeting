@@ -5,20 +5,18 @@ import { Signal, type Getter } from '@moq/signals';
 import { changeScreenTrack } from './screen-stream.js';
 import { computeResolutionScale } from './screen-resolution.js';
 import { MoqMediaError, type MoqMediaSession } from './screen-moq.js';
-import type { MoqMediaReading } from './screen-moq-stats.js';
+import type { MoqMediaReading, MoqRoute } from './screen-moq-stats.js';
 import type { ScreenSharePublishOptions } from './screen-share.js';
+import { createMoqTransport, mediaRoutes, protocol, type MediaGrant } from './screen-moq-transport.js';
+import { watchMoqAnnouncement } from './screen-moq-announcement.js';
 
 export { supportsMoqPublisher, supportsMoqSubscriber } from './screen-moq-support.js';
 
-interface MediaGrant {
-  url: string;
-  namespace: string;
-}
-
-const PROTOCOL = 'moqt-18';
 const STARTUP_TIMEOUT_MS = 12_000;
 const MAX_AUTO_DELAY_MS = 350;
 const RECOVERY_DELAY = Time.Milli(300);
+const mainTrack = 'video/screen';
+const compatibilityTrack = 'video/compatible';
 
 class MediaSession implements MoqMediaSession {
   private readonly controller = new AbortController();
@@ -27,7 +25,28 @@ class MediaSession implements MoqMediaSession {
   readonly closed = this.completion.promise;
   readonly signal = this.controller.signal;
 
-  constructor(signal: AbortSignal) {
+  private currentStage: MoqMediaError['stage'] = 'transport';
+  get stage() { return this.currentStage; }
+  set stage(value: MoqMediaError['stage']) {
+    this.currentStage = value;
+    this.report?.({ route: this.route, stage: value, previousFailure: this.previousFailure });
+  }
+  private deadline?: ReturnType<typeof setTimeout>;
+
+  setDeadline(stage: MoqMediaError['stage'], ms: number): void {
+    this.stage = stage;
+    clearTimeout(this.deadline);
+    this.deadline = setTimeout(this.close, ms);
+  }
+
+  started(): void {
+    clearTimeout(this.deadline);
+    this.report?.({ route: this.route, stage: 'ready', previousFailure: this.previousFailure });
+  }
+
+  constructor(signal: AbortSignal, readonly route: MoqRoute, private readonly report: MediaGrant['report'],
+    private readonly previousFailure?: MoqMediaError['stage']) {
+    this.stage = 'transport';
     signal.addEventListener('abort', this.close, { once: true });
     this.add(() => signal.removeEventListener('abort', this.close));
     if (signal.aborted) this.close();
@@ -45,6 +64,7 @@ class MediaSession implements MoqMediaSession {
 
   readonly close = (): void => {
     if (this.signal.aborted) return;
+    clearTimeout(this.deadline);
     this.controller.abort();
     for (const dispose of this.resources.reverse()) {
       try { dispose(); } catch { /* Release the remaining resources. */ }
@@ -61,28 +81,36 @@ class MediaSession implements MoqMediaSession {
   }
 }
 
-async function openSession<T>(signal: AbortSignal, start: (session: MediaSession) => Promise<T>, failure: string): Promise<T> {
-  const session = new MediaSession(signal);
-  const timer = setTimeout(session.close, STARTUP_TIMEOUT_MS);
-  try {
-    session.signal.throwIfAborted();
-    const result = await start(session);
-    session.signal.throwIfAborted();
-    return result;
-  } catch {
-    session.close();
-    if (signal.aborted) throw new DOMException('MoQ screen sharing was canceled.', 'AbortError');
-    throw new MoqMediaError(failure);
-  } finally {
-    clearTimeout(timer);
+async function openSession<T>(grant: MediaGrant, signal: AbortSignal, start: (session: MediaSession) => Promise<T>, failure: string): Promise<T> {
+  const routes = mediaRoutes(grant);
+  let previousFailure: MoqMediaError['stage'] | undefined;
+  for (const route of routes) {
+    const session = new MediaSession(signal, route, grant.report, previousFailure);
+    // Each attempt owns its transport, SDK resources and cloned tracks.
+    // Leave time to reach the API before the publisher's 30 s setup lease.
+    const timer = setTimeout(session.close, routes.length === 1 ? STARTUP_TIMEOUT_MS : route === 'bridge' ? 10_000 : 8_000);
+    try {
+      session.signal.throwIfAborted();
+      const result = await start(session);
+      session.signal.throwIfAborted();
+      session.started();
+      return result;
+    } catch {
+      session.close();
+      if (signal.aborted) throw new DOMException('MoQ screen sharing was canceled.', 'AbortError');
+      if (session.stage === 'encoder' || session.stage === 'announce' || route === routes.at(-1)) {
+        throw new MoqMediaError(failure, session.stage);
+      }
+      previousFailure = session.stage;
+    } finally {
+      clearTimeout(timer);
+    }
   }
+  throw new MoqMediaError(failure);
 }
 
-async function openTransport(url: URL, session: MediaSession, retry: boolean): Promise<WebTransport> {
-  session.signal.throwIfAborted();
-  const transport = new WebTransport(url.href, {
-    allowPooling: false, congestionControl: 'low-latency', protocols: [PROTOCOL]
-  } as WebTransportOptions);
+async function openTransport(grant: MediaGrant, session: MediaSession, retry: boolean): Promise<WebTransport> {
+  const transport = await createMoqTransport(grant, session.route, session.signal);
   // A failed handshake rejects both ready and closed. A discarded attempt
   // must not tear down its replacement. Both share one startup deadline.
   void transport.closed.catch(() => undefined);
@@ -90,7 +118,7 @@ async function openTransport(url: URL, session: MediaSession, retry: boolean): P
     await session.until(transport.ready);
   } catch (error) {
     transport.close();
-    if (retry && !session.signal.aborted) return openTransport(url, session, false);
+    if (retry && !session.signal.aborted) return openTransport(grant, session, false);
     throw error;
   }
   session.own(transport);
@@ -103,15 +131,18 @@ async function connect(grant: MediaGrant, session: MediaSession, origin: Origin.
   if (url.protocol !== 'https:' || url.username || url.password || url.hash) throw new Error('Invalid MoQ relay URL');
   // The native transport needs the token in the URL path. The SDK must only
   // receive the origin, because its diagnostics include the pathname.
-  const transport = await openTransport(url, session, role === 'publish');
-  if (!('protocol' in transport) || transport.protocol !== PROTOCOL) throw new Error('MoQ protocol unavailable');
-  const protocol = transport.protocol;
+  const transport = await openTransport(grant, session, role === 'publish' && !grant.slug && session.route === 'direct');
+  if (!('protocol' in transport) || transport.protocol !== protocol) throw new Error('MoQ protocol unavailable');
+  session.stage = 'setup';
+  const announcement = role === 'publish' ? watchMoqAnnouncement(transport) : undefined;
   const peer = await session.until(Connection.connect({
-    url: new URL(url.origin), transport, signal: session.signal,
-    ...(role === 'publish' ? { publish: origin.consume() } : { consume: origin })
+    url: new URL(url.origin), transport: announcement?.transport ?? transport, signal: session.signal,
+    // The authorized API response already names the broadcast. Some relays
+    // accept a namespace query but never send the corresponding entry.
+    ...(role === 'publish' ? { publish: origin.consume() } : { consume: origin, discovery: false })
   }).then(value => session.own(value)));
   void peer.closed.then(session.close, session.close);
-  return { peer, protocol } as const;
+  return { peer, protocol, announcement } as const;
 }
 
 async function relayReading(peer: Awaited<ReturnType<typeof Connection.connect>>): Promise<Partial<MoqMediaReading>> {
@@ -138,11 +169,12 @@ function cloneTrack(session: MediaSession, source: MediaStreamTrack): MediaStrea
 export async function openMoqPublisher(
   grant: MediaGrant, stream: MediaStream, options: ScreenSharePublishOptions, signal: AbortSignal
 ): Promise<MoqMediaSession> {
-  return openSession(signal, async session => {
+  return openSession(grant, signal, async session => {
     const videoSource = stream.getVideoTracks()[0];
     if (!videoSource) throw new Error('Missing screen video track');
     const origin = session.own(new Origin.Producer());
-    const { peer, protocol } = await connect(grant, session, origin, 'publish');
+    const { peer, protocol, announcement } = await connect(grant, session, origin, 'publish');
+    session.stage = 'encoder';
     session.signal.throwIfAborted();
     const announce = new Signal(false);
     const broadcast = session.own(new Publish.Broadcast({
@@ -152,14 +184,25 @@ export async function openMoqPublisher(
     const capture = session.own(new Publish.Video.Capture({ source: { track } }));
     const sourceSize = videoSource.getSettings();
     const scale = computeResolutionScale(sourceSize);
-    const codec = options.codec === 'h264' ? 'avc1' : options.codec === 'vp8' ? 'vp8' : undefined;
-    const encoder = session.own(new Publish.Video.Encoder('video/screen', {
+    // Auto must work on receivers that don't expose the sender's hardware
+    // codecs (notably VP9/HEVC WebCodecs on Android WebView).
+    const codec = options.codec === 'vp8' ? 'vp8' : 'avc1';
+    const encoder = session.own(new Publish.Video.Encoder(mainTrack, {
       broadcast, capture, enabled: true,
       config: {
-        codec, frameRate: options.frameRate, maxBitrate: options.maxBitrate,
+        codec, frameRate: options.frameRate, maxBitrate: options.maxBitrate, keyframeInterval: Time.Milli(1_000),
         maxScale: scale === undefined ? undefined : 1 / (scale * scale)
       }
     }));
+    // A second rendition is signalled but the SDK encodes it only when a
+    // receiver actually subscribes. Cap weaker decoders without changing the
+    // quality of the primary rendition for everyone else.
+    const compatible = codec !== 'vp8' || (sourceSize.height ?? 0) > 720 || options.frameRate > 30
+      ? session.own(new Publish.Video.Encoder(compatibilityTrack, {
+        broadcast, capture, enabled: true,
+        config: { codec: 'vp8', maxPixels: 1280 * 720, frameRate: Math.min(24, options.frameRate),
+          maxBitrate: Math.min(3_500_000, options.maxBitrate), keyframeInterval: Time.Milli(1_000) }
+      })) : undefined;
     const catalogs: Array<Getter<unknown>> = [encoder.out.catalog];
     const audioSource = stream.getAudioTracks()[0];
     let audioEncoder: Publish.Audio.Encoder | undefined;
@@ -174,27 +217,50 @@ export async function openMoqPublisher(
       catalogs.push(audioEncoder.out.catalog);
     }
     await Promise.all(catalogs.map(catalog => waitForValue(session, catalog)));
+    if (audioEncoder) await prepareAudioCatalog(session, broadcast);
+    session.setDeadline('announce', 3_500);
     announce.set(true);
+    if (!announcement || !await session.until(announcement.accepted)) throw new Error('MoQ publication refused');
     return {
       close: session.close, closed: session.closed,
       async readStats(): Promise<MoqMediaReading> {
-        const catalog = encoder.out.catalog.peek();
-        const resolved = encoder.out.resolved.peek();
-        const video = encoder.out.stats.peek();
+        const selected = compatible?.out.active.peek() && !encoder.out.active.peek() ? compatible : encoder;
+        const catalog = selected.out.catalog.peek();
+        const resolved = selected.out.resolved.peek();
+        const video = selected.out.stats.peek();
         return {
           codec: catalog?.codec ?? resolved?.codec,
           width: catalog?.codedWidth ?? resolved?.width,
           height: catalog?.codedHeight ?? resolved?.height,
           frameCount: video.frames,
-          videoBytes: video.bytes,
+          videoBytes: encoder.out.stats.peek().bytes + (compatible?.out.stats.peek().bytes ?? 0),
           audioBytes: audioEncoder?.out.stats.peek().bytes,
           hasAudio: Boolean(audioEncoder),
           ...await relayReading(peer),
-          protocol
+          protocol, route: session.route
         };
       }
     };
   }, 'MoQ screen sharing could not start.');
+}
+
+async function prepareAudioCatalog(session: MediaSession, broadcast: Publish.Broadcast): Promise<void> {
+  // OpusHead is only available after the first encode. Advertising the empty
+  // description first makes Watch restart the audio subscription in place.
+  // Cloudflare can reject that second SUBSCRIBE before the first has closed.
+  const local = broadcast.net.peek()?.track('audio/system').subscribe().ordered();
+  if (!local) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    // A muted source must not hold up the screen.
+    await session.until(Promise.race([
+      local.readFrame(),
+      new Promise<void>(resolve => { timer = setTimeout(resolve, 750); })
+    ]));
+  } finally {
+    clearTimeout(timer);
+    local.close();
+  }
 }
 
 async function waitForValue<T>(session: MediaSession, signal: Getter<T | undefined>): Promise<void> {
@@ -236,15 +302,17 @@ function attachSystemAudio(session: MediaSession, root: Getter<AudioNode | undef
 }
 
 export async function openMoqSubscriber(grant: MediaGrant, signal: AbortSignal): Promise<MoqMediaSession & { stream: MediaStream }> {
-  return openSession(signal, async session => {
+  return openSession(grant, signal, async session => {
     const origin = session.own(new Origin.Producer());
     const { peer, protocol } = await connect(grant, session, origin, 'subscribe');
+    session.setDeadline('catalog', 3_500);
     const canvas = document.createElement('canvas');
     const stream = canvas.captureStream();
     session.add(() => stream.getVideoTracks().forEach(track => track.stop()));
     const delay = new Signal<Watch.Delay>('auto');
+    const target = new Signal<Watch.Video.Target>({ name: mainTrack });
     const player = session.own(new Watch.Player({
-      origin, name: Path.from(grant.namespace), catalogFormat: 'hang', canvas, enabled: true,
+      origin, name: Path.from(grant.namespace), catalogFormat: 'hang', canvas, enabled: true, announced: false, target,
       visible: 'always', volume: 0, probe: peer.probe, delay
     }));
     // A rendition's historic peak can keep auto several seconds behind
@@ -258,6 +326,9 @@ export async function openMoqSubscriber(grant: MediaGrant, signal: AbortSignal):
     // The existing meeting player owns volume and playback controls. Route the
     // decoded audio into that same MediaStream without sending sound to speakers twice.
     attachSystemAudio(session, player.audio.out.root, stream);
+    await waitForValue(session, player.broadcast.out.catalog);
+    session.setDeadline('frame', 5_000);
+    adaptToDecoder(session, player, target);
     await waitForValue(session, player.renderer.out.frame);
     return {
       close: session.close, closed: session.closed, stream,
@@ -281,9 +352,28 @@ export async function openMoqSubscriber(grant: MediaGrant, signal: AbortSignal):
           audioBytes: player.audio.out.stats.peek()?.bytesReceived,
           hasAudio: player.audio.source.out.config.peek() !== undefined,
           ...await relayReading(peer),
-          protocol
+          protocol, route: session.route
         };
       }
     };
   }, 'MoQ screen sharing could not be played.');
+}
+
+function adaptToDecoder(session: MediaSession, player: Watch.Player, target: Signal<Watch.Video.Target>): void {
+  let lateSamples = 0;
+  let missing = 0;
+  const timer = setInterval(() => {
+    if (document.hidden || !player.video.source.out.available.peek()[compatibilityTrack]) return;
+    const rendered = player.renderer.out.timestamp.peek();
+    const latest = player.video.out.buffered.peek().at(-1)?.end;
+    missing = rendered === undefined ? missing + 1 : 0;
+    lateSamples = rendered !== undefined && latest !== undefined && latest - rendered > 1_200 ? lateSamples + 1 : 0;
+    if (missing >= 4 || lateSamples >= 3) {
+      // Stay on the compatible rendition for this subscription. Toggling
+      // rapidly can race an outstanding unsubscribe at a remote relay.
+      target.set({ name: compatibilityTrack });
+      clearInterval(timer);
+    }
+  }, 500);
+  session.add(() => clearInterval(timer));
 }

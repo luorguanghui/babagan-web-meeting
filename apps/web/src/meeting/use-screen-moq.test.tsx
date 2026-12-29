@@ -35,7 +35,7 @@ it('subscribes to a ready remote share and closes the media when it is withdrawn
   expect(result.current.remote).toEqual(publication);
   expect(result.current.getStatsSession('viewer')).toBe(session);
   expect(result.current.publishAvailable).toEqual(true);
-  expect(openMoqSubscriber).toHaveBeenCalledExactlyOnceWith(grant, expect.any(AbortSignal));
+  expect(openMoqSubscriber).toHaveBeenCalledExactlyOnceWith({ ...grant, slug: 'room', report: expect.any(Function) }, expect.any(AbortSignal));
   expect(fetcher.mock.calls.map(([url]) => url)).toEqual([
     '/api/v1/meetings/room/screen-moq', '/api/v1/meetings/room/screen-moq/subscribe'
   ]);
@@ -67,9 +67,35 @@ it('re-publishes once after a relay failure without asking for screen capture ag
 
   await act(async () => { closed.resolve(); });
   await waitFor(() => expect(openMoqPublisher).toHaveBeenCalledTimes(2));
-  expect(openMoqPublisher).toHaveBeenLastCalledWith(second, stream, expect.anything(), expect.any(AbortSignal));
+  expect(openMoqPublisher).toHaveBeenLastCalledWith({ ...second, slug: 'room', report: expect.any(Function) }, stream, expect.anything(), expect.any(AbortSignal));
   expect(stopFirst).toHaveBeenCalledOnce();
   expect(result.current.publisherFailed).toBe(false);
+});
+
+it('survives two quick disconnects and cancels the next backoff when the user stops', async () => {
+  vi.useFakeTimers();
+  const sessions = Array.from({ length: 3 }, () => Promise.withResolvers<void>());
+  let index = 0;
+  vi.mocked(openMoqPublisher).mockImplementation(async () => ({ close: vi.fn(), closed: sessions[index++].promise }));
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (String(input).endsWith('/publish')) return Response.json(grant);
+    if (init?.method) return new Response(null, { status: 204 });
+    return Response.json({ available: true, publication: null });
+  }));
+  const { result } = renderHook(() => useScreenMoq('room', 'owner-1', true));
+  const source = {} as MediaStream;
+  await act(async () => result.current.publish(source, { codec: 'auto', maxBitrate: 5_000_000, frameRate: 30,
+    degradationPreference: 'maintain-framerate' }));
+  await act(async () => { sessions[0].resolve(); await vi.advanceTimersByTimeAsync(0); });
+  await act(async () => { sessions[1].resolve(); await vi.advanceTimersByTimeAsync(550); });
+  expect(openMoqPublisher).toHaveBeenCalledTimes(3);
+  expect(vi.mocked(openMoqPublisher).mock.calls.every(([, stream]) => stream === source)).toBe(true);
+  expect(result.current.publisherFailed).toBe(false);
+  await act(async () => { sessions[2].resolve(); await vi.advanceTimersByTimeAsync(0); });
+  expect(result.current.publisherRecovering).toBe(true);
+  await act(async () => { await result.current.stop(); await vi.advanceTimersByTimeAsync(10_000); });
+  expect(openMoqPublisher).toHaveBeenCalledTimes(3);
+  expect(result.current.publisherRecovering).toBe(false);
 });
 
 it('exposes an unavailable mode by default and does not poll a disabled server', async () => {

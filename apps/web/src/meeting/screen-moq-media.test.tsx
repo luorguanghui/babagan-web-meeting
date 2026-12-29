@@ -7,10 +7,16 @@ import type { ScreenSharePublishOptions } from './screen-share.js';
 
 const {
   playerFrames, playerAudio, decoderVideo, decoderAudio, videoConfig, audioConfig, videoDisplay, clocks,
-  encoderCatalog, encoderStats, encoderResolved, audioCatalog, audioStats, closedResources
+  encoderCatalog, encoderStats, encoderResolved, audioCatalog, audioStats, closedResources, audioSubscription, videoTarget,
+  videoAvailable, videoBuffered, remoteCatalog
 } = vi.hoisted(() => ({
   playerFrames: { peek: vi.fn(), subscribe: vi.fn() },
   clocks: [] as Sync[],
+  audioSubscription: vi.fn(),
+  videoTarget: vi.fn(),
+  videoAvailable: vi.fn(),
+  videoBuffered: vi.fn(),
+  remoteCatalog: { peek: vi.fn(), subscribe: vi.fn() },
   playerAudio: { peek: vi.fn(), subscribe: vi.fn() },
   decoderVideo: { peek: vi.fn() },
   decoderAudio: { peek: vi.fn() },
@@ -31,9 +37,14 @@ vi.mock('@moq/net', async importOriginal => {
 });
 vi.mock('@moq/publish', () => {
   class Resource { close = closedResources; }
-  class VideoEncoder extends Resource { out = { catalog: encoderCatalog, stats: encoderStats, resolved: encoderResolved }; }
+  class VideoEncoder extends Resource {
+    constructor(readonly name: string) { super(); }
+    get out() { return { catalog: encoderCatalog, stats: this.name === 'video/compatible' ? { peek: () => ({ bytes: 0 }) } : encoderStats,
+      active: { peek: () => false }, resolved: encoderResolved }; }
+  }
   class AudioEncoder extends Resource { out = { catalog: audioCatalog, stats: audioStats }; }
-  return { Broadcast: Resource, Video: { Capture: Resource, Encoder: VideoEncoder }, Audio: { Capture: Resource, Encoder: AudioEncoder } };
+  class Broadcast extends Resource { net = { peek: audioSubscription }; }
+  return { Broadcast, Video: { Capture: Resource, Encoder: VideoEncoder }, Audio: { Capture: Resource, Encoder: AudioEncoder } };
 });
 vi.mock('@moq/watch', async importOriginal => {
   const { Sync } = await importOriginal<typeof import('@moq/watch')>();
@@ -43,10 +54,12 @@ vi.mock('@moq/watch', async importOriginal => {
       constructor(props: ConstructorParameters<typeof Sync>[0]) {
         this.sync = new Sync(props);
         clocks.push(this.sync);
+        videoTarget((props as { target: unknown }).target);
       }
+      broadcast = { out: { catalog: remoteCatalog } };
       renderer = { out: { frame: playerFrames, timestamp: { peek: () => 1000 } } };
-      video = { out: { display: videoDisplay, stats: decoderVideo, buffered: { peek: () => [{ start: 990, end: 1170 }] } },
-        source: { out: { config: videoConfig } } };
+      video = { out: { display: videoDisplay, stats: decoderVideo, buffered: { peek: videoBuffered } },
+        source: { out: { config: videoConfig, available: { peek: videoAvailable } } } };
       audio = { out: { root: playerAudio, stats: decoderAudio }, source: { out: { config: audioConfig } } };
       close = () => { this.sync.close(); closedResources(); };
     }
@@ -76,6 +89,9 @@ class TestWebTransport {
   readonly closed = new Promise(() => {});
   readonly close = vi.fn();
   constructor(readonly url: string) { TestWebTransport.last = this; }
+  async createBidirectionalStream() {
+    return { readable: new ReadableStream<Uint8Array>({ start(c) { c.enqueue(Uint8Array.of(7, 0, 0)); } }) };
+  }
 }
 
 let peer: ReturnType<typeof Promise.withResolvers<null>>;
@@ -90,10 +106,14 @@ beforeEach(() => {
   peerStats = vi.fn(async () => ({}));
   encoderCatalog.peek.mockReturnValue({ codec: 'avc1.640028' });
   audioCatalog.peek.mockReturnValue({ codec: 'opus' });
+  remoteCatalog.peek.mockReturnValue({});
+  videoAvailable.mockReturnValue({});
+  videoBuffered.mockReturnValue([{ start: 990, end: 1170 }]);
   playerAudio.subscribe.mockReturnValue(vi.fn());
-  vi.mocked(Connection.connect).mockResolvedValue({
-    close: peerClose, closed: peer.promise, stats: peerStats
-  } as unknown as Awaited<ReturnType<typeof Connection.connect>>);
+  vi.mocked(Connection.connect).mockImplementation(async options => {
+    if (options.publish) await options.transport!.createBidirectionalStream();
+    return { close: peerClose, closed: peer.promise, stats: peerStats } as unknown as Awaited<ReturnType<typeof Connection.connect>>;
+  });
   vi.stubGlobal('WebTransport', TestWebTransport);
 });
 
@@ -104,6 +124,74 @@ afterEach(() => {
 });
 
 describe('MoQ browser media sessions', () => {
+  it('waits for the Opus header from a local subscription and releases it without waiting for a viewer', async () => {
+    const first = Promise.withResolvers<void>();
+    const local = { readFrame: vi.fn(() => first.promise), close: vi.fn() };
+    audioSubscription.mockReturnValue({ track: () => ({ subscribe: () => ({ ordered: () => local }) }) });
+    const report = vi.fn();
+    const opening = openMoqPublisher({ ...grant, report }, stream(mediaTrack('video').original, mediaTrack('audio').original),
+      options, new AbortController().signal);
+    await vi.waitFor(() => expect(local.readFrame).toHaveBeenCalledOnce());
+    expect(report.mock.lastCall?.[0].stage).toBe('encoder');
+    first.resolve();
+    const session = await opening;
+    expect(local.close).toHaveBeenCalledOnce();
+    expect(report.mock.calls.map(([value]) => value.stage)).toEqual(['transport', 'setup', 'encoder', 'announce', 'ready']);
+    expect(JSON.stringify(report.mock.calls)).not.toContain('test-token');
+    session.close();
+  });
+
+  it('distinguishes a missing catalog from a handshake failure and cancels the waiting player', async () => {
+    vi.useFakeTimers();
+    try {
+      const stop = vi.fn();
+      Object.defineProperty(HTMLCanvasElement.prototype, 'captureStream', {
+        configurable: true, value: () => ({ getVideoTracks: () => [{ stop }] })
+      });
+      remoteCatalog.peek.mockReturnValue(undefined);
+      const release = vi.fn();
+      remoteCatalog.subscribe.mockReturnValue(release);
+      const result = expect(openMoqSubscriber(grant, new AbortController().signal)).rejects.toMatchObject({ stage: 'catalog' });
+      await vi.advanceTimersByTimeAsync(3_600);
+      await result;
+      expect(stop).toHaveBeenCalledOnce();
+      expect(release).toHaveBeenCalledOnce();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('changes only a persistently backlogged player to the compatible rendition', async () => {
+    vi.useFakeTimers();
+    try {
+      playerFrames.peek.mockReturnValue({ timestamp: 1000 });
+      videoAvailable.mockReturnValue({ 'video/screen': {}, 'video/compatible': {} });
+      Object.defineProperty(HTMLCanvasElement.prototype, 'captureStream', {
+        configurable: true, value: () => ({ getVideoTracks: () => [] })
+      });
+      const session = await openMoqSubscriber(grant, new AbortController().signal);
+      const target = videoTarget.mock.lastCall?.[0];
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(target.peek().name).toBe('video/screen');
+      videoBuffered.mockReturnValue([{ start: 1000, end: 3200 }]);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(target.peek().name).toBe('video/screen');
+      await vi.advanceTimersByTimeAsync(500);
+      expect(target.peek().name).toBe('video/compatible');
+      session.close();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('rejects a refused namespace even after the transport and encoders are ready', async () => {
+    vi.spyOn(TestWebTransport.prototype, 'createBidirectionalStream').mockResolvedValue({
+      readable: new ReadableStream<Uint8Array>({ start(c) { c.enqueue(Uint8Array.of(5, 0, 1, 0)); } })
+    });
+    const video = mediaTrack('video');
+    await expect(openMoqPublisher(grant, stream(video.original), options, new AbortController().signal))
+      .rejects.toMatchObject({ stage: 'announce' });
+    expect(TestWebTransport.last.close).toHaveBeenCalledOnce();
+    expect(video.owned.stop).toHaveBeenCalledOnce();
+    expect(video.original.stop).not.toHaveBeenCalled();
+  });
+
   it('reopens a failed publisher handshake with the same grant before giving up', async () => {
     const attempts: TestWebTransport[] = [];
     vi.stubGlobal('WebTransport', class extends TestWebTransport {
@@ -159,7 +247,7 @@ describe('MoQ browser media sessions', () => {
     const session = await openMoqPublisher(grant, stream(mediaTrack('video').original, mediaTrack('audio').original),
       options, new AbortController().signal);
     expect(await session.readStats?.()).toEqual({
-      protocol: 'moqt-18', codec: 'avc1.640028', width: 1600, height: 900,
+      protocol: 'moqt-18', route: 'direct', codec: 'avc1.640028', width: 1600, height: 900,
       frameCount: 21, videoBytes: 23_456, audioBytes: 543, hasAudio: true,
       relayRttMs: 18.5, transportBytesSent: 24_200, transportBytesReceived: 65
     });
@@ -201,7 +289,7 @@ describe('MoQ browser media sessions', () => {
     });
     const session = await openMoqSubscriber(grant, new AbortController().signal);
     expect(await session.readStats?.()).toEqual({
-      protocol: 'moqt-18', codec: 'vp8', width: 1920, height: 1080,
+      protocol: 'moqt-18', route: 'direct', codec: 'vp8', width: 1920, height: 1080,
       frameCount: 38, videoBytes: 30_245, audioBytes: 777, hasAudio: true,
       playoutTargetMs: 100, videoBacklogMs: 170, delayLimited: false
     });

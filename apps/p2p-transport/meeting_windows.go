@@ -1,6 +1,6 @@
 // Windows WebView2 has no API for selecting a NIC for a LiveKit peer.
-// Only that peer gets an ephemeral loopback TURN/TCP endpoint. The media
-// remains DTLS/SRTP between WebRTC and LiveKit. All external traffic is UDP
+// Each approved service gets a separate loopback TURN/TCP endpoint. The media
+// remains DTLS/SRTP between WebRTC and its SFU. All external traffic is UDP
 // on the physical address selected for the trusted RTC origin by the shell.
 package main
 
@@ -21,7 +21,13 @@ import (
 type rtcRoute struct {
 	Source physicalSource `json:"source"`
 	Peer   netip.Addr     `json:"peer"`
+	screen bool
 }
+
+// This is the exact anycast candidate verified in the Cloudflare SFU SDP.
+// Do not allow a web page or a remote offer to program a UDP destination.
+var screenSfuPeer = netip.MustParseAddrPort("141.101.90.0:1473")
+
 type rtcConfig struct {
 	Address    string `json:"address"`
 	Username   string `json:"username"`
@@ -37,10 +43,13 @@ func (r rtcRoute) Validate() error {
 
 func (r rtcRoute) allows(a net.Addr) bool {
 	addr, ok := a.(*net.UDPAddr)
+	if r.screen {
+		return ok && addr.AddrPort().Addr().Unmap() == screenSfuPeer.Addr() && addr.Port == int(screenSfuPeer.Port())
+	}
 	return ok && addr.AddrPort().Addr().Unmap() == r.Peer && addr.Port >= 50000 && addr.Port <= 60000
 }
 
-// Restrict both directions to the configured LiveKit media range,
+// Restrict both directions to the configured service and media ports,
 // including packets sent over a previously authenticated TURN channel.
 type rtcSocket struct {
 	net.PacketConn
@@ -113,12 +122,18 @@ func serveMeeting(r rtcRoute) (rtcConfig, func(), error) {
 // Separate pipe lifetime from the screen punch worker. Losing a screen,
 // toggling a virtual adapter or switching control must not close voice.
 func init() {
-	if len(os.Args) != 2 || os.Args[1] != "--meeting-rtc" {
+	if len(os.Args) != 2 || (os.Args[1] != "--meeting-rtc" && os.Args[1] != "--screen-sfu") {
 		return
 	}
 	var route rtcRoute
-	if json.NewDecoder(io.LimitReader(os.Stdin, 1024)).Decode(&route) != nil ||
-		!publicPeerIP(route.Peer) || !route.Source.IP.IsGlobalUnicast() {
+	if json.NewDecoder(io.LimitReader(os.Stdin, 1024)).Decode(&route) != nil {
+		os.Exit(2)
+	}
+	if os.Args[1] == "--screen-sfu" {
+		route.screen = true
+		route.Peer = screenSfuPeer.Addr()
+	}
+	if !publicPeerIP(route.Peer) || !route.Source.IP.IsGlobalUnicast() {
 		os.Exit(2)
 	}
 	config, closeServer, err := serveMeeting(route)

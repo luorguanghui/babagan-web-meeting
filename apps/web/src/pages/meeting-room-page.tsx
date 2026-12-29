@@ -461,7 +461,7 @@ export function MeetingRoomPage({
   const cf = useCloudflareScreen(slug, join.participantIdentity, fetchCfIce);
   const moq = useScreenMoq(slug, join.participantIdentity,
     sessionActive && reconnectState.kind !== 'terminal' && reconnectState.kind !== 'rejoin-required');
-  const { publish: publishMoq, stop: stopMoq, getStatsSession: getMoqStatsSession, withdrawRemote: withdrawMoq } = moq;
+  const { publish: publishMoq, stop: stopMoq, getStatsSession: getMoqStatsSession, withdrawRemote: withdrawMoq, getProgress: getMoqProgress } = moq;
   const moqSharerRef = useRef<string | undefined>(undefined);
   moqSharerRef.current = moq.remote?.sharerIdentity;
   const cloudSharer = cf.sourceIdentity ?? moq.remote?.sharerIdentity;
@@ -1454,7 +1454,8 @@ export function MeetingRoomPage({
         if (recorder && recorder === screenQualityRecorder.current) {
           const track = qualitySender ? screenState.stream?.getVideoTracks()[0] : undefined;
           recorder.sample({ at, mode: qualityMode, links,
-            recovering: qualitySender ? cf.publisherRecovering : cf.recovering,
+            recovering: qualitySender ? cf.publisherRecovering || moq.publisherRecovering : cf.recovering || moq.viewerError === 'connection',
+            moq: getMoqProgress(qualitySender ? 'sender' : 'viewer'),
             capture: track ? { track, options: screenPublishOptions.current, android: isAndroidClient,
               constraint: screenState.captureConstraint } : undefined,
             playback: screenPlaybackRef.current,
@@ -1474,7 +1475,8 @@ export function MeetingRoomPage({
       window.clearInterval(timer);
     };
   }, [controller, hasActiveScreenShare, qualityOwner, qualitySender, qualityMode, screenState.stream, screenState.captureConstraint,
-    viewerP2pState, viewerTransportPreference, stageTrack, stageStream, cf.sourceIdentity, cf.publisherRecovering, cf.recovering, isAndroidClient, p2pStats]);
+    viewerP2pState, viewerTransportPreference, stageTrack, stageStream, cf.sourceIdentity, cf.publisherRecovering, cf.recovering,
+    getMoqProgress, moq.publisherRecovering, moq.viewerError, isAndroidClient, p2pStats]);
 
   useEffect(() => {
     setMoqStats(undefined);

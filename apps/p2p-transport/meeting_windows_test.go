@@ -8,6 +8,16 @@ import (
 	"time"
 )
 
+func TestPhysicalScreenSfuDestination(t *testing.T) {
+	r := rtcRoute{Peer: screenSfuPeer.Addr(), screen: true}
+	for a, want := range map[string]bool{"141.101.90.0:1473": true, "141.101.90.0:1474": false,
+		"141.101.90.0:50000": false, "141.101.90.1:1473": false, "127.0.0.1:1473": false} {
+		if r.allows(net.UDPAddrFromAddrPort(netip.MustParseAddrPort(a))) != want {
+			t.Fatal(a)
+		}
+	}
+}
+
 func TestMeetingMediaDestination(t *testing.T) {
 	r := rtcRoute{Peer: netip.MustParseAddr("47.110.43.33")}
 	for a, want := range map[string]bool{"47.110.43.33:50000": true, "47.110.43.33:60000": true, "47.110.43.33:443": false, "47.110.43.33:60001": false, "10.0.0.5:54000": false, "47.110.43.34:54001": false} {

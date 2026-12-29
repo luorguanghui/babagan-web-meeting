@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ApiRequestError } from '../api/client.js';
-import { CloudflareScreenRecovery } from './cloudflare-recovery.js';
+import { CloudflareScreenRecovery, SfuRouteUnavailable } from './cloudflare-recovery.js';
 import { NativeScreenPeer } from './native-screen-peer.js';
 
 const publication = { shareId: 'share', sessionId: 'pub', sharerIdentity: 'Ada', sharerName: 'Ada', tracks: [{ kind: 'video' as const, trackName: 'screen' }] };
@@ -19,6 +19,21 @@ function setup(failure?: Error) {
 }
 afterEach(() => vi.useRealTimers());
 describe('Cloudflare automatic recovery', () => {
+  it('tries ordinary ICE on a changed SFU endpoint without dropping the original capture', async () => {
+    vi.useFakeTimers();
+    const pinned: boolean[] = [];
+    const publish = vi.fn().mockRejectedValueOnce(new SfuRouteUnavailable()).mockResolvedValue(undefined);
+    const recovery = new CloudflareScreenRecovery({ createSession: (_stream, _error, physical) => {
+      pinned.push(physical);
+      return { publish, subscribe: vi.fn(), close: vi.fn(async () => {}), getStatsReport: vi.fn() };
+    } });
+    const source = {} as MediaStream;
+    await recovery.publish(source, { codec: 'auto', maxBitrate: 2_000_000, frameRate: 30, degradationPreference: 'maintain-resolution' });
+    await vi.advanceTimersByTimeAsync(600);
+    expect(pinned).toEqual([true, false]);
+    expect(publish.mock.calls.every(([stream]) => stream === source)).toBe(true);
+    await recovery.close();
+  });
   it('keeps a first-frame deadline after unmute, and ignores confirmation for an old stream', async () => {
     vi.useFakeTimers();
     const f = setup();

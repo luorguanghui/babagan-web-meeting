@@ -12,7 +12,7 @@ export interface MoqConnectionToken {
 }
 
 export interface CloudflareMoqApi {
-  createRelay(name: string): Promise<string>;
+  createRelay(name: string): Promise<{id: string; serverViewerUrl?: string}>;
   findRelay(name: string, createdAfter: number): Promise<string | undefined>;
   deleteRelay(relayId: string): Promise<void>;
   createToken(relayId: string, role: 'publisher' | 'viewer', expiresAt: number): Promise<MoqConnectionToken>;
@@ -41,10 +41,18 @@ export class CloudflareMoqClient implements CloudflareMoqApi {
     this.relaysUrl = 'https://api.cloudflare.com/client/v4/accounts/' + encodeURIComponent(options.accountId) + '/moq/relays';
   }
 
-  async createRelay(name: string): Promise<string> {
+  async createRelay(name: string): Promise<{id: string; serverViewerUrl?: string}> {
     const result = object(await this.request('POST', '', { name }));
     if (!safeId(result?.uid)) throw new CloudflareMoqRequestError();
-    return result.uid;
+    // Keep only the default *read-only* connection for the server-side
+    // bridge. Never return a default token to a client or save it to disk.
+    const issuer = Array.isArray(result.issuers)
+      ? result.issuers.map(object).find(value => value?.type === 'cloudflare_jwt') : undefined;
+    const viewer = Array.isArray(issuer?.cloudflare_tokens) ? issuer.cloudflare_tokens.map(object).find(value =>
+      Array.isArray(value?.operations) && value.operations.length === 1 && value.operations[0] === 'subscribe') : undefined;
+    const serverViewerUrl = typeof viewer?.secret === 'string' && SAFE_TOKEN.test(viewer.secret)
+      ? CONNECTION_ORIGIN + '/' + viewer.secret : undefined;
+    return { id: result.uid, serverViewerUrl };
   }
 
   async findRelay(name: string, createdAfter: number): Promise<string | undefined> {

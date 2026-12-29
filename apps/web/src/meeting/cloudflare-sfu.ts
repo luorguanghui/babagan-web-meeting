@@ -3,7 +3,8 @@ import { apiNoContent, apiRequest, ApiRequestError } from '../api/client.js';
 import { getNativeRtpSource } from './native-capture.js';
 import { CloudflareNativePublisher, withGatheredNativeIce } from './cloudflare-native-publisher.js';
 import { androidSfuReceiver, NativeScreenPeer, offersNativeRtpVideo, windowsScreenReceiver, windowsSfuReceiver } from './native-screen-peer.js';
-import { isTerminalCloudflareError } from './cloudflare-recovery.js';
+import { isTerminalCloudflareError, SfuRouteUnavailable } from './cloudflare-recovery.js';
+import { getClientSnapshot } from '../client/client-host.js';
 import type { ScreenSharePublishOptions } from './screen-share.js';
 import { applyBrowserVideoCodecPreference, setScreenVideoEncoding, type BrowserEncodingPreference } from './browser-video-encoding.js';
 import { changeScreenTrack } from './screen-stream.js';
@@ -52,7 +53,10 @@ export class CloudflareScreenSession {
   private shown = false;
   private disconnectTimer?: ReturnType<typeof setTimeout>;
   private lossReported = false;
+  private pinned = false;
+  private connected = false;
   constructor(private readonly deps: {
+    physicalSfu?: boolean;
     api: CloudflareScreenApi;
     fetchIceServers(): Promise<RTCIceServer[]>;
     createPeerConnection?(ice: RTCIceServer[]): RTCPeerConnection;
@@ -97,6 +101,8 @@ export class CloudflareScreenSession {
       }
       const pc = await this.create(epoch);
       if (!pc) return;
+      await this.pinBrowserSfu(pc);
+      if (!this.current(epoch)) return;
       // The Windows D3D11 lease can retain the original picker track for
       // preview. Its browser fallback needs the same 60 fps request as web.
       if (source && !source.platform && options.frameRate === 60 && video.applyConstraints && !source.openBrowserVideo) {
@@ -133,6 +139,9 @@ export class CloudflareScreenSession {
         return;
       if (allocation.sessionDescription.type !== 'answer')
         throw new Error('Cloudflare SFU returned an invalid publisher answer.');
+      if (this.pinned && !supportsPinnedSfu(allocation.sessionDescription.sdp)) {
+        throw new SfuRouteUnavailable('Cloudflare SFU is using another media address.');
+      }
       await pc.setRemoteDescription(options.nativeCapture
         ? { ...allocation.sessionDescription, sdp: withNativeScreenBitrateHints(allocation.sessionDescription.sdp, options.maxBitrate) }
         : allocation.sessionDescription);
@@ -144,7 +153,7 @@ export class CloudflareScreenSession {
           scaleResolutionDownBy: computeResolutionScale(track.getSettings?.() ?? {}) ?? 1
         }, codecSelection);
       }
-      await waitForPc(pc, 'connectionstatechange', () => pc.connectionState === 'connected', this.abort.signal, 20000);
+      await this.waitForBrowser(pc);
       await waitForVideo(pc, this.abort.signal, 'send');
       if (this.current(epoch))
         await this.deps.api.ready(allocation.sessionId);
@@ -245,12 +254,14 @@ export class CloudflareScreenSession {
         for (const event of pending.splice(0)) accept(event);
       };
       if (!missingHevc) acceptTracks();
+      if (supportsPinnedSfu(allocation.sessionDescription.sdp)) await this.pinBrowserSfu(pc);
+      if (!this.current(epoch)) return;
       await pc.setLocalDescription(answer);
       await waitForGatheredIce(pc, this.abort.signal);
       if (!this.current(epoch))
         return;
       await this.deps.api.answer(allocation.sessionId, description(pc, 'answer'));
-      await waitForPc(pc, 'connectionstatechange', () => pc.connectionState === 'connected', this.abort.signal, 20000);
+      await this.waitForBrowser(pc);
       if (missingHevc) {
         // An unmute event alone does not establish that this browser can
         // decode the forwarded payload. Keep the relay until the first frame.
@@ -307,6 +318,30 @@ export class CloudflareScreenSession {
     await this.cleanup();
   }
   private current(epoch: number): boolean { return epoch === this.epoch && !this.abort.signal.aborted; }
+  private async pinBrowserSfu(pc: RTCPeerConnection) {
+    const { host, info } = getClientSnapshot();
+    if (this.deps.physicalSfu === false || host?.platform !== 'windows' || info?.physicalSfu !== 1) return;
+    const route = await host.request<{port: number; username: string; credential: string}>('meeting.sfu', undefined, {
+      signal: this.abort.signal, timeoutMs: 15_000
+    }).catch(() => undefined);
+    if (this.abort.signal.aborted || !route || !Number.isInteger(route.port) || route.port < 1024 || route.port > 65535
+        || route.username !== 'meeting' || !/^[\w-]{43}$/.test(route.credential)) return;
+    // Only the browser peer uses the loopback endpoint. Native libnice
+    // binds its own physical sockets and must retain the original ICE list.
+    pc.setConfiguration({ ...pc.getConfiguration(), iceTransportPolicy: 'relay', iceServers: [{
+      urls: `turn:127.0.0.1:${route.port}?transport=tcp`, username: route.username, credential: route.credential
+    }] });
+    this.pinned = true;
+  }
+  private async waitForBrowser(pc: RTCPeerConnection) {
+    try {
+      await waitForPc(pc, 'connectionstatechange', () => pc.connectionState === 'connected', this.abort.signal, this.pinned ? 8_000 : 20_000);
+      this.connected = true;
+    } catch (error) {
+      if (this.pinned && !this.abort.signal.aborted) throw new SfuRouteUnavailable('Physical Cloudflare SFU route unavailable.');
+      throw error;
+    }
+  }
   private async create(epoch: number): Promise<RTCPeerConnection | undefined> {
     if (this.pc || this.native || this.receiver || this.abort.signal.aborted)
       throw new Error('Cloudflare SFU session is already used.');
@@ -322,7 +357,8 @@ export class CloudflareScreenSession {
     const reportLoss = () => {
       if (!this.current(epoch) || this.lossReported || (this.pc !== pc && this.receiver !== pc)) return;
       this.lossReported = true;
-      this.deps.onError?.(new Error(`Cloudflare SFU media connection ${pc.connectionState}. Reconnecting automatically.`));
+      this.deps.onError?.(this.pinned && !this.connected ? new SfuRouteUnavailable('Physical Cloudflare SFU route unavailable.')
+        : new Error(`Cloudflare SFU media connection ${pc.connectionState}. Reconnecting automatically.`));
     };
     pc.addEventListener('connectionstatechange', () => {
       if (!this.current(epoch)) return;
@@ -355,6 +391,12 @@ export class CloudflareScreenSession {
       await this.deps.api.close(id).catch(() => undefined);
   }
 }
+// Match the worker's narrow destination check; never forward an SDP-selected
+// target to the host. A changed address uses regular WebRTC on the next try.
+function supportsPinnedSfu(sdp: string): boolean {
+  return /^a=candidate:\S+ 1 udp \d+ 141\.101\.90\.0 1473 typ host\b/im.test(sdp);
+}
+
 function description(pc: RTCPeerConnection, type: 'offer' | 'answer'): RTCSessionDescriptionInit {
   if (!pc.localDescription?.sdp)
     throw new Error('Cloudflare SFU SDP is missing.');

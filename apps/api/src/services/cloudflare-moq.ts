@@ -11,7 +11,8 @@ import type { ActiveParticipantSession, ParticipantApplicationService } from './
 const SETUP_LEASE_MS = 30_000;
 const ACTIVE_LEASE_MS = 90_000;
 const TOKEN_TTL_MS = 5 * 60_000;
-const MAX_VIEWER_TOKENS = 7; // Cloudflare's 10 slots include the two defaults and our publisher token.
+const MAX_VIEWER_TOKENS = 4; // Five seats including the publisher. Each viewer gets a distinct token.
+const MIN_CONNECT_TIME_MS = 20_000;
 const MAX_TRACKED_RELAYS = 12;
 const UNCERTAIN_RELAY_MS = 60_000;
 
@@ -23,6 +24,7 @@ interface Relay extends MoqRelayRecord {
 interface Viewer {
   session: ActiveParticipantSession;
   token: MoqConnectionToken;
+  late: boolean;
 }
 
 interface Share {
@@ -32,7 +34,10 @@ interface Share {
   grant: number;
   expiresAt: number;
   publisher?: MoqConnectionToken;
+  available: MoqConnectionToken[];
+  serverViewerUrl?: string;
   viewers: Map<string, Viewer>;
+  transports: Map<string, AbortController>;
   ready: boolean;
 }
 
@@ -69,14 +74,17 @@ export class CloudflareMoqService {
       if (grant === null) throw domainError('SHARE_NOT_AUTHORIZED');
       const api = this.api();
       const existing = this.current(slug);
-      if (existing?.publisher && existing.publisher.expiresAt > Date.now()) return this.connection(existing, existing.publisher);
+      if (existing?.publisher && existing.publisher.expiresAt > Date.now()) {
+        if (!this.isOwner(existing, owner, existing.metadata.shareId)) throw domainError('SHARE_NOT_AUTHORIZED');
+        return this.connection(existing, existing.publisher);
+      }
       if (existing) await this.withdraw(slug, existing);
       if (this.shares.size + this.retired.size >= MAX_TRACKED_RELAYS) throw domainError('MEDIA_SERVICE_UNAVAILABLE');
       const shareId = randomUUID();
       const share: Share = {
-        metadata: { shareId, namespace: 'screen.hang', sharerIdentity: owner.identity, sharerName: owner.nickname },
+        metadata: { shareId, namespace: 'screen-' + shareId + '.hang', sharerIdentity: owner.identity, sharerName: owner.nickname },
         relay: { name: 'meeting-screen-' + shareId, createdAt: Date.now() },
-        owner, grant, expiresAt: Date.now() + SETUP_LEASE_MS, viewers: new Map(), ready: false
+        owner, grant, expiresAt: Date.now() + SETUP_LEASE_MS, available: [], viewers: new Map(), transports: new Map(), ready: false
       };
       this.assertActive(slug, owner);
       if (this.dependencies.participants.getShareGrantGeneration(slug, owner.identity) !== grant) {
@@ -85,7 +93,9 @@ export class CloudflareMoqService {
       this.dependencies.journal?.save(share.relay);
       this.shares.set(slug, share);
       try {
-        share.relay.id = await api.createRelay(share.relay.name);
+        const created = await api.createRelay(share.relay.name);
+        share.relay.id = created.id;
+        share.serverViewerUrl = created.serverViewerUrl;
       } catch (error) {
         if (this.shares.get(slug) === share) this.shares.delete(slug);
         if (error instanceof CloudflareMoqRequestError && error.definitivelyRejected) this.dependencies.journal?.forget(share.relay.name);
@@ -98,7 +108,23 @@ export class CloudflareMoqService {
         this.assertCurrent(slug, share);
         const token = await api.createToken(share.relay.id, 'publisher', Date.now() + TOKEN_TTL_MS);
         this.assertCurrent(slug, share);
-        if (token.expiresAt <= Date.now()) throw new CloudflareMoqRequestError();
+        // In production, a token added after the first media connection could
+        // complete HTTP/3 but be rejected at SETUP on that edge. Provision
+        // the audience before letting the publisher connect. Wait out all
+        // concurrent writes so cleanup cannot race an outstanding create.
+        const relayId = share.relay.id;
+        const expiresAt = Date.now() + TOKEN_TTL_MS;
+        const slots = await Promise.allSettled(Array.from({ length: MAX_VIEWER_TOKENS },
+          () => api.createToken(relayId, 'viewer', expiresAt)));
+        this.assertCurrent(slug, share);
+        const ids = new Set([token.jti]);
+        for (const slot of slots) {
+          if (slot.status !== 'fulfilled' || slot.value.expiresAt <= Date.now() + MIN_CONNECT_TIME_MS
+            || ids.has(slot.value.jti)) continue;
+          ids.add(slot.value.jti);
+          share.available.push(slot.value);
+        }
+        if (!share.available.length || token.expiresAt <= Date.now() + MIN_CONNECT_TIME_MS) throw new CloudflareMoqRequestError();
         share.publisher = token;
         // The browser's time to connect starts after the management requests finish.
         share.expiresAt = Date.now() + SETUP_LEASE_MS;
@@ -134,12 +160,18 @@ export class CloudflareMoqService {
       }
       const api = this.api();
       const previous = share.viewers.get(owner.identity);
-      if (previous?.session.tokenHash === owner.tokenHash && previous.token.expiresAt > Date.now()) {
+      if (previous?.session.tokenHash === owner.tokenHash && previous.token.expiresAt > Date.now() + MIN_CONNECT_TIME_MS) {
         return this.connection(share, previous.token);
       }
       if (!previous && share.viewers.size >= MAX_VIEWER_TOKENS) throw domainError('MEETING_FULL');
-      if (previous) {
-        try { await api.deleteToken(share.relay.id, previous.token.jti); }
+      const reserved = previous ? undefined : share.available.shift();
+      if (reserved && reserved.expiresAt > Date.now() + MIN_CONNECT_TIME_MS) {
+        share.viewers.set(owner.identity, { session: owner, token: reserved, late: false });
+        return this.connection(share, reserved);
+      }
+      const spent = previous?.token ?? reserved;
+      if (spent) {
+        try { await api.deleteToken(share.relay.id, spent.jti); }
         catch { throw domainError('MEDIA_SERVICE_UNAVAILABLE'); }
       }
       this.assertCurrent(slug, share);
@@ -163,9 +195,41 @@ export class CloudflareMoqService {
         catch { await this.withdraw(slug, share); }
         throw domainError('MEDIA_SERVICE_UNAVAILABLE');
       }
-      share.viewers.set(owner.identity, { session: owner, token });
+      share.viewers.set(owner.identity, { session: owner, token, late: true });
       return this.connection(share, token);
     });
+  }
+
+  // A WebSocket upgrade can only use the grant already issued by publish or
+  // subscribe. Neither the role nor the upstream address comes from the socket.
+  transportGrant(slug: string, session: ActiveParticipantSession, shareId: string) {
+    this.assertActive(slug, session);
+    const share = this.current(slug);
+    if (!share || share.metadata.shareId !== shareId) throw domainError('SHARE_NOT_AUTHORIZED');
+    const viewer = share.viewers.get(session.identity);
+    const owner = this.isOwner(share, session, shareId);
+    const grant = owner ? share.publisher
+      : share.ready && viewer?.session.tokenHash === session.tokenHash ? viewer.token : undefined;
+    if (!grant || grant.expiresAt <= Date.now()) throw domainError('SHARE_NOT_AUTHORIZED');
+    return {
+      // A late join can require a freshly minted grant after the initial
+      // five-minute batch expires. The private bridge can use the relay's
+      // original subscribe-only credential even while edges refresh.
+      url: !owner && viewer?.late && share.serverViewerUrl ? share.serverViewerUrl : grant.url,
+      attach: () => {
+        this.assertCurrent(slug, share);
+        const connection = new AbortController();
+        const prior = share.transports.get(session.identity);
+        share.transports.set(session.identity, connection);
+        prior?.abort();
+        return {
+          signal: connection.signal,
+          detach() {
+            if (share.transports.get(session.identity) === connection) share.transports.delete(session.identity);
+          }
+        };
+      }
+    };
   }
 
   async closeParticipant(slug: string, identity: string): Promise<void> {
@@ -228,6 +292,10 @@ export class CloudflareMoqService {
     if (this.shares.get(slug) === share) this.shares.delete(slug);
     share.ready = false;
     share.publisher = undefined;
+    share.available.length = 0;
+    share.serverViewerUrl = undefined;
+    for (const transport of share.transports.values()) transport.abort();
+    share.transports.clear();
     share.viewers.clear();
     // A pending create is handled by the creator when its result arrives.
     if (!share.relay.id || share.relay.removed) return;

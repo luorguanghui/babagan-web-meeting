@@ -1,4 +1,9 @@
+import type { ScreenMoqProgress } from '@meeting/contracts';
+
+export type MoqRoute = ScreenMoqProgress['route'];
+
 interface MoqPlayoutReading {
+  route?: MoqRoute;
   playoutTargetMs?: number;
   videoBacklogMs?: number;
   delayLimited?: boolean;
@@ -60,6 +65,7 @@ export function summarizeMoqStats(
   return {
     role,
     protocol: media.protocol,
+    route: media.route,
     codec: media.codec,
     width: media.width,
     height: media.height,

@@ -8,6 +8,7 @@ const desktop = [...helper, 'release.json', 'LICENSE-P2pTransport.txt', 'LICENSE
   'NOTICE-WebView2.txt', 'THIRD-PARTY-NOTICES.txt', 'Microsoft.Web.WebView2.Core.dll',
   'Microsoft.Web.WebView2.WinForms.dll', 'WebView2Loader.dll', 'Babagan.exe', 'Babagan.Uninstall.exe',
   'Babagan.Client.exe', 'Babagan.Agent.exe', 'Babagan.P2pTransport.exe', 'Babagan.SecureCapture.exe',
+  'Babagan.MoqTransport.exe', 'LICENSE-MoqTransport.txt',
   'Babagan.Service.exe', 'apps/native-capture/dist/desktop-host.js',
   ...['sender', 'receiver', 'receiver_window', 'gpu_video', 'cursor_bitmap', 'hevc_data_channel', 'rs_fec']
     .map(name => 'apps/native-capture/gstreamer/' + name + '.py')];

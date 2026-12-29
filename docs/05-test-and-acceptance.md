@@ -51,6 +51,8 @@ pnpm exec vitest run --maxWorkers=2 apps/web/src/meeting/interactive-video-playo
 & ./output/gstreamer-portable/python.exe -I -B -m unittest discover -s apps/native-capture/gstreamer -k one_track_clock_jump -k live_opus -k normal_opus -k late_audio -k future_pts
 ~~~
 
+另测 Cloudflare 路径时执行 `pnpm exec vitest run --maxWorkers=2 screen-moq cloudflare-sfu cloudflare-recovery`，在 `apps/moq-transport` 和 `apps/p2p-transport` 分别执行 `go test ./...`。Windows 客户端两端对照切换虚拟网卡前后的实际路径、播放帧和音频。确保不重新弹出屏幕选择，原有麦克风通话、停止及授权撤销不受影响。手机核对兼容轨和首帧，按[MoQ 运维说明](04-deployment-and-operations.md#cloudflare-moq-屏幕共享)核对服务器回收。
+
 逐项记录通过、失败和跳过。全量门禁和真实设备验证另行执行。近期证据见[共享声音](acceptance/meeting-audio-2026-12-16.md)和[双栈节点](acceptance/stun-routing-2026-12-16.md)。
 
 ## 3. 功能验收用例
@@ -83,7 +85,7 @@ pnpm exec vitest run --maxWorkers=2 apps/web/src/meeting/interactive-video-playo
 | AT-024 | 显式 LiveKit 和最后一位观看者退出 | 普通 P2P 启动时无需 LiveKit 屏幕轨。观看者明确选择后出现发布，最后一位离开该模式后撤轨，其他 P2P 画面和房间共享锁保留 |
 | AT-025 | Cloudflare SFU 控制面 | 未配置时界面提示不可用。直连及网关各按实际部署方式验收，网关缺少配套令牌应失败。配置存在时冒烟验证 API 鉴权及 SFU 能力 |
 | AT-026 | Cloudflare SFU 发布、订阅、恢复 | 共享者正常时单份上行，多个观看者分别有实际帧和可选电脑声音。故障时验证按需 coturn、SFU 重连、首帧后释放中继及旧资源回收 |
-| AT-027 | Cloudflare MoQ | 配置与运行时支持后，验证实际画面、声音、停止回收，以及参与者退出后剩余观看者的重新订阅 |
+| AT-027 | Cloudflare MoQ | 两端直连、单端或两端经会议服务器转接。核对发布确认后才允许订阅、四个独立观看授权、迟到观看、首帧与声音、连续网络变化、撤销授权与离会重建、停止后无遗留中继 |
 | AT-028 | 多观看者与上行预算 | 改变单个观看者网络并记录其预算、编码和呈现。核对设置上限、40 Mbps 预算、并行换路和第二位观看者的实际表现 |
 | AT-029 | 双端引擎和兼容回退 | Windows 原生和网页发送、Android 发送分别对 Windows 原生接收、WebView/浏览器、Android WebView 验收。使用两端统计核对实际编码、传输、解码和呈现 |
 | AT-030 | 已建立的 TURN 恢复与显式切换 | 记录丢包、媒体停滞和 ICE 失效后的重试与当前偏好。普通 TURN 故障不会创建 LiveKit 屏幕发布，显式选择 SFU 时验证实际交接 |

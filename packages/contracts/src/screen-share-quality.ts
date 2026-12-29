@@ -246,11 +246,19 @@ const CaptureSchema = Type.Object({
 }, { additionalProperties: false });
 
 export const SCREEN_SHARE_QUALITY_MAX_LINKS = 5;
+const MoqStage = textEnum('transport', 'setup', 'encoder', 'announce', 'catalog', 'frame', 'ready');
+const MoqProgressSchema = Type.Object({
+  route: textEnum('physical', 'direct', 'bridge'),
+  stage: MoqStage,
+  previousFailure: Type.Optional(MoqStage)
+}, { additionalProperties: false });
+export type ScreenMoqProgress = Static<typeof MoqProgressSchema>;
 const SampleSchema = Type.Object({
   at: Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER }),
   mode: textEnum('p2p', 'turn', 'sfu', 'cloudflare-sfu', 'cloudflare-moq', 'negotiating', 'mixed', 'waiting'),
   hidden: Type.Optional(Type.Boolean()),
   recovering: Type.Optional(Type.Boolean()),
+  moq: Type.Optional(MoqProgressSchema),
   capture: Type.Optional(CaptureSchema),
   playback: Type.Optional(Type.Object({
     renderedFps: optionalNumber(), droppedFrames: optionalNumber(),

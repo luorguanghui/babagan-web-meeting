@@ -1,9 +1,13 @@
-import type { ScreenMoqConnectionResponse } from '@meeting/contracts';
+import type { ScreenMoqConnectionResponse, ScreenMoqProgress } from '@meeting/contracts';
 import type { ScreenSharePublishOptions } from './screen-share.js';
 import type { MoqMediaReading } from './screen-moq-stats.js';
 
 /** Only local media setup failures are eligible for another transport. */
-export class MoqMediaError extends Error {}
+export class MoqMediaError extends Error {
+  constructor(message: string, readonly stage: Exclude<ScreenMoqProgress['stage'], 'ready'> = 'transport') {
+    super(message);
+  }
+}
 
 export interface MoqMediaSession {
   close(): void;
@@ -41,29 +45,44 @@ export class MoqScreenPublisher {
   async start(stream: MediaStream, options: ScreenSharePublishOptions): Promise<void> {
     const signal = this.lifetime.signal;
     try {
-      const connection = await this.api.publish(signal);
-      if (signal.aborted) {
-        await this.api.stop(connection.shareId).catch(() => undefined);
-        signal.throwIfAborted();
-      }
-      this.shareId = connection.shareId;
-      const media = await this.open(connection, stream, options, signal);
-      if (signal.aborted) {
-        media.close();
-        signal.throwIfAborted();
-      }
-      this.media = media;
-      await Promise.race([
-        this.api.ready(connection.shareId, signal),
-        media.closed.then(() => { throw new Error('MoQ media closed during publication.'); })
-      ]);
-      signal.throwIfAborted();
-      void media.closed.then(() => this.fail(), () => this.fail());
-      this.scheduleHeartbeat(heartbeatMs);
+      await this.openPublication(stream, options, signal, true);
     } catch (error) {
       await this.close();
       throw error;
     }
+  }
+
+  private async openPublication(stream: MediaStream, options: ScreenSharePublishOptions, signal: AbortSignal, retry: boolean): Promise<void> {
+    signal.throwIfAborted();
+    const connection = await this.api.publish(signal);
+    if (signal.aborted) {
+      await this.api.stop(connection.shareId).catch(() => undefined);
+      signal.throwIfAborted();
+    }
+    this.shareId = connection.shareId;
+    let media: MoqMediaSession;
+    try {
+      media = await this.open(connection, stream, options, signal);
+    } catch (error) {
+      // A live transport can still have a refused namespace. Do not send a
+      // ready heartbeat or reuse that relay when trying once more.
+      if (!retry || signal.aborted || !(error instanceof MoqMediaError) || error.stage !== 'announce') throw error;
+      this.shareId = undefined;
+      await this.api.stop(connection.shareId);
+      return this.openPublication(stream, options, signal, false);
+    }
+    if (signal.aborted) {
+      media.close();
+      signal.throwIfAborted();
+    }
+    this.media = media;
+    await Promise.race([
+      this.api.ready(connection.shareId, signal),
+      media.closed.then(() => { throw new Error('MoQ media closed during publication.'); })
+    ]);
+    signal.throwIfAborted();
+    void media.closed.then(() => this.fail(), () => this.fail());
+    this.scheduleHeartbeat(heartbeatMs);
   }
 
   getStatsSession(): MoqMediaSession | undefined {

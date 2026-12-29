@@ -211,7 +211,8 @@ Web、API 和原生采集助手共同使用[共享契约](../packages/contracts/
 以 `/api/v1/meetings/:slug` 为前缀。两条路径均有 GET 状态、POST `/publish` 和 POST `/subscribe`。发布与订阅分别校验当前共享权限和参会身份。
 
 - [Cloudflare SFU](../apps/api/src/http/routes/screen-sfu.ts) 使用 `/screen-sfu`，另有 POST `/publish/ready`、PUT `/sessions/:sessionId/answer` 和 DELETE `/sessions/:sessionId`。
-- [Cloudflare MoQ](../apps/api/src/http/routes/screen-moq.ts) 使用 `/screen-moq`，通过 PUT 或 DELETE `/publications/:shareId` 管理发布。
+- [Cloudflare MoQ](../apps/api/src/http/routes/screen-moq.ts) 使用 `/screen-moq`，通过 PUT 或 DELETE `/publications/:shareId` 管理发布。媒体连接建立前先准备发布令牌和最多四张独立的只读令牌，按参会者会话分配。只有在收到当前发布名称的 `REQUEST_OK` 之后才发送首次 PUT。名称被拒绝或确认超时会撤回旧中继，最多换一个新中继重试启动。
+- GET `/screen-moq/publications/:shareId/transport` 只接受同源 WebSocket 升级、参会者 Cookie 和 `qmux-02.moqt-18` 子协议。必须先通过发布或订阅鉴权，API 自行选择凭据。每个已授权会话至多保留一条转接，替换连接和撤回共享都会关闭旧连接。既有 HTTP 响应格式保持不变。
 
 ## 5. LiveKit 权限
 
@@ -266,6 +267,7 @@ Web、API 和原生采集助手共同使用[共享契约](../packages/contracts/
 - 普通 P2P 对每名观看者独立协商连接，经直连或 coturn 承载。获取到的屏幕音频与视频共用该观看者的媒体会话。Windows 可经原生采集、NVENC 和 GStreamer RTP 发送或接收，浏览器/WebView 和旧编码兼容分支按能力及协商结果选择。
 - LiveKit 屏幕在至少一名观看者明确选择 SFU 时建立，最后一名退出该模式后撤轨。普通 P2P 故障按原偏好恢复。新路径具备画面证据后才完成受支持的并行交接。
 - 已配置的 Cloudflare SFU/MoQ 是共享端发布选项。Cloudflare SFU 正常时单份上行，短期恢复可为受影响的观看者提供 coturn 中继，待恢复源重新呈现后释放。
+- MoQ 自动编码首选 H.264，兼容轨按需提供最多 1280×720 像素的 VP8。接收端按已授权的名称直接订阅目录，对长时间无首帧或持续解码积压的观看端单独切换兼容轨。系统声音先在本地取一次 Opus 编码输出，以免首帧更新音频描述时触发重复订阅。质量采样的可选 `moq` 字段仅记录路径、当前阶段和前次失败阶段。
 
 **码率**：
 

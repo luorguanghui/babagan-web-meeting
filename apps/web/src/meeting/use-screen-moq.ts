@@ -1,4 +1,4 @@
-import type { ScreenMoqPublication } from '@meeting/contracts';
+import type { ScreenMoqProgress, ScreenMoqPublication } from '@meeting/contracts';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ApiRequestError } from '../api/client.js';
 import { createScreenMoqApi } from './screen-moq-api.js';
@@ -12,6 +12,9 @@ const pollMs = 2_500;
 export function useScreenMoq(slug: string, identity: string, enabled: boolean) {
   const api = useMemo(() => createScreenMoqApi(slug), [slug]);
   const publisher = useRef<MoqScreenPublisher | undefined>(undefined);
+  const progress = useRef<{ sender?: ScreenMoqProgress; viewer?: ScreenMoqProgress }>({});
+  const getProgress = useCallback((role: 'sender' | 'viewer') => progress.current[role], []);
+  const cancelRecovery = useRef<(() => void) | undefined>(undefined);
   const closingPublisher = useRef<Promise<void> | undefined>(undefined);
   const [available, setAvailable] = useState(false);
   const [publication, setPublication] = useState<ScreenMoqPublication | null>(null);
@@ -31,6 +34,8 @@ export function useScreenMoq(slug: string, identity: string, enabled: boolean) {
     const prior = publisher.current;
     if (!prior) return closingPublisher.current ?? Promise.resolve();
     publisher.current = undefined;
+    progress.current.sender = undefined;
+    cancelRecovery.current?.();
     setPublisherRecovering(false);
     const closing = prior.close().finally(() => {
       if (closingPublisher.current === closing) closingPublisher.current = undefined;
@@ -78,6 +83,7 @@ export function useScreenMoq(slug: string, identity: string, enabled: boolean) {
   const shareId = remote?.shareId;
   useEffect(() => {
     setSource(undefined);
+    progress.current.viewer = undefined;
     setViewerFailure(undefined);
     if (!shareId) return;
     if (!supportsMoqSubscriber()) {
@@ -101,7 +107,9 @@ export function useScreenMoq(slug: string, identity: string, enabled: boolean) {
       const connection = await api.subscribe(shareId, signal);
       signal.throwIfAborted();
       authorized = true;
-      const session = await loaded.openMoqSubscriber(connection, signal);
+      const session = await loaded.openMoqSubscriber({ ...connection, slug, report: next => {
+        if (!signal.aborted) progress.current.viewer = next;
+      } }, signal);
       if (signal.aborted) { session.close(); return; }
       media = session;
       viewerMedia.current = session;
@@ -129,17 +137,29 @@ export function useScreenMoq(slug: string, identity: string, enabled: boolean) {
       clearTimeout(timer);
       closeMedia();
     };
-  }, [api, shareId]);
+  }, [api, shareId, slug]);
 
   const publish = useCallback(async (stream: MediaStream, options: ScreenSharePublishOptions,
     fallback?: () => Promise<void>) => {
     setPublisherFailed(false);
     let lastRecoveryAt = -Infinity;
+    let recentRestarts = 0;
+    const backoff = (ms: number) => new Promise<void>(resolve => {
+      const finish = () => {
+        clearTimeout(timer);
+        if (cancelRecovery.current === finish) cancelRecovery.current = undefined;
+        resolve();
+      };
+      const timer = setTimeout(finish, ms);
+      cancelRecovery.current = finish;
+    });
     const createPublisher = (): MoqScreenPublisher => {
       const owner = new MoqScreenPublisher(api, async (connection, source, configuration, signal) => {
         const { openMoqPublisher } = await import('./screen-moq-media.js');
         signal.throwIfAborted();
-        return openMoqPublisher(connection, source, configuration, signal);
+        return openMoqPublisher({ ...connection, slug, report: next => {
+          if (!signal.aborted && publisher.current === owner) progress.current.sender = next;
+        } }, source, configuration, signal);
       }, () => { void recover(owner); });
       return owner;
     };
@@ -156,25 +176,36 @@ export function useScreenMoq(slug: string, identity: string, enabled: boolean) {
     }
     async function recover(owner: MoqScreenPublisher) {
       if (publisher.current !== owner) return;
-      if (Date.now() - lastRecoveryAt < 30_000) {
-        setPublisherFailed(true);
-        return;
-      }
-      lastRecoveryAt = Date.now();
+      // Two consecutive network changes or viewer departures can both
+      // retire a relay. A successful replacement is still a live share.
+      const now = Date.now();
+      recentRestarts = now - lastRecoveryAt < 30_000 ? recentRestarts + 1 : 0;
+      lastRecoveryAt = now;
       setPublisherRecovering(true);
       await owner.close();
-      if (publisher.current !== owner) return;
-      const replacement = createPublisher();
-      try {
-        await start(replacement);
-      } catch {
-        if (publisher.current === replacement) setPublisherFailed(true);
-      } finally {
-        if (publisher.current === replacement) setPublisherRecovering(false);
+      for (let retry = 0; publisher.current === owner; retry++) {
+        const attempts = recentRestarts + retry;
+        if (attempts) await backoff(Math.min(500 * 2 ** Math.min(attempts - 1, 4), 6_000));
+        if (publisher.current !== owner) return;
+        owner = createPublisher();
+        try {
+          await start(owner);
+          if (publisher.current === owner) setPublisherRecovering(false);
+          return;
+        } catch (error) {
+          if (publisher.current !== owner) return;
+          // Never use a replacement transport to bypass a denied grant.
+          const transient = error instanceof TypeError || (error instanceof DOMException && error.name === 'TimeoutError')
+            || (error instanceof ApiRequestError && error.status >= 500);
+          if (transient && retry < 3) continue;
+          setPublisherFailed(true);
+          setPublisherRecovering(false);
+          return;
+        }
       }
     }
     await start(createPublisher());
-  }, [api]);
+  }, [api, slug]);
 
   const clearPublisherError = useCallback(() => setPublisherFailed(false), []);
   const getStatsSession = useCallback((role: 'sender' | 'viewer') =>
@@ -186,6 +217,7 @@ export function useScreenMoq(slug: string, identity: string, enabled: boolean) {
     stream: source?.shareId === shareId ? source?.stream : undefined,
     viewerError: viewerFailure?.shareId === shareId ? viewerFailure?.error : undefined,
     getStatsSession,
+    getProgress,
     publisherFailed,
     publisherRecovering,
     clearPublisherError,

@@ -10,6 +10,8 @@ export function isTerminalCloudflareError(error: unknown): boolean {
   return error instanceof ApiRequestError && [401, 403, 404, 410].includes(error.status);
 }
 
+export class SfuRouteUnavailable extends Error {}
+
 /** One allocation at a time; recovery never stops the original screen capture. */
 export class CloudflareScreenRecovery {
   private session?: Session;
@@ -28,9 +30,10 @@ export class CloudflareScreenRecovery {
     received?: number; lost?: number; sparseHealthy: boolean };
   private relayingSlowPlayback = false;
   private androidFallback = false;
+  private physicalSfu = true;
 
   constructor(private readonly deps: {
-    createSession(onStream: (stream: MediaStream) => void, onError: (error: unknown) => void): Session;
+    createSession(onStream: (stream: MediaStream) => void, onError: (error: unknown) => void, physicalSfu: boolean): Session;
     onStream?(stream: MediaStream): void;
     onError?(error: unknown): void;
     onRecovering?(recovering: boolean): void;
@@ -142,7 +145,7 @@ export class CloudflareScreenRecovery {
       this.displayedStream = stream;
       this.deps.onStream?.(stream);
       this.deps.onRecovering?.(false);
-    }, error => this.fail(generation, error));
+    }, error => this.fail(generation, error), this.physicalSfu);
     this.session = session;
     try {
       await this.operation!(session);
@@ -170,6 +173,7 @@ export class CloudflareScreenRecovery {
   private fail(generation: number, error: unknown): void {
     if (!this.current(generation)) return;
     if (!this.publisher && this.session?.usedAndroidReceiver) this.androidFallback = true;
+    if (error instanceof SfuRouteUnavailable) this.physicalSfu = false;
     this.generation++; // Invalidate duplicate errors and late stream callbacks immediately.
     this.displayedStream = undefined;
     this.confirmed = false;
