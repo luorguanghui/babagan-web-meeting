@@ -19,6 +19,52 @@ function setup(failure?: Error) {
 }
 afterEach(() => vi.useRealTimers());
 describe('Cloudflare automatic recovery', () => {
+  it('keeps a first-frame deadline after unmute, and ignores confirmation for an old stream', async () => {
+    vi.useFakeTimers();
+    const f = setup();
+    await f.recovery.subscribe(publication);
+    const first = {} as MediaStream, next = {} as MediaStream;
+    f.sessions[0].onStream(first);
+    expect(f.stream).toHaveBeenCalledWith(first);
+    await vi.advanceTimersByTimeAsync(12_500);
+    expect(f.sessions).toHaveLength(2);
+    f.sessions[1].onStream(next);
+    f.recovery.confirmPlayback(first);
+    await vi.advanceTimersByTimeAsync(12_999);
+    expect(f.sessions).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(f.sessions).toHaveLength(3);
+    const current = {} as MediaStream;
+    f.sessions[2].onStream(current);
+    f.recovery.confirmPlayback(current);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(f.sessions).toHaveLength(3);
+    await f.recovery.close();
+  });
+  it('detects a browser decoder stuck on ongoing screen traffic without treating static content as loss', async () => {
+    vi.useFakeTimers();
+    const f = setup();
+    await f.recovery.subscribe(publication);
+    const session = f.sessions[0], key = {};
+    const stream = {} as MediaStream;
+    session.onStream(stream);
+    f.recovery.confirmPlayback(stream);
+    const sample = async (framesDecoded: number, packetsReceived: number, ssrc = 1) => {
+      const report = new Map([['v', { id: 'v', ssrc, type: 'inbound-rtp', kind: 'video', framesDecoded, packetsReceived, nackCount: 0 }]]);
+      Object.assign(session, { getQualitySource: async () => ({ key, transport: 'cloudflare-sfu', report }) });
+      await f.recovery.getQualitySource();
+      await vi.advanceTimersByTimeAsync(6000);
+    };
+    await sample(4, 20);
+    await sample(4, 40);
+    await sample(4, 1400, 2);
+    expect(f.recovering).not.toHaveBeenCalledWith(true);
+    await sample(4, 2800, 2);
+    expect(f.recovering).toHaveBeenLastCalledWith(true);
+    await sample(270, 4800, 2);
+    expect(f.recovering).toHaveBeenLastCalledWith(false);
+    await f.recovery.close();
+  });
   it('uses browser playback on the next Android attempt if the native decoder never shows a frame', async () => {
     vi.useFakeTimers();
     const f = setup();
@@ -35,7 +81,9 @@ describe('Cloudflare automatic recovery', () => {
     vi.useFakeTimers();
     const f = setup(); await f.recovery.subscribe(publication);
     const [session] = f.sessions;
-    session.onStream({} as MediaStream);
+    const stream = {} as MediaStream;
+    session.onStream(stream);
+    f.recovery.confirmPlayback(stream);
     const key = Object.create(NativeScreenPeer.prototype);
     const sample = async (framesDecoded: number, packetsReceived: number, nackCount: number) => {
       const report = new Map([['v', { id: 'v', type: 'inbound-rtp', kind: 'video', framesDecoded, packetsReceived, nackCount }]]);
@@ -52,6 +100,30 @@ describe('Cloudflare automatic recovery', () => {
     await sample(497, 7000, 166);
     expect(f.recovering).toHaveBeenLastCalledWith(false);
     expect(f.sessions).toHaveLength(1); expect(session.close).not.toHaveBeenCalled();
+    await f.recovery.close();
+  });
+  it('releases a temporary relay after two clean low-motion windows but never on a motionless counter', async () => {
+    vi.useFakeTimers();
+    const f = setup();
+    await f.recovery.subscribe(publication);
+    const session = f.sessions[0], stream = {} as MediaStream;
+    session.onStream(stream);
+    f.recovery.confirmPlayback(stream);
+    const sample = async (frames: number, packets: number, nacks: number) => {
+      const video = { id: 'v', type: 'inbound-rtp', kind: 'video', ssrc: 5, framesDecoded: frames,
+        framesReceived: frames, packetsReceived: packets, packetsLost: 15, nackCount: nacks };
+      Object.assign(session, { getStatsReport: async () => new Map([['v', video]]) });
+      await f.recovery.getQualitySource();
+      await vi.advanceTimersByTimeAsync(6000);
+    };
+    await sample(10, 20, 0);
+    await sample(12, 3020, 80);
+    await sample(12, 3020, 80);
+    await sample(12, 3020, 80);
+    await sample(15, 3060, 80);
+    expect(f.recovering).toHaveBeenLastCalledWith(true);
+    await sample(18, 3100, 80);
+    expect(f.recovering).toHaveBeenLastCalledWith(false);
     await f.recovery.close();
   });
   it('backs off repeated transient publish failures to a ten-second ceiling', async () => {

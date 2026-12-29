@@ -519,6 +519,29 @@ describe('remote-control viewer lease', () => {
     } finally { dispose(); }
   });
 
+  it.each([false, true])('settles the latest position even if motion starts blocked and reliable traffic is pending = %s', busy => {
+    const motion = new Channel();
+    const { channel, viewer, dispose, inputs } = activeViewer(motion);
+    try {
+      motion.bufferedAmount = motion.bufferedAmountLowThreshold + 1;
+      if (busy) channel.bufferedAmount = 128;
+      viewer.sendInput({ kind: 'move', x: 100, y: 200 });
+      vi.advanceTimersByTime(20);
+      viewer.sendInput({ kind: 'move', x: 400, y: 300 });
+      vi.advanceTimersByTime(30);
+      if (busy) {
+        expect(inputs()).toEqual([]);
+        channel.drain();
+      }
+      expect(inputs()).toEqual([{ kind: 'move', x: 400, y: 300 }]);
+      motion.drain();
+      channel.drain();
+      vi.advanceTimersByTime(150);
+      expect(motion.sent).toHaveLength(0);
+      expect(inputs()).toHaveLength(1);
+    } finally { dispose(); }
+  });
+
   it('sends one reliable final position after a burst of best-effort movements', () => {
     const motion = new Channel();
     const { viewer, dispose, inputs } = activeViewer(motion);
@@ -529,6 +552,27 @@ describe('remote-control viewer lease', () => {
       expect(inputs()).toEqual([]);
       vi.advanceTimersByTime(100);
       expect(inputs()).toEqual([{ kind: 'move', x: 300, y: 400 }]);
+    } finally { dispose(); }
+  });
+
+  it('does not replay a blocked final position into the next grant', () => {
+    const motion = new Channel();
+    const { channel, viewer, dispose, inputs, id } = activeViewer(motion);
+    try {
+      motion.bufferedAmount = motion.bufferedAmountLowThreshold + 1;
+      viewer.sendInput({ kind: 'move', x: 400, y: 300 });
+      channel.receive({ type: 'ended', id, reason: 'ended' });
+      channel.drain();
+      viewer.request();
+      const nextId = (channel.sent.at(-1) as { id: string }).id;
+      expect(nextId).not.toBe(id);
+      channel.receive({ type: 'granted', id: nextId });
+      expect(viewer.getSnapshot()?.phase).toBe('active');
+      channel.drain();
+      vi.advanceTimersByTime(100);
+      motion.drain();
+      expect(motion.sent).toEqual([]);
+      expect(inputs()).toEqual([]);
     } finally { dispose(); }
   });
 

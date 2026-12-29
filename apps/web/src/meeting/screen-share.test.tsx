@@ -1977,7 +1977,9 @@ describe('P2P-first screen sharing in the room', () => {
     expect(screen.queryByLabelText("Ben's shared screen")).not.toBeInTheDocument();
     act(() => { track.muted = false; track.dispatchEvent(new Event('unmute')); });
     expect(screen.queryByText('Now sharing: Ben')).not.toBeInTheDocument();
-    const video = await screen.findByLabelText("Ben's shared screen"); act(() => video.dispatchEvent(new Event('playing')));
+    const video = await screen.findByLabelText("Ben's shared screen");
+    Object.defineProperties(video, { paused: { value: false }, readyState: { value: HTMLMediaElement.HAVE_CURRENT_DATA } });
+    fireEvent.playing(video);
     expect(screen.getByText('Now sharing: Ben')).toBeVisible();
     act(() => signaling.peerLeft('Ben'));
     act(() => signaling.peerJoined({ identity: 'Ben', nickname: 'Ben' }));
@@ -2044,6 +2046,9 @@ describe('P2P-first screen sharing in the room', () => {
     fireEvent.loadedMetadata(document.querySelector('[data-stage-probe]')!);
     expect(relay.closed).toBe(false);
     fireEvent.playing(document.querySelector('[data-stage-probe]')!);
+    expect(relay.closed).toBe(false); // A hidden probe is not the visible player.
+    Object.defineProperties(video, { paused: { value: false }, readyState: { value: HTMLMediaElement.HAVE_CURRENT_DATA } });
+    fireEvent.playing(video);
     await waitFor(() => expect(relay.closed).toBe(true));
     expect(signaling.client.sendScreenTransport).toHaveBeenLastCalledWith('sfu');
     expect(window.localStorage.getItem('babagan.viewer-transport')).toBe('sfu');

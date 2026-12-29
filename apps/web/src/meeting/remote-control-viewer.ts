@@ -9,7 +9,7 @@ import { base64ToBytes, bytesToBase64, isRemoteClipboardText, isRemoteInstantCli
 
 import { RemoteInputTiming, type RemoteInputTimingSnapshot } from './remote-input-timing.js';
 
-const MOTION_SETTLE_MS = 80;
+const MOTION_SETTLE_MS = 45;
 const MOTION_BUFFER_LOW_WATER_BYTES = REMOTE_MOTION_MESSAGE_LIMIT;
 const TEXT_FOCUS_MAX_AGE_MS = 750;
 
@@ -253,8 +253,8 @@ export class RemoteControlViewer {
     const flushMove = () => {
       if (this.link !== link || channel.bufferedAmount !== 0) return;
       if (this.clearedCursorResetEpoch !== undefined) this.acknowledgeCursorReset(this.clearedCursorResetEpoch);
-      if (this.pendingMove) this.sendInput(this.pendingMove);
-      else if (this.motionSettle === undefined) this.settleMotion();
+      if (this.motionSettle === undefined) this.settleMotion();
+      else if (this.pendingMove) this.sendInput(this.pendingMove);
     };
     const flushMotion = () => {
       if (this.link !== link) return;
@@ -528,7 +528,13 @@ export class RemoteControlViewer {
     if (event.kind === 'move' && (this.dragMotionReady || this.pressedButtons.size === 0) && motion?.readyState === 'open') {
       // A native send reply can span multiple pointer updates. Keep a small
       // byte window on the unordered channel before coalescing positions.
-      if (motion.bufferedAmount > MOTION_BUFFER_LOW_WATER_BYTES) { this.pendingMove = event; return true; }
+      if (motion.bufferedAmount > MOTION_BUFFER_LOW_WATER_BYTES) {
+        this.pendingMove = event;
+        // A blocked first move has no earlier successful send to arm a
+        // fallback. Bound the wait even if more coordinates keep arriving.
+        this.scheduleSettle();
+        return true;
+      }
       const packet: RemoteMotionMessage = { type: 'motion', id, sequence: ++this.motionSequence, after: this.reliableInputs,
         x: event.x, y: event.y };
       try {
@@ -536,10 +542,8 @@ export class RemoteControlViewer {
         motion.send(JSON.stringify(packet));
         this.lastFastMove = event;
         clearTimeout(this.motionSettle);
-        this.motionSettle = setTimeout(() => {
-          this.motionSettle = undefined;
-          this.settleMotion();
-        }, MOTION_SETTLE_MS);
+        this.motionSettle = undefined;
+        this.scheduleSettle();
         return true;
       } catch { /* An unavailable optional channel falls back to the reliable input path. */ }
     }
@@ -587,6 +591,13 @@ export class RemoteControlViewer {
       }
     }
     return true;
+  }
+
+  private scheduleSettle(): void {
+    this.motionSettle ??= setTimeout(() => {
+      this.motionSettle = undefined;
+      this.settleMotion();
+    }, MOTION_SETTLE_MS);
   }
 
   private settleMotion(): void {

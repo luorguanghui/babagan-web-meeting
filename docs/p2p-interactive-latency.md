@@ -4,7 +4,7 @@
 
 | 层次 | 在 Babagan 中的接入 |
 | --- | --- |
-| 采集和输入聚合 | 绝对坐标只保留最新的一份，输入结束时用原有可靠通道补齐最后的落点。键鼠按下、释放和文本继续按可靠顺序提交。 |
+| 采集和输入聚合 | 绝对坐标只保留最新的一份。快速通道连续阻塞或移动停止约 45 ms 后，尝试通过可靠通道补齐落点。若可靠通道也忙，等它排空再补。键鼠按下、释放和文本继续按可靠顺序提交。撤销授权同时清除待发坐标。 |
 | 控制传输 | 现有 WebRTC SCTP 连接把高频移动与可靠输入分开。新端在同一次授权内可启用输入确认，主机成功提交实际键、点击或文本后才回确认。 |
 | 注入与恢复 | Windows 输入工作队列与心跳分开。授权结束时清理已按下的键鼠。重连时重新确认输入授权。已授权的个人设备在高权限采集与输入服务就绪时，可以通过 Windows 锁屏界面手动完成登录。 |
 | 采集和编码 | 原有 DXGI、D3D11、硬编码和队列控制继续负责采集编码。Windows 原生 GStreamer GCC 负责 RTP 发包，0.1.57 用高精度定时器等待既有发送时刻，并沿用 GCC 的队列和发送额度。 |
@@ -19,7 +19,7 @@ Windows 原生接收器在健康直连下可以降低等待。已授权的个人
 
 无声远控开启低延迟后，视频缓冲目标仍可能显示 160 ms，供缺包时等待补传。核对效果时同时查看“当前播放策略”和“实际播放等待时间（解码后，最近平均）”。输入确认往返需单独测量。Android 支持的原生音画组合使用单独的音视频接收器提示，优先保持授权切换前后的相位。普通浏览器由 WebRTC 管理同步。
 
-[Windows 接收端](runbooks/gstreamer-native-rtp.md#原生播放与时间戳) · [Android 拖动验收](runbooks/android-client-testing.md#会议共享音画与拖动) · [WebRTC 缓冲提示](https://w3c.github.io/webrtc-pc/#dom-rtcrtpreceiver-jitterbuffertarget)
+[Windows 接收端](runbooks/gstreamer-native-rtp.md#原生播放与时间戳) · [共享声与远控回环验收](acceptance/screen-audio-control-2026-12-29.md) · [Android 拖动验收](runbooks/android-client-testing.md#会议共享音画与拖动) · [WebRTC 缓冲提示](https://w3c.github.io/webrtc-pc/#dom-rtcrtpreceiver-jitterbuffertarget)
 
 手机点按后，Windows 只对普通桌面上确认获得焦点的标准非密码编辑控件发送软键盘提示。手机根据视口变化调整画面位置，并在键盘收起时复原。自绘控件、浏览器页面内的输入框和不支持自动唤起的 WebView 使用手动键盘入口。锁屏和游戏锁鼠时停用自动提示。
 

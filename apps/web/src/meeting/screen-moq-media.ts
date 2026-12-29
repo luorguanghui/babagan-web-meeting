@@ -1,4 +1,4 @@
-import { Connection, Origin, Path } from '@moq/net';
+import { Connection, Origin, Path, Time } from '@moq/net';
 import * as Publish from '@moq/publish';
 import * as Watch from '@moq/watch';
 import { Signal, type Getter } from '@moq/signals';
@@ -17,6 +17,8 @@ interface MediaGrant {
 
 const PROTOCOL = 'moqt-18';
 const STARTUP_TIMEOUT_MS = 12_000;
+const MAX_AUTO_DELAY_MS = 350;
+const RECOVERY_DELAY = Time.Milli(300);
 
 class MediaSession implements MoqMediaSession {
   private readonly controller = new AbortController();
@@ -225,10 +227,19 @@ export async function openMoqSubscriber(grant: MediaGrant, signal: AbortSignal):
     const canvas = document.createElement('canvas');
     const stream = canvas.captureStream();
     session.add(() => stream.getVideoTracks().forEach(track => track.stop()));
+    const delay = new Signal<Watch.Delay>('auto');
     const player = session.own(new Watch.Player({
       origin, name: Path.from(grant.namespace), catalogFormat: 'hang', canvas, enabled: true,
-      visible: 'always', volume: 0, probe: peer.probe
+      visible: 'always', volume: 0, probe: peer.probe, delay
     }));
+    // A rendition's historic peak can keep auto several seconds behind
+    // live. Cap the shared audio/video clock once per subscription. Changing
+    // this input on every sample would repeatedly restart audio decoding.
+    const limitDelay = (ms: number) => {
+      if (ms > MAX_AUTO_DELAY_MS && delay.peek() === 'auto') delay.set(RECOVERY_DELAY);
+    };
+    session.add(player.sync.out.delay.subscribe(limitDelay));
+    limitDelay(player.sync.out.delay.peek());
     // The existing meeting player owns volume and playback controls. Route the
     // decoded audio into that same MediaStream without sending sound to speakers twice.
     attachSystemAudio(session, player.audio.out.root, stream);
@@ -239,7 +250,13 @@ export async function openMoqSubscriber(grant: MediaGrant, signal: AbortSignal):
         const config = player.video.source.out.config.peek();
         const display = player.video.out.display.peek();
         const video = player.video.out.stats.peek();
+        const rendered = player.renderer.out.timestamp.peek();
+        const latest = player.video.out.buffered.peek().at(-1)?.end;
         return {
+          playoutTargetMs: player.sync.out.delay.peek(),
+          delayLimited: delay.peek() !== 'auto',
+          // Same video timeline, excluding independent audio progress on a static screen.
+          videoBacklogMs: latest !== undefined && rendered !== undefined ? Math.max(0, Math.round(latest - rendered)) : undefined,
           codec: config?.codec,
           width: display?.width ?? config?.codedWidth,
           height: display?.height ?? config?.codedHeight,

@@ -10,14 +10,16 @@ from time import perf_counter_ns
 if __name__ == '__main__' and sys.flags.isolated:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from sender import (CONTROL_LABEL, MOTION_LABEL, MAX_COMMAND_BYTES, MAX_REMOTE_CONTROL_MESSAGE_LENGTH,
-                    MAX_REMOTE_MOTION_MESSAGE_LENGTH, TWCC_URI, configure_ice_servers, load_gstreamer, should_publish_local_candidate)
+from sender import (CONTROL_LABEL, MOTION_LABEL, INITIAL_PROBE_BITRATE, MAX_COMMAND_BYTES, MAX_REMOTE_CONTROL_MESSAGE_LENGTH,
+                    MAX_REMOTE_MOTION_MESSAGE_LENGTH, TWCC_URI, add_opus_red, configure_ice_servers, has_opus_red,
+                    load_gstreamer, should_publish_local_candidate)
 from receiver_window import CURSORS, ReceiverWindow
 import rs_fec
 
 
 TWCC_FEEDBACK_INTERVAL_MS = 250
 RTCP_REPORT_INTERVAL_MS = 55
+RTCP_STARTUP_MS = 5_000
 PLAYOUT_LATENCY_MS = 100
 CONTROL_REORDER_MS = 45
 CONTROL_REPAIR_MS = 80
@@ -25,6 +27,9 @@ CONTROL_REPAIR_MS = 80
 # deadline, a 20 ms lookahead packet and device scheduling even during input.
 CONTROL_REPAIR_PRESENT_MS = 16
 CONTROL_AUDIO_PRESENT_MS = 80
+# Native low-delay Opus has no in-band FEC lookahead. Keep the whole
+# reordering window and a further packet for device scheduling.
+CONTROL_RED_AUDIO_MS = CONTROL_REORDER_MS + 20
 # Repair deadlines and presentation waits share the same timeline. Never
 # add the two budgets together. The queue holds the longest wait plus 30 ms.
 VIEW_REPAIR_MS = 208
@@ -177,6 +182,7 @@ class VideoPlayoutClock:
         self.audio_lead = 0
         self.scheduled_lead = 0
         self.controlling = False
+        self.control_audio_ms = CONTROL_AUDIO_PRESENT_MS
         self.paired_limit_ms = MAX_VIDEO_CLOCK_WAIT_MS
         self.wait_limit_ms = MAX_VIDEO_CLOCK_WAIT_MS
         self.decoded_lead = None
@@ -267,7 +273,7 @@ class VideoPlayoutClock:
         offset = self.applied_offset if self.refill_target is None else self.refill_target
         # A video backlog or a switch between immediate display and repair
         # must not advance the audio device's write position.
-        limit = (CONTROL_AUDIO_PRESENT_MS if self.controlling else self.wait_limit_ms) * gst.MSECOND
+        limit = (self.control_audio_ms if self.controlling else self.wait_limit_ms) * gst.MSECOND
         if self.controlling or (not self.shared_discontinuity()
                                 and abs(self.scheduled_lead - self.audio_lead) > 20 * gst.MSECOND):
             offset = min(0, limit - latency - self.audio_lead)
@@ -524,6 +530,10 @@ class SfuPlayout:
 
 class Receiver:
     sfu_playout = None
+    audio_red_offered = False
+    audio_red_recovered = 0
+    native_lowdelay = False
+    feedback_timer = None
     audio_input_queue = None
     viewing_repair = False
     control_rtp_repair = False
@@ -574,8 +584,7 @@ class Receiver:
         rtpbin.connect('new-jitterbuffer', self.on_jitterbuffer)
         self.fec_offered = False
         self.fec_decoder = None
-        if self.gst.ElementFactory.find(rs_fec.ELEMENT) is not None:
-            self.peer.connect('deep-element-added', self.on_aux_receiver_added)
+        self.peer.connect('deep-element-added', self.on_aux_receiver_added)
 
         self.channels = {}
         self.video = None
@@ -664,6 +673,8 @@ class Receiver:
         if status != self.sdp.SDPResult.OK:
             raise ValueError('Invalid receiver SDP text')
         if sdp_type == self.webrtc.WebRTCSDPType.OFFER:
+            self.audio_red_offered = (self.sfu_playout is None and has_opus_red(text, offer=True)
+                                      and self.gst.ElementFactory.find('rtpreddec') is not None)
             self.fec_offered = rs_fec.has_fec(text) and self.gst.ElementFactory.find(rs_fec.ELEMENT) is not None
             self.configure_video_preferences(message)
         self.promise(action, self.webrtc.WebRTCSessionDescription.new(sdp_type, message))
@@ -720,6 +731,10 @@ class Receiver:
         raise ValueError('The offer has no video track')
 
     def on_aux_receiver_added(self, _peer, _parent, element):
+        if self.audio_red_offered and (factory := element.get_factory()) and factory.get_name() == 'rtpreddec':
+            flag = self.gst.BufferFlags(int(self.rtp.RTPBufferFlags.REDUNDANT))
+            element.get_static_pad('src').add_probe(self.gst.PadProbeType.BUFFER, self.restore_opus, flag)
+            return
         if not self.fec_offered or self.fec_decoder is not None or not isinstance(element, self.gst.Bin):
             return
         if not any(child.get_factory() and child.get_factory().get_name() == 'rtprtxreceive'
@@ -745,6 +760,19 @@ class Receiver:
         source.set_target(original)
         decoder.set_state(self.gst.State.NULL)
         element.remove(decoder)
+
+    def restore_opus(self, _pad, info, redundant):
+        # 1.28's rtpstorage consumes buffers marked REDUNDANT. rtpreddec has
+        # already reconstructed the missing Opus sequence and sample timestamp.
+        # Let the regular jitter buffer decide whether it is still in time.
+        buf = info.get_buffer()
+        if (buf.has_flags(redundant) and buf.get_size() >= 12 and buf.extract_dup(1, 1)[0] & 127 == 111
+                and (self.audio_ssrc is None or int.from_bytes(buf.extract_dup(8, 4), 'big') == self.audio_ssrc)):
+            restored = buf.copy_deep()
+            restored.unset_flags(redundant)
+            info.set_buffer(restored)
+            self.audio_red_recovered += 1
+        return self.gst.PadProbeReturn.OK
 
     def on_pad_added(self, _peer, pad):
         caps = pad.get_current_caps()
@@ -888,7 +916,11 @@ class Receiver:
         self.audio_input_queue.connect('overrun', self.on_audio_overrun)
         self.audio_decoder = self.make('opusdec')
         self.audio_decoder.set_property('plc', True)
-        self.audio_decoder.set_property('use-inband-fec', True)
+        # The project GPU sender uses restricted-lowdelay Opus. Its missing
+        # packets are restored before the decoder. Other senders can still
+        # carry Opus in-band FEC, including browsers offering RED.
+        self.native_lowdelay = self.audio_red_offered and self.fec_offered
+        self.audio_decoder.set_property('use-inband-fec', not self.native_lowdelay)
         # Audio may arrive after a video-only session entered immediate mode.
         self.configure_video_playout()
         self.link_track(pad, [self.audio_input_queue, self.make('rtpopusdepay'), self.audio_decoder,
@@ -922,6 +954,19 @@ class Receiver:
         session = rtpbin.emit('get-internal-session', session_index)
         interval = TWCC_FEEDBACK_INTERVAL_MS * self.gst.MSECOND
         if session is not None:
+            # Before the first rate samples, the default 64 kbps RTP estimate
+            # can delay RTCP feedback for seconds. Seed only the receiver's
+            # report scheduler, once for the bundle. Keep media pacing intact.
+            if not self.sfu_playout and not self.jitter and session.get_property('bandwidth') == 0:
+                session.set_property('bandwidth', float(INITIAL_PROBE_BITRATE))
+
+                def restore_bandwidth():
+                    self.feedback_timer = None
+                    if session.get_property('bandwidth') == INITIAL_PROBE_BITRATE:
+                        session.set_property('bandwidth', 0.0)
+                    return False
+
+                self.feedback_timer = self.glib.timeout_add(RTCP_STARTUP_MS, restore_bandwidth)
             if session.get_property('twcc-feedback-interval') != interval:
                 session.set_property('twcc-feedback-interval', interval)
             # AVPF can defer a NACK until the next regular RTCP report.
@@ -961,6 +1006,7 @@ class Receiver:
             return
         if self.remote_control_active:
             limit = 0 if self.interactive_playout else CONTROL_REPAIR_PRESENT_MS
+        self.video_clock.control_audio_ms = CONTROL_RED_AUDIO_MS if self.native_lowdelay else CONTROL_AUDIO_PRESENT_MS
         self.video_clock.set_paired_mode(self.audio_output, limit, self.remote_control_active)
 
     def configure_video_playout(self):
@@ -1081,13 +1127,10 @@ class Receiver:
         if self.audio_output is not None and audio_entry is not None:
             audio_jitter = audio_entry[0]
             audio_jitter.set_property('do-lost', True)
-            # A burst beyond the jitter deadline can reset the Opus PTS even
-            # with no sequence gap. Use the normal viewing budget, never the
-            # extended video RTX wait. Keep control and adaptive SFU deadlines.
-            # During control, leave burst eviction to the bounded downstream
-            # queue. A hard 45 ms cap here can discard valid reordered packets
-            # without ever sending a gap event to the Opus decoder.
-            audio_jitter.set_property('drop-on-latency', not self.remote_control_active)
+            # A hard cap here can discard a pending loss event or repaired
+            # packet and leave a PCM hole. Keep the original loss deadline
+            # and let the bounded, leaky audio input queue handle overload.
+            audio_jitter.set_property('drop-on-latency', False)
             audio_limit = AUDIO_REORDER_MS if self.sfu_playout else PLAYOUT_LATENCY_MS
             if self.remote_control_active:
                 audio_limit = CONTROL_REORDER_MS
@@ -1193,12 +1236,16 @@ class Receiver:
                           and stat.get('ssrc') == self.audio_ssrc), None)
             if audio is not None:
                 audio['nativeAudioQueueOverruns'] = self.audio_queue_overruns
+                if self.audio_red_offered:
+                    audio['nativeAudioRecoveredPackets'] = self.audio_red_recovered
                 concealed = self.audio_decoder.get_property('stats').get_value('plc-duration')
                 if concealed is not None:
                     audio['nativeAudioConcealedMs'] = concealed / self.gst.MSECOND
                 entry = self.jitter.get(self.audio_ssrc)
                 if entry is not None:
-                    audio['nativeAudioLatePackets'] = entry[0].get_property('stats').get_value('num-late')
+                    jitter_stats = entry[0].get_property('stats')
+                    audio['nativeAudioLatePackets'] = jitter_stats.get_value('num-late')
+                    audio['nativeAudioUnrecoveredPackets'] = jitter_stats.get_value('num-lost')
         if self.video is None:
             return report
         rendered = self.video.get_property('stats')
@@ -1320,6 +1367,10 @@ class Receiver:
             self.description('set-remote-description', self.webrtc.WebRTCSDPType.OFFER, request['sdp'])
         elif action == 'answer':
             answer = self.promise('create-answer', None, extract=lambda reply: reply.get_value('answer').sdp.as_text())
+            # 1.28's automatic answer omits audio RED even though its bundled
+            # receive bin unwraps negotiated RED before the jitter buffer.
+            if self.audio_red_offered:
+                answer = add_opus_red(answer, answer=True)
             return rs_fec.confirm_fec(answer) if self.fec_decoder is not None else answer
         elif action == 'local':
             self.description('set-local-description', self.webrtc.WebRTCSDPType.ANSWER, request['sdp'])
@@ -1372,6 +1423,9 @@ class Receiver:
 
     def close(self):
         self.glib.source_remove(self.playback_sampling)
+        if self.feedback_timer is not None:
+            self.glib.source_remove(self.feedback_timer)
+            self.feedback_timer = None
         self.stop_keyframe_retry(force=True)
         self.pipeline.set_state(self.gst.State.NULL)
         self.bus.remove_signal_watch()

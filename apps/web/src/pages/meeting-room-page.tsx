@@ -1326,16 +1326,7 @@ export function MeetingRoomPage({
   const announcedHost = hostAnnouncement && displayParticipants.find(p => p.identity === hostAnnouncement)?.name;
   const handleStageSourceReady = useCallback(() => {
     if (screenState.stream) return;
-    if (cf.publication && cf.stream && !cf.recovering) {
-      setCfReadyStream(cf.stream);
-      if (cfRelayRequestedRef.current) {
-        cfRelayRequestedRef.current = false;
-        signalingRef.current?.sendScreenTransport('sfu');
-        viewerP2pRef.current?.close(); viewerP2pRef.current = undefined;
-        setViewerP2pState('idle'); setViewerTurnProvider(undefined);
-      }
-      return;
-    }
+    if (cf.publication && cf.stream && !cf.recovering) return;
     if ((viewerP2pState === 'p2p' || viewerP2pState === 'turn') && p2pViewerStream) {
       void controller.setRemoteScreenShareSubscribed(false).catch(() => undefined);
       return;
@@ -1698,7 +1689,17 @@ export function MeetingRoomPage({
             improvingRoute={improvingViewerRoute && !!p2pViewerStream && stageStream === p2pViewerStream}
             onSourceReady={handleStageSourceReady}
             onPlaybackConfirmed={stream => {
-              if (!screenState.stream && stream === viewerP2pRef.current?.getStream()) setControlPlaybackStream(stream);
+              if (screenState.stream || stream !== stageStream) return;
+              if (stream === viewerP2pRef.current?.getStream()) setControlPlaybackStream(stream);
+              if (cf.publication && stream === cf.stream && !cf.recovering && cf.viewer.current?.confirmPlayback(stream)) {
+                setCfReadyStream(stream);
+                if (cfRelayRequestedRef.current) {
+                  cfRelayRequestedRef.current = false;
+                  signalingRef.current?.sendScreenTransport('sfu');
+                  viewerP2pRef.current?.close(); viewerP2pRef.current = undefined;
+                  setViewerP2pState('idle'); setViewerTurnProvider(undefined);
+                }
+              }
             }}
             sharedAudioVolume={sharedAudioVolume / 100}
             remoteControl={showRemoteViewer && remoteViewerStatus ? { viewer: remoteViewer, status: remoteViewerStatus } : undefined}

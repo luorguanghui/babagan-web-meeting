@@ -52,7 +52,8 @@ export interface P2pMediaHealth {
   remoteRttMeasurements?: number;
   /** Positive when the displayed video is ahead of the same source's sound. */
   videoLeadMs?: number;
-  inboundAudio?: { id: string; ssrc?: number; packetsLost?: number; jitterMs?: number; discarded?: number };
+  inboundAudio?: { id: string; ssrc?: number; packetsLost?: number; jitterMs?: number; discarded?: number;
+    recoveredPackets?: number; unrecoveredPackets?: number; concealedMs?: number; latePackets?: number; queueOverruns?: number };
   inboundVideo?: InboundVideoCounters;
 }
 
@@ -182,7 +183,10 @@ export function inspectP2pMediaHealth(report: RTCStatsReport): P2pMediaHealth {
     const audio = inboundAudio.length === 1 ? inboundAudio[0] : undefined;
     if (audio) result.inboundAudio = {
       id: audio.id, ssrc: nonnegative(audio.ssrc), packetsLost: finite(audio.packetsLost),
-      jitterMs: milliseconds(audio.jitter), discarded: nonnegative(audio.packetsDiscarded)
+      jitterMs: milliseconds(audio.jitter), discarded: nonnegative(audio.packetsDiscarded),
+      recoveredPackets: nonnegative(audio.nativeAudioRecoveredPackets), concealedMs: nonnegative(audio.nativeAudioConcealedMs),
+      unrecoveredPackets: nonnegative(audio.nativeAudioUnrecoveredPackets),
+      latePackets: nonnegative(audio.nativeAudioLatePackets), queueOverruns: nonnegative(audio.nativeAudioQueueOverruns)
     };
     const audioTime = finite(audio?.estimatedPlayoutTimestamp);
     const videoTime = finite(video.estimatedPlayoutTimestamp);

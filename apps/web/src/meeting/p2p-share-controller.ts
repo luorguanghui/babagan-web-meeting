@@ -128,6 +128,9 @@ export interface P2pShareController {
 }
 
 export interface P2pEncodingDiagnostics {
+  audioRedActive?: boolean;
+  audioSocketDrops?: number;
+  audioInboxDrops?: number;
   actualVideo?: ScreenShareActualVideo;
   profileTargetBitrateBps: number;
   transportBitrateCapBps: number;
@@ -955,6 +958,9 @@ class P2pShareControllerImpl implements P2pShareController {
       const rtc = report && inspectSenderVideoStats(report);
       snapshot.set(identity, {
         actualVideo: this.activeNativeVideo(session),
+        audioRedActive: stats?.audioRedActive,
+        audioSocketDrops: stats?.audioSocketDrops,
+        audioInboxDrops: stats?.audioInboxDrops,
         profileTargetBitrateBps: this.activeOptions?.maxBitrate ?? session.maxBitrate,
         transportBitrateCapBps: session.peer.getSenderLimits()?.maxBitrate ?? session.maxBitrate,
         encoderTargetBitrateBps: stats?.encoderBitrateBps ?? rtc?.encoderTargetBitrateBps,
@@ -1471,7 +1477,8 @@ class P2pShareControllerImpl implements P2pShareController {
     }
     for (const track of stream.getAudioTracks().slice(0, 1)) {
       track.contentHint = 'music';
-      pc.addTrack(track, stream);
+      const sender = pc.addTrack(track, stream);
+      if (options.maxBitrate >= 1_500_000) preferScreenAudioRed(pc, sender);
     }
     if (options.nativeCapture && this.deps.attachRemoteControl) {
       const track = stream.getVideoTracks()[0];
@@ -2055,6 +2062,22 @@ class P2pShareControllerImpl implements P2pShareController {
   }
 }
 
+
+function preferScreenAudioRed(pc: RTCPeerConnection, sender: RTCRtpSender): void {
+  // Offer only codecs actually exposed by this browser. Preserve the other
+  // codecs and their order for older receivers and keep voice independent.
+  try {
+    const audio = pc.getTransceivers?.().find(item => item.sender === sender);
+    if (!audio?.setCodecPreferences || typeof RTCRtpSender === 'undefined') return;
+    const codecs = RTCRtpSender.getCapabilities?.('audio')?.codecs ?? [];
+    const opus = codecs.findIndex(c => c.mimeType.toLowerCase() === 'audio/opus');
+    const red = codecs.findIndex(c => c.mimeType.toLowerCase() === 'audio/red' && c.clockRate === 48_000);
+    if (opus < 0 || red <= opus) return;
+    const ordered = [...codecs];
+    ordered.splice(opus, 0, ...ordered.splice(red, 1));
+    audio.setCodecPreferences(ordered);
+  } catch { /* Leave unsupported WebViews on negotiated Opus. */ }
+}
 
 /**
  * Configures Opus codec in the SDP for high-fidelity stereo audio and higher bitrate.

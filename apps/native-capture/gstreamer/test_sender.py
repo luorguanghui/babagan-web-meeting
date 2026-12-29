@@ -70,7 +70,99 @@ class RtpLossWindowsTest(unittest.TestCase):
         self.assertEqual(sender.video_rtx_payloads(sdp), {112})
 
 
+class SharedOpusTest(unittest.TestCase):
+    offer = ('v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96 97\r\na=rtpmap:96 H264/90000\r\n'
+             'm=audio 0 UDP/TLS/RTP/SAVPF 111\r\na=bundle-only\r\na=rtpmap:111 OPUS/48000/2\r\n'
+             'm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n')
+    answer = offer.replace('audio 0', 'audio 9').replace('a=bundle-only\r\n', '')
+
+    def test_native_offer_and_answer_can_protect_only_the_screen_opus_track(self):
+        active = sender.Sender((Mock(), Mock(), Mock(), Mock(), Mock()), Mock())
+        active.peer = Mock()
+        active.audio_red_available = True
+        active.sdp.SDPMessage.new_from_text.return_value = active.sdp.SDPResult.OK, Mock()
+        active.description_succeeded = Mock(return_value=True)
+        active.promise = lambda callback: callback
+        promise = Mock()
+        promise.get_reply.return_value.get_value.return_value.sdp.as_text.return_value = self.offer
+        active.offer_created(promise)
+        active.peer.emit.call_args.args[-1](Mock())
+        offer = active.events.emit.call_args.kwargs['sdp']
+        self.assertIn('m=audio 0 UDP/TLS/RTP/SAVPF 111 63\r\n', offer)
+        self.assertIn('a=fmtp:63 111/111\r\n', offer)
+        self.assertTrue(sender.has_opus_red(offer, offer=True))
+        self.assertEqual(sender.add_opus_red(offer), offer)
+        self.assertFalse(sender.has_opus_red(self.answer))
+        answer = sender.add_opus_red(self.answer, answer=True)
+        self.assertTrue(sender.has_opus_red(answer.replace('OPUS', 'opus').replace('\r\n', '\n')))
+        self.assertFalse(sender.has_opus_red(answer.replace('111/111', '112/112')))
+        self.assertFalse(sender.has_opus_red(answer.replace('audio 9', 'audio 0')))
+        self.assertFalse(sender.has_opus_red(answer.replace('a=rtpmap:63', 'm=video 9 UDP/TLS/RTP/SAVPF 63\r\na=rtpmap:63')))
+        for sdp in [self.offer.replace('96 97', '96 63'), self.answer.replace('OPUS', 'PCMU'),
+                    self.answer.replace('audio 9', 'audio 0'), self.answer.replace('m=audio', 'm=video')]:
+            self.assertEqual(sender.add_opus_red(sdp), sdp)
+
+    def test_only_a_compatible_audio_encoder_spends_the_reserve_and_releases_it_on_congestion(self):
+        active = sender.Sender((Mock(), Mock(), Mock(), Mock(), Mock()), Mock())
+        active.audio_enabled = True
+        active.requested_bitrate = 5_000_000
+        active.glib.idle_add.side_effect = lambda callback, *args: callback(*args)
+        active.audio_red_negotiated = True
+        encoder = Mock()
+        encoder.get_factory.return_value.get_name.return_value = 'rtpredenc'
+        encoder.get_property.return_value = 0  # video passthrough
+        active.on_red_encoder(None, None, encoder)
+        active.publish_estimate()
+        self.assertEqual(active.video_budget(5_000_000), 4_336_285)
+        encoder.set_property.assert_not_called()
+        encoder.get_property.return_value = 63
+        active.on_red_encoder(None, None, encoder)
+        active.publish_estimate()
+        self.assertEqual(active.video_budget(5_000_000), 4_206_285)
+        encoder.set_property.assert_called_with('distance', 1)
+        active.requested_bitrate = 600_000
+        active.publish_estimate()
+        encoder.set_property.assert_called_with('distance', 0)
+        self.assertEqual(active.video_budget(600_000), 407_714)
+        active.requested_bitrate = 5_000_000
+        active.publish_estimate()
+        encoder.set_property.assert_called_with('distance', 1)
+
+    def test_native_viewer_interleaves_burst_protection_but_control_uses_the_next_packet(self):
+        active = sender.Sender((Mock(), Mock(), Mock(), Mock(), Mock()), Mock())
+        active.audio_enabled = active.audio_red_negotiated = active.fec_negotiated = True
+        active.pipeline = Mock()
+        active.audio_red_encoder = Mock()
+        active.requested_bitrate = 5_000_000
+        active.channel = Mock()
+        active.can_send_control = Mock(return_value=True)
+        active.publish_estimate()
+        active.audio_red_encoder.set_property.assert_called_with('distance', 2)
+        active.command({'type': 'control', 'message': '{"type":"granted","id":"one"}'})
+        active.audio_red_encoder.set_property.assert_called_with('distance', 1)
+        active.command({'type': 'control', 'message': '{"type":"ended","id":"other"}'})
+        active.audio_red_encoder.set_property.assert_called_with('distance', 1)
+        active.command({'type': 'control', 'message': '{"type":"ended","id":"one"}'})
+        active.audio_red_encoder.set_property.assert_called_with('distance', 2)
+
+
 class SenderProtocolTest(unittest.TestCase):
+    def test_waits_for_transport_before_queuing_shared_audio_at_join_or_reconnect(self):
+        gst = Mock()
+        active = sender.Sender((Mock(), gst, Mock(), Mock(), Mock()), Mock())
+        active.pipeline = Mock()
+        active.pipeline.get_clock.return_value.get_time.return_value = 120_000_000
+        active.pipeline.get_base_time.return_value = active.clock_offset = 0
+        active.peer = Mock()
+        active.audio_source = Mock()
+        active.audio_source.emit.return_value = gst.FlowReturn.OK
+        for i, state in enumerate([None, ('connecting', 'checking'), ('connected', 'completed'),
+                                   ('disconnected', 'disconnected'), ('connected', 'connected')]):
+            active.last_state = state
+            active.push(b'A', struct.pack('>Q', 40_000 + 20_000 * i) + b'opus')
+        self.assertEqual(active.audio_source.emit.call_count, 2)
+        self.assertEqual(active.last_pts[b'A'], 120_000_000)
+
     def test_live_opus_reanchors_only_bad_capture_clocks_and_keeps_sample_spacing(self):
         gst = Mock(MSECOND=1_000_000)
         active = sender.Sender((Mock(), gst, Mock(), Mock(), Mock()), Mock())
@@ -461,6 +553,16 @@ class SenderProtocolTest(unittest.TestCase):
             sender.read_record(io.BytesIO(struct.pack('>I', sender.MAX_RECORD + 1)))
         with self.assertRaises(ValueError):
             sender.read_record(io.BytesIO(struct.pack('>I', 6) + b'J{}'))
+
+    def test_audio_overflow_counts_only_pre_rtp_evictions_and_keeps_the_newest_packets(self):
+        pending = sender.Inbox()
+        pending.put(b'J', b'{}')
+        for i in range(15):
+            pending.put(b'A', bytes([i]))
+        batch = pending.take()
+        self.assertEqual(batch[0], (b'J', b'{}'))
+        self.assertEqual([packet[0] for tag, packet in batch if tag == b'A'], list(range(3, 15)))
+        self.assertEqual(pending.audio_drops, 3)
 
     def test_video_overflow_waits_for_independent_key_without_dropping_audio(self):
         pending = sender.Inbox()

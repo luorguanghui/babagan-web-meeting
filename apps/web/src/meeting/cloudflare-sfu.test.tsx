@@ -209,6 +209,42 @@ describe('Windows Cloudflare RTP publication', () => {
 });
 
 describe('Cloudflare native screen session', () => {
+  it('drains repaired browser playout by elapsed time regardless of diagnostic polling frequency', async () => {
+    const video = { track: new Track('video'), jitterBufferTarget: null as number | null };
+    const inbound = { kind: 'video', id: 'v', ssrc: 2, type: 'inbound-rtp', timestamp: 1000,
+      packetsReceived: 750, nackCount: 0, packetsLost: 0, retransmittedBytesReceived: 0, jitter: 0, freezeCount: 0 };
+    const pair = { type: 'candidate-pair', id: 'p', state: 'succeeded', nominated: true, currentRoundTripTime: .25 };
+    const { pcs, create } = setup(pc => Object.assign(pc, {
+      getStats: async () => new Map<string, object>([['p', pair], ['v', { ...inbound }]])
+    }));
+    const session = create();
+    try {
+      await session.subscribe(publication);
+      pcs[0].ontrack?.({ track: video.track, receiver: video, transceiver: { mid: '7' } });
+      await session.getQualitySource();
+      inbound.nackCount = 12; inbound.timestamp += 1000;
+      await session.getQualitySource();
+      expect(video.jitterBufferTarget).toBe(300);
+      for (let i = 0; i < 40; i++) {
+        inbound.timestamp += 250; inbound.packetsReceived += 100;
+        await session.getQualitySource();
+      }
+      expect(video.jitterBufferTarget).toBe(260);
+      inbound.ssrc++; inbound.timestamp += 1000;
+      await session.getQualitySource();
+      inbound.freezeCount++; inbound.timestamp += 1000;
+      await session.getQualitySource();
+      expect(video.jitterBufferTarget).toBe(120); // A static slide change alone is not a reason to wait for RTX.
+      inbound.retransmittedBytesReceived += 900; inbound.timestamp += 1000;
+      await session.getQualitySource();
+      expect(video.jitterBufferTarget).toBe(300);
+      for (let i = 0; i < 5; i++) {
+        inbound.timestamp += 1000;
+        await session.getQualitySource();
+      }
+      expect(video.jitterBufferTarget).toBe(280);
+    } finally { await session.close(); }
+  });
   it('gives RTX one round trip on the affected subscription and releases the extra delay after repair', async () => {
     const video = { track: new Track('video'), jitterBufferTarget: null as number | null };
     const audio = { playoutDelayHint: .05 };

@@ -33,6 +33,9 @@ MAX_COMMAND_BYTES = 256 * 1024
 MAX_EVENTS = 128
 MAX_AUDIO_INBOX = 12
 AUDIO_PACKET_NS = 20_000_000
+OPUS_RED_PT = 63
+# One previous 320-byte packet + the 5-byte RED header at 50 packets/s.
+OPUS_RED_RESERVE = 130_000
 MAX_VIDEO_INBOX = 8
 VIDEO_TAGS = (b'K', b'V')
 VIDEO_LIMIT_BYTES = 4 * 1024 * 1024
@@ -114,6 +117,7 @@ class Inbox:
 
     def __init__(self):
         self.records = []
+        self.audio_drops = 0
         self.need_keyframe = False
         self.waiting_keyframe = True
 
@@ -131,6 +135,7 @@ class Inbox:
             audio = [i for i, record in enumerate(self.records) if record[0] == b'A']
             if len(audio) >= MAX_AUDIO_INBOX:
                 self.records.pop(audio[0])
+                self.audio_drops += 1
         elif len(self.records) >= MAX_EVENTS:
             raise ValueError('Sender control queue overflow')
         self.records.append((tag, payload))
@@ -175,6 +180,47 @@ def ice_path_family(path):
         if _parse_ip(path[1][0]).version == version:
             return f'IPv{version}'
     return None
+
+
+def opus_section(sdp, offer):
+    """The native screen stream has exactly one stereo Opus m-line, PT 111."""
+    sections = re.split(r'(?m)(?=^m=)', sdp)
+    audio = [part for part in sections if part.startswith('m=audio ')]
+    if len(audio) != 1:
+        return None
+    lines = audio[0].splitlines()
+    fields = lines[0].split()
+    attributes = {line.strip().lower() for line in lines[1:]}
+    if (len(fields) < 4 or fields[2] != 'UDP/TLS/RTP/SAVPF' or '111' not in fields[3:]
+            or (fields[1] == '0' and not (offer and 'a=bundle-only' in attributes))
+            or 'a=inactive' in attributes or 'a=rtpmap:111 opus/48000/2' not in attributes
+            or any(str(OPUS_RED_PT) in part.splitlines()[0].split()[3:] for part in sections
+                   if part.startswith('m=') and part != audio[0])):
+        return None
+    return lines[0], attributes
+
+
+def has_opus_red(sdp, *, offer=False):
+    section = opus_section(sdp, offer)
+    if not section:
+        return False
+    media, attributes = section
+    return (str(OPUS_RED_PT) in media.split()[3:]
+            and {f'a=rtpmap:{OPUS_RED_PT} red/48000/2', f'a=fmtp:{OPUS_RED_PT} 111/111'} <= attributes)
+
+
+def add_opus_red(sdp, *, answer=False):
+    section = opus_section(sdp, not answer)
+    if not section:
+        return sdp
+    media, attributes = section
+    if str(OPUS_RED_PT) in media.split()[3:] or any(line.startswith(f'a=rtpmap:{OPUS_RED_PT} ') for line in attributes):
+        return sdp
+    newline = '\r\n' if '\r\n' in sdp else '\n'
+    lines = [f'{media} {OPUS_RED_PT}', f'a=rtpmap:{OPUS_RED_PT} red/48000/2', f'a=fmtp:{OPUS_RED_PT} 111/111']
+    if 'a=rtcp-fb:111 transport-cc' in attributes:
+        lines.append(f'a=rtcp-fb:{OPUS_RED_PT} transport-cc')
+    return sdp.replace(media + newline, newline.join(lines) + newline, 1)
 
 
 def video_rtx_payloads(sdp):
@@ -1503,6 +1549,10 @@ class Sender:
         self.gpu_video = None
         self.codec = None
         self.audio_source = None
+        self.audio_red_available = self.audio_red_offered = self.audio_red_negotiated = False
+        self.audio_red_encoder = None
+        self.audio_red_active = False
+        self.audio_control_grant = None
         self.congestion = None
         self.interactive_rtp = False
         self.fixed_rtp_rate = False
@@ -1670,6 +1720,7 @@ class Sender:
             message = command['message']
             if isinstance(message, str) and len(message) <= MAX_REMOTE_CONTROL_MESSAGE_LENGTH and self.can_send_control():
                 self.channel.send_string_full(message)
+                self.observe_audio_control(message)
         elif kind == 'cursor-mode':
             epoch, show_cursor = command.get('epoch'), command.get('showCursor')
             if type(epoch) is not int or not 0 < epoch <= 0xffffffff or type(show_cursor) is not bool:
@@ -1847,6 +1898,11 @@ class Sender:
             return self.fail('Native RTP ICE setup failed.')
         self.peer.connect('on-ice-candidate', self.local_ice)
         self.peer.connect('on-negotiation-needed', lambda *_: self.glib.idle_add(self.create_offer))
+        # Only the GPU RTP path can adjust its own video budget in place.
+        self.audio_red_available = (self.audio_enabled and gpu is not None and not hevc_data_channel
+                                    and not options.get('cloudflareSfu') and gst.ElementFactory.find('rtpredenc') is not None)
+        if self.audio_red_available:
+            self.peer.connect('deep-element-added', self.on_red_encoder)
         for name in ('connection-state', 'ice-connection-state', 'ice-gathering-state'):
             self.peer.connect('notify::' + name, lambda *_: self.glib.idle_add(self.transport_changed))
         add_twcc = not hevc_data_channel and gst.ElementFactory.find('rtpgccbwe') is not None
@@ -2356,9 +2412,46 @@ class Sender:
             return self.requested_bitrate
         return min(self.requested_bitrate, self.congestion.get_property('estimated-bitrate'))
 
+    def on_red_encoder(self, _peer, _parent, element):
+        # webrtcbin creates one RED encoder per transceiver. Never enable
+        # redundancy on the video passthrough or before the matching answer.
+        factory = element.get_factory()
+        if factory and factory.get_name() == 'rtpredenc' and element.get_property('pt') == OPUS_RED_PT:
+            self.audio_red_encoder = element
+            self.glib.idle_add(self.publish_estimate)
+
+    def observe_audio_control(self, message):
+        # Observe only small, outgoing host notifications. This never grants
+        # input or interprets incoming data from the remote participant.
+        if not self.audio_red_negotiated or len(message) > 256:
+            return
+        try:
+            event = json.loads(message)
+        except ValueError:
+            return
+        if not isinstance(event, dict) or not isinstance(event.get('id'), str):
+            return
+        if event.get('type') == 'granted':
+            self.audio_control_grant = event['id']
+        elif event.get('type') == 'ended' and event['id'] == self.audio_control_grant:
+            self.audio_control_grant = None
+        else:
+            return
+        if self.audio_red_active:
+            self.set_audio_protection()
+
+    def set_audio_protection(self):
+        # The native RS-FEC answer identifies receivers with our 100 ms
+        # meeting window. A single copy 40 ms later also covers adjacent
+        # erasures. Control has only 45 ms, so send its copy after 20 ms.
+        interleave = self.fec_negotiated and self.audio_control_grant is None
+        self.audio_red_encoder.set_property('distance', (2 if interleave else 1) if self.audio_red_active else 0)
+
     def video_budget(self, wire_bps):
         # Match screenVideoBitrateBudget in @meeting/contracts: 12% RTP overhead and Opus.
         audio_bps = 128_000 if self.audio_enabled else 0
+        if self.audio_red_active:
+            audio_bps += OPUS_RED_RESERVE
         video = wire_bps * 100 // 112 - audio_bps
         if self.fec_negotiated and self.fec_encoder is not None:
             # On a proven clean link put unused parity headroom into moving
@@ -2414,6 +2507,14 @@ class Sender:
         if self.failed:
             return False
         target = self.wire_budget()
+        if self.audio_red_negotiated and self.audio_red_encoder is not None:
+            # Hysteresis keeps bandwidth changes near the floor from repeatedly
+            # reconfiguring the encoder. Distance zero still carries primary Opus.
+            protect = target >= (1_000_000 if self.audio_red_active else 1_500_000)
+            if protect != self.audio_red_active:
+                self.audio_red_active = protect
+                self.set_audio_protection()
+                immediate = True
         if self.fec_negotiated and self.fec_encoder is not None:
             self.fec_encoder.set_property('paced-bitrate', target)
             if self.clean_video_budget and self.fec_encoder.get_property('protection-percent') > CLEAN_RESERVE_PERCENT:
@@ -2593,6 +2694,9 @@ class Sender:
             else:
                 self.reset_gpu_delivery()
         stats = self.gpu_video.stats()
+        if self.audio_enabled:
+            stats['audioInboxDrops'] = self.inbox.audio_drops
+            stats['audioRedActive'] = self.audio_red_active
         if use_congestion_estimate:
             stats['congestionEstimateBps'] = self.wire_budget()
         if self.rtx_rate_probe is not None:
@@ -2617,6 +2721,10 @@ class Sender:
         video = tag in VIDEO_TAGS
         source = self.video_source if video else self.audio_source
         if source is None or (tag == b'V' and self.waiting_for_key):
+            return
+        # Opus has no startup keyframe. Sending pre-ICE samples in one
+        # burst after DTLS opens can overflow the viewer's live audio queue.
+        if not video and self.peer is not None and (not self.last_state or self.last_state[0] != 'connected'):
             return
         if video and (source.get_property('current-level-buffers') >= MAX_VIDEO_INBOX
                       or source.get_property('current-level-bytes') + len(payload) > VIDEO_LIMIT_BYTES):
@@ -2701,11 +2809,15 @@ class Sender:
         if offer is None:
             return self.fail('GStreamer could not create an RTP offer')
         sdp = offer.sdp.as_text()
-        if self.fec_available and (protected := rs_fec.advertise_fec(sdp)) != sdp:
+        protected = rs_fec.advertise_fec(sdp) if self.fec_available else sdp
+        if self.audio_red_available:
+            protected = add_opus_red(protected)
+        if protected != sdp:
             status, message = self.sdp.SDPMessage.new_from_text(protected)
             if status == self.sdp.SDPResult.OK:
                 offer = self.webrtc.WebRTCSessionDescription.new(self.webrtc.WebRTCSDPType.OFFER, message)
-                self.fec_offered = True
+                self.fec_offered = self.fec_available and rs_fec.has_fec(protected)
+                self.audio_red_offered = self.audio_red_available and has_opus_red(protected, offer=True)
                 sdp = protected
         self.peer.emit('set-local-description', offer, self.promise(
             lambda result: self.local_description_set(result, sdp)))
@@ -2754,6 +2866,7 @@ class Sender:
         remote_cursor = self.cursor_offered and CURSOR_SDP_ATTRIBUTE in sdp.splitlines()
         remote_motion = self.motion_channel is not None and MOTION_SDP_ATTRIBUTE in sdp.splitlines()
         remote_fec = self.fec_offered and rs_fec.has_fec(sdp)
+        self.audio_red_negotiated = self.audio_red_offered and has_opus_red(sdp)
         self.answer_pending = True
         self.peer.emit('set-remote-description', answer, self.promise(
             lambda done: self.remote_description_set(
@@ -2774,6 +2887,8 @@ class Sender:
         if remote_fec:
             self.fec_negotiated = True
             self.apply_fec_mtu()
+            if self.audio_red_active:
+                self.set_audio_protection()
         if self.congestion is not None and self.channel is not None:
             sdp = self.peer.get_property('remote-description').sdp.as_text()
             self.rtp_loss_payloads = {pt: 'rtx' for pt in video_rtx_payloads(sdp)}
@@ -2940,6 +3055,9 @@ class Sender:
         if state != self.control_state:
             self.control_state = state
             if state == 'closed':
+                self.audio_control_grant = None
+                if self.audio_red_active:
+                    self.set_audio_protection()
                 self.restore_or_fail_cursor()
                 if self.failed:
                     return False

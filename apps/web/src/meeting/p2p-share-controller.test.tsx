@@ -383,6 +383,24 @@ afterEach(() => {
 });
 
 describe('p2p share controller', () => {
+  it('prefers the advertised browser audio RED codec for screen audio only and retains plain Opus', async () => {
+    const opus = { mimeType: 'audio/opus', clockRate: 48000, channels: 2 };
+    const red = { mimeType: 'audio/red', clockRate: 48000, channels: 2 };
+    const other = { mimeType: 'audio/PCMU', clockRate: 8000 };
+    vi.stubGlobal('RTCRtpSender', { getCapabilities: (kind: string) => ({ codecs: kind === 'audio' ? [opus, red, other] : [] }) });
+    let audioOrder: unknown[] = [];
+    const { controller } = makeHarness({ onPcCreated: pc => {
+      Object.assign(pc, { getTransceivers: () => [...pc.transceivers, {
+        sender: pc.senders.find(s => s.track.kind === 'audio'), setCodecPreferences(order: unknown[]) { audioOrder = order; }
+      }] });
+    } });
+    try {
+      await controller.start(makeStream(), shareOptions, [viewers[0]]);
+      expect(audioOrder).toEqual([red, opus, other]);
+      expect(senderMaxBitrate(FakeRTCPeerConnection.instances[0])).toBe(bitrate);
+    } finally { await controller.stop(); }
+  });
+
   it('tries native Android HEVC then native AVC at the selected cap before browser fallback', async () => {
     const { controller, signaling } = makeHarness();
     const sockets: FakeNativeRtpSocket[] = [];
@@ -1430,6 +1448,40 @@ describe('p2p share controller', () => {
       expect(sockets[0].commands[1]).toEqual({ type: 'answer', sdp: answer });
       expect(FakeRTCPeerConnection.instances).toHaveLength(0);
     } finally { await controller.stop(); binding.mockRestore(); startAudio.mockRestore(); }
+  });
+
+  it('absorbs short local Opus backpressure in order, expires stale audio and never flushes after close', () => {
+    const socket = new FakeNativeRtpSocket();
+    const peer = new NativeRtpPeer({ codecs: ['av1'], signal: new AbortController().signal, open: () => socket },
+      { codec: 'av1', maxBitrate: bitrate, audio: true, remoteControl: true, iceServers, iceTransportPolicy: 'all' },
+      { offer: vi.fn(), candidate: vi.fn(), state: vi.fn(), error: vi.fn() });
+    const packet = (n: number) => peer.audio(Uint8Array.of(n).buffer, n * 20_000);
+    const played = () => socket.commands.slice(1).map(frame => new Uint8Array(frame as ArrayBuffer)[8]);
+    socket.open();
+    try {
+      socket.bufferedAmount = 5000;
+      packet(1);
+      vi.advanceTimersByTime(20);
+      packet(2);
+      expect(played()).toEqual([]);
+      socket.bufferedAmount = 0;
+      vi.advanceTimersByTime(10);
+      expect(played()).toEqual([1, 2]);
+      socket.bufferedAmount = 5000;
+      packet(3);
+      vi.advanceTimersByTime(80);
+      socket.bufferedAmount = 0;
+      packet(7);
+      expect(played()).toEqual([1, 2, 7]);
+      socket.receive({ type: 'gpu-stats', encodedFrames: 18, audioRedActive: true, audioInboxDrops: 2 });
+      expect(peer.getVideoStats()).toMatchObject({ audioRedActive: true, audioInboxDrops: 2, audioSocketDrops: 1 });
+      socket.bufferedAmount = 5000;
+      packet(8);
+      peer.close();
+      socket.bufferedAmount = 0;
+      vi.advanceTimersByTime(100);
+      expect(played()).toEqual([1, 2, 7]);
+    } finally { peer.close(); }
   });
 
   it('requires a verified direct pair and connected ICE before forwarding native control payloads', () => {

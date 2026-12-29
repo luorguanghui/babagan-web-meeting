@@ -9,12 +9,14 @@ it('reports measured MoQ payload, relay traffic and playback rates on the same s
     playback: { stream, frames: 6, dropped: 2 }
   };
   const after: MoqStatsSample = {
-    session, at: 3_000, media: { protocol: 'moqt-18', frameCount: 70, videoBytes: 1_400_000, audioBytes: 0, transportBytesReceived: 1_750_000, relayRttMs: 44 },
+    session, at: 3_000, media: { protocol: 'moqt-18', frameCount: 70, videoBytes: 1_400_000, audioBytes: 0, transportBytesReceived: 1_750_000, relayRttMs: 44,
+      playoutTargetMs: 300, videoBacklogMs: 150, delayLimited: true },
     playback: { stream, frames: 62, dropped: 6 }
   };
 
   expect(summarizeMoqStats('viewer', after, first)).toMatchObject({
-    frameRate: 30, renderedFps: 28, droppedFrames: 6, videoMbps: 4, audioMbps: 0, relayMbps: 5, relayRttMs: 44
+    frameRate: 30, renderedFps: 28, droppedFrames: 6, videoMbps: 4, audioMbps: 0, relayMbps: 5, relayRttMs: 44,
+    playoutTargetMs: 300, videoBacklogMs: 150, delayLimited: true
   });
 });
 

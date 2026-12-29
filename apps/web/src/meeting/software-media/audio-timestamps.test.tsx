@@ -154,6 +154,17 @@ it('decodes a promptly reordered native Opus packet before the newer packet and 
   expect(pcm().map(x => x.startFrame - pcm()[0].startFrame)).toEqual([0, 960, 1920, 2880, 3840]);
   await playback.close();
 });
+it('uses spare queued PCM time for a reordered Opus packet without moving the audio timeline', async () => {
+  const { playback, packet, decodedPackets, context, emit, pcm } = await startNativeAudio();
+  context.currentTime = .11;
+  packet(4);
+  await vi.advanceTimersByTimeAsync(11);
+  packet(3);
+  expect(decodedPackets).toEqual([0, 20_000, 40_000, 60_000, 80_000]);
+  emit(60_000); emit(80_000);
+  expect(pcm()[4].startFrame - pcm()[2].startFrame).toBe(1920);
+  await playback.close();
+});
 it('releases a successor within one short timer when the expected native Opus packet is lost', async () => {
   const { playback, packet, decodedPackets, emit, pcm } = await startNativeAudio();
   packet(4);

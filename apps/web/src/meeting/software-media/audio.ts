@@ -58,7 +58,8 @@ export class ProjectAudioCapture {
 }
 const framesPerMs = 48;
 const opusPacketMs = 20;
-const opusReorderWaitMs = 4;
+const minReorderMs = 4;
+const maxReorderMs = 16;
 interface HeldOpusPacket {
   id: number;
   timestampUs: number;
@@ -169,24 +170,28 @@ export class ProjectAudioPlayback {
       this.releaseHeldOpus();
       if (id <= held.id) return;
     }
-    if (this.nextAudioId !== undefined && id === this.nextAudioId + 1 && this.canHoldOpus()) {
-      this.heldOpus = { id, timestampUs, data, expiresAt: performance.now() + opusReorderWaitMs,
-        timer: setTimeout(this.releaseHeldOpus, opusReorderWaitMs) };
+    const wait = this.nextAudioId !== undefined && id === this.nextAudioId + 1 ? this.reorderWindowMs() : 0;
+    if (wait) {
+      this.heldOpus = { id, timestampUs, data, expiresAt: performance.now() + wait,
+        timer: setTimeout(this.releaseHeldOpus, wait) };
       globalThis.document?.addEventListener('visibilitychange', this.releaseHeldOpus);
       return;
     }
     this.decodePacket(data, timestampUs, id);
   }
-  private canHoldOpus(): boolean {
+  private reorderWindowMs(): number {
     if (this.context?.state !== 'running' || this.track?.muted || this.track?.enabled === false ||
       globalThis.document?.visibilityState === 'hidden' || !this.scheduled || this.firstScheduledFrame === undefined ||
-      this.timestamps.length > 6) return false;
+      this.timestamps.length > 6) return 0;
     const cursor = Math.round(this.context.currentTime * 48_000);
     const leadMs = (this.scheduled.endFrame - cursor) / framesPerMs;
     // A missing packet can follow its successor on the unordered channel. Wait
     // briefly only after playback starts and when both packets fit in the PCM queue.
-    return cursor >= this.firstScheduledFrame && leadMs >= opusPacketMs + opusReorderWaitMs &&
-      leadMs <= PCM_PLAYBACK_WINDOW_MS - 2 * opusPacketMs;
+    if (cursor < this.firstScheduledFrame || leadMs < opusPacketMs + minReorderMs ||
+      leadMs > PCM_PLAYBACK_WINDOW_MS - 2 * opusPacketMs) return 0;
+    // Reserve one packet plus scheduling slack. A short interactive queue
+    // can spend less time on reordering than a full meeting queue.
+    return Math.min(maxReorderMs, Math.max(minReorderMs, Math.floor(leadMs - opusPacketMs - 10)));
   }
   private readonly releaseHeldOpus = (): void => {
     const held = this.cancelHeldOpus();

@@ -1,4 +1,10 @@
-export interface MoqMediaReading {
+interface MoqPlayoutReading {
+  playoutTargetMs?: number;
+  videoBacklogMs?: number;
+  delayLimited?: boolean;
+}
+
+export interface MoqMediaReading extends MoqPlayoutReading {
   protocol: 'moqt-18';
   codec?: string;
   width?: number;
@@ -12,7 +18,7 @@ export interface MoqMediaReading {
   transportBytesReceived?: number;
 }
 
-export interface MoqStatsSnapshot {
+export interface MoqStatsSnapshot extends MoqPlayoutReading {
   role: 'sender' | 'viewer';
   protocol: MoqMediaReading['protocol'];
   codec?: string;
@@ -64,6 +70,9 @@ export function summarizeMoqStats(
     audioMbps: rate(media.audioBytes, priorMedia?.audioBytes, 8 / 1_000_000),
     relayMbps: rate(media[relayDirection], priorMedia?.[relayDirection], 8 / 1_000_000),
     relayRttMs: media.relayRttMs,
+    playoutTargetMs: media.playoutTargetMs,
+    videoBacklogMs: media.videoBacklogMs,
+    delayLimited: media.delayLimited,
     hasAudio: media.hasAudio
   };
 }

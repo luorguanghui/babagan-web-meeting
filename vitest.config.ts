@@ -33,6 +33,9 @@ export default defineConfig({
         test: {
           name: 'web',
           environment: 'jsdom',
+          // @moq/hang uses extensionless ESM imports. Resolve them through
+          // Vite so playback tests exercise the same Sync as the web build.
+          server: { deps: { inline: [/@moq\/(watch|hang|msf)/] } },
           include: ['apps/web/src/**/*.test.tsx'],
           exclude: ['**/dist/**']
         }

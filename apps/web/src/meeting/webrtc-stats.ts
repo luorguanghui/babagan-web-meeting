@@ -47,6 +47,10 @@ export interface WebRtcMediaStats {
   nativeAudioVideoOffsetMs?: number;
   audioPacketsLost?: number;
   nativeAudioLatePackets?: number;
+  nativeAudioRecoveredPackets?: number;
+  nativeAudioUnrecoveredPackets?: number;
+  audioConcealedSamples?: number;
+  audioConcealmentEvents?: number;
   nativeAudioConcealedMs?: number;
   nativeAudioQueueOverruns?: number;
   presentationWaitMs?: number;
@@ -243,6 +247,10 @@ export function summarizeWebRtcStats(
       nativeAudioVideoOffsetMs: numberValue(inbound.nativeAudioVideoOffsetMs),
       audioPacketsLost: numberValue(audio?.packetsLost),
       nativeAudioLatePackets: numberValue(audio?.nativeAudioLatePackets),
+      nativeAudioRecoveredPackets: numberValue(audio?.nativeAudioRecoveredPackets),
+      nativeAudioUnrecoveredPackets: numberValue(audio?.nativeAudioUnrecoveredPackets),
+      audioConcealedSamples: numberValue(audio?.concealedSamples),
+      audioConcealmentEvents: numberValue(audio?.concealmentEvents),
       nativeAudioConcealedMs: numberValue(audio?.nativeAudioConcealedMs),
       nativeAudioQueueOverruns: numberValue(audio?.nativeAudioQueueOverruns),
       presentationWaitMs: intervalMilliseconds(frames, previous?.counters.inboundFrames,

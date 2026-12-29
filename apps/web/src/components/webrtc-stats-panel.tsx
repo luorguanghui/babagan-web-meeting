@@ -171,7 +171,10 @@ function MoqStatsContent({ stats, active }: {
     [t(sender ? 'stats.moq.encodedAudio' : 'stats.moq.receivedAudio'), moqValue(stats.audioMbps, 'Mbps')],
     [t('stats.moq.sharedAudio'), stats.hasAudio === undefined ? undefined : t(stats.hasAudio ? 'stats.yes' : 'stats.no')],
     [t(sender ? 'stats.moq.relayUpload' : 'stats.moq.relayDownload'), moqValue(stats.relayMbps, 'Mbps')],
-    [t('stats.moq.relayRtt'), moqValue(stats.relayRttMs, 'ms')]
+    [t('stats.moq.relayRtt'), moqValue(stats.relayRttMs, 'ms')],
+    [t('stats.moq.playoutTarget'), moqValue(stats.playoutTargetMs, 'ms')],
+    [t('stats.moq.videoBacklog'), moqValue(stats.videoBacklogMs, 'ms')],
+    [t('stats.moq.delayLimited'), stats.delayLimited === undefined ? undefined : t(stats.delayLimited ? 'stats.yes' : 'stats.no')]
   ];
   return <div className="webrtc-stats-grid">
     <section>
@@ -249,6 +252,10 @@ function StatsSection({ title, stats, actualVideo, sender = false }: {
   const playbackDetails = [
     [t('stats.nativeAudioVideoOffset'), unit(stats.nativeAudioVideoOffsetMs, 'ms')],
     [t('stats.audioLatePackets'), format(stats.nativeAudioLatePackets)],
+    [t('stats.audioRecoveredPackets'), format(stats.nativeAudioRecoveredPackets)],
+    [t('stats.audioUnrecoveredPackets'), format(stats.nativeAudioUnrecoveredPackets)],
+    [t('stats.audioConcealedSamples'), format(stats.audioConcealedSamples)],
+    [t('stats.audioConcealmentEvents'), format(stats.audioConcealmentEvents)],
     [t('stats.audioConcealed'), unit(stats.nativeAudioConcealedMs, 'ms')],
     [t('stats.audioQueueOverruns'), format(stats.nativeAudioQueueOverruns)]
   ].filter(([, value]) => value !== undefined);
@@ -287,6 +294,10 @@ function EncodingDiagnosticsSection({ diagnostics }: { diagnostics: ReadonlyMap<
       <h4>{identity}</h4>
       <dl>
         {state.actualVideo && <ActualVideoRows video={state.actualVideo} />}
+        {state.audioRedActive !== undefined && <div><dt>{t('stats.audioProtection')}</dt>
+          <dd>{state.audioRedActive ? 'Opus + RED' : 'Opus'}</dd></div>}
+        {state.audioSocketDrops !== undefined && <div><dt>{t('stats.audioSocketDrops')}</dt><dd>{state.audioSocketDrops}</dd></div>}
+        {state.audioInboxDrops !== undefined && <div><dt>{t('stats.audioInboxDrops')}</dt><dd>{state.audioInboxDrops}</dd></div>}
         <div><dt>{t('stats.selectedProvider')}</dt><dd>{state.provider ?? '—'}</dd></div>
         {state.selectedAddressFamily
           && <div><dt>{t('stats.selectedCandidateAddressFamily')}</dt><dd>{state.selectedAddressFamily}</dd></div>}

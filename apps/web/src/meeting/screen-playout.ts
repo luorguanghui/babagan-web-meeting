@@ -63,16 +63,21 @@ export class CloudflarePlayout {
     }
     const at = frames.timestamp;
     // Successful RTX can hide a packet gap from the net loss counter.
-    const repair = (video.retransmittedBytes ?? 0) > (before.retransmittedBytes ?? Infinity)
-      || (video.packetsLost ?? 0) > (before.packetsLost ?? Infinity)
+    const pressure = (video.packetsLost ?? 0) > (before.packetsLost ?? Infinity)
       || (video.nackCount ?? 0) - (before.nackCount ?? Infinity) >= 3;
-    if (repair) {
+    if (pressure || (video.retransmittedBytes ?? 0) > (before.retransmittedBytes ?? Infinity)) {
+      const impaired = pressure || (video.freezeCount ?? 0) > (before.freezeCount ?? Infinity)
+        || (video.audioConcealmentEvents ?? 0) > (before.audioConcealmentEvents ?? Infinity);
       const rtt = video.roundTripTimeMs || 150;
       const budget = rtt + 50 + 2 * Math.min(60, video.jitterMs ?? 0);
-      this.holdUntil = at + 8000;
+      this.holdUntil = Math.max(this.holdUntil, at + (impaired ? 8000 : 4000));
       this.setTarget(Math.min(500, Math.max(this.target, 10 * Math.ceil(budget / 10))));
-    } else if (at >= this.holdUntil) {
-      this.setTarget(Math.max(screenSharePlayoutMs, this.target - 20));
+    } else if (at > this.holdUntil && this.target > screenSharePlayoutMs) {
+      // Release 20 ms per healthy second, even when a stats panel or a
+      // handover samples the same connection more frequently.
+      const steps = Math.floor((at - this.holdUntil) / 250);
+      this.holdUntil += steps * 250;
+      this.setTarget(Math.max(screenSharePlayoutMs, this.target - 5 * steps));
     }
   }
 
@@ -94,8 +99,19 @@ export class CloudflarePlayout {
 
 export function needsScreenRepair(previous: P2pMediaHealth, current: P2pMediaHealth, elapsed: number) {
   const audio = current.inboundAudio, before = previous.inboundAudio;
+  const lost = (audio?.packetsLost ?? 0) - (before?.packetsLost ?? 0);
+  // Native transport counters precede RED. Back off on actual playout
+  // damage even when it appears one stats sample after the wire loss.
+  const repaired = (audio?.recoveredPackets ?? NaN) - (before?.recoveredPackets ?? NaN);
+  const missing = (audio?.unrecoveredPackets ?? NaN) - (before?.unrecoveredPackets ?? NaN);
+  const late = (audio?.latePackets ?? NaN) - (before?.latePackets ?? NaN);
+  // A delayed original is counted as late even if its RED copy played.
+  const covered = repaired >= Math.max(lost, 0) && audio?.concealedMs !== undefined && audio.concealedMs === before?.concealedMs
+    && (late === 0 || (missing === 0 && repaired >= late));
   return before?.id !== audio?.id || before?.ssrc !== audio?.ssrc
-    || (audio?.packetsLost ?? 0) > (before?.packetsLost ?? 0)
+    || missing > 0 || ((lost > 0 || late > 0) && !covered)
+    || (audio?.concealedMs ?? 0) > (before?.concealedMs ?? Infinity)
+    || (audio?.queueOverruns ?? 0) > (before?.queueOverruns ?? Infinity)
     || (audio?.discarded ?? 0) > (before?.discarded ?? 0)
     || (audio?.jitterMs ?? 0) > 22
     || repairPressure(previous.inboundVideo, current.inboundVideo, elapsed)?.nackPressure === true;

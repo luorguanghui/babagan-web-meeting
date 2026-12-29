@@ -143,16 +143,19 @@ class ReceiverTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 active.configure_servers([])
 
-    def screen_with_audio(self, *, opus=False):
+    def screen_with_audio(self, *, opus=False, red=0, native=False):
         from sender import load_gstreamer
         try:
             glib, gst, *_ = load_gstreamer()
         except (ImportError, ValueError):
             self.skipTest('Run with the packaged GStreamer Python runtime')
 
+        protection = (f'! rtpredenc pt=63 distance={red} ! rtpreddec name=red pt=63 '
+                      '! capssetter caps="application/x-rtp,payload=(int)111" '
+                      '! rtpstorage size-time=500000000 ' if red else '')
         sound = ('audiotestsrc is-live=true samplesperbuffer=960 ! audio/x-raw,rate=48000,channels=2 '
-                 '! opusenc audio-type=restricted-lowdelay bitrate=128000 ! rtpopuspay seqnum-offset=0 '
-                 '! rtpjitterbuffer name=rtp' if opus else
+                 '! opusenc audio-type=restricted-lowdelay bitrate=128000 ! rtpopuspay pt=111 ssrc=43 seqnum-offset=0 '
+                 + protection + '! rtpjitterbuffer name=rtp' if opus else
                  'audiotestsrc name=sound is-live=true wave=silence ! fakesink name=audio sync=true async=false')
         pipeline = gst.parse_launch(
             'videotestsrc name=picture is-live=true ! video/x-raw,width=32,height=32,framerate=60/1 '
@@ -172,6 +175,12 @@ class ReceiverTests(unittest.TestCase):
             receiver.audio_sink, receiver.audio_ssrc = 'fakesink', 43
             receiver.selected, receiver.volume = True, 1.0
             receiver.fec_decoder = None
+            if red:
+                from gi.repository import GstRtp
+                receiver.rtp = GstRtp
+                receiver.fec_offered = native
+                receiver.audio_red_offered = True
+                receiver.on_aux_receiver_added(None, None, pipeline.get_by_name('red'))
             rtp = pipeline.get_by_name('rtp')
             receiver.jitter = {42: (gst.ElementFactory.make('rtpjitterbuffer'), None), 43: (rtp, None)}
             receiver.attach_audio(rtp.get_static_pad('src'))
@@ -179,7 +188,7 @@ class ReceiverTests(unittest.TestCase):
         receiver.configure_video_playout()
         return receiver
 
-    def play_opus(self, rx, inject, latency_ms, until_ms, lost):
+    def play_opus(self, rx, inject, latency_ms, until_ms, lost, before_red=False):
         pipeline, gst = rx.pipeline, rx.gst
         pipeline.set_latency(latency_ms * gst.MSECOND)
         rtp = pipeline.get_by_name('rtp')
@@ -190,7 +199,8 @@ class ReceiverTests(unittest.TestCase):
             if buf.pts >= until_ms * gst.MSECOND:
                 done.set()
 
-        rtp.get_static_pad('sink').add_probe(gst.PadProbeType.BUFFER, inject)
+        wire = pipeline.get_by_name('red') if before_red else rtp
+        wire.get_static_pad('sink').add_probe(gst.PadProbeType.BUFFER, inject)
         rx.audio_output.set_property('signal-handoffs', True)
         rx.audio_output.connect('handoff', rendered)
         self.addCleanup(pipeline.set_state, gst.State.NULL)
@@ -263,6 +273,75 @@ class ReceiverTests(unittest.TestCase):
         errors = [abs(b - a - duration) for (a, duration), (b, _) in zip(pcm, pcm[1:])]
         self.assertLessEqual(max(errors[:19]), gst.MSECOND)
         self.assertGreater(errors[19], 450 * gst.MSECOND)
+
+    def test_native_lowdelay_red_keeps_plc_without_waiting_for_nonexistent_opus_fec(self):
+        rx = self.screen_with_audio(opus=True, red=1, native=True)
+        self.assertFalse(rx.audio_decoder.get_property('use-inband-fec'))
+        self.assertTrue(rx.audio_decoder.get_property('plc'))
+        rx.command({'type': 'interactive-playout', 'active': True, 'enabled': True})
+        audio = Mock()
+        rx.video_clock.audio = audio
+        rx.video_clock.frame_lead = Mock(return_value=0)
+        audio.get_latency.return_value = 150 * rx.gst.MSECOND
+        audio.get_ts_offset.return_value = 0
+        rx.video_clock.schedule_audio(None, None)
+        deadline = audio.get_latency.return_value + audio.set_ts_offset.call_args.args[0]
+        self.assertGreaterEqual(deadline, 60 * rx.gst.MSECOND)
+        self.assertLessEqual(deadline, 70 * rx.gst.MSECOND)
+        browser = self.screen_with_audio(opus=True, red=1)
+        self.assertTrue(browser.audio_decoder.get_property('use-inband-fec'))
+
+    def test_restores_interleaved_opus_before_jitter_and_conceals_only_remaining_loss(self):
+        self.check_red_bursts(distance=2, restored=7)
+
+    def test_restores_next_packet_opus_before_jitter_and_conceals_only_remaining_loss(self):
+        self.check_red_bursts(distance=1, restored=4)
+
+    def test_red_loss_notifications_survive_a_short_output_stall(self):
+        self.check_red_bursts(distance=2, restored=7, stall=True)
+
+    def test_plain_opus_loss_notifications_survive_a_short_output_stall(self):
+        self.check_red_bursts(distance=0, restored=0, stall=True)
+
+    def test_sfu_opus_loss_notifications_survive_a_short_output_stall(self):
+        self.check_red_bursts(distance=0, restored=0, stall=True, sfu=True)
+
+    def check_red_bursts(self, distance, restored, stall=False, sfu=False):
+        rx = self.screen_with_audio(opus=True, red=distance, native=True)
+        if sfu:
+            rx.sfu_playout = SfuPlayout()
+            rx.configure_video_playout()
+        gst = rx.gst
+        losses = {10, 15, 16, 22, 23, 24, 31, 32, 33, 34, 35}
+
+        def drop(_pad, info):
+            seq = int.from_bytes(info.get_buffer().extract_dup(2, 2), 'big')
+            return gst.PadProbeReturn.DROP if seq in losses else gst.PadProbeReturn.OK
+
+        stalled = Event()
+
+        def delay_event(_pad, info):
+            event = info.get_event()
+            structure = event.get_structure()
+            if (structure is not None and structure.get_name() == 'GstRTPPacketLost'
+                    and structure.get_value('seqnum') == 32):
+                stalled.set()
+                sleep(.065)
+            return gst.PadProbeReturn.OK
+
+        if stall:
+            pad = rx.pipeline.get_by_name('rtp').get_static_pad('src')
+            pad.add_probe(gst.PadProbeType.EVENT_DOWNSTREAM, delay_event)
+        lost = len(losses) - restored
+        self.play_opus(rx, drop, latency_ms=150, until_ms=970, lost=lost, before_red=bool(distance))
+        self.assertEqual(stalled.is_set(), stall)
+        self.assertEqual(rx.audio_queue_overruns, 0)
+        self.assertEqual(rx.audio_decoder.get_property('stats').get_value('plc-duration'), lost * 20 * gst.MSECOND)
+        self.assertEqual(rx.audio_red_recovered, restored)
+        rx.promise = Mock(return_value=[{'type': 'inbound-rtp', 'ssrc': 43}])
+        audio, = rx.stats()
+        self.assertEqual(audio.get('nativeAudioUnrecoveredPackets'), lost)
+        self.assertEqual(audio.get('nativeAudioRecoveredPackets'), restored if distance else None)
 
     def test_video_repair_does_not_evict_good_opus_packets_after_loss(self):
         rx = self.screen_with_audio(opus=True)
@@ -569,7 +648,7 @@ class ReceiverTests(unittest.TestCase):
         video.set_property.assert_any_call('latency', 208)
         video.set_property.assert_any_call('rtx-max-retries', 5)
         video.set_property.assert_any_call('rtx-retry-timeout', 24)
-        audio.set_property.assert_any_call('drop-on-latency', True)
+        audio.set_property.assert_any_call('drop-on-latency', False)
         audio.set_property.assert_any_call('latency', 100)
         self.assertEqual(receiver.video_clock.paired_limit_ms, 214)
         receiver.command({'type': 'interactive-playout', 'enabled': False, 'active': True})
@@ -901,6 +980,31 @@ class ReceiverTests(unittest.TestCase):
                 else:
                     self.assertNotIn(('do-retransmission', True),
                                      [call.args for call in jitterbuffer.set_property.call_args_list])
+
+    def test_initial_feedback_budget_is_shared_across_ssrcs_and_returns_to_auto(self):
+        rx = Receiver.__new__(Receiver)
+        rx.gst = Mock(MSECOND=1_000_000)
+        rx.glib, rx.jitter, rx.video_ssrc = Mock(), {}, 12
+        rtpbin = Mock()
+        session = rtpbin.emit.return_value
+        properties = {'twcc-feedback-interval': 0, 'rtcp-min-interval': 5_000_000_000, 'bandwidth': 0.0}
+        session.get_property.side_effect = properties.__getitem__
+        session.set_property.side_effect = properties.__setitem__
+        rx.on_jitterbuffer(rtpbin, Mock(), 0, 43)
+        rx.on_jitterbuffer(rtpbin, Mock(), 0, 12)
+        self.assertGreaterEqual(properties['bandwidth'], 1_000_000)
+        rx.glib.timeout_add.assert_called_once()
+        duration, restore = rx.glib.timeout_add.call_args.args
+        self.assertLessEqual(duration, 5000)
+        self.assertFalse(restore())
+        self.assertEqual(properties['bandwidth'], 0)
+        rx.on_jitterbuffer(rtpbin, Mock(), 0, 51)
+        self.assertEqual(properties['bandwidth'], 0)
+        # A configured session has its own feedback policy.
+        properties['bandwidth'] = 500_000
+        rx.jitter.clear()
+        rx.on_jitterbuffer(rtpbin, Mock(), 0, 52)
+        self.assertEqual(properties['bandwidth'], 500_000)
 
     def test_batches_twcc_and_schedules_regular_rtcp_for_timely_rtx(self):
         receiver = Receiver.__new__(Receiver)

@@ -1,13 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { Connection } from '@moq/net';
+import { Connection, Time } from '@moq/net';
+import { Signal } from '@moq/signals';
+import type { Sync } from '@moq/watch';
 import { openMoqPublisher, openMoqSubscriber } from './screen-moq-media.js';
 import type { ScreenSharePublishOptions } from './screen-share.js';
 
 const {
-  playerFrames, playerAudio, decoderVideo, decoderAudio, videoConfig, audioConfig, videoDisplay,
+  playerFrames, playerAudio, decoderVideo, decoderAudio, videoConfig, audioConfig, videoDisplay, clocks,
   encoderCatalog, encoderStats, encoderResolved, audioCatalog, audioStats, closedResources
 } = vi.hoisted(() => ({
   playerFrames: { peek: vi.fn(), subscribe: vi.fn() },
+  clocks: [] as Sync[],
   playerAudio: { peek: vi.fn(), subscribe: vi.fn() },
   decoderVideo: { peek: vi.fn() },
   decoderAudio: { peek: vi.fn() },
@@ -32,14 +35,23 @@ vi.mock('@moq/publish', () => {
   class AudioEncoder extends Resource { out = { catalog: audioCatalog, stats: audioStats }; }
   return { Broadcast: Resource, Video: { Capture: Resource, Encoder: VideoEncoder }, Audio: { Capture: Resource, Encoder: AudioEncoder } };
 });
-vi.mock('@moq/watch', () => ({
-  Player: class {
-    renderer = { out: { frame: playerFrames } };
-    video = { out: { display: videoDisplay, stats: decoderVideo }, source: { out: { config: videoConfig } } };
-    audio = { out: { root: playerAudio, stats: decoderAudio }, source: { out: { config: audioConfig } } };
-    close = closedResources;
-  }
-}));
+vi.mock('@moq/watch', async importOriginal => {
+  const { Sync } = await importOriginal<typeof import('@moq/watch')>();
+  return {
+    Player: class {
+      readonly sync: Sync;
+      constructor(props: ConstructorParameters<typeof Sync>[0]) {
+        this.sync = new Sync(props);
+        clocks.push(this.sync);
+      }
+      renderer = { out: { frame: playerFrames, timestamp: { peek: () => 1000 } } };
+      video = { out: { display: videoDisplay, stats: decoderVideo, buffered: { peek: () => [{ start: 990, end: 1170 }] } },
+        source: { out: { config: videoConfig } } };
+      audio = { out: { root: playerAudio, stats: decoderAudio }, source: { out: { config: audioConfig } } };
+      close = () => { this.sync.close(); closedResources(); };
+    }
+  };
+});
 
 const grant = { url: 'https://draft-18.cloudflare.mediaoverquic.com/test-token', namespace: 'meeting/unique' };
 const options: ScreenSharePublishOptions = { codec: 'h264', frameRate: 30, maxBitrate: 4_000_000, degradationPreference: 'maintain-resolution' };
@@ -71,6 +83,7 @@ let peerClose: ReturnType<typeof vi.fn>;
 let peerStats: ReturnType<typeof vi.fn>;
 
 beforeEach(() => {
+  clocks.length = 0;
   vi.resetAllMocks();
   peer = Promise.withResolvers<null>();
   peerClose = vi.fn();
@@ -133,6 +146,26 @@ describe('MoQ browser media sessions', () => {
     session.close();
   });
 
+  it('bounds a persistent catalog peak on the real SDK clock without stats polling or reconnecting', async () => {
+    playerFrames.peek.mockReturnValue({ timestamp: 100 });
+    Object.defineProperty(HTMLCanvasElement.prototype, 'captureStream', {
+      configurable: true, value: () => ({ getVideoTracks: () => [] })
+    });
+    const session = await openMoqSubscriber(grant, new AbortController().signal);
+    const clock = clocks[0];
+    const jitter = new Signal<Time.Milli | undefined>(Time.Milli(50));
+    const dispose = clock.register(jitter);
+    try {
+      await vi.waitFor(() => expect(clock.out.delay.peek()).toBe(150));
+      jitter.set(Time.Milli(5_000));
+      await vi.waitFor(() => expect(clock.out.delay.peek()).toBe(300));
+      expect(clock.out.maxAge.peek()).toBe(300);
+      expect(peerStats).not.toHaveBeenCalled();
+      expect(peerClose).not.toHaveBeenCalled();
+      expect(await session.readStats?.()).toMatchObject({ playoutTargetMs: 300, videoBacklogMs: 170, delayLimited: true });
+    } finally { dispose(); session.close(); }
+  });
+
   it('reads viewer media counters when transport statistics are unavailable', async () => {
     playerFrames.peek.mockReturnValue({ timestamp: 100 });
     decoderVideo.peek.mockReturnValue({ frameCount: 38, bytesReceived: 30_245 });
@@ -147,7 +180,8 @@ describe('MoQ browser media sessions', () => {
     const session = await openMoqSubscriber(grant, new AbortController().signal);
     expect(await session.readStats?.()).toEqual({
       protocol: 'moqt-18', codec: 'vp8', width: 1920, height: 1080,
-      frameCount: 38, videoBytes: 30_245, audioBytes: 777, hasAudio: true
+      frameCount: 38, videoBytes: 30_245, audioBytes: 777, hasAudio: true,
+      playoutTargetMs: 100, videoBacklogMs: 170, delayLimited: false
     });
     session.close();
   });

@@ -75,10 +75,11 @@ it.each(['windows', undefined, 'android'] as const)('keeps mobile retransmission
 it('separates video loss, shared audio loss and local Opus playback problems', () => {
   render(<LanguageProvider initialLocale="zh-CN"><WebRtcStatsPanel embedded mode="p2p" requestedCodec="auto"
     snapshot={{ sampledAt: 1, counters: {}, receiver: { packetsLost: 0, audioPacketsLost: 2,
-      nativeAudioConcealedMs: 40, nativeAudioLatePackets: 1, nativeAudioQueueOverruns: 0 } }}
+      nativeAudioConcealedMs: 40, nativeAudioLatePackets: 1, nativeAudioQueueOverruns: 0, nativeAudioRecoveredPackets: 3 } }}
   /></LanguageProvider>);
   expect(rowValue('视频丢包数')).toHaveTextContent(/^0$/);
   expect(rowValue('共享音频丢包数')).toHaveTextContent(/^2$/);
+  expect(rowValue('共享音频 RED 恢复包数')).toHaveTextContent(/^3$/);
   expect(rowValue('音频迟到包数')).toHaveTextContent(/^1$/);
   expect(rowValue('音频丢包补偿时长')).toHaveTextContent(/^40 ms$/);
   expect(rowValue('音频队列溢出次数')).toHaveTextContent(/^0$/);

@@ -3,7 +3,6 @@ import { ApiRequestError } from '../api/client.js';
 import type { CloudflareScreenSession } from './cloudflare-sfu.js';
 import type { ScreenSharePublishOptions } from './screen-share.js';
 import type { BrowserEncodingPreference } from './browser-video-encoding.js';
-import { NativeScreenPeer } from './native-screen-peer.js';
 
 type Session = Pick<CloudflareScreenSession, 'publish' | 'subscribe' | 'close' | 'getStatsReport'>
   & Partial<Pick<CloudflareScreenSession, 'getQualitySource' | 'usedAndroidReceiver'>>;
@@ -21,9 +20,12 @@ export class CloudflareScreenRecovery {
   private failures = 0;
   private retryTimer?: ReturnType<typeof setTimeout>;
   private videoTimer?: ReturnType<typeof setTimeout>;
+  private displayedStream?: MediaStream;
+  private confirmed = false;
   private tail: Promise<void> = Promise.resolve();
   private closePromise?: Promise<void>;
-  private playback?: { at: number; frames: number; packets: number; nacks: number; id: string };
+  private playback?: { at: number; frames: number; packets: number; nacks: number; id: string; ssrc?: number;
+    received?: number; lost?: number; sparseHealthy: boolean };
   private relayingSlowPlayback = false;
   private androidFallback = false;
 
@@ -55,6 +57,13 @@ export class CloudflareScreenRecovery {
   getStatsReport(): Promise<RTCStatsReport | undefined> {
     return this.session?.getStatsReport() ?? Promise.resolve(undefined);
   }
+  confirmPlayback(stream: MediaStream): boolean {
+    if (this.stopped || stream !== this.displayedStream) return false;
+    this.confirmed = true;
+    clearTimeout(this.videoTimer);
+    this.failures = 0;
+    return true;
+  }
   async getQualitySource() {
     const session = this.session;
     if (!session) return undefined;
@@ -63,21 +72,27 @@ export class CloudflareScreenRecovery {
       ? await session.getQualitySource()
       : { key: session, transport: 'cloudflare-sfu' as const, report: await session.getStatsReport() };
     if (session !== this.session || generation !== this.generation) return;
-    if (!this.publisher && !this.retryTimer && source?.key instanceof NativeScreenPeer && source.report) {
-      this.observeNativePlayback(source.report);
+    if (!this.publisher && this.confirmed && !this.retryTimer && source?.report && !globalThis.document?.hidden) {
+      this.observePlayback(source.report);
+    } else {
+      this.playback = undefined;
     }
     return source;
   }
   // A long-RTT path can keep delivering packets but lose most complete
   // pictures. Leave the subscription running to detect recovery. A static
   // desktop or a single lost keyframe must not create a second upload.
-  private observeNativePlayback(report: RTCStatsReport) {
+  private observePlayback(report: RTCStatsReport) {
     const video = [...report.values()].find(s => s.type === 'inbound-rtp' && s.kind === 'video');
-    if (!video || ![video.framesDecoded, video.packetsReceived, video.nackCount].every(Number.isFinite)) return;
+    if (!video || ![video.framesDecoded, video.packetsReceived].every(Number.isFinite)) {
+      this.playback = undefined;
+      return;
+    }
     const current = { at: performance.now(), frames: video.framesDecoded, packets: video.packetsReceived,
-      nacks: video.nackCount, id: video.id };
+      nacks: Number.isFinite(video.nackCount) ? video.nackCount : 0, id: video.id, ssrc: video.ssrc,
+      received: video.framesReceived, lost: video.packetsLost, sparseHealthy: false };
     const previous = this.playback;
-    if (!previous || current.id !== previous.id || current.frames < previous.frames
+    if (!previous || current.id !== previous.id || current.ssrc !== previous.ssrc || current.frames < previous.frames
       || current.packets < previous.packets || current.nacks < previous.nacks) {
       this.playback = current;
       return;
@@ -87,11 +102,18 @@ export class CloudflareScreenRecovery {
     this.playback = current;
     if (seconds > 10) return;
     const fps = (current.frames - previous.frames) / seconds;
+    // Static documents may only refresh every two seconds. Require two
+    // windows of new, complete pictures without fresh loss or NACKs.
+    const decoded = current.frames - previous.frames;
+    current.sparseHealthy = decoded >= 2 && current.packets > previous.packets
+      && current.packets - previous.packets < 150 * seconds
+      && Number.isFinite(current.lost) && current.lost === previous.lost && current.nacks === previous.nacks
+      && current.received - (previous.received ?? NaN) === decoded;
     if (!this.relayingSlowPlayback && fps < 10 && current.packets - previous.packets >= 150 * seconds
-      && current.nacks - previous.nacks >= 5 * seconds) {
+      && (fps === 0 || current.nacks - previous.nacks >= 5 * seconds)) {
       this.relayingSlowPlayback = true;
       this.deps.onRecovering?.(true);
-    } else if (this.relayingSlowPlayback && fps >= 22) {
+    } else if (this.relayingSlowPlayback && (fps >= 22 || (previous.sparseHealthy && current.sparseHealthy))) {
       this.relayingSlowPlayback = false;
       this.deps.onRecovering?.(false);
     }
@@ -99,6 +121,7 @@ export class CloudflareScreenRecovery {
   close(): Promise<void> {
     if (this.closePromise) return this.closePromise;
     this.stopped = true;
+    this.displayedStream = undefined;
     this.generation++;
     clearTimeout(this.retryTimer); clearTimeout(this.videoTimer);
     const session = this.session; this.session = undefined;
@@ -110,12 +133,13 @@ export class CloudflareScreenRecovery {
     this.playback = undefined;
     this.relayingSlowPlayback = false;
     const generation = ++this.generation;
-    let videoReceived = false;
+    this.displayedStream = undefined;
+    this.confirmed = false;
     const session = this.deps.createSession(stream => {
       if (!this.current(generation)) return;
-      videoReceived = true;
-      clearTimeout(this.videoTimer);
-      this.failures = 0;
+      // Mount the stream so the visible player can render it. An unmuted
+      // track alone cannot cancel the deadline or reset retry backoff.
+      this.displayedStream = stream;
       this.deps.onStream?.(stream);
       this.deps.onRecovering?.(false);
     }, error => this.fail(generation, error));
@@ -126,8 +150,16 @@ export class CloudflareScreenRecovery {
       if (this.publisher) {
         this.failures = 0;
         this.deps.onRecovering?.(false);
-      } else if (!videoReceived) {
-        this.videoTimer = setTimeout(() => this.fail(generation, new Error('Cloudflare SFU did not deliver screen video.')), 12000);
+      } else if (!this.confirmed) {
+        const check = () => {
+          if (!this.current(generation) || this.confirmed) return;
+          if (globalThis.document?.hidden) {
+            this.videoTimer = setTimeout(check, 12_000);
+            return;
+          }
+          this.fail(generation, new Error('Cloudflare SFU did not deliver screen video.'));
+        };
+        this.videoTimer = setTimeout(check, 12_000);
       }
     } catch (error) {
       this.fail(generation, error);
@@ -139,6 +171,8 @@ export class CloudflareScreenRecovery {
     if (!this.current(generation)) return;
     if (!this.publisher && this.session?.usedAndroidReceiver) this.androidFallback = true;
     this.generation++; // Invalidate duplicate errors and late stream callbacks immediately.
+    this.displayedStream = undefined;
+    this.confirmed = false;
     clearTimeout(this.videoTimer);
     // Authentication/authorization errors require a fresh join or share grant.
     if (isTerminalCloudflareError(error)) {

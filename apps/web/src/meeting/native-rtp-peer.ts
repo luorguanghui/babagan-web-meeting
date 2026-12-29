@@ -8,6 +8,7 @@ import type { RemoteCaptureCursorEvent, RemoteControlTransport } from './remote-
 import { hasRemoteCursor, hasRemoteMotion, isRemoteCursorShape } from './remote-control-protocol.js';
 
 const maxAudioBufferedBytes = 4096;
+const maxAudioBacklogMs = 60;
 const maxControlBufferedBytes = REMOTE_CONTROL_MESSAGE_LIMIT;
 const maxSignalBufferedBytes = 65_536;
 
@@ -62,6 +63,9 @@ export interface NativeRtpState {
 
 export interface NativeRtpVideoStats {
   at: number;
+  audioRedActive?: boolean;
+  audioSocketDrops?: number;
+  audioInboxDrops?: number;
   capturedFrames?: number;
   encodedFrames?: number;
   encodedBytes?: number;
@@ -158,6 +162,9 @@ export class NativeRtpPeer {
   private cursorOffered = false;
   private motionOffered = false;
   private videoStats?: NativeRtpVideoStats;
+  private readonly pendingAudio: { bytes: ArrayBuffer; timestampUs: number; expires: number }[] = [];
+  private audioRetry?: ReturnType<typeof setTimeout>;
+  private audioSocketDrops = 0;
   private videoRunningTimeUs?: number;
   private readonly controlListeners = new Set<{ message(data: unknown, lane?: 'motion'): void; refresh(): void }>();
   private readonly cursorListeners = new Set<(event: RemoteCaptureCursorEvent) => void>();
@@ -239,17 +246,46 @@ export class NativeRtpPeer {
 
   audio(packet: ArrayBuffer, timestampUs: number): void {
     if (!this.settings.audio || !this.started || this.closed || this.socket.readyState !== 1
-      || this.socket.bufferedAmount > maxAudioBufferedBytes || !Number.isSafeInteger(timestampUs) || timestampUs <= 0
+      || !Number.isSafeInteger(timestampUs) || timestampUs <= 0
       || packet.byteLength === 0 || packet.byteLength > 4096) return;
     const bytes = new ArrayBuffer(8 + packet.byteLength);
     new DataView(bytes).setBigUint64(0, BigInt(timestampUs));
     new Uint8Array(bytes, 8).set(new Uint8Array(packet));
-    try { this.socket.send(bytes); } catch { this.interrupted(); }
+    if (!this.pendingAudio.length && this.socket.bufferedAmount <= maxAudioBufferedBytes) {
+      try { this.socket.send(bytes); } catch { this.interrupted(); }
+      return;
+    }
+    // Local control traffic can briefly fill the WebSocket. Keep at most
+    // three Opus packets, before RTP sequencing, without delaying input.
+    this.pendingAudio.push({ bytes, timestampUs, expires: performance.now() + maxAudioBacklogMs });
+    this.flushAudio();
   }
+
+  private readonly flushAudio = (): void => {
+    clearTimeout(this.audioRetry);
+    this.audioRetry = undefined;
+    if (this.closed || this.socket.readyState !== 1) return;
+    const now = performance.now();
+    const newest = this.pendingAudio.at(-1)?.timestampUs ?? 0;
+    while (this.pendingAudio.length) {
+      const packet = this.pendingAudio[0];
+      if (this.pendingAudio.length > 3 || packet.expires <= now || newest - packet.timestampUs >= maxAudioBacklogMs * 1000) {
+        this.audioSocketDrops++;
+      } else if (this.socket.bufferedAmount > maxAudioBufferedBytes) {
+        this.audioRetry = setTimeout(this.flushAudio, 5);
+        return;
+      } else {
+        try { this.socket.send(packet.bytes); } catch { this.interrupted(); return; }
+      }
+      this.pendingAudio.shift();
+    }
+  };
 
   close(): void {
     if (this.closed) return;
     this.closed = true;
+    clearTimeout(this.audioRetry);
+    this.pendingAudio.length = 0;
     this.source.signal.removeEventListener('abort', this.interrupted);
     this.socket.removeEventListener('open', this.open);
     this.socket.removeEventListener('message', this.receive);
@@ -356,11 +392,14 @@ export class NativeRtpPeer {
         // Keep encoded byte counts separate from on-wire RTP throughput.
         const stats = { capturedFrames: counter(message.capturedFrames), encodedFrames: counter(message.encodedFrames),
           encodedBytes: counter(message.encodedBytes),
+          audioRedActive: typeof message.audioRedActive === 'boolean' ? message.audioRedActive : undefined,
+          audioInboxDrops: counter(message.audioInboxDrops),
           encoderBitrateBps: counter(message.encoderBitrateBps), congestionEstimateBps: counter(message.congestionEstimateBps),
           rtpPacketization: readRtpPacketization(message.rtpPacketization), rtpRateRecovery: readRtpRateRecovery(message.rtpRateRecovery),
           secureCapture: readSecureCapture(message) };
         if (Object.values(stats).some(value => value !== undefined)) {
-          this.videoStats = { at: performance.now(), ...stats };
+          this.videoStats = { at: performance.now(), ...stats,
+            ...(this.settings.audio ? { audioSocketDrops: this.audioSocketDrops } : {}) };
           this.events.videoStats?.(this.videoStats);
         }
         break;

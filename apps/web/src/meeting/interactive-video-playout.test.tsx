@@ -101,6 +101,34 @@ it('allows a short native audio reserve without bouncing between immediate displ
   expect(setInteractivePlayout).toHaveBeenLastCalledWith(false, false);
 });
 
+it.each(['concealedMs', 'latePackets', 'queueOverruns'] as const)(
+  'stays interactive on recovered Opus packets but protects playback on new %s', field => {
+    const setInteractivePlayout = vi.fn();
+    const policy = new InteractiveVideoPlayout({ setInteractivePlayout }, true);
+    const sound = { id: 'audio', ssrc: 8, packetsLost: 0, recoveredPackets: 0, concealedMs: 0, latePackets: 0, queueOverruns: 0 };
+    for (let i = 0; i <= 4; i++) {
+      policy.observe(true, stats(1000 * i, { videoLeadMs: 50, inboundAudio: { ...sound, packetsLost: i, recoveredPackets: i } }));
+    }
+    expect(setInteractivePlayout).toHaveBeenLastCalledWith(true, true);
+    policy.observe(true, stats(5000, { videoLeadMs: 50, inboundAudio: { ...sound, packetsLost: 4, recoveredPackets: 4, [field]: 1 } }));
+    expect(setInteractivePlayout).toHaveBeenLastCalledWith(false, true);
+  });
+
+it('does not slow down control for late originals already recovered by RED', () => {
+  const setInteractivePlayout = vi.fn();
+  const policy = new InteractiveVideoPlayout({ setInteractivePlayout }, true);
+  for (let i = 0; i <= 4; i++) {
+    const audio = { id: 'audio', ssrc: 8, packetsLost: 0, recoveredPackets: i * 2,
+      latePackets: i * 2, concealedMs: 0, unrecoveredPackets: 0 };
+    policy.observe(true, stats(1000 * i, { videoLeadMs: 50, inboundAudio: audio }));
+  }
+  expect(setInteractivePlayout).toHaveBeenLastCalledWith(true, true);
+  const missing = { id: 'audio', ssrc: 8, packetsLost: 1, recoveredPackets: 9,
+    latePackets: 9, concealedMs: 0, unrecoveredPackets: 1 };
+  policy.observe(true, stats(5000, { videoLeadMs: 50, inboundAudio: missing }));
+  expect(setInteractivePlayout).toHaveBeenLastCalledWith(false, true);
+});
+
 it('keeps native repair active when loss puts remote playback back on the shared clock', () => {
   const setInteractivePlayout = vi.fn();
   const policy = new InteractiveVideoPlayout({ setInteractivePlayout });

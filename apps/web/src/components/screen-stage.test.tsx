@@ -186,6 +186,28 @@ it('keeps the same visible video when route improvement starts and ends', () => 
   expect(getVisibleVideo(container)).toBe(video);
 });
 
+it('waits for a presented frame on an SFU handover and discards a callback after source replacement', () => {
+  const stream = makeStream(), next = makeStream();
+  const confirm = vi.fn();
+  const { container, rerender } = render(<ScreenStage stream={stream} waitForVideoFrame onPlaybackConfirmed={confirm} />);
+  const video = getVisibleVideo(container);
+  const callbacks: VideoFrameRequestCallback[] = [];
+  Object.defineProperties(video, {
+    paused: { value: false }, readyState: { value: HTMLMediaElement.HAVE_CURRENT_DATA },
+    requestVideoFrameCallback: { value: (fn: VideoFrameRequestCallback) => callbacks.push(fn) },
+    cancelVideoFrameCallback: { value: vi.fn() }
+  });
+  fireEvent.loadedData(video);
+  expect(confirm).not.toHaveBeenCalled();
+  rerender(<ScreenStage stream={next} waitForVideoFrame onPlaybackConfirmed={confirm} />);
+  callbacks[0](0, {} as VideoFrameCallbackMetadata);
+  expect(confirm).not.toHaveBeenCalled();
+  fireEvent.loadedData(container.querySelector('video[data-stage-probe]')!);
+  fireEvent.playing(video);
+  callbacks.at(-1)!(1, {} as VideoFrameCallbackMetadata);
+  expect(confirm).toHaveBeenCalledExactlyOnceWith(next);
+});
+
 it('confirms remote playback only when the requested stream has a frame in the visible player', () => {
   const stream = makeStream();
   const confirm = vi.fn();

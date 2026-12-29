@@ -15,11 +15,13 @@ describe('WebRTC screen-share statistics', () => {
   it('separates shared audio loss and local playback counters from video on the same transport', () => {
     const video = { type: 'inbound-rtp', kind: 'video', transportId: 'share', packetsLost: 0 };
     const audio = { type: 'inbound-rtp', kind: 'audio', transportId: 'share', packetsLost: 2,
-      nativeAudioConcealedMs: 40, nativeAudioLatePackets: 1, nativeAudioQueueOverruns: 0 };
+      nativeAudioConcealedMs: 40, nativeAudioLatePackets: 1, nativeAudioQueueOverruns: 0,
+      nativeAudioRecoveredPackets: 3, nativeAudioUnrecoveredPackets: 1, concealedSamples: 1920, concealmentEvents: 1 };
     const other = { ...audio, transportId: 'other', packetsLost: 90 };
     const snapshot = summarizeWebRtcStats([report({ video, other, audio })]);
     expect(snapshot.receiver).toMatchObject({ packetsLost: 0, audioPacketsLost: 2, nativeAudioConcealedMs: 40,
-      nativeAudioLatePackets: 1, nativeAudioQueueOverruns: 0 });
+      nativeAudioLatePackets: 1, nativeAudioQueueOverruns: 0,
+      nativeAudioRecoveredPackets: 3, nativeAudioUnrecoveredPackets: 1, audioConcealedSamples: 1920, audioConcealmentEvents: 1 });
     for (const next of [report({ video, other }), report({ video, audio, second: { ...audio } })]) {
       const { receiver } = summarizeWebRtcStats([next], snapshot);
       expect(receiver?.audioPacketsLost).toBeUndefined();

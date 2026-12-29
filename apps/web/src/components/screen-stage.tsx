@@ -642,19 +642,29 @@ export function ScreenStage({
     const video = videoRef.current;
     if (!watchPlayback || !stream || !video || nativeScreenFor(stream)) return;
     let confirmed = false;
-    const ready = () => {
+    let frame: number | undefined;
+    const confirm = () => {
+      frame = undefined;
       if (confirmed || video.srcObject !== stream || video.paused || video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) return;
       confirmed = true;
       playbackConfirmedRef.current?.(stream);
+    };
+    const ready = () => {
+      if (confirmed || frame !== undefined || video.srcObject !== stream) return;
+      if (waitForVideoFrame && typeof video.requestVideoFrameCallback === 'function') {
+        frame = video.requestVideoFrameCallback(confirm);
+      } else confirm();
     };
     video.addEventListener('loadeddata', ready);
     video.addEventListener('playing', ready);
     ready();
     return () => {
+      confirmed = true;
+      if (frame !== undefined) video.cancelVideoFrameCallback?.(frame);
       video.removeEventListener('loadeddata', ready);
       video.removeEventListener('playing', ready);
     };
-  }, [stream, videoRef, watchPlayback]);
+  }, [stream, videoRef, watchPlayback, waitForVideoFrame]);
 
   useEffect(() => {
     const element = videoRef.current;
