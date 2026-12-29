@@ -71,6 +71,9 @@ if (android) {
 if (win) {
   if (win.dirty || win.product !== 'babagan-client') throw new Error('Build Windows from a clean committed checkout before publishing');
   if (win.sequence !== sequence) throw new Error('Windows payload sequence must match the signed feed');
+  const [major, minor, patch] = win.version.split('.').map(Number);
+  if ((major > 0 || minor > 1 || (minor === 1 && patch >= 108)) && win.sources?.file !== 'third-party-sources.zip')
+    throw new Error('Build Windows with the matching media source archive before publishing');
   if ((channel === 'windows' || win.updateKeyId) && win.updateKeyId !== key.keyId) throw new Error('Windows build uses a different update key');
 }
 for (const item of [win, android]) if (item && !/^\d+\.\d+\.\d+$/.test(item.version)) throw new Error('Invalid client version');
@@ -81,6 +84,7 @@ const versions = {};
 const catalog = { schema: 1, releases: {} };
 const manifest = { schema: 1, product: 'babagan-client-release', sequence, source, releases: {} };
 if (win) {
+  if (win.sources) await artifact(resolve(windowsRoot, 'third-party-sources.zip'), win.sources, resolve(destination, 'windows', win.version, 'third-party-sources.zip'));
   await artifact(resolve(windowsRoot, win.zip.file), win.zip, resolve(destination, 'windows', win.version, 'client.zip'));
   await artifact(resolve(windowsRoot, win.installer.file), win.installer, resolve(destination, 'windows', win.version, `BabaganClientSetup-${win.version}.exe`));
   feeds.windows = await feed('windows', win.version, win.zip);
@@ -88,6 +92,7 @@ if (win) {
   catalog.releases.windows = { available: true, version: win.version, url: `/downloads/clients/windows/${win.version}/BabaganClientSetup-${win.version}.exe`, sha256: win.installer.sha256, bytes: win.installer.bytes };
   manifest.releases.windows = { version: win.version, artifacts: [
     { path: `windows/${win.version}/client.zip`, sha256: win.zip.sha256, bytes: win.zip.bytes },
+    ...(win.sources ? [{ path: `windows/${win.version}/third-party-sources.zip`, sha256: win.sources.sha256, bytes: win.sources.bytes }] : []),
     { path: `windows/${win.version}/BabaganClientSetup-${win.version}.exe`, sha256: win.installer.sha256, bytes: win.installer.bytes }
   ] };
 }

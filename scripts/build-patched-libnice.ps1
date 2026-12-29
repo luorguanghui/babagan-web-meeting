@@ -6,7 +6,7 @@ param(
   [Parameter(Mandatory)][string]$Destination,
   [string]$Patch,
   [string]$Archive,
-  [string]$WorkRoot = (Join-Path $env:LOCALAPPDATA 'BabaganDevelopment/libnice-build'),
+  [string]$WorkRoot = (Join-Path $Destination 'work'),
   [string]$Python = 'python'
 )
 $ErrorActionPreference = 'Stop'

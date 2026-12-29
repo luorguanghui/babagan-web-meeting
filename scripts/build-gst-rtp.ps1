@@ -5,6 +5,7 @@ param(
   [Parameter(Mandatory)][string]$StockDll,
   [Parameter(Mandatory)][string]$Destination,
   [string]$WorkRoot,
+  [string]$ToolRoot,
   [string]$Patch
 )
 
@@ -30,8 +31,9 @@ $fecSource = (Resolve-Path -LiteralPath $fecSource).Path
 $sdkPath = (Resolve-Path -LiteralPath $GStreamerSdk).Path
 $vcPath = (Resolve-Path -LiteralPath $VcVars64).Path
 if (!$WorkRoot) { $WorkRoot = $env:BABAGAN_GST_RTP_BUILD_ROOT }
-if (!$WorkRoot) { $WorkRoot = Join-Path $env:LOCALAPPDATA 'BabaganDevelopment/gst-rtp-build' }
+if (!$WorkRoot) { $WorkRoot = Join-Path $out 'work' }
 $workBase = (New-Item -ItemType Directory -Path $WorkRoot -Force).FullName
+if (!$ToolRoot) { $ToolRoot = $workBase }
 if ($workBase -match '[^\x00-\x7f]') { throw 'Use an ASCII -WorkRoot for the GStreamer SDK pkg-config tool.' }
 $run = (New-Item -ItemType Directory -Path (Join-Path $workBase ([guid]::NewGuid().ToString('N')))).FullName
 $sdk = $sdkPath
@@ -39,6 +41,7 @@ $sdkJunction = $null
 
 function Get-PinnedFile($Name, $Url, $Hash) {
   $file = Join-Path $workBase $Name
+  if (!(Test-Path -LiteralPath $file) -and (Test-Path -LiteralPath (Join-Path $ToolRoot $Name))) { $file = Join-Path $ToolRoot $Name }
   $bundled = Join-Path $PSScriptRoot $Name
   if (Test-Path -LiteralPath $bundled -PathType Leaf) { $file = $bundled }
   if (!(Test-Path -LiteralPath $file)) {
@@ -64,7 +67,7 @@ try {
 
   $toolchain = '1.92.0-x86_64-pc-windows-msvc'
   $cacheScript = Join-Path $PSScriptRoot 'gst-rust-cache.ps1'
-  $cache = & $cacheScript $workBase $toolchain
+  $cache = & $cacheScript $ToolRoot $toolchain
   $env:CARGO_HOME = Join-Path $cache.Root 'cargo'
   $env:RUSTUP_HOME = Join-Path $cache.Root 'rustup'
   $cargo = Join-Path $env:CARGO_HOME 'bin/cargo.exe'

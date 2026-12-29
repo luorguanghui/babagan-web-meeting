@@ -16,9 +16,9 @@ $sequence = [long](Read-Host "Enter the verified next Windows release sequence")
 ./scripts/build-desktop-client.ps1 -Sequence $sequence -GStreamerRuntime output/gstreamer-portable
 ```
 
-The RTP build keeps Rust and Cargo under `%LOCALAPPDATA%/BabaganDevelopment/gst-rtp-build`. A physical `pacer-rust` cache is reusable. Fresh builds and builds with a legacy junction use `pacer-rust-local` so cleaning a checkout cannot remove the toolchain. Keep this directory separate from the disposable `pacer-cargo-target` build output. For a custom cache, set `BABAGAN_GST_RTP_BUILD_ROOT` to a persistent ASCII path. Run `./scripts/gst-rust-cache.test.ps1` to check recovery after a junction target or toolchain binary disappears.
+Fresh builds use `output/development`. Set `BABAGAN_DEVELOPMENT_ROOT` to share a persistent development directory across checkouts. The default resolver also recognizes existing Go, Android and Rust tools in `%LOCALAPPDATA%/BabaganDevelopment`. The independent `BABAGAN_GST_RTP_BUILD_ROOT` override still takes an ASCII path. Keep toolchains separate from disposable `pacer-cargo-target` output. Run `./scripts/gst-rust-cache.test.ps1` to check recovery after a junction target or toolchain binary disappears.
 
-The GStreamer build also compiles libnice 0.1.24 for the native UDP adapter with MSVC x64, Python 3.12 and Git. It compares export ordinals and imported DLLs with the stock library and verifies which DLL webrtcbin actually loads. The ZIP and installer include the source archive, patch, rebuild instructions and licenses under `sources/libnice/`.
+The GStreamer build compiles libnice 0.1.24 for the native UDP adapter with MSVC x64, Python 3.12 and Git. It compares export ordinals and imported DLLs with the stock library and verifies which DLL webrtcbin actually loads. The build checks the files selected from the pinned wheels and the final payload against `scripts/windows-payload.mjs`. Review changes to this inventory and rerun media tests when updating the runtime. License texts and the versioned source URL ship with the application.
 
 The build pins and verifies the WebView2 SDK NuGet archive and embeds the repository's **public** update key. It requires the existing workspace Node dependencies and the Windows .NET Framework compiler; it does not require a .NET SDK or install a global runtime. The private release key is never packaged.
 
@@ -26,13 +26,16 @@ Outputs under `output/desktop-client/`:
 
 - `BabaganClientSetup-<version>.exe` installs the embedded client payload for the current Windows user and can install or upgrade the optional privileged remote assistance service.
 - `client.zip`: immutable update payload, without Node/FFmpeg or mutable WebView profile data.
+- `third-party-sources.zip` contains the original media library sources, patches and rebuild scripts. Publish it alongside the installer and update ZIP. The release manifest authenticates all three files.
 - `release.json`: artifact hashes, sizes, source commit, dirty flag, and release sequence.
 
 The installer reuses compatible Node 24, FFmpeg with `ddagrab dup_frames`, and an existing Evergreen WebView2 Runtime. It also searches the previous Edge helper installation for reusable dependencies. Missing dependencies are downloaded only from pinned Babagan HTTPS URLs. `runtime-artifacts.json` identifies the unchanged, Microsoft-signed WebView2 installer that the server must mirror.
 
 Update staging removes the consumed archive after the verified candidate is saved. The client removes obsolete versions after the launcher confirms a healthy start. Active runtime dependencies and pending updates are retained.
 
-Installation uses `%LOCALAPPDATA%/Babagan/DesktopClient`. The root `Babagan.exe` is a stable bootstrap; versioned application files live beneath `versions/`, and `current.json` is replaced atomically. The profile and runtime files live outside version directories. The preceding version is retained. An owned child must initialize WebView2 and the helper within 35 seconds before the bootstrap accepts a pending version; otherwise it restores the preceding version while retaining the highest sequence, preventing retries of the failed release.
+Installation uses `%LOCALAPPDATA%/Babagan/DesktopClient`. The root `Babagan.exe` is a stable bootstrap. Versioned application files live beneath `versions/` and `current.json` is replaced atomically. The preceding version is retained until startup succeeds. An owned child must initialize WebView2 and the helper within 35 seconds before the bootstrap accepts a pending version. Otherwise it restores the preceding version while retaining the highest sequence.
+
+The installer registers `Babagan.Uninstall.exe` under the current user's Windows Uninstall key. A healthy client refreshes this registration after an update, including migration from older launchers. A confirmation dialog offers separate choices for local data and the machine-wide service. Cancelling elevation keeps the client installed. The diagnostic `--verify-package` mode never registers a product, creates shortcuts or requests a service change.
 
 The homepage installers since version 0.1.7 embed `scripts/windows-update-public-key.json` and use `/downloads/clients/windows-current/stable.json`. Use the current installer to migrate from a build using the original signing key. The verifier checks RSASSA-PKCS1-v1_5/SHA-256 over the exact decoded payload bytes, the pinned key ID, product, platform, channel, protocol, versioned artifact URL, size, and SHA-256. A signature or network error leaves the installed application usable. Windows applies its own publisher checks to the installer. [Download the current client](https://meet.babagan.cloud/#downloads) · [Release workflow](../../../docs/runbooks/client-releases.md)
 

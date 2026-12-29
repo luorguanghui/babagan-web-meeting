@@ -6,6 +6,8 @@ The desktop helper can build a D3D11/NVENC and GStreamer WebRTC RTP session for 
 
 ## Standalone Edge helper and FFmpeg compatibility
 
+The Windows installer packages the launcher, CLI bundle, module configuration and license files. The portable CLI distribution also includes its launch scripts and user guide. Starting with 0.2.10 the installer checks the helper and switches both shortcuts before pruning recognized obsolete versions. It preserves unknown files, shared runtimes and directories needed by the current version. The desktop client may depend on this helper's FFmpeg installation. See the [local storage guide](../../docs/runbooks/local-cleanup.md).
+
 The following launcher, I420 preview and FFmpeg instructions apply to the standalone helper and compatibility paths. For the bundled Windows client use the [desktop build and release workflow](../../docs/runbooks/client-releases.md).
 
 Requirements: Node 24, the repository's pnpm dependencies, Microsoft Edge, and an FFmpeg build whose `-hide_banner -h filter=ddagrab` output lists the boolean `dup_frames` option. Merely having `ddagrab` is insufficient: older builds can repeat the previous desktop frame internally without providing an opt-out. The CLI inspects this feature before reporting readiness and rejects incompatible builds with an actionable `--ffmpeg`/`BABAGAN_FFMPEG` error. PowerShell 7 is required only for the convenience launcher. A compatible portable FFmpeg can be selected without replacing any system installation.

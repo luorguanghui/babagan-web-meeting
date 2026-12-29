@@ -8,6 +8,7 @@ namespace Babagan {
   internal static class ShellIdentity {
     internal const string AppId = "Babagan.Meeting.Desktop";
     internal const string ShortcutName = "Babagan 客户端.lnk";
+    internal const string UninstallShortcut = "卸载 Babagan 客户端.lnk";
 
     [DllImport("shell32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
     static extern int SetCurrentProcessExplicitAppUserModelID(string appId);
@@ -15,33 +16,55 @@ namespace Babagan {
 
     internal static void ApplyToProcess() { SetCurrentProcessExplicitAppUserModelID(AppId); }
 
-    internal static string[] ShortcutFolders() {
-      return new[] { Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory),
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.StartMenu), "Programs", "Babagan") };
-    }
+    internal static string Desktop { get { return Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory); } }
+    internal static string Programs { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "Babagan"); } }
 
-    internal static void WriteShortcut(string executable, string folder) {
+    internal static void WriteShortcut(string executable, string folder, bool uninstall = false) {
+      if (!Path.IsPathRooted(folder)) return;
       Directory.CreateDirectory(folder);
-      var filename = Path.Combine(folder, ShortcutName);
+      var filename = Path.Combine(folder, uninstall ? UninstallShortcut : ShortcutName);
+      if (File.Exists(filename) && !Targets(filename, executable)) return;
       dynamic shell = Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell"));
       dynamic shortcut = null;
       try {
         shortcut = shell.CreateShortcut(filename);
         shortcut.TargetPath = executable;
         shortcut.WorkingDirectory = Path.GetDirectoryName(executable);
-        shortcut.Description = "Babagan Windows 会议客户端";
+        shortcut.Arguments = "";
+        shortcut.Description = uninstall ? "卸载 Babagan 客户端" : "Babagan Windows 会议客户端";
         shortcut.IconLocation = executable + ",0";
         shortcut.Save();
       } finally {
         if (shortcut != null) Marshal.FinalReleaseComObject(shortcut);
         Marshal.FinalReleaseComObject(shell);
       }
-      StampShortcut(filename, executable);
+      if (!uninstall) StampShortcut(filename, executable);
+    }
+
+    internal static bool Targets(string filename, string executable) {
+      if (!File.Exists(filename) || (File.GetAttributes(filename) & FileAttributes.ReparsePoint) != 0) return false;
+      var link = new ShellLink();
+      try {
+        ((IPersistFile)link).Load(filename, 0);
+        return Targets(link, executable);
+      } finally { Marshal.FinalReleaseComObject(link); }
+    }
+
+    static bool Targets(ShellLink link, string executable) {
+      var target = new StringBuilder(32768);
+      Marshal.ThrowExceptionForHR(((IShellLink)link).GetPath(target, target.Capacity, IntPtr.Zero, 4));
+      return String.Equals(target.ToString(), executable, StringComparison.OrdinalIgnoreCase);
+    }
+
+    internal static void RemoveShortcut(string executable, string folder, string name) {
+      if (!Path.IsPathRooted(folder)) return;
+      var filename = Path.Combine(folder, name);
+      if (Targets(filename, executable)) File.Delete(filename);
     }
 
     internal static void StampInstalledShortcuts() {
       var executable = Path.Combine(Package.Root, "Babagan.exe");
-      foreach (var folder in ShortcutFolders()) {
+      foreach (var folder in new[] { Desktop, Programs }) {
         if (!Path.IsPathRooted(folder)) continue;
         try { StampShortcut(Path.Combine(folder, ShortcutName), executable); }
         catch (COMException) { /* A shortcut can be unavailable without preventing a meeting. */ }
@@ -56,9 +79,7 @@ namespace Babagan {
       try {
         var persisted = (IPersistFile)link;
         persisted.Load(filename, 2); // STGM_READWRITE
-        var target = new StringBuilder(32768);
-        Marshal.ThrowExceptionForHR(((IShellLink)link).GetPath(target, target.Capacity, IntPtr.Zero, 4));
-        if (!String.Equals(target.ToString(), executable, StringComparison.OrdinalIgnoreCase)) return false;
+        if (!Targets(link, executable)) return false;
         var store = (IPropertyStore)link;
         var key = AppIdKey();
         if (ReadAppId(store, ref key) == AppId) return true;

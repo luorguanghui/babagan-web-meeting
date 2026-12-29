@@ -1,8 +1,10 @@
-param([string]$DevelopmentRoot = (Join-Path $env:LOCALAPPDATA 'BabaganDevelopment'), [switch]$Emulator)
+param([string]$DevelopmentRoot = $env:BABAGAN_DEVELOPMENT_ROOT, [switch]$Emulator)
+$paths = & (Join-Path $PSScriptRoot 'development-paths.ps1') -DevelopmentRoot $DevelopmentRoot
+$DevelopmentRoot = $paths.Android
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $sdk = Join-Path $DevelopmentRoot 'android-sdk'
-$cache = Join-Path $DevelopmentRoot 'downloads'
+$cache = Join-Path $paths.Root 'downloads'
 New-Item -ItemType Directory -Force -Path $sdk,$cache | Out-Null
 function Get-VerifiedDownload([string]$Url, [string]$Destination, [string]$Sha256) {
     if (!(Test-Path -LiteralPath $Destination)) {
@@ -31,8 +33,8 @@ if (!(Test-Path -LiteralPath $gradle)) {
 }
 $env:ANDROID_HOME = $sdk
 $env:ANDROID_SDK_ROOT = $sdk
-$env:GRADLE_USER_HOME = Join-Path $DevelopmentRoot 'gradle-cache'
-@('y') * 80 | & $manager "--sdk_root=$sdk" --licenses | Out-File -LiteralPath (Join-Path $DevelopmentRoot 'sdk-licenses.log')
+$env:GRADLE_USER_HOME = Join-Path $paths.Root 'gradle-cache'
+@('y') * 80 | & $manager "--sdk_root=$sdk" --licenses | Out-File -LiteralPath (Join-Path $paths.Root 'sdk-licenses.log')
 & $manager "--sdk_root=$sdk" 'platform-tools' 'platforms;android-36' 'build-tools;36.0.0' 'ndk;28.2.13676358'
 if ($LASTEXITCODE -ne 0) { throw 'Android SDK installation failed.' }
 if ($Emulator) {

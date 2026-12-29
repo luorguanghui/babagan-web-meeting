@@ -69,6 +69,8 @@ class PublisherTests(unittest.TestCase):
         catalog, envelopes = {"schema": 1, "releases": {}}, {}
         for platform in platforms:
             filenames = ["client.zip", f"BabaganClientSetup-{version}.exe"] if platform == "windows" else ["Babagan.apk"]
+            if platform == "windows" and publisher.version(version) >= (0, 1, 108):
+                filenames.insert(1, "third-party-sources.zip")
             artifacts = []
             for filename in filenames:
                 path = f"{platform}/{version}/{filename}"
@@ -133,12 +135,54 @@ class PublisherTests(unittest.TestCase):
 
         self.assertEqual(result, {"published": True, "sequence": 1, "versions": {"windows": "2.0.0"}})
         clients = self.downloads / "clients"
-        for path in (*WINDOWS_METADATA, "windows/2.0.0/client.zip", "windows/2.0.0/BabaganClientSetup-2.0.0.exe"):
+        for path in (*WINDOWS_METADATA, "windows/2.0.0/client.zip", "windows/2.0.0/third-party-sources.zip",
+                     "windows/2.0.0/BabaganClientSetup-2.0.0.exe"):
             self.assertEqual((clients / path).read_bytes(), (windows / path).read_bytes())
         self.assertEqual(self.metadata(), legacy)
         self.assertFalse((clients / "android/2.0.0").exists())
         self.assertEqual(len(list((self.windows_state / "history").glob("*.json"))), 1)
         self.assertEqual(len(list((self.state / "history").glob("*.json"))), 1)
+
+    def test_windows_requires_the_separate_matching_sources_from_108(self):
+        self.publish(self.stage(108, "0.1.107", windows_only=True), windows_only=True)
+        bundle = self.stage(109, "0.1.108", windows_only=True)
+        (bundle / "windows/0.1.108/third-party-sources.zip").write_bytes(b"another release")
+        with self.assertRaises(publisher.ReleaseError):
+            self.publish(bundle, windows_only=True)
+        self.assertFalse((self.downloads / "clients/windows/0.1.108").exists())
+
+    @unittest.skipUnless(shutil.which("node"), "Node required for release preparation")
+    def test_prepare_and_publish_across_the_windows_layout_change(self):
+        scripts = self.root / "scripts"
+        scripts.mkdir()
+        for filename in ("prepare-client-release.mjs", "client-release-tools.mjs"):
+            shutil.copyfile(Path(__file__).with_name(filename), scripts / filename)
+        shutil.copyfile(self.key_path, scripts / "windows-update-public-key.json")
+        build = self.root / "output/desktop-client"
+        build.mkdir(parents=True)
+        for patch_version in (107, 108, 109):
+            sequence = patch_version + 1
+            version = f"0.1.{patch_version}"
+            info = {"version": version, "sequence": sequence, "source": "a" * 40, "dirty": False,
+                    "product": "babagan-client", "updateKeyId": self.key["keyId"]}
+            files = {"zip": "client.zip", "installer": f"BabaganClientSetup-{version}.exe"}
+            if patch_version >= 108:
+                files["sources"] = "third-party-sources.zip"
+            for kind, name in files.items():
+                data = (name + version).encode()
+                (build / name).write_bytes(data)
+                info[kind] = {"file": name, "bytes": len(data), "sha256": publisher.sha(data)}
+            (build / "release.json").write_bytes(publisher.encoded(info))
+            target = self.root / "output" / version
+            subprocess.run(["node", str(scripts / "prepare-client-release.mjs"), "--windows-only",
+                            "--destination", str(target), "--sequence", str(sequence)], check=True,
+                           env={**os.environ, "BABAGAN_WINDOWS_UPDATE_KEY": str(self.private)}, capture_output=True)
+            self.publish(target, windows_only=True)
+            clients = self.downloads / "clients"
+            for name in files.values():
+                self.assertEqual((clients / "windows" / version / name).read_bytes(), (build / name).read_bytes())
+            catalog = publisher.parse_json((clients / "windows-current/catalog.json").read_bytes())
+            self.assertTrue(catalog["releases"]["windows"]["url"].endswith(files["installer"]))
 
     def test_windows_only_rejects_tampered_feed_signature(self):
         windows = self.stage(windows_only=True)
@@ -171,7 +215,7 @@ class PublisherTests(unittest.TestCase):
         result = subprocess.run([sys.executable, "-B", str(script), str(source), "--windows-only", "--dry-run",
                                  "--downloads-root", str(self.downloads), "--openssl", OPENSSL], capture_output=True)
         self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
-        self.assertEqual(publisher.parse_json(result.stdout), {"dryRun": True, "sequence": 1, "artifacts": 2})
+        self.assertEqual(publisher.parse_json(result.stdout), {"dryRun": True, "sequence": 1, "artifacts": 3})
         self.assertFalse(self.downloads.exists())
 
     def test_publish_idempotent_preserves_legacy_and_runtime(self):

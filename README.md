@@ -124,3 +124,9 @@ Windows 10/11 的 Chrome 和 Edge 可作为网页收发端，也可以使用原�
 主页提供 Web 入口、Windows 和 Android 客户端，以及 Windows 原生共享组件。现行版本由两个签名渠道提供。Web 页面调整可独立部署，涉及原生采集、签名更新或高权限服务时需要发布对应客户端包。 [客户端下载](https://meet.babagan.cloud/#downloads) · [当前发布与验收记录](docs/runbooks/babagan-handoff.md)
 
 稳定客户端通过各自的签名清单检查更新。Windows 客户端在可安全切换时自动安装已下载的更新并重启。已安装的高权限远控服务按组件修订值独立检查升级，需在本机确认 UAC。Android 客户端重新打开后加载最新网页。 [发布与软件包说明](docs/runbooks/client-releases.md) · [手机验收步骤](docs/runbooks/android-client-testing.md)
+
+### 管理 Windows 客户端
+
+从 Windows 0.1.108 起，可在 **设置 → 应用 → 已安装的应用**（Windows 10 为“应用和功能”）中搜索 **Babagan 客户端**，也可以从开始菜单的 Babagan 文件夹或托盘右键菜单卸载。旧版通过自动更新首次成功启动后会补登记。尚未升级时，可直接打开新版安装器，选择 **卸载客户端**。旧版需先从托盘退出。
+
+卸载默认保留本机登录状态、个人设备授权和缓存，可勾选清除。移除高权限远控服务和对应防火墙规则需要管理员确认，会影响这台电脑的其他 Windows 用户。独立安装的高质量共享组件和接收的文件会保留。各目录用途见[本机文件与构建缓存](docs/runbooks/local-cleanup.md#本机文件与构建缓存)。

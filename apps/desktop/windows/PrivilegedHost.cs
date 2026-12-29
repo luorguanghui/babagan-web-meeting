@@ -321,10 +321,19 @@ namespace Babagan {
 
     internal static bool InstallOrUpgradeServiceElevated(string appDirectory, bool? allowWebRtcUdp = null, bool onlyUpgrade = false) {
       if (!HasServiceBinaries(appDirectory)) return false;
-      string serviceExe = Path.Combine(appDirectory, "Babagan.Service.exe");
+      var arguments = (onlyUpgrade ? "--upgrade " : "--install ") + Package.Quote(appDirectory);
+      if (allowWebRtcUdp.HasValue) arguments += allowWebRtcUdp.Value ? " --allow-webrtc-udp" : " --revoke-webrtc-udp";
+      return RunServiceMaintenance(Path.Combine(appDirectory, "Babagan.Service.exe"), arguments);
+    }
+
+    internal static bool UninstallServiceElevated(string versionDirectory) {
+      var exe = Package.Child(versionDirectory, "Babagan.Service.exe");
+      return File.Exists(exe) && RunServiceMaintenance(exe, "--uninstall") &&
+        !QueryServiceStatus().Installed && !Directory.Exists(PrivilegedProtocol.ServiceInstallDir);
+    }
+
+    static bool RunServiceMaintenance(string serviceExe, string arguments) {
       try {
-        var arguments = (onlyUpgrade ? "--upgrade " : "--install ") + Package.Quote(appDirectory);
-        if (allowWebRtcUdp.HasValue) arguments += allowWebRtcUdp.Value ? " --allow-webrtc-udp" : " --revoke-webrtc-udp";
         var info = new ProcessStartInfo(serviceExe, arguments) {
           UseShellExecute = true,
           Verb = "runas",

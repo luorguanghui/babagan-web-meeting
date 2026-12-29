@@ -7,6 +7,7 @@ $allowedRoot = [IO.Path]::GetFullPath((Join-Path $projectRoot 'output')) + [IO.P
 if (-not $buildRoot.StartsWith($allowedRoot, [StringComparison]::OrdinalIgnoreCase)) { throw 'Desktop output must be inside the repository output directory.' }
 if ($Sequence -lt 1 -or $Sequence -gt 9007199254740991) { throw 'Invalid release sequence.' }
 $source = Join-Path $projectRoot 'apps/desktop/windows'
+$development = & (Join-Path $PSScriptRoot 'development-paths.ps1')
 $native = Join-Path $projectRoot 'apps/native-capture/windows'
 $compiler = Join-Path $env:WINDIR 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
 if (-not (Test-Path -LiteralPath $compiler)) { throw '.NET Framework compiler is required.' }
@@ -50,7 +51,7 @@ New-Item -ItemType Directory -Path $payload -Force | Out-Null
 $go = $env:BABAGAN_GO
 if (!$go) {
   $tool = Get-Command go.exe -ErrorAction SilentlyContinue
-  $go = if ($tool) { $tool.Source } else { Join-Path $env:LOCALAPPDATA 'BabaganDevelopment/go-toolchain/go/bin/go.exe' }
+  $go = if ($tool) { $tool.Source } else { $development.Go }
 }
 if (!(Test-Path -LiteralPath $go -PathType Leaf)) { throw 'Set BABAGAN_GO to the Go compiler (1.23+).' }
 Push-Location (Join-Path $projectRoot 'apps/p2p-transport')
@@ -95,7 +96,8 @@ if ($GStreamerRuntime) {
   if ($LASTEXITCODE -ne 0 -or -not $probe.codecs) { throw 'The bundled GStreamer runtime failed its RTP probe.' }
   $runtime = Join-Path $payload 'runtime'
   New-Item -ItemType Directory -Path $runtime | Out-Null
-  Copy-Item -Recurse -LiteralPath $gst -Destination (Join-Path $runtime 'gstreamer')
+  & node (Join-Path $PSScriptRoot 'windows-payload.mjs') runtime $gst (Join-Path $runtime 'gstreamer')
+  if ($LASTEXITCODE -ne 0) { throw 'Unexpected GStreamer runtime inventory.' }
   Add-Content -LiteralPath (Join-Path $payload 'THIRD-PARTY-NOTICES.txt') -Value 'Python embeddable distribution: https://www.python.org/downloads/release/python-31210/. GStreamer Python wheels: https://gstreamer.freedesktop.org/download/. License files are in the bundled runtime and its installed wheel metadata.'
 
   # The bridge uses the D3D11 API of the same GStreamer version as the bundled wheels.
@@ -125,20 +127,32 @@ if ($GStreamerRuntime) {
   $bridgeSource = Join-Path $projectRoot 'apps/native-capture/gstreamer'
   $niceBuild = Join-Path $buildRoot 'patched-libnice'
   $niceDll = Join-Path $runtime 'gstreamer/Lib/site-packages/gstreamer_plugins_libs/bin/nice-10.dll'
-  & pwsh -NoProfile -File (Join-Path $PSScriptRoot 'build-patched-libnice.ps1') -GStreamerSdk $gstSdk -VcVars64 $vcvars64 -StockDll $niceDll -Destination $niceBuild
-  if ($LASTEXITCODE -ne 0) { throw 'Bundled libnice build or ABI verification failed.' }
-  Copy-Item -LiteralPath (Join-Path $niceBuild 'nice-10.dll') -Destination $niceDll -Force
-  $sources = New-Item -ItemType Directory -Force -Path (Join-Path $payload 'sources')
-  Copy-Item -Recurse -LiteralPath (Join-Path $niceBuild 'source') -Destination (Join-Path $sources.FullName 'libnice')
-  Add-Content -LiteralPath (Join-Path $payload 'THIRD-PARTY-NOTICES.txt') -Value 'libnice 0.1.24, modified by Babagan for a checked direct UDP candidate. The replaceable shared library is distributed under LGPL-2.1-or-later. Complete original source, Babagan patch, license texts and rebuild script are in sources/libnice/.'
-  $rtpDll = Join-Path $runtime 'gstreamer/Lib/site-packages/gstreamer_plugins/lib/gstreamer-1.0/gstrsrtp.dll'
-  $rtpBuild = Join-Path $buildRoot 'gst-rtp'
-  if (-not $SkipTests) { & (Join-Path $PSScriptRoot 'gst-rust-cache.test.ps1') }
-  & pwsh -NoProfile -File (Join-Path $PSScriptRoot 'build-gst-rtp.ps1') -GStreamerSdk $gstSdk -VcVars64 $vcvars64 -StockDll $rtpDll -Destination $rtpBuild
-  if ($LASTEXITCODE -ne 0) { throw 'Bundled GStreamer RTP timer build failed.' }
+  # pkg-config needs ASCII paths. Only an ephemeral alias lives outside the workspace.
+  $work = (New-Item -ItemType Directory -Path $development.Root -Force).FullName
+  $aliasDir = $null
+  try {
+    if ($work -match '[^\x00-\x7f]') {
+      $aliasDir = [IO.Directory]::CreateTempSubdirectory('babagan-sdk-').FullName
+      $work = (New-Item -ItemType Junction -Path (Join-Path $aliasDir 'build') -Target $work).FullName
+    }
+    & pwsh -NoProfile -File (Join-Path $PSScriptRoot 'build-patched-libnice.ps1') -GStreamerSdk $gstSdk -VcVars64 $vcvars64 -StockDll $niceDll -Destination $niceBuild -WorkRoot (Join-Path $work 'libnice-build')
+    if ($LASTEXITCODE -ne 0) { throw 'Bundled libnice build or ABI verification failed.' }
+    Copy-Item -LiteralPath (Join-Path $niceBuild 'nice-10.dll') -Destination $niceDll -Force
+    $rtpDll = Join-Path $runtime 'gstreamer/Lib/site-packages/gstreamer_plugins/lib/gstreamer-1.0/gstrsrtp.dll'
+    $rtpBuild = Join-Path $buildRoot 'gst-rtp'
+    if (-not $SkipTests) { & (Join-Path $PSScriptRoot 'gst-rust-cache.test.ps1') }
+    $rtpWork = if ($env:BABAGAN_GST_RTP_BUILD_ROOT) { $env:BABAGAN_GST_RTP_BUILD_ROOT } else { Join-Path $work 'gst-rtp-build' }
+    $tools = if ($env:BABAGAN_GST_RTP_BUILD_ROOT -or $development.Rust -eq (Join-Path $development.Root 'gst-rtp-build')) { $rtpWork } else { $development.Rust }
+    & pwsh -NoProfile -File (Join-Path $PSScriptRoot 'build-gst-rtp.ps1') -GStreamerSdk $gstSdk -VcVars64 $vcvars64 -StockDll $rtpDll -Destination $rtpBuild -WorkRoot $rtpWork -ToolRoot $tools
+    if ($LASTEXITCODE -ne 0) { throw 'Bundled GStreamer RTP timer build failed.' }
+  } finally {
+    if ($aliasDir) {
+      $aliasPath = Join-Path $aliasDir 'build'
+      if ([IO.DirectoryInfo]::new($aliasPath).LinkTarget) { [IO.Directory]::Delete($aliasPath) }
+      [IO.Directory]::Delete($aliasDir)
+    }
+  }
   Copy-Item -LiteralPath (Join-Path $rtpBuild 'gstrsrtp.dll') -Destination $rtpDll -Force
-  Copy-Item -Recurse -LiteralPath (Join-Path $rtpBuild 'source') -Destination (Join-Path $sources.FullName 'gst-rtp')
-  Add-Content -LiteralPath (Join-Path $payload 'THIRD-PARTY-NOTICES.txt') -Value 'GStreamer Rust RTP plug-in 0.15.4 (5d373ca68), modified by Babagan for Windows pacing, bandwidth estimation and native RS-FEC under MPL-2.0. Original source, changes, license and build script are in sources/gst-rtp/.'
   $bridgeBuild = Join-Path $buildRoot 'adapter-bridge'
   New-Item -ItemType Directory -Path $bridgeBuild -Force | Out-Null
   $bridgeDll = Join-Path $payload 'apps/native-capture/gstreamer/gstbabaganadapterbridge.dll'
@@ -192,6 +206,15 @@ print("webrtcbin loaded the packaged libnice 0.1.24")
 $versionMatch = [regex]::Match((Get-Content -LiteralPath (Join-Path $source 'Package.cs') -Raw), 'Version = "([0-9.]+)"')
 $version = $versionMatch.Groups[1].Value
 if (-not $version) { throw 'Missing desktop version.' }
+if ($GStreamerRuntime) {
+  $sourceArchive = Join-Path $buildRoot 'third-party-sources.zip'
+  & (Join-Path $PSScriptRoot 'package-media-sources.ps1') -BuildRoot $buildRoot -Payload $payload -Archive $sourceArchive
+  Add-Content -LiteralPath (Join-Path $payload 'THIRD-PARTY-NOTICES.txt') -Value @"
+Modified libnice 0.1.24 (direct UDP candidate checks, LGPL-2.1-or-later) and GStreamer Rust RTP 0.15.4 (5d373ca68, Windows pacing, bandwidth estimation and native RS-FEC, MPL-2.0). License texts are in licenses/. The shared libraries can be replaced.
+Complete upstream archives, changes and rebuild scripts for this version (third-party-sources.zip) are provided alongside the installer at https://meet.babagan.cloud/downloads/clients/windows/$version/third-party-sources.zip
+SHA-256: $((Get-FileHash -LiteralPath $sourceArchive).Hash.ToLowerInvariant())
+"@
+}
 @{ version = $version; sequence = $Sequence } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $payload 'release.json') -Encoding utf8
 $icon = Join-Path $source 'assets/babagan.ico'
 if (-not (Test-Path -LiteralPath $icon)) { $icon = Join-Path $native 'assets/babagan.ico' }
@@ -203,6 +226,8 @@ $remoteControl = @((Join-Path $source 'RemoteControl.cs'), (Join-Path $source 'R
 $displayPicker = Join-Path $source 'DisplayPicker.cs'
 $pickerResource = "/resource:$(Join-Path $source 'display-picker.js'),display-picker.js"
 $shellIdentity = Join-Path $source 'ShellIdentity.cs'
+$integration = @($shellIdentity, (Join-Path $source 'DesktopIntegration.cs'))
+$uninstall = Join-Path $source 'Uninstaller.cs'
 $desktopTray = Join-Path $source 'DesktopTray.cs'
 $desktopTaskbar = Join-Path $source 'DesktopTaskbar.cs'
 $playerWindow = Join-Path $source 'PlayerWindow.cs'
@@ -232,9 +257,13 @@ if ($LASTEXITCODE -ne 0) { throw 'Desktop privileged service build failed.' }
 if ($LASTEXITCODE -ne 0) { throw 'Desktop privileged agent build failed.' }
 & $compiler @options "/out:$(Join-Path $payload 'Babagan.exe')" @minimal (Join-Path $source 'Bootstrap.cs')
 if ($LASTEXITCODE -ne 0) { throw 'Desktop bootstrap build failed.' }
-& $compiler @options @webViewReferences @automationReferences "/out:$(Join-Path $payload 'Babagan.Client.exe')" "/resource:$key,update-key.json" "/resource:$(Join-Path $source 'runtime-artifacts.json'),webview-runtime.json" $serviceRevisionResource $pickerResource @common @remoteControl $displayPicker $shellIdentity $desktopTray $desktopTaskbar $playerWindow $personalDevices $physicalWeb (Join-Path $source 'MeetingRtc.cs') (Join-Path $source 'PersonalDeviceWindow.cs') (Join-Path $source 'Helper.cs') (Join-Path $source 'P2pTransport.cs') (Join-Path $source 'NativeScreenReceiver.cs') (Join-Path $source 'Client.cs')
+& $compiler @options "/out:$(Join-Path $payload 'Babagan.Uninstall.exe')" @minimal @privileged @integration $uninstall
+if ($LASTEXITCODE -ne 0) { throw 'Desktop uninstaller build failed.' }
+& $compiler @options @webViewReferences @automationReferences "/out:$(Join-Path $payload 'Babagan.Client.exe')" "/resource:$key,update-key.json" "/resource:$(Join-Path $source 'runtime-artifacts.json'),webview-runtime.json" $serviceRevisionResource $pickerResource @common @remoteControl $displayPicker @integration $desktopTray $desktopTaskbar $playerWindow $personalDevices $physicalWeb (Join-Path $source 'MeetingRtc.cs') (Join-Path $source 'PersonalDeviceWindow.cs') (Join-Path $source 'Helper.cs') (Join-Path $source 'P2pTransport.cs') (Join-Path $source 'NativeScreenReceiver.cs') (Join-Path $source 'Client.cs')
 if ($LASTEXITCODE -ne 0) { throw 'Desktop client build failed.' }
 if (-not $SkipTests) {
+  & node --test (Join-Path $PSScriptRoot 'windows-payload.test.mjs')
+  if ($LASTEXITCODE -ne 0) { throw 'Installer payload filtering tests failed.' }
   $test = Join-Path $buildRoot 'WebRtcFirewallTests.exe'
   & $compiler /nologo /target:exe /platform:x64 /utf8output /reference:System.Core.dll /reference:System.Web.Extensions.dll /reference:System.IO.Compression.dll /reference:Microsoft.CSharp.dll "/out:$test" (Join-Path $source 'Package.cs') (Join-Path $source 'PrivilegedProtocol.cs') (Join-Path $source 'WebRtcFirewall.cs') (Join-Path $source 'WebRtcFirewallTests.cs')
   if ($LASTEXITCODE -ne 0) { throw 'WebRTC firewall policy tests compilation failed.' }
@@ -263,7 +292,7 @@ if (-not $SkipTests) {
   & $test (Join-Path $buildRoot ('test-' + [guid]::NewGuid().ToString('N'))) (Join-Path $payload 'Babagan.exe')
   if ($LASTEXITCODE -ne 0) { throw 'Updater tests failed.' }
   $test = Join-Path $buildRoot 'DesktopTrayTests.exe'
-  & $compiler /nologo /target:exe /platform:x64 /utf8output /reference:System.Drawing.dll /reference:System.Windows.Forms.dll /reference:System.IO.Compression.dll /reference:System.Web.Extensions.dll "/out:$test" (Join-Path $source 'Package.cs') $desktopTray (Join-Path $source 'DesktopTrayTests.cs')
+  & $compiler /nologo /target:exe /platform:x64 /utf8output /main:Babagan.DesktopTrayTests /reference:System.Drawing.dll /reference:System.Windows.Forms.dll /reference:System.IO.Compression.dll /reference:System.Web.Extensions.dll /reference:System.ServiceProcess.dll /reference:Microsoft.CSharp.dll "/out:$test" @minimal @privileged @integration $uninstall $desktopTray (Join-Path $source 'DesktopTrayTests.cs')
   if ($LASTEXITCODE -ne 0) { throw 'Desktop tray tests compilation failed.' }
   & $test $buildRoot
   if ($LASTEXITCODE -ne 0) { throw 'Desktop tray tests failed.' }
@@ -299,14 +328,20 @@ if (-not $SkipTests) {
   & node --test (Join-Path $source 'display-picker.test.mjs')
   if ($LASTEXITCODE -ne 0) { throw 'Display picker script tests failed.' }
 }
+$kind = if ($GStreamerRuntime) { 'desktop-media' } else { 'desktop' }
+& node (Join-Path $PSScriptRoot 'windows-payload.mjs') $kind $payload
+if ($LASTEXITCODE -ne 0) { throw 'Unexpected desktop client payload.' }
 $zip = Join-Path $buildRoot 'client.zip'
 if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip }
 [IO.Compression.ZipFile]::CreateFromDirectory($payload, $zip, [IO.Compression.CompressionLevel]::Optimal, $false)
 $installer = Join-Path $buildRoot "BabaganClientSetup-$version.exe"
-& $compiler @options "/out:$installer" "/resource:$zip,client.zip" "/resource:$(Join-Path $source 'runtime-artifacts.json'),webview-runtime.json" @common @privileged $shellIdentity (Join-Path $source 'Installer.cs')
+& $compiler @options /main:Babagan.DesktopInstaller "/out:$installer" "/resource:$zip,client.zip" "/resource:$(Join-Path $source 'runtime-artifacts.json'),webview-runtime.json" @common @privileged @integration $uninstall (Join-Path $source 'Installer.cs')
 if ($LASTEXITCODE -ne 0) { throw 'Desktop installer build failed.' }
 $manifest = @{ schema = 1; product = 'babagan-client'; platform = 'windows'; channel = 'stable'; version = $version; sequence = $Sequence; source = (& git -C $projectRoot rev-parse HEAD).Trim(); dirty = [bool](& git -C $projectRoot status --porcelain); payload = $payload; zip = @{ file = 'client.zip'; sha256 = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant(); bytes = (Get-Item -LiteralPath $zip).Length }; installer = @{ file = [IO.Path]::GetFileName($installer); sha256 = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLowerInvariant(); bytes = (Get-Item -LiteralPath $installer).Length }; webViewSdk = $sdkVersion }
 $manifest.updateKeyId = $keyInfo.keyId
+if ($GStreamerRuntime) {
+  $manifest.sources = @{ file = 'third-party-sources.zip'; sha256 = (Get-FileHash -LiteralPath $sourceArchive).Hash.ToLowerInvariant(); bytes = (Get-Item -LiteralPath $sourceArchive).Length }
+}
 $manifest.serviceRevision = $serviceRevision
 $manifest | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $buildRoot 'release.json') -Encoding utf8
 Write-Output "Desktop client built: $installer"

@@ -1,6 +1,6 @@
 param(
     [ValidateSet('Debug','Release')][string]$Configuration = 'Debug',
-    [string]$DevelopmentRoot = (Join-Path $env:LOCALAPPDATA 'BabaganDevelopment'),
+    [string]$DevelopmentRoot = $env:BABAGAN_DEVELOPMENT_ROOT,
     [switch]$SkipTests,
     [string]$SigningStore,
     [string]$SigningAlias = 'babagan',
@@ -9,21 +9,70 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path $PSScriptRoot -Parent
+$paths = & (Join-Path $PSScriptRoot 'development-paths.ps1') -DevelopmentRoot $DevelopmentRoot
+$DevelopmentRoot = $paths.Android
 $gradle = Join-Path $DevelopmentRoot 'gradle-8.13\bin\gradle.bat'
 if (!(Test-Path -LiteralPath $gradle)) { throw 'Run scripts/setup-android-dev.ps1 first.' }
 $env:ANDROID_HOME = Join-Path $DevelopmentRoot 'android-sdk'
 $env:ANDROID_SDK_ROOT = $env:ANDROID_HOME
-$env:GRADLE_USER_HOME = Join-Path $DevelopmentRoot 'gradle-cache'
-$env:BABAGAN_ANDROID_BUILD_ROOT = Join-Path $DevelopmentRoot 'android-build'
+$env:GRADLE_USER_HOME = Join-Path $paths.Root 'gradle-cache'
+$env:BABAGAN_ANDROID_BUILD_ROOT = Join-Path $paths.Root 'android-build'
 if (!$env:BABAGAN_GO) {
     $tool = Get-Command go.exe -ErrorAction SilentlyContinue
-    $env:BABAGAN_GO = if ($tool) { $tool.Source } else { Join-Path $DevelopmentRoot 'go-toolchain/go/bin/go.exe' }
+    $env:BABAGAN_GO = if ($tool) { $tool.Source } else { $paths.Go }
 }
 if (!(Test-Path -LiteralPath $env:BABAGAN_GO)) { throw 'Set BABAGAN_GO to the Go compiler (1.23+).' }
 $tasks = @('assemble' + $Configuration)
 if (!$SkipTests) { $tasks += @('testDebugUnitTest','lintDebug') }
-& $gradle -p (Join-Path $repo 'apps\android') --no-daemon @tasks
-if ($LASTEXITCODE -ne 0) { throw 'Android build failed.' }
+# Gradle's Windows test worker loses non-ASCII paths in the classpath.
+# Expose the workspace output under a temporary ASCII name for this build.
+$aliasDir = $null
+$realBuild = $env:BABAGAN_ANDROID_BUILD_ROOT
+$priorReadCache = $env:GRADLE_RO_DEP_CACHE
+try {
+    # Gradle can reuse downloaded modules while writing transforms and reports
+    # only to the workspace. Explicit development roots retain their layout.
+    $oldCache = Join-Path $DevelopmentRoot 'gradle-cache/caches'
+    if (!$priorReadCache -and $paths.Root -ne $DevelopmentRoot -and (Test-Path -LiteralPath (Join-Path $oldCache 'modules-2'))) {
+        $env:GRADLE_RO_DEP_CACHE = $oldCache
+    }
+    if ($realBuild -match '[^\x00-\x7f]') {
+        $aliasDir = [IO.Directory]::CreateTempSubdirectory('babagan-gradle-').FullName
+        $work = New-Item -ItemType Directory -Path $paths.Root -Force
+        $aliasPath = Join-Path $aliasDir 'work'
+        New-Item -ItemType Junction -Path $aliasPath -Target $work.FullName | Out-Null
+        $env:BABAGAN_ANDROID_BUILD_ROOT = Join-Path $aliasPath 'android-build'
+        $env:GRADLE_USER_HOME = Join-Path $aliasPath 'gradle-cache'
+        if ($DevelopmentRoot -eq $paths.Root) {
+            $env:ANDROID_HOME = Join-Path $aliasPath 'android-sdk'
+            $env:ANDROID_SDK_ROOT = $env:ANDROID_HOME
+            $gradle = Join-Path $aliasPath 'gradle-8.13\bin\gradle.bat'
+        }
+    }
+    $started = [DateTime]::UtcNow
+    & $gradle -p (Join-Path $repo 'apps\android') --no-daemon @tasks
+    if ($LASTEXITCODE -ne 0) { throw 'Android build failed.' }
+} finally {
+    $env:GRADLE_RO_DEP_CACHE = $priorReadCache
+    if ($aliasDir) {
+        # Even --no-daemon uses a single-use JVM. It writes the daemon
+        # registry once more after gradle.bat returns. Keep the alias alive.
+        if ($started) {
+            $logs = Join-Path $env:GRADLE_USER_HOME 'daemon/8.13'
+            foreach ($log in (Get-ChildItem -LiteralPath $logs -Filter 'daemon-*.out.log' -File -ErrorAction SilentlyContinue)) {
+                if ($log.CreationTimeUtc -lt $started -or $log.Name -notmatch '^daemon-(\d+)\.out\.log$') { continue }
+                $worker = Get-Process -Id ([int]$Matches[1]) -ErrorAction SilentlyContinue
+                if ($worker -and $worker.ProcessName -eq 'java') { [void]$worker.WaitForExit(5000) }
+            }
+        }
+        $env:BABAGAN_ANDROID_BUILD_ROOT = $realBuild
+        $env:ANDROID_HOME = Join-Path $DevelopmentRoot 'android-sdk'
+        $env:ANDROID_SDK_ROOT = $env:ANDROID_HOME
+        $env:GRADLE_USER_HOME = Join-Path $paths.Root 'gradle-cache'
+        if ($aliasPath -and [IO.DirectoryInfo]::new($aliasPath).LinkTarget) { [IO.Directory]::Delete($aliasPath) }
+        [IO.Directory]::Delete($aliasDir)
+    }
+}
 $apk = Join-Path $env:BABAGAN_ANDROID_BUILD_ROOT ("app\outputs\apk\{0}\app-{0}{1}.apk" -f $Configuration.ToLower(), $(if ($Configuration -eq 'Release') { '-unsigned' } else { '' }))
 if ($Configuration -eq 'Release' -and $SigningStore) {
     if (!$SigningPasswordFile) { throw 'SigningPasswordFile is required for release signing.' }

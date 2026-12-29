@@ -124,12 +124,12 @@ namespace Babagan {
       var runtime = await Task.Run(() => new RuntimePaths { node = RuntimeDependencies.Find(root, true, token) ?? RuntimeDependencies.Find(Package.LegacyRoot, true, token), ffmpeg = RuntimeDependencies.Find(root, false, token) ?? RuntimeDependencies.Find(Package.LegacyRoot, false, token) }, token);
       if (runtime.node == null) {
         var file = await Downloads.Get(Package.NodeUrl, Package.NodeHash, 36465163, cache, progress, token);
-        using (var stream = File.OpenRead(file)) Package.Extract(stream, Path.Combine(stage, "runtime"), name => name == "node-v24.15.0-win-x64/node.exe" || name == "node-v24.15.0-win-x64/LICENSE" || name == "node-v24.15.0-win-x64/README.md");
+        using (var stream = File.OpenRead(file)) Package.Extract(stream, Path.Combine(stage, "runtime"), name => name == "node-v24.15.0-win-x64/node.exe" || name == "node-v24.15.0-win-x64/LICENSE");
         runtime.node = RuntimeDependencies.Promote(stage, root, true);
       }
       if (runtime.ffmpeg == null) {
         var file = await Downloads.Get(Package.FfmpegUrl, Package.FfmpegHash, 114768076, cache, progress, token);
-        using (var stream = File.OpenRead(file)) Package.Extract(stream, Path.Combine(stage, "runtime"), name => name == "ffmpeg-9.0.2-essentials_build/bin/ffmpeg.exe" || name == "ffmpeg-9.0.2-essentials_build/LICENSE" || name == "ffmpeg-9.0.2-essentials_build/README.txt");
+        using (var stream = File.OpenRead(file)) Package.Extract(stream, Path.Combine(stage, "runtime"), name => name == "ffmpeg-9.0.2-essentials_build/bin/ffmpeg.exe" || name == "ffmpeg-9.0.2-essentials_build/LICENSE");
         runtime.ffmpeg = RuntimeDependencies.Promote(stage, root, false);
       }
       RuntimeDependencies.Save(stage, runtime); await EnsureWebView(cache, progress, token); return runtime;

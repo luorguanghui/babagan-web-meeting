@@ -134,8 +134,9 @@ Android 0.1.6 用户可退出会议并重新打开客户端，载入支持 NVENC
 | --- | --- |
 | `BabaganClientSetup-<版本>.exe` | 首次安装和跨签名公钥迁移，由用户从主页运行。 |
 | `client.zip` | 已安装 Windows 客户端自动下载的更新载荷，内含客户端与采集助手。 |
+| `third-party-sources.zip` | 0.1.108 起与安装器同目录提供的修改版媒体库源码、补丁和重建说明。客户端不自动下载。 |
 | `stable.json` | 客户端校验的签名清单，记录版本、序号、更新 ZIP 地址、大小和 SHA-256。 |
-| `release-manifest.json` | 发布器验签的清单，记录构建提交和 ZIP、EXE 的精确路径、大小与 SHA-256。 |
+| `release-manifest.json` | 发布器验签的清单，记录构建提交和各发布文件的精确路径、大小与 SHA-256。 |
 | `release-proof.json` | 记录提交、序号、公钥身份和签名清单的摘要，用于核对发布材料。 |
 | `catalog.json` | 主页下载索引，发布器会从签名发布清单推导并核对其内容。 |
 
@@ -192,7 +193,7 @@ sudo docker compose --env-file infra/.env.production "${compose_files[@]}" \
 
 1. 更新 `apps/desktop/windows/Package.cs` 的 `Version`，同步 `AssemblyInfo.cs` 的三个程序集版本字段。
 2. 提交源码并在干净检出中构建。用可信公钥验证 `windows-current/stable.json`。选择高于该渠道当前值的新版本号和发布序号 `sequence`，并用同一序号构建和签名。
-3. 在配置了现有 Windows 签名私钥的发布机运行。构建和签名使用同一个序号。Windows 单独发布所需的两份软件包由 Windows 安装器构建脚本生成。
+3. 在配置了现有 Windows 签名私钥的发布机运行。构建和签名使用同一个序号。0.1.108 起，Windows 完整构建同时生成安装器、自动更新包与第三方源码包。
 
 ```powershell
 $releaseSequence = [int](Read-Host '输入已核对的 Windows 发行序号')
@@ -202,7 +203,9 @@ node scripts/prepare-client-release.mjs --windows-only --sequence $releaseSequen
   --destination "output/client-releases/windows-$releaseSequence"
 ```
 
-`output/client-releases/windows-<序号>` 是上传目录。`release.json` 记录 Windows 构建使用的公钥身份，签名工具在生成清单前核对该身份和两份软件包的哈希。已发布的版本文件保持不可变，有内容变更时发布更高版本和序号。涉及宿主桥接、权限或原生行为的变更使用新的客户端版本，网页改动沿用网页发布流程。
+`output/client-releases/windows-<序号>` 是上传目录。`release.json` 记录 Windows 构建使用的公钥身份，签名工具核对该身份和各文件哈希。已发布的版本文件保持不可变，有内容变更时发布更高版本和序号。涉及宿主桥接、权限或原生行为的变更使用新的客户端版本，网页改动沿用网页发布流程。
+
+**第一次发布 0.1.108 或后续版本时，使用含此次变更的 `scripts/publish-client-release.py`**。旧发布器只接受两项，新发布器同时兼容早期两项清单和新版三项清单。预演应报告 3 个文件。确认版本目录包含 `third-party-sources.zip`，其哈希与安装包内 `THIRD-PARTY-NOTICES.txt` 一致。下载页仍指向 EXE，客户端仍通过同一签名渠道只下载 `client.zip`。归档三项，发布验收时检查三个下载地址。变更构建或发布脚本后运行 `node --test scripts/windows-payload.test.mjs scripts/client-release-tools.test.mjs` 和 `python -B scripts/publish-client-release.test.py`。
 
 ## 构建和签名 Android 下一版本
 
@@ -249,7 +252,7 @@ sudo python3 "$release_source/scripts/publish-client-release.py" "$client_stagin
 
 正式发布按以下顺序进行：
 
-1. 验证签名更新清单和发布清单，核对两份软件包、发布证明及主页下载索引。
+1. 验证签名更新清单和发布清单，核对该版本的全部文件、发布证明及主页下载索引。
 2. 获取宿主排他锁，恢复任何上次未完成的事务，再检查当前版本/序号。
 3. 先复制不可变版本文件，在复制过程中再次检查 SHA-256 / 大小，完成 `fsync` 后以不覆盖目标的原子链接发布。相同路径相同内容可重复执行；相同路径不同内容直接失败。
 4. 在下载目录外保存元数据备份和事务日志，再逐文件原子替换 `windows-current` 下的发布清单、证明和更新清单，最后替换 `catalog.json`。

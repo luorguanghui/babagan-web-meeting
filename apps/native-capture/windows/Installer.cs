@@ -39,10 +39,10 @@ namespace Babagan {
         await Task.Run(() => {
           token.ThrowIfCancellationRequested();
           if (!reuseNode) using (var stream = File.OpenRead(node)) Package.Extract(stream, Path.Combine(stage, "runtime"), name =>
-            name == "node-v24.15.0-win-x64/node.exe" || name == "node-v24.15.0-win-x64/LICENSE" || name == "node-v24.15.0-win-x64/README.md");
+            name == "node-v24.15.0-win-x64/node.exe" || name == "node-v24.15.0-win-x64/LICENSE");
           token.ThrowIfCancellationRequested();
           if (!reuseFfmpeg) using (var stream = File.OpenRead(ffmpeg)) Package.Extract(stream, Path.Combine(stage, "runtime"), name =>
-            name == "ffmpeg-9.0.2-essentials_build/bin/ffmpeg.exe" || name == "ffmpeg-9.0.2-essentials_build/LICENSE" || name == "ffmpeg-9.0.2-essentials_build/README.txt");
+            name == "ffmpeg-9.0.2-essentials_build/bin/ffmpeg.exe" || name == "ffmpeg-9.0.2-essentials_build/LICENSE");
         }, token);
         paths.node = paths.node ?? Path.Combine(stage, Package.NodeRelative);
         paths.ffmpeg = paths.ffmpeg ?? Path.Combine(stage, Package.FfmpegRelative);
@@ -155,6 +155,7 @@ namespace Babagan {
             var installed = await Installer.Install(Package.Root, Path.Combine(Package.Root, "downloads"), new Progress<string>(text => { if(!IsDisposed) status.Text = text; }), cancel.Token);
             Installer.Shortcut(installed, Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory));
             Installer.Shortcut(installed, Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.StartMenu), "Programs", "Babagan"));
+            NativeCleanup.AfterInstall(Package.Root, Path.GetDirectoryName(installed));
             executable = installed;
             status.Text = "安装完成，兼容的依赖已复用。双击桌面快捷方式即可。"; install.Text = "打开 Babagan";
           } catch(OperationCanceledException) { status.Text = "下载已取消或超时，可以重试。"; }

@@ -57,7 +57,7 @@ namespace Babagan {
         var stage = Package.Child(root, "stage-" + Guid.NewGuid().ToString("N")); Directory.CreateDirectory(stage);
         try {
           using (var stream = File.OpenRead(zip)) Package.Extract(stream, stage);
-          ValidatePayload(stage); ValidateReceipt(stage, release.version, release.sequence);
+          ValidatePayload(stage, release.version); ValidateReceipt(stage, release.version, release.sequence);
           RuntimeDependencies.Save(stage, RuntimeDependencies.Load(currentDirectory));
           // A helper-only smoke check cannot steal the WebView profile or start capture.
           await Smoke(stage, release.version, downloadToken); downloadToken.ThrowIfCancellationRequested();
@@ -111,7 +111,9 @@ namespace Babagan {
       } finally { restarting = false; }
       return true;
     }
-    internal static void ValidatePayload(string stage) {
+    internal static void ValidatePayload(string stage, string version = Package.Version) {
+      if (Version.Parse(version) >= new Version(0, 1, 108) && !File.Exists(Package.Child(stage, "Babagan.Uninstall.exe")))
+        throw new InvalidDataException("客户端安装包缺少卸载程序。");
       foreach (var file in new[] { "Babagan.Client.exe", "Babagan.exe", "Babagan.Service.exe", "Babagan.Agent.exe", "Babagan.SecureCapture.exe", "Microsoft.Web.WebView2.Core.dll", "Microsoft.Web.WebView2.WinForms.dll", "WebView2Loader.dll", "apps/native-capture/dist/desktop-host.js" })
         if (!File.Exists(Package.Child(stage, file))) throw new InvalidDataException("客户端安装包不完整。");
     }

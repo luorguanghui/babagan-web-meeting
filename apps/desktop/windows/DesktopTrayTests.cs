@@ -10,9 +10,90 @@ namespace Babagan {
     [STAThread] static int Main(string[] args) {
       Application.EnableVisualStyles();
       CheckStartup(Path.GetFullPath(args[0]));
+      CheckUninstall(Path.GetFullPath(args[0]), false);
+      CheckUninstall(Path.GetFullPath(args[0]), true);
       CheckWindowLifetime();
-      Console.WriteLine("Desktop startup registration and tray window lifecycle passed.");
+      Console.WriteLine("Desktop startup, upgrade registration, removal and tray lifecycle passed.");
       return 0;
+    }
+
+    static void CheckUninstall(string folder, bool clearData) {
+      var sandbox = Path.Combine(folder, "卸载 测试 " + Guid.NewGuid().ToString("N"));
+      var root = Path.Combine(sandbox, "DesktopClient");
+      var desktop = Path.Combine(sandbox, "Desktop");
+      var programs = Path.Combine(sandbox, "Programs", "Babagan");
+      var launcher = Path.Combine(root, "Babagan.exe");
+      var tool = Path.Combine(root, DesktopIntegration.Uninstaller);
+      var relative = "versions/" + Package.Version + "-1234abcd";
+      var version = Package.Child(root, relative);
+      var registryPath = @"Software\Babagan.UninstallTests." + Guid.NewGuid().ToString("N");
+      Directory.CreateDirectory(version);
+      File.WriteAllText(launcher, "legacy launcher");
+      File.WriteAllText(Path.Combine(version, "Babagan.exe"), "new launcher");
+      File.WriteAllText(Path.Combine(version, "Babagan.Client.exe"), "application");
+      File.WriteAllText(Path.Combine(version, DesktopIntegration.Uninstaller), "new uninstaller");
+      File.WriteAllText(Path.Combine(sandbox, "unrelated.exe"), "unrelated");
+      var profile = Path.Combine(root, "webview-profile");
+      Directory.CreateDirectory(profile);
+      File.WriteAllText(Path.Combine(profile, "preferences"), "user profile");
+      Directory.CreateDirectory(Path.Combine(root, "personal-devices"));
+      Directory.CreateDirectory(Path.Combine(root, "downloads"));
+      VersionStore.Activate(root, relative, Package.Version, 2, false, false);
+      try {
+        using (var user = Registry.CurrentUser.CreateSubKey(registryPath)) {
+          ShellIdentity.WriteShortcut(launcher, programs);
+          var target = clearData ? launcher : Path.Combine(sandbox, "unrelated.exe");
+          ShellIdentity.WriteShortcut(target, desktop);
+          Check(!DesktopIntegration.RefreshHealthy(root, version, user, programs) && !File.Exists(tool),
+            "Pending upgrades cannot replace the registered uninstaller.");
+          VersionStore.Healthy(root, VersionStore.Read(root));
+          Check(DesktopIntegration.RefreshHealthy(root, version, user, programs), "Healthy upgrade did not register.");
+          Check(File.ReadAllText(launcher) == "legacy launcher" && File.ReadAllText(tool) == "new uninstaller",
+            "Updating an older installation must work with the original bootstrap.");
+          using (var key = user.OpenSubKey(DesktopIntegration.UninstallKey, true)) {
+            Check(key != null && (string)key.GetValue("DisplayVersion") == Package.Version &&
+              (string)key.GetValue("UninstallString") == Package.Quote(tool) &&
+              (string)key.GetValue("InstallLocation") == root && (int)key.GetValue("NoModify") == 1,
+              "Installed Apps needs one current, quoted per-user uninstall command.");
+            key.SetValue("DisplayVersion", "0.0.1");
+          }
+          File.WriteAllText(tool, "obsolete uninstaller");
+          DesktopIntegration.RefreshHealthy(root, version, user, programs);
+          Check(File.ReadAllText(tool) == "new uninstaller" &&
+            ShellIdentity.Targets(Path.Combine(programs, ShellIdentity.UninstallShortcut), tool), "Stale uninstall tool or Start menu entry.");
+          using (var entries = user.CreateSubKey(DesktopStartup.RunKey)) {
+            DesktopStartup.SetEnabled(root, version, entries, true);
+            entries.SetValue("OtherApp", "keep");
+            if (!clearData) entries.SetValue(DesktopStartup.EntryName, "different launcher");
+          }
+          bool refused = false;
+          try { DesktopUninstaller.Remove(root, user, desktop, programs, true, () => false); }
+          catch (IOException) { refused = true; }
+          Check(refused && File.Exists(launcher) && File.Exists(tool) && VersionStore.Read(root) != null &&
+            File.Exists(Path.Combine(profile, "preferences")), "Declining service removal must preserve the installation and data.");
+          using (var locked = File.Open(Path.Combine(root, "downloads", "locked"), FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None)) {
+            refused = false;
+            try { DesktopUninstaller.Remove(root, user, desktop, programs, false, null); }
+            catch (IOException) { refused = true; }
+            using (var key = user.OpenSubKey(DesktopIntegration.UninstallKey))
+              Check(refused && key != null && File.Exists(tool), "A locked file must leave a retryable removal entry.");
+          }
+          if (!clearData) File.WriteAllText(Path.Combine(root, "user.txt"), "keep");
+          DesktopUninstaller.Remove(root, user, desktop, programs, clearData, null);
+          using (var entries = user.OpenSubKey(DesktopStartup.RunKey)) {
+            Check((string)entries.GetValue("OtherApp") == "keep" &&
+              (string)entries.GetValue(DesktopStartup.EntryName) == (clearData ? null : "different launcher"),
+              "Cleanup removed an unrelated startup command or left ours behind.");
+          }
+          Check(user.OpenSubKey(DesktopIntegration.UninstallKey) == null && !File.Exists(launcher) && !File.Exists(tool)
+            && !Directory.Exists(version) && !Directory.Exists(programs), "Client registration, binaries or shortcuts remain.");
+          Check(File.Exists(Path.Combine(desktop, ShellIdentity.ShortcutName)) == !clearData,
+            "The shortcut target must be checked before deletion.");
+          Check(clearData ? !Directory.Exists(root) : File.Exists(Path.Combine(profile, "preferences")) &&
+            Directory.Exists(Path.Combine(root, "personal-devices")) && File.Exists(Path.Combine(root, "user.txt")),
+            "Removal must respect the local data choice and unrelated files.");
+        }
+      } finally { Registry.CurrentUser.DeleteSubKeyTree(registryPath, false); }
     }
 
     static void CheckStartup(string folder) {

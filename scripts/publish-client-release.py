@@ -235,6 +235,8 @@ def prepare(source, verifier, paths=LEGACY_PATHS):
         fields(item, "version artifacts", "platform manifest")
         version(item["version"])
         filenames = ["client.zip", f"BabaganClientSetup-{item['version']}.exe"] if platform == "windows" else ["Babagan.apk"]
+        if platform == "windows" and version(item["version"]) >= (0, 1, 108):
+            filenames.insert(1, "third-party-sources.zip")
         require(type(item["artifacts"]) is list and len(item["artifacts"]) == len(filenames), "Invalid artifact list")
         expected = {f"{platform}/{item['version']}/{name}" for name in filenames}
         found = {}

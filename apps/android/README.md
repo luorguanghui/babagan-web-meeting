@@ -17,9 +17,9 @@ From the repository root in PowerShell 7:
 
 Install Go 1.23 or later and put `go.exe` on PATH or set `BABAGAN_GO` to its absolute path. The build script also discovers a Go installation under `%LOCALAPPDATA%/BabaganDevelopment/go-toolchain/go`. The SDK setup installs NDK r28c (28.2.13676358). Gradle links an API 26 PIE executable against Bionic for each supported ABI (arm64-v8a, armeabi-v7a, x86_64, x86). Android extracts `libbabagan_p2p.so` into the installed native library directory.
 
-Tooling is installed under `%LOCALAPPDATA%/BabaganDevelopment`; scripts set process-local environment variables without altering the global PATH. Java 22 works with pinned Gradle 8.13 / Android Gradle Plugin 8.11.1. Dependencies are pinned in `app/build.gradle`. Add `-Emulator` to setup to install an API 35 Google APIs x86_64 image and the emulator. The setup does not modify Windows hypervisor or BIOS settings.
+Fresh installations use `output/development`. The scripts reuse an existing SDK and Gradle distribution under `%LOCALAPPDATA%/BabaganDevelopment` and can read cached dependency modules there. Set `BABAGAN_DEVELOPMENT_ROOT` or pass `-DevelopmentRoot` to both scripts to select a persistent location. The scripts set process-local environment variables without altering the global PATH. Java 22 works with pinned Gradle 8.13 / Android Gradle Plugin 8.11.1. Dependencies are pinned in `app/build.gradle`. Add `-Emulator` to setup to install an API 35 Google APIs x86_64 image and the emulator.
 
-The build script also redirects generated outputs and test reports to `%LOCALAPPDATA%/BabaganDevelopment/android-build/app` to avoid Java test-worker issues with non-ASCII workspace paths. Read current test reports there; an old repository-local `app/build` directory may contain historical output from earlier attempts.
+Generated outputs and reports are in `output/development/android-build/app` by default. For non-ASCII paths the build creates a temporary directory junction for Java, then removes it when the Gradle worker exits. Open test reports from the actual build directory.
 
 Debug builds include unit tests and Android lint by default. Release build:
 
@@ -96,11 +96,12 @@ The account uses the server's expiring HttpOnly cookie. On stop, the owning acti
 On a fresh, dedicated emulator, run the [session probe](app/src/androidTest/java/cloud/babagan/meeting/SessionPersistenceProbe.java) in three separate processes. It uses a synthetic marker on `session-probe.invalid`. The second launch checks that the login survived before simulating logout. The third launch checks that the deletion survived. Set `$serial` to the test emulator's ADB serial and run from the repository root after Android setup.
 
 ```powershell
-$dev = Join-Path $env:LOCALAPPDATA 'BabaganDevelopment'
+$paths = ./scripts/development-paths.ps1
+$dev = $paths.Android
 $env:ANDROID_HOME = Join-Path $dev 'android-sdk'
-$env:GRADLE_USER_HOME = Join-Path $dev 'gradle-cache'
-$env:BABAGAN_ANDROID_BUILD_ROOT = Join-Path $dev 'android-build'
-$env:BABAGAN_GO = Join-Path $dev 'go-toolchain/go/bin/go.exe'
+$env:GRADLE_USER_HOME = Join-Path $paths.Root 'gradle-cache'
+$env:BABAGAN_ANDROID_BUILD_ROOT = Join-Path $paths.Root 'android-build'
+if (!$env:BABAGAN_GO -and !(Get-Command go.exe -ErrorAction SilentlyContinue)) { $env:BABAGAN_GO = $paths.Go }
 $adb = Join-Path $env:ANDROID_HOME 'platform-tools/adb.exe'
 $apks = Join-Path $env:BABAGAN_ANDROID_BUILD_ROOT 'app/outputs/apk'
 & "$dev/gradle-8.13/bin/gradle.bat" -p apps/android -PsessionPersistenceProbe assembleDebug assembleDebugAndroidTest

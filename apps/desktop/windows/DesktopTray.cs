@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -6,47 +7,6 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 
 namespace Babagan {
-  internal static class DesktopStartup {
-    internal const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
-    internal const string EntryName = "Babagan.Meeting.Desktop";
-    const string LauncherName = "Babagan.Startup.exe";
-
-    static string LaunchCommand(string launcher) {
-      return Package.Quote(launcher) + " " + Package.StartInTrayArgument;
-    }
-
-    internal static bool IsEnabled(string root, RegistryKey entries) {
-      var launcher = Package.Child(root, LauncherName);
-      return entries != null && File.Exists(launcher)
-        && String.Equals(entries.GetValue(EntryName) as string, LaunchCommand(launcher), StringComparison.OrdinalIgnoreCase);
-    }
-
-    internal static void SetEnabled(string root, string versionDirectory, RegistryKey entries, bool enabled) {
-      if (!enabled) {
-        entries.DeleteValue(EntryName, throwOnMissingValue: false);
-        return;
-      }
-
-      var launcher = Package.Child(root, LauncherName);
-      var command = LaunchCommand(launcher);
-      if (!File.Exists(Package.Child(root, "Babagan.exe")) || command.Length > 260)
-        throw new IOException("无法为此安装目录注册开机自启。");
-
-      // The normal launcher is kept across updates. Install a stable background
-      // entry point from the current package even when that launcher is older.
-      var source = Package.Child(versionDirectory, "Babagan.exe");
-      if (!File.Exists(launcher) || Package.Hash(launcher) != Package.Hash(source)) {
-        var staging = launcher + "." + Guid.NewGuid().ToString("N") + ".tmp";
-        try {
-          File.Copy(source, staging);
-          if (File.Exists(launcher)) File.Replace(staging, launcher, null);
-          else File.Move(staging, launcher);
-        } finally { if (File.Exists(staging)) File.Delete(staging); }
-      }
-      entries.SetValue(EntryName, command, RegistryValueKind.String);
-    }
-  }
-
   internal sealed class DesktopTray : IDisposable {
     const int SwRestore = 9;
     readonly Form window;
@@ -61,7 +21,19 @@ namespace Babagan {
       this.window = window;
       menu.Items.Add("打开 Babagan", null, (_, e) => ShowWindow());
       menu.Items.Add(startup);
+      menu.Items.Add("关于 Babagan", null, (_, e) => MessageBox.Show(
+        "Babagan Windows 客户端  " + Package.Version + "\n\n安装位置\n" + Package.Root +
+        "\n\n关闭窗口后，客户端会留在托盘。可在托盘菜单中退出或卸载。", "关于 Babagan", MessageBoxButtons.OK, MessageBoxIcon.Information));
       menu.Items.Add(new ToolStripSeparator());
+      menu.Items.Add("卸载 Babagan…", null, (_, e) => {
+        try {
+          using (Process.Start(new ProcessStartInfo(Package.Child(Package.Root, DesktopIntegration.Uninstaller)) {
+            UseShellExecute = false, WorkingDirectory = Path.GetTempPath()
+          })) {}
+        } catch {
+          MessageBox.Show("无法打开卸载程序。请重新运行新版安装器，选择「卸载客户端」。", "Babagan", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+      });
       menu.Items.Add("退出 Babagan", null, (_, e) => Exit());
       menu.Opening += (_, e) => RefreshStartup();
       startup.Click += (_, e) => ToggleStartup();

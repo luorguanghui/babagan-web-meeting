@@ -65,7 +65,8 @@ namespace Babagan {
     PhysicalWebConnection webRoute;
     ClientStartup startup;
     const string RetryingStatus = "暂时无法打开会议页，正在自动重试。请检查网络或完成 Wi-Fi 登录。";
-    readonly EventWaitHandle open; readonly System.Windows.Forms.Timer poll;
+    readonly EventWaitHandle open, exitForUninstall; readonly System.Windows.Forms.Timer poll;
+    bool integrationChecked;
     readonly DisplayPicker displayPicker;
     readonly P2pTransport p2p;
     readonly MeetingRtc meetingRtc = new MeetingRtc(AppDomain.CurrentDomain.BaseDirectory);
@@ -106,6 +107,7 @@ namespace Babagan {
       tray = new DesktopTray(this);
       screenReceiver = new NativeScreenReceiver(AppDomain.CurrentDomain.BaseDirectory, this, web, Ui, Reply, tray.ShowWindow);
       open = new EventWaitHandle(false, EventResetMode.AutoReset, Package.MutexName + ".open");
+      exitForUninstall = new EventWaitHandle(false, EventResetMode.AutoReset, Package.MutexName + ".uninstall");
       updater = new ClientUpdater(Package.Root, AppDomain.CurrentDomain.BaseDirectory,
         UpdateBusy, UpdateChanged, RestartForUpdate);
       var clock = Stopwatch.StartNew();
@@ -175,7 +177,17 @@ namespace Babagan {
         CheckPersonalCapture();
         if (initialized && !helper.Available) RecoverCaptureHelper();
         if (open.WaitOne(0)) tray.ShowWindow();
+        if (exitForUninstall.WaitOne(0) && !UpdateBusy() && !closing) { tray.Exit(); return; }
         if (!initialized || closing) return;
+        if (!integrationChecked) {
+          try { integrationChecked = DesktopIntegration.RefreshHealthy(Package.Root, AppDomain.CurrentDomain.BaseDirectory,
+            Registry.CurrentUser, ShellIdentity.Programs); }
+          catch (Exception error) {
+            // A restricted Start menu or registry must not break meetings.
+            integrationChecked = true;
+            Trace.TraceWarning("Babagan uninstall registration failed: " + error.Message);
+          }
+        }
         if (!startup.Ready && !joined && !personalSessionActive && personalCapture == null) CheckStartup();
         if (await updater.TryActivate(cancel.Token) || closing) return;
         if (await TryUpgradeInstalledServiceAsync() || closing) return;
@@ -742,7 +754,7 @@ namespace Babagan {
         NetworkChange.NetworkAddressChanged -= OnNetworkChanged;
         SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged; SystemEvents.SessionSwitch -= OnSessionSwitch;
         displayPicker.Stop(null, false); captureStartup.Dispose(); remoteControl.Dispose(); cancel.Cancel();
-        helper.Dispose(); privilegedHost.Dispose(); poll.Dispose(); open.Dispose(); tray.Dispose(); sharingTaskbar.Dispose(); web.Dispose(); cancel.Dispose();
+        helper.Dispose(); privilegedHost.Dispose(); poll.Dispose(); open.Dispose(); exitForUninstall.Dispose(); tray.Dispose(); sharingTaskbar.Dispose(); web.Dispose(); cancel.Dispose();
       }
       base.Dispose(disposing);
     }
