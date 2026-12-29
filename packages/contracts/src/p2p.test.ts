@@ -17,9 +17,16 @@ import {
   P2pServerMessage,
   P2pServerMessageSchema,
   SchemaError,
+  screenVideoBitrateBudget,
   supportsPunchSync,
   parseP2pClientMessage
 } from './index.js';
+
+it('reserves RTP overhead and only the selected shared audio budget', () => {
+  expect(screenVideoBitrateBudget(8_000_000)).toBe(7_014_857);
+  expect(screenVideoBitrateBudget(8_000_000, 0)).toBe(7_142_857);
+  expect(screenVideoBitrateBudget(8_000_000, 258_000)).toBe(6_884_857);
+});
 
 describe('P2P signaling contract types', () => {
   it('carries SFU discovery in welcome and updates, and rejects removed TURN provider', () => {

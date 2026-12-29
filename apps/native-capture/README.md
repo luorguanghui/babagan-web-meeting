@@ -89,6 +89,6 @@ For transport diagnosis without sharing any screen:
 node apps/native-capture/diagnostics/synthetic-transport.mjs 'C:/Tools/ffmpeg/bin/ffmpeg.exe'
 ```
 
-This diagnostic uses only FFmpeg `testsrc2` pixels. It separately measures unpaced Y4M pipe parsing, real-time 60fps parsing with PTS, and the same source through the real helper WebSocket to a Node client. The recorded local run in `diagnostics/synthetic-results-20261107.jsonl` measured 384fps raw parsing and 59.53fps steady Node WebSocket reception at 1920×1080. These isolate transport capacity; they do not establish browser decoding, WebRTC or remote receiver performance.
+This diagnostic uses only FFmpeg `testsrc2` pixels. It separately measures unpaced Y4M pipe parsing, real-time 60fps parsing with PTS, and the same source through the real helper WebSocket to a Node client. Save local measurements under `output/native-validation/`. For shared audio and remote control, use the [Opus and video loopback](../../docs/acceptance/screen-audio-control-2026-12-29.md#复测).
 
 The separate `diagnostics/synthetic-http-browser.mjs` prototype uses a blank Edge test page and a separate helper process, also with generated pixels only. Its recorded result was 596/600 packets received at 59.57fps with a two-frame output bound. It demonstrated the HTTP/BYOB transport choice; production-browser, encoding and receiver checks are separate stages.

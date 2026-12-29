@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { mkdtemp, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve, sep } from 'node:path';
+import { fileURLToPath, URL } from 'node:url';
 import { test } from 'node:test';
 
 async function fixture(callback) {
@@ -43,21 +44,23 @@ test('rejects traversal filenames before reading outside artifact directory', as
   });
 });
 
-test('rejects stale OpenH264 metadata and compiler identity mismatch', async () => {
+test('rejects packages other than the pinned shared audio build', async () => {
   const { verifyCodecArtifacts } = await import('../media/codec-artifacts.mjs');
   await fixture(async (directory, manifest) => {
-    delete manifest.package;
-    manifest.source = { emsdk: { version: '4.0.23', commit: 'abc', release: 'def' } };
-    await writeFile(join(directory, 'manifest.json'), JSON.stringify(manifest));
-    await assert.rejects(verifyCodecArtifacts(directory), /compiler provenance/);
-    manifest.wrapperSha256 = '1'.repeat(64);
-    manifest.toolchain = { version: '4.0.23', emsdkCommit: 'different', sdkRelease: 'releases-def-64bit' };
-    await writeFile(join(directory, 'manifest.json'), JSON.stringify(manifest));
-    await assert.rejects(verifyCodecArtifacts(directory), /compiler provenance/);
-    manifest.toolchain.emsdkCommit = 'abc';
-    await writeFile(join(directory, 'manifest.json'), JSON.stringify(manifest));
-    assert.equal((await verifyCodecArtifacts(directory)).manifest.toolchain.emsdkCommit, 'abc');
+    for (const change of [{ package: 'other' }, { version: '6.10.8' }]) {
+      await writeFile(join(directory, 'manifest.json'), JSON.stringify({ ...manifest, ...change }));
+      await assert.rejects(verifyCodecArtifacts(directory), /unsupported codec package/);
+    }
   });
+});
+
+test('checks the actual deployed Opus modules and corresponding source files', async () => {
+  const { verifyCodecArtifacts } = await import('../media/codec-artifacts.mjs');
+  const root = fileURLToPath(new URL('../apps/web/public/screen-codecs/libav-6.10.9/', import.meta.url));
+  const { manifest, files } = await verifyCodecArtifacts(root);
+  assert.equal(manifest.releaseReady, true);
+  assert.ok(files.has(join(root, 'libav-6.10.9.0-vp8-opus.wasm.wasm')));
+  assert.ok(files.has(join(root, 'sources/opus-1.6.1.tar.gz')));
 });
 
 test('rejects a distributable package without its corresponding sources', async () => {

@@ -1,6 +1,15 @@
 .git
 .worktrees
 .superpowers
+_archive
+.playwright-cli
+output
+var
+artifacts
+**/__pycache__
+**/*.tsbuildinfo
+**/test-results
+**/playwright-report
 node_modules
 **/node_modules
 dist

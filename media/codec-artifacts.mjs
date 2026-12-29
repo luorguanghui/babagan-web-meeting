@@ -9,13 +9,8 @@ export async function verifyCodecArtifacts(directory) {
   const manifestBytes = await readFile(join(root, 'manifest.json'));
   const manifest = JSON.parse(manifestBytes.toString('utf8'));
   if (typeof manifest.releaseReady !== 'boolean') throw new Error('missing release readiness metadata');
-  if (manifest.source) {
-    const observed = manifest.toolchain, pinned = manifest.source.emsdk;
-    if (!/^[0-9a-f]{64}$/.test(manifest.wrapperSha256 ?? '') || !observed ||
-      observed.version !== pinned?.version || observed.emsdkCommit !== pinned?.commit ||
-      !observed.sdkRelease?.startsWith(`releases-${pinned?.release}-`)) {
-      throw new Error('missing or mismatched compiler provenance');
-    }
+  if (manifest.package !== '@libav.js/variant-vp8-opus' || manifest.version !== '6.10.9') {
+    throw new Error('unsupported codec package');
   }
   if (!manifest.artifacts || Object.keys(manifest.artifacts).length === 0) throw new Error('empty artifact manifest');
   if (manifest.releaseReady && (!manifest.sources || !Object.keys(manifest.sources).length)) throw new Error('missing corresponding sources');

@@ -1,5 +1,4 @@
 // Passive event taps retain metadata only; media and decisions pass through the actual production classes.
-import { ChannelSender } from '/apps/web/src/meeting/software-media/channel-sender.ts';
 import { MEDIA_LABEL, parseFragment } from '/apps/web/src/meeting/software-media/protocol.ts';
 import { MotionDeliveryWindow } from '/apps/web/src/meeting/motion-delivery.ts';
 export function coldTrace() {
@@ -33,13 +32,6 @@ export function coldTrace() {
   }
   const channelNumbers = new WeakMap();
   let channelNumber = 0;
-  const original = ChannelSender.prototype.send;
-  ChannelSender.prototype.send = function (frame) {
-    mark('admit', frame.id, frame.keyframe, frame.data.length, frame.timestampUs, this.channel?.bufferedAmount, channelNumbers.get(this.channel), this.generation);
-    const sent = original.call(this, frame);
-    void sent.then(ok => mark('sendResult', frame.id, ok, this.channel?.bufferedAmount, channelNumbers.get(this.channel), this.generation));
-    return sent;
-  };
   const sample = MotionDeliveryWindow.prototype.sample;
   MotionDeliveryWindow.prototype.sample = function (...args) {
     const result = sample.apply(this, args);

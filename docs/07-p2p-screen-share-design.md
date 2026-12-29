@@ -18,7 +18,7 @@
 | IPv6 | 本机无全局 IPv6 地址（路由器未下发），不依赖 IPv6 路径 |
 | 上行带宽 | 一台设备约 100 Mbps 稳定（单点测量，不外推） |
 
-该测试设备具备尝试 P2P 的条件，其他设备仍需检验共享端上行、双方 NAT 和实际公网路径。当时设计曾使用常驻 LiveKit 屏幕发布，现行 LiveKit 屏幕由观看者明确请求。见[历史设计与实施计划](superpowers/README.md)。
+该测试设备具备尝试 P2P 的条件，其他设备仍需检验共享端上行、双方 NAT 和实际公网路径。当时设计曾使用常驻 LiveKit 屏幕发布，现行 LiveKit 屏幕由观看者明确请求。见[历史资料](maintenance.md#历史资料)。
 
 ## 2. 方案概述（混合模式）
 
@@ -265,7 +265,7 @@ P2P 中，同一位观看者的屏幕音频和视频使用同一媒体连接。�
 | 部署 | 信令无新域名；新增 coturn 容器与 3478/5349/49160–49200 端口；Caddy `/api` 反代已覆盖 WSS；监控与告警调整 |
 | 测试 | 新增 NAT 穿透矩阵、回退、音画同步用例（见 `05` 文档更新） |
 
-详细实现规格见 `03-implementation-specification.md` 更新；分阶段实施计划见 `docs/superpowers/plans/2026-08-11-p2p-hybrid-implementation.md`。
+当前实现见[实现规格](03-implementation-specification.md)，早期分阶段实施计划见[历史资料](maintenance.md#历史资料)。
 
 ## 早期自动模式下的 IPv6 丢包恢复
 

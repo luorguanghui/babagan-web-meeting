@@ -2,7 +2,7 @@
 import { fork, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { request } from 'node:http';
-import { writeFile } from 'node:fs/promises';
+import { mkdir, writeFile } from 'node:fs/promises';
 import { Buffer } from 'node:buffer';
 import process from 'node:process';
 import console from 'node:console';
@@ -100,7 +100,9 @@ if (process.argv.includes('--helper')) {
       receiveSteadyFps: (frames.length - 1) * 1000 / (last.arrivalMs - first.arrivalMs),
       ptsFps: (frames.length - 1) * 1_000_000 / (last.captureUs - first.captureUs),
       firstLatencyMs: first.latencyMs, lastLatencyMs: last.latencyMs };
-    await writeFile(new URL('./synthetic-production-filter-results-20261107.json', import.meta.url), JSON.stringify({ summary, frames, capturedFrames: observed.capturedFrames }, null, 2));
+    const output = new URL('../../../output/native-validation/', import.meta.url);
+    await mkdir(output, { recursive: true });
+    await writeFile(new URL('synthetic-production-filter.json', output), JSON.stringify({ summary, frames, capturedFrames: observed.capturedFrames }, null, 2));
     console.log(JSON.stringify(summary));
   } finally {
     if (helper.connected) { helper.send('stop'); await new Promise((resolve) => helper.once('exit', resolve)); }

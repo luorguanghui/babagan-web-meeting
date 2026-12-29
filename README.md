@@ -55,14 +55,14 @@ sudo bash scripts/update.sh --app-dir /opt/babagan-web-meeting
 7. [P2P 屏幕共享混合模式设计](docs/07-p2p-screen-share-design.md)
 8. [当前发布与排障交接](docs/runbooks/babagan-handoff.md)
 9. [发布后本机清理](docs/runbooks/local-cleanup.md)
-10. [历史设计与实施计划](docs/superpowers/README.md)
+10. [维护入口与历史资料](docs/maintenance.md)
 
 [部署与运维](docs/04-deployment-and-operations.md) 汇总各场景的操作入口。[部署证据模板](docs/runbooks/deployment-record.md) 与 [回滚记录模板](docs/runbooks/rollback-record.md) 用于填写目标服务器证据，实际记录保留在服务器受保护目录中。
 
 ### 查阅范围
 
 - 维护现行功能时，从上面的七份主文档、[运行版本](docs/runbooks/babagan-handoff.md)和各模块说明开始。开发入口见 [Windows](apps/desktop/windows/README.md)、[Android](apps/android/README.md)、[原生采集](apps/native-capture/README.md)及[快速回归](docs/05-test-and-acceptance.md#24-当前路径快速回归)。
-- [验收记录](docs/acceptance/)按测试日期和条件解读。[历史计划](docs/superpowers/README.md)及带日期的交付说明保留当时的实现背景。评估新方案时先核对现行代码，避免把参考材料中的能力视为已交付功能。
+- [验收记录](docs/acceptance/)按测试日期和条件解读。[早期计划](docs/maintenance.md#历史资料)及带日期的交付说明保留当时的实现背景。评估新方案时先核对现行代码，避免把参考材料中的能力视为已交付功能。
 
 ## 本地开发与验证
 

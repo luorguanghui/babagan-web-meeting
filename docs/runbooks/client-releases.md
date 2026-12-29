@@ -63,7 +63,7 @@ Windows 0.1.32（发布序号 33）的构建提交为 `f4505c4b0d98da77d6b17345f
 
 2026-12-01 发布了 **Windows 0.1.22（发布序号 23）**和配套网页，两者的构建提交均为 `64188c329c509ae1355fb6d5a8212050c5dcbd16`。Windows 原生屏幕共享保留 NVENC 编码，由 GStreamer 发送 WebRTC RTP。 [Windows 0.1.22 安装包](https://meet.babagan.cloud/downloads/clients/windows/0.1.22/BabaganClientSetup-0.1.22.exe) · [生产发布记录](gstreamer-native-rtp.md#生产发布)
 
-2026-11-30 发布了 **Windows 0.1.21（发布序号 22）**、对应网页和信令 API，同一构建提交为 `8704ddce812b41cdb9184b19cca1a5b36b87fcf5`。纯 NVENC 时减少共享端本地预览的裸帧传输。有 RTP 或 SFU 观看时恢复完整供帧。自动模式下健康的 TURN 连接可原地发起一次直接路径重探。 [Windows 0.1.21 安装包](https://meet.babagan.cloud/downloads/clients/windows/0.1.21/BabaganClientSetup-0.1.21.exe) · [实测及生产发布记录](../superpowers/specs/2026-11-30-native-sharing-p2p-next-design.md#生产发布)
+2026-11-30 发布了 **Windows 0.1.21（发布序号 22）**、对应网页和信令 API，同一构建提交为 `8704ddce812b41cdb9184b19cca1a5b36b87fcf5`。纯 NVENC 时减少共享端本地预览的裸帧传输。有 RTP 或 SFU 观看时恢复完整供帧。自动模式下健康的 TURN 连接可原地发起一次直接路径重探。 [Windows 0.1.21 安装包](https://meet.babagan.cloud/downloads/clients/windows/0.1.21/BabaganClientSetup-0.1.21.exe) · [实测及生产发布记录](https://github.com/luorguanghui/babagan-web-meeting/blob/ef998fedfb238ec0a8b4a29a9a27d1d138c9754b/docs/superpowers/specs/2026-11-30-native-sharing-p2p-next-design.md#生产发布)
 
 同日生产网页更新至 `90fa23d68717243c8b1650f6b434c345cec769c4`，修复 NVENC 码控反馈和解码器重建，并减小 H.265 在 TURN 上使用的 SCTP 分片。Windows 0.1.21 用户可重开客户端加载新版网页。 [实测及生产发布记录](../acceptance/nvenc-0.1.21-turn-startup.md#生产发布)
 

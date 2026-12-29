@@ -920,6 +920,8 @@ Cloudflare MoQ 是发起共享时可选的传输方式。发送端和观看端�
 
 Windows 原生共享的 Opus 编码资源位于 `apps/web/public/screen-codecs/libav-6.10.9`。同源 Worker 根据 `manifest.json` 验证模块的 SHA-256，目录下的 `sources` 提供对应源码。发布工具 `node scripts/publish-screen-codecs.mjs` 只发布该包。
 
+正常构建直接复用仓库中已核验的资源。仅在重建相同版本时，先运行 `node scripts/prepare-libav-codecs.mjs`，再用 `python scripts/vendor-codec-sources.py --archive <匹配的上游发行压缩包>` 校验并加入对应源码。发布到网页资源目录后运行 `node --test scripts/test-project-opus.mjs scripts/test-codec-artifacts.mjs`，核对清单、模块和源码。
+
 网页容器的 `infra/web/Caddyfile` 为页面和同源 Worker/WASM 提供 COOP `same-origin`、COEP `require-corp`。一键更新器核对公开资源与当前容器的清单，以及模块和源码的 HTTP 状态、大小和 SHA-256，并检查 WASM MIME 为 `application/wasm`。验证失败会沿用原有的不可变镜像回滚流程。
 
 发布前验证真实 P2P 和 TURN、共享声音同步及长时间运行。旧版软件编码的测量记录仍见 `docs/acceptance/wasm-screen-implementation-2026-10-10.md`。

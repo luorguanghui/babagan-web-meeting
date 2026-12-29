@@ -1,5 +1,4 @@
-# Preserve exact measured manifest bytes, including the recorded digest.
-docs/benchmarks/*-build.json -text whitespace=cr-at-eol
+# Preserve exact published codec bytes, including the recorded digest.
 apps/web/public/screen-codecs/** -text whitespace=-trailing-space,cr-at-eol
 # The Windows build applies this patch to an upstream LF source archive.
 apps/native-capture/gstreamer/libnice-0.1.24-punch.patch text eol=lf whitespace=-blank-at-eol,-space-before-tab

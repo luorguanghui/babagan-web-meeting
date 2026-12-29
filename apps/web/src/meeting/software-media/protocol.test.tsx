@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { fragmentFrame, parseFragment, FrameAssembler, softwareBudget, stampMediaFragment } from './protocol.js';
+import { fragmentFrame, parseFragment, FrameAssembler, stampMediaFragment } from './protocol.js';
 
 const frame = { kind: 'video' as const, id: 4, timestampUs: 123456, keyframe: true, data: new Uint8Array(40000).fill(81) };
 describe('project media boundary', () => {
@@ -98,13 +98,5 @@ describe('project media boundary', () => {
     new Uint8Array(changed)[40] ^= 1;
     expect(() => receiver.push(changed, 1)).toThrow();
     expect(receiver.pendingBytes).toBe(0);
-  });
-  it('reserves audio and wire overhead and keeps four independent budgets below 40Mbps', () => {
-    for (const selected of [5000000, 8000000, 10000000, 15000000, 20000000]) {
-      const budget = softwareBudget(selected, 4);
-      expect((budget.videoBps + 128000) * 1.12).toBeLessThanOrEqual(budget.wireBps);
-      expect(budget.wireBps * 4).toBeLessThanOrEqual(40000000);
-      expect(budget.videoBps).toBeLessThan(selected);
-    }
   });
 });

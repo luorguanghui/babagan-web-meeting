@@ -1,4 +1,3 @@
-import { screenVideoBitrateBudget } from '@meeting/contracts';
 import type { FragmentBurst } from './native-link-pressure.js';
 
 export const CONTROL_LABEL = 'meeting-screen-control-v1';
@@ -37,10 +36,6 @@ function mediaFragmentPayloadSize(maxMessageSize: number, headerBytes: number): 
   const size = Math.min(MAX_MESSAGE, maxMessageSize === 0 ? MAX_MESSAGE : maxMessageSize);
   if (!(size > headerBytes)) throw new Error('SCTP message limit is too small');
   return Math.floor(size) - headerBytes;
-}
-export function framedMediaBytes(bytes: number, maxMessageSize: number, timed = false): number {
-  const headerBytes = timed ? TIMED_HEADER_BYTES : HEADER_BYTES;
-  return bytes + headerBytes * Math.ceil(bytes / mediaFragmentPayloadSize(maxMessageSize, headerBytes));
 }
 export function fragmentFrame(frame: EncodedFrame, generation: number, maxMessageSize: number, timed = false): ArrayBuffer[] {
   if (!validUint32(generation) || !validUint32(frame.id) || !Number.isSafeInteger(frame.timestampUs) || frame.timestampUs < 0 ||
@@ -208,13 +203,4 @@ export class FrameAssembler {
     this.remove(key, false);
     return { kind: first.kind, id: first.id, timestampUs: first.timestampUs, keyframe: first.keyframe, data };
   }
-}
-export function softwareBudget(selected: number, viewers: number): { videoBps: number; wireBps: number } {
-  if (!Number.isSafeInteger(selected) || selected < 100000 || selected > 40000000 || !Number.isSafeInteger(viewers) || viewers < 1 || viewers > 4) {
-    throw new Error('Invalid software uplink budget');
-  }
-  const wireBps = Math.min(selected, Math.floor(40000000 / viewers));
-  const videoBps = screenVideoBitrateBudget(wireBps);
-  if (videoBps < 100000) throw new Error('Insufficient wire budget for video and shared audio');
-  return { wireBps, videoBps };
 }
