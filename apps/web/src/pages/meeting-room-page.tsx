@@ -343,6 +343,7 @@ export function MeetingRoomPage({
   const cfPublisherRef = useRef<CloudflareScreenRecovery | undefined>(undefined);
   const cfRelayRef = useRef<CloudflareTurnFallback | undefined>(undefined);
   const cfRelayRequestedRef = useRef(false);
+  const [moqUsingSfu, setMoqUsingSfu] = useState(false);
   const androidSender = isAndroidClient && clientInfo?.androidScreenSender === 1;
   const [selectedEngine, setScreenEncodingEngine] = useState<ScreenEncodingEngine>();
   const [cfBrowserEncoding, setCfBrowserEncoding] = useState(false);
@@ -460,7 +461,10 @@ export function MeetingRoomPage({
   const cf = useCloudflareScreen(slug, join.participantIdentity, fetchCfIce);
   const moq = useScreenMoq(slug, join.participantIdentity,
     sessionActive && reconnectState.kind !== 'terminal' && reconnectState.kind !== 'rejoin-required');
-  const { publish: publishMoq, stop: stopMoq, getStatsSession: getMoqStatsSession } = moq;
+  const { publish: publishMoq, stop: stopMoq, getStatsSession: getMoqStatsSession, withdrawRemote: withdrawMoq } = moq;
+  const moqSharerRef = useRef<string | undefined>(undefined);
+  moqSharerRef.current = moq.remote?.sharerIdentity;
+  const cloudSharer = cf.sourceIdentity ?? moq.remote?.sharerIdentity;
   const [cfReadyStream, setCfReadyStream] = useState<MediaStream>();
   const cfRef = useRef(cf); cfRef.current = cf;
   const chooseUnrestrictedSystemAudio = useCallback((context: { displaySurface: string }) => new Promise<UnrestrictedSystemAudioChoice>((resolve) => {
@@ -557,11 +561,7 @@ export function MeetingRoomPage({
           await abortableCapture(() => preview.requireRaw(true), startup.signal);
           startup.signal.throwIfAborted();
         }
-        if (screenSourceTransportRef.current === 'cloudflare-moq') {
-          await publishMoq(stream, options);
-          return;
-        }
-        if (screenSourceTransportRef.current === 'cloudflare-sfu') {
+        if (screenSourceTransportRef.current !== 'p2p') {
           cfRelayRef.current = new CloudflareTurnFallback({ stream, options,
             createController: () => {
               const share = createShareController({ onViewerFallback: () => {}, onAllViewersClosed: () => {} }, true);
@@ -569,8 +569,15 @@ export function MeetingRoomPage({
               return share;
             }
           });
-          const session = cfRef.current.createSession(); cfPublisherRef.current = session;
-          await session.publish(stream, { ...options, preferCloudflareHevc: !isAndroidClient }, browserEncodingPreferenceRef.current);
+          const publishSfu = async () => {
+            startup.signal.throwIfAborted();
+            if (screenSourceTransportRef.current === 'cloudflare-moq') setMoqUsingSfu(true);
+            const session = cfRef.current.createSession(); cfPublisherRef.current = session;
+            await session.publish(stream, { ...options, preferCloudflareHevc: !isAndroidClient }, browserEncodingPreferenceRef.current);
+          };
+          if (screenSourceTransportRef.current === 'cloudflare-moq') {
+            await publishMoq(stream, options, cfRef.current.available ? publishSfu : undefined);
+          } else await publishSfu();
           return;
         }
         const hybrid = new HybridScreenSharePublisher({
@@ -618,6 +625,7 @@ export function MeetingRoomPage({
         screenPublishOptions.current = undefined;
         const cfSession = cfPublisherRef.current; cfPublisherRef.current = undefined;
         const relay = cfRelayRef.current; cfRelayRef.current = undefined;
+        setMoqUsingSfu(false);
         cfRef.current.reset();
         await Promise.all([cfSession?.close(), relay?.close(), stopMoq()]);
         const hybrid = hybridShareRef.current;
@@ -654,6 +662,7 @@ export function MeetingRoomPage({
     let missingSharerIdentity: string | undefined;
     let signalingAvailable = false;
     const reconnectingPeers = new Set<string>();
+    const cloudSource = () => cfRef.current.sourceIdentityRef.current ?? moqSharerRef.current;
     const syncViewerControl = () => {
       const sharer = viewerSharerIdentityRef.current;
       remoteViewer.setSignalingAvailable(signalingAvailable && (sharer === undefined || !reconnectingPeers.has(sharer)));
@@ -796,11 +805,11 @@ export function MeetingRoomPage({
           isRemoteControlEngaged: remoteViewer.isEngagedOn,
           isRemoteControlActive: remoteViewer.isActiveOn,
           onProjectMediaError: setProjectMediaError,
-          iceTransportPolicy: cfRef.current.sourceIdentityRef.current ? 'relay' : viewerTransportPreferenceToIcePolicy(viewerTransportPreferenceRef.current),
-          icePolicyReason: cfRef.current.sourceIdentityRef.current ? 'cloudflare-recovery' : undefined,
+          iceTransportPolicy: cloudSource() ? 'relay' : viewerTransportPreferenceToIcePolicy(viewerTransportPreferenceRef.current),
+          icePolicyReason: cloudSource() ? 'cloudflare-recovery' : undefined,
           turnProvider: iceConfiguration.turnProvider,
           onFallbackRequested: (complete) => {
-            if (cfRef.current.sourceIdentityRef.current) return;
+            if (cloudSource()) return;
             pendingFallbackCompletionRef.current = complete;
             setFallbackP2pStream(viewerP2pRef.current?.getStream() ?? undefined);
             // Keep the P2P PC alive until ScreenStage confirms that the
@@ -821,9 +830,9 @@ export function MeetingRoomPage({
       return viewerP2pRef.current;
     };
     const dispatchViewerSignal = (signal: ViewerSignal): void => {
-      if ((cfRef.current.sourceIdentityRef.current && !cfRelayRequestedRef.current) || !isCurrentViewerSignal(signal)) return;
+      if ((cloudSource() && !cfRelayRequestedRef.current) || !isCurrentViewerSignal(signal)) return;
       viewerSignalTail = viewerSignalTail.then(async () => {
-        if ((cfRef.current.sourceIdentityRef.current && (!cfRelayRequestedRef.current || signal.from !== cfRef.current.sourceIdentityRef.current))
+        if ((cloudSource() && (!cfRelayRequestedRef.current || signal.from !== cloudSource()))
           || !isCurrentViewerSignal(signal)) return;
         if (acceptedViewerOffer && signal.sequence < acceptedViewerOffer.sequence) {
           // A credential retry can replay signaling after a newer offer. Only
@@ -838,7 +847,7 @@ export function MeetingRoomPage({
         if (signal.type === 'offer') {
           viewerSharerIdentityRef.current = signal.from;
           syncViewerControl();
-          if (!cfRef.current.sourceIdentityRef.current && viewerTransportPreferenceRef.current === 'sfu') {
+          if (!cloudSource() && viewerTransportPreferenceRef.current === 'sfu') {
             signaling.sendScreenTransport('sfu');
             return;
           }
@@ -944,7 +953,7 @@ export function MeetingRoomPage({
       },
       onDirectProbe: (from, generation) => viewerP2pRef.current?.handleDirectProbe(from, generation),
       onScreenTransport: (from, transport) => {
-        if (screenSourceTransportRef.current === 'cloudflare-sfu') {
+        if (cfRelayRef.current) {
           if (transport === 'peer') void cfRelayRef.current?.request(from);
           else cfRelayRef.current?.release(from);
           return;
@@ -978,6 +987,7 @@ export function MeetingRoomPage({
         const previousSharer = cfRef.current.sourceIdentityRef.current;
         cfRef.current.announce(publication);
         if (publication) {
+          withdrawMoq();
           cancelMissingSharer();
           retireViewerSignals();
           pendingFallbackCompletionRef.current = undefined;
@@ -992,6 +1002,8 @@ export function MeetingRoomPage({
         }
       },
       onShareGone: (sharerIdentity) => {
+        if (!sharerIdentity || sharerIdentity === moqSharerRef.current) moqSharerRef.current = undefined;
+        withdrawMoq(sharerIdentity);
         cancelMissingSharer();
         retireViewerSignals();
         cfRelayRequestedRef.current = false;
@@ -1021,7 +1033,7 @@ export function MeetingRoomPage({
         if (chatVisible.current) setChatRevision(n => n + 1);
         if (peers.some(peer => peer.identity === missingSharerIdentity)) cancelMissingSharer();
         if (cfRelayRequestedRef.current) signaling.sendScreenTransport('peer');
-        else if (!cfRef.current.sourceIdentityRef.current && viewerTransportPreferenceRef.current === 'sfu') signaling.sendScreenTransport('sfu');
+        else if (!cloudSource() && viewerTransportPreferenceRef.current === 'sfu') signaling.sendScreenTransport('sfu');
         const previous = viewerRosterRef.current;
         viewerRosterRef.current = peers;
         signalingAvailable = true;
@@ -1108,22 +1120,23 @@ export function MeetingRoomPage({
       p2pShareUnsubscribeRef.current = undefined;
       signaling.close();
     };
-  }, [cancelRemoteControlRetry, controller, createSignalingClient, join.participantIdentity, p2pStats, remoteHost, remoteViewer, requestMeetingIceServers, slug, refreshHost, meetingApi]);
+  }, [cancelRemoteControlRetry, controller, createSignalingClient, join.participantIdentity, p2pStats, remoteHost, remoteViewer, requestMeetingIceServers, slug, refreshHost, meetingApi, withdrawMoq]);
 
   useEffect(() => {
-    void controller.setRemoteScreenShareSubscribed(!cf.sourceIdentity && viewerTransportPreference === 'sfu').catch(() => undefined);
-  }, [controller, cf.sourceIdentity, viewerTransportPreference, state.connection]);
+    void controller.setRemoteScreenShareSubscribed(!cloudSharer && viewerTransportPreference === 'sfu').catch(() => undefined);
+  }, [controller, cloudSharer, viewerTransportPreference, state.connection]);
 
   useEffect(() => {
-    if (cf.sourceIdentity || viewerTransportPreference !== 'sfu' || screenState.status !== 'idle' || state.remoteScreenShare?.track) return;
+    if (cloudSharer || viewerTransportPreference !== 'sfu' || screenState.status !== 'idle' || state.remoteScreenShare?.track) return;
     // Explicit demand may arrive before capture exists. Reassert it while
     // waiting, independently of P2P offers or ICE credential availability.
     const timer = window.setInterval(() => signalingRef.current?.sendScreenTransport('sfu'), 5_000);
     return () => window.clearInterval(timer);
-  }, [cf.sourceIdentity, viewerTransportPreference, screenState.status, state.remoteScreenShare?.track]);
+  }, [cloudSharer, viewerTransportPreference, screenState.status, state.remoteScreenShare?.track]);
 
   useEffect(() => {
-    if (!cf.recovering || !cf.sourceIdentity || cf.sourceIdentity === join.participantIdentity) return;
+    if (!cloudSharer || cloudSharer === join.participantIdentity) return;
+    if (cf.sourceIdentity ? !cf.recovering : moq.viewerError !== 'connection') return;
     const request = () => {
       cfRelayRequestedRef.current = true;
       signalingRef.current?.sendScreenTransport('peer');
@@ -1132,7 +1145,27 @@ export function MeetingRoomPage({
     // Reassert after a signaling outage; the publisher deduplicates requests.
     const timer = window.setInterval(request, 5000);
     return () => window.clearInterval(timer);
-  }, [cf.recovering, cf.sourceIdentity, join.participantIdentity]);
+  }, [cf.recovering, cf.sourceIdentity, cloudSharer, moq.viewerError, join.participantIdentity]);
+
+  const releaseCloudRelay = useCallback(() => {
+    if (!cfRelayRequestedRef.current) return;
+    cfRelayRequestedRef.current = false;
+    signalingRef.current?.sendScreenTransport('sfu');
+    viewerP2pRef.current?.close(); viewerP2pRef.current = undefined;
+    setViewerP2pState('idle'); setViewerTurnProvider(undefined);
+  }, []);
+  useEffect(() => {
+    if (!moq.remote || cf.sourceIdentity) return;
+    if (moq.viewerError === 'unavailable') releaseCloudRelay();
+  }, [moq.remote, cf.sourceIdentity, moq.viewerError, releaseCloudRelay]);
+  useEffect(() => {
+    if (!moq.remote || cf.sourceIdentity) return;
+    // ICE prefetch can have installed an idle controller before the MoQ
+    // status response. Build a fresh, relay-only one for this publication.
+    viewerP2pRef.current?.close(); viewerP2pRef.current = undefined;
+    setViewerP2pState('idle'); setViewerTurnProvider(undefined);
+    return releaseCloudRelay;
+  }, [moq.remote?.shareId, cf.sourceIdentity, releaseCloudRelay]);
 
   useEffect(() => { void listDevices().then(setDevices).catch(() => setNotice(t('room.devicesFailed'))); }, [listDevices, t]);
   useEffect(() => {
@@ -1256,12 +1289,12 @@ export function MeetingRoomPage({
   // the last peer frame, but never substitutes a LiveKit backup behind it.
   const livekitViewerTrack = !cf.sourceIdentity && viewerTransportPreference === 'sfu' ? state.remoteScreenShare?.track : undefined;
   const p2pViewerStream = viewerP2pState === 'p2p' || viewerP2pState === 'turn'
-    || ((cf.sourceIdentity || viewerTransportPreference !== 'sfu') && viewerP2pState === 'negotiating')
+    || ((cloudSharer || viewerTransportPreference !== 'sfu') && viewerP2pState === 'negotiating')
     ? viewerP2pRef.current?.getStream() ?? undefined
     : viewerP2pState === 'livekit' && livekitViewerTrack === undefined
       ? fallbackP2pStream
       : undefined;
-  const stageStream = screenState.stream ?? (moq.remote ? moq.stream : cf.sourceIdentity
+  const stageStream = screenState.stream ?? (moq.remote ? moq.stream ?? (cfRelayRequestedRef.current ? p2pViewerStream : undefined) : cf.sourceIdentity
     ? (cf.recovering ? p2pViewerStream ?? cf.stream : cf.stream ?? p2pViewerStream) : p2pViewerStream);
   const stageTrack = stageStream || moq.remote ? undefined : livekitViewerTrack;
   const [controlPlaybackStream, setControlPlaybackStream] = useState<MediaStream>();
@@ -1273,10 +1306,11 @@ export function MeetingRoomPage({
   const stageAudioTrack = stageStream || moq.remote || viewerTransportPreference !== 'sfu' ? undefined : state.remoteScreenShare?.audioTrack;
   const stageMuted = Boolean(screenState.stream) || (!moq.stream && !cf.stream && p2pViewerStream === undefined && stageAudioTrack === undefined);
   const hasActiveScreenShare = Boolean(stageStream || stageTrack);
-  const moqSharing = screenState.stream ? screenSourceTransport === 'cloudflare-moq' : Boolean(moq.remote);
+  const moqSharing = screenState.stream ? screenSourceTransport === 'cloudflare-moq' && !moqUsingSfu
+    : Boolean(moq.remote && (!stageStream || stageStream === moq.stream));
   const statsTitle = t(moqSharing ? 'controls.moqData' : 'controls.webrtcData');
   const screenTransportMode: ScreenTransportMode = moqSharing ? 'cloudflare-moq'
-    : (screenState.stream && screenSourceTransport === 'cloudflare-sfu') || (cf.sourceIdentity && stageStream !== p2pViewerStream)
+    : (screenState.stream && (screenSourceTransport === 'cloudflare-sfu' || moqUsingSfu)) || (cf.sourceIdentity && stageStream !== p2pViewerStream)
     ? 'cloudflare-sfu' : screenState.stream
     ? deriveSharerScreenTransportMode(shareViewerStates)
     : deriveViewerScreenTransportMode(viewerP2pState);
@@ -1642,12 +1676,15 @@ export function MeetingRoomPage({
       {remoteControlRecovering && <p role="status">{t('personal.recoveringControl')}</p>}
       {cf.error && <p role="alert">{cf.error}</p>}
       {(cf.recovering || cf.publisherRecovering) && <p role="status">{t('controls.cloudflareSfuRecovering')}</p>}
-      {cf.error && screenState.stream && screenSourceTransport === 'cloudflare-sfu' && <button type="button" disabled={cf.publisherRecovering} onClick={() => void retryCloudflareSource()}>{t('controls.cloudflareSfuRetry')}</button>}
+      {cf.error && screenState.stream && (screenSourceTransport === 'cloudflare-sfu' || moqUsingSfu) && <button type="button" disabled={cf.publisherRecovering} onClick={() => void retryCloudflareSource()}>{t('controls.cloudflareSfuRetry')}</button>}
       {cf.publication && cf.publication.sharerIdentity !== join.participantIdentity && cf.error && <button type="button" onClick={cf.retry}>{t('controls.cloudflareSfuRetry')}</button>}
-      {moq.publisherRecovering && <p role="status">{t('controls.moqConnecting')}</p>}
+      {moqUsingSfu ? <p role="status">{t('controls.moqUsingSfu')}</p>
+        : (moq.publisherRecovering || (screenState.status === 'starting' && screenSourceTransport === 'cloudflare-moq')) && <p role="status">{t('controls.moqConnecting')}</p>}
       {moq.publisherFailed && <p role="alert">{t('controls.moqShareFailed')}</p>}
       {moq.remote && !screenState.stream && (moq.viewerError
-        ? <p role="status">{t(moq.viewerError === 'unsupported' ? 'controls.moqUnsupported' : 'controls.moqViewFailed')}</p>
+        ? <p role="status">{t(moq.viewerError === 'unsupported' ? 'controls.moqUnsupported'
+          : moq.viewerError === 'unavailable' ? 'controls.moqViewFailed'
+          : stageStream && viewerP2pState === 'turn' ? 'controls.moqUsingTurn' : 'controls.moqRelaying')}</p>
         : !moq.stream && <p role="status">{t('controls.moqConnecting')}</p>)}
       {projectMediaError && <p role="alert">{projectMediaError} — {t('controls.browserEncoding')} / SFU</p>}
       {(connectionError || notice) && <p role={connectionError ? 'alert' : 'status'}>{connectionError ?? notice}</p>}
@@ -1691,14 +1728,10 @@ export function MeetingRoomPage({
             onPlaybackConfirmed={stream => {
               if (screenState.stream || stream !== stageStream) return;
               if (stream === viewerP2pRef.current?.getStream()) setControlPlaybackStream(stream);
+              if (moq.remote && stream === moq.stream) releaseCloudRelay();
               if (cf.publication && stream === cf.stream && !cf.recovering && cf.viewer.current?.confirmPlayback(stream)) {
                 setCfReadyStream(stream);
-                if (cfRelayRequestedRef.current) {
-                  cfRelayRequestedRef.current = false;
-                  signalingRef.current?.sendScreenTransport('sfu');
-                  viewerP2pRef.current?.close(); viewerP2pRef.current = undefined;
-                  setViewerP2pState('idle'); setViewerTurnProvider(undefined);
-                }
+                releaseCloudRelay();
               }
             }}
             sharedAudioVolume={sharedAudioVolume / 100}

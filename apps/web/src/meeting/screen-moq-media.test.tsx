@@ -104,6 +104,28 @@ afterEach(() => {
 });
 
 describe('MoQ browser media sessions', () => {
+  it('reopens a failed publisher handshake with the same grant before giving up', async () => {
+    const attempts: TestWebTransport[] = [];
+    vi.stubGlobal('WebTransport', class extends TestWebTransport {
+      constructor(url: string) {
+        super(url);
+        attempts.push(this);
+        if (attempts.length === 1) {
+          const failed = Promise.reject(new Error('Opening handshake failed'));
+          Object.assign(this, { ready: failed, closed: failed });
+        }
+      }
+    });
+    const video = mediaTrack('video');
+    const session = await openMoqPublisher(grant, stream(video.original), options, new AbortController().signal);
+    expect(attempts.map(transport => transport.url)).toEqual([grant.url, grant.url]);
+    expect(attempts[0].close).toHaveBeenCalledOnce();
+    expect(attempts[1].close).not.toHaveBeenCalled();
+    expect(video.original.stop).not.toHaveBeenCalled();
+    session.close();
+    expect(attempts[1].close).toHaveBeenCalledOnce();
+  });
+
   it('keeps the relay token out of SDK URLs and stops only the publisher’s owned clones on disconnect', async () => {
     const video = mediaTrack('video');
     const audio = mediaTrack('audio');

@@ -2,6 +2,9 @@ import type { ScreenMoqConnectionResponse } from '@meeting/contracts';
 import type { ScreenSharePublishOptions } from './screen-share.js';
 import type { MoqMediaReading } from './screen-moq-stats.js';
 
+/** Only local media setup failures are eligible for another transport. */
+export class MoqMediaError extends Error {}
+
 export interface MoqMediaSession {
   close(): void;
   closed: Promise<void>;

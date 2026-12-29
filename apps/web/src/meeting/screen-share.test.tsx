@@ -2962,6 +2962,128 @@ describe('P2P-first screen sharing in the room', () => {
 
 });
 
+describe('MoQ network recovery in the room', () => {
+  afterEach(() => vi.doUnmock('@moq/publish'));
+  const grant = { shareId: 'moq-active', namespace: 'screen.hang', url: 'https://relay.example.test/test-token' };
+  const publication = { shareId: grant.shareId, sharerIdentity: 'Ben', sharerName: 'Ben', namespace: grant.namespace };
+  function serve(role: 'publisher' | 'viewer', denied = false) {
+    const paths: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = String(input).split('meeting-slug/').at(-1)!;
+      paths.push(`${init?.method ?? 'GET'} ${path}`);
+      if (path === 'screen-moq') return Response.json({ available: true, publication: role === 'viewer' ? publication : null });
+      if (path === 'screen-moq/publish' || path === 'screen-moq/subscribe') {
+        return denied ? new Response(null, { status: 403 }) : Response.json(grant);
+      }
+      if (path === 'screen-sfu') return Response.json({ available: true, publication: null });
+      if (path.includes('ice-servers')) return Response.json({ iceServers: [{ urls: ['turn:relay.example:3478'], username: 'u', credential: 'p' }], turnProvider: 'coturn' });
+      if (path === 'screen-sfu/publish') return Response.json({ sessionId: 'backup', shareId: 'share',
+        sessionDescription: { type: 'answer', sdp: 'answer' }, tracks: [{ kind: 'video', mid: '0', trackName: 'screen' }] });
+      return new Response(null, { status: 204 });
+    }));
+    return paths;
+  }
+
+  it.each([false, true])('reuses the capture for SFU only on MoQ media failure, denied=%s', async denied => {
+    const paths = serve('publisher', denied);
+    // Skip the browser-only encoder package. The real transport fails before encoding.
+    vi.doMock('@moq/publish', () => ({}));
+    vi.spyOn(await import('./screen-moq-support.js'), 'supportsMoqPublisher').mockReturnValue(true);
+    vi.stubGlobal('WebTransport', class {
+      ready = Promise.reject(new Error('Opening handshake failed'));
+      closed = this.ready;
+      close() {}
+    });
+    CfPagePc.instances = [];
+    vi.stubGlobal('RTCPeerConnection', CfPagePc);
+    const signaling = fakeSignalingClient();
+    const { stream, video } = displayStream({ audio: false });
+    const capture = vi.fn(async () => stream);
+    renderP2pRoom({ getDisplayMedia: capture, createSignalingClient: signaling.factory });
+    await userEvent.click(screen.getByRole('button', { name: 'Screen sharing settings' }));
+    await userEvent.click(screen.getByText('Advanced settings'));
+    await userEvent.selectOptions(screen.getByLabelText('Screen-share transport'), 'cloudflare-moq');
+    await userEvent.keyboard('{Escape}');
+    await userEvent.click(screen.getByRole('button', { name: 'Share screen' }));
+    if (denied) {
+      await waitFor(() => expect(video.stop).toHaveBeenCalledOnce());
+      expect(paths).not.toContain('POST screen-sfu/publish');
+      return;
+    }
+    await waitFor(() => expect(paths).toContain('POST screen-sfu/publish/ready'));
+    expect(paths.filter(p => p === 'POST screen-moq/publish')).toHaveLength(1);
+    expect(paths.filter(p => p === 'DELETE screen-moq/publications/moq-active')).toHaveLength(1);
+    expect(capture).toHaveBeenCalledOnce();
+    expect(video.stop).not.toHaveBeenCalled();
+    expect(screen.getByText(/MoQ.*Cloudflare SFU/)).toBeVisible();
+    await userEvent.click(screen.getByRole('button', { name: 'Stop sharing screen' }));
+    await waitFor(() => expect(paths).toContain('DELETE screen-sfu/sessions/backup'));
+    expect(video.stop).toHaveBeenCalledOnce();
+  });
+
+  it.each([false, true])('requests coturn only for an authorized viewer and releases it after visible MoQ playback, denied=%s', async denied => {
+    const paths = serve('viewer', denied);
+    const { stream } = displayStream({ audio: false });
+    const subscriber = vi.fn(async () => ({ stream, close: vi.fn(), closed: new Promise<void>(() => {}) }))
+      .mockRejectedValueOnce(new Error('Opening handshake failed'));
+    vi.doMock('./screen-moq-media.js', () => ({ openMoqSubscriber: subscriber }));
+    vi.spyOn(await import('./screen-moq-support.js'), 'supportsMoqSubscriber').mockReturnValue(true);
+    vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue(undefined);
+    vi.stubGlobal('RTCPeerConnection', PageFakePc);
+    vi.stubGlobal('MediaStream', CfPageStream);
+    window.localStorage.setItem('babagan.viewer-transport', 'sfu');
+    const signaling = fakeSignalingClient();
+    const rendered = renderP2pRoom({ createSignalingClient: signaling.factory });
+    try {
+      await waitFor(() => expect(paths).toContain('POST screen-moq/subscribe'));
+      if (denied) {
+        await screen.findByText(/Unable to connect to the MoQ screen share/);
+        expect(signaling.client.sendScreenTransport).not.toHaveBeenCalledWith('peer');
+        return;
+      }
+      await waitFor(() => expect(signaling.client.sendScreenTransport).toHaveBeenLastCalledWith('peer'));
+      act(() => signaling.offer('Ben', 'relay-offer', 'relay-generation', 'coturn'));
+      await waitFor(() => expect(signaling.client.sendAnswer).toHaveBeenCalled());
+      const relay = PageFakePc.instances[0];
+      expect(relay.config.iceTransportPolicy).toBe('relay');
+      const report = await relay.getStats();
+      Object.assign(report.get('local'), { candidateType: 'relay' });
+      relay.getStats = async () => report;
+      await act(async () => {
+        relay.iceConnectionState = 'connected'; relay.oniceconnectionstatechange?.();
+        relay.ontrack?.({ track: Object.assign(eventTrack('video'), { muted: false, readyState: 'live' }), streams: [] } as unknown as RTCTrackEvent);
+      });
+      const video = await screen.findByLabelText("Ben's shared screen");
+      expect(await screen.findByText(/Using TURN while retrying MoQ/)).toBeVisible();
+      expect((video as HTMLVideoElement).srcObject).not.toBe(stream);
+      await waitFor(() => expect(document.querySelector('[data-stage-probe]')).not.toBeNull(), { timeout: 3500 });
+      fireEvent.playing(document.querySelector('[data-stage-probe]')!);
+      expect(relay.closed).toBe(false);
+      Object.defineProperties(video, { paused: { value: false }, readyState: { value: HTMLMediaElement.HAVE_CURRENT_DATA } });
+      fireEvent.playing(video);
+      await waitFor(() => expect(relay.closed).toBe(true));
+      expect(signaling.client.sendScreenTransport).toHaveBeenLastCalledWith('sfu');
+      expect(window.localStorage.getItem('babagan.viewer-transport')).toBe('sfu');
+    } finally {
+      rendered.unmount();
+      vi.doUnmock('./screen-moq-media.js');
+    }
+  });
+
+  it('retires the previous MoQ route immediately so the next sharer can deliver an offer', async () => {
+    serve('viewer');
+    vi.spyOn(await import('./screen-moq-support.js'), 'supportsMoqSubscriber').mockReturnValue(false);
+    vi.stubGlobal('RTCPeerConnection', PageFakePc);
+    const signaling = fakeSignalingClient();
+    renderP2pRoom({ createSignalingClient: signaling.factory });
+    await screen.findByText(/cannot play the MoQ/);
+    act(() => signaling.shareGone('Ben'));
+    act(() => signaling.offer('Carla', 'new-offer'));
+    await waitFor(() => expect(signaling.client.sendAnswer).toHaveBeenCalled());
+    expect(PageFakePc.instances[0].config.iceTransportPolicy).toBe('all');
+  });
+});
+
 it('opens the MoQ diagnostics drawer with live statistics from the current viewer', async () => {
   const { stream } = displayStream({ audio: false });
   const readStats = vi.fn(async () => ({ protocol: 'moqt-18' as const, codec: 'avc1.42001f', width: 1280, height: 720, relayRttMs: 35 }));

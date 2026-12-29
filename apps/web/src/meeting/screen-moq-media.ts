@@ -4,7 +4,7 @@ import * as Watch from '@moq/watch';
 import { Signal, type Getter } from '@moq/signals';
 import { changeScreenTrack } from './screen-stream.js';
 import { computeResolutionScale } from './screen-resolution.js';
-import type { MoqMediaSession } from './screen-moq.js';
+import { MoqMediaError, type MoqMediaSession } from './screen-moq.js';
 import type { MoqMediaReading } from './screen-moq-stats.js';
 import type { ScreenSharePublishOptions } from './screen-share.js';
 
@@ -72,23 +72,38 @@ async function openSession<T>(signal: AbortSignal, start: (session: MediaSession
   } catch {
     session.close();
     if (signal.aborted) throw new DOMException('MoQ screen sharing was canceled.', 'AbortError');
-    throw new Error(failure);
+    throw new MoqMediaError(failure);
   } finally {
     clearTimeout(timer);
   }
 }
 
-async function connect(grant: MediaGrant, session: MediaSession, origin: Origin.Producer, role: 'publish' | 'subscribe') {
-  const url = new URL(grant.url);
-  if (url.protocol !== 'https:' || url.username || url.password || url.hash) throw new Error('Invalid MoQ relay URL');
+async function openTransport(url: URL, session: MediaSession, retry: boolean): Promise<WebTransport> {
+  session.signal.throwIfAborted();
   const transport = new WebTransport(url.href, {
     allowPooling: false, congestionControl: 'low-latency', protocols: [PROTOCOL]
   } as WebTransportOptions);
-  session.add(() => transport.close());
+  // A failed handshake rejects both ready and closed. A discarded attempt
+  // must not tear down its replacement. Both share one startup deadline.
+  void transport.closed.catch(() => undefined);
+  try {
+    await session.until(transport.ready);
+  } catch (error) {
+    transport.close();
+    if (retry && !session.signal.aborted) return openTransport(url, session, false);
+    throw error;
+  }
+  session.own(transport);
+  void transport.closed.then(session.close, session.close);
+  return transport;
+}
+
+async function connect(grant: MediaGrant, session: MediaSession, origin: Origin.Producer, role: 'publish' | 'subscribe') {
+  const url = new URL(grant.url);
+  if (url.protocol !== 'https:' || url.username || url.password || url.hash) throw new Error('Invalid MoQ relay URL');
   // The native transport needs the token in the URL path. The SDK must only
   // receive the origin, because its diagnostics include the pathname.
-  void transport.closed.then(session.close, session.close);
-  await session.until(transport.ready);
+  const transport = await openTransport(url, session, role === 'publish');
   if (!('protocol' in transport) || transport.protocol !== PROTOCOL) throw new Error('MoQ protocol unavailable');
   const protocol = transport.protocol;
   const peer = await session.until(Connection.connect({
