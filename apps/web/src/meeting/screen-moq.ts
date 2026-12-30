@@ -83,9 +83,13 @@ export class MoqScreenPublisher {
       signal.throwIfAborted();
     }
     this.media = media;
+    const lostDuringConfirmation = () => {
+      signal.throwIfAborted();
+      throw new MoqMediaError('MoQ media closed during publication.');
+    };
     await Promise.race([
       this.api.ready(connection.shareId, signal),
-      media.closed.then(() => { throw new Error('MoQ media closed during publication.'); })
+      media.closed.then(lostDuringConfirmation, lostDuringConfirmation)
     ]);
     signal.throwIfAborted();
     this.readyAt = Date.now();

@@ -466,8 +466,10 @@ export function MeetingRoomPage({
   }, [slug]);
   const fetchCfIce = useCallback(async () => (await requestMeetingIceServers('coturn')).iceServers, [requestMeetingIceServers]);
   const cf = useCloudflareScreen(slug, join.participantIdentity, fetchCfIce);
+  const hasRelayVideo = useCallback(() =>
+    cfRelayRequestedRef.current && viewerP2pRef.current?.hasRecentVideo() === true, []);
   const moq = useScreenMoq(slug, join.participantIdentity,
-    sessionActive && reconnectState.kind !== 'terminal' && reconnectState.kind !== 'rejoin-required');
+    sessionActive && reconnectState.kind !== 'terminal' && reconnectState.kind !== 'rejoin-required', hasRelayVideo);
   const { publish: publishMoq, stop: stopMoq, getStatsSession: getMoqStatsSession, withdrawRemote: withdrawMoq, getProgress: getMoqProgress } = moq;
   const moqViewerTransport = moq.viewerTransport;
   const moqSharerRef = useRef<string | undefined>(undefined);

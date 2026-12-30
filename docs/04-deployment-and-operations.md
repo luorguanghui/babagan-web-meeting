@@ -897,7 +897,7 @@ Cloudflare MoQ 使用 HTTPS、WebTransport 和 MoQT draft-18。Windows 0.1.109 �
 1. 在 Cloudflare 创建仅作用于该账户、具有 `Account > MoQ > Edit` 权限的 API Token。在生产环境受保护文件配置 `CLOUDFLARE_MOQ_ACCOUNT_ID` 和 `CLOUDFLARE_MOQ_API_TOKEN`。管理凭据只供 API 容器使用。
 2. 联合发布 API、契约与网页。使用干净检出构建，API 清单中不应含 `moq-transport`、`LICENSE-MoqTransport.txt` 或旧的 `services/moq-transport.js`。Linux 诊断命令 `node scripts/build-moq-transport.mjs` 的输出留在本机 `output/moq-transport/`。Windows 安装包继续包含 `Babagan.MoqTransport.exe`。
 3. 共享端选择「Cloudflare MoQ」和 1080p60，使用有持续运动的整屏内容。Windows 默认优先 NVENC H.264。确认「更多 → MoQ 数据」显示实际编码器、目标帧率、实测编码帧率和连接路径。手机同时看接收和播放帧率。窗口共享、显式选择 VP8 或原生编码不支持时可使用浏览器编码。
-4. 验证连接失败后能切换到 Cloudflare SFU，已授权的观看者可临时使用 coturn。TURN 按观看者消耗杭州带宽。正在播放的 TURN 应持续到首帧恢复。多人会议中单个观看端卡住时检查其他人的画面，确认没有重置正常的发布。停止后检查会议共享锁和 `screen_moq_relays` 回收。
+4. 验证连接失败后能切换到 Cloudflare SFU，已授权的观看者可临时使用 coturn。TURN 按观看者消耗杭州带宽。让 MoQ 重试时只返回一个关键帧或一小段画面，确认正在播放的 TURN 不中断。MoQ 恢复后应先在前台连续三个一秒窗口各呈现至少四帧，再切换到播放区，确认播放后才释放 TURN。首次订阅或没有可用 TURN 画面时无需等待这个检查。多人会议中单个观看端卡住时检查其他人的画面，确认没有重置正常的发布。停止后检查会议共享锁和 `screen_moq_relays` 回收。
 
 API 在发布前准备五分钟有效的发布授权和最多四个独立只读授权。发布必须收到名称确认，观看者再按名称请求目录。匿名诊断 `samples[].moq` 中的 `physical` 表示 Windows 物理网卡直连，`direct` 表示浏览器直连，旧版的 `bridge` 表示会议服务器转接。检查 `transport`、`setup`、`encoder`、`announce`、`catalog`、`frame`、`ready` 分辨失败位置。可选的 `encoder` 和 `encodedFrames` 描述实际发布端的编码路径和累计输出，采集配置值与本地预览帧率要分开解读。
 

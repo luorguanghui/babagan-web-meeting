@@ -9,7 +9,30 @@ import type { ScreenSharePublishOptions } from './screen-share.js';
 type ViewerError = 'unsupported' | 'connection' | 'unavailable';
 const pollMs = 2_500;
 
-export function useScreenMoq(slug: string, identity: string, enabled: boolean) {
+// Once TURN is playing, an isolated IDR (or a burst followed by only
+// audio) is not enough to replace it. Only hold a recovering subscriber.
+// A first connection and a viewer without working relay video stay immediate.
+async function checkRecovery(media: MoqMediaSession, hasRelayVideo: () => boolean): Promise<boolean> {
+  const frames = media.videoFrames;
+  if (!frames || !hasRelayVideo()) return true;
+  let last = frames(), good = 0, attempts = 0;
+  const playback = Promise.withResolvers<boolean>();
+  const timer = setInterval(() => {
+    if (!hasRelayVideo()) { playback.resolve(true); return; }
+    const next = frames();
+    good = !document.hidden && next - last >= 4 ? good + 1 : 0;
+    last = next;
+    if (good >= 3) playback.resolve(true);
+    else if (++attempts >= 6) playback.resolve(false);
+  }, 1_000);
+  try {
+    return await Promise.race([playback.promise, media.closed.then(() => false)]);
+  } finally {
+    clearInterval(timer);
+  }
+}
+
+export function useScreenMoq(slug: string, identity: string, enabled: boolean, hasRelayVideo?: () => boolean) {
   const api = useMemo(() => createScreenMoqApi(slug), [slug]);
   const publisher = useRef<MoqScreenPublisher | undefined>(undefined);
   const repairedEmptyPublication = useRef(false);
@@ -158,6 +181,12 @@ export function useScreenMoq(slug: string, identity: string, enabled: boolean) {
       } }, signal);
       if (signal.aborted) { session.close(); return; }
       media = session;
+      const ready = !hasRelayVideo || await checkRecovery(session, hasRelayVideo);
+      signal.throwIfAborted();
+      if (!ready || session !== media) {
+        retryMs = 15_000;
+        throw new Error('MoQ recovery did not sustain video.');
+      }
       viewerMedia.current = session;
       retryMs = 2_000;
       setSource({ shareId, stream: session.stream });
@@ -184,7 +213,7 @@ export function useScreenMoq(slug: string, identity: string, enabled: boolean) {
       clearTimeout(timer);
       closeMedia();
     };
-  }, [api, shareId]);
+  }, [api, shareId, hasRelayVideo]);
 
   const publish = useCallback(async (stream: MediaStream, options: ScreenSharePublishOptions,
     fallback?: () => Promise<void>) => {

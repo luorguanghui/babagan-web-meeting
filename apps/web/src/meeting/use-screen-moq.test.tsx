@@ -123,6 +123,58 @@ it('keeps native encoding on a network reset but uses browser video after a veri
   await act(async () => result.current.stop());
 });
 
+it.each(['recovered', 'relay lost', 'single frame', 'withdrawn'] as const)(
+  'keeps a working TURN stream while checking MoQ playback (%s)', async outcome => {
+    vi.useFakeTimers();
+    let rendered = 1, playing = true, published = true;
+    const closed = Promise.withResolvers<void>();
+    const close = vi.fn(() => closed.resolve());
+    const stream = {} as MediaStream;
+    const hasRelay = () => playing;
+    vi.mocked(openMoqSubscriber).mockRejectedValueOnce(new Error('connection'))
+      .mockResolvedValueOnce({ stream, close, closed: closed.promise, videoFrames: () => rendered });
+    vi.stubGlobal('fetch', vi.fn(async (url: RequestInfo | URL) => String(url).endsWith('/subscribe')
+      ? Response.json(grant) : Response.json({ available: true, publication: published ? publication : null })));
+    const { result } = renderHook(() => useScreenMoq('room', 'mobile', true, hasRelay));
+    const advance = async (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+    await advance(1);
+    await advance(2_100);
+    expect(openMoqSubscriber).toHaveBeenCalledTimes(2);
+    expect(result.current.stream).toBeUndefined();
+    expect(result.current.viewerError).toBe('connection');
+    if (outcome === 'withdrawn') {
+      published = false;
+      await advance(1_000);
+      expect(result.current.remote).toBeNull();
+      expect(close).toHaveBeenCalledOnce();
+      await advance(25_000);
+      expect(openMoqSubscriber).toHaveBeenCalledTimes(2);
+    } else if (outcome === 'single frame') {
+      // Even a burst of frames followed by silence is not sustained video.
+      rendered += 120;
+      await advance(8_000);
+      expect(result.current.stream).toBeUndefined();
+      expect(result.current.viewerError).toBe('connection');
+      expect(close).toHaveBeenCalledOnce();
+      expect(openMoqSubscriber).toHaveBeenCalledTimes(2);
+    } else {
+      if (outcome === 'relay lost') playing = false;
+      else {
+        for (let second = 0; second < 2; second++) {
+          rendered += 20;
+          await advance(1_000);
+          expect(result.current.stream).toBeUndefined();
+        }
+        rendered += 20;
+      }
+      await advance(1_000);
+      expect(result.current.stream).toBe(stream);
+      expect(result.current.viewerError).toBeUndefined();
+      expect(close).not.toHaveBeenCalled();
+    }
+  }
+);
+
 it('renews the grant on reconnect without adding a meeting server transport', async () => {
   vi.useFakeTimers();
   const disconnected = Promise.withResolvers<void>();

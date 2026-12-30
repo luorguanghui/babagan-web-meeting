@@ -136,6 +136,28 @@ describe('MoQ screen publication', () => {
     expect(f.failed).not.toHaveBeenCalled();
   });
 
+  it.each(['disconnected', 'stopped', 'denied'] as const)(
+    'allows SFU only for a media failure while confirming the publication (%s)', async cause => {
+      const f = setup();
+      const ready = Promise.withResolvers<void>();
+      f.api.ready.mockReturnValueOnce(ready.promise);
+      const start = f.publisher.start(stream, options);
+      await vi.waitFor(() => expect(f.api.ready).toHaveBeenCalledOnce());
+      if (cause === 'denied') {
+        const denied = new Error('denied');
+        ready.reject(denied);
+        await expect(start).rejects.toBe(denied);
+      } else {
+        if (cause === 'stopped') await f.publisher.close();
+        f.disconnect();
+        if (cause === 'stopped') await expect(start).rejects.toMatchObject({ name: 'AbortError' });
+        else await expect(start).rejects.toBeInstanceOf(MoqMediaError);
+      }
+      expect(f.api.stop).toHaveBeenCalledExactlyOnceWith(connection.shareId);
+      expect(f.failed).not.toHaveBeenCalled();
+    }
+  );
+
   it('releases a relay when opening the media fails', async () => {
     const f = setup();
     f.open.mockRejectedValueOnce(new Error('transport down'));
