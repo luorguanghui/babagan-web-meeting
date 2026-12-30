@@ -15,11 +15,6 @@ node_modules
 **/node_modules
 dist
 **/dist
-# Optional, statically linked Linux MoQ worker built on the release host.
-!apps/api/dist/
-apps/api/dist/**
-!apps/api/dist/moq-transport
-!apps/api/dist/LICENSE-MoqTransport.txt
 coverage
 .env
 .env.*

@@ -17,9 +17,13 @@ export class CloudflareTurnFallback {
       if (this.closed || !this.requested.has(identity)) return;
       const controller = this.controller ??= this.deps.createController();
       const { options } = this.deps;
-      // A viewer may be here because its browser cannot decode the shared HEVC stream.
-      const codec = options.encodingEngine === 'native-hevc-first' && options.codec === 'auto' ? 'h264' : options.codec;
-      await controller.start(this.deps.stream, { ...options, codec, encodingEngine: 'browser' }, [{ identity, nickname: identity }]);
+      // Prefer native AVC for recovery. HEVC may be why the viewer needed a relay.
+      // Only the transport is forced here. P2P negotiates native and browser encoders.
+      const native = options.nativeCapture && options.codec !== 'vp8'
+        && (options.encodingEngine === 'native-auto' || options.encodingEngine === 'native-hevc-first');
+      await controller.start(this.deps.stream, native
+        ? { ...options, codec: 'h264', encodingEngine: 'native-auto' }
+        : { ...options, encodingEngine: 'browser' }, [{ identity, nickname: identity }]);
       if (this.closed || !this.requested.has(identity)) controller.handleViewerLeft(identity);
     }).catch(() => { this.requested.delete(identity); });
     this.tail = operation;

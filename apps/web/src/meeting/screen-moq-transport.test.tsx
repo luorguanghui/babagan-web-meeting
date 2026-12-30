@@ -17,17 +17,14 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-it('keeps Cloudflare secrets out of WebSocket URLs and only offers the same-origin bridge without WebTransport', async () => {
+it('does not offer a meeting-server media path even with a valid room grant', async () => {
   vi.stubGlobal('WebTransport', undefined);
   vi.mocked(getClientSnapshot).mockReturnValue({ joined: true, update: 'idle' });
-  expect(mediaRoutes(grant)).toEqual(['bridge']);
-  await createMoqTransport(grant, 'bridge', signal);
-  const [url, options] = create.mock.calls[0];
-  expect(url.host).toBe(location.host);
-  expect(url.pathname).toBe('/api/v1/meetings/room/screen-moq/publications/opaque/transport');
-  expect(url.search).toBe('');
-  expect(options).toEqual({ protocols: ['qmux-02.moqt-18'], requireProtocol: true });
-  expect(JSON.stringify(create.mock.calls)).not.toContain('temporary-secret');
+  expect(mediaRoutes()).toEqual([]);
+  await expect(createMoqTransport(grant, 'bridge' as never, signal)).rejects.toThrow();
+  expect(create).not.toHaveBeenCalled();
+  vi.stubGlobal('WebTransport', class { get protocol() { return 'moqt-18'; } });
+  expect(mediaRoutes()).toEqual(['direct']);
 });
 
 it('prioritizes physical Windows routes, with no system-default QUIC attempt on a capable host', async () => {
@@ -36,8 +33,7 @@ it('prioritizes physical Windows routes, with no system-default QUIC attempt on 
   vi.stubGlobal('WebTransport', class { get protocol() { return 'moqt-18'; } });
   const socket = vi.fn();
   vi.stubGlobal('WebSocket', class { constructor(...args: unknown[]) { socket(...args); } });
-  expect(mediaRoutes(grant)).toEqual(['physical', 'bridge']);
-  expect(mediaRoutes({ ...grant, preferBridge: true })).toEqual(['bridge', 'physical']);
+  expect(mediaRoutes()).toEqual(['physical']);
   await createMoqTransport(grant, 'physical', signal);
   expect(request).toHaveBeenCalledWith('meeting.moq', { token: 'temporary-secret' }, expect.objectContaining({ signal }));
   expect(socket).toHaveBeenCalledWith('ws://127.0.0.1:51234/moq', ['qmux-02.moqt-18', 'auth.' + 'x'.repeat(43)]);

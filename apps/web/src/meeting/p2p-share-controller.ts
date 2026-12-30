@@ -1119,8 +1119,7 @@ class P2pShareControllerImpl implements P2pShareController {
   private startNativeSession(identity: string, stream: MediaStream, options: P2pShareOptions,
     configuration: P2pIceServerConfiguration, remainingCodecs?: readonly NativeVideoCodec[], retried = false,
     handover?: HandoverPrepare, hevcDataChannel = false, startup?: NativeRtpSession['startup']): boolean {
-    if (!options.nativeCapture || (options.encodingEngine !== 'native-auto' && options.encodingEngine !== 'native-hevc-first')
-      || this.deps.icePolicyReason === 'cloudflare-recovery') return false;
+    if (!options.nativeCapture || (options.encodingEngine !== 'native-auto' && options.encodingEngine !== 'native-hevc-first')) return false;
     const track = stream.getVideoTracks()[0];
     const source = track && getNativeRtpSource(track);
     if (!source || source.signal.aborted) return false;
@@ -1413,7 +1412,7 @@ class P2pShareControllerImpl implements P2pShareController {
     };
     const audio = this.nativeAudio = new ProjectAudioCapture((data, timestampUs) => {
       for (const session of this.allNativeSenders()) session.peer.audio(data, timestampUs);
-    }, fail);
+    }, fail, { localOpus: this.deps.icePolicyReason === 'cloudflare-recovery' });
     void audio.start(track).catch(fail);
   }
 

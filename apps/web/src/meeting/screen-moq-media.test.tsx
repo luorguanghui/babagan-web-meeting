@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Connection, Time } from '@moq/net';
 import { Signal } from '@moq/signals';
 import type { Sync } from '@moq/watch';
+import * as nativeCapture from './native-capture.js';
+import * as nativeMoq from './screen-moq-nvenc.js';
 import { openMoqPublisher, openMoqSubscriber } from './screen-moq-media.js';
 import type { ScreenSharePublishOptions } from './screen-share.js';
 
@@ -124,6 +126,30 @@ afterEach(() => {
 });
 
 describe('MoQ browser media sessions', () => {
+  it.each([false, true])('uses native video directly and falls back on the same grant only when unavailable=%s', async unavailable => {
+    const video = mediaTrack('video');
+    vi.spyOn(nativeCapture, 'getNativeNvencSource').mockReturnValue({
+      width: 1920, height: 1080, codecs: ['h264'], signal: new AbortController().signal, open: vi.fn()
+    });
+    const open = vi.spyOn(nativeMoq, 'openMoqNvenc').mockImplementation(async () => {
+      if (unavailable) throw new Error('Driver unavailable');
+      return { close: vi.fn(), out: {
+        catalog: new Signal({ codec: 'avc1.42c02a', codedWidth: 1920, codedHeight: 1080 }),
+        active: new Signal(true), stats: new Signal({ frames: 60, bytes: 1024 })
+      } } as unknown as Awaited<ReturnType<typeof nativeMoq.openMoqNvenc>>;
+    });
+    encoderStats.peek.mockReturnValue({ frames: 30, bytes: 512 });
+    const session = await openMoqPublisher(grant, stream(video.original), { ...options, nativeCapture: true,
+      frameRate: 60, encodingEngine: 'native-auto' }, new AbortController().signal);
+    expect(open).toHaveBeenCalledOnce();
+    expect(Connection.connect).toHaveBeenCalledOnce();
+    expect(video.original.clone).toHaveBeenCalledTimes(unavailable ? 1 : 0);
+    expect(await session.readStats?.()).toMatchObject({ targetFps: 60, encoder: unavailable ? 'browser' : 'nvenc',
+      frameCount: unavailable ? 30 : 60, rendition: 'main' });
+    session.close();
+    expect(video.original.stop).not.toHaveBeenCalled();
+  });
+
   it('waits for the Opus header from a local subscription and releases it without waiting for a viewer', async () => {
     const first = Promise.withResolvers<void>();
     const local = { readFrame: vi.fn(() => first.promise), close: vi.fn() };
@@ -214,6 +240,17 @@ describe('MoQ browser media sessions', () => {
     expect(attempts[1].close).toHaveBeenCalledOnce();
   });
 
+  it('allows one fast SETUP disconnect to reconnect directly without changing the grant', async () => {
+    const report = vi.fn();
+    vi.mocked(Connection.connect).mockRejectedValueOnce(new Error('setup closed'));
+    const video = mediaTrack('video');
+    const session = await openMoqPublisher({ ...grant, report }, stream(video.original), options, new AbortController().signal);
+    expect(Connection.connect).toHaveBeenCalledTimes(2);
+    expect(report.mock.lastCall?.[0]).toMatchObject({ route: 'direct', stage: 'ready', previousFailure: 'setup' });
+    expect(video.original.stop).not.toHaveBeenCalled();
+    session.close();
+  });
+
   it('keeps the relay token out of SDK URLs and stops only the publisher’s owned clones on disconnect', async () => {
     const video = mediaTrack('video');
     const audio = mediaTrack('audio');
@@ -248,6 +285,7 @@ describe('MoQ browser media sessions', () => {
       options, new AbortController().signal);
     expect(await session.readStats?.()).toEqual({
       protocol: 'moqt-18', route: 'direct', codec: 'avc1.640028', width: 1600, height: 900,
+      encoder: 'browser', targetFps: 30, rendition: 'main',
       frameCount: 21, videoBytes: 23_456, audioBytes: 543, hasAudio: true,
       relayRttMs: 18.5, transportBytesSent: 24_200, transportBytesReceived: 65
     });

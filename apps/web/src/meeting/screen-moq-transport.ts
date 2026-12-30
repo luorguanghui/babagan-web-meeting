@@ -7,9 +7,6 @@ import type { MoqRoute } from './screen-moq-stats.js';
 export interface MediaGrant {
   url: string;
   namespace: string;
-  slug?: string;
-  shareId?: string;
-  preferBridge?: boolean;
   report?: (progress: ScreenMoqProgress) => void;
 }
 
@@ -17,13 +14,10 @@ export const protocol = 'moqt-18';
 const subprotocol = 'qmux-02.' + protocol;
 const relay = /^https:\/\/draft-18\.cloudflare\.mediaoverquic\.com\/([A-Za-z0-9_-][A-Za-z0-9_.-]{0,3999})$/;
 
-export function mediaRoutes(grant: MediaGrant): MoqRoute[] {
+export function mediaRoutes(): MoqRoute[] {
   const { host, info } = getClientSnapshot();
-  const routes: MoqRoute[] = [];
-  if (host?.platform === 'windows' && info?.physicalMoq === 1) routes.push('physical');
-  else if (typeof WebTransport === 'function' && 'protocol' in WebTransport.prototype) routes.push('direct');
-  if (grant.slug && grant.shareId && typeof WebSocket === 'function') routes.push('bridge');
-  return grant.preferBridge && routes.includes('bridge') ? routes.reverse() : routes;
+  if (host?.platform === 'windows' && info?.physicalMoq === 1 && typeof WebSocket === 'function') return ['physical'];
+  return typeof WebTransport === 'function' && 'protocol' in WebTransport.prototype ? ['direct'] : [];
 }
 
 // Return the opening transport immediately so its owner can close it on
@@ -51,10 +45,5 @@ export async function createMoqTransport(grant: MediaGrant, route: MoqRoute, sig
     // while lib.dom types the corresponding browser callbacks as Event.
     return new Qmux(socket as unknown as ConstructorParameters<typeof Qmux>[0]);
   }
-  if (!grant.slug || !grant.shareId) throw new Error('Missing MoQ publication');
-  const slug = encodeURIComponent(grant.slug);
-  const id = encodeURIComponent(grant.shareId);
-  const endpoint = new URL(`/api/v1/meetings/${slug}/screen-moq/publications/${id}/transport`, location.origin);
-  endpoint.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  return new Qmux(endpoint, { protocols: [subprotocol], requireProtocol: true });
+  throw new Error('Unsupported MoQ route');
 }

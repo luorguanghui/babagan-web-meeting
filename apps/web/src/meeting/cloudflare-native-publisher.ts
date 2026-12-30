@@ -104,7 +104,7 @@ export class CloudflareNativePublisher {
       error: () => this.fail('Native SFU sender failed.')
     });
     if (audio) this.audio = new ProjectAudioCapture((data, at) => this.peer.audio(data, at),
-      () => this.fail('Native SFU audio failed.'));
+      () => this.fail('Native SFU audio failed.'), { localOpus: true });
   }
 
   async prepare(track?: MediaStreamTrack): Promise<CloudflareSfuPublishRequest> {

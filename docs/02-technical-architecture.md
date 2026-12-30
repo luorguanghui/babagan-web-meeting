@@ -35,7 +35,7 @@ flowchart LR
 
 - **麦克风音频**：全部经 LiveKit SFU 转发。
 - **屏幕共享（视频 + 可选电脑声音）**默认使用 P2P。共享者对每名观看者建立独立会话，优先直连，也可经 coturn 中继。普通 P2P 路径保留观看者的偏好进行恢复，LiveKit 屏幕仅在观看者明确选择时按需发布。
-- **替代发布路径**由共享者在发起前选择。Cloudflare SFU 或 MoQ 为观看者分发屏幕流。MoQ 按实际订阅编码主画面和兼容画面，两种画质同时有人订阅时发送两路视频。两条路径故障恢复期间均可临时用 coturn 维持播放。会议麦克风仍由 LiveKit 承载。
+- **替代发布路径**由共享者在发起前选择。Cloudflare SFU 或 MoQ 为观看者分发屏幕流。Windows 共享整个屏幕时，MoQ 优先发布一路原生 H.264。浏览器编码可按订阅提供 VP8 兼容画面。发布端连接失败可切换到 Cloudflare SFU，观看端恢复期间可通过 coturn 观看。会议麦克风仍由 LiveKit 承载。
 - **原生客户端**复用会议网页和信令。Windows 可使用本机采集、硬件编码和 GStreamer 原生收发，按宿主能力与协商结果分流。Android 经 MediaProjection 授权采集。P2P 可按观看者使用原生 WebRTC 发送器，也支持网页编码。Cloudflare SFU 在匹配的 Android 宿主上可用原生接收器，其他场景按[Android 客户端能力](../apps/android/README.md#capture-and-privacy)选择。实际媒体路径以两端协商和统计为准。
 
 ## 2. 组件职责
@@ -90,7 +90,8 @@ SQLite 持久化会议、加入预留、主持人和参与者会话、审计与 
 - coturn 通过 TURN REST 鉴权。API 使用与 coturn 一致的服务端共享密钥，为已认证参与者签发短期凭据。完整部署门禁要求 TTL 为 600 秒。旧 `offer` 省略 `turnProvider` 时仍按 coturn 处理。
 - Cloudflare SFU 是独立的屏幕发布与订阅服务。直连模式由 API 持有 App ID 和 App Secret，Worker 模式由 API 向 Worker 提交服务间鉴权，SFU 应用凭证由 Worker 持有。Cloudflare MoQ 另用独立中继和短期连接凭据。配置以[部署与运维](04-deployment-and-operations.md)为准。
 - Windows 宿主通过 `meeting.moq` 启动 [MoQ 传输进程](../apps/moq-transport/main_windows.go)。WebView2 通过一次性认证的回环 WebSocket 发送 QMux 记录，进程按物理网卡解析并绑定 UDP，通过 WebTransport 与 Cloudflare 协商 `moqt-18`。普通浏览器优先使用自带的 WebTransport。
-- 直连失败时，浏览器可通过同源 WSS 接入 [API 转接器](../apps/api/src/services/moq-transport.ts)。每个已授权连接对应一个 Linux 子进程，用私有管道传递 QMux 记录。它将双向和单向流转发给同一个 Cloudflare MoQ 中继。只有需要转接的端占用会议服务器媒体带宽。
+- [MoQ 编码适配](../apps/web/src/meeting/screen-moq-nvenc.ts)从已授权的本机采集助手读取 NVENC H.264，按关键帧创建 MoQ 视频组，和系统音频共用时间基准。Windows 0.1.109 已提供该接口，网页使用现有的单显示器授权。通过原生 RTP 恢复到 SFU 或 TURN 时继续使用同一采集会话。
+- 会议 API 签发短期授权、管理发布和回收中继。客户端与 Cloudflare 直接传输 MoQ，原 `/transport` 转接入口已移除。TURN 兜底按观看者单独转发，会消耗会议服务器带宽。
 - Windows 的 `meeting.sfu` 为浏览器 WebRTC 启用独立的本机 TURN/TCP 入口，物理 UDP 出口只接受已核验的 Cloudflare SFU 地址与端口。会议语音继续使用独立的 `meeting.rtc` 路由。原生 GStreamer 收发器自行绑定物理地址。
 
 ### 2.7 地址发现和验证

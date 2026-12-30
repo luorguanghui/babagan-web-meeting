@@ -717,6 +717,8 @@ export async function captureWindowsPickerScreen(host: ClientHost, constraints: 
   signal?: AbortSignal;
   open?: typeof openNativeVideoTrack;
   pick?: WindowsDisplayPicker;
+  /** The encoded MoQ feed belongs to the frame stream, not the GPU RTP lease. */
+  nvencFrames?: boolean;
 } = {}): Promise<MediaStream> {
   const sessionId = crypto.randomUUID();
   const picker = deps.pick ?? (window as Window & { __babaganPickDisplay?: WindowsDisplayPicker }).__babaganPickDisplay;
@@ -729,7 +731,7 @@ export async function captureWindowsPickerScreen(host: ClientHost, constraints: 
     signal: deps.signal,
     requireSourceProof: true,
     open: (signal, _, browserConstraints) => openWindowsTrack(host, sessionId, nativeFrameRate(constraints), 7_000, {
-      signal, open: deps.open, browserVideo: { track, constraints: browserConstraints }
+      signal, open: deps.open, browserVideo: deps.nvencFrames ? undefined : { track, constraints: browserConstraints }
     }),
     canFallback: error => (error instanceof NativeCaptureError && error.code !== 'protocol')
       || (error instanceof ClientHostError && ['unavailable', 'timeout', 'unsupported_request'].includes(error.code))

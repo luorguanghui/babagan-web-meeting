@@ -163,7 +163,11 @@ function MoqStatsContent({ stats, active }: {
   const rows: Array<[string, string | undefined]> = [
     [t('stats.moq.protocol'), stats.protocol],
     [t('stats.moq.route'), stats.route === 'physical' ? t('stats.moq.physical')
-      : stats.route === 'bridge' ? t('stats.moq.bridge') : stats.route === 'direct' ? t('stats.moq.direct') : undefined],
+      : stats.route === 'direct' ? t('stats.moq.direct') : undefined],
+    [t('stats.encoderImplementation'), sender && stats.encoder ? stats.encoder === 'nvenc' ? 'NVENC' : t('controls.browserEncoding') : undefined],
+    [t('stats.moq.rendition'), stats.rendition === 'main' ? t('stats.moq.primary') : stats.rendition === 'compatible'
+      ? t('stats.moq.compatible') : stats.rendition === 'both' ? t('stats.moq.both') : undefined],
+    [t('stats.moq.targetFps'), sender ? moqValue(stats.targetFps, 'fps') : undefined],
     [t('stats.moq.codec'), stats.codec],
     [t('stats.resolution'), stats.width && stats.height ? `${stats.width}×${stats.height}` : undefined],
     [t(sender ? 'stats.encodedFps' : 'stats.moq.receivedFps'), moqValue(stats.frameRate, 'fps')],

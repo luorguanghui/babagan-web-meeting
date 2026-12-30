@@ -12,6 +12,8 @@ export const ScreenMoqPublicationSchema = Type.Object({
 
 export const ScreenMoqStatusResponseSchema = Type.Object({
   available: Type.Boolean(),
+  /** Returned only on opt-in polls. Reset with each new publication. */
+  videoFrames: Type.Optional(Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER })),
   publication: Type.Union([ScreenMoqPublicationSchema, Type.Null()])
 }, { additionalProperties: false });
 

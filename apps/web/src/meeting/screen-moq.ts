@@ -14,6 +14,9 @@ export interface MoqMediaSession {
   closed: Promise<void>;
   readStats?(): Promise<MoqMediaReading>;
   hasSentVideo?(): boolean;
+  videoFrames?(): number;
+  readonly encoder?: 'nvenc' | 'browser';
+  readonly nativeEncoderFailed?: boolean;
 }
 
 type OpenPublisher = (
@@ -22,13 +25,13 @@ type OpenPublisher = (
 
 interface PublicationApi {
   publish(signal: AbortSignal): Promise<ScreenMoqConnectionResponse>;
-  ready(shareId: string, signal: AbortSignal): Promise<void>;
+  ready(shareId: string, signal: AbortSignal, frames?: number): Promise<void>;
   stop(shareId: string): Promise<void>;
 }
 
 const heartbeatMs = 8_000;
 const heartbeatRetryMs = 2_000;
-type RepairReason = 'no-video' | 'viewer-stalled';
+type RepairReason = 'no-video' | 'viewer-stalled' | 'native-encoder';
 
 export class MoqScreenPublisher {
   private readonly lifetime = new AbortController();
@@ -86,7 +89,8 @@ export class MoqScreenPublisher {
     ]);
     signal.throwIfAborted();
     this.readyAt = Date.now();
-    void media.closed.then(() => this.fail(), () => this.fail());
+    const disconnected = () => this.fail(media.nativeEncoderFailed ? 'native-encoder' : undefined);
+    void media.closed.then(disconnected, disconnected);
     this.scheduleHeartbeat(heartbeatMs);
   }
 
@@ -139,7 +143,7 @@ export class MoqScreenPublisher {
     const signal = this.lifetime.signal;
     if (signal.aborted || !this.shareId) return;
     try {
-      await this.api.ready(this.shareId, signal);
+      await this.api.ready(this.shareId, signal, this.media?.videoFrames?.());
       if (!signal.aborted) {
         this.missedHeartbeat = false;
         this.scheduleHeartbeat(heartbeatMs);

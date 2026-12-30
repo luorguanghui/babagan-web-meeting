@@ -250,7 +250,9 @@ const MoqStage = textEnum('transport', 'setup', 'encoder', 'announce', 'catalog'
 const MoqProgressSchema = Type.Object({
   route: textEnum('physical', 'direct', 'bridge'),
   stage: MoqStage,
-  previousFailure: Type.Optional(MoqStage)
+  previousFailure: Type.Optional(MoqStage),
+  encoder: Type.Optional(textEnum('nvenc', 'browser')),
+  encodedFrames: Type.Optional(Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER }))
 }, { additionalProperties: false });
 export type ScreenMoqProgress = Static<typeof MoqProgressSchema>;
 const SampleSchema = Type.Object({

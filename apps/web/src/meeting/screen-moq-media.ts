@@ -9,6 +9,8 @@ import type { MoqMediaReading, MoqRoute } from './screen-moq-stats.js';
 import type { ScreenSharePublishOptions } from './screen-share.js';
 import { createMoqTransport, mediaRoutes, protocol, type MediaGrant } from './screen-moq-transport.js';
 import { watchMoqAnnouncement } from './screen-moq-announcement.js';
+import { getNativeNvencSource } from './native-capture.js';
+import { openMoqNvenc } from './screen-moq-nvenc.js';
 
 export { supportsMoqPublisher, supportsMoqSubscriber } from './screen-moq-support.js';
 
@@ -82,13 +84,15 @@ class MediaSession implements MoqMediaSession {
 }
 
 async function openSession<T>(grant: MediaGrant, signal: AbortSignal, start: (session: MediaSession) => Promise<T>, failure: string): Promise<T> {
-  const routes = mediaRoutes(grant);
+  const [route] = mediaRoutes();
+  if (!route) throw new MoqMediaError(failure);
+  const deadline = performance.now() + STARTUP_TIMEOUT_MS;
   let previousFailure: MoqMediaError['stage'] | undefined;
-  for (const route of routes) {
+  for (;;) {
     const session = new MediaSession(signal, route, grant.report, previousFailure);
-    // Each attempt owns its transport, SDK resources and cloned tracks.
-    // Leave time to reach the API before the publisher's 30 s setup lease.
-    const timer = setTimeout(session.close, routes.length === 1 ? STARTUP_TIMEOUT_MS : route === 'bridge' ? 10_000 : 8_000);
+    // A transient SETUP close can occur after QUIC succeeds. Both attempts
+    // share one startup budget, and neither switches to a server bridge.
+    const timer = setTimeout(session.close, Math.max(0, deadline - performance.now()));
     try {
       session.signal.throwIfAborted();
       const result = await start(session);
@@ -98,7 +102,7 @@ async function openSession<T>(grant: MediaGrant, signal: AbortSignal, start: (se
     } catch {
       session.close();
       if (signal.aborted) throw new DOMException('MoQ screen sharing was canceled.', 'AbortError');
-      if (session.stage === 'encoder' || session.stage === 'announce' || route === routes.at(-1)) {
+      if (previousFailure || session.stage !== 'setup' || deadline - performance.now() < 5_000) {
         throw new MoqMediaError(failure, session.stage);
       }
       previousFailure = session.stage;
@@ -106,7 +110,6 @@ async function openSession<T>(grant: MediaGrant, signal: AbortSignal, start: (se
       clearTimeout(timer);
     }
   }
-  throw new MoqMediaError(failure);
 }
 
 async function openTransport(grant: MediaGrant, session: MediaSession, retry: boolean): Promise<WebTransport> {
@@ -131,7 +134,7 @@ async function connect(grant: MediaGrant, session: MediaSession, origin: Origin.
   if (url.protocol !== 'https:' || url.username || url.password || url.hash) throw new Error('Invalid MoQ relay URL');
   // The native transport needs the token in the URL path. The SDK must only
   // receive the origin, because its diagnostics include the pathname.
-  const transport = await openTransport(grant, session, role === 'publish' && !grant.slug && session.route === 'direct');
+  const transport = await openTransport(grant, session, role === 'publish' && session.route === 'direct');
   if (!('protocol' in transport) || transport.protocol !== protocol) throw new Error('MoQ protocol unavailable');
   session.stage = 'setup';
   const announcement = role === 'publish' ? watchMoqAnnouncement(transport) : undefined;
@@ -180,27 +183,42 @@ export async function openMoqPublisher(
     const broadcast = session.own(new Publish.Broadcast({
       origin, name: Path.from(grant.namespace), enabled: true, announce
     }));
-    const track = cloneTrack(session, videoSource) as Publish.Video.StreamTrack;
-    const capture = session.own(new Publish.Video.Capture({ source: { track } }));
     const sourceSize = videoSource.getSettings();
-    const scale = computeResolutionScale(sourceSize);
-    // Auto must work on receivers that don't expose the sender's hardware
-    // codecs (notably VP9/HEVC WebCodecs on Android WebView).
     const codec = options.codec === 'vp8' ? 'vp8' : 'avc1';
-    const encoder = session.own(new Publish.Video.Encoder(mainTrack, {
-      broadcast, capture, enabled: true,
+    const native = options.nativeCapture && options.encodingEngine !== 'browser' && codec === 'avc1'
+      ? getNativeNvencSource(videoSource) : undefined;
+    let nativeEncoderFailed = false;
+    let nvenc: Awaited<ReturnType<typeof openMoqNvenc>> | undefined;
+    if (native?.codecs.includes('h264')) {
+      try {
+        nvenc = session.own(await session.until(openMoqNvenc(native, broadcast, mainTrack, options, session.signal, reason => {
+          nativeEncoderFailed = reason === 'encoder';
+          session.close();
+        })));
+      } catch {
+        session.signal.throwIfAborted();
+        native.signal.throwIfAborted();
+        // Driver busy or unavailable at startup. Keep the grant and capture.
+      }
+    }
+    const scale = computeResolutionScale(sourceSize);
+    let capture: Publish.Video.Capture | undefined;
+    const browserFrames = () => capture ??= session.own(new Publish.Video.Capture({
+      source: { track: cloneTrack(session, videoSource) as Publish.Video.StreamTrack }
+    }));
+    const encoder = nvenc ?? session.own(new Publish.Video.Encoder(mainTrack, {
+      broadcast, capture: browserFrames(), enabled: true,
       config: {
         codec, frameRate: options.frameRate, maxBitrate: options.maxBitrate, keyframeInterval: Time.Milli(1_000),
         maxScale: scale === undefined ? undefined : 1 / (scale * scale)
       }
     }));
-    // A second rendition is signalled but the SDK encodes it only when a
-    // receiver actually subscribes. Cap weaker decoders without changing the
-    // quality of the primary rendition for everyone else.
-    const compatible = codec !== 'vp8' || (sourceSize.height ?? 0) > 720 || options.frameRate > 30
+    // Do not start or advertise a software rendition beside a working NVENC
+    // stream. On a slow direct connection, requesting both makes loss worse.
+    const compatible = !nvenc && (codec !== 'vp8' || (sourceSize.height ?? 0) > 720)
       ? session.own(new Publish.Video.Encoder(compatibilityTrack, {
-        broadcast, capture, enabled: true,
-        config: { codec: 'vp8', maxPixels: 1280 * 720, frameRate: Math.min(24, options.frameRate),
+        broadcast, capture: browserFrames(), enabled: true,
+        config: { codec: 'vp8', maxPixels: 1280 * 720, frameRate: options.frameRate,
           maxBitrate: Math.min(3_500_000, options.maxBitrate), keyframeInterval: Time.Milli(1_000) }
       })) : undefined;
     const catalogs: Array<Getter<unknown>> = [encoder.out.catalog];
@@ -223,13 +241,21 @@ export async function openMoqPublisher(
     if (!announcement || !await session.until(announcement.accepted)) throw new Error('MoQ publication refused');
     return {
       close: session.close, closed: session.closed,
+      get nativeEncoderFailed() { return nativeEncoderFailed; },
+      encoder: nvenc ? 'nvenc' : 'browser',
+      videoFrames: () => encoder.out.stats.peek().frames + (compatible?.out.stats.peek().frames ?? 0),
       hasSentVideo: () => encoder.out.stats.peek().frames > 0 || (compatible?.out.stats.peek().frames ?? 0) > 0,
       async readStats(): Promise<MoqMediaReading> {
-        const selected = compatible?.out.active.peek() && !encoder.out.active.peek() ? compatible : encoder;
+        const secondary = compatible?.out.active.peek();
+        const primary = encoder.out.active.peek();
+        const selected = secondary && !primary && compatible ? compatible : encoder;
         const catalog = selected.out.catalog.peek();
-        const resolved = selected.out.resolved.peek();
+        const resolved = 'resolved' in selected.out ? selected.out.resolved.peek() : undefined;
         const video = selected.out.stats.peek();
         return {
+          encoder: selected === nvenc ? 'nvenc' : 'browser',
+          rendition: secondary ? primary ? 'both' : 'compatible' : 'main',
+          targetFps: options.frameRate,
           codec: catalog?.codec ?? resolved?.codec,
           width: catalog?.codedWidth ?? resolved?.width,
           height: catalog?.codedHeight ?? resolved?.height,
@@ -331,8 +357,11 @@ export async function openMoqSubscriber(grant: MediaGrant, signal: AbortSignal):
     session.setDeadline('frame', 5_000);
     adaptToDecoder(session, player, target);
     await waitForValue(session, player.renderer.out.frame);
+    let rendered = 1;
+    session.add(player.renderer.out.frame.subscribe(frame => { if (frame) rendered++; }));
     return {
       close: session.close, closed: session.closed, stream,
+      videoFrames: () => rendered,
       async readStats(): Promise<MoqMediaReading> {
         const config = player.video.source.out.config.peek();
         const display = player.video.out.display.peek();

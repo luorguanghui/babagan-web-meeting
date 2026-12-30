@@ -74,7 +74,8 @@ export class CloudflareScreenSession {
       if (source && !source.platform && options.codec !== 'vp8'
         && (options.encodingEngine === 'native-hevc-first' || options.encodingEngine === 'native-auto')) {
         const ice = await this.deps.fetchIceServers();
-        for (const codec of ['h265', 'h264'] as const) {
+        const codecs = options.encodingEngine === 'native-hevc-first' ? ['h265', 'h264'] as const : ['h264', 'h265'] as const;
+        for (const codec of codecs) {
           if (!this.current(epoch)) return;
           if (source.signal.aborted) throw new Error('Screen capture ended.');
           if (!source.codecs.includes(codec) || (options.codec !== 'auto' && options.codec !== codec)) continue;

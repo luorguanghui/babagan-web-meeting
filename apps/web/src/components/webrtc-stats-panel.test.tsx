@@ -151,6 +151,7 @@ describe('MoQ media statistics', () => {
       snapshot={{ sampledAt: 1, counters: {}, sender: { codec: 'stale-codec', selectedCandidateType: 'relay' } }}
       moqStats={{
         role: 'sender', protocol: 'moqt-18', codec: 'avc1.640028', width: 1920, height: 1080,
+        encoder: 'nvenc', rendition: 'main', targetFps: 60,
         frameRate: 0, videoMbps: 0, audioMbps: 0.128, relayMbps: 1.25, hasAudio: true
       }}
     /></LanguageProvider>);
@@ -159,6 +160,9 @@ describe('MoQ media statistics', () => {
     expect(screen.getByRole('heading', { name: 'Sender' })).toBeInTheDocument();
     expect(rowValue('Video codec')).toHaveTextContent('avc1.640028');
     expect(rowValue('Resolution')).toHaveTextContent('1920×1080');
+    expect(rowValue('Encoder implementation')).toHaveTextContent('NVENC');
+    expect(rowValue('Active video track')).toHaveTextContent('Main');
+    expect(rowValue('Selected frame rate')).toHaveTextContent(/^60 fps$/);
     expect(rowValue('Encoded frame rate')).toHaveTextContent(/^0 fps$/);
     expect(rowValue('Encoded video bitrate')).toHaveTextContent(/^0 Mbps$/);
     expect(rowValue('Encoded audio bitrate')).toHaveTextContent(/^0.13 Mbps$/);

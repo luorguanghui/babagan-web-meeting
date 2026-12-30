@@ -15,7 +15,6 @@ import { HostApplicationService } from '../../services/host-application-service.
 import { KeyedMutex } from '../../services/keyed-mutex.js';
 import { MeetingService } from '../../services/meeting-service.js';
 import { ParticipantApplicationService } from '../../services/participant-application-service.js';
-import { moqSubprotocol, type bridgeMoq } from '../../services/moq-transport.js';
 
 const config: AppConfig = {
   nodeEnv: 'test', publicBaseUrl: new URL('https://meet.example.test'),
@@ -146,49 +145,47 @@ describe('Cloudflare MoQ screen share routes', () => {
       expect(late.json().url).toMatch(/connection-token-6$/);
       expect(late.body).not.toContain('default');
       expect(deletedPaths()).toContain('/moq/relays/relay/tokens/token-2');
-      const address = await fixture.app.listen({ host: '127.0.0.1', port: 0 });
-      const socket = new WebSocket(address.replace('http:', 'ws:') + '/api/v1/meetings/' + slug + '/screen-moq' +
-        path + '/transport', moqSubprotocol, { headers: { origin: config.publicBaseUrl.origin, cookie: viewer } });
-      await new Promise<void>((resolve, reject) => { socket.once('open', resolve); socket.on('error', reject); });
-      expect(fixture.connections[0].url).toMatch(/\/default-view$/);
-      socket.terminate();
     } finally { vi.useRealTimers(); }
   });
 
-  it('binds each bridge to an existing publisher or viewer grant and closes it on replacement or revocation', async () => {
-    const { slug, owner, viewer, host, viewerIdentity } = await fixture.meeting();
-    const { shareId, url } = (await fixture.call(slug, owner, '/publish', 'POST')).json();
-    const path = '/api/v1/meetings/' + slug + '/screen-moq/publications/' + shareId + '/transport';
-    const address = await fixture.app.listen({ host: '127.0.0.1', port: 0 });
-    const open = (cookie: string, origin = config.publicBaseUrl.origin, protocol = moqSubprotocol, target = path) =>
-      new Promise<WebSocket>((resolve, reject) => {
-        const ws = new WebSocket(address.replace('http:', 'ws:') + target, protocol, { headers: { origin, cookie } });
-        ws.on('error', reject);
-        ws.once('open', () => resolve(ws));
-      });
-    await expect(open('')).rejects.toThrow('401');
-    await expect(open(owner, 'https://untrusted.example')).rejects.toThrow('403');
-    await expect(open(owner, undefined, 'unapproved')).rejects.toThrow();
-    await expect(open(owner, undefined, undefined, path + '?target=example.org')).rejects.toThrow();
-    await expect(open(owner, undefined, undefined, path.replace(shareId, 'wrong'))).rejects.toThrow('403');
-    await expect(open(viewer)).rejects.toThrow('403');
-    expect(fixture.connections).toHaveLength(0);
-    const publisher = await open(owner);
-    expect(publisher.protocol).toBe(moqSubprotocol);
-    expect(fixture.connections[0].url).toBe(url);
+  it('exposes only authorized frame progress on opt-in polls, without changing the legacy response', async () => {
+    const { slug, owner, viewer } = await fixture.meeting();
+    const { shareId } = (await fixture.call(slug, owner, '/publish', 'POST')).json();
+    const path = '/api/v1/meetings/' + slug + '/screen-moq';
+    const ready = (cookie: string, frames: string) => fixture.app.inject({ method: 'PUT', url: path + '/publications/' + shareId,
+      headers: { origin: config.publicBaseUrl.origin, cookie, 'x-babagan-moq-frames': frames } });
+    const progress = () => fixture.app.inject({ method: 'GET', url: path, headers: { cookie: viewer, 'x-babagan-moq-progress': '1' } });
+    expect((await ready(viewer, '100')).statusCode).toBe(403);
+    expect((await ready(owner, '100')).statusCode).toBe(204);
+    expect((await progress()).json().videoFrames).toBe(100);
+    expect((await fixture.call(slug, viewer)).json()).not.toHaveProperty('videoFrames');
+    expect((await ready(owner, '-1')).statusCode).toBe(400);
+    expect((await ready(owner, '0.5')).statusCode).toBe(400);
+    expect((await ready(owner, '120')).statusCode).toBe(204);
+    expect((await progress()).json().videoFrames).toBe(120);
+    await fixture.call(slug, owner, '/publications/' + shareId, 'DELETE');
+    expect((await progress()).json()).toEqual({ available: true, publication: null });
+  });
+
+  it('declines obsolete media upgrades even for the publisher and an authorized viewer', async () => {
+    const { slug, owner, viewer } = await fixture.meeting();
+    const { shareId } = (await fixture.call(slug, owner, '/publish', 'POST')).json();
     await fixture.call(slug, owner, '/publications/' + shareId, 'PUT');
-    await expect(open(viewer)).rejects.toThrow('403');
-    const sub = (await fixture.call(slug, viewer, '/subscribe', 'POST', { shareId })).json();
-    const previous = await open(viewer);
-    const replacement = await open(viewer);
-    expect(fixture.connections.map(c => c.url)).toEqual([url, sub.url, sub.url]);
-    expect(fixture.connections.map(c => c.signal.aborted)).toEqual([false, true, false]);
-    previous.terminate();
-    await fixture.meetingCall(slug, host, '/kick', 'POST', { participantIdentity: viewerIdentity });
-    expect(fixture.connections.every(c => c.signal.aborted)).toBe(true);
-    await expect(open(viewer)).rejects.toThrow('401');
-    await expect(open(owner)).rejects.toThrow('403');
-    await vi.waitFor(() => expect([publisher.readyState, replacement.readyState]).toEqual([WebSocket.CLOSED, WebSocket.CLOSED]));
+    expect((await fixture.call(slug, viewer, '/subscribe', 'POST', { shareId })).statusCode).toBe(200);
+    const address = await fixture.app.listen({ host: '127.0.0.1', port: 0 });
+    for (const cookie of [viewer, owner]) {
+      const path = '/api/v1/meetings/' + slug + '/screen-moq/publications/' + shareId + '/transport';
+      const socket = new WebSocket(address.replace('http:', 'ws:') + path, 'qmux-02.moqt-18', {
+        headers: { origin: config.publicBaseUrl.origin, cookie }
+      });
+      const status = await new Promise<number>(resolve => {
+        socket.on('error', () => resolve(0));
+        socket.once('open', () => resolve(101));
+        socket.once('unexpected-response', (_, response) => { resolve(response.statusCode ?? 0); response.resume(); });
+      });
+      socket.terminate();
+      expect(status).toBe(404);
+    }
   });
 
   it('withdraws the relay when a previously credentialed viewer is kicked', async () => {
@@ -310,12 +307,7 @@ async function createFixture(enabled: boolean, orphaned?: { name: string; create
   } });
   const hosts = new HostApplicationService({ ...dependencies, meetings, media, mutex });
   const participants = new ParticipantApplicationService({ ...dependencies, media });
-  const connections: {url: string; signal: AbortSignal}[] = [];
-  const moqBridge: typeof bridgeMoq = (socket, url, signal) => {
-    connections.push({ url, signal });
-    signal.addEventListener('abort', () => socket.terminate());
-  };
-  const app = await buildApp({ config: fixtureConfig, meetings, hosts, participants, media, moqBridge,
+  const app = await buildApp({ config: fixtureConfig, meetings, hosts, participants, media,
     screenMoqJournal: journal, webhooks: { async handle() { return {}; } } });
   function meetingCall(slug: string, cookie: string, path: string, method: 'GET' | 'POST' | 'PUT' | 'DELETE', payload?: object) {
     return app.inject({ method, url: '/api/v1/meetings/' + slug + path,
@@ -323,7 +315,7 @@ async function createFixture(enabled: boolean, orphaned?: { name: string; create
   }
   let closed = false;
   return {
-    app, connections, repo, journal, meetingCall,
+    app, repo, journal, meetingCall,
     call(slug: string, cookie: string, path = '', method: 'GET' | 'POST' | 'PUT' | 'DELETE' = 'GET', payload?: object) {
       return meetingCall(slug, cookie, '/screen-moq' + path, method, payload);
     },

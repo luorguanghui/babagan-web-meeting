@@ -25,12 +25,19 @@ export function useScreenMoq(slug: string, identity: string, enabled: boolean) {
     owner.viewerTransport(identity, transport, soleViewer);
   }, []);
   const progress = useRef<{ sender?: ScreenMoqProgress; viewer?: ScreenMoqProgress }>({});
-  const getProgress = useCallback((role: 'sender' | 'viewer') => progress.current[role], []);
+  const getProgress = useCallback((role: 'sender' | 'viewer') => {
+    const current = progress.current[role];
+    if (role !== 'sender' || current?.stage !== 'ready') return current;
+    const media = publisher.current?.getStatsSession();
+    if (!media) return;
+    return { ...current, encoder: media.encoder, encodedFrames: media.videoFrames?.() };
+  }, []);
   const cancelRecovery = useRef<(() => void) | undefined>(undefined);
   const closingPublisher = useRef<Promise<void> | undefined>(undefined);
   const [available, setAvailable] = useState(false);
   const [publication, setPublication] = useState<ScreenMoqPublication | null>(null);
   const statusRevision = useRef(0);
+  const checkPlayback = useRef<((shareId?: string, sent?: number) => void) | undefined>(undefined);
   const withdrawRemote = useCallback((sharer?: string) => {
     // The signaling channel can deliver a handoff while the old poll is in flight.
     statusRevision.current++;
@@ -73,6 +80,7 @@ export function useScreenMoq(slug: string, identity: string, enabled: boolean) {
         if (lifetime.signal.aborted) return;
         setAvailable(next.available);
         if (revision === statusRevision.current) {
+          checkPlayback.current?.(next.publication?.shareId, next.videoFrames);
           setPublication(prior => prior?.shareId === next.publication?.shareId ? prior : next.publication);
         }
         if (!next.available) return;
@@ -98,32 +106,55 @@ export function useScreenMoq(slug: string, identity: string, enabled: boolean) {
     progress.current.viewer = undefined;
     setViewerFailure(undefined);
     if (!shareId) return;
-    if (!supportsMoqSubscriber()) {
-      setViewerFailure({ shareId, error: 'unsupported' });
-      return;
-    }
-
+    const supported = supportsMoqSubscriber();
     const lifetime = new AbortController();
     const signal = lifetime.signal;
     let media: MoqMediaSession | undefined;
     let timer: ReturnType<typeof setTimeout>;
     let retryMs = 2_000;
     let authorized = false;
-    let preferBridge = false;
     const closeMedia = () => {
       if (viewerMedia.current === media) viewerMedia.current = undefined;
       media?.close();
       media = undefined;
     };
+    // Opus may keep arriving after the video stalls. Compare two publisher
+    // heartbeats against the receiver's render count, not against an assumed
+    // cadence. Ignore a static desktop, a hidden tab and a changed session.
+    let last: { media: MoqMediaSession; at: number; sent: number; rendered: number } | undefined;
+    checkPlayback.current = (id, sent) => {
+      const rendered = media?.videoFrames?.();
+      if (id !== shareId || !media || document.hidden || sent === undefined || rendered === undefined) {
+        last = undefined;
+        return;
+      }
+      const prior = last;
+      const at = performance.now();
+      if (prior?.media === media && sent === prior.sent) return;
+      last = { media, at, sent, rendered };
+      if (prior?.media !== media) return;
+      const seconds = (at - prior.at) / 1000;
+      const delivered = rendered - prior.rendered;
+      const encoded = sent - prior.sent;
+      if (seconds >= 5 && seconds <= 18 && encoded >= 12 * seconds
+          && delivered >= 0 && delivered < 4 * seconds && delivered * 6 < encoded) {
+        retryMs = 10_000;
+        closeMedia();
+      }
+    };
     const connect = async () => {
-      const loaded = await import('./screen-moq-media.js');
       const connection = await api.subscribe(shareId, signal);
       signal.throwIfAborted();
       authorized = true;
-      const session = await loaded.openMoqSubscriber({ ...connection, slug, ...(preferBridge ? { preferBridge } : {}), report: next => {
+      if (!supported) {
+        setViewerFailure({ shareId, error: 'unsupported' });
+        return;
+      }
+      const loaded = await import('./screen-moq-media.js');
+      signal.throwIfAborted();
+      const session = await loaded.openMoqSubscriber({ ...connection, report: next => {
         if (signal.aborted) return;
         progress.current.viewer = next;
-        if (next.stage === 'ready') preferBridge = next.route === 'bridge';
       } }, signal);
       if (signal.aborted) { session.close(); return; }
       media = session;
@@ -148,17 +179,19 @@ export function useScreenMoq(slug: string, identity: string, enabled: boolean) {
     };
     subscribe();
     return () => {
+      checkPlayback.current = undefined;
       lifetime.abort();
       clearTimeout(timer);
       closeMedia();
     };
-  }, [api, shareId, slug]);
+  }, [api, shareId]);
 
   const publish = useCallback(async (stream: MediaStream, options: ScreenSharePublishOptions,
     fallback?: () => Promise<void>) => {
     setPublisherFailed(false);
     repairedEmptyPublication.current = false;
     viewerRepairs.current = [];
+    let nativeUnavailable = false;
     let lastRecoveryAt = -Infinity;
     let recentRestarts = 0;
     const backoff = (ms: number) => new Promise<void>(resolve => {
@@ -174,14 +207,15 @@ export function useScreenMoq(slug: string, identity: string, enabled: boolean) {
       const owner = new MoqScreenPublisher(api, async (connection, source, configuration, signal) => {
         const { openMoqPublisher } = await import('./screen-moq-media.js');
         signal.throwIfAborted();
-        return openMoqPublisher({ ...connection, slug, ...(repairedEmptyPublication.current ? { preferBridge: true } : {}), report: next => {
+        return openMoqPublisher({ ...connection, report: next => {
           if (!signal.aborted && publisher.current === owner) progress.current.sender = next;
-        } }, source, configuration, signal);
+        } }, source, nativeUnavailable ? { ...configuration, encodingEngine: 'browser' } : configuration, signal);
       }, reason => {
         if (publisher.current !== owner) return;
-        if (reason) viewerRepairs.current.push(Date.now());
+        if (reason === 'native-encoder') nativeUnavailable = true;
+        else if (reason) viewerRepairs.current.push(Date.now());
         if (reason === 'no-video') repairedEmptyPublication.current = true;
-        void recover(owner);
+        void recover(owner, reason === 'no-video' || reason === 'viewer-stalled');
       });
       return owner;
     };
@@ -196,7 +230,7 @@ export function useScreenMoq(slug: string, identity: string, enabled: boolean) {
         await fallback();
       }
     }
-    async function recover(owner: MoqScreenPublisher) {
+    async function recover(owner: MoqScreenPublisher, stalled: boolean) {
       if (publisher.current !== owner) return;
       // Two consecutive network changes or viewer departures can both
       // retire a relay. A successful replacement is still a live share.
@@ -205,6 +239,12 @@ export function useScreenMoq(slug: string, identity: string, enabled: boolean) {
       lastRecoveryAt = now;
       setPublisherRecovering(true);
       await owner.close();
+      if (stalled && fallback && publisher.current === owner) {
+        try { await fallback(); }
+        catch { if (publisher.current === owner) setPublisherFailed(true); }
+        if (publisher.current === owner) setPublisherRecovering(false);
+        return;
+      }
       for (let retry = 0; publisher.current === owner; retry++) {
         const attempts = recentRestarts + retry;
         if (attempts) await backoff(Math.min(500 * 2 ** Math.min(attempts - 1, 4), 6_000));
@@ -227,7 +267,7 @@ export function useScreenMoq(slug: string, identity: string, enabled: boolean) {
       }
     }
     await start(createPublisher());
-  }, [api, slug]);
+  }, [api]);
 
   const clearPublisherError = useCallback(() => setPublisherFailed(false), []);
   const getStatsSession = useCallback((role: 'sender' | 'viewer') =>

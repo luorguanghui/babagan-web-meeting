@@ -2984,9 +2984,33 @@ describe('MoQ network recovery in the room', () => {
     return paths;
   }
 
+  it('offers Windows MoQ with NVENC selected and retains native eligibility on an SFU fallback', async () => {
+    sessionStorage.setItem('babagan.native-capture', JSON.stringify({ port: 25191, token: 'a'.repeat(43) }));
+    serve('publisher');
+    vi.spyOn(await import('./screen-moq-support.js'), 'supportsMoqPublisher').mockReturnValue(true);
+    vi.doMock('@moq/publish', () => ({}));
+    const failure = new (await import('./screen-moq.js')).MoqMediaError('Failed direct setup');
+    const direct = vi.spyOn(await import('./screen-moq-media.js'), 'openMoqPublisher').mockRejectedValue(failure);
+    const sfu = vi.spyOn((await import('./cloudflare-sfu.js')).CloudflareScreenSession.prototype, 'publish').mockResolvedValue();
+    const { stream } = displayStream({ audio: false });
+    nativeCapture.registerNativeCaptureTrack(stream.getVideoTracks()[0]);
+    renderP2pRoom({ getDisplayMedia: async () => stream, createSignalingClient: fakeSignalingClient().factory });
+    await userEvent.click(screen.getByRole('button', { name: 'Screen sharing settings' }));
+    await userEvent.click(screen.getByText('Advanced settings'));
+    await userEvent.selectOptions(screen.getByLabelText('Screen-share transport'), 'cloudflare-moq');
+    expect(screen.getByLabelText('Screen encoding engine')).toHaveValue('native-auto');
+    expect(screen.getByRole('option', { name: 'NVENC (H.264)' })).toBeVisible();
+    await userEvent.keyboard('{Escape}');
+    await userEvent.click(screen.getByRole('button', { name: 'Share screen' }));
+    await waitFor(() => expect(sfu).toHaveBeenCalledOnce());
+    expect(direct.mock.calls[0][2]).toMatchObject({ nativeCapture: true, encodingEngine: 'native-auto', frameRate: 60 });
+    expect(sfu.mock.calls[0][1]).toMatchObject({ nativeCapture: true, encodingEngine: 'native-auto', frameRate: 60 });
+    await userEvent.click(screen.getByRole('button', { name: 'Stop sharing screen' }));
+  });
+
   it.each([false, true])('reuses the capture for SFU only on MoQ media failure, denied=%s', async denied => {
     const paths = serve('publisher', denied);
-    // Load the SDK before timing UI behavior. Exercise both media paths
+    // Load the SDK before timing UI behavior. Exercise the direct media path
     // without making a WebSocket request to the test environment.
     vi.doMock('@moq/publish', () => ({}));
     vi.spyOn(await import('./screen-moq-support.js'), 'supportsMoqPublisher').mockReturnValue(true);
@@ -3013,7 +3037,7 @@ describe('MoQ network recovery in the room', () => {
     }
     await waitFor(() => expect(paths).toContain('POST screen-sfu/publish/ready'));
     expect(paths.filter(p => p === 'POST screen-moq/publish')).toHaveLength(1);
-    expect(attempts.mock.calls.map(([, route]) => route)).toEqual(['direct', 'bridge']);
+    expect(attempts.mock.calls.map(([, route]) => route)).toEqual(['direct']);
     expect(paths.filter(p => p === 'DELETE screen-moq/publications/moq-active')).toHaveLength(1);
     expect(capture).toHaveBeenCalledOnce();
     expect(video.stop).not.toHaveBeenCalled();
@@ -3023,8 +3047,9 @@ describe('MoQ network recovery in the room', () => {
     expect(video.stop).toHaveBeenCalledOnce();
   });
 
-  it.each(['solo', 'another voice participant', 'another signaling peer'])(
-    'limits MoQ republishing after playback to a confirmed sole viewer (%s)', async roster => {
+  it.each(['solo', 'another voice participant', 'another signaling peer', 'working TURN'])(
+    'changes a stalled MoQ share to SFU only for a confirmed sole viewer (%s)', async roster => {
+      const sfu = vi.spyOn((await import('./cloudflare-sfu.js')).CloudflareScreenSession.prototype, 'publish').mockResolvedValue();
       const paths = serve('publisher');
       const sender = vi.fn(async () => ({
         close: vi.fn(), closed: new Promise<void>(() => {}), hasSentVideo: () => true
@@ -3050,6 +3075,9 @@ describe('MoQ network recovery in the room', () => {
       await userEvent.click(screen.getByRole('button', { name: 'Share screen' }));
       await screen.findByRole('button', { name: 'Stop sharing screen' });
       await waitFor(() => expect(paths).toContain('PUT screen-moq/publications/moq-active'));
+      if (roster === 'working TURN') {
+        share.controller.getViewerStates = () => new Map([['mobile', 'turn' as const]]);
+      }
       let now = Date.now();
       const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
       for (let i = 0; i < 3; i++) {
@@ -3058,7 +3086,8 @@ describe('MoQ network recovery in the room', () => {
       }
       clock.mockRestore();
       expect(share.start).toHaveBeenCalledOnce();
-      expect(sender).toHaveBeenCalledTimes(roster === 'solo' ? 2 : 1);
+      expect(sender).toHaveBeenCalledOnce();
+      expect(sfu).toHaveBeenCalledTimes(roster === 'solo' ? 1 : 0);
       expect(capture).toHaveBeenCalledOnce();
       expect(video.stop).not.toHaveBeenCalled();
       expect(paths).not.toContain('POST screen-sfu/publish');
@@ -3116,6 +3145,16 @@ describe('MoQ network recovery in the room', () => {
     }
   });
 
+  it('does not request TURN on an unsupported browser before the viewer grant succeeds', async () => {
+    const paths = serve('viewer', true);
+    vi.spyOn(await import('./screen-moq-support.js'), 'supportsMoqSubscriber').mockReturnValue(false);
+    const signaling = fakeSignalingClient();
+    renderP2pRoom({ createSignalingClient: signaling.factory });
+    await screen.findByText(/Unable to connect to the MoQ screen share/);
+    expect(paths).toContain('POST screen-moq/subscribe');
+    expect(signaling.client.sendScreenTransport).not.toHaveBeenCalledWith('peer');
+  });
+
   it('retires the previous MoQ route immediately so the next sharer can deliver an offer', async () => {
     serve('viewer');
     vi.spyOn(await import('./screen-moq-support.js'), 'supportsMoqSubscriber').mockReturnValue(false);
@@ -3123,6 +3162,7 @@ describe('MoQ network recovery in the room', () => {
     const signaling = fakeSignalingClient();
     renderP2pRoom({ createSignalingClient: signaling.factory });
     await screen.findByText(/cannot play the MoQ/);
+    await waitFor(() => expect(signaling.client.sendScreenTransport).toHaveBeenCalledWith('peer'));
     act(() => signaling.shareGone('Ben'));
     act(() => signaling.offer('Carla', 'new-offer'));
     await waitFor(() => expect(signaling.client.sendAnswer).toHaveBeenCalled());

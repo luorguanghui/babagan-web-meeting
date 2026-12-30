@@ -2,13 +2,22 @@ import { describe, expect, it, vi } from 'vitest';
 import { CloudflareTurnFallback } from './cloudflare-turn-fallback.js';
 import type { P2pShareController } from './p2p-share-controller.js';
 
-function setup() {
+function setup(native = false) {
   const share = { start: vi.fn(async () => {}), stop: vi.fn(async () => {}), handleViewerLeft: vi.fn(), getViewerStates: () => new Map(), handleRetry: vi.fn() };
   const create = vi.fn(() => share as unknown as P2pShareController);
-  const fallback = new CloudflareTurnFallback({ stream: {} as MediaStream, options: { codec: 'h264', maxBitrate: 8000000, frameRate: 60, degradationPreference: 'maintain-resolution' }, createController: create });
+  const fallback = new CloudflareTurnFallback({ stream: {} as MediaStream, options: { codec: native ? 'auto' : 'h264', nativeCapture: native, encodingEngine: native ? 'native-hevc-first' : 'browser', maxBitrate: 8000000, frameRate: 60, degradationPreference: 'maintain-resolution' }, createController: create });
   return { fallback, create, share };
 }
 describe('on-demand Cloudflare TURN fallback', () => {
+  it('retains native H.264 for a Windows TURN recovery when the viewer cannot decode HEVC', async () => {
+    const f = setup(true);
+    await f.fallback.request('Ben');
+    expect(f.share.start).toHaveBeenCalledWith(expect.anything(),
+      expect.objectContaining({ encodingEngine: 'native-auto', nativeCapture: true, codec: 'h264', frameRate: 60 }),
+      [{ identity: 'Ben', nickname: 'Ben' }]);
+    await f.fallback.close();
+  });
+
   it('allocates only on demand and stops each relay when that viewer renders SFU', async () => {
     const f = setup(); expect(f.create).not.toHaveBeenCalled();
     await f.fallback.request('Ben'); await f.fallback.request('Ben');

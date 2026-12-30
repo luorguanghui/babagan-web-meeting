@@ -35,7 +35,7 @@ it('subscribes to a ready remote share and closes the media when it is withdrawn
   expect(result.current.remote).toEqual(publication);
   expect(result.current.getStatsSession('viewer')).toBe(session);
   expect(result.current.publishAvailable).toEqual(true);
-  expect(openMoqSubscriber).toHaveBeenCalledExactlyOnceWith({ ...grant, slug: 'room', report: expect.any(Function) }, expect.any(AbortSignal));
+  expect(openMoqSubscriber).toHaveBeenCalledExactlyOnceWith({ ...grant, report: expect.any(Function) }, expect.any(AbortSignal));
   expect(fetcher.mock.calls.map(([url]) => url)).toEqual([
     '/api/v1/meetings/room/screen-moq', '/api/v1/meetings/room/screen-moq/subscribe'
   ]);
@@ -67,18 +67,69 @@ it('re-publishes once after a relay failure without asking for screen capture ag
 
   await act(async () => { closed.resolve(); });
   await waitFor(() => expect(openMoqPublisher).toHaveBeenCalledTimes(2));
-  expect(openMoqPublisher).toHaveBeenLastCalledWith({ ...second, slug: 'room', report: expect.any(Function) }, stream, expect.anything(), expect.any(AbortSignal));
+  expect(openMoqPublisher).toHaveBeenLastCalledWith({ ...second, report: expect.any(Function) }, stream, expect.anything(), expect.any(AbortSignal));
   expect(stopFirst).toHaveBeenCalledOnce();
   expect(result.current.publisherFailed).toBe(false);
 });
 
-it('retries the last working viewer route within a publication and obtains a new grant first', async () => {
+it('recovers live video that stalls despite a connected transport but tolerates a static desktop', async () => {
+  vi.useFakeTimers();
+  const disconnected = Promise.withResolvers<void>();
+  const close = vi.fn(() => disconnected.resolve());
+  const stream = {} as MediaStream;
+  let sent = 100, rendered = 1;
+  vi.mocked(openMoqSubscriber).mockResolvedValueOnce({ close, closed: disconnected.promise, stream, videoFrames: () => rendered });
+  vi.stubGlobal('fetch', vi.fn(async (url: RequestInfo | URL) => String(url).endsWith('/subscribe')
+    ? Response.json(grant) : Response.json({ available: true, publication, videoFrames: sent })));
+  const { result } = renderHook(() => useScreenMoq('room', 'mobile', true));
+  await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+  await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
+  expect(result.current.stream).toBe(stream);
+  expect(close).not.toHaveBeenCalled();
+  sent += 480; rendered += 422;
+  await act(async () => { await vi.advanceTimersByTimeAsync(2_500); });
+  expect(close).not.toHaveBeenCalled();
+  await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
+  sent += 480;
+  await act(async () => { await vi.advanceTimersByTimeAsync(2_500); });
+  expect(result.current.viewerError).toBe('connection');
+  expect(result.current.stream).toBeUndefined();
+  expect(close).toHaveBeenCalledOnce();
+});
+
+it('keeps native encoding on a network reset but uses browser video after a verified native encoder failure', async () => {
+  vi.useFakeTimers();
+  const sessions = [Promise.withResolvers<void>(), Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+  let opened = 0;
+  vi.mocked(openMoqPublisher).mockImplementation(async () => {
+    const n = opened++;
+    return { close: vi.fn(), closed: sessions[n].promise, nativeEncoderFailed: n === 1 };
+  });
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (String(input).endsWith('/publish')) return Response.json(grant);
+    if (init?.method) return new Response(null, { status: 204 });
+    return Response.json({ available: true, publication: null });
+  }));
+  const { result } = renderHook(() => useScreenMoq('room', 'owner-1', true));
+  const stream = {} as MediaStream;
+  await act(async () => result.current.publish(stream, { codec: 'auto', frameRate: 60, encodingEngine: 'native-auto',
+    nativeCapture: true, maxBitrate: 10_000_000, degradationPreference: 'maintain-resolution' }));
+  for (const event of sessions.slice(0, 2)) {
+    await act(async () => { event.resolve(); await vi.advanceTimersByTimeAsync(700); });
+  }
+  expect(vi.mocked(openMoqPublisher).mock.calls.map(([, , config]) => config.encodingEngine))
+    .toEqual(['native-auto', 'native-auto', 'browser']);
+  expect(vi.mocked(openMoqPublisher).mock.calls.every(([, input]) => input === stream)).toBe(true);
+  await act(async () => result.current.stop());
+});
+
+it('renews the grant on reconnect without adding a meeting server transport', async () => {
   vi.useFakeTimers();
   const disconnected = Promise.withResolvers<void>();
   const close = vi.fn();
   const stream = {} as MediaStream;
   vi.mocked(openMoqSubscriber).mockImplementationOnce(async connection => {
-    connection.report?.({ route: 'bridge', stage: 'ready', previousFailure: 'transport' });
+    connection.report?.({ route: 'direct', stage: 'ready' });
     return { close, closed: disconnected.promise, stream };
   }).mockResolvedValueOnce({ close: vi.fn(), closed: new Promise(() => {}), stream });
   const fetcher = vi.fn(async (url: RequestInfo | URL) => String(url).endsWith('/subscribe')
@@ -91,7 +142,7 @@ it('retries the last working viewer route within a publication and obtains a new
   await act(async () => { disconnected.resolve(); await vi.advanceTimersByTimeAsync(2_100); });
   expect(fetcher.mock.calls.filter(([path]) => String(path).endsWith('/subscribe'))).toHaveLength(2);
   expect(close).toHaveBeenCalledOnce();
-  expect(openMoqSubscriber).toHaveBeenLastCalledWith(expect.objectContaining({ preferBridge: true }), expect.any(AbortSignal));
+  expect(openMoqSubscriber).toHaveBeenLastCalledWith({ ...grant, report: expect.any(Function) }, expect.any(AbortSignal));
 });
 
 it('survives two quick disconnects and cancels the next backoff when the user stops', async () => {
@@ -120,7 +171,7 @@ it('survives two quick disconnects and cancels the next backoff when the user st
   expect(result.current.publisherRecovering).toBe(false);
 });
 
-it('replaces an empty publication only once and changes the upstream route without recapturing', async () => {
+it('replaces an empty publication only once without using a server bridge or recapturing', async () => {
   vi.useFakeTimers();
   const close = vi.fn();
   vi.mocked(openMoqPublisher).mockImplementation(async () => ({
@@ -145,7 +196,7 @@ it('replaces an empty publication only once and changes the upstream route witho
   }
   expect(close).toHaveBeenCalledOnce();
   expect(count).toBe(2);
-  expect(openMoqPublisher).toHaveBeenLastCalledWith(expect.objectContaining({ preferBridge: true, shareId: 'share-2' }),
+  expect(openMoqPublisher).toHaveBeenLastCalledWith({ ...grant, shareId: 'share-2', report: expect.any(Function) },
     source, expect.anything(), expect.any(AbortSignal));
   await act(async () => result.current.stop());
 });

@@ -1,9 +1,12 @@
 import type { ScreenMoqProgress } from '@meeting/contracts';
 
-export type MoqRoute = ScreenMoqProgress['route'];
+export type MoqRoute = Exclude<ScreenMoqProgress['route'], 'bridge'>;
 
 interface MoqPlayoutReading {
   route?: MoqRoute;
+  encoder?: 'nvenc' | 'browser';
+  targetFps?: number;
+  rendition?: 'main' | 'compatible' | 'both';
   playoutTargetMs?: number;
   videoBacklogMs?: number;
   delayLimited?: boolean;
@@ -66,10 +69,14 @@ export function summarizeMoqStats(
     role,
     protocol: media.protocol,
     route: media.route,
+    encoder: media.encoder,
+    targetFps: media.targetFps,
+    rendition: media.rendition,
     codec: media.codec,
     width: media.width,
     height: media.height,
-    frameRate: rate(media.frameCount, priorMedia?.frameCount),
+    frameRate: media.encoder === priorMedia?.encoder && media.rendition === priorMedia?.rendition
+      ? rate(media.frameCount, priorMedia?.frameCount) : undefined,
     renderedFps: rate(playback?.frames, priorPlayback?.frames),
     droppedFrames: playback?.dropped,
     videoMbps: rate(media.videoBytes, priorMedia?.videoBytes, 8 / 1_000_000),

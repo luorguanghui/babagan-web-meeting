@@ -24,7 +24,6 @@ interface Relay extends MoqRelayRecord {
 interface Viewer {
   session: ActiveParticipantSession;
   token: MoqConnectionToken;
-  late: boolean;
 }
 
 interface Share {
@@ -35,9 +34,8 @@ interface Share {
   expiresAt: number;
   publisher?: MoqConnectionToken;
   available: MoqConnectionToken[];
-  serverViewerUrl?: string;
   viewers: Map<string, Viewer>;
-  transports: Map<string, AbortController>;
+  videoFrames?: number;
   ready: boolean;
 }
 
@@ -62,9 +60,10 @@ export class CloudflareMoqService {
     }
   }
 
-  status(slug: string): ScreenMoqStatusResponse {
+  status(slug: string, withProgress = false): ScreenMoqStatusResponse {
     const share = this.current(slug);
-    return { available: !!this.dependencies.api, publication: share?.ready ? share.metadata : null };
+    return { available: !!this.dependencies.api, publication: share?.ready ? share.metadata : null,
+      ...(withProgress && share?.ready && share.videoFrames !== undefined ? { videoFrames: share.videoFrames } : {}) };
   }
 
   publish(slug: string, owner: ActiveParticipantSession): Promise<ScreenMoqConnectionResponse> {
@@ -84,7 +83,7 @@ export class CloudflareMoqService {
       const share: Share = {
         metadata: { shareId, namespace: 'screen-' + shareId + '.hang', sharerIdentity: owner.identity, sharerName: owner.nickname },
         relay: { name: 'meeting-screen-' + shareId, createdAt: Date.now() },
-        owner, grant, expiresAt: Date.now() + SETUP_LEASE_MS, available: [], viewers: new Map(), transports: new Map(), ready: false
+        owner, grant, expiresAt: Date.now() + SETUP_LEASE_MS, available: [], viewers: new Map(), ready: false
       };
       this.assertActive(slug, owner);
       if (this.dependencies.participants.getShareGrantGeneration(slug, owner.identity) !== grant) {
@@ -95,7 +94,6 @@ export class CloudflareMoqService {
       try {
         const created = await api.createRelay(share.relay.name);
         share.relay.id = created.id;
-        share.serverViewerUrl = created.serverViewerUrl;
       } catch (error) {
         if (this.shares.get(slug) === share) this.shares.delete(slug);
         if (error instanceof CloudflareMoqRequestError && error.definitivelyRejected) this.dependencies.journal?.forget(share.relay.name);
@@ -137,10 +135,11 @@ export class CloudflareMoqService {
     });
   }
 
-  heartbeat(slug: string, owner: ActiveParticipantSession, shareId: string): void {
+  heartbeat(slug: string, owner: ActiveParticipantSession, shareId: string, videoFrames?: number): void {
     const share = this.current(slug);
     if (!share || !share.publisher || !this.isOwner(share, owner, shareId)) throw domainError('SHARE_NOT_AUTHORIZED');
     share.ready = true;
+    share.videoFrames = videoFrames;
     // Hidden browser tabs may batch heartbeat timers on a minute cadence.
     share.expiresAt = Date.now() + ACTIVE_LEASE_MS;
   }
@@ -166,7 +165,7 @@ export class CloudflareMoqService {
       if (!previous && share.viewers.size >= MAX_VIEWER_TOKENS) throw domainError('MEETING_FULL');
       const reserved = previous ? undefined : share.available.shift();
       if (reserved && reserved.expiresAt > Date.now() + MIN_CONNECT_TIME_MS) {
-        share.viewers.set(owner.identity, { session: owner, token: reserved, late: false });
+        share.viewers.set(owner.identity, { session: owner, token: reserved });
         return this.connection(share, reserved);
       }
       const spent = previous?.token ?? reserved;
@@ -195,41 +194,9 @@ export class CloudflareMoqService {
         catch { await this.withdraw(slug, share); }
         throw domainError('MEDIA_SERVICE_UNAVAILABLE');
       }
-      share.viewers.set(owner.identity, { session: owner, token, late: true });
+      share.viewers.set(owner.identity, { session: owner, token });
       return this.connection(share, token);
     });
-  }
-
-  // A WebSocket upgrade can only use the grant already issued by publish or
-  // subscribe. Neither the role nor the upstream address comes from the socket.
-  transportGrant(slug: string, session: ActiveParticipantSession, shareId: string) {
-    this.assertActive(slug, session);
-    const share = this.current(slug);
-    if (!share || share.metadata.shareId !== shareId) throw domainError('SHARE_NOT_AUTHORIZED');
-    const viewer = share.viewers.get(session.identity);
-    const owner = this.isOwner(share, session, shareId);
-    const grant = owner ? share.publisher
-      : share.ready && viewer?.session.tokenHash === session.tokenHash ? viewer.token : undefined;
-    if (!grant || grant.expiresAt <= Date.now()) throw domainError('SHARE_NOT_AUTHORIZED');
-    return {
-      // A late join can require a freshly minted grant after the initial
-      // five-minute batch expires. The private bridge can use the relay's
-      // original subscribe-only credential even while edges refresh.
-      url: !owner && viewer?.late && share.serverViewerUrl ? share.serverViewerUrl : grant.url,
-      attach: () => {
-        this.assertCurrent(slug, share);
-        const connection = new AbortController();
-        const prior = share.transports.get(session.identity);
-        share.transports.set(session.identity, connection);
-        prior?.abort();
-        return {
-          signal: connection.signal,
-          detach() {
-            if (share.transports.get(session.identity) === connection) share.transports.delete(session.identity);
-          }
-        };
-      }
-    };
   }
 
   async closeParticipant(slug: string, identity: string): Promise<void> {
@@ -293,9 +260,6 @@ export class CloudflareMoqService {
     share.ready = false;
     share.publisher = undefined;
     share.available.length = 0;
-    share.serverViewerUrl = undefined;
-    for (const transport of share.transports.values()) transport.abort();
-    share.transports.clear();
     share.viewers.clear();
     // A pending create is handled by the creator when its result arrives.
     if (!share.relay.id || share.relay.removed) return;

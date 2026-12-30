@@ -1,15 +1,45 @@
 import { PCM_PLAYBACK_WINDOW_MS, PlaybackClock } from './playback-clock.js';
 export class ProjectAudioCapture {
   private worker?: Worker;
+  private opus?: AudioEncoder;
   private context?: AudioContext;
   private track?: MediaStreamTrack;
   private node?: AudioWorkletNode;
   private pending = 0;
   private closed = false;
   private stopResolve?: () => void;
-  constructor(private readonly onPacket: (data: ArrayBuffer, timestampUs: number) => void, private readonly onError: (message: string) => void) {}
-  async start(original: MediaStreamTrack): Promise<void> {
-    this.track = original.clone();
+  constructor(private readonly onPacket: (data: ArrayBuffer, timestampUs: number) => void, private readonly onError: (message: string) => void,
+    private readonly options?: { localOpus: boolean }) {}
+
+  // A remote codec download can outlast SFU and TURN negotiation. Use the
+  // installed Opus encoder for these links and retain the verified libav
+  // worker when the browser lacks the 20 ms, stereo packet format.
+  private async localEncoder(): Promise<AudioEncoder | undefined> {
+    if (!this.options?.localOpus || typeof AudioEncoder !== 'function' || typeof AudioData !== 'function') return;
+    const config: AudioEncoderConfig = { codec: 'opus', numberOfChannels: 2, sampleRate: 48000,
+      bitrate: 128000, bitrateMode: 'constant', opus: { frameDuration: 20000 } };
+    let encoder: AudioEncoder | undefined;
+    try {
+      const support = await AudioEncoder.isConfigSupported(config);
+      if (!support.supported || this.closed) return;
+      encoder = new AudioEncoder({
+        output: chunk => {
+          if (this.closed || !chunk.byteLength || chunk.byteLength > 4096) return;
+          const data = new ArrayBuffer(chunk.byteLength);
+          chunk.copyTo(data);
+          this.onPacket(data, chunk.timestamp);
+        },
+        error: () => { if (!this.closed && encoder === this.opus) this.onError('Screen audio encoding failed'); }
+      });
+      encoder.configure(config);
+      return encoder;
+    } catch {
+      if (encoder && encoder.state !== 'closed') encoder.close();
+      return;
+    }
+  }
+
+  private async startWorker() {
     const worker = new Worker(new URL('./audio-worker.ts', import.meta.url), { type: 'module', name: 'project-share-opus' });
     this.worker = worker;
     await new Promise<void>((resolve, reject) => {
@@ -25,6 +55,16 @@ export class ProjectAudioCapture {
       };
       worker.postMessage({ type: 'init' });
     });
+  }
+
+  async start(original: MediaStreamTrack): Promise<void> {
+    this.track = original.clone();
+    if (this.options?.localOpus) {
+      const encoder = await this.localEncoder();
+      if (this.closed) { encoder?.close(); return; }
+      this.opus = encoder;
+    }
+    if (!this.opus) await this.startWorker();
     if (this.closed) return;
     const context = new AudioContext({ sampleRate: 48000 }); this.context = context;
     await context.audioWorklet.addModule(new URL('./audio-capture.worklet.js', import.meta.url));
@@ -38,8 +78,20 @@ export class ProjectAudioCapture {
     this.node.port.onmessage = ({ data }: MessageEvent<{ data: Float32Array<ArrayBuffer>; contextTime: number }>) => {
       if (this.closed || this.pending >= 8) return;
       anchor ??= performance.timeOrigin + performance.now() - context.currentTime * 1000;
+      const timestampUs = Math.round((anchor + data.contextTime * 1000) * 1000);
+      if (this.opus) {
+        if (this.opus.state !== 'configured' || this.opus.encodeQueueSize >= 8) return;
+        let frame: AudioData | undefined;
+        try {
+          frame = new AudioData({ format: 'f32', data: data.data, numberOfChannels: 2, numberOfFrames: 960,
+            sampleRate: 48000, timestamp: timestampUs });
+          this.opus.encode(frame);
+        } catch { this.onError('Screen audio encoding failed'); }
+        finally { frame?.close(); }
+        return;
+      }
       this.pending++;
-      worker.postMessage({ type: 'pcm', data: data.data, timestampUs: Math.round((anchor + data.contextTime * 1000) * 1000) }, [data.data.buffer]);
+      this.worker?.postMessage({ type: 'pcm', data: data.data, timestampUs }, [data.data.buffer]);
     };
     const input = context.createMediaStreamSource(new MediaStream([this.track]));
     const silent = context.createGain(); silent.gain.value = 0;
@@ -48,6 +100,8 @@ export class ProjectAudioCapture {
   async close(): Promise<void> {
     if (this.closed) return; this.closed = true;
     this.track?.stop(); this.node?.disconnect();
+    if (this.opus && this.opus.state !== 'closed') this.opus.close();
+    this.opus = undefined;
     if (this.context && this.context.state !== 'closed') await this.context.close();
     if (this.worker) {
       const worker = this.worker;

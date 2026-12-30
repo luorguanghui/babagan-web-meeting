@@ -212,7 +212,7 @@ Web、API 和原生采集助手共同使用[共享契约](../packages/contracts/
 
 - [Cloudflare SFU](../apps/api/src/http/routes/screen-sfu.ts) 使用 `/screen-sfu`，另有 POST `/publish/ready`、PUT `/sessions/:sessionId/answer` 和 DELETE `/sessions/:sessionId`。
 - [Cloudflare MoQ](../apps/api/src/http/routes/screen-moq.ts) 使用 `/screen-moq`，通过 PUT 或 DELETE `/publications/:shareId` 管理发布。媒体连接建立前先准备发布令牌和最多四张独立的只读令牌，按参会者会话分配。只有在收到当前发布名称的 `REQUEST_OK` 之后才发送首次 PUT。名称被拒绝或确认超时会撤回旧中继，最多换一个新中继重试启动。
-- GET `/screen-moq/publications/:shareId/transport` 只接受同源 WebSocket 升级、参会者 Cookie 和 `qmux-02.moqt-18` 子协议。必须先通过发布或订阅鉴权，API 自行选择凭据。每个已授权会话至多保留一条转接，替换连接和撤回共享都会关闭旧连接。既有 HTTP 响应格式保持不变。
+- 已移除 `GET /screen-moq/publications/:shareId/transport` 升级入口。发布方在现有 PUT 心跳中可用 `X-Babagan-MoQ-Frames` 携带非负累计编码帧数。已认证成员在状态 GET 中发送 `X-Babagan-MoQ-Progress: 1` 才会收到可选的 `videoFrames`，旧客户端的响应结构不变。帧数只与当前发布共存。
 
 ## 5. LiveKit 权限
 
@@ -267,7 +267,8 @@ Web、API 和原生采集助手共同使用[共享契约](../packages/contracts/
 - 普通 P2P 对每名观看者独立协商连接，经直连或 coturn 承载。获取到的屏幕音频与视频共用该观看者的媒体会话。Windows 可经原生采集、NVENC 和 GStreamer RTP 发送或接收，浏览器/WebView 和旧编码兼容分支按能力及协商结果选择。
 - LiveKit 屏幕在至少一名观看者明确选择 SFU 时建立，最后一名退出该模式后撤轨。普通 P2P 故障按原偏好恢复。新路径具备画面证据后才完成受支持的并行交接。
 - 已配置的 Cloudflare SFU/MoQ 是共享端发布选项。Cloudflare SFU 正常时单份上行，短期恢复可为受影响的观看者提供 coturn 中继，待恢复源重新呈现后释放。
-- MoQ 自动编码首选 H.264，兼容轨按需提供最多 1280×720 像素的 VP8。接收端按已授权的名称直接订阅目录，对长时间无首帧或持续解码积压的观看端单独切换兼容轨。系统声音先在本地取一次 Opus 编码输出，以免首帧更新音频描述时触发重复订阅。质量采样的可选 `moq` 字段仅记录路径、当前阶段和前次失败阶段。
+- Windows 整屏 MoQ 优先使用已授权的 I420 采集和 `/nvenc/:statsId` 的 H.264 码流。验证 SPS、PPS 和首个 IDR 后发布实际尺寸与编码级别。订阅时从新关键帧开始，最后一名观看者退订时释放编码器。原生编码不可用、窗口共享、显式 VP8 或手选浏览器时可用 WebCodecs。浏览器兼容轨按需限制在 720p，沿用所选帧率。系统声音先准备 Opus 描述。SFU 及临时 TURN 的原生媒体会话优先使用本地 Opus 能力，缺少支持时保留已验证的 libav。
+- 观看端比较发布心跳的编码帧增量与前台呈现帧增量。发送端持续输出、接收基本停顿时重新订阅，并申请临时 TURN。正常使用 TURN 的观看者不会因重复请求触发整场重建。已出过画面时，仅在 LiveKit 和信令两套名单都确认是唯一观看者时允许其持续失败触发全局恢复。质量采样的 `moq` 字段包含路径、阶段及可选的编码器类别和累计帧数。
 
 **码率**：
 

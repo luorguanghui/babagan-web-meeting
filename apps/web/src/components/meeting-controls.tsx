@@ -320,7 +320,9 @@ export function MeetingSettings(props: MeetingSettingsProps) {
   const singleUpload = props.screenSourceTransport === 'cloudflare-sfu' || props.screenSourceTransport === 'cloudflare-moq';
   const nativeSfu = props.screenSourceTransport === 'cloudflare-sfu' && props.nativeEncodingAvailable
     && props.nativeCapturePlatform !== 'android' && props.nativeCaptureEnabled !== false && props.screenCodec !== 'vp8';
-  const browserOnly = singleUpload && !nativeSfu;
+  const nativeMoq = props.screenSourceTransport === 'cloudflare-moq' && props.nativeEncodingAvailable
+    && props.nativeCapturePlatform !== 'android' && props.nativeCaptureEnabled !== false && props.screenCodec !== 'vp8';
+  const browserOnly = singleUpload && !nativeSfu && !nativeMoq;
   const encodingEngine = browserOnly ? 'browser' : normalizeScreenEncodingEngine(props.screenEncodingEngine);
   const microphoneDevices = props.devices.filter((device) => device.kind === 'audioinput');
   const speakerDevices = props.devices.filter((device) => device.kind === 'audiooutput');
@@ -385,12 +387,13 @@ export function MeetingSettings(props: MeetingSettingsProps) {
         {props.onScreenSourceTransportChange && <label>{t('controls.screenSourceTransport')}<select aria-label={t('controls.screenSourceTransport')} value={props.screenSourceTransport ?? 'p2p'} disabled={screenShareProviderDisabled} onChange={event => props.onScreenSourceTransportChange?.(event.target.value as ScreenSourceTransport)}>
           <option value="p2p">{t('controls.screenSourceP2p')}</option><option value="cloudflare-sfu" disabled={props.cloudflareSfuAvailable === false}>{t('screenTransport.cloudflareSfu')}</option>
           {props.cloudflareMoqAvailable !== undefined && <option value="cloudflare-moq" disabled={!props.cloudflareMoqAvailable}>{t('screenTransport.cloudflareMoq')}</option>}
-        </select>{props.cloudflareSfuAvailable === false && <span>{t('controls.cloudflareSfuUnavailable')}</span>}{props.screenSourceTransport === 'cloudflare-sfu' && <span>{t(nativeSfu ? 'controls.cloudflareNativeHint' : 'controls.cloudflareSfuEncodingHint')}</span>}{props.cloudflareMoqAvailable === false && <span>{t('controls.moqUnavailable')}</span>}</label>}
+        </select>{props.cloudflareSfuAvailable === false && <span>{t('controls.cloudflareSfuUnavailable')}</span>}{props.screenSourceTransport === 'cloudflare-sfu' && <span>{t(nativeSfu ? 'controls.cloudflareNativeHint' : 'controls.cloudflareSfuEncodingHint')}</span>}{props.screenSourceTransport === 'cloudflare-moq' && <span>{t(nativeMoq ? 'controls.moqNativeHint' : 'controls.moqDirectHint')}</span>}{props.cloudflareMoqAvailable === false && <span>{t('controls.moqUnavailable')}</span>}</label>}
         <label>{t('controls.screenCodec')}<select aria-label={t('controls.screenCodec')} value={props.screenCodec ?? 'h264'} disabled={props.screenShareActive || props.screenShareBusy} onChange={(event) => props.onScreenCodecChange?.(event.target.value as ScreenShareCodec)}>
           <option value="h264">{t('controls.codecH264')}</option><option value="auto">{t('controls.codecAuto')}</option><option value="vp8">{t('controls.codecVp8')}</option>
         </select></label>
         <label>{t('controls.encodingEngine')}<select aria-label={t('controls.encodingEngine')} value={encodingEngine} disabled={browserOnly || props.screenShareActive || props.screenShareBusy} onChange={event => props.onScreenEncodingEngineChange?.(normalizeScreenEncodingEngine(event.target.value))}>
           {nativeSfu && <option value={props.screenCodec === 'auto' ? 'native-hevc-first' : 'native-auto'}>{t(props.screenCodec === 'auto' ? 'controls.cloudflareNativeHevc' : 'controls.cloudflareNativeH264')}</option>}
+          {nativeMoq && <option value="native-auto">{t('controls.cloudflareNativeH264')}</option>}
           {!singleUpload && props.nativeEncodingAvailable && <option value="native-auto">{t(props.nativeCapturePlatform === 'android' ? 'controls.androidEncoding' : 'controls.nativeAutoEncoding')}</option>}
           {!singleUpload && props.nativeEncodingAvailable && props.nativeCapturePlatform !== 'android' && props.screenCodec === 'auto' && <option value="native-hevc-first">{t('controls.nativeHevcEncoding')}</option>}
           <option value="browser">{t('controls.browserEncoding')}</option>

@@ -287,6 +287,7 @@ function makeCandidate(raw: string, sdpMid = '0', sdpMLineIndex = 0): RTCPeerCon
 function makeHarness(options: {
   onPcCreated?: (pc: FakeRTCPeerConnection) => void;
   iceTransportPolicy?: RTCIceTransportPolicy;
+  icePolicyReason?: 'cloudflare-recovery';
   turnProvider?: 'coturn';
   turnCredentialsExpiresAt?: number;
   isRemoteControlEngaged?: (peer: RTCPeerConnection) => boolean;
@@ -310,6 +311,7 @@ function makeHarness(options: {
     slug: 'meeting-slug',
     signaling,
     iceTransportPolicy: options.iceTransportPolicy,
+    icePolicyReason: options.icePolicyReason,
     allowRelayedControl: options.allowRelayedControl,
     onNativeEncoding: options.onNativeEncoding,
     createPeerConnection: (servers) => {
@@ -399,6 +401,18 @@ describe('p2p share controller', () => {
       expect(audioOrder).toEqual([red, opus, other]);
       expect(senderMaxBitrate(FakeRTCPeerConnection.instances[0])).toBe(bitrate);
     } finally { await controller.stop(); }
+  });
+
+  it('tries NVENC even on a Cloudflare recovery while keeping ICE relay-only and control disabled', async () => {
+    const { controller } = makeHarness({ iceTransportPolicy: 'relay', icePolicyReason: 'cloudflare-recovery', turnProvider: 'coturn' });
+    const { sockets, binding } = mockNativeRtp();
+    try {
+      await controller.start(makeStream(true, false), { ...nativeShareOptions, codec: 'h264' }, [viewers[0]]);
+      expect(sockets).toHaveLength(1);
+      sockets[0].open();
+      expect(sockets[0].commands[0]).toMatchObject({ type: 'start', codec: 'h264', remoteControl: false, iceTransportPolicy: 'relay' });
+      expect(FakeRTCPeerConnection.instances).toHaveLength(0);
+    } finally { await controller.stop(); binding.mockRestore(); }
   });
 
   it('tries native Android HEVC then native AVC at the selected cap before browser fallback', async () => {

@@ -1,6 +1,7 @@
+import { mediaRoutes } from './screen-moq-transport.js';
+
 function supportsTransport(): boolean {
-  return globalThis.isSecureContext && (typeof WebSocket === 'function'
-    || typeof WebTransport === 'function' && 'protocol' in WebTransport.prototype);
+  return globalThis.isSecureContext && mediaRoutes().length > 0;
 }
 
 export function supportsMoqPublisher(): boolean {

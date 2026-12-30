@@ -347,12 +347,16 @@ export function MeetingRoomPage({
   const androidSender = isAndroidClient && clientInfo?.androidScreenSender === 1;
   const [selectedEngine, setScreenEncodingEngine] = useState<ScreenEncodingEngine>();
   const [cfBrowserEncoding, setCfBrowserEncoding] = useState(false);
-  const windowsSfu = screenSourceTransport === 'cloudflare-sfu' && !isAndroidClient && Boolean(isWindowsClient || nativeCaptureConnection);
-  const screenEncodingEngine = windowsSfu
-    ? cfBrowserEncoding || screenCodec === 'vp8' || !nativeCaptureEnabled ? 'browser'
-      : screenCodec === 'auto' ? 'native-hevc-first' : 'native-auto'
+  const windowsCloud = screenSourceTransport !== 'p2p' && !isAndroidClient && Boolean(isWindowsClient || nativeCaptureConnection);
+  const windowsMoq = windowsCloud && screenSourceTransport === 'cloudflare-moq';
+  const [moqBrowserEncoding, setMoqBrowserEncoding] = useState(false);
+  const screenEncodingEngine = windowsCloud
+    ? (windowsMoq ? moqBrowserEncoding : cfBrowserEncoding) || screenCodec === 'vp8' || !nativeCaptureEnabled ? 'browser'
+      : !windowsMoq && screenCodec === 'auto' ? 'native-hevc-first' : 'native-auto'
     : isAndroidClient && screenCodec === 'vp8' ? 'browser'
     : selectedEngine ?? (androidSender || isWindowsClient || nativeCaptureConnection ? 'native-auto' : 'browser');
+  const moqNativeFramesRef = useRef(false);
+  moqNativeFramesRef.current = windowsMoq && screenEncodingEngine === 'native-auto';
   const [browserEncodingPreference, setBrowserEncodingPreference] = useState<'hardware' | 'compatible'>('hardware');
   const browserEncodingPreferenceRef = useRef<'hardware' | 'compatible'>('hardware');
   const [projectMediaError, setProjectMediaError] = useState<string>();
@@ -533,7 +537,9 @@ export function MeetingRoomPage({
           nativeSender: getClientSnapshot().info?.androidScreenSender === 1
         });
       }
-      if (nativeDisplayPicker && clientHost) return captureWindowsPickerScreen(clientHost, constraints, { signal });
+      if (nativeDisplayPicker && clientHost) return captureWindowsPickerScreen(clientHost, constraints, {
+        signal, nvencFrames: moqNativeFramesRef.current
+      });
       if (nativeCaptureEnabledRef.current && nativeDisplayConsent && clientHost) {
         const stream = await captureWindowsScreen(clientHost, constraints, { signal });
         if (stream) return stream;
@@ -959,7 +965,10 @@ export function MeetingRoomPage({
       onScreenTransport: (from, transport) => {
         if (cfRelayRef.current) {
           const peers = viewerRosterRef.current;
-          moqViewerTransport(from, transport, soleRemoteRef.current === from && peers.length === 1 && peers[0].identity === from);
+          // A working TURN viewer can reassert demand while retrying MoQ.
+          // Do not tear down their screen or restart a healthy multi-viewer share.
+          const onTurn = p2pShareRef.current?.getViewerStates().get(from) === 'turn';
+          moqViewerTransport(from, onTurn ? 'sfu' : transport, soleRemoteRef.current === from && peers.length === 1 && peers[0].identity === from);
           if (transport === 'peer') void cfRelayRef.current?.request(from);
           else cfRelayRef.current?.release(from);
           return;
@@ -1142,7 +1151,7 @@ export function MeetingRoomPage({
 
   useEffect(() => {
     if (!cloudSharer || cloudSharer === join.participantIdentity) return;
-    if (cf.sourceIdentity ? !cf.recovering : moq.viewerError !== 'connection') return;
+    if (cf.sourceIdentity ? !cf.recovering : moq.viewerError !== 'connection' && moq.viewerError !== 'unsupported') return;
     const request = () => {
       cfRelayRequestedRef.current = true;
       signalingRef.current?.sendScreenTransport('peer');
@@ -1243,7 +1252,7 @@ export function MeetingRoomPage({
     try {
       if (screenState.status === 'sharing') await screenShare.stop();
       else await screenShare.start(screenCodec, screenBitrate, screenQuality,
-        screenSourceTransportRef.current === 'p2p' || windowsSfu ? screenEncodingEngine : 'browser');
+        screenSourceTransportRef.current === 'p2p' || windowsCloud ? screenEncodingEngine : 'browser');
     } catch (error) {
       if (error instanceof DOMException && error.name === 'AbortError') return;
       if (error instanceof ClientHostError) setNotice(t(error.code === 'unsupported' ? 'client.mobileShareUnsupported' : 'client.captureFailed'));
@@ -1312,7 +1321,10 @@ export function MeetingRoomPage({
   const stageAudioTrack = stageStream || moq.remote || viewerTransportPreference !== 'sfu' ? undefined : state.remoteScreenShare?.audioTrack;
   const stageMuted = Boolean(screenState.stream) || (!moq.stream && !cf.stream && p2pViewerStream === undefined && stageAudioTrack === undefined);
   const hasActiveScreenShare = Boolean(stageStream || stageTrack);
-  const moqSharing = screenState.stream ? screenSourceTransport === 'cloudflare-moq' && !moqUsingSfu
+  const allOnTurn = viewerRosterRef.current.length > 0
+    && viewerRosterRef.current.every(peer => shareViewerStates.get(peer.identity) === 'turn')
+    && remoteMembers.every(member => shareViewerStates.get(member.identity) === 'turn');
+  const moqSharing = screenState.stream ? screenSourceTransport === 'cloudflare-moq' && !moqUsingSfu && !allOnTurn
     : Boolean(moq.remote && (!stageStream || stageStream === moq.stream));
   const statsTitle = t(moqSharing ? 'controls.moqData' : 'controls.webrtcData');
   const screenTransportMode: ScreenTransportMode = moqSharing ? 'cloudflare-moq'
@@ -1405,7 +1417,7 @@ export function MeetingRoomPage({
       return report ? [{ key, transport: 'sfu', report }] : [];
     };
     const activeSources = async (): Promise<ScreenQualitySource[]> => {
-      if (qualityMode === 'cloudflare-moq') return [];
+      if (qualityMode === 'cloudflare-moq') return qualitySender ? peerSources() : [];
       if (qualityMode === 'cloudflare-sfu' || (!qualitySender && cf.sourceIdentity)) {
         const session = cfPublisherRef.current ?? cfRef.current.viewer.current;
         const [source, relay] = await Promise.all([
@@ -1570,7 +1582,8 @@ export function MeetingRoomPage({
     systemAudioEnabled: androidSystemAudioEnabled,
     onSystemAudioChange: isAndroidClient ? setAndroidSystemAudioEnabled : undefined,
     onNativeCaptureChange: (enabled) => { nativeCaptureEnabledRef.current = enabled; setNativeCaptureEnabled(enabled); },
-    onScreenEncodingEngineChange: windowsSfu ? engine => setCfBrowserEncoding(engine === 'browser') : setScreenEncodingEngine,
+    onScreenEncodingEngineChange: windowsMoq ? engine => setMoqBrowserEncoding(engine === 'browser')
+      : windowsCloud ? engine => setCfBrowserEncoding(engine === 'browser') : setScreenEncodingEngine,
     screenBitrate,
     screenQuality,
     screenShareTurnProvider,
@@ -1690,9 +1703,9 @@ export function MeetingRoomPage({
         : (moq.publisherRecovering || (screenState.status === 'starting' && screenSourceTransport === 'cloudflare-moq')) && <p role="status">{t('controls.moqConnecting')}</p>}
       {moq.publisherFailed && <p role="alert">{t('controls.moqShareFailed')}</p>}
       {moq.remote && !screenState.stream && (moq.viewerError
-        ? <p role="status">{t(moq.viewerError === 'unsupported' ? 'controls.moqUnsupported'
-          : moq.viewerError === 'unavailable' ? 'controls.moqViewFailed'
-          : stageStream && viewerP2pState === 'turn' ? 'controls.moqUsingTurn' : 'controls.moqRelaying')}</p>
+        ? <p role="status">{t(moq.viewerError === 'unavailable' ? 'controls.moqViewFailed'
+          : stageStream && viewerP2pState === 'turn' ? moq.viewerError === 'unsupported' ? 'controls.moqOnlyTurn' : 'controls.moqUsingTurn'
+          : moq.viewerError === 'unsupported' ? 'controls.moqUnsupported' : 'controls.moqRelaying')}</p>
         : !moq.stream && <p role="status">{t('controls.moqConnecting')}</p>)}
       {projectMediaError && <p role="alert">{projectMediaError} — {t('controls.browserEncoding')} / SFU</p>}
       {(connectionError || notice) && <p role={connectionError ? 'alert' : 'status'}>{connectionError ?? notice}</p>}

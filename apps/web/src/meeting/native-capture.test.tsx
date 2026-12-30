@@ -147,6 +147,24 @@ describe('standalone Windows screen consent', () => {
     expect(h.requests).toHaveBeenLastCalledWith('capture.stop', { sessionId: h.id() }, expect.any(Object));
   });
 
+  it('requests an approved native video stream for MoQ rather than a metadata-only GPU RTP lease', async () => {
+    const h = start('native');
+    const screen = selectedScreen(true);
+    const pending = captureWindowsPickerScreen(h.host, { video: { frameRate: { ideal: 60 } } }, {
+      pick: async () => screen.stream, nvencFrames: true
+    });
+    const request = vi.fn<typeof fetch>().mockResolvedValue(new Response('', { status: 503 }));
+    vi.stubGlobal('fetch', request);
+    vi.stubGlobal('MediaStreamTrackGenerator', function () { return Object.assign(h.track, { writable: { getWriter: () => h.writer } }); });
+    await vi.waitFor(() => expect(h.id()).toBeDefined());
+    h.approve();
+    expect(await pending).toBe(screen.stream);
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(String(request.mock.calls[0][1]?.body))).toEqual({ frameRate: 60, sourcePolicy: 'single-active-monitor' });
+    expect(screen.video.stop).not.toHaveBeenCalled();
+    expect(screen.stream.getAudioTracks()).toEqual([screen.audio]);
+  });
+
   it('binds a metadata-only D3D11 lease to the original browser track and restores fallback cadence', async () => {
     const h = start('native');
     const selected = selectedScreen(true);

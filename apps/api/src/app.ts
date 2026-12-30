@@ -50,7 +50,6 @@ export interface AppDependencies {
   p2p?: P2pRoomRegistry;
   screenSfu?: CloudflareSfuService;
   screenMoqJournal?: MoqRelayJournal;
-  moqBridge?: typeof import('./services/moq-transport.js').bridgeMoq;
 }
 
 export async function buildApp(dependencies: AppDependencies): Promise<FastifyInstance> {

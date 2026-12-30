@@ -293,6 +293,61 @@ it.each([false, true])('plays steady Opus through delayed video recovery with mi
   expect(Array.from(renderedSamples.slice(0, 110))).toEqual(Array.from({ length: 110 }, (_, index) => missing && index === 90 ? 0 : 960));
   await playback.close();
 });
+it('starts native Cloudflare screen audio with local Opus when available and closes it on stop', async () => {
+  const worker = vi.fn(), close = vi.fn(), releaseFrame = vi.fn(), packet = vi.fn(), error = vi.fn();
+  let output!: EncodedAudioChunkOutputCallback;
+  let port!: MessagePort;
+  vi.stubGlobal('Worker', worker);
+  vi.stubGlobal('AudioData', class {
+    constructor(readonly init: AudioDataInit) {}
+    close = releaseFrame;
+  });
+  const configure = vi.fn();
+  const encode = vi.fn(({ init }: { init: AudioDataInit }) => output({
+    timestamp: init.timestamp, byteLength: 3, copyTo: (dest: ArrayBuffer) => new Uint8Array(dest).set([1, 2, 3])
+  } as EncodedAudioChunk));
+  vi.stubGlobal('AudioEncoder', class {
+    static isConfigSupported = async () => ({ supported: true });
+    state = 'configured'; encodeQueueSize = 0;
+    constructor(init: AudioEncoderInit) { output = init.output; }
+    configure = configure;
+    encode = encode;
+    close = close;
+  });
+  vi.stubGlobal('MediaStream', class {});
+  vi.stubGlobal('AudioContext', class {
+    currentTime = .04;
+    audioWorklet = { addModule: async () => {} };
+    createMediaStreamSource() { return { connect() {} }; }
+    createGain() { return { gain: { value: 0 }, connect() {} }; }
+    async resume() {} async close() {}
+  });
+  vi.stubGlobal('AudioWorkletNode', class {
+    port = {} as MessagePort;
+    constructor() { port = this.port; }
+    connect() {} disconnect() {}
+  });
+  const capture = new ProjectAudioCapture(packet, error, { localOpus: true });
+  const stop = vi.fn();
+  await capture.start({ clone: () => ({ stop }) } as unknown as MediaStreamTrack);
+  expect(worker).not.toHaveBeenCalled();
+  expect(configure).toHaveBeenCalledWith(expect.objectContaining({
+    codec: 'opus', sampleRate: 48000, numberOfChannels: 2, bitrate: 128000, opus: { frameDuration: 20000 }
+  }));
+  const pcm = new MessageEvent('message', { data: { data: new Float32Array(1920), contextTime: 0.02 } });
+  port.onmessage!(pcm);
+  expect(encode.mock.calls[0][0].init).toMatchObject({ numberOfFrames: 960, format: 'f32', numberOfChannels: 2 });
+  expect(releaseFrame).toHaveBeenCalledOnce();
+  expect(new Uint8Array(packet.mock.calls[0][0])).toEqual(Uint8Array.of(1, 2, 3));
+  expect(packet.mock.calls[0][1]).toBe(encode.mock.calls[0][0].init.timestamp);
+  await capture.close();
+  port.onmessage!(pcm);
+  expect(encode).toHaveBeenCalledOnce();
+  expect(close).toHaveBeenCalledOnce();
+  expect(stop).toHaveBeenCalledOnce();
+  expect(error).not.toHaveBeenCalled();
+});
+
 it('calibrates captured PCM timestamps from the running graph instead of its suspended zero clock', async () => {
   const now = vi.spyOn(performance, 'now').mockReturnValue(100);
   const track = { clone: () => ({ stop() {} }) } as unknown as MediaStreamTrack;
