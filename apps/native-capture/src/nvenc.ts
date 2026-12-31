@@ -3,7 +3,7 @@ import { NATIVE_CAPTURE_MAX_PIXELS, type NativeVideoCodec } from '@meeting/contr
 import type { CaptureSpawner } from './capture.js';
 import type { TimedFrame } from './timestamps.js';
 
-interface NvencSettings { width: number; height: number; frameRate: 30 | 60; bitrate: number; codec?: NativeVideoCodec }
+interface NvencSettings { width: number; height: number; frameRate: 30 | 60; bitrate: number; codec?: NativeVideoCodec; moq?: boolean }
 export interface NvencFrame { index: number; captureUs: number; keyframe: boolean; data: Buffer; codecString?: string; refreshEpoch?: number }
 export interface NvencOptions extends NvencSettings {
   ffmpeg: string;
@@ -23,22 +23,27 @@ export interface NvencEncoder {
 const maxAccessUnit = 2 * 1024 * 1024;
 const startCode = Buffer.from([0, 0, 0, 1]);
 
-export function buildNvencArguments({ width, height, frameRate, bitrate, codec = 'h264' }: NvencSettings): string[] {
+export function buildNvencArguments({ width, height, frameRate, bitrate, codec = 'h264', moq }: NvencSettings): string[] {
   if (!Number.isSafeInteger(width) || !Number.isSafeInteger(height) || width < 2 || height < 2 || width % 2 || height % 2
     || width * height > NATIVE_CAPTURE_MAX_PIXELS || (frameRate !== 30 && frameRate !== 60)
     || !Number.isSafeInteger(bitrate) || bitrate < 100_000 || bitrate > 40_000_000
     || !['h264', 'h265', 'av1'].includes(codec)) throw new Error('Invalid NVENC settings');
   const encoder = { h264: 'h264_nvenc', h265: 'hevc_nvenc', av1: 'av1_nvenc' }[codec];
   const profile = codec === 'av1' ? [] : ['-profile:v', codec === 'h265' ? 'main' : 'baseline'];
-  // HEVC and AV1 need room in the rate-control buffer for sharp intra frames.
+  // The two-picture RTP buffer starves periodic MoQ IDRs on scrolling text.
+  // Give them room within the same CBR target, capped below the local HTTP
+  // queue guard. One GOP per nominal second matches the browser publisher.
+  const moqAvc = moq && codec === 'h264';
   const vbvSeconds = { h264: 2 / frameRate, h265: 0.09, av1: 0.1 }[codec];
+  const bufferBits = moqAvc ? Math.min(4_000_000, Math.ceil(0.36 * bitrate)) : Math.ceil(vbvSeconds * bitrate);
   return [
     '-hide_banner', '-nostdin', '-nostats', '-loglevel', 'error', '-probesize', '32', '-fpsprobesize', '0',
     '-f', 'rawvideo', '-pixel_format', 'yuv420p', '-video_size', width + 'x' + height, '-framerate', String(frameRate),
     '-i', 'pipe:0', '-an', '-c:v', encoder, ...profile, '-preset', 'p3', '-tune', 'ull',
-    '-g', String(frameRate / 2), '-bf', '0', '-rc-lookahead', '0', '-zerolatency', '1', '-delay', '0',
-    '-rc', 'cbr', '-b:v', String(bitrate), '-maxrate', String(bitrate), '-bufsize', String(Math.ceil(vbvSeconds * bitrate)),
-    ...(codec === 'av1' ? ['-multipass', 'qres'] : []),
+    '-g', String(moqAvc ? frameRate : frameRate / 2), '-bf', '0', '-rc-lookahead', '0', '-zerolatency', '1', '-delay', '0',
+    '-rc', 'cbr', '-b:v', String(bitrate), '-maxrate', String(bitrate), '-bufsize', String(bufferBits),
+    ...(codec === 'av1' || moqAvc ? ['-multipass', 'qres'] : []),
+    ...(moqAvc ? ['-strict_gop', '1'] : []),
     '-color_range', 'tv', '-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709',
     '-fps_mode', 'passthrough', '-flush_packets', '1', '-flvflags', 'no_metadata+no_duration_filesize', '-f', 'flv', 'pipe:1'
   ];

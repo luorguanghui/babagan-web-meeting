@@ -173,7 +173,7 @@ export async function createNativeCaptureServer(options: NativeCaptureServerOpti
           writeHttpError(response, 400, 'invalid_bitrate', 'Requested encoder bitrate is outside the supported range.'); return;
         }
         if (!stats.encoders) { writeHttpError(response, 503, 'encoder_unavailable', 'Native video encoding is unavailable.'); return; }
-        stats.encoders.open(response, bitrate, (nvenc[3] ?? 'h264') as NativeVideoCodec); return;
+        stats.encoders.open(response, bitrate, nvenc[3] as NativeVideoCodec | undefined); return;
       }
       response.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
       response.end(JSON.stringify({ ...stats.sender.stats(), captureCadence: stats.encoders?.captureCadence(), at: performance.now() }));

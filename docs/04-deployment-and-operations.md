@@ -901,6 +901,10 @@ Cloudflare MoQ 使用 HTTPS、WebTransport 和 MoQT draft-18。Windows 0.1.109 �
 
 API 在发布前准备五分钟有效的发布授权和最多四个独立只读授权。发布必须收到名称确认，观看者再按名称请求目录。匿名诊断 `samples[].moq` 中的 `physical` 表示 Windows 物理网卡直连，`direct` 表示浏览器直连，旧版的 `bridge` 表示会议服务器转接。检查 `transport`、`setup`、`encoder`、`announce`、`catalog`、`frame`、`ready` 分辨失败位置。可选的 `encoder` 和 `encodedFrames` 描述实际发布端的编码路径和累计输出，采集配置值与本地预览帧率要分开解读。
 
+排查播放连贯但周期性变糊时，先固定输入帧率，逐帧对齐关键帧和解码画质。Windows 0.1.110 的 MoQ 显式请求 H.264，助手按所选帧率每 30 或 60 帧开始一个新组，VBV 为 360 ms 的目标码量，最多 400 万比特。较大关键帧可能增加瞬时流量，低帧率时组间隔也会延长。RTP 和未指定编码的旧 HTTP 请求保留单独的低延迟配置。
+
+复测可用 `apps/native-capture/diagnostics/make-pan-source.py` 生成合成图。固定 1080p60、10 Mbps，用 FFmpeg 的 `crop=1920:1080:x=10*n:y=500` 连续取 180 帧并转为 BT.709 限幅 I420。构建 `@meeting/native-capture` 后，用 `buildNvencArguments` 分别传入 `moq: false` 和 `moq: true` 编码同一输入。逐帧解码，对照原始亮度平面的 PSNR、关键帧前后变化、帧数和平均码率，再用低带宽链路复测首帧和积压。设置 `BABAGAN_NVENC_TEST_FFMPEG` 为支持 NVENC 的 FFmpeg 路径后，运行 `pnpm exec vitest run --maxWorkers=2 apps/native-capture/src/nvenc.test.ts apps/native-capture/src/http.test.ts` 核验关键帧起播和授权回收。
+
 发布心跳每约 8 秒提供累计编码帧数。观看端只在前台、同一发布且计数可比较时判断卡顿。持续输出却几乎没有画面时重新订阅。共享端沿用采集，观看端持续请求恢复且无正常画面时可切换到 SFU。已出过画面时，此切换要求两套名单均确认仅该观看者在线。遇到拒绝授权须检查参会会话与共享授权，不要在日志中复制完整地址或令牌。
 
 Windows 原生 SFU 继续通过 libnice 绑定物理网卡。浏览器收发可用独立的本机 TURN/TCP，物理网卡发往本次实测的 `141.101.90.0:1473/udp`。若提供方更换候选地址，复查发布和订阅的 SDP，同时核对 `cloudflare-sfu.ts` 和 `meeting_windows.go` 的限制。其他地址使用常规 ICE。

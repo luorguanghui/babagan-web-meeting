@@ -554,9 +554,11 @@ describe('desktop capture authorization', () => {
     const capture = vi.fn(() => spawn(process.execPath, ['-e', validStream + 'setInterval(()=>{},1000);'], { windowsHide: true }));
     const stopEncoder = vi.fn();
     const codecs: (NativeVideoCodec | undefined)[] = [];
+    const moq = vi.fn();
     const encode: typeof createNvencEncoder = options => {
       expect(options).toMatchObject({ ffmpeg, width: 4, height: 2, frameRate: 60, bitrate: 5_000_000 });
       codecs.push(options.codec);
+      if (options.moq) moq(options.codec);
       let finish!: () => void;
       const done = new Promise<void>(resolve => { finish = resolve; });
       return { done, clearWaitingFrame() {}, stop() { stopEncoder(); finish(); }, push(frame) {
@@ -602,7 +604,8 @@ describe('desktop capture authorization', () => {
       req.on('error', reject); req.end();
     });
     const responses = await Promise.all([open(), open('av1'), open('h264'), open('av1')]);
-    expect(codecs.toSorted()).toEqual(['av1', 'h264']);
+    expect(moq).toHaveBeenCalledExactlyOnceWith('h264');
+    expect(codecs.toSorted()).toEqual(['av1', 'h264', 'h264']);
     expect(responses[1].headers['x-native-video-codec']).toBe('av01.0.09M.08');
     expect(responses[1].headers['access-control-expose-headers']).toBe('X-Native-Video-Codec');
     for (const response of responses) {
@@ -623,9 +626,12 @@ describe('desktop capture authorization', () => {
       return response;
     });
     expect(replacement.statusCode).toBe(200); replacement.on('error', () => {}); replacement.resume();
-    expect(stopEncoder).not.toHaveBeenCalled(); expect(codecs).toHaveLength(2);
+    // Closing the legacy stream must not retire the differently configured MoQ encoder.
+    expect(stopEncoder).toHaveBeenCalledOnce();
+    expect(moq).toHaveBeenCalledOnce();
+    expect(codecs).toHaveLength(4);
     server.revokeCapture(sessionId);
-    await vi.waitFor(() => expect(stopEncoder).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(stopEncoder).toHaveBeenCalledTimes(4));
     expect((await call(server, query)).status).toBe(403);
     expect(capture).toHaveBeenCalledTimes(1);
   });

@@ -173,6 +173,24 @@ describe('NVENC access units', () => {
     expect(av1[av1.indexOf('-maxrate') + 1]).toBe('10000000');
     expect(av1[av1.indexOf('-multipass') + 1]).toBe('qres');
   });
+  it.each([30, 60] as const)('allows larger MoQ IDRs at %i fps without changing the capture clock or RTP budget', frameRate => {
+    const args = buildNvencArguments({ ...settings, frameRate, codec: 'h264', moq: true });
+    const value = (name: string) => args[args.indexOf(name) + 1];
+    expect(value('-framerate')).toBe(String(frameRate));
+    expect(value('-fps_mode')).toBe('passthrough');
+    expect(value('-profile:v')).toBe('baseline');
+    expect(value('-g')).toBe(String(frameRate));
+    expect(value('-b:v')).toBe('10000000');
+    expect(value('-maxrate')).toBe('10000000');
+    expect(value('-bufsize')).toBe('3600000');
+    expect(value('-bf')).toBe('0');
+    expect(value('-rc-lookahead')).toBe('0');
+    const rtp = buildNvencArguments({ ...settings, frameRate, codec: 'h264' });
+    expect(rtp[rtp.indexOf('-g') + 1]).toBe(String(frameRate / 2));
+    expect(rtp[rtp.indexOf('-bufsize') + 1]).toBe(frameRate === 60 ? '333334' : '666667');
+    const high = buildNvencArguments({ ...settings, frameRate, bitrate: 20_000_000, moq: true });
+    expect(Number(high[high.indexOf('-bufsize') + 1])).toBeLessThan(512 * 1024 * 8);
+  });
   it.each([30, 60] as const)('uses 90 ms of HEVC rate-control buffer at %i fps and keeps the configured maximum rate', frameRate => {
     const hevc = buildNvencArguments({ ...settings, frameRate, codec: 'h265' });
     expect(hevc[hevc.indexOf('-bufsize') + 1]).toBe('900000');
@@ -181,10 +199,11 @@ describe('NVENC access units', () => {
 });
 
 const hardwareFfmpeg = process.env.BABAGAN_NVENC_TEST_FFMPEG;
-it.skipIf(!hardwareFfmpeg).each(['h264', 'av1', 'h265'] as const)('decodes live 1080p60 %s NVENC output from the first and second keyframes', async codec => {
+it.skipIf(!hardwareFfmpeg).each(['h264', 'av1', 'h265', 'moq'] as const)('decodes live 1080p60 %s NVENC output from the first and second keyframes', async mode => {
+  const codec = mode === 'moq' ? 'h264' : mode;
   const frames: NvencFrame[] = [];
   const now = () => new Promise(resolve => setTimeout(resolve, 2));
-  const encoder = createNvencEncoder({ ...settings, codec, ffmpeg: hardwareFfmpeg!,
+  const encoder = createNvencEncoder({ ...settings, codec, moq: mode === 'moq', ffmpeg: hardwareFfmpeg!,
     onFrame: frame => frames.push(frame), onError: (_code, message) => { error = new Error(message); } });
   let error: Error | undefined;
   const source = Buffer.alloc(1920 * 1080 * 3 / 2, 128);
@@ -208,9 +227,10 @@ it.skipIf(!hardwareFfmpeg).each(['h264', 'av1', 'h265'] as const)('decodes live 
     }
   } finally { encoder.stop(); await encoder.done; }
   expect(frames.map(f => f.index)).toEqual(Array.from({ length: 65 }, (_, i) => i));
-  expect(frames.filter(f => f.keyframe).map(f => f.index)).toEqual([0, 30, 60]);
+  expect(frames.filter(f => f.keyframe).map(f => f.index)).toEqual(mode === 'moq' ? [0, 60] : [0, 30, 60]);
+  if (mode === 'moq') expect(frames.map(f => f.captureUs)).toEqual(frames.map((_, i) => Math.round(1000 + i * 1e6 / 60)));
   let firstDecode: string[] = [];
-  for (const start of [0, 30]) {
+  for (const start of [0, mode === 'moq' ? 60 : 30]) {
     const demuxer = { h264: 'h264', h265: 'hevc', av1: 'obu' }[codec];
     const checksum = execFileSync(hardwareFfmpeg!, ['-hide_banner', '-v', 'error', '-xerror', '-f', demuxer, '-i', 'pipe:0',
       '-fps_mode', 'passthrough', '-f', 'framemd5', 'pipe:1'], {

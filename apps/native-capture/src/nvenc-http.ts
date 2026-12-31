@@ -35,12 +35,14 @@ export async function probeNvencCodecs(ffmpeg: string, shutdown: AbortSignal, pr
 type Encoder = ReturnType<typeof createNvencEncoder>;
 interface Client { bitrate: number; codec: NativeVideoCodec; encoder?: Encoder }
 interface Viewers {
+  moq: boolean;
   bitrate: number; codec: NativeVideoCodec; outputs: Set<NvencOutput>;
   awaitingFirst: boolean; currentKey?: NvencFrame;
   lastFrame?: Pick<NvencFrame, 'index' | 'captureUs'>;
   refreshPending?: boolean;
 }
 interface NvencOutput {
+  moq?: boolean;
   isOpen(): boolean;
   onFrame(frame: NvencFrame): void;
   onError(message: string): void;
@@ -91,9 +93,13 @@ export class CaptureNvencStreams {
 
   captureCadence() { return this.cadence.snapshot(); }
 
-  open(response: ServerResponse, bitrate: number, codec: NativeVideoCodec) {
+  open(response: ServerResponse, bitrate: number, requestedCodec?: NativeVideoCodec) {
+    const codec = requestedCodec ?? 'h264';
     try {
       const subscription = this.subscribe(bitrate, codec, {
+        // screen-moq-nvenc explicitly requests H.264. Codec-less legacy
+        // HTTP viewers retain the original low-delay RTP settings.
+        moq: requestedCodec === 'h264',
         isOpen: () => !response.destroyed && !response.writableEnded,
         onFrame: frame => this.write(response, frame, codec),
         onError: message => writeHttpError(response, 503, 'encoder_unavailable', message),
@@ -152,10 +158,11 @@ export class CaptureNvencStreams {
     if (this.closed || !this.format) return;
     for (const [output, client] of this.clients) {
       if (client.encoder || !output.isOpen()) continue;
+      const moq = output.moq === true;
       // Each joining HTTP stream must start at an independently decodable picture
       // of the current screen. A previous GOP's IDR cannot seed the latest delta.
       const shared = Array.from(this.processes).find(([, viewers]) =>
-        viewers.outputs.size && viewers.bitrate === client.bitrate && viewers.codec === client.codec
+        viewers.outputs.size && viewers.moq === moq && viewers.bitrate === client.bitrate && viewers.codec === client.codec
         && (viewers.awaitingFirst || viewers.currentKey));
       if (shared) {
         const [encoder, viewers] = shared;
@@ -166,9 +173,9 @@ export class CaptureNvencStreams {
       }
       if (this.processes.size >= 4) continue;
       const { width, height, frameRate } = this.format;
-      const viewers: Viewers = { codec: client.codec, bitrate: client.bitrate, awaitingFirst: true, outputs: new Set([output]) };
+      const viewers: Viewers = { moq, codec: client.codec, bitrate: client.bitrate, awaitingFirst: true, outputs: new Set([output]) };
       try {
-        const encoder = this.createEncoder({ ffmpeg: this.ffmpeg, width, height, frameRate, bitrate: client.bitrate, codec: client.codec,
+        const encoder = this.createEncoder({ ffmpeg: this.ffmpeg, moq, width, height, frameRate, bitrate: client.bitrate, codec: client.codec,
           onFrame: frame => {
             if (frame.refreshEpoch !== undefined && frame.refreshEpoch !== this.captureEpoch) return;
             // New input may also have replaced a repeat waiting for FFmpeg's stdin.
