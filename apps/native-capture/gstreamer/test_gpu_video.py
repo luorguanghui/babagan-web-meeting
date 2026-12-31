@@ -67,7 +67,8 @@ class GpuVideoSettingsTest(unittest.TestCase):
         self.assertLessEqual(((width + 3) & ~3) * height * 60, 1920 * 1080 * 60)
         self.assertAlmostEqual(width / height, 3440 / 1440, delta=0.01)
 
-    def cursor_source(self, *, verified=True, dxgi=True, secure_bridge=None, plugin_version='1.28.9', locked_start=False):
+    def cursor_source(self, *, verified=True, dxgi=True, secure_bridge=None, plugin_version='1.28.9', locked_start=False,
+                      capture_output=None):
         gst = SimpleNamespace(CLOCK_TIME_NONE=-1, PadProbeReturn=SimpleNamespace(OK='ok', DROP='drop'),
                               PadProbeType=SimpleNamespace(BUFFER=1, BUFFER_LIST=2, EVENT_UPSTREAM=4))
         source, device = Mock(), Mock()
@@ -79,7 +80,8 @@ class GpuVideoSettingsTest(unittest.TestCase):
         }.__getitem__
         source.get_factory.return_value.get_plugin.return_value.get_version.return_value = plugin_version
         gpu = gpu_video.GpuVideo(gst, Mock(), None, None, device, source, Mock(), Mock(), (), 1_000_000, dxgi,
-                                 clean_capture=Mock(failed=False) if verified else None, secure_bridge=secure_bridge)
+                                 clean_capture=Mock(failed=False) if verified else None, secure_bridge=secure_bridge,
+                                 capture_output=capture_output)
         gpu._running_pts = lambda _pad, frame: frame.pts
         if secure_bridge is not None and not locked_start:
             gpu._set_secure_desktop(False)
@@ -99,6 +101,42 @@ class GpuVideoSettingsTest(unittest.TestCase):
             self.assertFalse(gpu.request_cursor_mode(False, 1))
             self.assertIsNone(gpu.take_cursor_mode_applied())
             gpu.source.set_property.assert_not_called()
+
+    def test_hdr_uses_one_dxgi_source_and_preserves_the_authorized_monitor_and_cursor(self):
+        for hdr, interop, api in ((True, True, 'dxgi'), (True, False, 'wgc'), (False, False, 'dxgi')):
+            with (self.subTest(hdr=hdr, interop=interop),
+                  patch.object(gpu_video, '_monitor_adapter_luid', return_value=7),
+                  patch.object(gpu_video, '_hdr_source') as create_hdr,
+                  patch.object(gpu_video, '_supports_cursor_control', return_value=True),
+                  patch.object(gpu_video, '_build') as build):
+                gst = Mock()
+                source = Mock()
+                source.get_factory.return_value.get_plugin.return_value.get_version.return_value = '1.28.9'
+                filters = (Mock(), Mock(), Mock()) if interop else ()
+                create_hdr.return_value = (source, *filters) if interop else None
+                gst.ElementFactory.find.return_value.create.return_value = source
+                gpu_video.create(gst, Mock(), codec='h264', width=1920, height=1080, fps=60,
+                                 bitrate_bps=8_000_000, monitor_handle=42, hdr=hdr)
+                if hdr:
+                    create_hdr.assert_called_once_with(gst, 7)
+                else:
+                    create_hdr.assert_not_called()
+                if interop:
+                    gst.ElementFactory.find.assert_not_called()
+                gst.util_set_object_arg.assert_called_once_with(source, 'capture-api', api)
+                source.set_property.assert_any_call('monitor-handle', 42)
+                source.set_property.assert_any_call('show-cursor', True)
+                self.assertEqual(build.call_args.kwargs['capture_filters'], filters)
+                self.assertEqual(build.call_args.kwargs['cursor_separation_verified'], api == 'dxgi')
+                self.assertEqual(build.call_args.kwargs['monitor_luid'], 7)
+
+    def test_hdr_cursor_warmup_uses_the_d3d11_texture_after_tonemapping(self):
+        output = Mock()
+        gpu = self.cursor_source(capture_output=output)
+        self.assertEqual(gpu._capture_pad, output.get_static_pad('src'))
+        self.assertTrue(gpu.prepare_cursor_separation())
+        gpu._clean_capture.pull_sample.assert_called_once_with(gpu._capture_pad.get_current_caps())
+        gpu.source.get_static_pad('src').get_current_caps.assert_not_called()
 
     def test_authorized_monitor_wgc_fallback_keeps_the_embedded_cursor(self):
         gpu = self.cursor_source()

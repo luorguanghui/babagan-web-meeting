@@ -134,7 +134,38 @@ describe('owned FFmpeg capture session', () => {
     expect(args30[args30.indexOf('-i') + 1]).toBe('ddagrab=framerate=60:output_idx=0:draw_mouse=1:dup_frames=0');
   });
 
-  it('streams Y4M frames from the privileged secure capture pipe when configured', async () => {
+  it.each([true, false, undefined])('uses the verified HDR monitor for MoQ and raw fallback (HDR: %s)', async hdr => {
+    const source = fixture(validStream);
+    const spawnProcess = vi.fn(source.spawn);
+    const errors: string[] = [];
+    await createCaptureSession({ ffmpeg: 'unused', frameRate: 60, spawnProcess, sourcePolicy: 'single-active-monitor',
+      getMonitor: async () => ({ handle: '65537', width: 2560, height: 1440, hdr }),
+      onFormat() {}, onFrame() {}, onError: code => errors.push(code) }).done;
+    expect(errors).toEqual([]);
+    const args = spawnProcess.mock.calls[0]![1];
+    expect(args[args.indexOf('-i') + 1]).toBe(hdr
+      ? 'gfxcapture=hmonitor=65537:max_framerate=120:capture_cursor=1'
+      : 'ddagrab=framerate=120:output_idx=0:draw_mouse=1:dup_frames=0');
+    expect(args[args.indexOf('-vf') + 1]).toContain('hwdownload,format=bgra,');
+    expect(args[args.indexOf('-colorspace') + 1]).toBe('bt709');
+  });
+
+  it('never starts an HDR capture on an unverified or missing monitor', async () => {
+    for (const handle of ['0', '18446744073709551616', '42:hwnd=1']) {
+      expect(() => buildCaptureArguments(30, undefined, handle)).toThrow('Invalid HDR monitor handle');
+    }
+    const spawnProcess = vi.fn(), onError = vi.fn();
+    await createCaptureSession({ ffmpeg: 'unused', frameRate: 30, getMonitor: async () => undefined,
+      onFormat() {}, onFrame() {}, onError, spawnProcess }).done;
+    expect(onError).toHaveBeenCalledWith('UNSUPPORTED_SOURCE', expect.any(String));
+    expect(spawnProcess).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { hdr: false, personal: false, mode: 'y4m_i420' },
+    { hdr: true, personal: false, mode: 'y4m_i420_hdr' },
+    { hdr: true, personal: true, mode: 'y4m_i420' },
+  ])('uses the privileged $mode pipe for HDR=$hdr, personal=$personal', async ({ hdr, personal, mode }) => {
     const pipeName = 'BabaganCapture.' + '1'.repeat(32);
     const token = '2'.repeat(64);
     expect(isValidSecureCaptureConfig({ pipe: pipeName, token })).toBe(true);
@@ -149,7 +180,8 @@ describe('owned FFmpeg capture session', () => {
     const frames: TimedFrame[] = [];
     const errors: string[] = [];
     const session = createCaptureSession({
-      ffmpeg: 'unused', frameRate: 60, getActiveDisplayCount: async () => 1,
+      ffmpeg: 'unused', frameRate: 60, personal,
+      getMonitor: async () => ({ handle: '65537', width: 2560, height: 1440, hdr }),
       secureCapture: { pipe: pipeName, token },
       connectSecurePipe: name => {
         expect(name).toBe(pipeName);
@@ -166,7 +198,7 @@ describe('owned FFmpeg capture session', () => {
     await vi.waitFor(() => expect(frames).toHaveLength(1));
     session.stop();
     await session.done;
-    expect(JSON.parse(written[0]!.trim())).toEqual({ v: 1, token, mode: 'y4m_i420', width: 0, height: 0, fps: 60, onlySecureDesktop: false });
+    expect(JSON.parse(written[0]!.trim())).toEqual({ v: 1, token, mode, width: 0, height: 0, fps: 60, onlySecureDesktop: false });
     expect(formats).toEqual([{ type: 'format', format: 'I420', width: 4, height: 2, frameRate: 60 }]);
     expect(frames[0]!.frame.toString()).toBe('abcdefghijkl');
     expect(errors).toEqual([]);

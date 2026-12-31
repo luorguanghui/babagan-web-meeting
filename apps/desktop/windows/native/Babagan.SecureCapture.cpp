@@ -14,7 +14,7 @@
 
 #include <windows.h>
 #include <d3d11.h>
-#include <dxgi1_5.h>
+#include <dxgi1_6.h>
 #include <wrl/client.h>
 
 #include <algorithm>
@@ -356,7 +356,36 @@ void BgraToYuv420Bt709(const uint8_t* bgra, int width, int height, uint8_t* dst)
   }
 }
 
-uint8_t HalfFloatToByte(uint16_t h) {
+// scRGB 1.0 is 80 nits. Windows scales ordinary desktop content by the
+// target's SDR white level on HDR outputs. Undo that scale before clipping.
+ULONG DesktopWhiteLevel(IDXGIOutput* output) {
+  ComPtr<IDXGIOutput6> advanced;
+  DXGI_OUTPUT_DESC1 desc{};
+  if (FAILED(output->QueryInterface(IID_PPV_ARGS(&advanced))) || FAILED(advanced->GetDesc1(&desc)) ||
+      desc.ColorSpace != DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) return 1000;
+  UINT32 paths = 0, modes = 0;
+  if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &paths, &modes) != ERROR_SUCCESS) return 1000;
+  std::vector<DISPLAYCONFIG_PATH_INFO> active(paths);
+  std::vector<DISPLAYCONFIG_MODE_INFO> info(modes);
+  if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &paths, active.data(), &modes, info.data(), nullptr)
+      != ERROR_SUCCESS) return 1000;
+  for (UINT32 i = 0; i < paths; ++i) {
+    const auto& path = active[i];
+    DISPLAYCONFIG_SOURCE_DEVICE_NAME source{};
+    source.header = {DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, sizeof(source),
+                     path.sourceInfo.adapterId, path.sourceInfo.id};
+    if (DisplayConfigGetDeviceInfo(&source.header) != ERROR_SUCCESS ||
+        _wcsicmp(source.viewGdiDeviceName, desc.DeviceName) != 0) continue;
+    DISPLAYCONFIG_SDR_WHITE_LEVEL white{};
+    white.header = {DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, sizeof(white),
+                    path.targetInfo.adapterId, path.targetInfo.id};
+    if (DisplayConfigGetDeviceInfo(&white.header) == ERROR_SUCCESS && white.SDRWhiteLevel)
+      return white.SDRWhiteLevel;
+  }
+  return 1000;
+}
+
+uint8_t HalfFloatToByte(uint16_t h, float inverseWhite = 1.0f) {
   // IEEE 754 binary16 -> linear float -> clamped sRGB-ish 8-bit.
   uint32_t sign = (h >> 15) & 1u;
   if (sign) return 0;
@@ -368,9 +397,9 @@ uint8_t HalfFloatToByte(uint16_t h) {
   } else if (exp < 31) {
     val = std::ldexp(static_cast<float>(frac | 0x400u), static_cast<int>(exp) - 25);
   } else {
-    val = 1.0f;
+    return 255;
   }
-  val = std::clamp(val, 0.0f, 1.0f);
+  val = std::clamp(val * inverseWhite, 0.0f, 1.0f);
   // Apply standard sRGB transfer for linear scRGB Desktop Duplication textures.
   float srgb = (val <= 0.0031308f) ? (12.92f * val)
                                    : (1.055f * std::pow(val, 1.0f / 2.4f) - 0.055f);
@@ -457,8 +486,8 @@ enum class CaptureStatus {
 
 class DxgiCapturer {
  public:
-  explicit DxgiCapturer(std::wstring shareUserSid = {})
-      : shareUserSid_(std::move(shareUserSid)), useSharedTexture_(!shareUserSid_.empty()) {}
+  explicit DxgiCapturer(std::wstring shareUserSid = {}, bool meetingHdr = false)
+      : meetingHdr_(meetingHdr), shareUserSid_(std::move(shareUserSid)), useSharedTexture_(!shareUserSid_.empty()) {}
 
   void ResetDesktop() {
     Reset();
@@ -485,6 +514,7 @@ class DxgiCapturer {
 
   void ReleaseDuplicatorOnly() {
     dupl_.Reset();
+    nextWhiteCheck_ = 0;
     sharedTexture_.Reset();
     hasBaseFrame_ = false;
     cursor_ = {};
@@ -628,6 +658,7 @@ class DxgiCapturer {
       tex->GetDesc(&desc);
       if (!EnsureStaging(desc)) return CaptureStatus::Error;
 
+      if (meetingHdr_ && desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT) UpdateScRgbTable();
       context_->CopyResource(staging_.Get(), tex.Get());
       D3D11_MAPPED_SUBRESOURCE mapped{};
       if (FAILED(context_->Map(staging_.Get(), 0, D3D11_MAP_READ, 0, &mapped))) {
@@ -645,14 +676,17 @@ class DxgiCapturer {
                       static_cast<size_t>(width_) * 4);
         }
       } else if (desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT) {
+        const auto toByte = [this](uint16_t value) {
+          return meetingHdr_ ? scRgb_[value] : HalfFloatToByte(value);
+        };
         for (int y = 0; y < height_; ++y) {
           const uint16_t* srcRow = reinterpret_cast<const uint16_t*>(
               static_cast<const uint8_t*>(mapped.pData) + static_cast<size_t>(y) * mapped.RowPitch);
           uint8_t* dstRow = baseBgra_.data() + static_cast<size_t>(y) * width_ * 4;
           for (int x = 0; x < width_; ++x) {
-            dstRow[x * 4 + 0] = HalfFloatToByte(srcRow[x * 4 + 2]);
-            dstRow[x * 4 + 1] = HalfFloatToByte(srcRow[x * 4 + 1]);
-            dstRow[x * 4 + 2] = HalfFloatToByte(srcRow[x * 4 + 0]);
+            dstRow[x * 4 + 0] = toByte(srcRow[x * 4 + 2]);
+            dstRow[x * 4 + 1] = toByte(srcRow[x * 4 + 1]);
+            dstRow[x * 4 + 2] = toByte(srcRow[x * 4 + 0]);
             dstRow[x * 4 + 3] = 255;
           }
         }
@@ -710,6 +744,19 @@ class DxgiCapturer {
   }
 
  private:
+  void UpdateScRgbTable() {
+    const auto now = GetTickCount64();
+    if (now < nextWhiteCheck_) return;
+    nextWhiteCheck_ = now + 1000;
+    const ULONG white = DesktopWhiteLevel(output_.Get());
+    if (white == whiteLevel_) return;
+    whiteLevel_ = white;
+    // One lookup per component instead of three power functions per pixel.
+    scRgb_.resize(1u << 16);
+    for (size_t i = 0; i < scRgb_.size(); ++i)
+      scRgb_[i] = HalfFloatToByte(static_cast<uint16_t>(i), 1000.0f / white);
+  }
+
   bool CreateDeviceAndOutput() {
     ComPtr<IDXGIFactory1> factory;
     if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) return false;
@@ -809,6 +856,10 @@ class DxgiCapturer {
   bool hasBaseFrame_ = false;
   std::wstring desktopName_;
   std::vector<uint8_t> baseBgra_;
+  const bool meetingHdr_;
+  std::vector<uint8_t> scRgb_;
+  ULONG whiteLevel_ = 0;
+  ULONGLONG nextWhiteCheck_ = 0;
   CursorState cursor_;
   std::wstring shareUserSid_;
   bool useSharedTexture_;
@@ -972,7 +1023,7 @@ bool ParseArgs(int argc, wchar_t** argv, Config& cfg) {
   if (cfg.mode == "secure-dxgi") return !cfg.shareUserSid.empty();
   if (!cfg.shareUserSid.empty()) return false;
   return cfg.mode == "secure-bgra" || cfg.mode == "secure-nv12" ||
-         cfg.mode == "y4m-i420" || cfg.mode == "self-test";
+         cfg.mode == "y4m-i420" || cfg.mode == "y4m-i420-hdr" || cfg.mode == "self-test";
 }
 
 void StartStdinWatchdog() {
@@ -986,6 +1037,10 @@ void StartStdinWatchdog() {
 }
 
 int RunSelfTest() {
+  // 240-nit SDR white: 1.0 and 2.0 must still be distinguishable from 3.0.
+  if (HalfFloatToByte(0x3c00, 1.0f) != 255 || HalfFloatToByte(0x3800, 1.0f) != 188 ||
+      HalfFloatToByte(0x3c00, 1.0f / 3) != 156 || HalfFloatToByte(0x4000, 1.0f / 3) != 213 ||
+      HalfFloatToByte(0x4200, 1.0f / 3) != 255 || HalfFloatToByte(0xbc00, 1.0f / 3) != 0) return 1;
   DxgiCapturer dxgi;
   GdiCapturer gdi;
   std::vector<uint8_t> dxgiFrame, gdiFrame;
@@ -1017,7 +1072,8 @@ class UnifiedCapturer {
  public:
   enum class FrameSource { Dxgi, DxgiCached, Gdi };
 
-  explicit UnifiedCapturer(std::wstring shareUserSid = {}) : dxgi_(std::move(shareUserSid)) {}
+  explicit UnifiedCapturer(std::wstring shareUserSid = {}, bool meetingHdr = false)
+      : dxgi_(std::move(shareUserSid), meetingHdr) {}
 
   FrameSource Source() const { return source_; }
   const std::string& SharedTextureName() const { return dxgi_.SharedTextureName(); }
@@ -1184,7 +1240,7 @@ int RunSecureFrameMode(const Config& cfg) {
 int RunY4mI420Mode(const Config& cfg) {
   const uint64_t frameIntervalUs = 1000000ULL / static_cast<uint64_t>(cfg.fps);
   const int acquireTimeoutMs = static_cast<int>(std::clamp(frameIntervalUs / 2000, 1ULL, 8ULL));
-  UnifiedCapturer capturer;
+  UnifiedCapturer capturer({}, cfg.mode == "y4m-i420-hdr");
   SecureFrameTimer frameTimer;
   std::vector<uint8_t> rawBgra;
   std::vector<uint8_t> scaledBgra;

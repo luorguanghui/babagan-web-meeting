@@ -229,6 +229,8 @@ export async function createNativeCaptureServer(options: NativeCaptureServerOpti
             ...(rtpCodecs?.hevcDataChannel && nativeRtpCodecs.includes('h265') ? { hevcDataChannel: true } : {}) };
           const rtp = new CaptureGstreamerRtpSessions(gstreamer, format, nativeRtpCodecs, {
             monitorHandle: monitor.handle,
+            // The Windows parent sets allowRelayControl only for personal devices.
+            hdr: !grant.allowRelayControl && monitor.hdr,
             getSecureCapture: () => secureCaptureConfig,
             allowRelayControl: grant.allowRelayControl
           });
@@ -306,6 +308,7 @@ export async function createNativeCaptureServer(options: NativeCaptureServerOpti
           secureCapture: secureCaptureConfig, outputSize,
           startupTimeoutMs: options.startupTimeoutMs,
           getActiveDisplayCount: monitor ? () => countSelectedMonitor(monitor) : options.getActiveDisplayCount,
+          getMonitor: getGpuMonitor, personal: grant?.allowRelayControl,
           getDesktopAvailability: options.getDesktopAvailability, onDiagnostic: options.onDiagnostic,
           onInterrupted: () => { sender.discardPending(); encoders?.clearLatest(); },
           onFormat: (format) => {

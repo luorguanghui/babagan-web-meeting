@@ -205,7 +205,7 @@ def probe(gst):
     return supported
 
 
-def _is_pinned_d3d11_capture(source):
+def _is_pinned_capture(source):
     factory = source.get_factory()
     plugin = factory.get_plugin() if factory is not None else None
     return plugin is not None and plugin.get_version() == '1.28.9'
@@ -216,11 +216,42 @@ def _supports_cursor_control(source):
             or source.find_property('show-cursor') is None or source.find_property('capture-api') is None):
         return False
     # This WGC implementation disables OS cursor capture before StartCapture.
-    return _is_pinned_d3d11_capture(source)
+    return _is_pinned_capture(source)
+
+
+def _hdr_source(gst, monitor_luid):
+    """Use DXGI's high-precision desktop before converting to 8-bit sRGB."""
+    try:
+        import gi
+        gi.require_version('GstD3D12', '1.0')
+        from gi.repository import GstD3D12
+        source = _make(gst, 'd3d12screencapturesrc')
+        if not _is_pinned_capture(source) or source.find_property('tonemap') is None:
+            return None
+        device = GstD3D12.D3D12Device.new_for_adapter_luid(monitor_luid)
+        if device is None or device.get_property('adapter-luid') != monitor_luid:
+            return None
+        convert = _make(gst, 'd3d12convert')
+        interop = _make(gst, 'd3d12download')
+        bgra = gst.Caps.from_string(f'video/x-raw({_D3D11}),format=BGRA')
+        if not interop.get_static_pad('src').get_pad_template_caps().can_intersect(bgra):
+            return None
+        gst.util_set_object_arg(source, 'tonemap', 'linear')
+        context = GstD3D12.d3d12_context_new(device)
+        for element in (source, convert, interop):
+            element.set_property('adapter', device.get_property('adapter-index'))
+            element.set_context(context)
+        # The HDR source tone-maps to RGBA64_LE. Pin both sides of
+        # d3d12download to GPU textures for D3D12 → D3D11 interop.
+        gpu_bgra = _make(gst, 'capsfilter')
+        gpu_bgra.set_property('caps', gst.Caps.from_string('video/x-raw(memory:D3D12Memory),format=BGRA'))
+        return source, convert, gpu_bgra, interop
+    except (ImportError, OSError, RuntimeError, TypeError, ValueError):
+        return None
 
 
 def create(gst, pipeline, *, codec, width, height, fps, bitrate_bps, monitor_handle, adapter_luid=None,
-           secure_capture=None, sfu=False):
+           secure_capture=None, sfu=False, hdr=False):
     """Create an unlinked chain whose final element feeds the caller's RTP parser."""
     if type(monitor_handle) is not int or not 0 < monitor_handle < 2 ** 64:
         raise ValueError('A verified monitor handle is required for DXGI capture')
@@ -235,17 +266,22 @@ def create(gst, pipeline, *, codec, width, height, fps, bitrate_bps, monitor_han
     monitor_luid = _monitor_adapter_luid(monitor_handle)
     if monitor_luid is None:
         raise ValueError('The authorized monitor has no active DXGI adapter')
-    source = _make(gst, 'd3d11screencapturesrc')
-    gst.util_set_object_arg(source, 'capture-api', 'dxgi')
+    hdr_chain = _hdr_source(gst, monitor_luid) if hdr else None
+    source = hdr_chain[0] if hdr_chain else _make(gst, 'd3d11screencapturesrc')
+    # Without D3D12 interop, capture the same monitor through WGC alone.
+    fallback = hdr and not hdr_chain and _is_pinned_capture(source)
+    gst.util_set_object_arg(source, 'capture-api', 'wgc' if fallback else 'dxgi')
     source.set_property('monitor-handle', monitor_handle)
     source.set_property('show-cursor', True)
     return _build(gst, pipeline, source, codec, width, height, fps, bitrate_bps, adapter_luid,
                   verify_dxgi=True, monitor_luid=monitor_luid, secure_capture=secure,
-                  cursor_separation_verified=_supports_cursor_control(source), sfu=sfu)
+                  cursor_separation_verified=not fallback and _supports_cursor_control(source),
+                  capture_filters=hdr_chain[1:] if hdr_chain else (), sfu=sfu)
 
 
 def _build(gst, pipeline, source, codec, width, height, fps, bitrate_bps, adapter_luid, *,
-           verify_dxgi=False, monitor_luid=None, secure_capture=None, cursor_separation_verified=False, sfu=False):
+           verify_dxgi=False, monitor_luid=None, secure_capture=None, cursor_separation_verified=False,
+           sfu=False, capture_filters=()):
     glib, d3d11, video = _libraries()
     bgra_caps = gst.Caps.from_string(f'video/x-raw({_D3D11}),format=BGRA,framerate={fps}/1,pixel-aspect-ratio=1/1')
     nv12_fields = f'format=NV12,width={width},height={height},framerate={fps}/1,pixel-aspect-ratio=1/1,colorimetry=bt709'
@@ -284,12 +320,14 @@ def _build(gst, pipeline, source, codec, width, height, fps, bitrate_bps, adapte
     bgra.set_property('caps', bgra_caps)
     convert = _make(gst, 'd3d11convert')
     convert.set_property('adapter', capture_device.get_property('adapter'))
-    if not verify_dxgi and source.find_property('adapter') is not None:
+    if ((not verify_dxgi or source.get_property('capture-api').value_nick == 'wgc')
+            and source.find_property('adapter') is not None):
         source.set_property('adapter', capture_device.get_property('adapter'))
     nv12 = _make(gst, 'capsfilter')
     nv12.set_property('caps', nv12_caps)
-    ordinary_elements = (source, bgra, convert, nv12)
-    capture_context_elements = (source, convert)
+    capture_elements = (source, *capture_filters)
+    ordinary_elements = (*capture_elements, bgra, convert, nv12)
+    capture_context_elements = (capture_elements[-1], convert)
     bridge = None
     if cross_adapter:
         # D3D11 textures are local to their adapter. Resize and convert on the
@@ -385,7 +423,7 @@ def _build(gst, pipeline, source, codec, width, height, fps, bitrate_bps, adapte
         clean_capture = CursorFreeMonitor(gst, d3d11, capture_device, source.get_property('monitor-handle'), fps)
     return GpuVideo(gst, glib, d3d11, video, device, source, converted, encoder, elements, bitrate_bps, verify_dxgi,
                     monitor_luid=monitor_luid, adapter_bridge=bridge, secure_bridge=secure_bridge,
-                    clean_capture=clean_capture)
+                    clean_capture=clean_capture, capture_output=capture_elements[-1])
 
 
 class CursorFreeMonitor:
@@ -543,14 +581,17 @@ class _WinPipeClient:
 
 class GpuVideo:
     def __init__(self, gst, glib, d3d11, video, device, source, converted, encoder, elements, bitrate_bps, verify_dxgi,
-                 monitor_luid=None, adapter_bridge=None, secure_bridge=None, clean_capture=None):
+                 monitor_luid=None, adapter_bridge=None, secure_bridge=None, clean_capture=None, capture_output=None):
         self.gst, self.glib, self.d3d11, self.video = gst, glib, d3d11, video
         self.device = device
         self.elements = elements
         self.source, self.encoder = source, encoder
+        # Cursor-free frames must replace BGRA on the display D3D11 device,
+        # after any HDR conversion, with the original DXGI presentation times.
+        self._capture_pad = (capture_output if capture_output is not None else source).get_static_pad('src')
         self.verify_dxgi = verify_dxgi
         self._wgc_monitor = (source.get_property('monitor-handle')
-                             if verify_dxgi and _is_pinned_d3d11_capture(source) else 0)
+                             if verify_dxgi and _is_pinned_capture(source) else 0)
         self.encoder_pad = self.encoder.get_static_pad('src')
         self._luid = device.get_property('adapter-luid')
         self._capture_luid = self._luid if monitor_luid is None else monitor_luid
@@ -593,7 +634,7 @@ class GpuVideo:
                        'encodedFrames': 0, 'encodedBytes': 0, 'keyframes': 0,
                        'encoderKeyEvents': 0, 'captureToRtpMatchedFrames': 0,
                        'secureDesktopFrames': 0, 'secureFramesRead': 0, 'secureDesktopActive': False}
-        for pad, stage in ((self.source.get_static_pad('src'), 'capture'),
+        for pad, stage in ((self._capture_pad, 'capture'),
                            (converted.get_static_pad('src'), 'convert'),
                            (self.encoder.get_static_pad('sink'), 'encoder')):
             pad.add_probe(gst.PadProbeType.BUFFER, self._raw_frame, stage)
@@ -891,7 +932,7 @@ class GpuVideo:
         with self._desktop_lock, self._lock:
             if not self._cursor_separation_on_dxgi() or not self._start_clean_capture():
                 return False
-            caps = self.source.get_static_pad('src').get_current_caps()
+            caps = self._capture_pad.get_current_caps()
             return self._clean_capture.pull_sample(caps) is not None
 
     def request_cursor_mode(self, show_cursor, epoch):

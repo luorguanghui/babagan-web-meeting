@@ -43,7 +43,7 @@ export type NativeRtpCommand = NativeRtpStart | { type: 'answer'; sdp: string }
 type SidecarStart = Omit<NativeRtpStart, 'maxVideoHeight'> & { allowRelayControl?: true };
 type SidecarCommand = Exclude<NativeRtpCommand, NativeRtpStart>;
 type RtpFormat = NativeCaptureFormat | NativeCaptureGpuFormat;
-interface GpuRtpOptions { monitorHandle: string; secureCapture?: SecureCaptureConfig }
+interface GpuRtpOptions { monitorHandle: string; hdr?: boolean; secureCapture?: SecureCaptureConfig }
 export interface NativeRtpPeer {
   readonly done: Promise<void>;
   control(command: SidecarCommand): void;
@@ -168,7 +168,7 @@ export class CaptureGstreamerRtpSessions {
   constructor(private readonly runtime: NativeRtpRuntime, private readonly format: RtpFormat,
     private readonly codecs: readonly NativeVideoCodec[],
     private readonly input: { allowRelayControl?: boolean } & (
-      { encoders: CaptureNvencStreams } | { monitorHandle: string; getSecureCapture?: () => SecureCaptureConfig | undefined }
+      { encoders: CaptureNvencStreams } | { monitorHandle: string; hdr?: boolean; getSecureCapture?: () => SecureCaptureConfig | undefined }
     )) {}
 
   get hasRoom(): boolean { return !this.closed && this.clients.size < maxPeers; }
@@ -242,7 +242,7 @@ export class CaptureGstreamerRtpSessions {
   private startPeer(client: RtpClient, settings: NativeRtpStart): void {
     const secureCapture = 'monitorHandle' in this.input ? this.input.getSecureCapture?.() : undefined;
     const gpu = 'monitorHandle' in this.input
-      ? { monitorHandle: this.input.monitorHandle, ...(secureCapture ? { secureCapture } : {}) }
+      ? { monitorHandle: this.input.monitorHandle, ...(this.input.hdr ? { hdr: true } : {}), ...(secureCapture ? { secureCapture } : {}) }
       : undefined;
     const { maxVideoHeight, ...peerSettings } = settings;
     const size = maxVideoHeight === undefined ? undefined : captureOutputSize(this.format, maxVideoHeight);

@@ -89,11 +89,13 @@ it.each([false, true])('leaves GPU congestion in the sender and forwards caps (S
   vi.useFakeTimers();
   try {
     const control = vi.fn();
+    const startGpu = vi.fn();
     let emitEvent!: (event: Record<string, unknown>) => void;
     const runtime: NativeRtpRuntime = {
       probe: async () => ({ codecs: ['h265'], gpuCodecs: ['h265'] }),
-      start: (_format, _command, onEvent) => {
+      start: (_format, _command, onEvent, gpu) => {
         expect(_command.cloudflareSfu).toBe(cloudflareSfu || undefined);
+        startGpu(gpu);
         emitEvent = onEvent;
         const { promise: done, resolve } = Promise.withResolvers<void>();
         return { done, stop: () => resolve(), control, video: vi.fn(), audio: vi.fn() };
@@ -103,7 +105,7 @@ it.each([false, true])('leaves GPU congestion in the sender and forwards caps (S
       runtime,
       { type: 'format', format: 'D3D11', width: 1920, height: 1080, frameRate: 60 },
       ['h265'],
-      { monitorHandle: '65537' }
+      { monitorHandle: '65537', hdr: true }
     );
     const socket = Object.assign(new EventEmitter(), {
       readyState: WebSocket.OPEN,
@@ -118,6 +120,7 @@ it.each([false, true])('leaves GPU congestion in the sender and forwards caps (S
       ...(cloudflareSfu ? { cloudflareSfu: true } : {}),
       iceServers: [], iceTransportPolicy: 'all'
     })), false);
+    expect(startGpu).toHaveBeenCalledExactlyOnceWith({ monitorHandle: '65537', hdr: true });
     emitEvent({ type: 'offer', sdp: 'v=0\r\n' });
     emitEvent({ type: 'estimated-bitrate', bitsPerSecond: 1_500_000 });
     emitEvent({ type: 'estimated-bitrate', bitsPerSecond: 4_000_000 });

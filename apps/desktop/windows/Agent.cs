@@ -273,9 +273,9 @@ namespace Babagan {
             if (width < 160 || width > 4096 || (width & 1) != 0 || height < 64 || height > 4096 || (height & 1) != 0) return;
             captureManager.ServeSecureFrames(stream, width, height, fps, onlySecure, mode != "secure_bgra",
               gpu ? clientUserSid : null);
-          } else if (mode == "y4m_i420") {
+          } else if (mode == "y4m_i420" || mode == "y4m_i420_hdr") {
             if ((width != 0 || height != 0) && (width < 160 || width > 4096 || (width & 1) != 0 || height < 64 || height > 4096 || (height & 1) != 0)) return;
-            captureManager.ServeY4mI420(stream, width, height, fps);
+            captureManager.ServeY4mI420(stream, width, height, fps, mode == "y4m_i420_hdr");
           }
         }
       } catch {
@@ -464,7 +464,7 @@ namespace Babagan {
       }
     }
 
-    internal void ServeY4mI420(Stream clientStream, int width, int height, int fps) {
+    internal void ServeY4mI420(Stream clientStream, int width, int height, int fps, bool hdr) {
       if (stopping || !File.Exists(CaptureExePath())) return;
       var info = new ProcessStartInfo(CaptureExePath()) {
         UseShellExecute = false,
@@ -474,7 +474,7 @@ namespace Babagan {
         RedirectStandardOutput = true,
         RedirectStandardError = true,
         WorkingDirectory = serviceDir,
-        Arguments = "--mode y4m-i420 --width " + width + " --height " + height + " --fps " + fps
+        Arguments = "--mode " + (hdr ? "y4m-i420-hdr" : "y4m-i420") + " --width " + width + " --height " + height + " --fps " + fps
       };
       Process proc = null;
       try {

@@ -1932,7 +1932,8 @@ class Sender:
             self.video_bitrate = self.video_budget(self.initial_wire_bitrate if add_twcc or hevc_data_channel else self.requested_bitrate)
             self.gpu_video = gpu_video.create(gst, self.pipeline, codec=codec, width=width, height=height, fps=fps,
                                               bitrate_bps=self.video_bitrate, monitor_handle=int(handle),
-                                              secure_capture=gpu.get('secureCapture'), sfu=self.sfu_pacing)
+                                              hdr=gpu.get('hdr') is True, secure_capture=gpu.get('secureCapture'),
+                                              sfu=self.sfu_pacing)
             if self.gpu_video.cursor_separation_supported:
                 self.cursor_shape_probe = windows_cursor_shape_probe()
             video_elements = self.gpu_video.elements

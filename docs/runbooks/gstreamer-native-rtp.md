@@ -31,7 +31,7 @@ Windows GPU RTP 共享声在连接就绪后从实时位置起播。原生发送�
 
 ## 媒体链路
 
-Windows 原生整屏共享使用选源窗口授权的单个显示器。GStreamer 通过 `d3d11screencapturesrc` 采集 DXGI 纹理，由显示器所在 GPU 的 `d3d11convert` 缩放并转成目标尺寸的 NV12。系统以适配器 LUID 选择采集和编码设备，优先使用显示器所在的合格 NVIDIA 适配器。每名观看者使用独立 NVENC 实例、码率和 WebRTC 会话。
+Windows 原生整屏共享使用选源窗口授权的单个显示器。GStreamer 在 SDR 下通过 `d3d11screencapturesrc` 采集 DXGI 纹理，HDR 路径见下文。两者均由显示器所在 GPU 的 `d3d11convert` 缩放并转成目标尺寸的 NV12。系统以适配器 LUID 选择采集和编码设备，优先使用显示器所在的合格 NVIDIA 适配器。每名观看者使用独立 NVENC 实例、码率和 WebRTC 会话。
 
 - 同一适配器直接把 D3D11 显存帧交给 NVENC。诊断记录为 `adapterTransfer=direct`。
 - 显示器和 NVENC 分属不同适配器时，运行时先探测 D3D12 桥接。可用时通过跨适配器共享缓冲区复制 NV12 的 Y、UV 两个平面，用 GPU fence 同步后在目标 NVIDIA GPU 上封装 D3D11 纹理。诊断记录为 `dma-buffer`。
@@ -46,6 +46,17 @@ Windows 原生整屏共享使用选源窗口授权的单个显示器。GStreamer
 Windows 0.1.39 的普通桌面远控为获准的观看者单独启动 WGC，在开始采集前关闭系统光标。WebView2 的选屏预览同时运行时，DXGI 的原始桌面纹理可能已带有系统指针。这时用同一已授权显示器的 WGC 纹理作为 NVENC 输入，沿用 DXGI 帧时间戳。静止时复用最近的无光标纹理。主控收到首个对应的 RTP 帧后显示虚拟指针。退出远控时释放 WGC 会话；安全桌面继续按原有握手切换。
 
 复测双光标时，同时开启同一显示器的 WGC 预览，用手机触控界面检查两处：解码视频中 Windows 箭头所在的像素，以及视频上方可见的虚拟指针。分别测试桌面箭头、网页文本指针、静止超过 5 秒和游戏自绘光标。单独采集 DXGI 只能验证没有并发预览时的行为。
+
+### HDR 显示器共享
+
+当前工作树在授权单屏时由 [Windows 显示器查询](../../apps/native-capture/src/gpu-capture.ts)读取活动色彩模式。只有会议共享检测到 HDR 才给原生发送进程传入 `gpu.hdr`。此标记不接受网页指定。个人设备授权继续使用原路径。切换 Windows HDR 开关后重新发起共享，使新会话重新查询显示器。
+
+- [GPU RTP](../../apps/native-capture/gstreamer/gpu_video.py) 在 HDR 下优先使用单路 `d3d12screencapturesrc`，指定 `capture-api=dxgi` 和 `tonemap=linear`，在高精度阶段完成色调映射。`d3d12convert` 输出 BGRA，`d3d12download` 的两端分别限定为 D3D12 和 D3D11 显存纹理。后续复用原来的适配器检查、NV12 转换和 NVENC 编码。随包运行时缺少 D3D12 设备或互操作能力时，改用单路 WGC 带指针画面。用 `captureApi` 核对实际画面来源。
+- 独立光标仍走原有逻辑。复测时让两个观看者同时观看，仅一个进入远控，核对另一个连接仍使用 DXGI。
+- MoQ 原生编码和会议原始帧回退共用 [I420 采集](../../apps/native-capture/src/capture.ts)。HDR 下 FFmpeg 使用 `gfxcapture` 和已核准的显示器句柄，SDR 沿用 `ddagrab`。已连接高权限服务时，会议 HDR 使用 `y4m_i420_hdr` 管道模式。[Windows 代理](../../apps/desktop/windows/Agent.cs) 以 `--mode y4m-i420-hdr` 启动[原生采集进程](../../apps/desktop/windows/native/Babagan.SecureCapture.cpp)，对浮点 scRGB 纹理按该显示器的 SDR 白电平归一化，再转换为 8 位。旧代理不识别该模式时关闭管道，由原有首帧前回退逻辑启动 FFmpeg。个人设备的 `y4m_i420` 和安全桌面帧模式保持原样。
+- 复测时在 HDR 桌面显示 0、16、32 至 224、255 的 16 档 sRGB 灰阶。分别核对解码后中灰 128、亮灰 160 至 224 和纯白，检查亮灰是否还能逐档区分。比较亮度前将有限范围 Y 还原到 0 至 255。分别测 P2P、SFU 和 MoQ，切换远控独立光标、撤销授权、静止后恢复运动、锁屏和解锁，确认画面不跳亮、指针不重复、停止后释放采集。关闭 HDR 后重复对照。此路径输出 SDR 视频。
+
+### RTP、音频和兼容路径
 
 GStreamer 通过对应的 RTP payloader 和 `webrtcbin` 发送标准媒体轨。共享端网页复用会议信令转发 SDP 和 ICE。本地预览和浏览器 RTP 兜底使用选源窗口已有的视频轨。纯原生发送时预览限为 15 fps，浏览器 RTP 或 SFU 有需求时恢复原始采集约束。
 
