@@ -2,18 +2,77 @@
 
 ## 接手基线
 
-2026-12-29 03:47 更新 Web、Windows 和 Android，API 保持原版本。以下时间均为香港时间。先核对运行环境，再决定从哪个提交继续工作。部分正式发布来自本机已提交的构建，可能领先于远端 `main`。
+2026-12-31 16:26:53 仅更新 Windows 稳定渠道，改善 Cloudflare SFU 的原生 H.265 和 H.264 关键帧画质及发包节奏。本文时间均为北京时间。正式发布来自本机提交，可能领先于远端 `main`。
 
 | 运行项 | 已核验版本或入口 | 构建提交 |
 | --- | --- | --- |
-| Web | `/assets/index-DZjn2ga8.js` | `760abced0be4d0079807ee1720e4f5cb9117da48` |
-| API | 共享者离会后重新授权与旧通知处理 | `efa101f810150f65d0e5c625d0e9acc7c226df47` |
-| Windows 稳定渠道 | [0.1.106](https://meet.babagan.cloud/downloads/clients/windows/0.1.106/BabaganClientSetup-0.1.106.exe)，发布序号 107 | `760abced0be4d0079807ee1720e4f5cb9117da48` |
+| Web | `/assets/index-BZKuu5gg.js` | `b30239b8488c395037cc4536b4ef5150c09cb811` |
+| API | MoQ 直连授权、发布进度和中继回收 | `61ed6fbfabc0107e117b85a09639172deb6a4f05` |
+| Windows 稳定渠道 | [0.1.111](https://meet.babagan.cloud/downloads/clients/windows/0.1.111/BabaganClientSetup-0.1.111.exe)，序号 112 | `a3b06f4ac0bf23b3b122d310cde112faf4f64e31` |
+| Android 稳定渠道 | 0.1.29，序号和版本码均为 30 | `760abced0be4d0079807ee1720e4f5cb9117da48` |
+
+切换时没有开放会议或 MoQ 中继。已核对线上七个文件、公网签名和三个下载地址的长度。五项服务健康，杭州剩余约 9.4 GiB，低于 Web/API 发布预检的 10 GiB 要求。[SFU 逐帧画质与发送节奏验证](../acceptance/sfu-keyframe-2026-12-31.md)
+
+### 2026-12-31 MoQ 关键帧
+
+15:29 发布 Windows [0.1.110](https://meet.babagan.cloud/downloads/clients/windows/0.1.110/BabaganClientSetup-0.1.110.exe)，序号 111，提交 `52c0fd58319ef85bd6c838d022f3e45f2906706b`。切换时没有开放会议或 MoQ 中继。已核对线上七个文件、公网签名和三个下载地址的长度。五项服务健康。杭州当时剩余约 9.7 GiB。[逐帧画质对照和发布记录](../acceptance/moq-keyframe-2026-12-31.md)
+
+### 2026-12-30 硬件编码与恢复
+
+2026-12-30 18:58 完成 MoQ 硬件编码与恢复更新。
+
+| 运行项 | 已核验版本或入口 | 构建提交 |
+| --- | --- | --- |
+| Web | `/assets/index-BZKuu5gg.js` | `b30239b8488c395037cc4536b4ef5150c09cb811` |
+| API | MoQ 直连授权、发布进度和中继回收 | `61ed6fbfabc0107e117b85a09639172deb6a4f05` |
+| Windows 稳定渠道 | 0.1.109，序号 110 | `280a539d080e80f337ba8bfb275d29efb85c17c4` |
+| Android 稳定渠道 | 0.1.29，序号和版本码均为 30 | `760abced0be4d0079807ee1720e4f5cb9117da48` |
+
+杭州 `/opt/babagan-web-meeting/var/releases/` 中，`update-20261230T105802Z-1622576` 为最后的网页更新，`update-20261230T103754Z-1615358` 为 Web 和 API 联合更新。两份回滚脚本与备份摘要均已核对。现在 API 包已移除 Linux MoQ 转接器。Windows 保留本地物理网卡传输程序。MoQ 失败后可经 Cloudflare SFU 或临时 coturn 观看。19:05 剩余约 9.92 GiB，低于下次发布器 10 GiB 预检要求。[本次测试、归档和恢复入口](../acceptance/moq-nvenc-2026-12-30.md)
+
+### 当天早先版本
+
+2026-12-30 07:15 更新 Web 的 MoQ 订阅恢复。以下时间均为香港时间。先核对运行环境，再决定从哪个提交继续工作。部分正式发布来自本机已提交的构建，可能领先于远端 `main`。
+
+| 运行项 | 已核验版本或入口 | 构建提交 |
+| --- | --- | --- |
+| Web | `/assets/index-Gk7cAt2Z.js` | `5a98107bce15a77851732ef77da517c69b9ac101` |
+| API | MoQ 预分配观看授权和同源 WSS 转接 | `280a539d080e80f337ba8bfb275d29efb85c17c4` |
+| Windows 稳定渠道 | [0.1.109](https://meet.babagan.cloud/downloads/clients/windows/0.1.109/BabaganClientSetup-0.1.109.exe)，发布序号 110 | `280a539d080e80f337ba8bfb275d29efb85c17c4` |
 | Android 稳定渠道 | [0.1.29](https://meet.babagan.cloud/downloads/clients/android/0.1.29/Babagan.apk)，版本码和发布序号均为 30 | `760abced0be4d0079807ee1720e4f5cb9117da48` |
 
-杭州 Web 发布记录为 `/opt/babagan-web-meeting/var/releases/update-20261228T194618Z-987569/release.json`，同目录已核对 `rollback.sh`。公网静态文件、稳定渠道签名和三个完整下载均已核验，五项服务健康。Android 的 Cloudflare 原生播放器增加补包等待，Windows 采集组件保留已协商的关键帧反馈。真机 1080p60 和音画同步待复测。[Cloudflare SFU 补包与发布验收](../acceptance/cloudflare-delivery-2026-12-29.md)
+杭州 `/opt/babagan-web-meeting/var/releases/` 下，`update-20261229T231449Z-1432710` 只更新 Web，`update-20261229T223730Z-1419516` 更新 Web 和 API。两份发布记录均通过验收，回滚脚本和数据库备份摘要已核对。07:28 从公网复核入口和两条客户端渠道。Windows 自动升级健康，Android 安装包未变。[MoQ、SFU 与移动端验收](../acceptance/moq-physical-2026-12-30.md)
+
+当时 API 构建包含 Linux 版 `moq-transport` 和许可证，18:39 后已移除。该次发布源码包含支持 Windows 三件制品的发布器。07:15 更新后服务器剩余空间约 9.7 GiB，低于下一次发布的 10 GiB 预检要求。先按生产保留策略核查空间并预留构建余量。保留本次及上一版的镜像、源码、备份和回滚入口。
 
 ### 此前版本
+
+2026-12-30 03:48 仅发布 Windows 0.1.108。
+
+| 运行项 | 已核验版本或入口 | 构建提交 |
+| --- | --- | --- |
+| Web | `/assets/index-BkVOxmk2.js` | `f4782d549ee78a5dc203beb7f5e24086fcedf40c` |
+| API | 共享者离会后重新授权与旧通知处理 | `efa101f810150f65d0e5c625d0e9acc7c226df47` |
+| Windows 稳定渠道 | [0.1.108](https://meet.babagan.cloud/downloads/clients/windows/0.1.108/BabaganClientSetup-0.1.108.exe)，发布序号 109 | `11b96a04250c0495ba00af5afb6993587ba57c25` |
+| Android 稳定渠道 | [0.1.29](https://meet.babagan.cloud/downloads/clients/android/0.1.29/Babagan.apk)，版本码和发布序号均为 30 | `760abced0be4d0079807ee1720e4f5cb9117da48` |
+
+杭州 Windows 稳定渠道已发布 0.1.108，新增系统卸载登记，第三方源码单独提供。已复核公网七个文件的完整摘要、签名和首页入口。本机从 0.1.107 自动升级后启动健康，注册表和开始菜单卸载入口均已验证。[更新与安装验收](../acceptance/windows-installation-2026-12-30.md)
+
+本次的三文件发布器保存在杭州主机 `/opt/babagan-web-meeting/var/releases/windows-0.1.108-11b96a0/scripts/publish-client-release.py`。下次 Windows 发布时若 Web 仍为 `f4782d5`，继续使用这份已核验发布器与受信任部署中的原公钥。旧 Web 版本随带的发布器只识别两个文件。线上 Web、API、Android 未变。
+
+2026-12-29 19:10 仅更新 Web，修复 MoQ 连接失败时的共享中断。
+
+杭州 Web 于 19:10:49 通过验收。发布记录为 `/opt/babagan-web-meeting/var/releases/update-20261229T111005Z-1235577/release.json`，同目录已核对回滚脚本与数据库备份摘要。公网客户端入口、主脚本、`screen-moq-media-C73wbwyJ.js`、CSS 和 assetlinks.json 与本地构建一致。五项服务健康，Cloudflare SFU API 检查通过。归档在本机 `Babagan/release-archives/web-api/f4782d5`。本次代码由本地提交通过增量 bundle 部署。
+
+现场 18:08 至 18:12 的 MoQ 发布和订阅取址均返回 200。本机 Edge 和 Chrome 直连 Cloudflare 时，WebTransport 握手约 4 秒后报 `QUIC_NETWORK_IDLE_TIMEOUT`。共享端重试后可切换至 Cloudflare SFU，观看端可临时使用 coturn。已用本地 MoQ SDK 回环、模拟 SFU 信令和本地 TURN 测试验证画面与音轨。公网纯 MoQ 及原设备双端复测仍待确认。[MoQ 连接与恢复](../04-deployment-and-operations.md#cloudflare-moq-屏幕共享)
+
+2026-12-29 17:41 更新 Web 和 Windows，API 和 Android 保持原版本。Web 入口为 `/assets/index-BP5VRsWs.js`，构建提交为 `f1763b2e7188228892b6fe2d75be68b6ca9a400b`。
+
+杭州 Web 于 17:40:15 通过验收。发布记录为 `/opt/babagan-web-meeting/var/releases/update-20261229T093928Z-1208937/release.json`，同目录已核对 `rollback.sh` 和数据库备份摘要。切换前没有开放会议或近期活跃远控。部署期间一次公网首页请求超时，随后首页和就绪检查均返回 200。公网 JS、CSS 和 assetlinks.json 与本地构建一致，五项服务健康，Cloudflare SFU API 检查通过。
+
+Windows 稳定渠道已核对首页入口、更新清单和发布清单签名。公网完整下载的 EXE 和 ZIP 均与本机归档一致，无待恢复的 Windows 发布事务。真实网络下的共享声音和远控表现待双端升级后复测。参见[共享声音、视频恢复与远控输入验证](../acceptance/screen-audio-control-2026-12-29.md)。
+
+2026-12-29 03:47 更新 Web、Windows 0.1.106 和 Android 0.1.29。杭州 Web 发布记录为 `/opt/babagan-web-meeting/var/releases/update-20261228T194618Z-987569/release.json`，同目录已核对 `rollback.sh`。公网静态文件、稳定渠道签名和三个完整下载均已核验，五项服务健康。Android 的 Cloudflare 原生播放器增加补包等待，Windows 采集组件保留已协商的关键帧反馈。真机 1080p60 和音画同步待复测。[Cloudflare SFU 补包与发布验收](../acceptance/cloudflare-delivery-2026-12-29.md)
 
 2026-12-28 16:43:21 杭州 Web 和 API 通过验收。发布记录为 `/opt/babagan-web-meeting/var/releases/update-20261228T084225Z-810551/release.json`，同目录已核对 `rollback.sh`，数据库备份摘要匹配。切换前没有开放会议或近期活跃远控。切换时短暂出现 502，随后存活、就绪和会议列表均返回 200。五个服务健康，Cloudflare SFU 检查通过，无待恢复事务。公网 JS 和 CSS 与本地构建一致，JS SHA-256 为 `d6bd40df90ae905948e4f5acdb912c67457030531c8012e1079df9037cc59601`。本机归档位于 Babagan 的 `release-archives/web-api/efa101f`。三端共享回归在本地使用模拟 LiveKit 与真实 WebRTC 验证。
 
@@ -37,6 +96,7 @@
 
 | 症状或任务 | 核对方法 |
 | --- | --- |
+| MoQ 回退、开关 VPN 断开、手机收不到画面 | Windows 核对 0.1.109 或更新版本。打开「更多」里的「MoQ 数据」，对照物理直连或 WebTransport、实际编码器和播放帧率。切到 SFU 或 TURN 后检查「WebRTC 数据」。旧的会议服务器转接只应出现在历史记录里。[MoQ 排障与构建说明](../04-deployment-and-operations.md#cloudflare-moq-屏幕共享) |
 | 手机中键滚动、缩放或全屏退出 | 在手机上轻点鼠标图标开关滚动，电脑远控全屏按 Esc 退出。[发布和验收记录](../acceptance/remote-controls-2026-12-23.md) |
 | 带共享声音的会议远控拖动慢或断音 | 确认 Windows 接收端已到 0.1.98，重新加载会议页。区分输入确认时间、解码后画面等待和音频迟到。[远控复测与发布](../acceptance/meeting-control-audio-2026-12-22.md) |
 | 视频丢包为零但共享声音短暂中断 | 查看接收端是否已更新至 Windows 0.1.97。记录发生前后的音频丢包、迟到、补偿时长和队列溢出增量。[共享声音连续性复测](../acceptance/meeting-audio-2026-12-22.md) |
