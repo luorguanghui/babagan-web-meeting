@@ -2,14 +2,20 @@
 
 ## 接手基线
 
-2026-12-31 16:26:53 仅更新 Windows 稳定渠道，改善 Cloudflare SFU 的原生 H.265 和 H.264 关键帧画质及发包节奏。本文时间均为北京时间。正式发布来自本机提交，可能领先于远端 `main`。
+2027-01-01 04:06:47 仅更新 Windows 稳定渠道，修复会议模式下共享 HDR 桌面的亮部过曝。个人远控和 UI 保持原样。本文时间均为北京时间。正式发布来自本机提交，可能领先于远端 `main`。
 
 | 运行项 | 已核验版本或入口 | 构建提交 |
 | --- | --- | --- |
 | Web | `/assets/index-BZKuu5gg.js` | `b30239b8488c395037cc4536b4ef5150c09cb811` |
 | API | MoQ 直连授权、发布进度和中继回收 | `61ed6fbfabc0107e117b85a09639172deb6a4f05` |
-| Windows 稳定渠道 | [0.1.111](https://meet.babagan.cloud/downloads/clients/windows/0.1.111/BabaganClientSetup-0.1.111.exe)，序号 112 | `a3b06f4ac0bf23b3b122d310cde112faf4f64e31` |
+| Windows 稳定渠道 | [0.1.112](https://meet.babagan.cloud/downloads/clients/windows/0.1.112/BabaganClientSetup-0.1.112.exe)，序号 113 | `4ab5bb1a7660a479717259d3a9b8bc49290fb686` |
 | Android 稳定渠道 | 0.1.29，序号和版本码均为 30 | `760abced0be4d0079807ee1720e4f5cb9117da48` |
+
+切换时开放会议和 MoQ 中继均为零。已核对线上 7 份文件、公网签名、3 个下载地址与首页，五项服务健康。发布机上的客户端自动升级后通过启动检查，680 个文件与签名更新包一致。高权限服务修订值匹配。杭州剩余约 8.9 GiB，低于 Web/API 发布预检所需的 10 GiB。[会议 HDR 实测与发布记录](../acceptance/windows-hdr-2027-01-01.md)
+
+### 2026-12-31 SFU 关键帧
+
+16:26:53 仅更新 Windows 稳定渠道至 [0.1.111](https://meet.babagan.cloud/downloads/clients/windows/0.1.111/BabaganClientSetup-0.1.111.exe)，序号 112，提交 `a3b06f4ac0bf23b3b122d310cde112faf4f64e31`。改善 Cloudflare SFU 的原生 H.265 和 H.264 关键帧画质及发包节奏。
 
 切换时没有开放会议或 MoQ 中继。已核对线上七个文件、公网签名和三个下载地址的长度。五项服务健康，杭州剩余约 9.4 GiB，低于 Web/API 发布预检的 10 GiB 要求。[SFU 逐帧画质与发送节奏验证](../acceptance/sfu-keyframe-2026-12-31.md)
 
