@@ -1,5 +1,5 @@
 diff --git a/net/rtp/src/gcc/imp.rs b/net/rtp/src/gcc/imp.rs
-index e11b86b..b714179 100644
+index e11b86b..3b07968 100644
 --- a/net/rtp/src/gcc/imp.rs
 +++ b/net/rtp/src/gcc/imp.rs
 @@ -30,6 +30,9 @@ use std::{
@@ -300,12 +300,21 @@ index e11b86b..b714179 100644
      // 4. sending engine implementing a "leaky bucket"
      fn create_buffer_list(&mut self, bwe: &super::BandwidthEstimator) -> BufferList {
          let now = Instant::now();
-@@ -792,18 +928,52 @@ impl State {
+@@ -792,18 +928,60 @@ impl State {
              )
              .unwrap()
              + self.budget_offset;
 +        let loss_pacing = now < self.loss_pacing_until;
-+        if self.sfu_pacing || loss_pacing {
++        let mut saved_budget = 0;
++        if self.sfu_pacing && !loss_pacing {
++            // Reuse at most 120 ms of unused capacity on a clear path.
++            // A tick can still release only 6 ms worth of packets, even
++            // after a long pause. A busy stream earns no extra capacity.
++            let bits = self.estimated_bitrate as i64;
++            let allowance = bits * 6 / 1000;
++            saved_budget = (budget - allowance).clamp(0, bits * 120 / 1000);
++            budget = budget.min(allowance);
++        } else if loss_pacing {
 +            // Prevent idle credit or a late wakeup from releasing another large burst.
 +            budget = budget.min(self.estimated_bitrate as i64 * 4 / 1000);
 +        }
@@ -333,9 +342,8 @@ index e11b86b..b714179 100644
 +            30.
 +        };
 +        let limit = maximum_backlog_ms * self.estimated_bitrate as f64 / 1000.;
-+        // An estimate cut can put a queued IDR over the new limit. Drain
-+        // the excess progressively (about 50 ms per e-fold at 2 ms ticks)
-+        // rather than flushing it all on the first tick after congestion.
++        // After an estimate cut, drain 4% of the excess each tick so
++        // queued IDR packets do not all leave at once.
 +        let maximum_remaining_bits = if self.sfu_pacing && remaining > limit {
 +            remaining - (remaining - limit) / 25.
 +        } else {
@@ -358,7 +366,16 @@ index e11b86b..b714179 100644
              let n_bits = buf.size() * 8;
  
              leaked = budget <= 0 && remaining > maximum_remaining_bits;
-@@ -996,24 +1166,38 @@ impl State {
+@@ -827,7 +1005,7 @@ impl State {
+         );
+ 
+         self.last_push = now;
+-        self.budget_offset = if !leaked { budget } else { 0 };
++        self.budget_offset = if !leaked { budget + saved_budget } else { 0 };
+ 
+         list
+     }
+@@ -996,24 +1174,38 @@ impl State {
      }
  
      fn loss_control(&mut self, bwe: &super::BandwidthEstimator) -> bool {
@@ -403,7 +420,7 @@ index e11b86b..b714179 100644
              && (now - self.last_increase_on_loss) > LOSS_UPDATE_INTERVAL
          {
              self.last_control_op = BandwidthEstimationOp::Increase("Low loss".into());
-@@ -1024,6 +1208,22 @@ impl State {
+@@ -1024,6 +1216,22 @@ impl State {
                  (self.target_bitrate_on_loss as f64 * LOSS_INCREASE_FACTOR) as Bitrate,
                  ControllerType::Loss,
              )
@@ -426,7 +443,7 @@ index e11b86b..b714179 100644
          } else {
              false
          }
-@@ -1039,7 +1239,7 @@ impl State {
+@@ -1039,7 +1247,7 @@ impl State {
                  }
                  _ => (),
              },
@@ -435,7 +452,7 @@ index e11b86b..b714179 100644
                  let now = Instant::now();
                  if now - self.last_decrease_on_delay > DELAY_UPDATE_INTERVAL {
                      let effective_bitrate = self.detector.effective_bitrate();
-@@ -1051,10 +1251,10 @@ impl State {
+@@ -1051,10 +1259,10 @@ impl State {
                      ));
                      self.ema.update(effective_bitrate);
                      self.last_decrease_on_delay = now;
@@ -447,7 +464,7 @@ index e11b86b..b714179 100644
              NetworkUsage::Under => {
                  if let BandwidthEstimationOp::Increase(..) = self.last_control_op
                      && let Some(bitrate) = self.compute_increased_rate(bwe)
-@@ -1100,6 +1300,13 @@ impl BandwidthEstimator {
+@@ -1100,6 +1308,13 @@ impl BandwidthEstimator {
          bwe.imp().state.lock().unwrap().clock_entry =
              Some(clock.new_single_shot_id(clock.time() + dur2ts(BURST_TIME)));
  
@@ -461,7 +478,7 @@ index e11b86b..b714179 100644
          self.srcpad.start_task(move || {
              let pause = || {
                  if let Some(pad) = weak_pad.upgrade() {
-@@ -1120,7 +1327,24 @@ impl BandwidthEstimator {
+@@ -1120,7 +1335,24 @@ impl BandwidthEstimator {
                  }
              };
  
@@ -487,7 +504,7 @@ index e11b86b..b714179 100644
                  match err {
                      gst::ClockError::Early => (),
                      _ => {
-@@ -1134,8 +1358,17 @@ impl BandwidthEstimator {
+@@ -1134,8 +1366,17 @@ impl BandwidthEstimator {
              }
              let list = {
                  let mut state = lock_state();
@@ -506,7 +523,7 @@ index e11b86b..b714179 100644
                      .unwrap();
                  state.clock_entry = Some(clock_entry);
                  state.create_buffer_list(&bwe)
-@@ -1198,7 +1431,7 @@ impl ObjectSubclass for BandwidthEstimator {
+@@ -1198,7 +1439,7 @@ impl ObjectSubclass for BandwidthEstimator {
                      || Err(gst::FlowError::Error),
                      |this| {
                          let mut state = this.state.lock().unwrap();
@@ -515,7 +532,7 @@ index e11b86b..b714179 100644
  
                          state.flow_return
                      },
-@@ -1234,6 +1467,7 @@ impl ObjectSubclass for BandwidthEstimator {
+@@ -1234,6 +1475,7 @@ impl ObjectSubclass for BandwidthEstimator {
                                          let mut state = this.state.lock().unwrap();
  
                                          state.detector.update(&mut packets);
@@ -523,7 +540,7 @@ index e11b86b..b714179 100644
                                          let bitrate_updated_by_delay = state.delay_control(&bwe);
                                          let bitrate_updated_by_loss = state.loss_control(&bwe);
                                          let bitrate_changed = bitrate_updated_by_delay || bitrate_updated_by_loss;
-@@ -1341,6 +1575,18 @@ impl ObjectImpl for BandwidthEstimator {
+@@ -1341,6 +1583,18 @@ impl ObjectImpl for BandwidthEstimator {
                      .blurb("How to calculate the delay estimate that will be compared against the dynamic delay threshold.")
                      .mutable_ready()
                      .build(),
@@ -536,13 +553,13 @@ index e11b86b..b714179 100644
 +                    .mutable_ready()
 +                    .build(),
 +                glib::ParamSpecBoolean::builder("sfu-pacing")
-+                    .blurb("Pace periodic SFU keyframes without accumulating idle credit.")
++                    .blurb("Pace periodic SFU keyframes with bounded idle credit.")
 +                    .mutable_ready()
 +                    .build(),
              ]
          });
  
-@@ -1369,6 +1615,15 @@ impl ObjectImpl for BandwidthEstimator {
+@@ -1369,6 +1623,15 @@ impl ObjectImpl for BandwidthEstimator {
                  state.estimator = value.get().unwrap();
                  state.detector.estimator_impl = state.estimator.to_impl()
              }
@@ -558,7 +575,7 @@ index e11b86b..b714179 100644
              _ => unimplemented!(),
          }
      }
-@@ -1391,6 +1646,13 @@ impl ObjectImpl for BandwidthEstimator {
+@@ -1391,6 +1654,13 @@ impl ObjectImpl for BandwidthEstimator {
                  let state = self.state.lock().unwrap();
                  state.estimator.to_value()
              }
@@ -572,7 +589,7 @@ index e11b86b..b714179 100644
              _ => unimplemented!(),
          }
      }
-@@ -1444,8 +1706,137 @@ impl ElementImpl for BandwidthEstimator {
+@@ -1444,8 +1714,137 @@ impl ElementImpl for BandwidthEstimator {
  
  #[cfg(test)]
  mod tests {

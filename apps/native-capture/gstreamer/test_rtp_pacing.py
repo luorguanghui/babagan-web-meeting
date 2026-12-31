@@ -171,11 +171,11 @@ def main():
         assert p50 <= 5, f'Median steady delta frame assembly {p50} ms exceeds 5 ms'
         # A detailed SFU refresh after a quiet period must not be flushed as a
         # single burst. The existing run() checks packet order and audio too.
-        profile = [(200_000, True)] + [(12_000, False)] * 59
+        profile = [(1_000, False)] * 24 + [(200_000, True)] + [(12_000, False)] * 59
         sfu = run(gst, profile, 10_000_000, sfu=True)
         print(json.dumps(sfu), flush=True)
         assert sfu['max5msWireBytes'] < 32_000, 'Large SFU keyframe bypassed pacing'
-        assert 120 < sfu['key']['completeMs']['max'] < 260, 'Unexpected SFU keyframe delay'
+        assert 40 < sfu['key']['completeMs']['max'] < 125, 'Unexpected SFU keyframe delay after idle'
         assert sfu['steadyDelta']['completeMs']['p50'] < 35, 'SFU queue did not drain'
         # A bandwidth cut in the middle of the IDR must not dump the rest of
         # the frame on the congested path, or leave an indefinitely growing queue.
