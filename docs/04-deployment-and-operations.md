@@ -201,6 +201,10 @@ sudoedit infra/.env.production
 
 共享者选择 Cloudflare SFU 时，健康路径上传一份屏幕视频及可选电脑声音，各观看者订阅同一发布，麦克风继续使用 LiveKit。故障恢复期间可临时使用服务器 coturn 补位，SFU 恢复并呈现首帧后停止临时中继。P2P/服务器 TURN 与显式 LiveKit SFU 保留，Cloudflare TURN 不再可选。旧 `babagan.screen-turn-provider=cloudflare` 缓存会回退自动/coturn；升级时从当前 env 移除所有 `CLOUDFLARE_TURN_*`，设置 `P2P_TURN_PROVIDER=coturn`，先保留 mode-600 的 env 备份。不要删除 Cloudflare 账户中现有 TURN 应用。
 
+Windows 0.1.111 起，Cloudflare SFU 的原生 GPU H.265/H.264 发送端在配套 RTP 插件支持 `sfu-pacing` 时，按标称两秒规划关键帧，使用 240 ms 视频预算的 VBV。接近下一次刷新且预算变化达到 20% 时才重设缓冲。保留 PLI、FIR 和低帧率时的定时刷新。发送器将大帧分批发出，网络拥塞时仍由 GCC 调整可用码率。旧插件、普通 P2P 和临时 TURN 沿用各自的原有策略。
+
+复测短暂变糊时，先确认 `transport=cloudflare-sfu` 和实际编码器。用 1080p60 合成滚动文字对齐关键帧与逐帧解码结果，先按 2.5 Mbps 链路启动，再升到所选码率。对照两端同一共享的 `encoderTargetMbps`、`encoderOutputMbps`、`availableOutgoingMbps`、丢包和播放帧率。用随包的 Python 运行 `-I -B apps/native-capture/gstreamer/test_rtp_pacing.py`，检查正常大帧及帧发送途中降速时的 5 ms 最大发送量、完整帧等待和后续排队。另测低带宽下的入会首帧、系统音频及订阅恢复。
+
 直连模式由 API 服务器向 Cloudflare 发起控制请求，浏览器媒体直连 SFU。保留 TLS 验证。部署冒烟用当前选定的直连或网关路径验证会话分配和已认证的项目 SFU 可用状态。失败时，首次或完整部署保留 pending 和诊断信息，增量更新按其受保护流程核验应用镜像回退。真实发布、订阅和恢复需另做会议验收。 [发布失败与回滚](runbooks/rollback-record.md)
 
 若直连控制 API 不稳定，可复用现有 `babagan-p2p` Worker 的 `/api/sfu/` 路由：生产环境设置 `CLOUDFLARE_SFU_GATEWAY_URL=https://p2p.babagan.cloud/api/sfu`，并在受保护 env 中配置与 Worker `SFU_GATEWAY_TOKEN` 一致的 `CLOUDFLARE_SFU_GATEWAY_TOKEN`，移除服务器的 SFU App ID/Secret 配置。应用凭证继续由现有 Worker 配置管理，项目不会读取、替换或向 Worker 发送服务器密钥；服务器只转发已授权会议的 SDP 和会话操作。允许的入口只有该自定义域和 `https://babagan-p2p.1312479965.workers.dev/api/sfu`，不接受任意目标。浏览器媒体仍直连 SFU。控制请求不会在两种路径间自动重试，部署冒烟必须验证当前选中的入口成功。

@@ -52,7 +52,7 @@ def make_rtp(gst, sequence, ssrc, packet_time, payload_type, size, marker, offse
     return packet
 
 
-def run(gst, plan, bps):
+def run(gst, plan, bps, *, sfu=False, downshift=None):
     pipeline = gst.parse_launch('appsrc name=input is-live=true format=time caps=application/x-rtp '
                                '! rtpgccbwe name=pacer '
                                '! fakesink name=output sync=false async=false signal-handoffs=true')
@@ -61,6 +61,8 @@ def run(gst, plan, bps):
     plugin = pacer.get_factory().get_plugin()
     pacer.set_property('estimated-bitrate', bps)
     pacer.set_property('max-bitrate', bps)
+    if sfu and pacer.find_property('sfu-pacing') is not None:
+        pacer.set_property('sfu-pacing', True)
     complete = threading.Event()
     arrivals = []
 
@@ -92,6 +94,8 @@ def run(gst, plan, bps):
                 packet_offset += 1
                 assert source.emit('push-buffer', buffer) == gst.FlowReturn.OK
                 continue
+            if downshift and media_index == downshift[0]:
+                pacer.set_property('estimated-bitrate', downshift[1])
             prepared = []
             for read in range(0, bytes_, VIDEO_PAYLOAD):
                 payload = min(bytes_ - read, VIDEO_PAYLOAD)
@@ -165,6 +169,21 @@ def main():
     if not args.report_only:
         p50 = report['steadyDelta']['assemblyMs']['p50']
         assert p50 <= 5, f'Median steady delta frame assembly {p50} ms exceeds 5 ms'
+        # A detailed SFU refresh after a quiet period must not be flushed as a
+        # single burst. The existing run() checks packet order and audio too.
+        profile = [(200_000, True)] + [(12_000, False)] * 59
+        sfu = run(gst, profile, 10_000_000, sfu=True)
+        print(json.dumps(sfu), flush=True)
+        assert sfu['max5msWireBytes'] < 32_000, 'Large SFU keyframe bypassed pacing'
+        assert 120 < sfu['key']['completeMs']['max'] < 260, 'Unexpected SFU keyframe delay'
+        assert sfu['steadyDelta']['completeMs']['p50'] < 35, 'SFU queue did not drain'
+        # A bandwidth cut in the middle of the IDR must not dump the rest of
+        # the frame on the congested path, or leave an indefinitely growing queue.
+        cut = run(gst, [(200_000, True)] + [(2_000, False)] * 59, 10_000_000,
+                  sfu=True, downshift=(2, 2_500_000))
+        print(json.dumps(cut), flush=True)
+        assert cut['max5msWireBytes'] < 32_000, 'SFU downshift flushed the keyframe'
+        assert cut['steadyDelta']['completeMs']['p50'] < 80, 'SFU rate change left persistent delay'
 
 
 if __name__ == '__main__':

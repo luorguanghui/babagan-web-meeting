@@ -1402,10 +1402,13 @@ class SenderCongestionTest(unittest.TestCase):
 
 
 class SenderFixedRtpRateTest(unittest.TestCase):
-    def start_sender(self, *, policy='all', fec=False, remote_control=True, cap_during_setup=None):
+    def start_sender(self, *, policy='all', fec=False, remote_control=True, cap_during_setup=None,
+                     sfu=False, pacing_support=True):
         gst = Mock()
         properties = {'min-bitrate': 1_000, 'max-bitrate': 8_192_000}
         estimator = Mock()
+        if not pacing_support:
+            estimator.find_property.side_effect = lambda name: None if name == 'sfu-pacing' else Mock()
         estimator.get_property.side_effect = properties.__getitem__
 
         def set_property(name, value):
@@ -1427,12 +1430,24 @@ class SenderFixedRtpRateTest(unittest.TestCase):
         active.create_offer = Mock()
         active.glib.idle_add.side_effect = lambda callback, *args: callback(*args)
         with (patch.object(sender, '_discover_windows_physical_ips', return_value=((), (), ())),
-              patch.object(sender.gpu_video, 'create')):
-            active.start({'width': 1920, 'height': 1080, 'frameRate': 60, 'codec': 'av1', 'audio': True,
+              patch.object(sender.gpu_video, 'create') as create):
+            active.start({'width': 1920, 'height': 1080, 'frameRate': 60, 'codec': 'h265' if sfu else 'av1',
+                          'cloudflareSfu': sfu, 'audio': True,
                           'maxBitrate': 5_000_000, 'remoteControl': remote_control, 'iceTransportPolicy': policy,
                           'allowRelayControl': True, 'gpu': {'monitorHandle': '1'}})
+            self.assertEqual(create.call_args.kwargs.get('sfu', False), sfu and pacing_support and not remote_control)
         active.make_congestion()
         return active, properties
+
+    def test_sfu_pacing_is_opt_in_and_leaves_congestion_control_active(self):
+        for sfu, remote, support in [(True, False, True), (True, False, False), (False, False, True), (False, True, True)]:
+            active, props = self.start_sender(remote_control=remote, sfu=sfu, pacing_support=support)
+            self.assertEqual(props.get('sfu-pacing', False), sfu and support)
+            if sfu:
+                self.assertEqual((props['min-bitrate'], active.wire_budget()), (100_000, 2_500_000))
+                props['estimated-bitrate'] = 800_000
+                active.publish_estimate()
+                self.assertLessEqual(active.video_bitrate, active.video_budget(800_000))
 
     def test_starts_at_the_allocated_rate_and_keeps_it_when_feedback_is_low(self):
         for policy in ('all', 'relay'):
@@ -1615,11 +1630,12 @@ class SenderFixedRtpRateTest(unittest.TestCase):
 
 
 class SenderVideoRecoveryTest(unittest.TestCase):
-    def remote_answer(self, feedback, sfu=False):
+    def remote_answer(self, feedback, sfu=False, paced=False):
         sdp = Mock()
         active = sender.Sender((Mock(), None, None, sdp, Mock()), Mock())
         if sfu:
             active.sfu_rate = sender.SfuVideoRate()
+            active.sfu_pacing = paced
         active.gpu_video = Mock()
         active.peer = Mock()
         message = Mock()
@@ -1647,6 +1663,23 @@ class SenderVideoRecoveryTest(unittest.TestCase):
         active.gpu_video.request_keyframe.assert_called_once()
         active.local_description_set(Mock(), 'v=0\r\n')
         active.events.emit.assert_called_with('offer', sdp='v=0\r\n', sfuKeyframeRefresh=True)
+
+    def test_paced_sfu_only_refreshes_connected_video_within_the_live_estimate(self):
+        active = self.remote_answer(['96 nack pli'], sfu=True, paced=True)
+        active.glib.timeout_add_seconds.assert_not_called()
+        interval, check = active.glib.timeout_add.call_args.args
+        self.assertLessEqual(interval, 200)
+        active.video_bitrate = 8_000_000
+        active.congestion = Mock()
+        active.congestion.get_property.return_value = 2_500_000
+        self.assertTrue(check())
+        active.gpu_video.refresh_sfu.assert_not_called()
+        active.last_state = ('connected', 'completed')
+        self.assertTrue(check())
+        active.gpu_video.refresh_sfu.assert_called_once_with(active.video_budget(2_500_000))
+        active.failed = True
+        self.assertFalse(check())
+        active.gpu_video.request_keyframe.assert_not_called()
 
     def test_no_periodic_keyframes_when_the_video_payload_negotiates_recovery_feedback(self):
         for feedback in (['96 nack pli'], ['96 ccm fir'], ['* nack pli']):

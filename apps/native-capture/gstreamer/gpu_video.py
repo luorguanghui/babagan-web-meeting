@@ -57,11 +57,12 @@ def _secure_capture_size(width, height, fps, nv12=True):
     return (max(160, int(width * scale) & ~1), max(64, int(height * scale) & ~1))
 
 
-def _video_rate(bitrate_bps):
+def _video_rate(bitrate_bps, *, sfu=False):
     if type(bitrate_bps) is not int or not 100_000 <= bitrate_bps <= 40_000_000:
         raise ValueError('Invalid GPU video bitrate')
     # GStreamer's NVENC plugin converts these properties with a factor of 1024.
-    return (bitrate_bps + 512) // 1024, (bitrate_bps + 10239) // 10240
+    vbv_ms = 240 if sfu else 100
+    return (bitrate_bps + 512) // 1024, (bitrate_bps * vbv_ms + 1_023_999) // 1_024_000
 
 
 def _libraries():
@@ -219,7 +220,7 @@ def _supports_cursor_control(source):
 
 
 def create(gst, pipeline, *, codec, width, height, fps, bitrate_bps, monitor_handle, adapter_luid=None,
-           secure_capture=None):
+           secure_capture=None, sfu=False):
     """Create an unlinked chain whose final element feeds the caller's RTP parser."""
     if type(monitor_handle) is not int or not 0 < monitor_handle < 2 ** 64:
         raise ValueError('A verified monitor handle is required for DXGI capture')
@@ -240,11 +241,11 @@ def create(gst, pipeline, *, codec, width, height, fps, bitrate_bps, monitor_han
     source.set_property('show-cursor', True)
     return _build(gst, pipeline, source, codec, width, height, fps, bitrate_bps, adapter_luid,
                   verify_dxgi=True, monitor_luid=monitor_luid, secure_capture=secure,
-                  cursor_separation_verified=_supports_cursor_control(source))
+                  cursor_separation_verified=_supports_cursor_control(source), sfu=sfu)
 
 
 def _build(gst, pipeline, source, codec, width, height, fps, bitrate_bps, adapter_luid, *,
-           verify_dxgi=False, monitor_luid=None, secure_capture=None, cursor_separation_verified=False):
+           verify_dxgi=False, monitor_luid=None, secure_capture=None, cursor_separation_verified=False, sfu=False):
     glib, d3d11, video = _libraries()
     bgra_caps = gst.Caps.from_string(f'video/x-raw({_D3D11}),format=BGRA,framerate={fps}/1,pixel-aspect-ratio=1/1')
     nv12_fields = f'format=NV12,width={width},height={height},framerate={fps}/1,pixel-aspect-ratio=1/1,colorimetry=bt709'
@@ -260,18 +261,20 @@ def _build(gst, pipeline, source, codec, width, height, fps, bitrate_bps, adapte
         capture_device = d3d11.D3D11Device.new_for_adapter_luid(monitor_luid, 0)
         if capture_device is None or not capture_device.get_property('hardware'):
             raise ValueError('The display Direct3D11 adapter could not be initialized')
-    rate, vbv = _video_rate(bitrate_bps)
-    # A live viewer has its own encoder and can request a recovery keyframe.
-    # Clock-driven intra frames discard useful prediction and briefly blur moving detail.
-    for name, value in {'gop-size': -1, 'bframes': 0, 'rc-lookahead': 0, 'zerolatency': True,
+    rate, vbv = _video_rate(bitrate_bps, sfu=sfu)
+    # NVENC can budget ahead for the SFU's regular two-second refresh.
+    # Other peers continue to request an IDR only when needed.
+    for name, value in {'gop-size': 2 * fps if sfu else -1, 'bframes': 0, 'rc-lookahead': 0, 'zerolatency': True,
                         'bitrate': rate, 'vbv-buffer-size': vbv}.items():
         encoder.set_property(name, value)
-    # P4 preserved more moving text at the same AV1 rate in the 1080p
-    # screen tests. Keep single-pass, zero-lookahead encoding and leave the
-    # higher pixel rates and other codecs on their existing throughput preset.
+    # Keep AV1's 1080p text preset. SFU AVC/HEVC use a quarter-resolution
+    # first pass within each picture, without looking ahead to future frames.
     preset = 'p4' if codec == 'av1' and width * height <= 1920 * 1080 else 'p3'
     for name, nick in (('preset', preset), ('tune', 'ultra-low-latency'), ('rc-mode', 'cbr')):
         gst.util_set_object_arg(encoder, name, nick)
+    if sfu:
+        gst.util_set_object_arg(encoder, 'multi-pass', 'two-pass-quarter')
+        encoder.set_property('strict-gop', True)
     if encoder.find_property('repeat-sequence-header') is not None:
         encoder.set_property('repeat-sequence-header', True)
     if not (int(encoder.find_property('bitrate').flags) & gst.PARAM_MUTABLE_PLAYING):
@@ -560,6 +563,8 @@ class GpuVideo:
         self._encode = {}
         self._force_count = 0
         self._key_pending = None
+        self._last_key_at = -float('inf')
+        self._last_sfu_refresh = -float('inf')
         self._rtp_pad = None
         self._rtp_capture = {}
         self._rtp_window = deque(maxlen=240)
@@ -932,6 +937,24 @@ class GpuVideo:
             self._bitrate = bitrate_bps
         return vbv_changed
 
+    def refresh_sfu(self, budget_bps):
+        # Resizing VBV reinitializes NVENC and normally produces an IDR.
+        # Do this only near the next refresh, never on every GCC notification.
+        now = time.monotonic()
+        with self._lock:
+            age = now - self._last_key_at
+        if age < 1.8 or now - self._last_sfu_refresh < .25:
+            return
+        _, target = _video_rate(budget_bps, sfu=True)
+        current = self.encoder.get_property('vbv-buffer-size')
+        if abs(target - current) * 5 >= current:
+            self._last_sfu_refresh = now
+            self.encoder.set_property('vbv-buffer-size', target)
+        elif age >= 2.05:
+            # A slow source may never reach the nominal GOP length in time.
+            self._last_sfu_refresh = now
+            self.request_keyframe()
+
     def request_keyframe(self, running_time=None):
         with self._lock:
             self._force_count += 1
@@ -1095,6 +1118,7 @@ class GpuVideo:
                 self._remember(self._rtp_capture, pts, captured_at)
             if not buffer.has_flags(self.gst.BufferFlags.DELTA_UNIT):
                 self._stats['keyframes'] += 1
+                self._last_key_at = time.monotonic()
                 if pts != self.gst.CLOCK_TIME_NONE:
                     self._stats['lastKeyframePtsNs'] = pts
                     pending = self._key_pending

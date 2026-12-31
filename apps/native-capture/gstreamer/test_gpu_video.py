@@ -3,7 +3,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 from time import monotonic, sleep
 from types import SimpleNamespace
 import unittest
@@ -523,6 +523,36 @@ class GpuVideoSettingsTest(unittest.TestCase):
         self.assertEqual(gpu_video._video_rate(8_000_000), (7813, 782))
         self.assertEqual(gpu_video._video_rate(100_999), (99, 10))
 
+    def test_sfu_refresh_rebudgets_only_near_an_idr_and_never_changes_bitrate(self):
+        gv = object.__new__(gpu_video.GpuVideo)
+        gv._lock = Lock()
+        gv.encoder = Mock()
+        gv.encoder.get_property.return_value = 206
+        gv.request_keyframe = Mock()
+        gv._last_key_at = 10.
+        gv._last_sfu_refresh = 0.
+        with patch.object(gpu_video.time, 'monotonic', return_value=10.5):
+            gv.refresh_sfu(8_000_000)
+            gv.encoder.set_property.assert_not_called()
+        with patch.object(gpu_video.time, 'monotonic', return_value=11.9):
+            gv.refresh_sfu(8_000_000)
+            gv.encoder.set_property.assert_called_once_with('vbv-buffer-size', 1875)
+        gv.request_keyframe.assert_not_called()
+        # A natural, requested or reconfiguration IDR restarts the watchdog.
+        gv._last_key_at = 12.
+        gv.encoder.get_property.return_value = 1875
+        with patch.object(gpu_video.time, 'monotonic', return_value=13.9):
+            gv.refresh_sfu(7_800_000)
+            gv.request_keyframe.assert_not_called()
+        with patch.object(gpu_video.time, 'monotonic', return_value=14.2):
+            gv.refresh_sfu(7_800_000)
+            gv.refresh_sfu(7_800_000)
+            gv.request_keyframe.assert_called_once()
+        gv.encoder.set_property.assert_called_once()
+        with patch.object(gpu_video.time, 'monotonic', return_value=16.2):
+            gv.refresh_sfu(2_000_000)
+            gv.encoder.set_property.assert_called_with('vbv-buffer-size', 469)
+
     def test_invalid_capture_is_rejected_before_selecting_any_desktop(self):
         for handle in (0, None, -1, True, 2 ** 64):
             with self.subTest(handle=handle), self.assertRaises(ValueError):
@@ -602,12 +632,18 @@ class GpuVideoSettingsTest(unittest.TestCase):
 @unittest.skipUnless(os.name == 'nt', 'Direct3D11 needs Windows')
 class GpuVideoRecoveryTest(unittest.TestCase):
     def test_keeps_inter_frames_until_a_keyframe_is_requested(self):
+        self.check_keyframes(sfu=False)
+
+    def test_sfu_plans_regular_keyframes_and_still_answers_feedback(self):
+        self.check_keyframes(sfu=True)
+
+    def check_keyframes(self, *, sfu):
         from sender import load_gstreamer
         try:
             _glib, gst, *_ = load_gstreamer()
         except ImportError:
             self.skipTest('Run with the packaged GStreamer Python runtime')
-        codecs = gpu_video.probe(gst)
+        codecs = [c for c in gpu_video.probe(gst) if not sfu or c in ('h264', 'h265')]
         if not codecs or not gst.ElementFactory.find('d3d11testsrc'):
             self.skipTest('The Direct3D11 NVENC test requirements are unavailable')
 
@@ -618,7 +654,7 @@ class GpuVideoRecoveryTest(unittest.TestCase):
                 source.set_property('is-live', True)
                 source.set_property('num-buffers', 120)
                 pipeline = gst.Pipeline.new()
-                capture = gpu_video._build(gst, pipeline, source, codec, 320, 180, 30, 2_500_000, None)
+                capture = gpu_video._build(gst, pipeline, source, codec, 320, 180, 30, 2_500_000, None, sfu=sfu)
                 sink = gst.ElementFactory.make('fakesink')
                 sink.set_property('sync', True)
                 pipeline.add(sink)
@@ -644,7 +680,7 @@ class GpuVideoRecoveryTest(unittest.TestCase):
                     stats = capture.stats()
                     self.assertGreater(stats['encodedFrames'], 90)
                     self.assertEqual(stats['encoderKeyEvents'], 1)
-                    self.assertEqual(stats['keyframes'], 2)
+                    self.assertEqual(stats['keyframes'], 3 if sfu else 2)
                 finally:
                     capture.stop()
                     pipeline.set_state(gst.State.NULL)

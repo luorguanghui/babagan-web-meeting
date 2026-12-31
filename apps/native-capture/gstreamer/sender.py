@@ -1632,6 +1632,7 @@ class Sender:
         self.video_bitrate = 0
         self.video_increase_timer = None
         self.sfu_rate = None
+        self.sfu_pacing = False
         self.sfu_recheck = None
         self.initial_wire_bitrate = INITIAL_PROBE_BITRATE
         self.failed = False
@@ -1906,6 +1907,11 @@ class Sender:
         for name in ('connection-state', 'ice-connection-state', 'ice-gathering-state'):
             self.peer.connect('notify::' + name, lambda *_: self.glib.idle_add(self.transport_changed))
         add_twcc = not hevc_data_channel and gst.ElementFactory.find('rtpgccbwe') is not None
+        # A stock pacer flushes everything above 30 ms in a single burst.
+        # Only plan larger SFU refresh frames with the matching pacing plugin.
+        if self.sfu_rate is not None and codec in ('h264', 'h265') and add_twcc:
+            probe = gst.ElementFactory.make('rtpgccbwe')
+            self.sfu_pacing = probe is not None and probe.find_property('sfu-pacing') is not None
         # Native screen repair is a media capability. It must also work for
         # view-only meetings, independently of the input channel and its grant.
         self.interactive_rtp = add_twcc and (gpu is not None or
@@ -1926,7 +1932,7 @@ class Sender:
             self.video_bitrate = self.video_budget(self.initial_wire_bitrate if add_twcc or hevc_data_channel else self.requested_bitrate)
             self.gpu_video = gpu_video.create(gst, self.pipeline, codec=codec, width=width, height=height, fps=fps,
                                               bitrate_bps=self.video_bitrate, monitor_handle=int(handle),
-                                              secure_capture=gpu.get('secureCapture'))
+                                              secure_capture=gpu.get('secureCapture'), sfu=self.sfu_pacing)
             if self.gpu_video.cursor_separation_supported:
                 self.cursor_shape_probe = windows_cursor_shape_probe()
             video_elements = self.gpu_video.elements
@@ -2088,6 +2094,8 @@ class Sender:
             estimator.connect('notify::estimated-bitrate', lambda *_: self.glib.idle_add(self.publish_estimate))
         if estimator.find_property('prioritize-retransmissions') is not None:
             estimator.set_property('prioritize-retransmissions', True)
+        if self.sfu_pacing:
+            estimator.set_property('sfu-pacing', True)
         if self.interactive_rtp and estimator.find_property('interactive-loss-tolerance') is not None:
             estimator.set_property('interactive-loss-tolerance', True)
         self.congestion = estimator
@@ -2898,7 +2906,10 @@ class Sender:
             self.rtp_loss = RtpLossWindows(time.monotonic_ns() // 1_000_000, time.time_ns() // 1_000_000)
             self.glib.timeout_add(500, self.publish_rtp_loss)
         if needs_periodic_keyframe:
-            self.glib.timeout_add_seconds(2, self.refresh_video)
+            if self.sfu_pacing:
+                self.glib.timeout_add(100, self.refresh_video)
+            else:
+                self.glib.timeout_add_seconds(2, self.refresh_video)
         self.recalculate_latency()
         for candidate, punch_adapter in self.early_ice:
             self.add_ice(candidate, punch_adapter)
@@ -2920,7 +2931,12 @@ class Sender:
         if self.failed:
             return False
         if self.last_state and self.last_state[0] == 'connected' and self.last_state[1] in ('connected', 'completed'):
-            self.request_keyframe()
+            if self.sfu_pacing:
+                # A short GCC hold must not give a new IDR more than the
+                # current path can accommodate. Keep the live pacer in charge.
+                self.gpu_video.refresh_sfu(min(self.video_bitrate, self.video_budget(self.wire_budget())))
+            else:
+                self.request_keyframe()
         return True
 
     def add_ice(self, candidate, punch_adapter=False):
